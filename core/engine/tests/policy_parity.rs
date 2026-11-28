@@ -2607,23 +2607,16 @@ const REFERENCED_FEE: &str = r#"{
 fn references_inside_a_struct_column_are_checked_like_version_one() {
     let old = workspace(&[(PATH, REFERENCED_FEE)], EngineVersion::V1);
     let new = workspace(&[(PATH, REFERENCED_FEE)], EngineVersion::V2);
-    let ship_offsets = [0i32, 2, 4, 4, 6];
-    let ship_valid = [0b1011u64];
+    let ship_to = ["unknown", "NY", "", "CA"];
+    let ship_to_valid = [0b1011u64];
     let fee = [1i64, 2, 3, 4];
-    let id_offsets = [0i32, 2, 4, 6, 8, 10, 12, 14, 16];
-    let rate = [4i64, 7, 4, 7, 4, 7, 4, 7];
-    let pool_offsets = [0i32, 2, 4, 6, 8];
+    let ids = ["NY", "CA", "NY", "CA", "NY", "CA", "NY", "CA"];
+    let rates = [4i64, 7, 4, 7, 4, 7, 4, 7];
+    let two_per_row = [0i32, 2, 4, 6, 8];
     let order_fields = [
         (
             "shipTo",
-            Column::with_validity(
-                Values::Text {
-                    offsets: &ship_offsets,
-                    data: "XXNYCA",
-                },
-                &ship_valid,
-                0,
-            ),
+            Column::with_validity(Values::Strs(&ship_to), &ship_to_valid, 0),
         ),
         ("fee", Column::new(Values::I64(&fee))),
     ];
@@ -2632,21 +2625,15 @@ fn references_inside_a_struct_column_are_checked_like_version_one() {
         len: 4,
     });
     let pool_fields = [
-        (
-            "id",
-            Column::new(Values::Text {
-                offsets: &id_offsets,
-                data: "NYCANYCANYCANYCA",
-            }),
-        ),
-        ("stateRate", Column::new(Values::I64(&rate))),
+        ("id", Column::new(Values::Strs(&ids))),
+        ("stateRate", Column::new(Values::I64(&rates))),
     ];
     let pool_item = Column::new(Values::Struct {
         fields: &pool_fields,
-        len: 8,
+        len: ids.len(),
     });
     let pool = Column::new(Values::List {
-        offsets: &pool_offsets,
+        offsets: &two_per_row,
         child: Dictionary::Column(&pool_item),
     });
     let structured = Columns::new(4)
@@ -2654,15 +2641,9 @@ fn references_inside_a_struct_column_are_checked_like_version_one() {
         .column("jurisdiction", pool);
     given_columns_match(&old, &new, &structured);
 
-    let nested_ids = [0i32, 2, 4, 6, 8];
+    let ship_to_ids = ["unknown", "NY", "CA", "NY"];
     let nested = Columns::new(4)
-        .column(
-            "order.shipTo.id",
-            Column::new(Values::Text {
-                offsets: &nested_ids,
-                data: "XXNYCANY",
-            }),
-        )
+        .column("order.shipTo.id", Column::new(Values::Strs(&ship_to_ids)))
         .column("order.fee", Column::new(Values::I64(&fee)))
         .column("jurisdiction", pool);
     given_columns_match(&old, &new, &nested);

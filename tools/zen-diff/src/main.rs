@@ -102,6 +102,8 @@ struct CheckArgs {
 struct ServeArgs {
     #[arg(default_value = "../zen-parity")]
     dir: PathBuf,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
     #[arg(long, default_value_t = 4780)]
     port: u16,
 }
@@ -190,7 +192,7 @@ impl App {
     fn run(cli: Cli) -> Result<i32> {
         match cli.command {
             Command::Modes => Self::modes(),
-            Command::Serve(args) => Server::new(args.dir).run(args.port).map(|()| 0),
+            Command::Serve(args) => Server::new(args.dir).run(&args.host, args.port).map(|()| 0),
             Command::Check(args) => Self::check(args, false),
             Command::Paths(args) => Self::check(args, true),
             Command::Shrink(args) => Self::shrink(args),

@@ -1,0 +1,74 @@
+{
+  "name": "per-member write keeps unknown member fields (shrunk)",
+  "policy": {
+    "raw": {
+      "blocks": [
+        {
+          "id": "model:customer",
+          "props": {
+            "data": {
+              "name": "customer",
+              "properties": [
+                {
+                  "array": true,
+                  "id": "customer.companies",
+                  "name": "companies",
+                  "optional": false,
+                  "target": "company",
+                  "type": "relationship"
+                }
+              ],
+              "scope": "entity"
+            }
+          },
+          "type": "dataModel"
+        },
+        {
+          "id": "model:company",
+          "props": {
+            "data": {
+              "name": "company",
+              "properties": [
+                {
+                  "array": false,
+                  "id": "company.revenue",
+                  "name": "revenue",
+                  "optional": false,
+                  "type": "number"
+                }
+              ],
+              "scope": "entity"
+            }
+          },
+          "type": "dataModel"
+        },
+        {
+          "id": "b0",
+          "props": {
+            "data": {
+              "key": "company.double",
+              "value": "company.revenue * 2"
+            }
+          },
+          "type": "expression"
+        }
+      ],
+      "imports": []
+    }
+  },
+  "rows": [
+    {
+      "customer": {
+        "companies": [
+          {
+            "extra": "x",
+            "nested": {
+              "a": 1
+            },
+            "revenue": 1
+          }
+        ]
+      }
+    }
+  ]
+}

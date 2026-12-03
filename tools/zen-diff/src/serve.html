@@ -68,6 +68,12 @@
     <option value="wont-fix">Won't fix</option>
     <option value="all">All</option>
   </select>
+  <select id="verdict">
+    <option value="confirmed">Confirmed by oracle</option>
+    <option value="known">Known issues</option>
+    <option value="rejected">Rejected by oracle</option>
+    <option value="all">All verdicts</option>
+  </select>
   <span id="severities"></span>
   <select id="area"><option value="">All areas</option></select>
   <input id="search" type="search" placeholder="Search title, modes, cluster">
@@ -78,7 +84,7 @@
 </main>
 <script>
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
-const state = { findings: [], triage: {}, selected: null, severities: new Set(SEVERITIES) };
+const state = { findings: [], triage: {}, broken: [], raw: null, selected: null, severities: new Set(SEVERITIES) };
 
 const el = (tag, props = {}, ...children) => {
   const node = document.createElement(tag);
@@ -92,24 +98,35 @@ const el = (tag, props = {}, ...children) => {
 };
 
 const statusOf = f => (state.triage[f.id] || {}).status || 'open';
+const verdictOf = f => f.verdict || 'confirmed';
+const groupOf = f => ['artifact', 'not-reproduced'].includes(verdictOf(f)) ? 'rejected' : verdictOf(f);
 const text = v => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 
 async function load() {
   const response = await fetch('/api/findings');
-  const data = await response.json();
-  state.findings = data.findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || a.id.localeCompare(b.id));
+  const body = await response.text();
+  if (!response.ok || body === state.raw) return;
+  if (state.raw && document.activeElement && document.activeElement.matches('textarea')) return;
+  state.raw = body;
+  const data = JSON.parse(body);
+  state.findings = data.findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || String(a.id).localeCompare(String(b.id)));
   state.triage = data.triage;
-  const areas = [...new Set(state.findings.map(f => f.area).filter(Boolean))].sort();
+  state.broken = data.broken || [];
   const area = document.getElementById('area');
+  const chosen = area.value;
+  const areas = [...new Set(state.findings.map(f => f.area).filter(Boolean))].sort();
   area.replaceChildren(el('option', { value: '' }, 'All areas'), ...areas.map(a => el('option', { value: a }, a)));
+  area.value = areas.includes(chosen) ? chosen : '';
   render();
 }
 
 function visible() {
   const status = document.getElementById('status').value;
+  const verdict = document.getElementById('verdict').value;
   const area = document.getElementById('area').value;
   const query = document.getElementById('search').value.toLowerCase();
   return state.findings.filter(f =>
+    (verdict === 'all' || groupOf(f) === verdict) &&
     (status === 'all' || statusOf(f) === status) &&
     state.severities.has(f.severity) &&
     (!area || f.area === area) &&
@@ -117,9 +134,10 @@ function visible() {
 }
 
 function render() {
-  const counts = { open: 0, fix: 0, 'wont-fix': 0 };
-  state.findings.forEach(f => counts[statusOf(f)]++);
-  document.getElementById('counts').textContent = `${state.findings.length} findings · ${counts.open} open · ${counts.fix} to fix · ${counts['wont-fix']} won't fix`;
+  const counts = { open: 0, fix: 0, 'wont-fix': 0, confirmed: 0, known: 0, rejected: 0 };
+  state.findings.forEach(f => { counts[statusOf(f)]++; counts[groupOf(f)]++; });
+  const broken = state.broken.length ? ` · ${state.broken.length} unreadable file(s): ${state.broken.map(b => b.file.split('/').pop()).join(', ')}` : '';
+  document.getElementById('counts').textContent = `${counts.confirmed} confirmed · ${counts.known} known · ${counts.rejected} rejected — ${counts.open} open · ${counts.fix} to fix · ${counts['wont-fix']} won't fix${broken}`;
   const severities = document.getElementById('severities');
   severities.replaceChildren(...SEVERITIES.map(s => el('button', {
     class: 'chip', 'aria-pressed': String(state.severities.has(s)),
@@ -132,7 +150,7 @@ function render() {
     onclick: () => { state.selected = f.id; render(); },
   },
     el('span', { class: `sev ${f.severity}` }, f.severity),
-    el('div', {}, el('div', { class: 'title' }, f.title), el('div', { class: 'meta' }, `${f.area || ''} · ${(f.modes || []).slice(0, 3).join(', ')}`)),
+    el('div', {}, el('div', { class: 'title' }, f.title), el('div', { class: 'meta' }, [verdictOf(f) === 'confirmed' ? null : verdictOf(f), f.area, (f.modes || []).slice(0, 3).join(', ')].filter(Boolean).join(' · '))),
     el('span', { class: `pill ${statusOf(f)}` }, statusOf(f) === 'wont-fix' ? "won't fix" : statusOf(f) === 'fix' ? 'to fix' : 'open'),
   )) : [el('div', { class: 'empty' }, 'Nothing matches these filters.')]));
   detail();
@@ -158,10 +176,12 @@ function detail() {
     el('h2', {}, f.title),
     el('div', { class: 'sub' },
       el('span', { class: `sev ${f.severity}` }, f.severity),
+      el('span', { class: 'badge' }, `oracle: ${verdictOf(f)}${f.known_as ? ` (${f.known_as})` : ''}`),
       f.v1_bug ? el('span', { class: 'badge' }, 'V1 bug, V2 looks right') : null,
       el('span', {}, f.id),
       f.area ? el('span', {}, f.area) : null,
-      f.cluster ? el('span', {}, `cluster ${f.cluster}`) : null),
+      f.cluster ? el('span', {}, `cluster ${f.cluster}`) : null,
+      f.hunt ? el('span', {}, `hunt ${f.hunt}${f.found ? ` · ${f.found}` : ''}`) : null),
     section('Triage',
       note,
       el('div', { class: 'actions' },
@@ -182,7 +202,7 @@ function detail() {
   );
 }
 
-['status', 'area', 'search'].forEach(id => document.getElementById(id).addEventListener('input', render));
+['status', 'verdict', 'area', 'search'].forEach(id => document.getElementById(id).addEventListener('input', render));
 document.addEventListener('keydown', event => {
   if (event.target.matches('input, textarea, select')) return;
   const rows = visible();
@@ -191,6 +211,7 @@ document.addEventListener('keydown', event => {
   if (event.key === 'k' || event.key === 'ArrowUp') { state.selected = (rows[Math.max(at - 1, 0)] || {}).id; render(); }
 });
 load();
+setInterval(load, 10000);
 </script>
 </body>
 </html>

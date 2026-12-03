@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 pub struct Server {
     dir: PathBuf,
@@ -28,11 +28,11 @@ impl Server {
         Server { dir }
     }
 
-    pub fn run(&self, port: u16) -> Result<()> {
-        let listener = TcpListener::bind(("127.0.0.1", port))
-            .with_context(|| format!("binding 127.0.0.1:{port}"))?;
+    pub fn run(&self, host: &str, port: u16) -> Result<()> {
+        let listener = TcpListener::bind((host, port))
+            .with_context(|| format!("binding {host}:{port}"))?;
         eprintln!(
-            "zen-diff: serving {} on http://127.0.0.1:{port}",
+            "zen-diff: serving {} on http://{host}:{port}",
             self.dir.display()
         );
         for stream in listener.incoming() {
@@ -73,19 +73,42 @@ impl Server {
             Err(error) => return Err(error.into()),
         };
         paths.sort();
-        let findings = paths
-            .iter()
-            .map(|path| {
-                let text = std::fs::read_to_string(path)?;
-                serde_json::from_str::<Value>(&text)
-                    .with_context(|| format!("reading {}", path.display()))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut findings = Vec::new();
+        let mut broken = Vec::new();
+        for path in &paths {
+            match self.finding(path) {
+                Ok(finding) => findings.push(finding),
+                Err(error) => broken.push(json!({
+                    "file": path.display().to_string(),
+                    "error": format!("{error:#}"),
+                })),
+            }
+        }
         Ok(json!({
             "dir": self.dir.display().to_string(),
             "findings": findings,
+            "broken": broken,
             "triage": self.load()?,
         }))
+    }
+
+    fn finding(&self, path: &Path) -> Result<Value> {
+        let text = std::fs::read_to_string(path)?;
+        let mut finding: Value = serde_json::from_str(&text)?;
+        let Some(object) = finding.as_object_mut() else {
+            bail!("a finding must be a JSON object");
+        };
+        let file = object
+            .get("case_file")
+            .and_then(Value::as_str)
+            .filter(|file| Path::new(file).components().all(|part| matches!(part, Component::Normal(_))))
+            .map(|file| self.dir.join(file));
+        if let (None | Some(Value::Null), Some(file)) = (object.get("case"), file) {
+            if let Ok(text) = std::fs::read_to_string(file) {
+                object.insert("case".to_string(), Value::String(text));
+            }
+        }
+        Ok(finding)
     }
 
     fn load(&self) -> Result<Map<String, Value>> {

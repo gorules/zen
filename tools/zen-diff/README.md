@@ -17,7 +17,7 @@ The binary lands in `target/tool/zen-diff`.
 | `zen-diff paths <case>` | same run with the census on: typed, lane and hosted row counts per mode, census reasons, compile and plan verdicts |
 | `zen-diff shrink <case>` | cuts a diverging case down to the fewest rows that still give the same fingerprint, and prints the smaller case |
 | `zen-diff modes` | lists the mode families, layouts, encodings and sizes |
-| `zen-diff serve [dir] --port 4780` | serves the findings in `dir` (default `../zen-parity`) on localhost; each finding can be flagged for fixing or marked won't fix |
+| `zen-diff serve [dir] --host 127.0.0.1 --port 4780` | serves the findings in `dir` (default `../zen-parity`); each finding can be flagged for fixing or marked won't fix; `--host 0.0.0.0` opens it to the LAN |
 
 Common flags:
 
@@ -91,8 +91,33 @@ again after V2 runs: a change there is reported as `input-mutated`.
 
 `serve` reads a folder laid out as:
 
-- `findings/<id>.json`: one finding with `id`, `title`, `area`, `severity` (critical, high, medium, low),
+- `findings/<id>.json`: one finding with `id`, `title`, `area`, `verdict` (confirmed, known, artifact,
+  not-reproduced; missing means confirmed), `known_as`, `severity` (critical, high, medium, low),
   `severity_rationale`, `v1_bug`, `cluster`, `modes`, `input`, `v1`, `v2`, `repro`, `root_cause`, `reason`,
-  `case` (the shrunk case) and `case_file`
-- `cases/<id>.json`: the shrunk case, runnable with `zen-diff check`
+  `case_file` (relative to the folder), `hunt` and `found`; `case` is optional, the page inlines `case_file`
+- `cases/<id>.json`: the case, runnable with `zen-diff check`
+- `hunts/<run>.json`: the raw return value of a hunt run
 - `triage.json`: decisions by finding id, `{status: open | fix | wont-fix, note, updated}`, written by the page
+
+The page refreshes every 10 seconds, so findings show up while a hunt is still running. It filters by
+oracle verdict (confirmed by default; known and rejected candidates stay one click away), triage status,
+severity, area and text. Files it cannot parse are listed in the header instead of failing the page.
+
+## Hunting
+
+`hunt/workflow.js` is a Claude Code workflow: four hunters (graph-nodes, graph-structure, columns,
+policies) write small cases and run `zen-diff check`; each hunter's candidates go to an oracle that
+re-runs them, rules out harness artifacts, shrinks them, rates severity with the rubric in the script,
+and writes every verdict into the findings folder. `hunt/known/` holds K1-K4, the issues found before
+the first hunt.
+
+1. Build and pin a binary so rebuilds do not disturb a running hunt:
+   `cargo build -p zen-diff --profile tool && cp target/tool/zen-diff $HUNT/zen-diff`
+2. Seed the findings folder: `mkdir -p ../zen-parity && cp -Rn tools/zen-diff/hunt/known/. ../zen-parity/`
+3. Start the page: `$HUNT/zen-diff serve ../zen-parity` (add `--host 0.0.0.0` to open it from another machine)
+4. Ask Claude Code to run the workflow with `scriptPath: tools/zen-diff/hunt/workflow.js` and
+   `args: {hunt, bin, repo, out, run, date}`: `hunt` a scratch folder with one subfolder per area,
+   `bin` the pinned binary, `repo` this checkout, `out` the findings folder, `run` a label such as
+   `hunt-1`, `date` the day; all paths absolute
+5. Save the workflow's return value to `../zen-parity/hunts/<run>.json`, triage in the page, then fix
+   the findings flagged for fixing in later rounds

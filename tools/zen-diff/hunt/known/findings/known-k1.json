@@ -1,0 +1,33 @@
+{
+  "id": "known-k1",
+  "known_as": "K1",
+  "area": "graph-structure",
+  "cluster": "batch-traced-alias",
+  "title": "Batch with tracing applies an aliased write twice",
+  "severity": "critical",
+  "severity_rationale": "Wrong value on batch (exposed through evaluate_batch) when tracing is on; every row is affected.",
+  "modes": [
+    "batch.traced"
+  ],
+  "input": {
+    "item": {
+      "n": 1
+    }
+  },
+  "v1": {
+    "a.n": 2,
+    "b.n": 2
+  },
+  "v2": {
+    "a.n": 3,
+    "b.n": 3
+  },
+  "repro": "zen-diff check cases/known-k1.json --modes batch.traced --format text",
+  "root_cause": "a and b are both assigned from item, then b.n = item.n + 1; the traced batch path ends with n+2 on both. Only batch.traced, not batch or traced alone. Not investigated yet; start at the traced batch writer under core/engine/src/compiled/graph/.",
+  "verdict": "known",
+  "v1_bug": false,
+  "hunt": "seed",
+  "found": "2026-12-03",
+  "reason": "Found by zen-diff on the spec chapters before the first hunt; reproduced and trimmed by hand.",
+  "case_file": "cases/known-k1.json"
+}

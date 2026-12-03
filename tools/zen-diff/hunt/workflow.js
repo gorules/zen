@@ -7,13 +7,14 @@ export const meta = {
   ],
 }
 
-const { hunt, bin, repo } = args
+const { hunt, bin, repo, out, run, date } = args
 
 const KNOWN = `Already known (do NOT report again; the oracle will discard them):
 K1. graph batch.traced applies an aliased write twice (expression node writes a.x and b.x where a and b both = item): n+2 instead of n+1. Only batch with tracing on.
 K2. policy columns (typed and lane), structs layout: per-member computed values and resolved references are written into the caller's input columns (fingerprint input-mutated). Cause: Values::Any nested in Values::Struct handed out Rc-shared.
 K3. graph columns return object keys in sorted order instead of column order (fingerprint kind "order", e.g. Object.keys in a function node).
-K4. graph columns, structs layout: one input object reached through two keys is one JS object in V1 but two copies in V2 (spec "question:" case).
+K4. graph columns, structs layout: one input object reached through two keys is one JS object in V1 but two copies in V2 (spec 42-functions-data "data: one input object reached through two keys is one JS object").
+K1-K4 are already in the findings folder as known-k1..known-k4.
 Also ignore anything a spec suite documents under \`engines: {modes, intended, why}\` (zen-diff reports those as "documented").`
 
 const TOOL = `Tool: ${bin} (prebuilt; do not rebuild). Repo (read-only for you): ${repo}.
@@ -21,6 +22,7 @@ Read ${repo}/tools/zen-diff/README.md first: commands (check, shrink, paths, mod
 Case shorthand for graphs and policies is in ${repo}/core/engine/tests/spec/README.md; hundreds of worked examples live in ${repo}/core/engine/tests/spec/graph/*.json5 and ${repo}/core/engine/tests/spec/policy/*.json5. A case can also be raw JDM / policy JSON under {raw: ...}. Real-world graphs: ${repo}/benchmark/fixtures.
 How it judges: V1 (interpreted walker for graphs, workspace driver for policies) is the reference. Every V2 path is compared against V1 on the same input. Columns modes rebuild each row from columns and run V1 on that rebuilt row, comparing leniently (null == missing). Exit 0 match/documented, 1 diverge, 2 invalid/gated, 3 timeout.
 Useful: \`check case.json5 --format text\`, \`--modes columns.typed,batch\` (prefix filter), \`--sizes 1,1025,4097\`, \`--depth full\` (adds arrow/native encodings and 1025/4097 rows; slow, use with --modes), \`paths case.json5\` (which tier ran: typed/laned/hosted and census reasons; use it to make sure your case actually reaches the tier you are targeting), \`shrink case.json5 --out min.json\`.
+Shrinker caveat: shrink output has object keys sorted, so hand-trim key-order (kind "order") repros instead.
 Rules: never edit files under ${repo}, no git commands, no cargo. Run only the binary above, one process at a time. Write case files only under your own folder. Keep cases small (a few nodes/blocks, 3-20 rows) so one check takes well under a few seconds.`
 
 const AREAS = [
@@ -147,6 +149,14 @@ For each candidate:
 4. Shrink it (${bin} shrink case --out ${hunt}/${area.key}/verified/<id>.json), then hand-trim further if possible, and re-check the trimmed file still diverges.
 5. Rate severity with the rubric. Look at the engine source under ${repo}/core (read-only) for a root-cause guess when it is quick to find; leave root_cause empty otherwise.
 6. Give a cluster key so candidates with one root cause can be merged.
+7. Write the result into the findings folder (below) as soon as each verdict is settled, one candidate at a time.
+
+Findings folder: ${out}. The triage web app (zen-diff serve) reads it live and the user marks each finding "fix" or "won't fix" there, so every candidate must land in it, whatever the verdict (confirmed, known, artifact, not-reproduced). For each candidate:
+- ${out}/cases/${area.key}-<id>.json: the shrunk case (for not-reproduced or artifact, the hunter's case), copied unchanged.
+- ${out}/findings/${area.key}-<id>.json: one JSON object holding every field of your verdict, with id "${area.key}-<id>", area "${area.key}", case_file "cases/${area.key}-<id>.json" (relative to ${out}), hunt "${run}", found "${date}", and a repro command that points at ${out}/cases/${area.key}-<id>.json. Produce it with a JSON serializer (python3 json.dump), never by hand; write to a .tmp name, then mv it into place so the web app never sees half a file.
+Do not touch triage.json, known-*.json or files of other areas. The case_file in your returned verdict is the ${out}/cases/ path.
+
+Shrinker caveat: zen-diff shrink writes JSON with object keys sorted, which destroys key-order repros (kind "order"). For those, hand-trim the case and keep the original key order.
 
 ${SEVERITY}
 

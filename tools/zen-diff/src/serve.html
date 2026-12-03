@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zen-diff findings</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dd;
+    --accent: #2f5fd0; --critical: #b42318; --high: #c4520c; --medium: #a37f00; --low: #5f6b7a;
+    --fix: #2f5fd0; --wont: #6b6b66; --open: #1f7a4d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9a9991; --line: #33332f;
+      --accent: #7ea2ff; --critical: #ff7a6b; --high: #ff9d5c; --medium: #e6c14a; --low: #9aa6b5;
+      --fix: #7ea2ff; --wont: #9a9991; --open: #5fcf98;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; }
+  header .counts { color: var(--muted); font-size: 13px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 20px; border-bottom: 1px solid var(--line); }
+  .bar select, .bar input { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); }
+  .bar input { min-width: 220px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; cursor: pointer; background: var(--panel); color: var(--ink); font: inherit; font-size: 13px; }
+  .chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  main { display: grid; grid-template-columns: minmax(320px, 40%) 1fr; height: calc(100vh - 100px); }
+  #list { overflow: auto; border-right: 1px solid var(--line); }
+  .row { padding: 10px 20px; border-bottom: 1px solid var(--line); cursor: pointer; display: grid; grid-template-columns: 74px 1fr auto; gap: 10px; align-items: start; }
+  .row:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  .row.active { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .row .title { font-weight: 500; }
+  .row .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .sev { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .sev.critical { color: var(--critical); } .sev.high { color: var(--high); } .sev.medium { color: var(--medium); } .sev.low { color: var(--low); }
+  .pill { font-size: 11px; border-radius: 999px; padding: 1px 8px; border: 1px solid currentColor; white-space: nowrap; }
+  .pill.open { color: var(--open); } .pill.fix { color: var(--fix); } .pill.wont-fix { color: var(--wont); }
+  #detail { overflow: auto; padding: 18px 24px 40px; }
+  #detail h2 { font-size: 18px; margin: 0 0 6px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 14px; display: flex; flex-wrap: wrap; gap: 10px; }
+  .section { margin-top: 18px; }
+  .section h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 6px; }
+  pre { margin: 0; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: auto; font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .actions button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
+  .actions button.primary { border-color: var(--fix); color: var(--fix); }
+  .actions button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  textarea { width: 100%; min-height: 60px; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+  .empty { color: var(--muted); padding: 40px 20px; }
+  .saved { color: var(--muted); font-size: 12px; }
+  details summary { cursor: pointer; color: var(--muted); }
+  .badge { font-size: 11px; border-radius: 4px; padding: 1px 6px; background: color-mix(in srgb, var(--medium) 18%, transparent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>zen-diff findings</h1>
+  <span class="counts" id="counts"></span>
+</header>
+<div class="bar">
+  <select id="status">
+    <option value="open">Open</option>
+    <option value="fix">To fix</option>
+    <option value="wont-fix">Won't fix</option>
+    <option value="all">All</option>
+  </select>
+  <span id="severities"></span>
+  <select id="area"><option value="">All areas</option></select>
+  <input id="search" type="search" placeholder="Search title, modes, cluster">
+</div>
+<main>
+  <div id="list"></div>
+  <div id="detail"><div class="empty">Select a finding.</div></div>
+</main>
+<script>
+const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+const state = { findings: [], triage: {}, selected: null, severities: new Set(SEVERITIES) };
+
+const el = (tag, props = {}, ...children) => {
+  const node = document.createElement(tag);
+  Object.entries(props).forEach(([key, value]) => {
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  });
+  children.flat().filter(c => c !== null && c !== undefined).forEach(c => node.append(c instanceof Node ? c : document.createTextNode(String(c))));
+  return node;
+};
+
+const statusOf = f => (state.triage[f.id] || {}).status || 'open';
+const text = v => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
+
+async function load() {
+  const response = await fetch('/api/findings');
+  const data = await response.json();
+  state.findings = data.findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || a.id.localeCompare(b.id));
+  state.triage = data.triage;
+  const areas = [...new Set(state.findings.map(f => f.area).filter(Boolean))].sort();
+  const area = document.getElementById('area');
+  area.replaceChildren(el('option', { value: '' }, 'All areas'), ...areas.map(a => el('option', { value: a }, a)));
+  render();
+}
+
+function visible() {
+  const status = document.getElementById('status').value;
+  const area = document.getElementById('area').value;
+  const query = document.getElementById('search').value.toLowerCase();
+  return state.findings.filter(f =>
+    (status === 'all' || statusOf(f) === status) &&
+    state.severities.has(f.severity) &&
+    (!area || f.area === area) &&
+    (!query || [f.title, f.id, f.cluster, (f.modes || []).join(' ')].join(' ').toLowerCase().includes(query)));
+}
+
+function render() {
+  const counts = { open: 0, fix: 0, 'wont-fix': 0 };
+  state.findings.forEach(f => counts[statusOf(f)]++);
+  document.getElementById('counts').textContent = `${state.findings.length} findings · ${counts.open} open · ${counts.fix} to fix · ${counts['wont-fix']} won't fix`;
+  const severities = document.getElementById('severities');
+  severities.replaceChildren(...SEVERITIES.map(s => el('button', {
+    class: 'chip', 'aria-pressed': String(state.severities.has(s)),
+    onclick: () => { state.severities.has(s) ? state.severities.delete(s) : state.severities.add(s); render(); },
+  }, `${s} ${state.findings.filter(f => f.severity === s).length}`)));
+  const rows = visible();
+  const list = document.getElementById('list');
+  list.replaceChildren(...(rows.length ? rows.map(f => el('div', {
+    class: 'row' + (f.id === state.selected ? ' active' : ''),
+    onclick: () => { state.selected = f.id; render(); },
+  },
+    el('span', { class: `sev ${f.severity}` }, f.severity),
+    el('div', {}, el('div', { class: 'title' }, f.title), el('div', { class: 'meta' }, `${f.area || ''} · ${(f.modes || []).slice(0, 3).join(', ')}`)),
+    el('span', { class: `pill ${statusOf(f)}` }, statusOf(f) === 'wont-fix' ? "won't fix" : statusOf(f) === 'fix' ? 'to fix' : 'open'),
+  )) : [el('div', { class: 'empty' }, 'Nothing matches these filters.')]));
+  detail();
+}
+
+function detail() {
+  const panel = document.getElementById('detail');
+  const f = state.findings.find(x => x.id === state.selected);
+  if (!f) { panel.replaceChildren(el('div', { class: 'empty' }, 'Select a finding.')); return; }
+  const triage = state.triage[f.id] || {};
+  const note = el('textarea', { placeholder: 'Note (why won\'t fix, who picks it up, …)' });
+  note.value = triage.note || '';
+  const saved = el('span', { class: 'saved' }, triage.updated ? `updated ${triage.updated.slice(0, 16).replace('T', ' ')}` : '');
+  const decide = status => async () => {
+    const response = await fetch('/api/triage', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: f.id, status, note: note.value }) });
+    if (!response.ok) { saved.textContent = await response.text(); return; }
+    state.triage = await response.json();
+    render();
+  };
+  const current = statusOf(f);
+  const section = (title, ...body) => el('div', { class: 'section' }, el('h3', {}, title), ...body);
+  panel.replaceChildren(
+    el('h2', {}, f.title),
+    el('div', { class: 'sub' },
+      el('span', { class: `sev ${f.severity}` }, f.severity),
+      f.v1_bug ? el('span', { class: 'badge' }, 'V1 bug, V2 looks right') : null,
+      el('span', {}, f.id),
+      f.area ? el('span', {}, f.area) : null,
+      f.cluster ? el('span', {}, `cluster ${f.cluster}`) : null),
+    section('Triage',
+      note,
+      el('div', { class: 'actions' },
+        el('button', { class: 'primary', 'aria-pressed': String(current === 'fix'), onclick: decide('fix') }, 'Flag for fixing'),
+        el('button', { 'aria-pressed': String(current === 'wont-fix'), onclick: decide('wont-fix') }, "Won't fix"),
+        el('button', { 'aria-pressed': String(current === 'open'), onclick: decide('open') }, 'Reopen'),
+        saved)),
+    section('Severity', el('div', {}, f.severity_rationale || '')),
+    section('Modes', el('div', {}, (f.modes || []).join(', '))),
+    section('Input', el('pre', {}, text(f.input))),
+    el('div', { class: 'section pair' },
+      el('div', {}, el('h3', {}, 'V1 (reference)'), el('pre', {}, text(f.v1))),
+      el('div', {}, el('h3', {}, 'V2'), el('pre', {}, text(f.v2)))),
+    section('Reproduce', el('pre', {}, f.repro || '')),
+    f.root_cause ? section('Root cause guess', el('div', {}, f.root_cause)) : null,
+    f.reason ? section('Oracle notes', el('div', {}, f.reason)) : null,
+    f.case ? section('Case', el('details', {}, el('summary', {}, f.case_file || 'case'), el('pre', {}, text(f.case)))) : null,
+  );
+}
+
+['status', 'area', 'search'].forEach(id => document.getElementById(id).addEventListener('input', render));
+document.addEventListener('keydown', event => {
+  if (event.target.matches('input, textarea, select')) return;
+  const rows = visible();
+  const at = rows.findIndex(f => f.id === state.selected);
+  if (event.key === 'j' || event.key === 'ArrowDown') { state.selected = (rows[Math.min(at + 1, rows.length - 1)] || {}).id; render(); }
+  if (event.key === 'k' || event.key === 'ArrowUp') { state.selected = (rows[Math.max(at - 1, 0)] || {}).id; render(); }
+});
+load();
+</script>
+</body>
+</html>

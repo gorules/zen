@@ -449,13 +449,16 @@ impl<'a> Sheet<'a> {
                 .filter(|(_, entry)| !entry.dead)
                 .map(|(index, entry)| {
                     if let Some(entity) = self.active(index) {
-                        return (entry.path.clone(), OutputColumn(entity.records(self.rows)));
+                        return (
+                            entry.path.clone(),
+                            OutputColumn::exact(entity.records(self.rows)),
+                        );
                     }
                     let leaf = match &entry.present {
                         Some(present) => Leaf::masked(entry.leaf.clone(), present),
                         None => entry.leaf.clone(),
                     };
-                    (entry.path.clone(), OutputColumn(leaf))
+                    (entry.path.clone(), OutputColumn::exact(leaf))
                 })
                 .collect(),
             true => {

@@ -48,6 +48,7 @@ pub(crate) struct Shredder {
     rows: usize,
     nodes: Vec<Trie>,
     columns: Vec<(Arc<str>, Vec<Variable>, Vec<u64>)>,
+    whole: Vec<Arc<str>>,
 }
 
 pub(crate) struct Listing<'a> {
@@ -55,6 +56,28 @@ pub(crate) struct Listing<'a> {
     pub hosted: Option<Rc<[u64]>>,
     pub fields: Vec<(Arc<str>, Leaf<'a>)>,
     pub dated: Vec<(Arc<str>, Leaf<'a>)>,
+}
+
+pub(crate) struct Shelved {
+    rows: usize,
+    fields: Vec<(Arc<str>, Leaf<'static>)>,
+}
+
+impl Shelved {
+    pub(crate) fn whole(values: &[Variable]) -> Self {
+        Self {
+            rows: values.len(),
+            fields: vec![(Arc::from(""), Leaf::Any(values.iter().cloned().collect()))],
+        }
+    }
+
+    pub(crate) fn columns(&self) -> zen_expression::lane::Columns<'_> {
+        let mut columns = zen_expression::lane::Columns::new(self.rows);
+        for (path, leaf) in &self.fields {
+            columns = columns.column(path, leaf.column());
+        }
+        columns
+    }
 }
 
 pub(crate) struct Shred {
@@ -73,6 +96,7 @@ impl Shredder {
                 column: None,
             }],
             columns: Vec::new(),
+            whole: Vec::new(),
         }
     }
 
@@ -155,12 +179,186 @@ impl Shredder {
             .collect()
     }
 
+    pub(crate) fn rows(inputs: &[Variable]) -> Shelved {
+        let rows = inputs.len();
+        let mut shredder = Self::new(rows);
+        for (row, input) in inputs.iter().enumerate() {
+            shredder.kept(input, 0, row);
+        }
+        let clashing: Vec<Arc<str>> = shredder
+            .nodes
+            .iter()
+            .filter(|node| node.column.is_some() && !node.children.is_empty())
+            .map(|node| node.path.clone())
+            .collect();
+        if !clashing.is_empty() {
+            shredder = Self::new(rows);
+            shredder.whole = clashing;
+            for (row, input) in inputs.iter().enumerate() {
+                shredder.kept(input, 0, row);
+            }
+        }
+        let fields = shredder
+            .columns
+            .into_iter()
+            .map(|(path, values, present)| {
+                let vacant = values
+                    .iter()
+                    .enumerate()
+                    .any(|(row, value)| Bits::get(&present, row) && Self::vacant(value));
+                let leaf = match vacant {
+                    true => Leaf::masked(Leaf::Any(values.into()), &present.into()),
+                    false => {
+                        let mut field = FieldBuilder::new(path.clone(), 0, false);
+                        for (row, value) in values.iter().enumerate() {
+                            match Bits::get(&present, row) {
+                                true => field.push(value, rows),
+                                false => field.missing(),
+                            }
+                        }
+                        Leaf::typed(field.array().1)
+                    }
+                };
+                (path, leaf)
+            })
+            .collect();
+        Shelved { rows, fields }
+    }
+
+    pub(crate) fn single(input: &Variable, seen: &[Arc<str>]) -> (Shelved, Vec<Arc<str>>) {
+        let mut found: Vec<Option<Variable>> = vec![None; seen.len()];
+        let mut added: Vec<(Arc<str>, Variable)> = Vec::new();
+        let mut index: Option<ahash::HashMap<&str, usize>> = None;
+        let mut cursor = 0;
+        let mut path = String::new();
+        Self::flat(
+            input,
+            &mut path,
+            true,
+            &mut |path: &str, value: Variable| {
+                let at = match seen.get(cursor).is_some_and(|known| known.as_ref() == path) {
+                    true => Some(cursor),
+                    false => index
+                        .get_or_insert_with(|| {
+                            seen.iter()
+                                .enumerate()
+                                .map(|(at, known)| (known.as_ref(), at))
+                                .collect()
+                        })
+                        .get(path)
+                        .copied(),
+                };
+                match at {
+                    Some(at) => {
+                        found[at] = Some(value);
+                        cursor = at + 1;
+                    }
+                    None => added.push((Arc::from(path), value)),
+                }
+            },
+        );
+        let present: Rc<[u64]> = Rc::from([1u64]);
+        let absent: Rc<[u64]> = Rc::from([0u64]);
+        let clashes = |known: &str| added.iter().any(|(path, _)| Self::overlap(known, path));
+        let mut fields = Vec::with_capacity(seen.len() + added.len());
+        let mut vacant: Option<Leaf<'static>> = None;
+        for (known, value) in seen.iter().zip(found) {
+            let leaf = match value {
+                Some(value) => Leaf::masked(Leaf::Any(Rc::from([value])), &present),
+                None if !added.is_empty() && clashes(known) => continue,
+                None => vacant
+                    .get_or_insert_with(|| {
+                        Leaf::masked(Leaf::Any(Rc::from([Variable::Null])), &absent)
+                    })
+                    .clone(),
+            };
+            fields.push((known.clone(), leaf));
+        }
+        let mut fresh = Vec::with_capacity(added.len());
+        for (path, value) in added {
+            if !path.is_empty() && !seen.iter().any(|known| Self::overlap(known, &path)) {
+                fresh.push(path.clone());
+            }
+            fields.push((path, Leaf::masked(Leaf::Any(Rc::from([value])), &present)));
+        }
+        (Shelved { rows: 1, fields }, fresh)
+    }
+
+    fn overlap(a: &str, b: &str) -> bool {
+        if a.is_empty() || b.is_empty() {
+            return true;
+        }
+        let (short, long) = match a.len() < b.len() {
+            true => (a, b),
+            false => (b, a),
+        };
+        long.len() > short.len() && long.starts_with(short) && long.as_bytes()[short.len()] == b'.'
+    }
+
+    fn flat(value: &Variable, path: &mut String, root: bool, out: &mut impl FnMut(&str, Variable)) {
+        match value {
+            Variable::Object(map) => {
+                let map = map.borrow();
+                if (map.is_empty() && !root)
+                    || map
+                        .iter()
+                        .any(|(key, _)| key.is_empty() || key.contains('.'))
+                {
+                    out(path, value.clone());
+                    return;
+                }
+                let base = path.len();
+                for (key, child) in map.iter() {
+                    if base > 0 {
+                        path.push('.');
+                    }
+                    path.push_str(key);
+                    Self::flat(child, path, false, out);
+                    path.truncate(base);
+                }
+            }
+            Variable::Null if root => {}
+            other => out(path, other.clone()),
+        }
+    }
+
+    fn vacant(value: &Variable) -> bool {
+        match value {
+            Variable::Null => true,
+            Variable::Object(map) => map.borrow().is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn kept(&mut self, value: &Variable, node: usize, row: usize) {
+        match value {
+            Variable::Object(map) => {
+                let map = map.borrow();
+                if (map.is_empty() && node != 0)
+                    || map
+                        .iter()
+                        .any(|(key, _)| key.is_empty() || key.contains('.'))
+                    || (!self.whole.is_empty() && self.whole.contains(&self.nodes[node].path))
+                {
+                    self.put(node, row, value.clone());
+                    return;
+                }
+                for (key, child) in map.iter() {
+                    let at = self.child(node, key);
+                    self.kept(child, at, row);
+                }
+            }
+            Variable::Null if node == 0 => {}
+            other => self.put(node, row, other.clone()),
+        }
+    }
+
     pub(crate) fn output<'a>(self) -> Outputs<'a> {
         self.finish()
             .into_iter()
             .map(|(path, leaf, present)| match present {
-                Some(present) => (path, OutputColumn(Leaf::masked(leaf, &present))),
-                None => (path, OutputColumn(leaf)),
+                Some(present) => (path, OutputColumn::new(Leaf::masked(leaf, &present))),
+                None => (path, OutputColumn::new(leaf)),
             })
             .collect()
     }
@@ -175,13 +373,43 @@ impl Shredder {
             .enumerate()
             .map(|(row, result)| match result {
                 Ok(value) => {
-                    shredder.visit(output(&value), 0, row);
+                    shredder.kept(output(&value), 0, row);
                     None
                 }
                 Err(error) => Some(error),
             })
             .collect();
-        (shredder.output(), errors)
+        (shredder.exact(), errors)
+    }
+
+    pub(crate) fn exact_leaves<'a>(self) -> Vec<Shredded<'a>> {
+        let rows = self.rows;
+        self.columns
+            .into_iter()
+            .map(|(path, values, present)| {
+                let mut field = FieldBuilder::new(path.clone(), 0, false);
+                for (row, value) in values.iter().enumerate() {
+                    match Bits::get(&present, row) && !matches!(value, Variable::Null) {
+                        true => field.push(value, rows),
+                        false => field.missing(),
+                    }
+                }
+                (path, Leaf::typed(field.array().1), Some(present.into()))
+            })
+            .collect()
+    }
+
+    fn exact<'a>(self) -> Outputs<'a> {
+        self.exact_leaves()
+            .into_iter()
+            .map(|(path, leaf, present)| {
+                let leaf = match present {
+                    Some(present) => Leaf::masked(leaf, &present),
+                    None => leaf,
+                };
+                (path, OutputColumn::exact(leaf))
+            })
+            .collect()
     }
 }
 
@@ -2194,5 +2422,67 @@ mod tests {
             assert_eq!(render(Shred::of(&column, count)), expected, "round {round}");
         }
         assert!(uniform > 1000 && coded > 1000, "{uniform} {coded}");
+    }
+
+    fn paths(shelved: &Shelved) -> Vec<&str> {
+        shelved
+            .fields
+            .iter()
+            .map(|(path, _)| path.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn batch_rows_keep_a_clashing_path_whole() {
+        let rows: Vec<Variable> = [
+            json!({"a": {"b": "x"}, "z": 1}),
+            json!({"a": {"b": {"c": 1}}}),
+            json!({"a": {"d": 2}}),
+        ]
+        .into_iter()
+        .map(Variable::from)
+        .collect();
+        let shelved = Shredder::rows(&rows);
+        assert_eq!(paths(&shelved), ["a.b", "z", "a.d"]);
+        let whole = &shelved.fields[0].1;
+        assert_eq!(whole.get(0).to_value(), json!("x"));
+        assert_eq!(whole.get(1).to_value(), json!({"c": 1}));
+        assert_eq!(whole.get(2), Variable::Null);
+    }
+
+    #[test]
+    fn single_rows_drop_absent_paths_that_clash() {
+        let first = Variable::from(json!({"a": {"b": {"c": 1}}, "z": 1}));
+        let (_, seen) = Shredder::single(&first, &[]);
+        assert_eq!(
+            seen.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+            ["a.b.c", "z"]
+        );
+        let odd = Variable::from(json!({"a": {"b": "x"}}));
+        let (shelved, fresh) = Shredder::single(&odd, &seen);
+        assert_eq!(paths(&shelved), ["z", "a.b"]);
+        assert!(fresh.is_empty());
+        let (shelved, fresh) = Shredder::single(&first, &seen);
+        assert_eq!(paths(&shelved), ["a.b.c", "z"]);
+        assert!(fresh.is_empty());
+        let dotted = Variable::from(json!({"a.b": 1}));
+        let (shelved, fresh) = Shredder::single(&dotted, &seen);
+        assert_eq!(paths(&shelved), [""]);
+        assert!(fresh.is_empty());
+        let (_, fresh) = Shredder::single(&Variable::from(json!(5)), &[]);
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn batch_rows_keep_the_root_whole_when_one_row_needs_it() {
+        let rows: Vec<Variable> = [json!({"a.b": 1}), json!({"x": 1}), json!(5)]
+            .into_iter()
+            .map(Variable::from)
+            .collect();
+        let shelved = Shredder::rows(&rows);
+        assert_eq!(paths(&shelved), [""]);
+        let root = &shelved.fields[0].1;
+        assert_eq!(root.get(1).to_value(), json!({"x": 1}));
+        assert_eq!(root.get(2).to_value(), json!(5));
     }
 }

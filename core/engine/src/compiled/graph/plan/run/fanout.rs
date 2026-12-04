@@ -184,11 +184,25 @@ impl<'a> Run<'_, 'a> {
         }
         for (key, members) in keys.chunks_exact(words).zip(sets) {
             let child = seg.child(self.graph, self.layout, key);
-            let Ok(child) = child.as_ref().as_ref() else {
-                for &row in &members {
-                    self.store.errors.defer(row);
+            let child = match child.as_ref() {
+                Ok(child) => child,
+                Err(refusal) => {
+                    let error = Rc::new(
+                        crate::compiled::host::NodeError::new(
+                            std::sync::Arc::from(""),
+                            refusal.to_string(),
+                        )
+                        .failure(),
+                    );
+                    let rows: Vec<usize> = match members.is_empty() {
+                        true => positions.map_or_else(|| (0..rows).collect(), |p| p.to_vec()),
+                        false => members,
+                    };
+                    for row in rows {
+                        self.store.errors.share(row, &error);
+                    }
+                    continue;
                 }
-                continue;
             };
             let members: Option<Rc<[usize]>> = match (members.is_empty(), members.len() == rows) {
                 (true, _) => positions.cloned(),

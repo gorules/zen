@@ -118,8 +118,8 @@
     edges: ["input -> writer -> output", "input -> reader -> output"],
   },
   cases: [
-    {input: {inp: {v: 1}}, output: {copy: {v: 1, extra: 1}, seen: {v: 1}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["columnar"], intended: true, why: "walker and compiled row path alias the request; columnar gives the intended result"}},
-    {input: {inp: {v: "x"}}, output: {copy: {v: "x", extra: 1}, seen: {v: "x"}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["columnar"], intended: true, why: "walker and compiled row path alias the request; columnar gives the intended result"}},
+    {input: {inp: {v: 1}}, output: {copy: {v: 1, extra: 1}, seen: {v: 1}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
+    {input: {inp: {v: "x"}}, output: {copy: {v: "x", extra: 1}, seen: {v: "x"}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
   ],
 }
 

@@ -28,11 +28,6 @@ pub(super) enum Body {
     Table(Box<Table>),
 }
 
-pub(super) enum Hit {
-    Uniform(bool),
-    Rows(Vec<u64>),
-}
-
 pub(super) struct Transform {
     pub(super) input_field: Option<(LaneProgram, Arc<str>)>,
     pub(super) base: Option<Arc<str>>,
@@ -65,19 +60,14 @@ pub(super) struct Step {
     pub(super) node: Arc<DecisionNode>,
     pub(super) kind: Kind,
     pub(super) nodes: bool,
-    pub(super) statics: Option<Vec<StaticRead>>,
+    pub(super) statics: bool,
     pub(super) root: bool,
     pub(super) schema: bool,
     pub(super) sites: Vec<Option<Arc<str>>>,
     pub(super) dynamic: bool,
     eager: bool,
     programs: OnceLock<Arc<Programs>>,
-}
-
-pub(super) struct StaticRead {
-    pub(super) key: Arc<str>,
-    pub(super) name: Arc<str>,
-    pub(super) path: Arc<str>,
+    pub(super) item_keys: OnceLock<Option<Arc<[Arc<str>]>>>,
 }
 
 impl Step {
@@ -93,19 +83,6 @@ impl Step {
             Kind::Switch { conditions, .. } => conditions.iter().any(|(_, condition)| {
                 matches!(condition, Condition::Program(program) if program.program().draws)
             }),
-            _ => false,
-        }
-    }
-
-    pub(super) fn column_path(&self, rows: usize) -> bool {
-        match &self.kind {
-            Kind::Node { body, transform } => {
-                (transform.input_field.is_none() || transform.base.is_some())
-                    && !transform.looped
-                    && rows > 1
-                    && !(transform.output_path.is_some()
-                        && matches!(body, Body::Expression { keys, .. } if keys.is_empty()))
-            }
             _ => false,
         }
     }
@@ -224,6 +201,7 @@ impl CompiledGraph {
             plan: OnceLock::new(),
             template: OnceLock::new(),
             census: crate::compiled::census::Census::id(),
+            seen: Default::default(),
         })
     }
 
@@ -532,13 +510,14 @@ impl CompiledGraph {
             node: node.clone(),
             eager,
             programs: OnceLock::new(),
+            item_keys: OnceLock::new(),
             statics: match &kind {
-                Kind::Host(_) => None,
+                Kind::Host(_) => false,
                 Kind::Node {
                     body: Body::Table(_),
                     ..
-                } => None,
-                _ if sources.iter().any(|s| SourceInfo::reads_root(s)) => None,
+                } => false,
+                _ if sources.iter().any(|s| SourceInfo::reads_root(s)) => false,
                 _ => Self::statics(&sites),
             },
             nodes: matches!(kind, Kind::Host(_))
@@ -599,27 +578,9 @@ impl CompiledGraph {
         }
     }
 
-    fn statics(sites: &[Option<Arc<str>>]) -> Option<Vec<StaticRead>> {
-        if sites.iter().any(Option::is_none) {
-            return None;
-        }
-        let mut out: Vec<StaticRead> = Vec::new();
-        for key in sites.iter().flatten() {
-            if key.as_ref() == "$nodes" {
-                return None;
-            }
-            let Some(rest) = key.strip_prefix("$nodes.") else {
-                continue;
-            };
-            let (name, path) = rest.split_once('.').unwrap_or((rest, ""));
-            if !out.iter().any(|read| read.key == *key) {
-                out.push(StaticRead {
-                    key: key.clone(),
-                    name: Arc::from(name),
-                    path: Arc::from(path),
-                });
-            }
-        }
-        Some(out)
+    fn statics(sites: &[Option<Arc<str>>]) -> bool {
+        sites
+            .iter()
+            .all(|key| key.as_deref().is_some_and(|key| key != "$nodes"))
     }
 }

@@ -42,6 +42,10 @@ pub fn set_typed(on: bool) {
     crate::compiled::switches::SWITCHES.set_typed(on);
 }
 
+pub fn plans() -> usize {
+    crate::compiled::switches::SWITCHES.plans()
+}
+
 pub fn compilations() -> usize {
     crate::compiled::switches::SWITCHES.compilations()
 }

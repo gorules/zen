@@ -347,16 +347,13 @@ impl<'a> Data<'a> {
         }
     }
 
+    pub fn seed(&self, values: Col) {
+        let _ = self.whole.set(values);
+    }
+
     pub fn copied(&self) -> Data<'a> {
         Data {
             whole: self.whole.clone(),
-            origin: self.origin.clone(),
-            ..Data::with_shape(self.rows.clone(), self.shape.clone())
-        }
-    }
-
-    pub fn detached(&self) -> Data<'a> {
-        Data {
             origin: self.origin.clone(),
             ..Data::with_shape(self.rows.clone(), self.shape.clone())
         }

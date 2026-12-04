@@ -237,9 +237,11 @@ impl DecisionEngine {
                         .map(DecisionGraphResponse::from)
                         .map_err(|e| Box::new(EvaluationError::Policy(e.into()))),
                     CompiledEntry::Graph(graph) => {
-                        self.decision_from_graph(graph)
-                            .evaluate_with_opts(context, options)
-                            .await
+                        Box::pin(
+                            self.decision_from_graph(graph)
+                                .evaluate_with_opts(context, options),
+                        )
+                        .await
                     }
                 };
             }
@@ -248,16 +250,16 @@ impl DecisionEngine {
         match content.as_ref() {
             DecisionContent::Graph(_) => {
                 let decision = self.decision_from_graph_arc(content);
-                decision.evaluate_with_opts(context, options).await
+                Box::pin(decision.evaluate_with_opts(context, options)).await
             }
             DecisionContent::Policy(_) => {
-                crate::policy::runtime::evaluate_policy(
+                Box::pin(crate::policy::runtime::evaluate_policy(
                     &self.loader,
                     key_str,
                     content,
                     context,
                     options,
-                )
+                ))
                 .await
             }
         }

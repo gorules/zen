@@ -322,6 +322,13 @@ fn alone(d: &Decision, x: usize, seed: u64) -> (Value, Value) {
     (result, serde_json::to_value(r.trace.unwrap()).unwrap())
 }
 
+fn runs_of(trace: TraceFormat) -> usize {
+    match trace {
+        TraceFormat::Off => 1,
+        _ => ROWS,
+    }
+}
+
 fn rows_match_alone(name: &str, d: &Decision, base: u64) -> Vec<Value> {
     let inputs: Vec<Variable> = (0..ROWS).map(row).collect();
     let singles: Vec<(Value, Value)> = (0..ROWS).map(|x| alone(d, x, row_seed(base, x))).collect();
@@ -330,8 +337,8 @@ fn rows_match_alone(name: &str, d: &Decision, base: u64) -> Vec<Value> {
         let batch = block(d.evaluate_batch(&inputs, options(trace, base)));
         assert_eq!(
             zen_engine::trace::testing::graph_runs() - runs,
-            1,
-            "{name}: one run per batch"
+            runs_of(trace),
+            "{name}: runs per batch"
         );
         for (x, result) in batch.into_iter().enumerate() {
             let result = result.unwrap();
@@ -371,8 +378,8 @@ fn columns_match_alone(name: &str, d: &Decision, base: u64, json: impl Fn(usize)
         let output = block(d.evaluate_columns(&columns, options(trace, base)));
         assert_eq!(
             zen_engine::trace::testing::graph_runs() - runs,
-            1,
-            "{name}: one columnar run"
+            runs_of(trace),
+            "{name}: columnar runs"
         );
         for (x, row) in rows.iter().enumerate() {
             let input = Variable::from(row.clone());

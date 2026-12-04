@@ -2,6 +2,7 @@ use super::store::Entries;
 use super::Run;
 use crate::compiled::bound::{Bound, Outs};
 use crate::compiled::core::exec::Dedup;
+use crate::compiled::graph::plan::typed::Deferred;
 use crate::compiled::graph::plan::{LaneOp, Program, SegPlan};
 use crate::compiled::graph::{Body, CompiledGraph, Condition, Kind};
 use crate::compiled::leaf::{Array, Leaf, Records};
@@ -86,12 +87,12 @@ impl<'a> Run<'_, 'a> {
         }
         let program = match (op.specialized.get(), self.settled) {
             (Some(special), _) => special.as_ref().unwrap_or(program),
-            (None, true) => op
+            (None, true) if rows >= Deferred::TYPED_ROWS => op
                 .specialized
                 .get_or_init(|| program.specialize_columns(&columns).ok())
                 .as_ref()
                 .unwrap_or(program),
-            (None, false) => program,
+            (None, _) => program,
         };
         let scopes = Bound::blank(rows);
         let mut outs = Outs::take();

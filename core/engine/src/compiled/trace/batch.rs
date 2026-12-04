@@ -177,12 +177,10 @@ impl Value<'_> {
 }
 
 pub(crate) enum Encoding<'a> {
-    Generic,
     Request,
     Null,
     Passed,
     Touched(Option<Rc<Data<'a>>>),
-    Record,
     Checked(bool),
     Results(Rc<[bool]>),
 }
@@ -330,10 +328,6 @@ impl<'a> Traces<'a> {
         }
     }
 
-    pub(crate) fn record_batch(&mut self, event: BatchEvent<'a>) {
-        self.events.push(event);
-    }
-
     pub(crate) fn rows(&self) -> usize {
         self.replaced.len()
     }
@@ -405,13 +399,6 @@ impl BatchEvent<'_> {
             None => true,
             Some(Value::Null) => false,
             Some(Value::Data(data)) => data.container(position),
-        }
-    }
-
-    fn output_row(&self, position: usize) -> Option<Variable> {
-        match &self.output {
-            Some(Value::Data(data)) => Some(data.materialize_row(position)),
-            _ => None,
         }
     }
 }
@@ -1294,7 +1281,6 @@ impl<'a> Traces<'a> {
         let listed_free = listed.iter().flatten().all(|(_, free)| *free);
         let mut items = false;
         match &event.encoding {
-            Encoding::Generic => return Err("generic output"),
             Encoding::Null | Encoding::Passed => {}
             Encoding::Request => match self.derived.as_ref().map(Reserved::plain) {
                 Some(true) => {}
@@ -1322,16 +1308,6 @@ impl<'a> Traces<'a> {
                     }
                 }
             },
-            Encoding::Record => {
-                if !results {
-                    let Some(value) = event.output_row(position) else {
-                        return Err("record");
-                    };
-                    if !writer.output(&value, out) {
-                        return Err("value");
-                    }
-                }
-            }
             Encoding::Results(complete) => {
                 if !complete.get(position).copied().unwrap_or(false) {
                     let value = self.value(walk, slot).ok_or("results output")?;

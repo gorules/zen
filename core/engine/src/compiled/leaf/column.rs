@@ -831,6 +831,56 @@ impl<'a> Leaf<'a> {
         }
     }
 
+    pub fn presence(&self, rows: usize) -> Option<Vec<u64>> {
+        match self {
+            Leaf::Masked(masked) => {
+                let mut bits = Bits::window(&masked.mask, 0, rows);
+                if let Some(inner) = masked.inner.presence(rows) {
+                    Bits::and(&mut bits, &inner);
+                }
+                Some(bits)
+            }
+            Leaf::Scattered(scattered) => {
+                let inner = scattered.inner.presence(scattered.inner.len());
+                let mut bits = vec![0u64; rows.div_ceil(64)];
+                for (at, &row) in scattered.positions.iter().enumerate() {
+                    if row < rows && inner.as_ref().is_none_or(|inner| Bits::get(inner, at)) {
+                        Bits::set(&mut bits, row, true);
+                    }
+                }
+                Some(bits)
+            }
+            Leaf::Picked(picked) => picked
+                .source
+                .presence(picked.source.len())
+                .map(|bits| Bits::gather(&bits, &picked.positions)),
+            Leaf::Stitched(stitched) => {
+                let parts: Vec<Option<Vec<u64>>> = stitched
+                    .sources
+                    .iter()
+                    .map(|source| source.presence(source.len()))
+                    .collect();
+                parts.iter().any(Option::is_some).then(|| {
+                    Bits::of(rows, |row| {
+                        stitched.located.get(row).is_some_and(|&(piece, at)| {
+                            parts
+                                .get(piece)
+                                .is_some_and(|part| part.as_ref().is_none_or(|b| Bits::get(b, at)))
+                        })
+                    })
+                })
+            }
+            Leaf::Dated(dated) => dated.raw().presence(rows),
+            Leaf::Input(input) => input
+                .column
+                .resolved()
+                .validity
+                .map(|_| Bits::present(input.column.resolved().validity, rows)),
+            Leaf::Records(records) => Some(Bits::window(records.validity(), 0, rows)),
+            Leaf::Any(_) | Leaf::Typed(_) | Leaf::Templated(_) => None,
+        }
+    }
+
     pub fn valued(&self, rows: usize) -> Vec<u64> {
         if let Leaf::Dated(dated) = self {
             return dated.raw().valued(rows);

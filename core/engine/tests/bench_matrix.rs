@@ -128,6 +128,9 @@ impl Matrix {
     }
 
     fn graph(&mut self, job: GraphJob) {
+        if std::env::var("BENCH_CASE").is_ok_and(|case| !job.case.contains(&case)) {
+            return;
+        }
         let rows = self.cycled(&job.rows);
         let count = rows.len();
         let fresh = || {
@@ -136,6 +139,72 @@ impl Matrix {
                 .collect::<Vec<_>>()
         };
         let rt = &self.runtime;
+        if let Some(secs) = std::env::var("BENCH_PROFILE_COLD")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            let until = Instant::now() + std::time::Duration::from_secs(secs);
+            let mut calls = 0usize;
+            rt.block_on(async {
+                while Instant::now() < until {
+                    let decision = job.cold.clone();
+                    drop(
+                        decision
+                            .evaluate_with_opts(
+                                Variable::from(rows[0].clone()),
+                                crate::support::Clock::options(),
+                            )
+                            .await,
+                    );
+                    calls += 1;
+                }
+            });
+            eprintln!("PROFILE {} cold calls {}", job.case, calls);
+            return;
+        }
+        if let Some(secs) = std::env::var("BENCH_PROFILE_SINGLE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            let until = Instant::now() + std::time::Duration::from_secs(secs);
+            let mut calls = 0usize;
+            rt.block_on(async {
+                while Instant::now() < until {
+                    for row in &rows {
+                        drop(
+                            job.compiled
+                                .evaluate_with_opts(
+                                    Variable::from(row.clone()),
+                                    crate::support::Clock::options(),
+                                )
+                                .await,
+                        );
+                        calls += 1;
+                    }
+                }
+            });
+            eprintln!("PROFILE {} single calls {}", job.case, calls);
+            return;
+        }
+        if let Some(secs) = std::env::var("BENCH_PROFILE_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            let until = Instant::now() + std::time::Duration::from_secs(secs);
+            let mut calls = 0usize;
+            rt.block_on(async {
+                while Instant::now() < until {
+                    drop(
+                        job.compiled
+                            .evaluate_batch(&fresh(), crate::support::Clock::options())
+                            .await,
+                    );
+                    calls += 1;
+                }
+            });
+            eprintln!("PROFILE_BATCH {} calls {} rows {}", job.case, calls, count);
+            return;
+        }
         rt.block_on(async {
             for decision in [&job.walker, &job.compiled] {
                 for input in fresh().into_iter().take(2) {
@@ -192,6 +261,30 @@ impl Matrix {
         });
         let mut columnar = f64::INFINITY;
         let reps = self.reps;
+        if let Some(secs) = std::env::var("BENCH_PROFILE_COLUMNS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            Self::columns(&rows, |columns| {
+                let until = Instant::now() + std::time::Duration::from_secs(secs);
+                let mut calls = 0usize;
+                rt.block_on(async {
+                    while Instant::now() < until {
+                        drop(
+                            job.compiled
+                                .evaluate_columns(columns, crate::support::Clock::options())
+                                .await,
+                        );
+                        calls += 1;
+                    }
+                });
+                eprintln!(
+                    "PROFILE_COLUMNS {} calls {} rows {}",
+                    job.case, calls, count
+                );
+            });
+            return;
+        }
         Self::columns(&rows, |columns| {
             rt.block_on(async {
                 drop(
@@ -210,6 +303,189 @@ impl Matrix {
                 }
             })
         });
+        let extra = std::env::var("BENCH_EXTRA").is_ok();
+        let singles: Option<Vec<Built>> = match extra {
+            true => rows
+                .iter()
+                .map(|row| Built::new(std::slice::from_ref(row)))
+                .collect(),
+            false => None,
+        };
+        let mut planned_single = f64::NAN;
+        let mut planned_converted = f64::NAN;
+        let mut single_paths = None;
+        if let Some(singles) = singles {
+            let planned_paths = rt.block_on(async {
+                let mut paths = zen_engine::diagnostics::Paths::default();
+                for built in &singles {
+                    let columns = built.columns();
+                    let output = job
+                        .compiled
+                        .evaluate_columns(&columns, crate::support::Clock::options())
+                        .await;
+                    let seen = zen_engine::diagnostics::paths(&output);
+                    paths.typed += seen.typed;
+                    paths.laned += seen.laned;
+                    paths.hosted += seen.hosted;
+                    drop(output.row(0));
+                }
+                paths
+            });
+            let layouts = singles
+                .iter()
+                .map(|built| {
+                    built
+                        .paths
+                        .iter()
+                        .zip(&built.bufs)
+                        .map(|(path, (buf, _))| format!("{path}:{}", buf.tag()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            let before = zen_engine::diagnostics::plans();
+            {
+                planned_single = f64::INFINITY;
+                for _ in 0..reps {
+                    let start = Instant::now();
+                    rt.block_on(async {
+                        for built in &singles {
+                            let columns = built.columns();
+                            let output = job
+                                .compiled
+                                .evaluate_columns(&columns, crate::support::Clock::options())
+                                .await;
+                            drop(output.row(0));
+                        }
+                    });
+                    planned_single =
+                        planned_single.min(start.elapsed().as_nanos() as f64 / count as f64);
+                }
+                planned_converted = f64::INFINITY;
+                for _ in 0..reps {
+                    let start = Instant::now();
+                    rt.block_on(async {
+                        for row in &rows {
+                            let Some(built) = Built::new(std::slice::from_ref(row)) else {
+                                continue;
+                            };
+                            let columns = built.columns();
+                            let output = job
+                                .compiled
+                                .evaluate_columns(&columns, crate::support::Clock::options())
+                                .await;
+                            drop(output.row(0));
+                        }
+                    });
+                    planned_converted =
+                        planned_converted.min(start.elapsed().as_nanos() as f64 / count as f64);
+                }
+            }
+            single_paths = Some((
+                planned_paths,
+                layouts,
+                zen_engine::diagnostics::plans() - before,
+            ));
+        }
+        let mut planned_fixed = f64::NAN;
+        let mut fixed_plans = 0;
+        let mut fixed_mismatch = 0usize;
+        let fixed: Option<Vec<Built>> = Built::union(&rows)
+            .filter(|_| extra)
+            .and_then(|paths| rows.iter().map(|row| Built::fixed(row, &paths)).collect());
+        if let Some(fixed) = fixed {
+            fixed_mismatch = rt.block_on(async {
+                let mut mismatch = 0;
+                for (built, row) in fixed.iter().zip(&rows) {
+                    let columns = built.columns();
+                    let output = job
+                        .compiled
+                        .evaluate_columns(&columns, crate::support::Clock::options())
+                        .await;
+                    let planned = match output.errors.first().cloned().flatten() {
+                        Some(_) => None,
+                        None => Some(output.row(0)),
+                    };
+                    let single = job
+                        .compiled
+                        .evaluate_with_opts(
+                            Variable::from(row.clone()),
+                            crate::support::Clock::options(),
+                        )
+                        .await
+                        .ok()
+                        .map(|response| response.result);
+                    if planned != single {
+                        if mismatch == 0 && std::env::var("BENCH_DEBUG").is_ok() {
+                            eprintln!(
+                                "MISMATCH {}\n  input {row}\n  plan {:?}\n  single {:?}",
+                                job.case,
+                                planned.map(|v| v.to_value()),
+                                single.map(|v| v.to_value())
+                            );
+                        }
+                        mismatch += 1;
+                    }
+                }
+                mismatch
+            });
+            if let Some(secs) = std::env::var("BENCH_PROFILE")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                let until = Instant::now() + std::time::Duration::from_secs(secs);
+                let mut calls = 0usize;
+                let mode = std::env::var("BENCH_PROFILE_MODE").unwrap_or_default();
+                rt.block_on(async {
+                    while Instant::now() < until {
+                        for (built, row) in fixed.iter().zip(&rows) {
+                            match mode.as_str() {
+                                "single" => drop(
+                                    job.compiled
+                                        .evaluate_with_opts(
+                                            Variable::from(row.clone()),
+                                            crate::support::Clock::options(),
+                                        )
+                                        .await,
+                                ),
+                                _ => {
+                                    let columns = built.columns();
+                                    let output = job
+                                        .compiled
+                                        .evaluate_columns(
+                                            &columns,
+                                            crate::support::Clock::options(),
+                                        )
+                                        .await;
+                                    drop(output.row(0));
+                                }
+                            }
+                            calls += 1;
+                        }
+                    }
+                });
+                eprintln!("PROFILE {} calls {}", job.case, calls);
+                return;
+            }
+            let before = zen_engine::diagnostics::plans();
+            planned_fixed = f64::INFINITY;
+            for _ in 0..reps {
+                let start = Instant::now();
+                rt.block_on(async {
+                    for built in &fixed {
+                        let columns = built.columns();
+                        let output = job
+                            .compiled
+                            .evaluate_columns(&columns, crate::support::Clock::options())
+                            .await;
+                        drop(output.row(0));
+                    }
+                });
+                planned_fixed = planned_fixed.min(start.elapsed().as_nanos() as f64 / count as f64);
+            }
+            fixed_plans = zen_engine::diagnostics::plans() - before;
+        }
         let first = || Variable::from(rows[0].clone());
         let cold_old = self.best(
             1,
@@ -245,10 +521,17 @@ impl Matrix {
             ("new.engine", engine),
             ("new.batch", batch),
             ("new.columnar", columnar),
+            ("new.single.plan", planned_single),
+            ("new.single.plan.converted", planned_converted),
+            ("new.single.plan.fixed", planned_fixed),
             ("old.cold", cold_old),
             ("new.cold", cold_new),
         ] {
             self.record("graph", job.corpus, &job.case, mode, count, ns);
+        }
+        if let Some((paths, layouts, plans)) = single_paths {
+            let line = json!({ "kind": "paths", "corpus": job.corpus, "case": job.case, "rows": count, "typed": paths.typed, "laned": paths.laned, "hosted": paths.hosted, "layouts": layouts, "plans": plans, "fixed_plans": fixed_plans, "fixed_mismatch": fixed_mismatch });
+            writeln!(self.out, "{line}").expect("bench write");
         }
     }
 

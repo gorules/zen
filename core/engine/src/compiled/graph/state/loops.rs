@@ -319,7 +319,20 @@ impl CompiledGraph {
             .map_err(|error| error.source.to_string())
     }
 
-    pub(in crate::compiled::graph) fn item_keys(step: &Step, body: &Body) -> Option<Vec<Arc<str>>> {
+    pub(in crate::compiled::graph) fn item_keys(
+        step: &Step,
+        body: &Body,
+    ) -> Option<Arc<[Arc<str>]>> {
+        match &step.kind {
+            Kind::Node { body: own, .. } if std::ptr::eq(own, body) => step
+                .item_keys
+                .get_or_init(|| Self::scanned_keys(step, body))
+                .clone(),
+            _ => Self::scanned_keys(step, body),
+        }
+    }
+
+    fn scanned_keys(step: &Step, body: &Body) -> Option<Arc<[Arc<str>]>> {
         if step.root
             || step.dynamic
             || matches!(&step.kind, Kind::Node { transform, .. } if transform.base.is_some())
@@ -353,7 +366,7 @@ impl CompiledGraph {
         let overlapping = keys
             .iter()
             .any(|a| keys.iter().any(|b| DotPath::under(b, a)));
-        (!overlapping).then_some(keys)
+        (!overlapping).then(|| keys.into())
     }
 
     pub(in crate::compiled::graph) fn item_run<'a>(
@@ -380,7 +393,7 @@ impl CompiledGraph {
         let keys = Self::item_keys(step, body)?;
         let mut leaves = Vec::with_capacity(keys.len());
         let mut present = Vec::with_capacity(keys.len());
-        for key in &keys {
+        for key in keys.iter() {
             let mut builder = ColumnBuilder::with_capacity(inputs.len());
             let mut mask = Vec::with_capacity(inputs.len());
             for item in inputs {
@@ -396,7 +409,7 @@ impl CompiledGraph {
         let rows: Rc<[usize]> = (0..inputs.len()).collect();
         Some(Data::record(
             &rows,
-            Layer::new(keys.into(), leaves, Some(present)),
+            Layer::new(keys, leaves, Some(present)),
             None,
         ))
     }

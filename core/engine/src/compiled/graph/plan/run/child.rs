@@ -5,7 +5,7 @@ use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::plan::view::Shape;
 use crate::compiled::graph::plan::{ChildOp, Plan, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Completed, Host, Kind};
+use crate::compiled::graph::{CompiledGraph, Host, Kind};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::compiled::leaf::{Array, Bits, Leaf};
 use crate::model::DecisionNodeKind;
@@ -88,6 +88,10 @@ impl<'a> Run<'_, 'a> {
             let (leaf, bits) = match produced.leaves.get(index) {
                 Some((leaf, bits)) => {
                     let mut bits = bits.to_vec();
+                    if !key.empty && !key.path.is_empty() && !key.path.contains('.') {
+                        let valued = leaf.valued(count);
+                        bits.iter_mut().zip(&valued).for_each(|(b, v)| *b &= v);
+                    }
                     for (i, &fail) in failed.iter().enumerate() {
                         if fail {
                             Bits::set(&mut bits, i, false);
@@ -102,9 +106,6 @@ impl<'a> Run<'_, 'a> {
             self.store.slots[key.out as usize] = Some(leaf_at);
             self.store.produce(key.present, spread);
             placed.push((leaf, bits));
-        }
-        if op.record {
-            self.record(seg, op, &step.node.id, content, &at, &placed, &failed);
         }
     }
 
@@ -218,21 +219,17 @@ impl<'a> Run<'_, 'a> {
             settled: true,
             failures: Vec::new(),
             shreds: Vec::new(),
-            completed: Completed::default(),
             parents: Some(&parents),
             trace: None,
+            whole: false,
+            nested: true,
         };
         Box::pin(run.walk(op.root.clone())).await;
         let Run {
             runner, mut store, ..
         } = run;
         self.runner = runner;
-        let deferred = store.errors.deferred();
-        for &row in &deferred {
-            self.store.errors.defer(at[row]);
-        }
         let failed: Vec<(usize, NodeError)> = (0..count)
-            .filter(|&row| !deferred.contains(&row))
             .filter_map(|row| {
                 let error = store.errors.get(row)?;
                 Some((row, NodeError::new(id.clone(), error.to_string())))
@@ -330,59 +327,6 @@ impl<'a> Run<'_, 'a> {
             })
             .collect();
         Produced { leaves, failed }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record(
-        &mut self,
-        seg: &SegPlan,
-        op: &ChildOp,
-        id: &Arc<str>,
-        content: &zen_types::decision::DecisionNodeContent,
-        at: &Rc<[usize]>,
-        placed: &[(Leaf<'a>, Rc<[u64]>)],
-        failed: &[bool],
-    ) {
-        let attributes = &content.transform_attributes;
-        let input = attributes
-            .pass_through
-            .then(|| self.materialize(seg, &op.input));
-        let results: Vec<Result<Variable, NodeError>> = (0..at.len())
-            .map(|i| {
-                if failed[i] {
-                    return Err(NodeError::new(id.clone(), String::new()));
-                }
-                let value = match op.keys.first() {
-                    Some(key) if key.path.is_empty() => placed
-                        .first()
-                        .map_or(Variable::Null, |(leaf, _)| leaf.get(i)),
-                    _ => {
-                        let object = Variable::empty_object();
-                        for (key, (leaf, bits)) in op.keys.iter().zip(placed) {
-                            if !Bits::get(bits, i) {
-                                continue;
-                            }
-                            let value = leaf.get(i);
-                            if !matches!(value, Variable::Null) {
-                                object.dot_insert(&key.path, value);
-                            }
-                        }
-                        object
-                    }
-                };
-                let source = input
-                    .as_ref()
-                    .map_or(Variable::Null, |leaf| leaf.get(at[i]));
-                Ok(crate::compiled::exact::Attributes::finish(
-                    attributes.output_path.as_deref(),
-                    attributes.pass_through,
-                    &source,
-                    value,
-                ))
-            })
-            .collect();
-        self.completed
-            .record(op.node, self.store.rows, at, &results);
     }
 
     pub(super) fn measured(&self, positions: Option<&Rc<[usize]>>) {

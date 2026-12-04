@@ -39,10 +39,23 @@ impl CompiledGraph {
         }
         let mut failures = Vec::new();
         let Some((validator, schema)) = Self::validator(step, content, extensions) else {
-            return failures;
+            if data.len() == 0 || !Self::schematic(step, content) {
+                return failures;
+            }
+            let nodes = nodes.first().cloned().flatten();
+            let Err(message) = self
+                .boundary(step, data.materialize_row(0), nodes, content, extensions)
+                .await
+            else {
+                return failures;
+            };
+            return (0..data.len()).map(|i| (i, message.clone())).collect();
         };
-        let verdicts =
-            schema::ObjectSchema::cached(&schema).and_then(|columns| columns.verdicts(data));
+        let verdicts = (data.len() > 1)
+            .then(|| {
+                schema::ObjectSchema::cached(&schema).and_then(|columns| columns.verdicts(data))
+            })
+            .flatten();
         let doubtful: Vec<(usize, Option<Variable>, Option<u64>)> = match &verdicts {
             Some(verdicts) => (0..data.len())
                 .filter(|&i| !verdicts.sure[i])
@@ -441,19 +454,12 @@ impl CompiledGraph {
             return content.clone();
         }
         let mut owned = (**content).clone();
-        let _ = owned.resolve_schemas(loader).await;
+        let _ = Box::pin(owned.resolve_schemas(loader)).await;
         Arc::new(owned)
     }
 
-    pub(in crate::compiled::graph) fn columnar_input(
-        step: &Step,
-        content: &Content,
-        extensions: &NodeHandlerExtensions,
-    ) -> bool {
-        match Self::validator(step, content, extensions) {
-            None => !step.schema && Self::unresolved(content, &step.node),
-            Some(_) => true,
-        }
+    pub(in crate::compiled::graph) fn schematic(step: &Step, content: &Content) -> bool {
+        step.schema || !Self::unresolved(content, &step.node)
     }
 
     pub(in crate::compiled::graph) fn unresolved(content: &Content, node: &DecisionNode) -> bool {

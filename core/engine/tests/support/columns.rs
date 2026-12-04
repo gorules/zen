@@ -175,6 +175,16 @@ impl Buf {
         None
     }
 
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Buf::Dec(_) => "num",
+            Buf::Text(..) => "text",
+            Buf::Bool(_) => "bool",
+            Buf::Any(_) => "any",
+            Buf::List(..) => "list",
+        }
+    }
+
     fn values(&self) -> zen_expression::lane::Values<'_> {
         use zen_expression::lane::Values;
         match self {
@@ -216,6 +226,38 @@ impl Built {
             }
             _ => false,
         }
+    }
+
+    pub fn fixed(row: &Value, paths: &[String]) -> Option<Built> {
+        let mut entries = Vec::new();
+        if !Self::flatten(row, "", &mut entries) {
+            return None;
+        }
+        let found: std::collections::BTreeMap<String, Value> = entries.into_iter().collect();
+        let bufs = paths
+            .iter()
+            .map(|path| match found.get(path) {
+                Some(value) => (Buf::Any(vec![Variable::from(value.clone())]), vec![1u64]),
+                None => (Buf::Any(vec![Variable::Null]), vec![0u64]),
+            })
+            .collect();
+        Some(Built {
+            rows: 1,
+            paths: paths.to_vec(),
+            bufs,
+        })
+    }
+
+    pub fn union(rows: &[Value]) -> Option<Vec<String>> {
+        let mut paths = std::collections::BTreeSet::new();
+        for row in rows {
+            let mut entries = Vec::new();
+            if !Self::flatten(row, "", &mut entries) {
+                return None;
+            }
+            paths.extend(entries.into_iter().map(|(path, _)| path));
+        }
+        Some(paths.into_iter().collect())
     }
 
     pub fn new(rows: &[Value]) -> Option<Built> {

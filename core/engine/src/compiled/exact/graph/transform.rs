@@ -9,6 +9,22 @@ use zen_expression::Variable;
 use zen_types::decision::{TransformAttributes, TransformExecutionMode};
 
 impl Row<'_> {
+    pub(crate) fn source(
+        &self,
+        attributes: &TransformAttributes,
+    ) -> Result<Variable, crate::compiled::host::NodeError> {
+        match &attributes.input_field {
+            None => Ok(self.input.clone()),
+            Some(input_field) => {
+                let mut session = self.session();
+                session.locate(Located::input(self.id));
+                session
+                    .run_standard(input_field.deref())
+                    .map_err(|err| self.error(crate::compiled::exact::Failure::input(err)))
+            }
+        }
+    }
+
     pub(crate) async fn transform<F, Fut>(
         &self,
         attributes: &TransformAttributes,
@@ -18,16 +34,7 @@ impl Row<'_> {
         F: Fn(Variable, bool, EvaluationContext) -> Fut,
         Fut: Future<Output = NodeResult>,
     {
-        let input = match &attributes.input_field {
-            None => self.input.clone(),
-            Some(input_field) => {
-                let mut session = self.session();
-                session.locate(Located::input(self.id));
-                session
-                    .run_standard(input_field.deref())
-                    .map_err(|err| self.error(crate::compiled::exact::Failure::input(err)))?
-            }
-        };
+        let input = self.source(attributes)?;
 
         let output = match attributes.execution_mode {
             TransformExecutionMode::Single => {

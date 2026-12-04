@@ -1,6 +1,8 @@
 use super::call::{Call, Load};
-use super::{CompiledGraph, Host, Nesting, Step};
+use super::{CompiledGraph, Step};
 use crate::compiled::content::Content;
+use crate::compiled::exact::graph::Row;
+use crate::compiled::exact::Attributes;
 use crate::compiled::host::custom::{CustomDecisionNode, CustomNodeRequest};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::loader::LoaderError;
@@ -10,7 +12,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::decision::{
-    CustomNodeContent, DecisionNodeContent, TransformAttributes, TransformExecutionMode,
+    CustomNodeContent, DecisionNodeContent, DecisionNodeKind, TransformAttributes,
+    TransformExecutionMode,
 };
 
 pub(crate) enum Failure {
@@ -30,42 +33,14 @@ impl Failure {
             Failure::Compiled(graph) => Call::compiled(graph).err(),
         }
     }
-
-    fn source(self, key: &str) -> Box<dyn Error> {
-        match self {
-            Failure::Loader(error) => error.into(),
-            Failure::Kind(kind) => Call::kind(key, kind),
-            Failure::Compiled(graph) => match Call::compiled(&graph) {
-                Err(source) => source,
-                Ok(_) => Call::uncompiled(),
-            },
-        }
-    }
-
-    pub(super) fn shared(self, step: &Step, key: &str) -> Rc<EvaluationError> {
-        Rc::new(NodeError::new(step.node.id.clone(), self.source(key)).failure())
-    }
-
-    fn errors(
-        &self,
-        step: &Step,
-        key: &str,
-        count: usize,
-    ) -> Option<Vec<Result<Variable, NodeError>>> {
-        (0..count)
-            .map(|_| {
-                self.copy(key)
-                    .map(|source| Err(NodeError::new(step.node.id.clone(), source)))
-            })
-            .collect()
-    }
 }
 
 impl CompiledGraph {
     pub(super) fn batchable(attributes: &TransformAttributes, count: usize) -> bool {
-        count >= 2
-            && attributes.input_field.is_none()
-            && matches!(attributes.execution_mode, TransformExecutionMode::Single)
+        match attributes.execution_mode {
+            TransformExecutionMode::Loop => count >= 1,
+            TransformExecutionMode::Single => count >= 2,
+        }
     }
 
     pub(super) async fn resolve(
@@ -92,32 +67,6 @@ impl CompiledGraph {
                 Err(_) => Err(Failure::Compiled(graph)),
             },
         }
-    }
-
-    pub(super) async fn batch(
-        step: &Step,
-        content: &DecisionNodeContent,
-        graph: &Arc<Content>,
-        inputs: &[Variable],
-        nodes: &[Option<Variable>],
-        extensions: &NodeHandlerExtensions,
-    ) -> Vec<Result<Variable, NodeError>> {
-        let attributes = &content.transform_attributes;
-        Self::nested_results(step, content, graph, inputs, nodes, extensions)
-            .await
-            .into_iter()
-            .zip(inputs)
-            .map(|(result, input)| {
-                result.map(|value| {
-                    crate::compiled::exact::Attributes::finish(
-                        attributes.output_path.as_deref(),
-                        attributes.pass_through,
-                        input,
-                        value,
-                    )
-                })
-            })
-            .collect()
     }
 
     pub(super) async fn nested_results(
@@ -165,30 +114,49 @@ impl CompiledGraph {
         let parents: Vec<Option<Variable>> = (0..inputs.len())
             .map(|row| nodes.get(row).cloned().flatten())
             .collect();
-        let nesting = Nesting {
-            parents: Some(&parents),
-            completed: None,
-            traced: false,
-        };
-        let state = Box::pin(compiled.run(
-            Host {
-                content: &content,
-                extensions: &extensions,
-            },
-            inputs,
-            nesting,
-        ))
-        .await;
-        state
-            .errors
-            .into_vec()
+        Box::pin(compiled.nested_rows(&content, &extensions, inputs, &parents))
+            .await
             .into_iter()
-            .zip(state.results)
-            .map(|(error, result)| match error {
-                Some(error) => Err(fault(error.to_string().into())),
-                None => Ok(result.unwrap_or_else(Variable::empty_object)),
-            })
+            .map(|result| result.map_err(|error| fault(error.to_string().into())))
             .collect()
+    }
+
+    fn scripts(&self, pending: &mut Vec<Arc<str>>) -> bool {
+        self.steps
+            .iter()
+            .flatten()
+            .any(|step| match &step.node.kind {
+                DecisionNodeKind::FunctionNode { .. } | DecisionNodeKind::CustomNode { .. } => true,
+                DecisionNodeKind::DecisionNode { content } => {
+                    pending.push(content.key.clone());
+                    false
+                }
+                _ => false,
+            })
+    }
+
+    async fn scriptless(graph: &Arc<Content>, extensions: &NodeHandlerExtensions) -> bool {
+        let mut pending: Vec<Arc<str>> = Vec::new();
+        let mut seen: Vec<Arc<str>> = Vec::new();
+        let mut current = graph.clone();
+        loop {
+            match Call::compiled(&current) {
+                Ok(compiled) if !compiled.scripts(&mut pending) => {}
+                _ => return false,
+            }
+            let next = loop {
+                match pending.pop() {
+                    None => return true,
+                    Some(key) if seen.contains(&key) => continue,
+                    Some(key) => break key,
+                }
+            };
+            seen.push(next.clone());
+            match Self::resolve_key(&next, extensions).await {
+                Ok(child) => current = child,
+                Err(_) => return false,
+            }
+        }
     }
 
     pub(super) async fn nested(
@@ -202,10 +170,124 @@ impl CompiledGraph {
         if !Self::batchable(attributes, inputs.len()) {
             return None;
         }
-        match Self::resolve(content, extensions).await {
-            Ok(graph) => Some(Self::batch(step, content, &graph, inputs, nodes, extensions).await),
-            Err(failure) => failure.errors(step, &content.key, inputs.len()),
+        let looped = matches!(attributes.execution_mode, TransformExecutionMode::Loop);
+        let mut resolved = None;
+        if looped {
+            let graph = Self::resolve(content, extensions).await;
+            if let Ok(graph) = &graph {
+                if !Self::scriptless(graph, extensions).await {
+                    return None;
+                }
+            }
+            resolved = Some(graph);
         }
+        let mut results: Vec<Result<Variable, NodeError>> = Vec::with_capacity(inputs.len());
+        let mut calls: Vec<Variable> = Vec::with_capacity(inputs.len());
+        let mut parents: Vec<Option<Variable>> = Vec::with_capacity(inputs.len());
+        let mut owners: Vec<(usize, usize)> = Vec::with_capacity(inputs.len());
+        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(inputs.len());
+        for (row, input) in inputs.iter().enumerate() {
+            let parent = nodes.get(row).cloned().flatten();
+            let source = match &attributes.input_field {
+                None => input.clone(),
+                Some(_) => {
+                    let caller = Row {
+                        id: &step.node.id,
+                        input: input.clone(),
+                        nodes: parent.clone(),
+                        programs: None,
+                        recorder: None,
+                        context: extensions.context.at(row),
+                    };
+                    match caller.source(attributes) {
+                        Ok(source) => source,
+                        Err(error) => {
+                            results.push(Err(error));
+                            continue;
+                        }
+                    }
+                }
+            };
+            let start = calls.len();
+            match (looped, source.as_array()) {
+                (false, _) => {
+                    calls.push(source);
+                    parents.push(parent);
+                    owners.push((row, 0));
+                }
+                (true, Some(array)) => {
+                    for (index, item) in array.borrow().iter().enumerate() {
+                        calls.push(item.clone());
+                        parents.push(parent.clone());
+                        owners.push((row, index));
+                    }
+                }
+                (true, None) => {
+                    results.push(Err(NodeError::new(
+                        step.node.id.clone(),
+                        "Expected an array".to_string(),
+                    )));
+                    continue;
+                }
+            }
+            spans.push((row, start, calls.len()));
+            results.push(Ok(Variable::Null));
+        }
+        let graph = match (calls.is_empty(), resolved) {
+            (true, _) => None,
+            (false, Some(graph)) => Some(graph),
+            (false, None) => Some(Self::resolve(content, extensions).await),
+        };
+        let outputs = match graph {
+            None => Vec::new(),
+            Some(Ok(graph)) => {
+                let context = match looped {
+                    true => extensions.context.items(&owners),
+                    false => {
+                        let rows: Vec<usize> = owners.iter().map(|(row, _)| *row).collect();
+                        extensions.context.rows(&rows)
+                    }
+                };
+                let scoped = extensions.scoped(context);
+                Box::pin(Self::nested_results(
+                    step, content, &graph, &calls, &parents, &scoped,
+                ))
+                .await
+            }
+            Some(Err(failure)) => calls
+                .iter()
+                .map(|_| {
+                    failure
+                        .copy(&content.key)
+                        .map(|source| Err(NodeError::new(step.node.id.clone(), source)))
+                })
+                .collect::<Option<Vec<_>>>()?,
+        };
+        let mut outputs = outputs.into_iter();
+        for (row, start, end) in spans {
+            let produced: Vec<Result<Variable, NodeError>> =
+                outputs.by_ref().take(end - start).collect();
+            let value = match looped {
+                false => produced.into_iter().next().unwrap_or(Ok(Variable::Null)),
+                true => produced
+                    .into_iter()
+                    .zip(&calls[start..end])
+                    .map(|(result, item)| {
+                        result.map(|output| Attributes::item(attributes.pass_through, item, output))
+                    })
+                    .collect::<Result<Vec<Variable>, NodeError>>()
+                    .map(Variable::from_array),
+            };
+            results[row] = value.map(|value| {
+                Attributes::finish(
+                    attributes.output_path.as_deref(),
+                    attributes.pass_through,
+                    &inputs[row],
+                    value,
+                )
+            });
+        }
+        Some(results)
     }
 
     pub(super) async fn custom(

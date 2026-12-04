@@ -1,5 +1,5 @@
 use super::traced::{Run, Traced};
-use super::{CompiledGraph, Host, Nesting};
+use super::CompiledGraph;
 use crate::compiled::content::Content;
 use crate::compiled::exact::graph::Row;
 use crate::compiled::host::{NodeError, NodeHandlerExtensions, NodeResponse, NodeResult};
@@ -83,27 +83,17 @@ impl Call<'_> {
         let compiled = Self::compiled(graph)?;
         let content = compiled.schemas(graph, self.extensions.loader()).await;
         let extensions = self.sub_extensions(&content, context);
-        let parents = [parent];
-        let inputs = [input];
-        let nesting = Nesting {
-            parents: Some(&parents),
-            completed: None,
-            traced: false,
-        };
-        let state = Box::pin(compiled.run(
-            Host {
-                content: &content,
-                extensions: &extensions,
-            },
-            &inputs,
-            nesting,
+        let results = Box::pin(compiled.nested_rows(
+            &content,
+            &extensions,
+            std::slice::from_ref(&input),
+            &[parent],
         ))
         .await;
-        let error = state.errors.into_vec().into_iter().next().flatten();
-        let result = state.results.into_iter().next().flatten();
-        match error {
-            Some(error) => Err(error.to_string().into()),
-            None => Ok(result.unwrap_or_else(Variable::empty_object)),
+        match results.into_iter().next() {
+            Some(Ok(result)) => Ok(result),
+            Some(Err(error)) => Err(error.to_string().into()),
+            None => Ok(Variable::empty_object()),
         }
     }
 

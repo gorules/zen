@@ -596,7 +596,12 @@ impl Check {
                 Some(case) => case
                     .engines
                     .as_ref()
-                    .map(|e| e.modes.clone())
+                    .map(|e| {
+                        Self::EVERY
+                            .into_iter()
+                            .filter(|mode| e.covers(*mode))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 None => unmatched.clone(),
             };

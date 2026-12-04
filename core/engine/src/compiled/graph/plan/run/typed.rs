@@ -28,27 +28,32 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
     ) {
         let rows = self.store.rows;
-        let seen: Vec<(SlotId, Seen)> = op
-            .keys
-            .iter()
-            .map(|slot| (*slot, Normalizer::seen(&self.store.leaf(*slot), rows)))
-            .collect();
-        let key: Vec<Seen> = seen.iter().map(|(_, seen)| *seen).collect();
-        let graph = self.graph;
-        let store = &self.store;
-        let lister = |slot: SlotId, chain: &[&str]| {
-            store.listing(slot, chain).map(|listing| listing.classes())
-        };
-        let pieces = op.variant(&key, units.len(), || {
-            Grouping {
-                graph,
-                masks: &seg.masks,
-                slots: &seg.slots,
-                seen: &seen,
-                listing: Some(&lister),
+        let pieces = match rows < Deferred::TYPED_ROWS {
+            true => Deferred::plain(units.len()),
+            false => {
+                let seen: Vec<(SlotId, Seen)> = op
+                    .keys
+                    .iter()
+                    .map(|slot| (*slot, Normalizer::seen(&self.store.leaf(*slot), rows)))
+                    .collect();
+                let key: Vec<Seen> = seen.iter().map(|(_, seen)| *seen).collect();
+                let graph = self.graph;
+                let store = &self.store;
+                let lister = |slot: SlotId, chain: &[&str]| {
+                    store.listing(slot, chain).map(|listing| listing.classes())
+                };
+                op.variant(&key, units.len(), || {
+                    Grouping {
+                        graph,
+                        masks: &seg.masks,
+                        slots: &seg.slots,
+                        seen: &seen,
+                        listing: Some(&lister),
+                    }
+                    .pieces(units)
+                })
             }
-            .pieces(units)
-        });
+        };
         let mut at = 0;
         let mut seen = self.store.errors.generation();
         let mut live = positions.cloned();

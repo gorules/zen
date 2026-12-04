@@ -236,7 +236,7 @@ impl<'a> Run<'_, 'a> {
             .collect();
         let mut leaves = Vec::with_capacity(keys.len());
         let mut present = Vec::with_capacity(keys.len());
-        for key in &keys {
+        for key in keys.iter() {
             match fields
                 .iter()
                 .find(|(name, _, _)| name.as_str() == key.as_ref())
@@ -252,7 +252,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         let items: Rc<[usize]> = (0..count).collect();
-        let data = Data::record(&items, Layer::new(keys.into(), leaves, Some(present)), None);
+        let data = Data::record(&items, Layer::new(keys, leaves, Some(present)), None);
         let probe = self.probe();
         let (output, failures) = CompiledGraph::item_run(
             &mut self.runner,

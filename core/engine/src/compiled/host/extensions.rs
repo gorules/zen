@@ -40,8 +40,6 @@ impl Default for Settings {
     }
 }
 
-pub(crate) type Runtime = Arc<tokio::sync::OnceCell<Function>>;
-
 #[derive(Debug, Clone)]
 pub struct NodeHandlerExtensions {
     pub(crate) function_runtime: Arc<tokio::sync::OnceCell<Function>>,
@@ -127,11 +125,6 @@ impl NodeHandlerExtensions {
     pub(crate) fn rerun_row(&self, row: usize) -> Self {
         self.context.restart(&[row]);
         self.row(row)
-    }
-
-    pub(crate) fn rerun_rows(&self, rows: &[usize]) -> Self {
-        self.context.restart(rows);
-        self.scoped(self.context.rows(rows))
     }
 
     pub fn validator_cache(&self) -> &ValidatorCache {

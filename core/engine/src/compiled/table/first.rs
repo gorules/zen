@@ -73,6 +73,10 @@ impl Table {
         self.hit == Hit::First
     }
 
+    pub fn collect_hit(&self) -> bool {
+        self.hit == Hit::Collect
+    }
+
     #[inline]
     pub(super) fn next(candidates: &[u64], mask: Option<&[u64]>, from: usize) -> Option<usize> {
         let at = |word: usize| -> Option<u64> {

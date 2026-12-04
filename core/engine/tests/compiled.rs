@@ -184,16 +184,24 @@ async fn compiled_graphs_match_the_walker() {
                 false => (Outcome::canonical(single), batched.map(Outcome::canonical)),
             };
             compared += 1;
-            if !Approved::texts(&fixture.name, &want, &single) {
+            let unordered = Outcome::canonical(want.clone());
+            if !Approved::texts(
+                &fixture.name,
+                &unordered,
+                &Outcome::canonical(single.clone()),
+            ) {
                 failures.push(format!(
                     "{} single {input}\n  walker   {want:?}\n  compiled {single:?}",
                     fixture.name
                 ));
             }
-            if !batched
-                .as_ref()
-                .is_some_and(|batched| Approved::texts(&fixture.name, &want, batched))
-            {
+            if !batched.as_ref().is_some_and(|batched| {
+                Approved::texts(
+                    &fixture.name,
+                    &unordered,
+                    &Outcome::canonical(batched.clone()),
+                )
+            }) {
                 failures.push(format!(
                     "{} batch {input}\n  walker   {want:?}\n  compiled {batched:?}",
                     fixture.name

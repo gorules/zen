@@ -34,9 +34,55 @@ impl<'a> Run<'_, 'a> {
             }
             let value = leaf.get(row);
             VariableCleaner::new().clean(&value);
-            shredder.visit(&value, 0, row);
+            shredder.kept(&value, 0, row);
         }
-        shredder.finish()
+        shredder.exact_leaves()
+    }
+
+    pub(super) fn rooted(&mut self, r: Ref, positions: Option<&Rc<[usize]>>) -> Vec<Flat<'a>> {
+        let leaf = self.store.leaf(r.slot);
+        let rows = self.store.rows;
+        let mut values = vec![Variable::Null; rows];
+        let at: Box<dyn Iterator<Item = usize>> = match positions {
+            Some(positions) => Box::new(positions.iter().copied()),
+            None => Box::new(0..rows),
+        };
+        for row in at {
+            if !self.store.errors.ok(row) {
+                continue;
+            }
+            let value = leaf.get(row);
+            VariableCleaner::new().clean(&value);
+            values[row] = Self::topped(value.deep_clone());
+        }
+        vec![(Arc::from(""), Leaf::Any(values.into()), None)]
+    }
+
+    fn topped(value: Variable) -> Variable {
+        let Variable::Object(map) = &value else {
+            return value;
+        };
+        let nulls: Vec<Arc<str>> = {
+            let map = map.borrow();
+            match map
+                .iter()
+                .any(|(key, _)| key.is_empty() || key.contains('.'))
+            {
+                true => Vec::new(),
+                false => map
+                    .iter()
+                    .filter(|(_, child)| matches!(child, Variable::Null))
+                    .map(|(key, _)| Arc::from(key.as_str()))
+                    .collect(),
+            }
+        };
+        if !nulls.is_empty() {
+            let mut map = map.borrow_mut();
+            for key in nulls {
+                map.remove_str(&key);
+            }
+        }
+        value
     }
 
     pub(super) fn materialize(&mut self, seg: &SegPlan, view: &Node) -> Leaf<'a> {
@@ -219,46 +265,6 @@ impl<'a> Run<'_, 'a> {
             }
             return;
         }
-        if let (Kind::Host(_), DecisionNodeKind::DecisionNode { content }) =
-            (&step.kind, &step.node.kind)
-        {
-            let count = positions.map_or(self.store.rows, |p| p.len());
-            if CompiledGraph::batchable(&content.transform_attributes, count) {
-                Census::mark("batched");
-                let values = match CompiledGraph::resolve(content, self.host.extensions).await {
-                    Err(failure) => {
-                        let error = failure.shared(step, &content.key);
-                        match positions {
-                            Some(positions) => positions
-                                .iter()
-                                .for_each(|&row| self.store.errors.share(row, &error)),
-                            None => (0..count).for_each(|row| self.store.errors.share(row, &error)),
-                        }
-                        vec![Variable::Null; count]
-                    }
-                    Ok(graph) => {
-                        let (at, inputs, nodes) =
-                            self.inputs(seg, Some(&op.view), &op.nodes, positions);
-                        let scoped = self
-                            .host
-                            .extensions
-                            .scoped(self.host.extensions.context.rows(&at));
-                        let results = Box::pin(CompiledGraph::batch(
-                            step, content, &graph, &inputs, &nodes, &scoped,
-                        ))
-                        .await;
-                        {
-                            self.completed
-                                .record(op.node, self.store.rows, &at, &results);
-                            self.settle(results, &at)
-                        }
-                    }
-                };
-                let leaf = self.store.place(Leaf::Any(values.into()), positions);
-                self.store.slots[op.out as usize] = Some(leaf);
-                return;
-            }
-        }
         let (at, inputs, nodes) = self.inputs(
             seg,
             data.is_none().then_some(&op.view),
@@ -287,11 +293,7 @@ impl<'a> Run<'_, 'a> {
                         .await
                     }
                 };
-                {
-                    self.completed
-                        .record(op.node, self.store.rows, &at, &results);
-                    self.settle(results, &at)
-                }
+                self.settle(results, &at)
             }
             Kind::Input | Kind::Output => {
                 Census::mark("bounded");
@@ -351,6 +353,29 @@ impl<'a> Run<'_, 'a> {
                 output.materialized().to_vec()
             }
         };
+        if !op.keys.is_empty() {
+            for (path, slot, present) in &op.keys {
+                let mut bits = vec![0u64; values.len().div_ceil(64)];
+                let picked: Vec<Variable> = values
+                    .iter()
+                    .enumerate()
+                    .map(|(row, value)| match value.dot(path) {
+                        Some(found) => {
+                            Bits::set(&mut bits, row, true);
+                            found
+                        }
+                        None => Variable::Null,
+                    })
+                    .collect();
+                let leaf = self.store.place(Leaf::Any(picked.into()), positions);
+                self.store.slots[*slot as usize] = Some(leaf);
+                if *present != M::All {
+                    let bits = self.store.spread(&bits.into(), positions);
+                    self.store.produce(*present, bits);
+                }
+            }
+            return;
+        }
         let leaf = self.store.place(Leaf::Any(values.into()), positions);
         self.store.slots[op.out as usize] = Some(leaf);
     }

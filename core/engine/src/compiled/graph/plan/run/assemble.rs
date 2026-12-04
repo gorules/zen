@@ -4,7 +4,7 @@ use crate::compiled::content::Content;
 use crate::compiled::graph::columnar::Admitted;
 use crate::compiled::graph::plan::subgraphs::Subgraphs;
 use crate::compiled::graph::plan::Plan;
-use crate::compiled::graph::{ColumnarOutput, CompiledGraph, Completed, Kind};
+use crate::compiled::graph::{ColumnarOutput, CompiledGraph, Kind};
 use crate::compiled::host::NodeHandlerExtensions;
 use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf};
 use crate::compiled::output::OutputColumn;
@@ -21,13 +21,15 @@ impl<'a> Run<'_, 'a> {
             None => leaf.clone(),
             Some(mask) => Leaf::masked(leaf.clone(), mask),
         };
-        let columns: Vec<(Arc<str>, Leaf<'a>)> = match groups.as_slice() {
+        let columns: Vec<(Arc<str>, Leaf<'a>, Option<Rc<[u64]>>)> = match groups.as_slice() {
             [Group {
                 positions: None,
                 leaves,
             }] => leaves
                 .iter()
-                .map(|(path, leaf, presence)| (path.clone(), finish(leaf, presence)))
+                .map(|(path, leaf, presence)| {
+                    (path.clone(), finish(leaf, presence), presence.clone())
+                })
                 .collect(),
             _ => {
                 let mut owner: Vec<Option<(usize, usize)>> = vec![None; rows];
@@ -69,7 +71,7 @@ impl<'a> Run<'_, 'a> {
                         if let Some(Some((first, _))) = sources.iter().find(|s| s.is_some()) {
                             if sources.iter().flatten().all(|(s, _)| s.same(first)) {
                                 if sources.iter().all(|s| s.is_some_and(|(_, m)| m.is_none())) {
-                                    return (path, (*first).clone());
+                                    return (path, (*first).clone(), None);
                                 }
                                 let mut combined = vec![0u64; rows.div_ceil(64)];
                                 for (source, bits) in sources.iter().zip(&reach) {
@@ -84,7 +86,12 @@ impl<'a> Run<'_, 'a> {
                                         }
                                     }
                                 }
-                                return (path, Leaf::masked((*first).clone(), &combined.into()));
+                                let combined: Rc<[u64]> = combined.into();
+                                return (
+                                    path,
+                                    Leaf::masked((*first).clone(), &combined),
+                                    Some(combined),
+                                );
                             }
                         }
                         let views: Vec<Option<View>> = sources
@@ -123,8 +130,25 @@ impl<'a> Run<'_, 'a> {
                             view.column.valid(at).then_some((g, &view.column, at))
                         };
                         let cell = |row: usize| located(row).map(|(_, view, at)| (view, at));
+                        let mut reached = vec![0u64; rows.div_ceil(64)];
+                        for (row, owned) in owner.iter().enumerate() {
+                            let held = owned.is_some_and(|(g, _)| {
+                                views[g].as_ref().is_some_and(|view| {
+                                    view.presence.is_none_or(|p| Bits::get(p, row))
+                                })
+                            });
+                            Bits::set(&mut reached, row, held);
+                        }
+                        let reached: Rc<[u64]> = reached.into();
+                        let done = |leaf: Leaf<'a>| {
+                            (
+                                path.clone(),
+                                Leaf::masked(leaf, &reached),
+                                Some(reached.clone()),
+                            )
+                        };
                         if let Some(array) = Self::coded_gather(rows, &views, &located) {
-                            return (path, Leaf::typed(array));
+                            return done(Leaf::typed(array));
                         }
                         let family = |column: &Column| match column.values {
                             Values::Scaled { .. }
@@ -156,7 +180,7 @@ impl<'a> Run<'_, 'a> {
                             .copied()
                             .filter(|f| families.iter().all(|x| x == f));
                         if let Some(array) = Self::typed_gather(rows, common, &cell) {
-                            return (path, Leaf::typed(array));
+                            return done(Leaf::typed(array));
                         }
                         let mut builder = ColumnBuilder::with_capacity(rows);
                         for row in 0..rows {
@@ -165,7 +189,7 @@ impl<'a> Run<'_, 'a> {
                                 None => builder.push_null(),
                             }
                         }
-                        (path, Leaf::typed(builder.finish()))
+                        done(Leaf::typed(builder.finish()))
                     })
                     .collect()
             }
@@ -174,7 +198,12 @@ impl<'a> Run<'_, 'a> {
             rows,
             columns: columns
                 .into_iter()
-                .map(|(path, leaf)| (path, OutputColumn(CompiledGraph::cleaned(&leaf))))
+                .map(|(path, leaf, presence)| {
+                    (
+                        path,
+                        OutputColumn::planned(CompiledGraph::cleaned(&leaf), presence),
+                    )
+                })
                 .collect(),
             errors: store.errors.take(),
             paths: crate::compiled::diagnostics::Paths {
@@ -340,7 +369,6 @@ impl CompiledGraph {
         columns: &Columns<'_>,
         trace: super::PlanTrace<'a>,
         output: &ColumnarOutput<'_>,
-        deferred: &[usize],
         format: crate::compiled::trace::TraceFormat,
     ) -> crate::compiled::trace::TraceBatch<'a> {
         let rows = columns.rows;
@@ -362,7 +390,7 @@ impl CompiledGraph {
         let mut failures: Vec<Option<(Arc<str>, String)>> = vec![None; rows];
         for row in 0..rows {
             let errored = output.errors.get(row).is_some_and(Option::is_some);
-            if !errored && !deferred.contains(&row) {
+            if !errored {
                 continue;
             }
             let fresh = extensions.rerun_row(row);
@@ -399,38 +427,36 @@ impl Plan {
         columns: &'a Columns<'a>,
         admitted: Admitted<'a>,
         traced: Option<crate::compiled::trace::TraceFormat>,
+        whole: bool,
+        parents: Option<super::Parents<'_>>,
     ) -> PlanOutcome<'a> {
-        if let Some(resolved) = &content.resolved_schemas {
-            let touched = graph.steps.iter().flatten().any(|step| {
-                !matches!(step.kind, Kind::Input | Kind::Output)
-                    && resolved.contains_key(&step.node.id)
-            });
-            if touched {
-                return PlanOutcome::Skipped;
-            }
-        }
         let Admitted { failures, dated } = admitted;
         let indexes: Vec<usize> = dated.iter().map(|(index, _)| *index).collect();
         let subgraphs = match Subgraphs::wanted(graph) {
-            true => Some(Arc::new(Subgraphs::resolve(graph, extensions).await)),
+            true => Some(Arc::new(
+                Box::pin(Subgraphs::resolve(graph, extensions)).await,
+            )),
             false => None,
         };
         let Some((layout, root)) = self.root(graph, columns, subgraphs.as_ref(), &indexes) else {
-            return PlanOutcome::Skipped;
+            return PlanOutcome::Refused(Arc::from("overlapping input columns"));
         };
-        let Ok(root) = root.as_ref().as_ref() else {
-            return PlanOutcome::Skipped;
+        let root = match root.as_ref() {
+            Ok(root) => root,
+            Err(refusal) => return PlanOutcome::Refused(Arc::from(refusal.to_string())),
         };
         if traced.is_some() {
-            let hosted = graph.steps.iter().flatten().any(|step| {
-                matches!(step.kind, Kind::Host(_) | Kind::Switch { .. }) || step.draws()
-            }) || root.ops.iter().any(|op| match op {
-                crate::compiled::graph::plan::Op::Child(_) => true,
-                crate::compiled::graph::plan::Op::Rows(rows) => graph
-                    .step_at(rows.node)
-                    .is_none_or(|step| matches!(step.kind, Kind::Host(_))),
-                _ => false,
-            });
+            let hosted = root.reserved
+                || graph.steps.iter().flatten().any(|step| {
+                    matches!(step.kind, Kind::Host(_) | Kind::Switch { .. }) || step.draws()
+                })
+                || root.ops.iter().any(|op| match op {
+                    crate::compiled::graph::plan::Op::Child(_) => true,
+                    crate::compiled::graph::plan::Op::Rows(rows) => graph
+                        .step_at(rows.node)
+                        .is_none_or(|step| matches!(step.kind, Kind::Host(_))),
+                    _ => false,
+                });
             if hosted {
                 if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {
                     eprintln!("columnar plan not traced: hosted node");
@@ -438,7 +464,9 @@ impl Plan {
                 return PlanOutcome::Untraced;
             }
         }
-        crate::compiled::trace::count_run();
+        if parents.is_none() && extensions.depth == 0 {
+            crate::compiled::trace::count_run();
+        }
         let overlapping = graph.steps.iter().flatten().any(|step| {
             matches!(
                 &step.kind,
@@ -475,8 +503,7 @@ impl Plan {
             settled: true,
             failures: Vec::new(),
             shreds: Vec::new(),
-            completed: Completed::default(),
-            parents: None,
+            parents,
             trace: traced.map(|_| {
                 let lazy = !overlapping && !hosted_rows;
                 let source = match (lazy && indexes.is_empty(), indexes.is_empty()) {
@@ -490,12 +517,15 @@ impl Plan {
                 trace.aliased = overlapping;
                 Box::new(trace)
             }),
+            whole,
+            nested: false,
         };
-        run.walk(root.clone()).await;
+        if run.store.errors.generation() < run.store.rows {
+            run.walk(root.clone()).await;
+        }
         let Run {
             runner,
             store,
-            completed,
             trace,
             ..
         } = run;
@@ -507,35 +537,23 @@ impl Plan {
             return PlanOutcome::Untraced;
         }
         CompiledGraph::RUNNER.with_borrow_mut(|slot| *slot = runner);
-        let rows = store.errors.deferred();
         let output = Run::assemble(store);
         let output = match (traced, trace) {
             (Some(format), Some(trace)) => {
-                let batch = graph
-                    .plan_traces(content, extensions, columns, *trace, &output, &rows, format)
-                    .await;
+                let batch = Box::pin(
+                    graph.plan_traces(content, extensions, columns, *trace, &output, format),
+                )
+                .await;
                 output.traced(batch)
             }
             _ => output,
         };
-        match rows.is_empty() {
-            true => PlanOutcome::Done(output),
-            false => PlanOutcome::Partial {
-                output,
-                rows,
-                completed,
-            },
-        }
+        PlanOutcome::Done(output)
     }
 }
 
 pub(crate) enum PlanOutcome<'a> {
-    Skipped,
+    Refused(Arc<str>),
     Untraced,
     Done(ColumnarOutput<'a>),
-    Partial {
-        output: ColumnarOutput<'a>,
-        rows: Vec<usize>,
-        completed: Completed,
-    },
 }

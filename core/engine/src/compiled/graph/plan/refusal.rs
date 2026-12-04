@@ -60,6 +60,7 @@ pub(crate) enum Refusal {
     Rebase { key: Arc<str>, base: Arc<str> },
     DuplicateName(Arc<str>),
     WholeNodes,
+    ArrayInput,
     RowRead(Arc<str>),
     Overlaps { path: Arc<str>, with: Overlap },
     ThroughDynamic(Arc<str>),
@@ -83,7 +84,6 @@ pub(crate) enum Refusal {
     Loop,
     LoopSourceAbsent,
     MissingStep,
-    ReservedOutput,
     MissingSwitch,
     NotSwitch,
     Condition(Box<Refusal>),
@@ -100,7 +100,6 @@ pub(crate) enum ChildRefusal {
     InputField,
     Whole,
     Branches,
-    Strict,
     Schemas,
 }
 
@@ -113,7 +112,6 @@ impl fmt::Display for ChildRefusal {
             ChildRefusal::InputField => "input field",
             ChildRefusal::Whole => "whole input",
             ChildRefusal::Branches => "branches",
-            ChildRefusal::Strict => "strict join",
             ChildRefusal::Schemas => "schemas",
         })
     }
@@ -166,6 +164,7 @@ impl fmt::Display for Refusal {
             Refusal::Rebase { key, base } => write!(f, "read {key} under {base}"),
             Refusal::DuplicateName(name) => write!(f, "duplicate node name {name}"),
             Refusal::WholeNodes => f.write_str("whole $nodes value"),
+            Refusal::ArrayInput => f.write_str("input may be an array"),
             Refusal::RowRead(key) => write!(f, "read {key} needs the row"),
             Refusal::Overlaps { path, with } => match with {
                 Overlap::Leaf => write!(f, "path {path} overlaps a leaf"),
@@ -194,7 +193,6 @@ impl fmt::Display for Refusal {
             Refusal::Loop => f.write_str("loop"),
             Refusal::LoopSourceAbsent => f.write_str("loop source absent"),
             Refusal::MissingStep => f.write_str("missing step"),
-            Refusal::ReservedOutput => f.write_str("reserved output"),
             Refusal::MissingSwitch => f.write_str("missing switch"),
             Refusal::NotSwitch => f.write_str("not a switch"),
             Refusal::Condition(inner) => write!(f, "condition: {inner}"),

@@ -98,6 +98,11 @@ impl TypedOp {
 
 impl Deferred {
     const VARIANTS: usize = 8;
+    pub const TYPED_ROWS: usize = 2;
+
+    pub fn plain(units: usize) -> Arc<[Piece]> {
+        (0..units).map(|_| Piece::Unit).collect()
+    }
 
     fn new(keys: Vec<SlotId>) -> Self {
         Self {
@@ -112,7 +117,7 @@ impl Deferred {
         units: usize,
         build: impl FnOnce() -> Vec<Piece>,
     ) -> Arc<[Piece]> {
-        let plain = || -> Arc<[Piece]> { (0..units).map(|_| Piece::Unit).collect() };
+        let plain = || Self::plain(units);
         self.variants
             .get_or_build(
                 |(key, pieces)| (key == seen).then(|| pieces.clone()),

@@ -103,14 +103,13 @@ impl CompiledDecision {
         invocation: &Invocation,
     ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
         if invocation.trace.is_on() {
-            return self.traced(input, invocation).await;
+            return Box::pin(self.traced(input, invocation)).await;
         }
 
-        let (compiled, content) = Self::compiled(self.single()).map_err(Invalid::evaluation)?;
+        let (compiled, content) = Self::compiled(self.prepared()).map_err(Invalid::evaluation)?;
         let content = compiled.schemas(content, &self.loader).await;
-        compiled
-            .evaluate_one(&content, &self.extensions(&content, invocation), input)
-            .await
+        let extensions = self.extensions(&content, invocation);
+        compiled.evaluate_row(&content, &extensions, input).await
     }
 
     pub(crate) async fn evaluate_batch(
@@ -126,8 +125,8 @@ impl CompiledDecision {
         contexts: &[Variable],
         invocation: &Invocation,
     ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
-        let owned: Vec<Variable> = contexts.iter().map(Variable::deep_clone).collect();
         if invocation.trace.is_on() {
+            let owned: Vec<Variable> = contexts.iter().map(Variable::deep_clone).collect();
             let start = std::time::Instant::now();
             return match self.traced_batch(&owned, contexts, invocation).await {
                 Ok((results, batch)) => {
@@ -140,11 +139,12 @@ impl CompiledDecision {
         match Self::compiled(self.prepared()) {
             Ok((compiled, content)) => {
                 let content = compiled.schemas(content, &self.loader).await;
+                let extensions = self.extensions(&content, invocation);
                 compiled
-                    .evaluate(&content, &self.extensions(&content, invocation), &owned)
+                    .evaluate_rows(&content, &extensions, contexts)
                     .await
             }
-            Err(invalid) => owned.iter().map(|_| Err(invalid.evaluation())).collect(),
+            Err(invalid) => contexts.iter().map(|_| Err(invalid.evaluation())).collect(),
         }
     }
 
@@ -232,12 +232,7 @@ impl CompiledDecision {
         let (compiled, content) = Self::compiled(self.prepared())?;
         let content = compiled.schemas(content, &self.loader).await;
         let (results, traces) = compiled
-            .traced_batch(
-                &content,
-                &self.extensions(&content, invocation),
-                owned,
-                requests,
-            )
+            .traced_batch(&content, &self.extensions(&content, invocation), owned)
             .await;
         let batch = crate::compiled::trace::TraceBatch::new(
             traces,
@@ -308,13 +303,6 @@ impl CompiledDecision {
             (Arc::new(content), plan)
         });
         (content, plan)
-    }
-
-    fn single(&self) -> (&Arc<Content>, &CompiledPlan) {
-        match (self.prepared.get(), self.hosted.get()) {
-            (None, None) => self.hosted(),
-            _ => self.prepared(),
-        }
     }
 
     fn tracing(&self) -> (&Arc<Content>, &CompiledPlan) {

@@ -14,18 +14,15 @@ mod schema;
 use crate::compiled::content::Content;
 use crate::compiled::host::graph::walker::StableDiDecisionGraph;
 use crate::compiled::host::NodeHandlerExtensions;
-use crate::decision_graph::graph::DecisionGraphResponse;
 use crate::{DecisionGraphValidationError, EvaluationError};
 use schedule::Segment;
-use state::Completed;
 use state::Host;
 use state::NodeColumn;
-pub(crate) use state::{Nesting, State};
+
 use std::cell::RefCell;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
-use step::{Body, Condition, Hit, Kind, Step, Transform};
+use step::{Body, Condition, Kind, Step, Transform};
 use zen_expression::lane::Columns;
 use zen_expression::lane::LaneRunner;
 use zen_expression::Variable;
@@ -38,6 +35,7 @@ pub struct CompiledGraph {
     plan: OnceLock<plan::Plan>,
     template: OnceLock<Arc<crate::compiled::trace::collect::Template>>,
     census: usize,
+    seen: std::sync::RwLock<Arc<[Arc<str>]>>,
 }
 
 pub struct CompiledPlan(Result<CompiledGraph, Invalid>);
@@ -159,139 +157,33 @@ impl CompiledGraph {
             .map_err(|refusal| refusal.to_string())
     }
 
-    pub(crate) async fn evaluate(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        inputs: &[Variable],
-    ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
-        self.resumed(content, extensions, inputs, None).await
-    }
-
-    pub(in crate::compiled::graph) async fn resumed(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        inputs: &[Variable],
-        completed: Option<&Completed>,
-    ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
-        let start = Instant::now();
-        let nesting = Nesting {
-            completed,
-            ..Nesting::default()
-        };
-        let state = self
-            .run(
-                Host {
-                    content,
-                    extensions,
-                },
-                inputs,
-                nesting,
-            )
-            .await;
-        let performance = format!("{:.1?}", start.elapsed());
-        state
-            .errors
-            .into_vec()
-            .into_iter()
-            .zip(state.results)
-            .map(|(error, result)| match error {
-                Some(error) => Err(error),
-                None => Ok(DecisionGraphResponse {
-                    performance: performance.clone(),
-                    result: result.unwrap_or_else(Variable::empty_object),
-                    trace: None,
-                }),
-            })
-            .collect()
-    }
-
     pub(crate) async fn traced_batch(
         &self,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         inputs: &[Variable],
-        requests: &[Variable],
     ) -> (
         Vec<Result<Variable, Box<EvaluationError>>>,
         crate::compiled::trace::batch::Traces<'static>,
     ) {
-        let nesting = Nesting {
-            traced: true,
-            ..Nesting::default()
-        };
-        let mut state = self
-            .run(
-                Host {
-                    content,
-                    extensions,
-                },
-                inputs,
-                nesting,
-            )
-            .await;
-        let mut traces = state.traces.take().unwrap_or_else(|| {
-            crate::compiled::trace::batch::Traces::new(self.template().clone(), 0, inputs.len())
-        });
-        let errors = state.errors.into_vec();
+        let mut traces =
+            crate::compiled::trace::batch::Traces::new(self.template().clone(), 0, inputs.len());
         let mut results = Vec::with_capacity(inputs.len());
-        for (row, (error, result)) in errors.into_iter().zip(state.results).enumerate() {
-            match error {
-                None => results.push(Ok(result.unwrap_or_else(Variable::empty_object))),
-                Some(error) => {
-                    let Some(request) = requests.get(row) else {
-                        results.push(Err(error));
-                        continue;
-                    };
-                    let fresh = extensions.rerun_row(row);
-                    let traced = traced::Traced {
-                        graph: self,
-                        content,
-                        extensions: &fresh,
-                        parent: None,
-                    };
-                    let run = Box::pin(traced.run(request.deep_clone())).await;
-                    if let Some(slot) = traces.replaced.get_mut(row) {
-                        *slot = Some(run.recording);
-                    }
-                    results.push(Err(error));
-                }
+        for (row, input) in inputs.iter().enumerate() {
+            let fresh = extensions.row(row);
+            let traced = traced::Traced {
+                graph: self,
+                content,
+                extensions: &fresh,
+                parent: None,
+            };
+            let run = Box::pin(traced.run(input.clone())).await;
+            if let Ok(result) = &run.result {
+                crate::decision_graph::cleaner::VariableCleaner::new().clean(result);
             }
+            traces.replaced[row] = Some(run.recording);
+            results.push(run.result);
         }
         (results, traces)
-    }
-
-    pub(crate) async fn evaluate_one(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        input: Variable,
-    ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
-        let start = Instant::now();
-        let inputs = [input];
-        let state = self
-            .run(
-                Host {
-                    content,
-                    extensions,
-                },
-                &inputs,
-                Nesting::default(),
-            )
-            .await;
-        if let Some(error) = state.errors.into_vec().into_iter().next().flatten() {
-            return Err(error);
-        }
-        Ok(DecisionGraphResponse {
-            performance: format!("{:.1?}", start.elapsed()),
-            result: state
-                .results
-                .into_iter()
-                .next()
-                .flatten()
-                .unwrap_or_else(Variable::empty_object),
-            trace: None,
-        })
     }
 }

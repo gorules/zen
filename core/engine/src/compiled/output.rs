@@ -1,9 +1,25 @@
-use crate::compiled::leaf::{Json, Leaf};
+use crate::compiled::leaf::{Bits, Json, Leaf};
 use std::sync::Arc;
 use zen_expression::lane::Column;
 use zen_expression::Variable;
 
-pub struct OutputColumn<'a>(pub(crate) Leaf<'a>);
+pub struct OutputColumn<'a>(
+    pub(crate) Leaf<'a>,
+    std::cell::OnceCell<Option<Vec<u64>>>,
+    Nulls,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Nulls {
+    Dropped,
+    Kept,
+    Nested,
+}
+
+pub(crate) enum Presence {
+    Values,
+    Exact(Option<Vec<u64>>),
+}
 
 enum Part {
     Leaf(Box<str>, usize),
@@ -60,7 +76,13 @@ impl Layout {
         Some(parts)
     }
 
-    fn fill(parts: &[Part], cells: &[Json], row: usize, out: &mut Vec<u8>) -> bool {
+    fn fill(
+        parts: &[Part],
+        cells: &[Json],
+        present: &[Presence],
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
         let mut any = false;
         for part in parts {
             let mark = out.len();
@@ -68,14 +90,26 @@ impl Layout {
                 out.push(b',');
             }
             let written = match part {
-                Part::Leaf(label, index) => {
-                    out.extend_from_slice(label.as_bytes());
-                    cells[*index].write(row, out)
-                }
+                Part::Leaf(label, index) => match &present[*index] {
+                    Presence::Values => {
+                        out.extend_from_slice(label.as_bytes());
+                        cells[*index].write(row, out)
+                    }
+                    Presence::Exact(bits) => {
+                        match bits.as_ref().is_none_or(|b| Bits::get(b, row)) {
+                            true => {
+                                out.extend_from_slice(label.as_bytes());
+                                cells[*index].write(row, out);
+                                true
+                            }
+                            false => false,
+                        }
+                    }
+                },
                 Part::Branch(label, children) => {
                     out.extend_from_slice(label.as_bytes());
                     out.push(b'{');
-                    let filled = Self::fill(children, cells, row, out);
+                    let filled = Self::fill(children, cells, present, row, out);
                     out.push(b'}');
                     filled
                 }
@@ -95,17 +129,28 @@ impl Layout {
             .collect()
     }
 
+    pub(crate) fn presence(columns: &[(Arc<str>, OutputColumn)], rows: usize) -> Vec<Presence> {
+        columns
+            .iter()
+            .map(|(path, column)| match column.kept(path) {
+                false => Presence::Values,
+                true => Presence::Exact(column.1.get_or_init(|| column.0.presence(rows)).clone()),
+            })
+            .collect()
+    }
+
     pub(crate) fn write(
         &self,
         columns: &[(Arc<str>, OutputColumn)],
         cells: &[Json],
+        present: &[Presence],
         row: usize,
         out: &mut Vec<u8>,
     ) {
         match &self.0 {
             Some(parts) => {
                 out.push(b'{');
-                Self::fill(parts, cells, row, out);
+                Self::fill(parts, cells, present, row, out);
                 out.push(b'}');
             }
             None => {
@@ -121,7 +166,7 @@ pub struct RecordsView<'c> {
     pub fields: Vec<(&'c str, Column<'c>, &'c [u64])>,
 }
 
-impl OutputColumn<'_> {
+impl<'a> OutputColumn<'a> {
     pub fn column(&self) -> Column<'_> {
         self.0.column()
     }
@@ -146,17 +191,85 @@ impl OutputColumn<'_> {
         self.0.get(row)
     }
 
-    pub(crate) fn row(columns: &[(Arc<str>, OutputColumn)], row: usize) -> Variable {
-        let object = Variable::empty_object();
+    pub(crate) fn new(leaf: Leaf<'a>) -> Self {
+        OutputColumn(leaf, std::cell::OnceCell::new(), Nulls::Dropped)
+    }
+
+    pub(crate) fn exact(leaf: Leaf<'a>) -> Self {
+        OutputColumn(leaf, std::cell::OnceCell::new(), Nulls::Kept)
+    }
+
+    pub(crate) fn planned(leaf: Leaf<'a>, presence: Option<std::rc::Rc<[u64]>>) -> Self {
+        let known = std::cell::OnceCell::new();
+        let _ = known.set(presence.map(|bits| bits.to_vec()));
+        OutputColumn(leaf, known, Nulls::Nested)
+    }
+
+    fn kept(&self, path: &str) -> bool {
+        match self.2 {
+            Nulls::Dropped => false,
+            Nulls::Kept => true,
+            Nulls::Nested => path.contains('.'),
+        }
+    }
+
+    pub(crate) fn present(&self, row: usize) -> bool {
+        self.1
+            .get_or_init(|| self.0.presence(self.0.len()))
+            .as_ref()
+            .is_none_or(|bits| Bits::get(bits, row))
+    }
+
+    const WIDE: usize = 32;
+
+    #[inline(always)]
+    fn each<'c>(
+        columns: &'c [(Arc<str>, OutputColumn)],
+        row: usize,
+        mut sink: impl FnMut(&'c str, Variable),
+    ) -> Option<Variable> {
         for (path, column) in columns {
+            let kept = column.kept(path);
+            if kept && !column.present(row) {
+                continue;
+            }
             match (path.is_empty(), column.get(row)) {
-                (_, Variable::Null) => {}
-                (true, value) => return value,
-                (false, value) => {
-                    object.dot_insert(path, value);
-                }
+                (true, Variable::Null) => {}
+                (_, Variable::Null) if !kept => {}
+                (true, value) => return Some(value),
+                (false, value) => sink(path, value),
             }
         }
-        object
+        None
+    }
+
+    pub(crate) fn row(columns: &[(Arc<str>, OutputColumn)], row: usize) -> Variable {
+        if columns.len() <= Self::WIDE {
+            let object = Variable::empty_object();
+            return Self::each(columns, row, |path, value| {
+                object.dot_insert(path, value);
+            })
+            .unwrap_or(object);
+        }
+        let mut values: Vec<(&str, Variable)> = Vec::with_capacity(columns.len());
+        if let Some(root) = Self::each(columns, row, |path, value| values.push((path, value))) {
+            return root;
+        }
+        match values.iter().all(|(path, _)| !path.contains('.')) {
+            true => {
+                let mut map = zen_types::variable::VariableMap::with_capacity(values.len());
+                for (path, value) in values {
+                    map.insert_str(path, value);
+                }
+                Variable::from_object(map)
+            }
+            false => {
+                let object = Variable::empty_object();
+                for (path, value) in values {
+                    object.dot_insert(path, value);
+                }
+                object
+            }
+        }
     }
 }

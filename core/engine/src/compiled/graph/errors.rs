@@ -20,10 +20,6 @@ impl<E> RowErrors<E> {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.errors.len()
-    }
-
     pub fn ok(&self, row: usize) -> bool {
         self.errors.get(row).is_some_and(Option::is_none)
     }
@@ -45,26 +41,9 @@ impl<E> RowErrors<E> {
         }
     }
 
-    pub fn fill(&mut self, error: impl Fn() -> E) {
-        for row in 0..self.errors.len() {
-            self.set(row, error());
-        }
-    }
-
-    pub fn into_vec(self) -> Vec<Option<E>> {
-        self.errors
-    }
-
     pub fn take(&mut self) -> Vec<Option<E>> {
         self.failed = 0;
         std::mem::take(&mut self.errors)
-    }
-
-    pub fn live(&self, rows: &Rc<[usize]>) -> Rc<[usize]> {
-        match self.failed == 0 || rows.iter().all(|&row| self.ok(row)) {
-            true => rows.clone(),
-            false => rows.iter().copied().filter(|&row| self.ok(row)).collect(),
-        }
     }
 
     pub fn alive(&self, positions: Option<Rc<[usize]>>, seen: &mut usize) -> Option<Rc<[usize]>> {
@@ -90,22 +69,6 @@ impl<E> RowErrors<E> {
             (false, true) => None,
             (false, false) => positions,
         }
-    }
-}
-
-impl RowErrors<Box<EvaluationError>> {
-    pub fn fault(&mut self, row: usize, error: NodeError) {
-        self.set(
-            row,
-            Box::new(NodeError::new(error.node_id, error.source).failure()),
-        );
-    }
-
-    pub fn fail(&mut self, row: usize, node: &DecisionNode, message: String) {
-        self.set(
-            row,
-            Box::new(NodeError::new(node.id.clone(), message).failure()),
-        );
     }
 }
 
@@ -135,7 +98,6 @@ pub(crate) struct SharedErrors {
     rows: RowErrors<Rc<EvaluationError>>,
     known: HashMap<(Arc<str>, Rc<str>), Rc<EvaluationError>>,
     last: Option<Known>,
-    deferral: Rc<EvaluationError>,
 }
 
 impl std::ops::Deref for SharedErrors {
@@ -158,10 +120,6 @@ impl SharedErrors {
             rows: RowErrors::new(rows),
             known: HashMap::default(),
             last: None,
-            deferral: Rc::new(NodeError::failure(NodeError::new(
-                Arc::from(""),
-                Failure(Rc::from("deferred")),
-            ))),
         }
     }
 
@@ -207,24 +165,5 @@ impl SharedErrors {
         if self.ok(row) {
             self.rows.set(row, error.clone());
         }
-    }
-
-    pub fn defer(&mut self, row: usize) {
-        let deferral = self.deferral.clone();
-        self.share(row, &deferral);
-    }
-
-    pub fn deferred(&self) -> Vec<usize> {
-        self.rows
-            .errors
-            .iter()
-            .enumerate()
-            .filter(|(_, error)| {
-                error
-                    .as_ref()
-                    .is_some_and(|e| Rc::ptr_eq(e, &self.deferral))
-            })
-            .map(|(row, _)| row)
-            .collect()
     }
 }

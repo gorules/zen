@@ -129,6 +129,7 @@ pub(crate) struct Store<'a> {
     viewed: Vec<(SlotId, M, bool, Leaf<'a>)>,
     listings: std::cell::RefCell<Vec<Cached<'a>>>,
     pub(super) counts: (usize, usize),
+    pub(super) vacant: Vec<SlotId>,
 }
 
 impl Drop for Store<'_> {
@@ -196,6 +197,7 @@ impl<'a> Store<'a> {
             viewed: Vec::new(),
             listings: std::cell::RefCell::new(Vec::new()),
             counts: (0, 0),
+            vacant: Vec::new(),
         }
     }
 
@@ -275,6 +277,33 @@ impl<'a> Store<'a> {
                 bits
             }
         }
+    }
+
+    pub(super) fn missing(&self, seg: &SegPlan, path: &str, r: Ref) -> bool {
+        (!path.contains('.') || Self::bounded(seg, r.present, r.slot)) && self.absent(seg, r.slot)
+    }
+
+    fn bounded(seg: &SegPlan, m: M, slot: SlotId) -> bool {
+        let M::Id(id) = m else {
+            return false;
+        };
+        match seg.masks.exprs.get(id as usize) {
+            Some(Expr::Validity(s) | Expr::Valued(s)) => *s == slot,
+            Some(Expr::And(a, b)) => Self::bounded(seg, *a, slot) || Self::bounded(seg, *b, slot),
+            _ => false,
+        }
+    }
+
+    fn absent(&self, seg: &SegPlan, slot: SlotId) -> bool {
+        let Some(Source::Input(index)) = seg.slots.get(slot as usize).map(|info| &info.source)
+        else {
+            return false;
+        };
+        self.input
+            .columns
+            .get(*index)
+            .and_then(|(_, column)| column.resolved_validity())
+            .is_some_and(|(bits, offset)| Bits::range(bits, offset, offset + self.rows, false))
     }
 
     fn region(&mut self, seg: &SegPlan, m: M) -> usize {

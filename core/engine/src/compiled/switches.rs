@@ -4,6 +4,7 @@ pub(crate) struct Switches {
     typed: AtomicBool,
     census: AtomicBool,
     compilations: AtomicUsize,
+    plans: AtomicUsize,
 }
 
 impl Switches {
@@ -17,6 +18,14 @@ impl Switches {
 
     pub fn compiled(&self) {
         self.compilations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn planned_once(&self) {
+        self.plans.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn plans(&self) -> usize {
+        self.plans.load(Ordering::Relaxed)
     }
 
     pub fn compilations(&self) -> usize {
@@ -36,4 +45,5 @@ pub(crate) static SWITCHES: Switches = Switches {
     typed: AtomicBool::new(true),
     census: AtomicBool::new(false),
     compilations: AtomicUsize::new(0),
+    plans: AtomicUsize::new(0),
 };

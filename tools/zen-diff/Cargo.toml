@@ -1,0 +1,22 @@
+[package]
+name = "zen-diff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "zen-diff"
+path = "src/main.rs"
+
+[dependencies]
+zen-engine = { path = "../../core/engine", features = ["arbitrary_precision"] }
+zen-expression = { path = "../../core/expression", features = ["arbitrary_precision"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+rust_decimal = { workspace = true }
+chrono = { workspace = true }
+bumpalo = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+anyhow = { workspace = true }

@@ -1,0 +1,34 @@
+{
+  "id": "known-k4",
+  "known_as": "K4",
+  "area": "columns",
+  "cluster": "graph-columns-object-identity",
+  "title": "One input object reached through two keys becomes two copies in graph columns",
+  "severity": "high",
+  "severity_rationale": "Different result on columns.typed and columns.lane, structs layout; the spec marks the V1 behaviour as a question.",
+  "modes": [
+    "columns.typed",
+    "columns.lane"
+  ],
+  "input": {
+    "o": {
+      "v": 1
+    }
+  },
+  "v1": {
+    "sameObject": true,
+    "rightTag": "L"
+  },
+  "v2": {
+    "sameObject": false,
+    "rightTag": "none"
+  },
+  "repro": "zen-diff check cases/known-k4.json --modes columns --format text",
+  "root_cause": "V1 hands the function node one shared object for both keys; V2 rebuilds each key from its own struct column. Spec 42-functions-data documents the V1 behaviour as a question.",
+  "verdict": "known",
+  "v1_bug": false,
+  "hunt": "seed",
+  "found": "2026-12-03",
+  "reason": "Found by zen-diff on the spec chapters before the first hunt; reproduced and trimmed by hand.",
+  "case_file": "cases/known-k4.json"
+}

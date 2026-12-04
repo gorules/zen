@@ -6070,6 +6070,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zen-diff"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bumpalo",
+ "chrono",
+ "clap",
+ "csv",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zen-engine",
+ "zen-expression",
+]
+
+[[package]]
 name = "zen-engine"
 version = "2.1.8"
 dependencies = [

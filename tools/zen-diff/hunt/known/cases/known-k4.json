@@ -1,0 +1,76 @@
+{
+  "graph": {
+    "raw": {
+      "edges": [
+        {
+          "id": "e0",
+          "sourceHandle": null,
+          "sourceId": "input",
+          "targetId": "share"
+        },
+        {
+          "id": "e1",
+          "sourceHandle": null,
+          "sourceId": "share",
+          "targetId": "f"
+        },
+        {
+          "id": "e2",
+          "sourceHandle": null,
+          "sourceId": "f",
+          "targetId": "output"
+        }
+      ],
+      "nodes": [
+        {
+          "content": {},
+          "id": "input",
+          "name": "input",
+          "type": "inputNode"
+        },
+        {
+          "content": {
+            "expressions": [
+              {
+                "id": "x0",
+                "key": "left",
+                "value": "o"
+              },
+              {
+                "id": "x1",
+                "key": "right",
+                "value": "o"
+              }
+            ],
+            "passThrough": false
+          },
+          "id": "share",
+          "name": "share",
+          "type": "expressionNode"
+        },
+        {
+          "content": {
+            "source": "export const handler = async (input) => { input.left.tag = 'L'; return { sameObject: input.left === input.right, rightTag: input.right.tag ?? 'none' }; };"
+          },
+          "id": "f",
+          "name": "f",
+          "type": "functionNode"
+        },
+        {
+          "content": {},
+          "id": "output",
+          "name": "output",
+          "type": "outputNode"
+        }
+      ]
+    }
+  },
+  "name": "data: one input object reached through two keys is one JS object (shrunk)",
+  "rows": [
+    {
+      "o": {
+        "v": 1
+      }
+    }
+  ]
+}

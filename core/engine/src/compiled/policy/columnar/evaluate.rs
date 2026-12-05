@@ -78,6 +78,52 @@ impl PolicyPlan {
             .collect()
     }
 
+    fn absent(&self, artifact: &EvalArtifact, sheet: &Sheet) -> Vec<Arc<str>> {
+        let missing = |path: &str| {
+            !sheet
+                .entries
+                .iter()
+                .any(|e| Sheet::related(&e.path, path).is_some())
+                && !sheet.refs.iter().any(|r| Sheet::related(r, path).is_some())
+                && self.flats().enumerate().all(|(block, plan)| {
+                    plan.iteration.is_some()
+                        || !self
+                            .rule(block)
+                            .kind
+                            .write_sites()
+                            .iter()
+                            .any(|site| Sheet::related(&site.path, path).is_some())
+                })
+        };
+        let mut absent: Vec<Arc<str>> = Vec::new();
+        for (_, path, owner) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
+            if absent.contains(path) {
+                continue;
+            }
+            let (mut at, mut above) = (path.clone(), owner.clone());
+            let mut found = false;
+            for _ in 0..16 {
+                if !missing(&at) {
+                    break;
+                }
+                match above
+                    .as_deref()
+                    .and_then(|owner| artifact.entity_sources.get(owner))
+                {
+                    Some(source) => (at, above) = (source.path.clone(), source.owner.clone()),
+                    None => {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                absent.push(path.clone());
+            }
+        }
+        absent
+    }
+
     #[cold]
     fn unentitied(&self, artifact: &EvalArtifact, sheet: &Sheet) {
         let safe = self.safe(artifact);
@@ -87,9 +133,7 @@ impl PolicyPlan {
                 continue;
             }
             seen.push(path);
-            let why = if !artifact.reference_fields.is_empty() {
-                "reference fields"
-            } else if !safe.iter().any(|(_, p, _)| p == path) {
+            let why = if !safe.iter().any(|(_, p, _)| p == path) {
                 match (
                     self.members_safe(name, path),
                     self.readers_safe(artifact, path),
@@ -268,12 +312,27 @@ impl PolicyPlan {
         columns: &'a Columns<'a>,
         context: &EvaluationContext,
     ) -> ColumnarOutput<'a> {
+        self.evaluate_shredded(artifact, policy_path, goals, columns, None, context)
+    }
+
+    pub(crate) fn evaluate_shredded<'a>(
+        &self,
+        artifact: &EvalArtifact,
+        policy_path: &Arc<str>,
+        goals: &[Arc<str>],
+        columns: &'a Columns<'a>,
+        inputs: Option<&[Variable]>,
+        context: &EvaluationContext,
+    ) -> ColumnarOutput<'a> {
         let resolved = columns.resolved();
         let columns = resolved.as_ref().unwrap_or(columns);
         let rows = columns.rows;
         let request = |row: usize| EvaluateRequest {
             policy_path: policy_path.clone(),
-            input: columns.row(row),
+            input: match inputs {
+                Some(inputs) => inputs[row].clone(),
+                None => columns.row(row),
+            },
             goals: goals.to_vec(),
             trace: crate::compiled::trace::TraceFormat::Off,
         };
@@ -295,10 +354,13 @@ impl PolicyPlan {
                 .map(|field| field.path.clone())
                 .collect();
         }
+        let absent = self.absent(artifact, &sheet);
         let shared = referenced
             || self.delegating()
             || self.flats().any(|plan| match &plan.iteration {
-                Some((_, path, _)) => !sheet.entities.iter().any(|e| e.path == *path),
+                Some((_, path, _)) => {
+                    !sheet.entities.iter().any(|e| e.path == *path) && !absent.contains(path)
+                }
                 None => false,
             });
         if shared && Census::on() {
@@ -316,10 +378,7 @@ impl PolicyPlan {
                 Census::record(format!("policy rows | shared | {why}"), rows, 0);
             }
         }
-        let converted = !shared;
-        if converted {
-            sheet.dates(&artifact.input_schema, context.timezone());
-        }
+        sheet.dates(&artifact.input_schema, context.timezone());
         let mut dated: Option<Vec<bool>> = None;
         let mut fallback = vec![false; rows];
         let mut erred = false;
@@ -330,7 +389,7 @@ impl PolicyPlan {
                 columns,
                 &sheet.entities,
                 goals,
-                converted,
+                true,
                 unresolved.is_some(),
             )
             .map(|mut sure| {
@@ -369,10 +428,18 @@ impl PolicyPlan {
             if sure.as_ref().is_some_and(|sure| sure[row]) {
                 continue;
             }
+            if !shared
+                && unresolved
+                    .as_ref()
+                    .is_some_and(|unresolved| unresolved[row])
+            {
+                fallback[row] = true;
+                continue;
+            }
             let req = request(row);
-            let dated = dated.get_or_insert_with(|| match converted {
-                true => sheet.dated(),
-                false => vec![false; rows],
+            let dated = dated.get_or_insert_with(|| match shared {
+                true => vec![true; rows],
+                false => sheet.dated(),
             });
             if !dated[row]
                 && artifact
@@ -386,7 +453,7 @@ impl PolicyPlan {
                 }
                 continue;
             }
-            match artifact.prepare(&req, context.timezone()) {
+            match artifact.prepare(&req, context.timezone(), shared && inputs.is_some()) {
                 Err(error) => {
                     errors[row] = Some(error);
                     erred = true;
@@ -443,33 +510,33 @@ impl PolicyPlan {
                 listed: RefCell::new(Vec::new()),
                 casts: RefCell::new(Vec::new()),
                 present: self.gates.iter().map(|_| OnceCell::new()).collect(),
+                layout: Sheet::layout(columns),
+                absent,
                 owners: self
                     .flats()
                     .map(|plan| plan.iteration.as_ref().map(|(_, path, _)| path.clone()))
                     .collect(),
             };
             pass.walk(self.root.clone(), live);
-            let owning = |row: usize| {
-                pass.state.hosts.get(row).is_some_and(Option::is_some)
-                    || pass.stores[row].get().is_some()
+            let owning = |pass: &Pass, row: usize| {
+                !pass.fallback.fallen(row)
+                    && pass.state.failures[row].is_none()
+                    && (pass.state.hosts.get(row).is_some_and(Option::is_some)
+                        || pass.stores[row].get().is_some())
             };
-            let owns = (0..rows).any(owning);
+            let owns = (0..rows).any(|row| owning(&pass, row));
             if owns {
                 (0..pass.sheet.entities.len()).for_each(|at| pass.sheet.retire(at));
             }
             let owned: Vec<Option<Variable>> = match owns {
                 false => Vec::new(),
                 true => (0..rows)
-                    .map(|row| {
-                        match pass.state.hosts.get(row).is_some_and(Option::is_some)
-                            || pass.stores[row].get().is_some()
-                        {
-                            true => pass
-                                .host(row)
-                                .map(|host| host.state.env().shallow_clone())
-                                .and(pass.stores[row].get().cloned()),
-                            false => None,
-                        }
+                    .map(|row| match owning(&pass, row) {
+                        true => pass
+                            .host(row)
+                            .map(|host| host.state.env().shallow_clone())
+                            .and(pass.stores[row].get().cloned()),
+                        false => None,
                     })
                     .collect(),
             };
@@ -512,7 +579,6 @@ impl PolicyPlan {
         }
         if Census::on() {
             Census::record("policy hosted | rows".into(), hosted.len(), 0);
-            Census::record("policy rows | objects after walk".into(), finished.len(), 0);
         }
         let requests: Vec<EvaluateRequest> = hosted.iter().map(|&row| request(row)).collect();
         context.restart(&hosted);
@@ -533,22 +599,25 @@ impl PolicyPlan {
                 },
             );
         }
+        if Census::on() {
+            Census::record("policy rows | objects after walk".into(), finished.len(), 0);
+        }
         let mut shredder = Shredder::new(rows);
         for &row in &finished {
             match owned.get(row) {
-                Some(Some(store)) => shredder.visit(store, 0, row),
-                _ => shredder.visit(&sheet.object(row), 0, row),
+                Some(Some(store)) => shredder.kept(store, 0, row),
+                _ => shredder.kept(&sheet.object(row), 0, row),
             }
         }
         for (&row, result) in hosted.iter().zip(evaluated) {
             match result {
-                Ok(result) => shredder.visit(&result.output, 0, row),
+                Ok(result) => shredder.kept(&result.output, 0, row),
                 Err(error) => errors[row] = Some(error),
             }
         }
         output(
             rows,
-            shredder.output(),
+            shredder.exact(),
             errors,
             Paths {
                 hosted: hosted.len(),

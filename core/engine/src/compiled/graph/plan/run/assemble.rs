@@ -16,7 +16,8 @@ impl<'a> Run<'_, 'a> {
     fn assemble(store: Store<'a>) -> ColumnarOutput<'a> {
         let rows = store.rows;
         let mut store = store;
-        let groups = std::mem::take(&mut store.groups);
+        let mut groups = std::mem::take(&mut store.groups);
+        groups.retain(|group| group.positions.as_ref().is_none_or(|p| !p.is_empty()));
         let finish = |leaf: &Leaf<'a>, presence: &Option<Rc<[u64]>>| match presence {
             None => leaf.clone(),
             Some(mask) => Leaf::masked(leaf.clone(), mask),

@@ -203,10 +203,21 @@ impl CompiledGraph {
         if validator.is_none() && !Self::schematic(step, content) {
             return Admitted::default();
         }
-        let data = Self::input_data(columns);
-        if let Some(given) = given {
-            data.seed(given.iter().cloned().collect());
-        }
+        let data = match given {
+            Some([given]) => {
+                let values: Rc<[Variable]> = Rc::from([given.clone()]);
+                let data = Data::plain(Rc::from([0usize]), values.clone());
+                data.seed(values);
+                data
+            }
+            _ => {
+                let data = Self::input_data(columns);
+                if let Some(given) = given {
+                    data.seed(given.iter().cloned().collect());
+                }
+                data
+            }
+        };
         let failures = Box::pin(self.validate_input(step, &data, &[], content, extensions)).await;
         Admitted {
             failures: failures

@@ -101,7 +101,7 @@ impl<'a> Run<'_, 'a> {
         let local = positions.map_or(rows, |p| p.len());
         let single = [positions.and_then(|p| p.first().copied()).unwrap_or(0)];
         let uniform = op.uniform && local > 1;
-        let keyed = match op.stable && !uniform {
+        let keyed = match op.stable && !uniform && local > 1 {
             true => {
                 let hints: Vec<Option<(Rc<[i32]>, usize)>> = op
                     .reads
@@ -156,7 +156,13 @@ impl<'a> Run<'_, 'a> {
                 out.detach();
             }
         }
+        let one = rows == 1 && local == 1 && !uniform && keyed.is_none();
         for (slot, out) in op.outs.iter().zip(outs.iter_mut()) {
+            if let Some(value) = one.then(|| Array::single(out)).flatten() {
+                let leaf = self.store.place(Leaf::Any(Rc::from([value])), positions);
+                self.store.slots[*slot as usize] = Some(leaf);
+                continue;
+            }
             let array = Array::from_output(out);
             let leaf = match (uniform, &keyed) {
                 (true, _) => match Self::templated(&array, local) {

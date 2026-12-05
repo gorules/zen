@@ -33,6 +33,8 @@ impl<K> Default for Runs<K> {
 }
 
 impl<K: Hash + Eq> Runs<K> {
+    const KEPT: usize = 4096;
+
     pub fn run(&self, key: &K) -> Option<usize> {
         self.runs
             .read()
@@ -45,6 +47,9 @@ impl<K: Hash + Eq> Runs<K> {
             return;
         }
         if let Ok(mut runs) = self.runs.write() {
+            if runs.len() >= Self::KEPT && !runs.contains_key(&key) {
+                return;
+            }
             runs.insert(key, run);
         }
     }

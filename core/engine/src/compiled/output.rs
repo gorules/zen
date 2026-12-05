@@ -11,7 +11,6 @@ pub struct OutputColumn<'a>(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Nulls {
-    Dropped,
     Kept,
     Nested,
 }
@@ -191,10 +190,6 @@ impl<'a> OutputColumn<'a> {
         self.0.get(row)
     }
 
-    pub(crate) fn new(leaf: Leaf<'a>) -> Self {
-        OutputColumn(leaf, std::cell::OnceCell::new(), Nulls::Dropped)
-    }
-
     pub(crate) fn exact(leaf: Leaf<'a>) -> Self {
         OutputColumn(leaf, std::cell::OnceCell::new(), Nulls::Kept)
     }
@@ -207,7 +202,6 @@ impl<'a> OutputColumn<'a> {
 
     fn kept(&self, path: &str) -> bool {
         match self.2 {
-            Nulls::Dropped => false,
             Nulls::Kept => true,
             Nulls::Nested => path.contains('.'),
         }

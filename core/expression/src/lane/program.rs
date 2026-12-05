@@ -616,9 +616,7 @@ impl Op {
             Op::Closure(c) => c.list == reg || c.imports.iter().any(|(from, _)| *from == reg),
             Op::Switch(switch) => switch.subject == Subject::Reg(reg),
             Op::Num { a, b, .. } | Op::Cmp { a, b, .. } => operand(a) || operand(b),
-            Op::LoadCall(call) => {
-                call.args.contains(&reg) || call.scratch == reg || call.call.reads(reg)
-            }
+            Op::LoadCall(_) => false,
             Op::DollarInsert { value, .. } => *value == reg,
         }
     }
@@ -891,10 +889,17 @@ impl Program {
         };
         let site_key = |site: u32| keys.get(site as usize).and_then(|k| k.as_deref());
         let mut lists: Vec<Reg> = Vec::new();
+        let mut loaded: Vec<Reg> = Vec::new();
         for step in &self.steps {
             let op = &step.op;
             let source = Self::site_of(op).and_then(site_key);
+            let raw = match op {
+                Op::Env { .. } | Op::Path { .. } => source == Some(key),
+                Op::Coalesce { a, .. } => loaded.contains(a),
+                _ => false,
+            };
             let derived = match op {
+                _ if raw => true,
                 Op::Closure(c)
                     if source == Some(key) || (c.source.is_none() && lists.contains(&c.list)) =>
                 {
@@ -924,6 +929,15 @@ impl Program {
                     }
                     false
                 }
+                Op::LoadCall(call)
+                    if source == Some(key)
+                        && matches!(
+                            call.kind,
+                            FunctionKind::Internal(crate::functions::InternalFunction::Len)
+                        ) =>
+                {
+                    false
+                }
                 _ if source.is_some_and(related) => return false,
                 Op::Len { .. } => false,
                 Op::Call {
@@ -940,12 +954,16 @@ impl Program {
             }
             if let Some(dst) = op.dst() {
                 lists.retain(|r| *r != dst);
+                loaded.retain(|r| *r != dst);
                 if derived {
                     lists.push(dst);
                 }
+                if raw {
+                    loaded.push(dst);
+                }
             }
         }
-        true
+        !loaded.contains(&self.out) && self.outputs.iter().all(|out| !loaded.contains(out))
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]

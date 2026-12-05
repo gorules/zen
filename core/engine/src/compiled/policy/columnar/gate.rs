@@ -21,7 +21,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         if inputs().any(|(_, order)| order != Ordering::Greater) {
             let held: Vec<bool> = (0..rows)
-                .map(|row| object(self.sheet.object(row).dot(path)))
+                .map(|row| object(self.sheet.view(row).dot(path)))
                 .collect();
             return (!held.iter().all(|&h| h)).then(|| held.into());
         }

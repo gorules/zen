@@ -122,6 +122,7 @@ pub(crate) struct Store<'a> {
     masked: Vec<(SlotId, M, Leaf<'a>)>,
     shared: Vec<(usize, Rc<[u64]>)>,
     pub(super) ones: Rc<[u64]>,
+    none: Option<Rc<[u64]>>,
     pub(super) errors: SharedErrors,
     pub(super) groups: Vec<Group<'a>>,
     pub(super) hints: Vec<(SlotId, Rc<[i32]>, usize)>,
@@ -190,6 +191,7 @@ impl<'a> Store<'a> {
             masked: Vec::new(),
             shared: Vec::new(),
             ones,
+            none: None,
             errors: SharedErrors::new(rows),
             groups: Vec::new(),
             hints: Vec::new(),
@@ -272,7 +274,15 @@ impl<'a> Store<'a> {
                 if let Some((_, shared)) = self.shared.iter().find(|(offset, _)| *offset == at) {
                     return shared.clone();
                 }
-                let bits: Rc<[u64]> = self.bits(at).into();
+                let bits = self.bits(at);
+                let bits: Rc<[u64]> = match bits {
+                    _ if bits == &*self.ones => self.ones.clone(),
+                    _ if bits.iter().all(|word| *word == 0) => self
+                        .none
+                        .get_or_insert_with(|| vec![0u64; self.words].into())
+                        .clone(),
+                    _ => bits.into(),
+                };
                 self.shared.push((at, bits.clone()));
                 bits
             }
@@ -504,12 +514,15 @@ impl<'a> Store<'a> {
             };
             columns.push(column);
         }
-        let full = {
-            let mut map = VariableMap::with_capacity(shape.fields.len());
-            shape.fields.iter().for_each(|(key, _)| {
-                map.insert(key.clone(), Variable::Null);
-            });
-            map.shape().cloned()
+        let full = match rows > 1 {
+            true => {
+                let mut map = VariableMap::with_capacity(shape.fields.len());
+                shape.fields.iter().for_each(|(key, _)| {
+                    map.insert(key.clone(), Variable::Null);
+                });
+                map.shape().cloned()
+            }
+            false => None,
         };
         let leaf = shape
             .leaf

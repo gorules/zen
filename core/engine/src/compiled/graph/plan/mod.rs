@@ -192,6 +192,7 @@ pub(crate) enum JoinMode {
 pub(crate) struct RowsOp {
     pub node: NodeIndex,
     pub view: Node,
+    pub whole: Option<SlotId>,
     pub nodes: Option<Vec<(Arc<str>, Ref)>>,
     pub out: SlotId,
     pub keys: Vec<(Arc<str>, SlotId, M)>,
@@ -606,6 +607,18 @@ impl<'g> Builder<'g> {
             ) {
                 return Err(Refusal::ScalarInputField);
             }
+        }
+        if keys.is_empty()
+            && transform.input_field.is_none()
+            && transform.output_path.is_none()
+            && !transform.looped
+        {
+            let out = Node::root(M::All);
+            self.results.push((node, out.clone()));
+            return match transform.pass_through {
+                true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
+                false => Ok(out),
+            };
         }
         let p = program.program();
         let regs: Vec<_> = match p.outputs.is_empty() {
@@ -1167,9 +1180,18 @@ impl<'g> Builder<'g> {
             Kind::Host(_) | Kind::Input => self.nested(input),
             _ => input.clone(),
         };
+        let whole = match step.kind {
+            Kind::Node { .. } => self
+                .objects
+                .iter()
+                .find(|(n, _)| n == input)
+                .map(|(_, found)| found.slot),
+            _ => None,
+        };
         self.catalog.ops.push(Op::Rows(Box::new(RowsOp {
             node,
             view: materialized,
+            whole,
             nodes,
             out,
             keys,

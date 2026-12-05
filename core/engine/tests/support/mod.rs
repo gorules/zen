@@ -30,6 +30,10 @@ impl Clock {
     pub fn options() -> zen_engine::EvaluationOptions {
         zen_engine::EvaluationOptions {
             now: Self::now(),
+            trace: match std::env::var("BENCH_TRACE").is_ok_and(|v| v != "0") {
+                true => zen_engine::trace::TraceFormat::V1,
+                false => zen_engine::trace::TraceFormat::Off,
+            },
             ..Default::default()
         }
     }

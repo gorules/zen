@@ -91,6 +91,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
         let mut columns = Columns::new(self.sheet.rows);
         let mut used: Vec<Slot> = Vec::new();
+        let mut chains: Vec<(Arc<str>, Vec<(usize, Arc<str>)>)> = Vec::new();
         let mut rows = false;
         let bound: Vec<Binding> = p
             .site_keys
@@ -107,10 +108,19 @@ impl<'s, 'a> Pass<'s, 'a> {
                         Some(entity) => Slot::Composed(entity),
                         None => match self.sheet.bind(key, positions, self.shared) {
                             Bind::Absent => return Binding::Absent,
-                            Bind::Row => {
-                                rows = true;
-                                return Binding::Row;
-                            }
+                            Bind::Row => match chains.iter().position(|(k, _)| k.as_ref() == key) {
+                                Some(at) => Slot::Under(at),
+                                None => match self.projected(key, positions) {
+                                    Some(chain) => {
+                                        chains.push((Arc::from(key), chain));
+                                        Slot::Under(chains.len() - 1)
+                                    }
+                                    None => {
+                                        rows = true;
+                                        return Binding::Row;
+                                    }
+                                },
+                            },
                             Bind::Column(entry) => Slot::Entry(entry),
                         },
                     },
@@ -152,6 +162,14 @@ impl<'s, 'a> Pass<'s, 'a> {
                     Some((entity.path.clone(), Leaf::Any(values.into())))
                 }
                 Slot::Composed(_) => None,
+                Slot::Under(at) => {
+                    let (key, chain) = &chains[*at];
+                    let mut values = vec![Variable::Null; self.sheet.rows];
+                    positions
+                        .iter()
+                        .for_each(|&row| values[row] = self.under(chain, row));
+                    Some((key.clone(), Leaf::Any(values.into())))
+                }
             })
             .collect();
         let parts: Vec<Fields<'a>> = used
@@ -219,7 +237,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         let (mut next_view, mut next_list) = (views.iter(), lists.iter());
         for slot in &used {
             match (slot, cached) {
-                (Slot::Entry(_), _) | (Slot::Composed(_), true) => {
+                (Slot::Entry(_), _) | (Slot::Under(_), _) | (Slot::Composed(_), true) => {
                     if let Some((path, view)) = next_view.next() {
                         columns = columns.column(path.as_ref(), view.column());
                     }
@@ -257,6 +275,19 @@ impl<'s, 'a> Pass<'s, 'a> {
         outs.iter_mut()
             .for_each(zen_expression::lane::Output::prefer_text);
         (leaves, failed)
+    }
+
+    fn projected(&self, key: &str, positions: &[usize]) -> Option<Vec<(usize, Arc<str>)>> {
+        if self.shared
+            || self
+                .sheet
+                .entities
+                .iter()
+                .any(|e| e.active && Sheet::related(key, &e.path).is_some())
+        {
+            return None;
+        }
+        self.chain(key, positions).filter(|chain| !chain.is_empty())
     }
 
     pub(super) fn prefer_codes(program: &LaneProgram, outs: &mut Outs) {

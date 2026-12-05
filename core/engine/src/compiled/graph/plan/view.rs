@@ -110,6 +110,15 @@ impl Masks {
         if inner == outer || outer == M::All || inner == M::None {
             return true;
         }
+        if let (M::Id(i), M::Id(o)) = (inner, outer) {
+            if let (Expr::Valued(a), Expr::Validity(b)) =
+                (self.exprs[i as usize], self.exprs[o as usize])
+            {
+                if a == b {
+                    return true;
+                }
+            }
+        }
         if *budget == 0 {
             return false;
         }

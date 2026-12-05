@@ -425,15 +425,16 @@ fn policy_collects_in_output_order() {
     );
     assert_eq!(log, ["order.a", "order.b", "order.c", "order.d", "order.e"]);
     let unordered = |text: &str| serde_json::from_str::<Value>(text).ok();
+    let driven = || Policies::request(&json!({ "order": { "amount": 1 } }), true);
     let mut driver_log = writes(
-        ws.enhance_trace_with_driver(&request, crate::support::Clock::now())
+        ws.enhance_trace_with_driver(&driven(), crate::support::Clock::now())
             .unwrap(),
     );
     driver_log.sort();
     assert_eq!(driver_log, log);
     assert_eq!(
         unordered(&Policies::text(
-            ws.evaluate_with_driver(&request, crate::support::Clock::now())
+            ws.evaluate_with_driver(&driven(), crate::support::Clock::now())
         )),
         unordered(&output)
     );

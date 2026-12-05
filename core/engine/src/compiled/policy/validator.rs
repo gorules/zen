@@ -794,6 +794,9 @@ impl Sureness<'_> {
             (PropertyTypeIr::String, item) => Some(matches!(item, Variable::String(_))),
             (PropertyTypeIr::Number, item) => Some(matches!(item, Variable::Number(_))),
             (PropertyTypeIr::Boolean, item) => Some(matches!(item, Variable::Bool(_))),
+            (PropertyTypeIr::Reference { .. }, item) => {
+                Some(self.resolved && matches!(item, Variable::String(_)))
+            }
             _ => None,
         };
         if let Variable::Array(items) = value {
@@ -1176,7 +1179,14 @@ impl Sureness<'_> {
     fn pool(&self, target: &str, column: &zen_expression::lane::Column, row: usize) -> bool {
         use zen_expression::lane::{Dictionary, Values};
         let Values::List { child, .. } = column.values else {
-            return false;
+            return match column.variable(row) {
+                Variable::Null => true,
+                Variable::Array(items) => items
+                    .borrow()
+                    .iter()
+                    .all(|item| matches!(item, Variable::Null) || self.loose(target, item)),
+                _ => false,
+            };
         };
         let Some((a, b)) = column.range(row) else {
             return true;
@@ -1205,6 +1215,10 @@ impl Sureness<'_> {
             }
             let target: Arc<str> = Arc::from(*first);
             self.mark(column, |s, row| s.pool(&target, column, row));
+            return Some(());
+        }
+        if segments.len() > MAX_RECURSION_DEPTH / 2 {
+            self.mark(column, |_, _| false);
             return Some(());
         }
         let global = self.schema.globals.get(*first).cloned();
@@ -1293,7 +1307,28 @@ impl InputSchema {
             dates: RefCell::new(HashMap::new()),
         };
         for (path, column) in &columns.columns {
-            sureness.path(path, column)?;
+            let before = crate::compiled::census::Census::on()
+                .then(|| sureness.sure.iter().filter(|s| !**s).count());
+            if sureness.path(path, column).is_none() {
+                if crate::compiled::census::Census::on() {
+                    crate::compiled::census::Census::record(
+                        format!("policy unsure | schema refused | {:?}", column.kind()),
+                        columns.rows,
+                        0,
+                    );
+                }
+                return None;
+            }
+            if let Some(before) = before {
+                let after = sureness.sure.iter().filter(|s| !**s).count();
+                if after > before {
+                    crate::compiled::census::Census::record(
+                        format!("policy unsure | schema | {path} | {:?}", column.kind()),
+                        after - before,
+                        0,
+                    );
+                }
+            }
         }
         Some(sureness.sure)
     }

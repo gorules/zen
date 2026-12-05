@@ -182,6 +182,7 @@ pub struct CellSet {
     others: Vec<Other>,
     owners: Vec<Option<usize>>,
     optimistic: Vec<u64>,
+    ranged: bool,
 }
 
 impl CellSet {
@@ -461,10 +462,12 @@ impl CellSet {
             }
         }
 
+        let ranged = !ranges.is_empty();
         Ok(Self {
             rules,
             words,
             always,
+            ranged,
             few: (strs.len() <= Self::FEW).then(|| {
                 strs.iter()
                     .map(|(k, v)| (Self::prefix(k), k.clone(), v.clone()))
@@ -653,6 +656,10 @@ impl CellSet {
 
     fn region(&self, n: &Decimal) -> Option<&Vec<u64>> {
         self.regions.get(self.region_at(n))
+    }
+
+    pub fn ranged(&self) -> bool {
+        self.ranged
     }
 
     pub fn indexed_column(

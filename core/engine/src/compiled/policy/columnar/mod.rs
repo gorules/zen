@@ -71,12 +71,14 @@ struct Pass<'s, 'a> {
     listed: RefCell<Vec<Listed<'a>>>,
     casts: RefCell<Vec<(usize, Option<Leaf<'a>>)>>,
     present: Vec<OnceCell<Option<Rc<[bool]>>>>,
+    layout: u64,
+    absent: Vec<Arc<str>>,
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
     fn scope(&mut self, row: usize) -> Scope {
         if !self.shared {
-            return Scope::new(self.sheet.object(row));
+            return Scope::new(self.sheet.view(row));
         }
         match self.host(row) {
             Some(host) => {
@@ -171,10 +173,13 @@ impl<'s, 'a> Pass<'s, 'a> {
         let block = match event {
             Event::Select(block) | Event::Commit(block) => block,
         };
-        if self.owners[block].is_some() {
+        if let Some(owner) = &self.owners[block] {
+            if self.absent.contains(owner) {
+                return;
+            }
             let selected = self.members.has(block) || self.chosen.has(block);
             if let Some(at) = self.entity_of(block) {
-                if self.supported(at, block, positions) {
+                if self.supported_in(at, block, positions, Some(&event)) {
                     return self.member(at, block, event, positions);
                 }
                 if selected || self.sheet.entities[at].cached() {

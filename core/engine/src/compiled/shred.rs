@@ -63,6 +63,11 @@ pub(crate) struct Shelved {
     fields: Vec<(Arc<str>, Leaf<'static>)>,
 }
 
+pub(crate) enum Shaped {
+    Kept(Shelved),
+    Split(Vec<(Vec<usize>, Shelved)>),
+}
+
 impl Shelved {
     pub(crate) fn whole(values: &[Variable]) -> Self {
         Self {
@@ -140,32 +145,141 @@ impl Shredder {
         Bits::set(present, row, true);
     }
 
-    pub(crate) fn visit(&mut self, value: &Variable, node: usize, row: usize) {
-        match value {
-            Variable::Object(map) => {
-                let map = map.borrow();
-                if map
-                    .iter()
-                    .any(|(key, _)| key.is_empty() || key.contains('.'))
-                {
-                    self.put(node, row, value.clone());
-                    return;
-                }
-                for (key, child) in map.iter() {
-                    let at = self.child(node, key);
-                    self.visit(child, at, row);
+    pub(crate) fn rows(inputs: &[Variable]) -> Shelved {
+        let (shredder, clashing) = Self::scanned(inputs);
+        let clashing = shredder.paths(&clashing);
+        Self::shelved(inputs, shredder, clashing)
+    }
+
+    fn paths(&self, nodes: &[usize]) -> Vec<Arc<str>> {
+        nodes
+            .iter()
+            .map(|&node| self.nodes[node].path.clone())
+            .collect()
+    }
+
+    pub(crate) fn shaped(inputs: &[Variable], least: usize, most: usize) -> Shaped {
+        let (shredder, clashing) = Self::scanned(inputs);
+        let Some((groups, rest)) = shredder.shapes(&clashing, least, most) else {
+            let clashing = shredder.paths(&clashing);
+            return Shaped::Kept(Self::shelved(inputs, shredder, clashing));
+        };
+        let mut split: Vec<(Vec<usize>, Shelved)> = groups
+            .into_iter()
+            .map(|rows| {
+                let shelved = shredder.picked(&rows);
+                (rows, shelved)
+            })
+            .collect();
+        if !rest.is_empty() {
+            let picked: Vec<Variable> = rest.iter().map(|&row| inputs[row].clone()).collect();
+            split.push((rest, Self::rows(&picked)));
+        }
+        Shaped::Split(split)
+    }
+
+    fn scanned(inputs: &[Variable]) -> (Self, Vec<usize>) {
+        let mut shredder = Self::new(inputs.len());
+        for (row, input) in inputs.iter().enumerate() {
+            shredder.kept(input, 0, row);
+        }
+        let clashing: Vec<usize> = (0..shredder.nodes.len())
+            .filter(|&node| {
+                shredder.nodes[node].column.is_some() && !shredder.nodes[node].children.is_empty()
+            })
+            .collect();
+        (shredder, clashing)
+    }
+
+    fn shapes(
+        &self,
+        clashing: &[usize],
+        least: usize,
+        most: usize,
+    ) -> Option<(Vec<Vec<usize>>, Vec<usize>)> {
+        if clashing.is_empty() {
+            return None;
+        }
+        let present: Vec<&[u64]> = clashing
+            .iter()
+            .filter_map(|&node| self.nodes[node].column)
+            .map(|column| self.columns[column].2.as_slice())
+            .collect();
+        let mut index: ahash::HashMap<Vec<u64>, usize> = Default::default();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut signature = vec![0u64; present.len().div_ceil(64)];
+        for row in 0..self.rows {
+            signature.fill(0);
+            for (at, bits) in present.iter().enumerate() {
+                if Bits::get(bits, row) {
+                    Bits::set(&mut signature, at, true);
                 }
             }
-            Variable::Null => {}
-            other => self.put(node, row, other.clone()),
+            let group = match index.get(&signature) {
+                Some(&group) => group,
+                None => {
+                    groups.push(Vec::new());
+                    index.insert(signature.clone(), groups.len() - 1);
+                    groups.len() - 1
+                }
+            };
+            groups[group].push(row);
+        }
+        let mut order: Vec<usize> = (0..groups.len())
+            .filter(|&group| groups[group].len() >= least)
+            .collect();
+        order.sort_by_key(|&group| std::cmp::Reverse(groups[group].len()));
+        order.truncate(most);
+        let split: Vec<Vec<usize>> = order
+            .iter()
+            .map(|&group| std::mem::take(&mut groups[group]))
+            .collect();
+        let mut rest: Vec<usize> = groups.into_iter().flatten().collect();
+        rest.sort_unstable();
+        (!split.is_empty() && (split.len() > 1 || !rest.is_empty())).then_some((split, rest))
+    }
+
+    fn picked(&self, rows: &[usize]) -> Shelved {
+        let fields = self
+            .columns
+            .iter()
+            .filter_map(|(path, values, present)| {
+                let mut kept = vec![0u64; rows.len().div_ceil(64)];
+                let mut any = false;
+                let values: Vec<Variable> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(at, &row)| match Bits::get(present, row) {
+                        true => {
+                            Bits::set(&mut kept, at, true);
+                            any = true;
+                            values[row].clone()
+                        }
+                        false => Variable::Null,
+                    })
+                    .collect();
+                any.then(|| (path.clone(), Self::field(path, values, kept, rows.len())))
+            })
+            .collect();
+        Shelved {
+            rows: rows.len(),
+            fields,
         }
     }
 
-    pub(crate) fn finish<'a>(self) -> Vec<Shredded<'a>> {
-        let rows = self.rows;
-        self.columns
-            .into_iter()
-            .map(|(path, values, present)| {
+    fn field(
+        path: &Arc<str>,
+        values: Vec<Variable>,
+        present: Vec<u64>,
+        rows: usize,
+    ) -> Leaf<'static> {
+        let vacant = values
+            .iter()
+            .enumerate()
+            .any(|(row, value)| Bits::get(&present, row) && Self::vacant(value));
+        match vacant {
+            true => Leaf::masked(Leaf::Any(values.into()), &present.into()),
+            false => {
                 let mut field = FieldBuilder::new(path.clone(), 0, false);
                 for (row, value) in values.iter().enumerate() {
                     match Bits::get(&present, row) {
@@ -173,24 +287,13 @@ impl Shredder {
                         false => field.missing(),
                     }
                 }
-                let (_, array) = field.array();
-                (path, Leaf::typed(array), Some(present.into()))
-            })
-            .collect()
+                Leaf::typed(field.array().1)
+            }
+        }
     }
 
-    pub(crate) fn rows(inputs: &[Variable]) -> Shelved {
+    fn shelved(inputs: &[Variable], mut shredder: Self, clashing: Vec<Arc<str>>) -> Shelved {
         let rows = inputs.len();
-        let mut shredder = Self::new(rows);
-        for (row, input) in inputs.iter().enumerate() {
-            shredder.kept(input, 0, row);
-        }
-        let clashing: Vec<Arc<str>> = shredder
-            .nodes
-            .iter()
-            .filter(|node| node.column.is_some() && !node.children.is_empty())
-            .map(|node| node.path.clone())
-            .collect();
         if !clashing.is_empty() {
             shredder = Self::new(rows);
             shredder.whole = clashing;
@@ -202,23 +305,7 @@ impl Shredder {
             .columns
             .into_iter()
             .map(|(path, values, present)| {
-                let vacant = values
-                    .iter()
-                    .enumerate()
-                    .any(|(row, value)| Bits::get(&present, row) && Self::vacant(value));
-                let leaf = match vacant {
-                    true => Leaf::masked(Leaf::Any(values.into()), &present.into()),
-                    false => {
-                        let mut field = FieldBuilder::new(path.clone(), 0, false);
-                        for (row, value) in values.iter().enumerate() {
-                            match Bits::get(&present, row) {
-                                true => field.push(value, rows),
-                                false => field.missing(),
-                            }
-                        }
-                        Leaf::typed(field.array().1)
-                    }
-                };
+                let leaf = Self::field(&path, values, present, rows);
                 (path, leaf)
             })
             .collect();
@@ -260,11 +347,15 @@ impl Shredder {
         let present: Rc<[u64]> = Rc::from([1u64]);
         let absent: Rc<[u64]> = Rc::from([0u64]);
         let clashes = |known: &str| added.iter().any(|(path, _)| Self::overlap(known, path));
+        let leaf = |value: Variable| match Self::vacant(&value) {
+            true => Leaf::masked(Leaf::Any(Rc::from([value])), &present),
+            false => Leaf::Any(Rc::from([value])),
+        };
         let mut fields = Vec::with_capacity(seen.len() + added.len());
         let mut vacant: Option<Leaf<'static>> = None;
         for (known, value) in seen.iter().zip(found) {
             let leaf = match value {
-                Some(value) => Leaf::masked(Leaf::Any(Rc::from([value])), &present),
+                Some(value) => leaf(value),
                 None if !added.is_empty() && clashes(known) => continue,
                 None => vacant
                     .get_or_insert_with(|| {
@@ -279,7 +370,7 @@ impl Shredder {
             if !path.is_empty() && !seen.iter().any(|known| Self::overlap(known, &path)) {
                 fresh.push(path.clone());
             }
-            fields.push((path, Leaf::masked(Leaf::Any(Rc::from([value])), &present)));
+            fields.push((path, leaf(value)));
         }
         (Shelved { rows: 1, fields }, fresh)
     }
@@ -353,16 +444,6 @@ impl Shredder {
         }
     }
 
-    pub(crate) fn output<'a>(self) -> Outputs<'a> {
-        self.finish()
-            .into_iter()
-            .map(|(path, leaf, present)| match present {
-                Some(present) => (path, OutputColumn::new(Leaf::masked(leaf, &present))),
-                None => (path, OutputColumn::new(leaf)),
-            })
-            .collect()
-    }
-
     pub(crate) fn results<'a, T, E>(
         results: Vec<Result<T, E>>,
         output: impl Fn(&T) -> &Variable,
@@ -399,7 +480,7 @@ impl Shredder {
             .collect()
     }
 
-    fn exact<'a>(self) -> Outputs<'a> {
+    pub(crate) fn exact<'a>(self) -> Outputs<'a> {
         self.exact_leaves()
             .into_iter()
             .map(|(path, leaf, present)| {
@@ -2448,6 +2529,63 @@ mod tests {
         assert_eq!(whole.get(0).to_value(), json!("x"));
         assert_eq!(whole.get(1).to_value(), json!({"c": 1}));
         assert_eq!(whole.get(2), Variable::Null);
+    }
+
+    #[test]
+    fn batch_rows_split_by_the_shape_of_clashing_paths() {
+        let rows: Vec<Variable> = [
+            json!({"a": null}),
+            json!({"a": {"b": 1}}),
+            json!({"a": {"b": 2}}),
+            json!({"a": {}}),
+            json!({"a": null, "z": 1}),
+            json!({"z": 2}),
+            json!({"a": {"b": 3}}),
+        ]
+        .into_iter()
+        .map(Variable::from)
+        .collect();
+        let same = |picked: &Shelved, group: &[usize]| {
+            let inputs: Vec<Variable> = group.iter().map(|&row| rows[row].clone()).collect();
+            let fresh = Shredder::rows(&inputs);
+            let mut want = paths(&fresh);
+            let mut got = paths(picked);
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "paths of {group:?}");
+            for (path, leaf) in &picked.fields {
+                let (_, other) = fresh.fields.iter().find(|(p, _)| p == path).unwrap();
+                for row in 0..group.len() {
+                    assert_eq!(leaf.get(row), other.get(row), "{path} row {row}");
+                    assert_eq!(
+                        leaf.column().valid(row),
+                        other.column().valid(row),
+                        "{path} row {row}"
+                    );
+                }
+            }
+        };
+        let Shaped::Split(groups) = Shredder::shaped(&rows, 2, 4) else {
+            panic!("expected a split");
+        };
+        let found: Vec<&[usize]> = groups.iter().map(|(group, _)| group.as_slice()).collect();
+        assert_eq!(found, [&[1, 2, 5, 6][..], &[0, 3, 4][..]]);
+        for (group, shelved) in &groups {
+            same(shelved, group);
+        }
+        let Shaped::Split(groups) = Shredder::shaped(&rows, 4, 4) else {
+            panic!("expected a split");
+        };
+        let found: Vec<&[usize]> = groups.iter().map(|(group, _)| group.as_slice()).collect();
+        assert_eq!(found, [&[1, 2, 5, 6][..], &[0, 3, 4][..]]);
+        for (group, shelved) in &groups {
+            same(shelved, group);
+        }
+        assert!(matches!(Shredder::shaped(&rows, 5, 4), Shaped::Kept(_)));
+        assert!(matches!(
+            Shredder::shaped(&rows[1..3], 1, 4),
+            Shaped::Kept(_)
+        ));
     }
 
     #[test]

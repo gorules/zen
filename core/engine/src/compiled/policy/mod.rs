@@ -3,6 +3,7 @@ pub(crate) mod blocks;
 mod columnar;
 mod entity;
 mod host;
+mod private;
 mod rooted;
 mod schedule;
 pub(crate) mod site;
@@ -403,7 +404,7 @@ impl PolicyPlan {
             .iter()
             .enumerate()
             .map(
-                |(row, request)| match artifact.prepare(request, context.timezone()) {
+                |(row, request)| match artifact.prepare(request, context.timezone(), true) {
                     Ok((store, _)) => Some(store),
                     Err(error) => {
                         failures[row] = Some(error);

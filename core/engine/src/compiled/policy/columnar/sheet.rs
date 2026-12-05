@@ -17,6 +17,16 @@ pub(super) struct Entry<'a> {
     dead: bool,
 }
 
+impl Entry<'_> {
+    pub(super) fn holds(&self, row: usize) -> bool {
+        self.input
+            || self
+                .present
+                .as_ref()
+                .is_none_or(|present| Bits::get(present, row))
+    }
+}
+
 pub(super) enum Bind {
     Column(usize),
     Absent,
@@ -27,6 +37,7 @@ pub(super) enum Bind {
 pub(super) enum Slot {
     Entry(usize),
     Composed(usize),
+    Under(usize),
 }
 
 pub(super) struct Units {
@@ -87,6 +98,38 @@ impl<'a> Sheet<'a> {
             entities: Vec::new(),
             refs: Vec::new(),
         })
+    }
+
+    pub(super) fn layout(columns: &Columns) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn kind(column: &Column, state: &mut ahash::AHasher, depth: usize) {
+            std::mem::discriminant(&column.values).hash(state);
+            column.validity.is_some().hash(state);
+            if depth == 0 {
+                return;
+            }
+            match column.values {
+                Values::Dict { values, .. } | Values::List { child: values, .. } => {
+                    std::mem::discriminant(&values).hash(state);
+                    if let Dictionary::Column(child) = values {
+                        kind(child, state, depth - 1);
+                    }
+                }
+                Values::Struct { fields, .. } => {
+                    for (name, field) in fields {
+                        name.hash(state);
+                        kind(field, state, depth - 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut state = ahash::AHasher::default();
+        for (path, column) in &columns.columns {
+            path.hash(&mut state);
+            kind(column, &mut state, 2);
+        }
+        state.finish()
     }
 
     pub(super) fn dates(&mut self, schema: &InputSchema, tz: zen_expression::context::Timezone) {
@@ -185,6 +228,45 @@ impl<'a> Sheet<'a> {
             (Some(std::cmp::Ordering::Equal), true, false) => Bind::Column(index),
             _ => Bind::Row,
         }
+    }
+
+    pub(super) fn under(
+        &self,
+        key: &str,
+        positions: &[usize],
+        raw: impl Fn(&str) -> bool,
+    ) -> Option<Vec<(usize, Arc<str>)>> {
+        if self
+            .refs
+            .iter()
+            .any(|path| Self::related(path, key).is_some())
+        {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut open: Vec<usize> = positions.to_vec();
+        for (index, entry) in self.entries.iter().enumerate().rev() {
+            if entry.dead || Self::related(&entry.path, key).is_none() {
+                continue;
+            }
+            let rest = match key == entry.path.as_ref() {
+                true => "",
+                false => DotPath::tail(key, &entry.path)?,
+            };
+            if entry.input {
+                if !rest.is_empty() && !raw(&entry.path) {
+                    return None;
+                }
+                chain.push((index, Arc::from(rest)));
+                return Some(chain);
+            }
+            chain.push((index, Arc::from(rest)));
+            open.retain(|&row| !entry.holds(row));
+            if open.is_empty() {
+                return Some(chain);
+            }
+        }
+        Some(chain)
     }
 
     fn composite(leaf: &Leaf) -> bool {
@@ -308,11 +390,29 @@ impl<'a> Sheet<'a> {
     }
 
     pub(super) fn object(&self, row: usize) -> Variable {
+        self.built(row, true)
+    }
+
+    pub(super) fn view(&self, row: usize) -> Variable {
+        self.built(row, false)
+    }
+
+    fn built(&self, row: usize, owned: bool) -> Variable {
         let object = Variable::empty_object();
+        let mut shared: Vec<&str> = Vec::new();
         for &index in &self.order {
             let entry = &self.entries[index];
             if entry.dead {
                 continue;
+            }
+            if let Some(at) = shared
+                .iter()
+                .position(|path| DotPath::under(&entry.path, path))
+            {
+                let path = shared.swap_remove(at);
+                if let Some(value) = object.dot(path) {
+                    object.dot_insert(path, value.depth_clone(usize::MAX));
+                }
             }
             if let Some(entity) = self.active(index) {
                 if let Some(composed) = entity.compose(row) {
@@ -326,7 +426,17 @@ impl<'a> Sheet<'a> {
                 false => Self::present(entry, row),
             };
             if keep {
-                object.dot_insert(&entry.path, value.depth_clone(usize::MAX));
+                let value = match owned {
+                    true => value.depth_clone(usize::MAX),
+                    false => {
+                        if matches!(value, Variable::Object(_) | Variable::Array(_)) {
+                            shared.retain(|path| !DotPath::within(path, &entry.path));
+                            shared.push(&entry.path);
+                        }
+                        value
+                    }
+                };
+                object.dot_insert(&entry.path, value);
             }
         }
         object
@@ -471,9 +581,9 @@ impl<'a> Sheet<'a> {
                 }
                 let mut shredder = Shredder::new(self.rows);
                 for &row in finished {
-                    shredder.visit(&self.object(row), 0, row);
+                    shredder.kept(&self.object(row), 0, row);
                 }
-                shredder.output()
+                shredder.exact()
             }
         }
     }

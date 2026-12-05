@@ -30,24 +30,13 @@ impl Dispatch {
         }
         let mut candidates: Vec<Vec<u64>> = Vec::new();
         let lut = (size <= Self::LUT).then(|| {
-            (0..size)
-                .map(|index| {
-                    let mut bits = Table::opened(rules, words, 1);
-                    for (p, stride) in pieces.iter().zip(&strides) {
-                        let piece = (index / stride) % p.len().max(1);
-                        if let Some(b) = p.bits.get(piece) {
-                            Bits::and(&mut bits, b);
-                        }
-                    }
-                    match candidates.iter().position(|c| *c == bits) {
-                        Some(at) => at as u32,
-                        None => {
-                            candidates.push(bits);
-                            (candidates.len() - 1) as u32
-                        }
-                    }
-                })
-                .collect()
+            Self::table(
+                &pieces,
+                &strides,
+                size,
+                Table::opened(rules, words, 1),
+                &mut candidates,
+            )
         });
         let firsts: Vec<i32> = candidates
             .iter()
@@ -70,6 +59,66 @@ impl Dispatch {
             candidates,
             chosen,
         })
+    }
+
+    fn table(
+        pieces: &[Pieces],
+        strides: &[usize],
+        size: usize,
+        open: Vec<u64>,
+        candidates: &mut Vec<Vec<u64>>,
+    ) -> Vec<u32> {
+        let mut builder = Builder {
+            pieces,
+            strides,
+            memo: vec![ahash::HashMap::default(); pieces.len() + 1],
+            candidates,
+            lut: Vec::with_capacity(size),
+        };
+        builder.fill(pieces.len(), open);
+        builder.lut
+    }
+}
+
+struct Builder<'a> {
+    pieces: &'a [Pieces],
+    strides: &'a [usize],
+    memo: Vec<ahash::HashMap<Vec<u64>, usize>>,
+    candidates: &'a mut Vec<Vec<u64>>,
+    lut: Vec<u32>,
+}
+
+impl Builder<'_> {
+    fn fill(&mut self, free: usize, bits: Vec<u64>) {
+        if free == 0 {
+            let at = match self.memo[0].get(&bits) {
+                Some(&at) => at,
+                None => {
+                    let at = self.candidates.len();
+                    self.memo[0].insert(bits.clone(), at);
+                    self.candidates.push(bits);
+                    at
+                }
+            };
+            self.lut.push(at as u32);
+            return;
+        }
+        if let Some(&start) = self.memo[free].get(&bits) {
+            self.lut
+                .extend_from_within(start..start + self.strides[free]);
+            return;
+        }
+        let start = self.lut.len();
+        let piece = &self.pieces[free - 1];
+        if piece.bits.is_empty() {
+            self.fill(free - 1, bits.clone());
+        }
+        for b in &piece.bits {
+            let mut child = bits.clone();
+            Bits::and(&mut child, b);
+            self.fill(free - 1, child);
+        }
+        self.memo[free].insert(bits, start);
     }
 }
 

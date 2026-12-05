@@ -249,7 +249,16 @@ impl<'a> Run<'_, 'a> {
         let Some(step) = graph.step_at(op.node) else {
             return;
         };
+        let whole = op.whole.filter(|_| self.store.rows == 1).map(|slot| Node {
+            leaf: Some(Ref {
+                slot,
+                present: M::All,
+            }),
+            obj: None,
+            fields: Vec::new(),
+        });
         let data = match step.kind {
+            Kind::Node { .. } if whole.is_some() => None,
             Kind::Node { .. } | Kind::Output => self.columnar(seg, &op.view, positions),
             _ => None,
         };
@@ -267,7 +276,7 @@ impl<'a> Run<'_, 'a> {
         }
         let (at, inputs, nodes) = self.inputs(
             seg,
-            data.is_none().then_some(&op.view),
+            data.is_none().then_some(whole.as_ref().unwrap_or(&op.view)),
             &op.nodes,
             positions,
         );

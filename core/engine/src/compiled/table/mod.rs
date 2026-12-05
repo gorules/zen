@@ -223,12 +223,7 @@ impl Table {
             }
             let empty = Self::empty(&cells, words);
             let field = match strict {
-                true => Some(
-                    input
-                        .field
-                        .filter(|f| !f.trim().is_empty())
-                        .ok_or("table cell without a field")?,
-                ),
+                true => input.field.filter(|f| !f.trim().is_empty()),
                 false => input.field,
             };
             match field {
@@ -269,12 +264,7 @@ impl Table {
                         if !dollar {
                             return Err("table cell reads beyond `$`".into());
                         }
-                        ordered.push(
-                            cells
-                                .iter()
-                                .flatten()
-                                .any(|cell| cell.contains(['<', '>']) || cell.contains("..")),
-                        );
+                        ordered.push(set.ranged());
                     }
                     columns.push(Column::Field {
                         field: Box::new(program),
@@ -284,6 +274,9 @@ impl Table {
                     fields.push(Some(Arc::from(field)));
                 }
                 None => {
+                    if strict {
+                        ordered.push(false);
+                    }
                     let mut distinct: Vec<(Arc<str>, Option<LaneProgram>, Vec<u64>)> = Vec::new();
                     for (rule, cell) in cells.iter().enumerate() {
                         let Some(cell) = cell else {
@@ -321,6 +314,9 @@ impl Table {
                                 *owner = Some(index);
                             }
                         }
+                    }
+                    if strict && distinct.iter().any(|(_, program, _)| program.is_none()) {
+                        return Err("table cell does not parse".into());
                     }
                     for (cell, (source, program, _)) in distinct.iter().enumerate() {
                         if program.is_some() {
@@ -483,11 +479,15 @@ impl Table {
                     .map(|(_, cell)| memo.cell(cell).1.clone())
                     .collect::<Option<Vec<_>>>(),
             };
+            let (full, collect) = match literals {
+                Some(_) => (None, None),
+                None => (memo.many(&full), memo.many(&collect)),
+            };
             outputs.push(RuleOutputs {
                 literals,
                 sources,
-                full: memo.many(&full),
-                collect: memo.many(&collect),
+                full,
+                collect,
                 slots: paths
                     .iter()
                     .map(|(p, _, _): &(Arc<str>, bool, usize)| {
@@ -621,7 +621,11 @@ impl Table {
 
     pub fn programs(&self) -> Vec<&LaneProgram> {
         if let Some(strict) = &self.strict {
-            return self.fields().chain(strict.cells()).collect();
+            return self
+                .fields()
+                .chain(self.plain_cells())
+                .chain(strict.cells())
+                .collect();
         }
         let mut programs: Vec<&LaneProgram> = Vec::new();
         for column in &self.columns {

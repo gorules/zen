@@ -107,6 +107,69 @@ impl Table {
         })
     }
 
+    pub fn plain_cells(&self) -> impl Iterator<Item = &LaneProgram> {
+        self.columns.iter().flat_map(|column| match column {
+            Column::Plain { cells, .. } => cells.iter().filter_map(|(p, _)| p.as_ref()).collect(),
+            Column::Field { .. } => Vec::new(),
+        })
+    }
+
+    pub fn inputs(&self) -> impl Iterator<Item = (usize, Option<&LaneProgram>)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| match column {
+                Column::Field { field, .. } => (at, Some(field.as_ref())),
+                Column::Plain { .. } => (at, None),
+            })
+    }
+
+    pub fn plain<'l>(
+        &self,
+        input: usize,
+        matching: &mut Matching,
+        mut run: impl FnMut(&LaneProgram, &[usize]) -> (Leaf<'l>, Vec<bool>),
+    ) {
+        let Some(Column::Plain { cells, empty, .. }) = self.columns.get(input) else {
+            return;
+        };
+        let words = self.words;
+        let Matching {
+            all, host, count, ..
+        } = matching;
+        let count = *count;
+        let mut bits = vec![0u64; count * words];
+        bits.chunks_exact_mut(words)
+            .for_each(|row| Bits::or(row, empty));
+        for (program, rules) in cells {
+            let locals: Vec<usize> = (0..count)
+                .filter(|&local| {
+                    !host[local]
+                        && all[local * words..(local + 1) * words]
+                            .iter()
+                            .zip(rules)
+                            .any(|(a, r)| a & r != 0)
+                })
+                .collect();
+            if locals.is_empty() {
+                continue;
+            }
+            let Some(program) = program else {
+                locals.iter().for_each(|&local| host[local] = true);
+                continue;
+            };
+            let (leaf, failed) = run(program, &locals);
+            for (i, &local) in locals.iter().enumerate() {
+                if failed.get(i).copied().unwrap_or(false) {
+                    host[local] = true;
+                } else if matches!(leaf.get(i), Variable::Bool(true)) {
+                    Bits::or(&mut bits[local * words..(local + 1) * words], rules);
+                }
+            }
+        }
+        Bits::and(all, &bits);
+    }
+
     pub fn picked(&self) -> &[Picked] {
         self.strict.as_ref().map_or(&[], |strict| &strict.outputs)
     }

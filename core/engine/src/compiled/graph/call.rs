@@ -66,7 +66,7 @@ impl Call<'_> {
         NodeHandlerExtensions {
             context: context.nested(Located::decision(self.node, self.key)),
             depth: self.extensions.depth + 1,
-            dt_indexes: content.dt_indexes.clone(),
+            dt_indexes: content.indexes.clone(),
             stripped_functions: content.stripped_functions.clone(),
             validator_cache: Arc::new(OnceCell::from(content.validator_cache.clone())),
             ..self.extensions.clone()

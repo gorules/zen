@@ -29,7 +29,7 @@ pub(crate) struct Fusions {
     groups: RwLock<Lanes>,
     effects: RwLock<ahash::HashMap<usize, Option<Arc<Effects>>>>,
     tables: RwLock<ahash::HashMap<usize, Option<bool>>>,
-    runs: Runs<Chain>,
+    runs: Runs<(Chain, u64)>,
     pub(super) typed: RwLock<Groups>,
 }
 
@@ -331,7 +331,12 @@ impl Effects {
                 if key.starts_with('$') || key.contains('[') {
                     return None;
                 }
-                match alias.is_none().then(|| p.source_fields(key)).flatten() {
+                match alias
+                    .is_none()
+                    .then(|| p.source_fields(key))
+                    .flatten()
+                    .filter(|fields| !fields.is_empty())
+                {
                     Some(fields) => reads.extend(
                         fields
                             .iter()
@@ -630,7 +635,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                             if let Some(from) = laning.take() {
                                 fusions
                                     .runs
-                                    .ran(Chain::of(&blocks[from..], member), at - from);
+                                    .ran((Chain::of(&blocks[from..], member), self.layout), at - from);
                             }
                             self.counts.typed += consumed;
                             if !faulted.is_empty() {
@@ -643,7 +648,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                             if let Some(from) = laning.take() {
                                 fusions
                                     .runs
-                                    .ran(Chain::of(&blocks[from..], member), at - from);
+                                    .ran((Chain::of(&blocks[from..], member), self.layout), at - from);
                             }
                             for span in &item.units[at..at + units] {
                                 for event in &events[span.start..span.start + span.len] {
@@ -665,7 +670,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     if laning.is_none() {
                         let run = fusions
                             .runs
-                            .run(&Chain::of(&blocks[at..], member))
+                            .run(&(Chain::of(&blocks[at..], member), self.layout))
                             .map_or(0, |run| run.min(blocks.len() - at));
                         if let Some(fused) = (run > 1)
                             .then(|| fusions.get(plan, &blocks[at..at + run], member))
@@ -706,7 +711,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 if let (Some(from), true) = (laning, at == item.units.len()) {
                     fusions
                         .runs
-                        .ran(Chain::of(&blocks[from..], member), at - from);
+                        .ran((Chain::of(&blocks[from..], member), self.layout), at - from);
                 }
                 return;
             }

@@ -228,6 +228,7 @@ impl Matrix {
                 }
             })
         });
+        let plans_before = zen_engine::diagnostics::plans();
         let single = self.best(count, fresh, |inputs| {
             rt.block_on(async {
                 for input in inputs {
@@ -238,6 +239,14 @@ impl Matrix {
                 }
             })
         });
+        if std::env::var("BENCH_PLANS").is_ok() {
+            eprintln!(
+                "PLANS {} single {} rows {}",
+                job.case,
+                zen_engine::diagnostics::plans() - plans_before,
+                count
+            );
+        }
         let engine = match job.engine {
             Some((engine, key)) => self.best(count, fresh, |inputs| {
                 rt.block_on(async {
@@ -536,6 +545,9 @@ impl Matrix {
     }
 
     fn policy(&mut self, job: PolicyJob) {
+        if std::env::var("BENCH_CASE").is_ok_and(|case| !job.case.contains(&case)) {
+            return;
+        }
         let rows = self.cycled(&job.rows);
         let count = rows.len();
         let requests = || -> Vec<EvaluateRequest> {
@@ -554,6 +566,32 @@ impl Matrix {
             let _ = ws.evaluate_pinned(request, &crate::support::Clock::options());
         }
         drop(ws.evaluate_batch_pinned(&requests(), &crate::support::Clock::options()));
+        if let Some(secs) = std::env::var("BENCH_PROFILE_POLICY")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            let until = Instant::now() + std::time::Duration::from_secs(secs);
+            let batched = std::env::var("BENCH_PROFILE_MODE").is_ok_and(|mode| mode == "batch");
+            let options = crate::support::Clock::options();
+            if std::env::var("BENCH_PROFILE_MODE").is_ok_and(|mode| mode == "columns") {
+                Self::columns(&rows, |columns| {
+                    while Instant::now() < until {
+                        drop(ws.evaluate_columns_pinned(&job.path, &job.goals, columns, &options));
+                    }
+                });
+                return;
+            }
+            while Instant::now() < until {
+                let batch = requests();
+                match batched {
+                    true => drop(ws.evaluate_batch_pinned(&batch, &options)),
+                    false => batch
+                        .iter()
+                        .for_each(|r| drop(ws.evaluate_pinned(r, &options))),
+                }
+            }
+            return;
+        }
         let time = |run: &dyn Fn(Vec<EvaluateRequest>)| {
             let mut best = f64::INFINITY;
             for _ in 0..self.reps {
@@ -566,13 +604,13 @@ impl Matrix {
         };
         let old = time(&|batch| {
             batch
-                .iter()
-                .for_each(|r| drop(ws.evaluate_with_driver(r, crate::support::Clock::now())))
+                .into_iter()
+                .for_each(|r| drop(ws.evaluate_with_driver(&r, crate::support::Clock::now())))
         });
         let single = time(&|batch| {
             batch
-                .iter()
-                .for_each(|r| drop(ws.evaluate_pinned(r, &crate::support::Clock::options())))
+                .into_iter()
+                .for_each(|r| drop(ws.evaluate_pinned(&r, &crate::support::Clock::options())))
         });
         let batch = time(&|batch| {
             drop(ws.evaluate_batch_pinned(&batch, &crate::support::Clock::options()))
@@ -839,7 +877,11 @@ fn columnar_reasons() {
             };
             let errors = output.errors.iter().filter(|e| e.is_some()).count();
             let paths = output.paths();
-            let line = json!({ "kind": "graph", "corpus": corpus, "case": case, "verdict": verdict, "typed": paths.typed, "laned": paths.laned, "hosted": paths.hosted, "errors": errors, "rows": columns.rows });
+            let census: Vec<String> = zen_engine::diagnostics::census()
+                .into_iter()
+                .map(|(key, _, rows, _)| format!("{key} [{rows}]"))
+                .collect();
+            let line = json!({ "kind": "graph", "corpus": corpus, "case": case, "verdict": verdict, "typed": paths.typed, "laned": paths.laned, "hosted": paths.hosted, "errors": errors, "rows": columns.rows, "census": census });
             writeln!(out, "{line}").expect("write");
         });
     };

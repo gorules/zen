@@ -42,7 +42,7 @@ pub use program::{
 pub use scaled::Scaled;
 pub use session::{Programs, Session};
 #[doc(hidden)]
-pub use source::SourceInfo;
+pub use source::{Reads, SourceInfo};
 
 use crate::context::EvaluationContext;
 use crate::lexer::Lexer;

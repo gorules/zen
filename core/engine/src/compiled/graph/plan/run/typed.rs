@@ -61,6 +61,9 @@ impl<'a> Run<'_, 'a> {
             if self.store.errors.generation() != seen {
                 live = self.alive(live, &mut seen);
             }
+            if live.as_ref().is_some_and(|p| p.is_empty()) {
+                return;
+            }
             match piece {
                 Piece::Unit => {
                     if let Some(unit) = units.get(at) {
@@ -157,6 +160,9 @@ impl<'a> Run<'_, 'a> {
         for unit in units {
             if self.store.errors.generation() != seen {
                 live = self.alive(live, &mut seen);
+            }
+            if live.as_ref().is_some_and(|p| p.is_empty()) {
+                return;
             }
             self.unit(seg, unit, live.as_ref());
         }

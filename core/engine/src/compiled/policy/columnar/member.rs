@@ -14,7 +14,9 @@ use zen_types::path::DotPath;
 
 pub(super) enum Member {
     Field(usize),
+    Nested(usize, Arc<str>),
     Root(usize),
+    Under(Rc<[(usize, Arc<str>)]>),
     List,
     Closure,
     Absent,
@@ -99,24 +101,89 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .is_some_and(|owner| DotPath::within(field, owner))
         };
         match DotPath::tail(key, &entity.name) {
-            Some(field) if owned(field) || entity.overlaps(field) => Member::Unsupported,
+            Some(field) if owned(field) => {
+                let rooted = entity.owner.as_deref().and_then(|owner| {
+                    let shadowed = entity
+                        .fields
+                        .iter()
+                        .any(|f| DotPath::within(&f.name, owner) || DotPath::under(owner, &f.name));
+                    let rest =
+                        DotPath::tail(field, owner).filter(|rest| !rest.is_empty() && !shadowed)?;
+                    let (parent, _) = entity.path.rsplit_once('.')?;
+                    Some(format!("{parent}.{rest}"))
+                });
+                match rooted {
+                    Some(rooted) => self.rooted(&rooted, rows),
+                    None => Member::Unsupported,
+                }
+            }
+            Some(field) if entity.overlaps(field) => {
+                let mut over = entity
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| DotPath::nested(&f.name, field));
+                match (over.next(), over.next()) {
+                    (Some((index, f)), None) => DotPath::tail(field, &f.name)
+                        .map_or(Member::Unsupported, |rest| {
+                            Member::Nested(index, Arc::from(rest))
+                        }),
+                    _ => Member::Unsupported,
+                }
+            }
             Some(field) => entity.field(field).map_or(Member::Absent, Member::Field),
             None if key == entity.name.as_ref() || key.starts_with('$') => Member::Unsupported,
             None if key == entity.path.as_ref() => Member::List,
-            None if self
-                .sheet
-                .entities
-                .iter()
-                .any(|e| e.active && Sheet::related(key, &e.path).is_some()) =>
-            {
-                Member::Unsupported
-            }
-            None => match self.sheet.bind(key, rows, self.shared) {
-                Bind::Column(entry) => Member::Root(entry),
-                Bind::Absent => Member::Absent,
-                Bind::Row => Member::Unsupported,
+            None => self.rooted(key, rows),
+        }
+    }
+
+    fn rooted(&self, key: &str, rows: &[usize]) -> Member {
+        if self
+            .sheet
+            .entities
+            .iter()
+            .any(|e| e.active && Sheet::related(key, &e.path).is_some())
+        {
+            return Member::Unsupported;
+        }
+        match self.sheet.bind(key, rows, self.shared) {
+            Bind::Column(entry) => Member::Root(entry),
+            Bind::Absent => Member::Absent,
+            Bind::Row => match self.chain(key, rows) {
+                Some(chain) if !chain.is_empty() => Member::Under(chain.into()),
+                Some(_) => Member::Absent,
+                None => Member::Unsupported,
             },
         }
+    }
+
+    pub(super) fn chain(&self, key: &str, rows: &[usize]) -> Option<Vec<(usize, Arc<str>)>> {
+        let raw = |entry: &str| {
+            let mut path = entry.to_string();
+            DotPath::tail(key, entry).is_some_and(|rest| {
+                rest.split('.').all(|segment| {
+                    path.push('.');
+                    path.push_str(segment);
+                    !self.artifact.data_model_paths.declares(&path)
+                })
+            })
+        };
+        self.sheet.under(key, rows, raw)
+    }
+
+    pub(super) fn under(&self, chain: &[(usize, Arc<str>)], row: usize) -> Variable {
+        let entries = &self.sheet.entries;
+        chain
+            .iter()
+            .find(|(entry, _)| entries[*entry].holds(row))
+            .map_or(Variable::Null, |(entry, rest)| {
+                let value = entries[*entry].leaf.get(row);
+                match rest.is_empty() {
+                    true => value,
+                    false => value.dot(rest).unwrap_or(Variable::Null),
+                }
+            })
     }
 
     fn field_of(&self, at: usize, key: &Arc<str>) -> Option<Option<Arc<str>>> {
@@ -165,27 +232,91 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn supported(&self, at: usize, block: usize, rows: &[usize]) -> bool {
+        self.supported_in(at, block, rows, None)
+    }
+
+    pub(super) fn supported_in(
+        &self,
+        at: usize,
+        block: usize,
+        rows: &[usize],
+        event: Option<&Event>,
+    ) -> bool {
         let Some((programs, keys)) = Self::block(self.plan, block) else {
             return false;
         };
         let iterated =
             self.plan.flat(block).member.is_some() || self.plan.flat(block).table.is_some();
+        if !iterated || !keys.iter().all(|key| self.field_of(at, key).is_some()) {
+            return false;
+        }
+        let fits = |program: &LaneProgram, rows: &[usize]| self.fits(at, program, rows, &keys);
+        match (event, Self::native(self.plan, block)) {
+            (
+                Some(Event::Select(_)),
+                Some(Native::Match {
+                    conditions,
+                    values,
+                    pick,
+                    ..
+                }),
+            ) => {
+                conditions
+                    .iter()
+                    .flatten()
+                    .chain(pick.as_deref())
+                    .all(|program| fits(program, rows))
+                    && values.iter().flatten().all(|program| fits(program, &[]))
+            }
+            (Some(Event::Commit(_)), Some(Native::Match { values, .. })) => {
+                match self.arm_rows(at, block, rows, values.len()) {
+                    Some(scoped) => values.iter().zip(&scoped).all(|(program, rows)| {
+                        program.as_ref().is_none_or(|program| fits(program, rows))
+                    }),
+                    None => values.iter().flatten().all(|program| fits(program, rows)),
+                }
+            }
+            _ => programs.into_iter().all(|program| fits(program, rows)),
+        }
+    }
+
+    fn fits(&self, at: usize, program: &LaneProgram, rows: &[usize], keys: &[&Arc<str>]) -> bool {
         let entity = &self.sheet.entities[at];
-        iterated
-            && keys.iter().all(|key| self.field_of(at, key).is_some())
-            && programs.into_iter().all(|program| {
-                let p = program.program();
-                !(p.writes_env || p.chain || p.opaque() || p.rows)
-                    && p.site_keys
-                        .iter()
-                        .all(|k| match self.site(at, k.as_deref(), rows) {
-                            Member::Unsupported => false,
-                            Member::List => {
-                                Self::siblings(program, &entity.path, &entity.name, &keys)
-                            }
-                            _ => true,
-                        })
-            })
+        let p = program.program();
+        !(p.writes_env || p.chain || p.opaque() || p.rows)
+            && p.site_keys
+                .iter()
+                .all(|k| match self.site(at, k.as_deref(), rows) {
+                    Member::Unsupported => false,
+                    Member::List => Self::siblings(program, &entity.path, &entity.name, keys),
+                    _ => true,
+                })
+    }
+
+    fn arm_rows(
+        &self,
+        at: usize,
+        block: usize,
+        rows: &[usize],
+        arms: usize,
+    ) -> Option<Vec<Vec<usize>>> {
+        let chosen = self.members.get(block)?;
+        let frame = &self.sheet.entities[at].frame;
+        let mut scoped: Vec<Vec<usize>> = vec![Vec::new(); arms];
+        for &row in rows {
+            let Some((start, end)) = frame.range(row) else {
+                continue;
+            };
+            for child in start..end {
+                if let Some(arm) = chosen.get(child).copied().flatten() {
+                    let rows = scoped.get_mut(arm)?;
+                    if rows.last() != Some(&row) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        Some(scoped)
     }
 
     pub(super) fn siblings(
@@ -264,9 +395,24 @@ impl<'s, 'a> Pass<'s, 'a> {
                 let leaf = match self.site(at, key.as_deref(), parents) {
                     Member::Field(field) if identity => self.sheet.entities[at].view(field),
                     Member::Field(field) => self.sheet.entities[at].view(field).pick(kids),
+                    Member::Nested(field, rest) => {
+                        let view = self.sheet.entities[at].view(field);
+                        let view = match identity {
+                            true => view,
+                            false => view.pick(kids),
+                        };
+                        Leaf::Any(
+                            (0..count)
+                                .map(|i| view.get(i).dot(&rest).unwrap_or(Variable::Null))
+                                .collect(),
+                        )
+                    }
                     Member::Root(entry) => self
                         .broadcast(entry, parents)
                         .unwrap_or_else(|| self.sheet.entries[entry].leaf.pick(parents)),
+                    Member::Under(chain) => {
+                        Leaf::Any(parents.iter().map(|&row| self.under(&chain, row)).collect())
+                    }
                     Member::List => self.siblings_of(at, parents),
                     Member::Closure => return Binding::Row,
                     Member::Absent | Member::Unsupported => return Binding::Absent,
@@ -627,6 +773,17 @@ impl<'s, 'a> Pass<'s, 'a> {
             },
         };
         Self::plain(&leaf).then_some(leaf)
+    }
+
+    pub(super) fn attempt(
+        &mut self,
+        units: &Units,
+        program: &LaneProgram,
+    ) -> (Leaf<'a>, Vec<bool>) {
+        match units.member {
+            None => self.run(program, &units.units),
+            Some(at) => self.member_run(at, program, &units.units, &units.owners),
+        }
     }
 
     pub(super) fn evaluate(&mut self, units: &Units, program: &LaneProgram) -> Leaf<'a> {

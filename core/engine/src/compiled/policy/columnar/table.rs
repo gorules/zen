@@ -12,7 +12,13 @@ impl<'s, 'a> Pass<'s, 'a> {
         let count = units.units.len();
         let words = table.words();
         let mut matching = table.matching(count);
-        for (input, field) in table.fields().enumerate() {
+        for (input, field) in table.inputs() {
+            let Some(field) = field else {
+                table.plain(input, &mut matching, |program, locals| {
+                    self.attempt(&units.subset(locals), program)
+                });
+                continue;
+            };
             let leaf = match self.direct(units, field) {
                 Some(leaf) => leaf,
                 None => self.evaluate(units, field),

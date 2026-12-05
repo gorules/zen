@@ -108,10 +108,18 @@ impl Differential {
         for (i, (input, batched)) in inputs.iter().zip(&batch).enumerate() {
             let goals = PolicyCase::goals(&computed, i);
             let want = self.driver(label, ws, path, input, &goals);
-            let single = Self::shape(&ws.evaluate_pinned(
-                &Self::with_goals(path, input, &goals),
-                &crate::support::Clock::options(),
-            ));
+            let request = Self::with_goals(path, input, &goals);
+            let single =
+                Self::shape(&ws.evaluate_pinned(&request, &crate::support::Clock::options()));
+            let before = Variable::from(input.clone()).to_value();
+            for (mode, after) in [("single", &request.input), ("batch", &requests[i].input)] {
+                if after.to_value() != before {
+                    self.failures.push(format!(
+                        "{label} {mode} mutated its input {input}\n  after    {}",
+                        after.to_value()
+                    ));
+                }
+            }
             let batched = Self::shape(batched);
             self.compared += 1;
             self.succeeded += usize::from(want.is_ok());
@@ -1856,6 +1864,103 @@ fn policy_columns_take_the_same_paths_on_every_call() {
                     "case {at}: fresh workspace {round}, call {call}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn policy_evaluation_leaves_the_request_input_untouched() {
+    let ws = Anchor::workspace_with(
+        r#"{models: {customer: {companies: "&company[]", main: "&company?"}, company: {id: "string", revenue: "number"}}, blocks: [{expression: "customer.total", value: "sum(map(customer.companies, #.revenue)) + (customer.main.revenue ?? 0)"}]}"#,
+    );
+    let input: Variable = json!({
+        "customer": {"companies": ["c1", "c2"], "main": "c2"},
+        "company": [{"id": "c1", "revenue": 50}, {"id": "c2", "revenue": 200}]
+    })
+    .into();
+    let before = input.to_value();
+    let request = EvaluateRequest {
+        policy_path: Arc::from("anchor"),
+        input: input.clone(),
+        goals: Vec::new(),
+        trace: zen_engine::trace::TraceFormat::Off,
+    };
+    let traced = EvaluateRequest {
+        trace: zen_engine::trace::TraceFormat::V1,
+        ..request.clone()
+    };
+    let total = |result: Result<EvaluationResult, EvaluationError>| {
+        result
+            .expect("evaluates")
+            .output
+            .dot("customer.total")
+            .map(|v| v.to_value())
+    };
+    for round in 0..3 {
+        assert_eq!(
+            total(ws.evaluate(&request)),
+            Some(json!(450)),
+            "single {round}"
+        );
+        assert_eq!(
+            total(ws.evaluate(&traced)),
+            Some(json!(450)),
+            "traced {round}"
+        );
+        for result in ws.evaluate_batch(&[request.clone(), request.clone()]) {
+            assert_eq!(total(result), Some(json!(450)), "batch {round}");
+        }
+        assert_eq!(input.to_value(), before, "input after round {round}");
+    }
+}
+
+#[test]
+fn policy_batches_with_null_and_object_entities_match_single_rows() {
+    let policies = [
+        r#"{models: {customer: {tier: "string", address: "address?"}, address: {city: "string"}}, blocks: [{expression: "address.label", value: "upper(address.city)"}, {expression: "customer.where", value: "customer.address.city ?? 'none'"}]}"#,
+        r#"{models: {customer: {tier: "string", address: "address"}, address: {city: "string", zip: "string?"}}, blocks: [{expression: "customer.code", value: "customer.tier + '-' + (customer.address.zip ?? '0')"}, {match: "address.band", arms: [["address.city == 'Rome'", "'south'"], ["", "'north'"]]}]}"#,
+    ];
+    let inputs: Vec<Variable> = (0..48)
+        .map(|i| {
+            let tier = ["gold", "silver"][i % 2];
+            let city = ["Rome", "Oslo", "Lyon"][i % 3];
+            match i % 4 {
+                0 => json!({"customer": {"tier": tier, "address": null}}),
+                1 => json!({"customer": {"tier": tier}}),
+                2 => json!({"customer": {"tier": tier, "address": {"city": city}}}),
+                _ => json!({"customer": {"tier": tier, "address": {"city": city, "zip": format!("{i}")}}}),
+            }
+            .into()
+        })
+        .collect();
+    let befores: Vec<serde_json::Value> = inputs.iter().map(Variable::to_value).collect();
+    for policy in policies {
+        let ws = Anchor::workspace_with(policy);
+        let requests: Vec<EvaluateRequest> = inputs
+            .iter()
+            .map(|input| EvaluateRequest {
+                policy_path: Arc::from("anchor"),
+                input: input.clone(),
+                goals: Vec::new(),
+                trace: zen_engine::trace::TraceFormat::Off,
+            })
+            .collect();
+        let value = |result: Result<EvaluationResult, EvaluationError>| match result {
+            Ok(result) => Ok(result.output.to_value()),
+            Err(error) => Err(error.to_string()),
+        };
+        for count in [inputs.len(), 20, 5] {
+            let batch = ws.evaluate_batch(&requests[..count]);
+            for (row, result) in batch.into_iter().enumerate() {
+                assert_eq!(
+                    value(result),
+                    value(ws.evaluate(&requests[row])),
+                    "{policy} rows {count} row {row}"
+                );
+            }
+        }
+        for (row, (input, before)) in inputs.iter().zip(&befores).enumerate() {
+            assert_eq!(&input.to_value(), before, "{policy} input {row}");
         }
     }
 }

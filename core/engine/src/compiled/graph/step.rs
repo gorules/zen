@@ -7,7 +7,7 @@ use crate::compiled::table::{Table, TableIr};
 use crate::decision_graph::schema_dict;
 use crate::model::DecisionNodeKind;
 use std::sync::{Arc, OnceLock};
-use zen_expression::lane::{LaneProgram, Programs, SourceInfo};
+use zen_expression::lane::{LaneProgram, Programs, Reads, SourceInfo};
 use zen_expression::ExpressionKind;
 use zen_types::decision::{
     DecisionNode, DecisionTableContent, ExpressionNodeContent, SwitchStatementHitPolicy,
@@ -341,6 +341,22 @@ impl CompiledGraph {
         })
     }
 
+    fn reads(sources: &[Arc<str>], unary: bool) -> Reads {
+        let mut seen: ahash::HashSet<&str> = ahash::HashSet::default();
+        let mut reads = Reads::default();
+        for source in sources {
+            if reads.root {
+                break;
+            }
+            if seen.insert(source) {
+                let found = SourceInfo::reads(source, unary);
+                reads.root |= found.root;
+                reads.nodes |= found.nodes;
+            }
+        }
+        reads
+    }
+
     fn table_kind(
         node: &str,
         content: &DecisionTableContent,
@@ -506,6 +522,16 @@ impl CompiledGraph {
             DecisionNodeKind::OutputNode { content } => content.schema.is_some(),
             _ => false,
         };
+        let reads = match Self::reads(&sources, false) {
+            reads if reads.root => reads,
+            reads => {
+                let cells = Self::reads(&cells, true);
+                Reads {
+                    root: cells.root,
+                    nodes: reads.nodes || cells.nodes,
+                }
+            }
+        };
         Step {
             node: node.clone(),
             eager,
@@ -517,12 +543,10 @@ impl CompiledGraph {
                     body: Body::Table(_),
                     ..
                 } => false,
-                _ if sources.iter().any(|s| SourceInfo::reads_root(s)) => false,
+                _ if reads.root => false,
                 _ => Self::statics(&sites),
             },
-            nodes: matches!(kind, Kind::Host(_))
-                || sources.iter().any(|s| SourceInfo::reads_nodes(s))
-                || cells.iter().any(|s| SourceInfo::reads_nodes_unary(s)),
+            nodes: matches!(kind, Kind::Host(_)) || reads.nodes,
             root: match &kind {
                 Kind::Node {
                     body: Body::Expression { program, .. },
@@ -538,10 +562,7 @@ impl CompiledGraph {
                             .as_ref()
                             .is_some_and(|(_, source)| SourceInfo::reads_root(source))
                 }
-                _ => {
-                    sources.iter().any(|s| SourceInfo::reads_root(s))
-                        || cells.iter().any(|s| SourceInfo::reads_root_unary(s))
-                }
+                _ => reads.root,
             },
             schema,
             sites,

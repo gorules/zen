@@ -6,6 +6,12 @@ use std::cell::Cell;
 
 pub struct SourceInfo;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reads {
+    pub root: bool,
+    pub nodes: bool,
+}
+
 impl SourceInfo {
     fn any(source: &str, test: fn(&Node) -> bool) -> bool {
         Self::scan(source, false, test)
@@ -38,6 +44,42 @@ impl SourceInfo {
             }
         });
         found.get()
+    }
+
+    pub fn reads(source: &str, unary: bool) -> Reads {
+        let failed = Reads {
+            root: true,
+            nodes: true,
+        };
+        if source.trim().is_empty() {
+            return Reads::default();
+        }
+        let bump = Bump::new();
+        let mut lexer = Lexer::new();
+        let Ok(tokens) = lexer.tokenize(&bump, source) else {
+            return failed;
+        };
+        let Ok(parser) = Parser::try_new(&tokens, &bump) else {
+            return failed;
+        };
+        let parsed = match unary {
+            true => parser.unary().parse(),
+            false => parser.standard().parse(),
+        };
+        if parsed.error().is_err() {
+            return failed;
+        }
+        let reads = Cell::new(Reads::default());
+        let reads_ref = &reads;
+        parsed.root.walk(move |node| match node {
+            Node::Root => reads_ref.set(failed),
+            Node::Identifier("$nodes") => reads_ref.set(Reads {
+                nodes: true,
+                ..reads_ref.get()
+            }),
+            _ => {}
+        });
+        reads.get()
     }
 
     pub fn reads_whole_root(source: &str, unary: bool) -> bool {
@@ -209,7 +251,7 @@ impl SourceInfo {
                 }
             )
         };
-        source.contains("rand")
+        source.as_bytes().windows(4).any(|w| w == b"rand")
             && (Self::scan(source, false, test) || Self::scan(source, true, test))
     }
 
@@ -241,23 +283,7 @@ impl SourceInfo {
         })
     }
 
-    pub fn reads_nodes_unary(source: &str) -> bool {
-        Self::scan(source, true, |node| {
-            matches!(node, Node::Identifier("$nodes") | Node::Root)
-        })
-    }
-
-    pub fn reads_root_unary(source: &str) -> bool {
-        Self::scan(source, true, |node| matches!(node, Node::Root))
-    }
-
     pub fn reads_root(source: &str) -> bool {
         Self::any(source, |node| matches!(node, Node::Root))
-    }
-
-    pub fn reads_nodes(source: &str) -> bool {
-        Self::any(source, |node| {
-            matches!(node, Node::Identifier("$nodes") | Node::Root)
-        })
     }
 }

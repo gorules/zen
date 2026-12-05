@@ -69,6 +69,28 @@ impl Array {
         )
     }
 
+    pub fn single(out: &Output) -> Option<Variable> {
+        if out.len() != 1 {
+            return None;
+        }
+        let typed = matches!(out.kind(), Kind::Num | Kind::Bool | Kind::Str)
+            && matches!(out.shape(), Shape::Scalar);
+        let dropped = match out.boxed_values().first() {
+            Some((_, Variable::Null)) => true,
+            Some(_) => false,
+            None => {
+                Bits::get(out.failed(), 0)
+                    || out
+                        .codes()
+                        .is_some_and(|(keys, _, _)| keys.first().is_some_and(|code| *code < 0))
+            }
+        };
+        match typed && dropped {
+            true => None,
+            false => Some(out.variable(0).and_then(Result::ok).unwrap_or(Variable::Null)),
+        }
+    }
+
     pub fn from_output(out: &mut Output) -> Array {
         let rows = out.len();
         let mut valid: Option<Vec<u64>> = None;

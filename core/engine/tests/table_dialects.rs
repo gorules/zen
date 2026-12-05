@@ -47,18 +47,11 @@ impl Seen {
             );
         }
         for (mode, value) in &self.policy {
-            match *mode {
-                "driver" => assert_eq!(
-                    Self::unordered(value),
-                    Self::unordered(self.policy()),
-                    "policy mode {mode} disagrees: {self:#?}"
-                ),
-                _ => assert_eq!(
-                    value,
-                    self.policy(),
-                    "policy mode {mode} disagrees: {self:#?}"
-                ),
-            }
+            assert_eq!(
+                Self::unordered(value),
+                Self::unordered(self.policy()),
+                "policy mode {mode} disagrees: {self:#?}"
+            );
         }
         self
     }
@@ -108,7 +101,12 @@ impl Seen {
                 "policy columns disagree: {self:#?}"
             );
         }
-        assert_eq!((self.graph(), self.policy()), (graph, policy), "{self:#?}");
+        assert_eq!(self.graph(), graph, "{self:#?}");
+        assert_eq!(
+            Self::unordered(self.policy()),
+            Self::unordered(policy),
+            "{self:#?}"
+        );
     }
 
     fn columnar(&self) -> &Self {

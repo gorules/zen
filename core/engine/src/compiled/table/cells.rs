@@ -562,9 +562,47 @@ impl Table {
         Leaf::typed(builder.finish())
     }
 
+    fn single<'a>(&self, first: &First, slots: usize) -> (Vec<Leaf<'a>>, Vec<Mask<'a>>, Vec<u64>) {
+        let positions = &self.positions;
+        let code = first.codes[0];
+        let rule = first.rule(code);
+        let computed = first.computed(code).is_some();
+        let on: Rc<[u64]> = Rc::from([1u64]);
+        let off: Rc<[u64]> = Rc::from([0u64]);
+        let mut columns = Vec::with_capacity(slots);
+        let mut present = Vec::with_capacity(slots);
+        for slot in 0..slots {
+            let index = rule.and_then(|rule| positions[rule * slots + slot]);
+            let value = match (rule, index, computed) {
+                (Some(_), Some(index), true) => first.value(0, index as usize),
+                (Some(rule), Some(_), false) => self
+                    .literal_at(rule, slot, slots, positions)
+                    .flatten()
+                    .map_or(Variable::Null, Literal::variable),
+                _ => Variable::Null,
+            };
+            present.push(Mask::Bits(match index {
+                Some(_) => on.clone(),
+                None => off.clone(),
+            }));
+            columns.push(match value {
+                Variable::Null => Leaf::typed(Array::parts(
+                    Store::Any(vec![Variable::Null]),
+                    Some(vec![0]),
+                    1,
+                )),
+                value => Leaf::Any(Rc::from([value])),
+            });
+        }
+        (columns, present, vec![u64::from(code < 0)])
+    }
+
     pub fn columns<'a>(&self, first: First) -> (Vec<Leaf<'a>>, Vec<Mask<'a>>, Vec<u64>) {
         let rows = first.codes.len();
         let slots = self.all_paths.len();
+        if rows == 1 {
+            return self.single(&first, slots);
+        }
         let positions = &self.positions;
         let entries = first.entries();
         let mut flags = vec![0u8; entries + 1];

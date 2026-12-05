@@ -1,5 +1,5 @@
+use crate::compiled::content::TableIndexes;
 use crate::compiled::host::custom::{DynamicCustomNode, NoopCustomNode};
-use crate::compiled::host::decision_table::index::TableIndex;
 use crate::compiled::host::function::http_handler::DynamicHttpHandler;
 use crate::compiled::host::function::v2::function::{Function, FunctionConfig};
 use crate::compiled::host::function::v2::module::console::ConsoleListener;
@@ -48,7 +48,7 @@ pub struct NodeHandlerExtensions {
     pub(crate) custom_node: DynamicCustomNode,
     pub(crate) http_handler: DynamicHttpHandler,
     pub(crate) stripped_functions: Option<Arc<ahash::HashMap<Arc<str>, Arc<str>>>>,
-    pub(crate) dt_indexes: Option<Arc<ahash::HashMap<Arc<str>, TableIndex>>>,
+    pub(crate) dt_indexes: Option<Arc<TableIndexes>>,
     pub(crate) prepared: Arc<crate::compiled::prepared::Prepared>,
     pub(crate) context: zen_expression::context::EvaluationContext,
     pub(crate) settings: Settings,

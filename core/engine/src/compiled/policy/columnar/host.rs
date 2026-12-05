@@ -12,7 +12,11 @@ impl<'s, 'a> Pass<'s, 'a> {
         self.state.ensure();
         if self.state.hosts[row].is_none() {
             let prepared = self.stores[row].get().is_some();
-            let store = self.stores[row].get_or_init(|| self.sheet.object(row));
+            let store = self.stores[row].get_or_init(|| {
+                let store = self.sheet.view(row);
+                self.artifact.privatise(&store);
+                store
+            });
             self.state.hosts[row] = Some(Host::new(
                 self.artifact,
                 store,

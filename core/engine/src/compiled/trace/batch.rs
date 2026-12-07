@@ -248,10 +248,11 @@ impl<'a> Reserved<'a> {
 
 pub(crate) struct Traces<'a> {
     pub(crate) derived: Option<Reserved<'a>>,
+    pub(crate) reserved: bool,
     pub(crate) template: Arc<Template>,
     pub(crate) events: Vec<BatchEvent<'a>>,
     pub(crate) slots: usize,
-    pub(crate) replaced: Vec<Option<Level>>,
+    rows: usize,
     plan: OnceCell<Plan<'a>>,
 }
 
@@ -320,22 +321,20 @@ impl<'a> Traces<'a> {
     pub(crate) fn new(template: Arc<Template>, slots: usize, rows: usize) -> Self {
         Self {
             derived: None,
+            reserved: false,
             template,
             events: Vec::new(),
             slots,
-            replaced: (0..rows).map(|_| None).collect(),
+            rows,
             plan: OnceCell::new(),
         }
     }
 
     pub(crate) fn rows(&self) -> usize {
-        self.replaced.len()
+        self.rows
     }
 
     pub(crate) fn level(&self, row: usize) -> Level {
-        if let Some(level) = self.replaced.get(row).and_then(Option::as_ref) {
-            return level.clone();
-        }
         let mut outputs: Vec<Option<Variable>> = vec![None; self.slots];
         let mut level = Level::with_capacity(self.template.clone(), self.events.len());
         for event in &self.events {
@@ -978,8 +977,8 @@ impl<'a> Traces<'a> {
         evaluation: Option<&crate::compiled::trace::Evaluation>,
         out: &mut String,
     ) -> Result<(), &'static str> {
-        if self.replaced.get(row).is_some_and(Option::is_some) {
-            return Err("replaced row");
+        if self.reserved {
+            return Err("reserved output");
         }
         let plan = self.plan();
         let mut writer = RowWriter::new(&self.template);

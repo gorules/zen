@@ -280,6 +280,32 @@ impl Variable {
         object.insert_str(last_part, variable)
     }
 
+    pub fn dot_insert_owned(&self, key: &str, variable: Variable) -> Option<Variable> {
+        let mut parts = key.split('.');
+        let last_part = parts.next_back()?;
+        let head = parts.try_fold(self.shallow_clone(), |var, part| match var {
+            Variable::Object(obj) => {
+                let mut obj_ref = obj.borrow_mut();
+                let detached = match obj_ref.get_str(part) {
+                    Some(Variable::Object(existing)) if Rc::strong_count(existing) > 1 => {
+                        Self::from_object(existing.borrow().clone())
+                    }
+                    Some(existing) => return Some(existing.shallow_clone()),
+                    None => Self::empty_object(),
+                };
+                obj_ref.insert_str(part, detached.shallow_clone());
+                Some(detached)
+            }
+            _ => None,
+        })?;
+        let Variable::Object(object_ref) = head else {
+            return None;
+        };
+
+        let mut object = object_ref.borrow_mut();
+        object.insert_str(last_part, variable)
+    }
+
     pub fn dot_insert_cycles(&self, key: &str, variable: &Variable) -> bool {
         if !matches!(variable, Variable::Object(_) | Variable::Array(_)) {
             return false;
@@ -365,6 +391,12 @@ impl Variable {
         new_self
     }
 
+    pub fn merge_value(&self, patch: &Variable) -> Variable {
+        let mut new_self = self.shallow_clone();
+        let _ = merge_by_value(&mut new_self, patch, true);
+        new_self
+    }
+
     pub fn shallow_clone(&self) -> Self {
         match self {
             Variable::Null => Variable::Null,
@@ -443,6 +475,62 @@ impl Clone for Variable {
 enum MergeStrategy {
     InPlace,
     CloneOnWrite,
+}
+
+fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool) -> bool {
+    if top_level {
+        match patch {
+            Variable::Array(_) => {
+                *doc = patch.shallow_clone();
+                return true;
+            }
+            Variable::Object(_) => {}
+            _ => return false,
+        }
+    }
+
+    let (Variable::Object(doc_ref), Variable::Object(patch_ref)) = (&*doc, patch) else {
+        let new_value = patch.shallow_clone();
+        if *doc != new_value {
+            *doc = new_value;
+            return true;
+        }
+        return false;
+    };
+    if Rc::ptr_eq(doc_ref, patch_ref) || !top_level && *doc_ref.borrow() == *patch_ref.borrow() {
+        return false;
+    }
+
+    let doc_ref = doc_ref.clone();
+    let patch = patch_ref.borrow();
+    let merged = doc_ref
+        .borrow()
+        .merge_cow(&patch, |entry, value| merge_by_value(entry, value, false));
+    match merged {
+        Some(Some(map)) => {
+            *doc = Variable::from_object(map);
+            return true;
+        }
+        Some(None) => return false,
+        None => {}
+    }
+
+    let mut map = doc_ref.borrow().clone();
+    let mut changed = false;
+    for (key, value) in patch.deref() {
+        changed |= match value {
+            Variable::Null => map.remove(key).is_some(),
+            _ => merge_by_value(
+                map.entry(key.clone()).or_insert(Variable::Null),
+                value,
+                false,
+            ),
+        };
+    }
+    if changed {
+        *doc = Variable::from_object(map);
+    }
+    changed
 }
 
 fn merge_variables(

@@ -487,14 +487,6 @@ impl Level {
         }
     }
 
-    pub fn values(&self, visit: &mut dyn FnMut(&Variable)) {
-        for r in &self.records {
-            visit(&r.input);
-            visit(&r.output);
-            r.fact.values(visit);
-        }
-    }
-
     pub fn values_mut(&mut self, visit: &mut dyn FnMut(&mut Variable)) {
         for r in &mut self.records {
             visit(&mut r.input);
@@ -527,20 +519,6 @@ impl Fact {
                 .for_each(|h| h.refs.iter_mut().flatten().for_each(|(_, v)| visit(v))),
             Fact::Sub(level) => level.values_mut(visit),
             Fact::Items(items) => items.iter_mut().for_each(|f| f.values_mut(visit)),
-        }
-    }
-
-    fn values(&self, visit: &mut dyn FnMut(&Variable)) {
-        match self {
-            Fact::None | Fact::Branches(_) => {}
-            Fact::Data(v) => visit(v),
-            Fact::Results(m) => m.iter().for_each(|(_, v)| visit(v)),
-            Fact::Hit(h) => h.refs.iter().flatten().for_each(|(_, v)| visit(v)),
-            Fact::Hits(hs) => hs
-                .iter()
-                .for_each(|h| h.refs.iter().flatten().for_each(|(_, v)| visit(v))),
-            Fact::Sub(level) => level.values(visit),
-            Fact::Items(items) => items.iter().for_each(|f| f.values(visit)),
         }
     }
 }

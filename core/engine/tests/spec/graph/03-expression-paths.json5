@@ -67,8 +67,8 @@
   name: "a dotted key extends an object literal written earlier",
   graph: {nodes: [{expression: "calc", fields: {o: "{a: 1}", "o.b": "2"}}]},
   cases: [
-    [{}, {o: {a: 1, b: 2}}],
-    [{o: {z: 1}}, {o: {a: 1, b: 2}}],
+    {input: {}, output: {o: {a: 1, b: 2}}, engines: {modes: ["traced"], intended: true, why: "the walker's trace keeps the field's object and later dotted writes show through it; compiled traces show each field's value as computed"}},
+    {input: {o: {z: 1}}, output: {o: {a: 1, b: 2}}, engines: {modes: ["traced"], intended: true, why: "the walker's trace keeps the field's object and later dotted writes show through it; compiled traces show each field's value as computed"}},
   ],
 }
 
@@ -76,7 +76,7 @@
   name: "a dotted key overwrites a leaf of an object written earlier",
   graph: {nodes: [{expression: "calc", fields: {o: "{a: 1, b: 1}", "o.a": "2"}}]},
   cases: [
-    [{}, {o: {a: 2, b: 1}}],
+    {input: {}, output: {o: {a: 2, b: 1}}, engines: {modes: ["traced"], intended: true, why: "the walker's trace keeps the field's object and later dotted writes show through it; compiled traces show each field's value as computed"}},
   ],
 }
 
@@ -102,9 +102,9 @@
   name: "extending a copied request object does not change the request",
   graph: {nodes: [{expression: "calc", passThrough: true, fields: {copy: "inp", "copy.extra": "1"}}]},
   cases: [
-    {input: {inp: {v: 1}}, output: {inp: {v: 1}, copy: {v: 1, extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also adds extra to the passed-through inp"},
-    [{inp: {}}, {inp: {}, copy: {extra: 1}}, "bug: the copy aliases the request object, so writing copy.extra also adds extra to the passed-through inp"],
-    {input: {inp: {extra: 0}}, output: {inp: {extra: 0}, copy: {extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also overwrites the passed-through inp.extra"},
+    {input: {inp: {v: 1}}, output: {inp: {v: 1}, copy: {v: 1, extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also adds extra to the passed-through inp", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
+    {input: {inp: {}}, output: {inp: {}, copy: {extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also adds extra to the passed-through inp", engines: {modes: ["single", "batch", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
+    {input: {inp: {extra: 0}}, output: {inp: {extra: 0}, copy: {extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also overwrites the passed-through inp.extra", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
   ],
 }
 
@@ -118,8 +118,8 @@
     edges: ["input -> writer -> output", "input -> reader -> output"],
   },
   cases: [
-    {input: {inp: {v: 1}}, output: {copy: {v: 1, extra: 1}, seen: {v: 1}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
-    {input: {inp: {v: "x"}}, output: {copy: {v: "x", extra: 1}, seen: {v: "x"}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
+    {input: {inp: {v: 1}}, output: {copy: {v: 1, extra: 1}, seen: {v: 1}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
+    {input: {inp: {v: "x"}}, output: {copy: {v: "x", extra: 1}, seen: {v: "x"}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
   ],
 }
 
@@ -127,8 +127,8 @@
   name: "extending a copied request object without pass-through",
   graph: {nodes: [{expression: "calc", fields: {copy: "inp", "copy.extra": "1", original: "inp"}}]},
   cases: [
-    [{inp: {v: 1}}, {copy: {v: 1, extra: 1}, original: {v: 1}}, "bug: the copy aliases the request object, so a later read of inp sees extra"],
-    [{inp: {}}, {copy: {extra: 1}, original: {}}, "bug: the copy aliases the request object, so a later read of inp sees extra"],
+    {input: {inp: {v: 1}}, output: {copy: {v: 1, extra: 1}, original: {v: 1}}, note: "bug: the copy aliases the request object, so a later read of inp sees extra", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
+    {input: {inp: {}}, output: {copy: {extra: 1}, original: {}}, note: "bug: the copy aliases the request object, so a later read of inp sees extra", engines: {modes: ["single", "batch", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
   ],
 }
 
@@ -136,7 +136,7 @@
   name: "extending an object copied from an earlier field",
   graph: {nodes: [{expression: "calc", fields: {first: "{a: 1}", second: "$.first", "second.b": "2"}}]},
   cases: [
-    [{}, {first: {a: 1}, second: {a: 1, b: 2}}],
+    {input: {}, output: {first: {a: 1}, second: {a: 1, b: 2}}, engines: {modes: ["traced"], intended: true, why: "the walker's trace keeps the field's object and later dotted writes show through it; compiled traces show each field's value as computed"}},
   ],
 }
 
@@ -219,7 +219,7 @@
   graph: {nodes: [{expression: "calc", fields: {a: "missing", "a.b": "2"}}]},
   cases: [
     [{}, {a: {b: 2}}, "bug: writing a.b under a null a is silently ignored"],
-    [{missing: {x: 1}}, {a: {x: 1, b: 2}}],
+    {input: {missing: {x: 1}}, output: {a: {x: 1, b: 2}}, engines: {modes: ["traced"], intended: true, why: "the release walker writes through its alias of the request object, so its trace shows the request after the write; compiled traces show the request as given"}},
   ],
 }
 

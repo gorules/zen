@@ -86,13 +86,6 @@ impl Content {
         }
     }
 
-    pub(crate) fn hosted(&self) -> (Content, Arc<CompiledPlan>) {
-        let mut owned = self.clone();
-        let plan = Arc::new(CompiledPlan::hosted(&owned));
-        owned.compiled_plan = Some(plan.clone());
-        (owned, plan)
-    }
-
     pub(crate) async fn loaded(graph: Arc<Content>, loader: &DynamicLoader) -> Arc<Content> {
         if graph.compiled_plan.is_some()
             && graph.resolved_schemas.is_some()

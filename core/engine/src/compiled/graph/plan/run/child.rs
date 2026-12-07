@@ -1,6 +1,7 @@
 use super::store::{Layered, Store};
 use super::Run;
 use crate::compiled::census::Census;
+use crate::compiled::exact::Attributes;
 use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::plan::view::Shape;
@@ -67,6 +68,7 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect(),
             },
+            false if self.trace.is_some() => self.traced_child(seg, op, positions, &at).await,
             false => match self.columns(seg, op, &at) {
                 Some(leaves) => {
                     Census::mark("columnar");
@@ -267,7 +269,6 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
         at: &Rc<[usize]>,
     ) -> Produced<'a> {
-        let count = at.len();
         let (_, inputs, nodes) = self.inputs(seg, Some(&op.view), &op.nodes, positions);
         let step = self.graph.step_at(op.node);
         let Some(step) = step else {
@@ -301,8 +302,86 @@ impl<'a> Run<'_, 'a> {
                 }
             })
             .collect();
-        let leaves = op
-            .keys
+        Produced {
+            leaves: Self::child_keys(op, &values),
+            failed,
+        }
+    }
+
+    async fn traced_child(
+        &mut self,
+        seg: &SegPlan,
+        op: &ChildOp,
+        positions: Option<&Rc<[usize]>>,
+        at: &Rc<[usize]>,
+    ) -> Produced<'a> {
+        let (_, inputs, nodes) = self.inputs(seg, Some(&op.view), &op.nodes, positions);
+        let Some(step) = self.graph.step_at(op.node) else {
+            return Produced {
+                leaves: Vec::new(),
+                failed: Vec::new(),
+            };
+        };
+        let DecisionNodeKind::DecisionNode { content } = &step.node.kind else {
+            return Produced {
+                leaves: Vec::new(),
+                failed: Vec::new(),
+            };
+        };
+        let attributes = &content.transform_attributes;
+        let sources = match attributes.pass_through {
+            true => self.inputs(seg, Some(&op.input), &None, positions).1,
+            false => Vec::new(),
+        };
+        let scoped = self
+            .host
+            .extensions
+            .scoped(self.host.extensions.context.picked(at.clone()));
+        let (results, walked) = Box::pin(CompiledGraph::hosted_traced(
+            step,
+            &inputs,
+            &nodes,
+            &scoped,
+            at.len() > 1,
+            false,
+        ))
+        .await;
+        let mut failed = Vec::new();
+        let values: Vec<Option<Variable>> = results
+            .into_iter()
+            .enumerate()
+            .map(|(i, result)| match result {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    failed.push((i, error));
+                    None
+                }
+            })
+            .collect();
+        let finished = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| match value {
+                None => Variable::Null,
+                Some(value) => Attributes::finish(
+                    attributes.output_path.as_deref(),
+                    attributes.pass_through,
+                    sources.get(i).unwrap_or(&Variable::Null),
+                    value.clone(),
+                ),
+            })
+            .collect();
+        let output = Data::plain((0..values.len()).collect(), finished);
+        self.hosted_rows(op.node, at, &output, None, walked);
+        Produced {
+            leaves: Self::child_keys(op, &values),
+            failed,
+        }
+    }
+
+    fn child_keys(op: &ChildOp, values: &[Option<Variable>]) -> Vec<(Leaf<'a>, Rc<[u64]>)> {
+        let count = values.len();
+        op.keys
             .iter()
             .map(|key| {
                 let mut bits = vec![0u64; count.div_ceil(64)];
@@ -325,8 +404,7 @@ impl<'a> Run<'_, 'a> {
                     .collect();
                 (Leaf::Any(column.into()), Rc::<[u64]>::from(bits))
             })
-            .collect();
-        Produced { leaves, failed }
+            .collect()
     }
 
     pub(super) fn measured(&self, positions: Option<&Rc<[usize]>>) {

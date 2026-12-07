@@ -65,7 +65,7 @@ impl GraphWalker {
     }
 
     pub(crate) fn merge_ending<'a>(values: impl Iterator<Item = &'a Variable>) -> Variable {
-        values.fold(Variable::empty_object(), |mut acc, data| acc.merge(data))
+        values.fold(Variable::empty_object(), |acc, data| acc.merge_value(data))
     }
 
     pub fn set_node_data(&mut self, node_id: NodeIndex, value: NodeData) {
@@ -82,7 +82,7 @@ impl GraphWalker {
             _ => Variable::empty_object(),
         };
 
-        incoming.fold(head, |mut prev, data| prev.merge_clone(data))
+        incoming.fold(head, |prev, data| prev.merge_value(data))
     }
 
     pub(crate) fn next_with<S>(&mut self, g: &mut StableDiDecisionGraph, mut switch: S) -> WalkStep

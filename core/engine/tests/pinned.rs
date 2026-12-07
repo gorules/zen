@@ -70,6 +70,16 @@ fn options(trace: TraceFormat, now: &str, seed: u64) -> EvaluationOptions {
     }
 }
 
+fn restored(trace: Value, request: &Variable) -> Value {
+    let back = zen_engine::trace::restore(zen_engine::trace::RestoreArgs {
+        trace: zen_engine::trace::Input::Json(&trace.to_string()),
+        request: zen_engine::trace::Input::Variable(request),
+        documents: None,
+    })
+    .expect("restore");
+    serde_json::to_value(&back).unwrap()
+}
+
 fn untimed(v: Value) -> Value {
     match v {
         Value::Object(map) => Value::Object(
@@ -328,7 +338,11 @@ fn columnar_rows_replay_alone() {
             assert_eq!(got, alone, "row {row}");
             if trace == TraceFormat::V1 {
                 let t: Value = serde_json::from_str(&output.trace_json(row).unwrap()).unwrap();
-                assert_eq!(untimed(t), untimed(doc.unwrap()));
+                let request = input(row as i64);
+                assert_eq!(
+                    untimed(restored(t, &request)),
+                    untimed(restored(doc.unwrap(), &request))
+                );
             }
         }
     }

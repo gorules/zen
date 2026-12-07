@@ -676,7 +676,7 @@ impl Kernel {
                 created
             }
         };
-        let _ = dollar.dot_insert(key, value.clone());
+        let _ = dollar.dot_insert_owned(key, value.clone());
         current
             .borrow_mut()
             .set_local(Variable::dollar_key(), dollar);

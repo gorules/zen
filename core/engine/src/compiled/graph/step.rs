@@ -65,32 +65,11 @@ pub(super) struct Step {
     pub(super) schema: bool,
     pub(super) sites: Vec<Option<Arc<str>>>,
     pub(super) dynamic: bool,
-    eager: bool,
     programs: OnceLock<Arc<Programs>>,
     pub(super) item_keys: OnceLock<Option<Arc<[Arc<str>]>>>,
 }
 
 impl Step {
-    pub(super) fn draws(&self) -> bool {
-        match &self.kind {
-            Kind::Node { body, transform } => {
-                super::CompiledGraph::draws(body)
-                    || transform
-                        .input_field
-                        .as_ref()
-                        .is_some_and(|(program, _)| program.program().draws)
-            }
-            Kind::Switch { conditions, .. } => conditions.iter().any(|(_, condition)| {
-                matches!(condition, Condition::Program(program) if program.program().draws)
-            }),
-            _ => false,
-        }
-    }
-
-    pub(super) fn shared_programs(&self) -> Option<&Arc<Programs>> {
-        self.eager.then(|| self.programs())
-    }
-
     pub(super) fn programs(&self) -> &Arc<Programs> {
         self.programs.get_or_init(|| {
             let mut sources: Vec<(&str, ExpressionKind)> = Vec::new();
@@ -175,7 +154,7 @@ impl Step {
 }
 
 impl CompiledGraph {
-    pub(super) fn compile(content: &Content, eager: bool) -> Result<Self, Invalid> {
+    pub(super) fn compile(content: &Content) -> Result<Self, Invalid> {
         crate::compiled::switches::SWITCHES.compiled();
         let graph = DecisionGraph::build_graph(content).map_err(Invalid::Build)?;
         DecisionGraph::validate_graph(&graph).map_err(Invalid::Validation)?;
@@ -184,7 +163,7 @@ impl CompiledGraph {
         let mut steps: Vec<Option<Step>> = Vec::new();
         for nid in graph.node_indices() {
             let node = graph[nid].clone();
-            let step = Self::step(&node, &mut dictionaries, eager);
+            let step = Self::step(&node, &mut dictionaries);
             let index = nid.index();
             if steps.len() <= index {
                 steps.resize_with(index + 1, || None);
@@ -394,7 +373,7 @@ impl CompiledGraph {
         })
     }
 
-    fn step(node: &Arc<DecisionNode>, dictionaries: &mut bool, eager: bool) -> Step {
+    fn step(node: &Arc<DecisionNode>, dictionaries: &mut bool) -> Step {
         let mut sources: Vec<Arc<str>> = Vec::new();
         let mut cells: Vec<Arc<str>> = Vec::new();
         let kind = match &node.kind {
@@ -435,12 +414,6 @@ impl CompiledGraph {
                     first: matches!(content.hit_policy, SwitchStatementHitPolicy::First),
                     conditions,
                 }
-            }
-            DecisionNodeKind::ExpressionNode { .. }
-            | DecisionNodeKind::DecisionTableNode { .. }
-                if !eager =>
-            {
-                Kind::Host(None)
             }
             DecisionNodeKind::ExpressionNode { content } => {
                 Self::expression_kind(&node.id, content, &mut sources)
@@ -534,7 +507,6 @@ impl CompiledGraph {
         };
         Step {
             node: node.clone(),
-            eager,
             programs: OnceLock::new(),
             item_keys: OnceLock::new(),
             statics: match &kind {

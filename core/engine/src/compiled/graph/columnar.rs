@@ -34,7 +34,34 @@ pub struct ColumnarOutput<'a> {
 #[derive(Clone)]
 pub(crate) enum Traced<'a> {
     Columns(Rc<crate::compiled::trace::TraceBatch<'a>>),
-    Rows(Rc<crate::compiled::trace::TraceBatch<'static>>),
+    Rendered(Rc<Rendered>),
+}
+
+pub(crate) struct Rendered {
+    documents: Vec<Option<crate::compiled::trace::TraceDocument>>,
+    legacy: Option<Vec<Option<String>>>,
+}
+
+impl Rendered {
+    fn of(batch: &crate::compiled::trace::TraceBatch<'_>) -> Self {
+        let rows = batch.len();
+        Self {
+            documents: (0..rows).map(|row| batch.document(row)).collect(),
+            legacy: (batch.format() == crate::compiled::trace::TraceFormat::Legacy)
+                .then(|| (0..rows).map(|row| batch.json(row)).collect()),
+        }
+    }
+
+    fn json(&self, row: usize) -> Option<String> {
+        match &self.legacy {
+            Some(legacy) => legacy.get(row).cloned().flatten(),
+            None => self
+                .documents
+                .get(row)?
+                .as_ref()
+                .map(|doc| doc.json().to_string()),
+        }
+    }
 }
 
 pub struct ColumnarTraces<'o, 'a>(&'o Traced<'a>);
@@ -43,7 +70,7 @@ impl ColumnarTraces<'_, '_> {
     pub fn len(&self) -> usize {
         match self.0 {
             Traced::Columns(batch) => batch.len(),
-            Traced::Rows(batch) => batch.len(),
+            Traced::Rendered(rendered) => rendered.documents.len(),
         }
     }
 
@@ -54,22 +81,33 @@ impl ColumnarTraces<'_, '_> {
     pub fn json(&self, row: usize) -> Option<String> {
         match self.0 {
             Traced::Columns(batch) => batch.json(row),
-            Traced::Rows(batch) => batch.json(row),
+            Traced::Rendered(rendered) => rendered.json(row),
         }
     }
 
     pub fn document(&self, row: usize) -> Option<crate::compiled::trace::TraceDocument> {
         match self.0 {
             Traced::Columns(batch) => batch.document(row),
-            Traced::Rows(batch) => batch.document(row),
+            Traced::Rendered(rendered) => rendered.documents.get(row).cloned().flatten(),
         }
     }
 
     pub fn write_all(&self, out: &mut String) -> Vec<usize> {
-        match self.0 {
-            Traced::Columns(batch) => batch.write_all(out),
-            Traced::Rows(batch) => batch.write_all(out),
+        let rendered = match self.0 {
+            Traced::Columns(batch) => return batch.write_all(out),
+            Traced::Rendered(rendered) => rendered,
+        };
+        let rows = rendered.documents.len();
+        let mut ends = Vec::with_capacity(rows);
+        for row in 0..rows {
+            match rendered.json(row) {
+                Some(text) => out.push_str(&text),
+                None => out.push_str("null"),
+            }
+            ends.push(out.len());
+            out.push('\n');
         }
+        ends
     }
 }
 
@@ -139,11 +177,8 @@ impl ColumnarOutput<'_> {
         self.traces().and_then(|traces| traces.json(row))
     }
 
-    pub(crate) fn traced_rows(
-        mut self,
-        traces: crate::compiled::trace::TraceBatch<'static>,
-    ) -> Self {
-        self.traces = Some(Traced::Rows(Rc::new(traces)));
+    fn rendered(mut self, rendered: Rendered) -> Self {
+        self.traces = Some(Traced::Rendered(Rc::new(rendered)));
         self
     }
 
@@ -314,28 +349,209 @@ impl CompiledGraph {
         extensions: &NodeHandlerExtensions,
         columns: &'a Columns<'a>,
         format: crate::compiled::trace::TraceFormat,
-    ) -> Option<ColumnarOutput<'a>> {
-        if extensions.depth >= extensions.settings.max_depth || Self::clashing(columns) {
-            return None;
+    ) -> ColumnarOutput<'a> {
+        if extensions.depth >= extensions.settings.max_depth {
+            return ColumnarOutput::from_results(
+                (0..columns.rows)
+                    .map(|_| Err(Box::new(EvaluationError::DepthLimitExceeded)))
+                    .collect(),
+            );
         }
-        let admitted = self.planned_input(content, extensions, columns, None).await;
-        match self
-            .plan()
-            .evaluate(
-                self,
+        if Self::clashing(columns) {
+            let inputs = Self::originals(columns, None, None);
+            return Box::pin(self.traced_with(
                 content,
                 extensions,
-                columns,
-                admitted,
-                Some(format),
-                false,
-                None,
-            )
-            .await
-        {
-            PlanOutcome::Refused(_) | PlanOutcome::Untraced => None,
-            PlanOutcome::Done(output) => Some(output),
+                &inputs,
+                format,
+                |results, batch, _| {
+                    let output = ColumnarOutput::from_results(Self::responses(results, ""));
+                    match batch {
+                        Some(batch) => output.rendered(Rendered::of(batch)),
+                        None => output,
+                    }
+                },
+            ))
+            .await;
         }
+        let admitted = self.planned_input(content, extensions, columns, None).await;
+        match Box::pin(self.plan().evaluate(
+            self,
+            content,
+            extensions,
+            columns,
+            admitted,
+            Some(format),
+            None,
+            None,
+        ))
+        .await
+        {
+            PlanOutcome::Done(output) => output,
+            PlanOutcome::Refused(reason) => {
+                ColumnarOutput::from_results(Self::refused(&reason, columns.rows))
+            }
+        }
+    }
+
+    fn refused<T>(reason: &str, rows: usize) -> Vec<Result<T, Box<EvaluationError>>> {
+        (0..rows)
+            .map(|_| {
+                Err(Box::new(EvaluationError::NodeError {
+                    node_id: Arc::from(""),
+                    trace: None,
+                    source: reason.to_string().into(),
+                }))
+            })
+            .collect()
+    }
+
+    fn responses(
+        results: Vec<Result<Variable, Box<EvaluationError>>>,
+        performance: &str,
+    ) -> Vec<crate::compiled::trace::GraphResult> {
+        results
+            .into_iter()
+            .map(|result| {
+                result.map(|result| crate::DecisionGraphResponse {
+                    performance: performance.to_string(),
+                    result,
+                    trace: None,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn traced_with<R>(
+        &self,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        inputs: &[Variable],
+        format: crate::compiled::trace::TraceFormat,
+        finish: impl for<'b> FnOnce(
+            Vec<Result<Variable, Box<EvaluationError>>>,
+            Option<&crate::compiled::trace::TraceBatch<'b>>,
+            &str,
+        ) -> R,
+    ) -> R {
+        if extensions.depth >= extensions.settings.max_depth {
+            let results = inputs
+                .iter()
+                .map(|_| Err(Box::new(EvaluationError::DepthLimitExceeded)))
+                .collect();
+            return finish(results, None, "");
+        }
+        let start = std::time::Instant::now();
+        let shelved = match inputs {
+            [input] => self.single(input),
+            _ => Shredder::rows(inputs),
+        };
+        let columns = shelved.columns();
+        let admitted = self
+            .planned_input(content, extensions, &columns, Some(inputs))
+            .await;
+        let mut output = match Box::pin(self.plan().evaluate(
+            self,
+            content,
+            extensions,
+            &columns,
+            admitted,
+            Some(format),
+            Some(inputs),
+            None,
+        ))
+        .await
+        {
+            PlanOutcome::Done(output) => output,
+            PlanOutcome::Refused(reason) => {
+                return finish(Self::refused(&reason, inputs.len()), None, "")
+            }
+        };
+        let traces = output.traces.take();
+        let results = (0..inputs.len())
+            .map(|row| match output.errors.get(row).cloned().flatten() {
+                Some(error) => Err(Self::unshared(error)),
+                None => Ok(output.row(row)),
+            })
+            .collect();
+        drop(output);
+        let performance = format!("{:.1?}", start.elapsed());
+        let batch = match &traces {
+            Some(Traced::Columns(batch)) => Some(&**batch),
+            _ => None,
+        };
+        finish(results, batch, &performance)
+    }
+
+    pub(crate) async fn traced_inputs(
+        &self,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        inputs: &[Variable],
+        format: crate::compiled::trace::TraceFormat,
+    ) -> Vec<crate::compiled::trace::GraphResult> {
+        Box::pin(self.traced_with(
+            content,
+            extensions,
+            inputs,
+            format,
+            |results, batch, performance| match batch {
+                Some(batch) => batch.responses(results, performance),
+                None => Self::responses(results, performance),
+            },
+        ))
+        .await
+    }
+
+    pub(in crate::compiled::graph) async fn traced_child(
+        &self,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        input: Variable,
+        parent: Option<Variable>,
+    ) -> crate::compiled::call::Run {
+        let mut recording =
+            crate::compiled::trace::collect::Level::with_capacity(self.template().clone(), 0);
+        if extensions.depth >= extensions.settings.max_depth {
+            return crate::compiled::call::Run {
+                result: Err(Box::new(EvaluationError::DepthLimitExceeded)),
+                recording,
+            };
+        }
+        let inputs = std::slice::from_ref(&input);
+        let shelved = match &input {
+            Variable::Null => crate::compiled::shred::Shelved::whole(inputs),
+            _ => self.single(&input),
+        };
+        let columns = shelved.columns();
+        let parents = |_: usize| parent.clone();
+        let admitted = self
+            .planned_input(content, extensions, &columns, Some(inputs))
+            .await;
+        let result = match Box::pin(self.plan().evaluate(
+            self,
+            content,
+            extensions,
+            &columns,
+            admitted,
+            Some(crate::compiled::trace::TraceFormat::V1),
+            Some(inputs),
+            Some(&parents),
+        ))
+        .await
+        {
+            PlanOutcome::Done(mut output) => {
+                if let Some(Traced::Columns(batch)) = output.traces.take() {
+                    recording = batch.recorded(0);
+                }
+                match output.errors.first().cloned().flatten() {
+                    Some(error) => Err(Self::unshared(error)),
+                    None => Ok(output.row(0)),
+                }
+            }
+            PlanOutcome::Refused(reason) => Self::refused(&reason, 1).remove(0),
+        };
+        crate::compiled::call::Run { result, recording }
     }
 
     pub(crate) async fn evaluate_rows(
@@ -556,27 +772,15 @@ impl CompiledGraph {
             columns,
             admitted,
             None,
-            inputs_given.is_some(),
+            inputs_given,
             parents,
         ))
         .await
         {
             PlanOutcome::Done(output) => output,
             PlanOutcome::Refused(reason) => {
-                let message = reason.to_string();
-                ColumnarOutput::from_results(
-                    (0..columns.rows)
-                        .map(|_| {
-                            Err(Box::new(EvaluationError::NodeError {
-                                node_id: Arc::from(""),
-                                trace: None,
-                                source: message.clone().into(),
-                            }))
-                        })
-                        .collect(),
-                )
+                ColumnarOutput::from_results(Self::refused(&reason, columns.rows))
             }
-            PlanOutcome::Untraced => ColumnarOutput::from_results(Vec::new()),
         }
     }
 

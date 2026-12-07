@@ -84,6 +84,7 @@ impl<'a> Run<'_, 'a> {
         children: &mut Vec<Branch>,
     ) {
         self.store.enter(seg);
+        let entered = positions.clone();
         let mut seen = 0usize;
         let mut live = self.alive(positions, &mut seen);
         let mut positions = live.as_ref();
@@ -93,6 +94,9 @@ impl<'a> Run<'_, 'a> {
                 positions = live.as_ref();
             }
             if positions.is_some_and(|p| p.is_empty()) {
+                if self.trace.is_some() {
+                    self.capture(seg, entered.as_ref(), positions);
+                }
                 return;
             }
             if self.trace.is_some() && self.traced_op(seg, op, positions) {
@@ -255,7 +259,7 @@ impl<'a> Run<'_, 'a> {
             positions = live.as_ref();
         }
         if self.trace.is_some() {
-            self.capture(seg, positions);
+            self.capture(seg, entered.as_ref(), positions);
         }
         match &seg.end {
             SegEnd::Finish(_) if self.nested => {}

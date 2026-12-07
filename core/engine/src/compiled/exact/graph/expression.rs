@@ -47,7 +47,7 @@ impl Row<'_> {
 
             session.insert_dollar(&expression.key, value.clone());
 
-            result.dot_insert(&expression.key, value);
+            result.dot_insert_owned(&expression.key, value);
         }
 
         if let Some(results) = results {

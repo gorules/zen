@@ -1262,6 +1262,7 @@ fn columnar_rows() {
     if let Ok(path) = std::env::var("TRACE_COLUMNAR_FAILURES") {
         std::fs::write(path, failures.join("\n")).unwrap();
     }
+    assert_eq!(now_batched - batched, 0, "rows the plan could not trace");
     assert!(
         failures.is_empty(),
         "{}",
@@ -1887,4 +1888,59 @@ fn dump_traces() {
     if let Ok(dir) = std::env::var("TRACE_DUMP_ALL") {
         big_stack(move || dump_all(&dir));
     }
+}
+
+#[test]
+fn a_batch_row_keeps_its_loop_facts_after_another_branch_fails() {
+    let content: zen_engine::model::DecisionContent = serde_json::from_value(json!({
+        "nodes": [
+            {"id": "in", "name": "in", "type": "inputNode"},
+            {"id": "s", "name": "s", "type": "switchNode", "content": {
+                "hitPolicy": "first",
+                "statements": [{"id": "s:0", "condition": "direct"}, {"id": "s:1", "condition": ""}]
+            }},
+            {"id": "x", "name": "x", "type": "expressionNode", "content": {
+                "passThrough": true,
+                "expressions": [{"id": "x0", "key": "via", "value": "true"}]
+            }},
+            {"id": "e", "name": "e", "type": "expressionNode", "content": {
+                "inputField": "items", "executionMode": "loop", "outputPath": "res",
+                "expressions": [{"id": "e0", "key": "k", "value": "string(q + len(t))"}]
+            }},
+            {"id": "y", "name": "y", "type": "expressionNode", "content": {
+                "passThrough": true,
+                "expressions": [{"id": "y0", "key": "after", "value": "1"}]
+            }},
+            {"id": "out", "name": "out", "type": "outputNode"}
+        ],
+        "edges": [
+            {"id": "e0", "sourceId": "in", "targetId": "s"},
+            {"id": "e1", "sourceId": "s", "targetId": "e", "sourceHandle": "s:0"},
+            {"id": "e2", "sourceId": "s", "targetId": "x", "sourceHandle": "s:1"},
+            {"id": "e3", "sourceId": "x", "targetId": "e"},
+            {"id": "e4", "sourceId": "e", "targetId": "y"},
+            {"id": "e5", "sourceId": "y", "targetId": "out"}
+        ]
+    }))
+    .unwrap();
+    let decision = zen_engine::DecisionEngine::default()
+        .compiled_engine()
+        .create_decision(std::sync::Arc::new(content))
+        .unwrap()
+        .with_version(EngineVersion::V2);
+    let failing = zen_engine::Variable::from(
+        json!({"direct": true, "items": [{"q": 1, "t": 5}, {"q": 2, "t": "b"}]}),
+    );
+    let passing = zen_engine::Variable::from(
+        json!({"direct": false, "items": [{"q": 3, "t": "ab"}, {"q": 4, "t": "c"}]}),
+    );
+    let options = options(TraceFormat::V1);
+    let batch = Guard::block(decision.evaluate_batch(&[failing, passing.clone()], options));
+    assert!(batch[0].is_err());
+    let alone = Guard::block(decision.evaluate_with_opts(passing.clone(), options));
+    assert_eq!(outcome_of(&batch[1]), outcome_of(&alone));
+    assert_eq!(
+        restored_of(&batch[1], &passing),
+        restored_of(&alone, &passing)
+    );
 }

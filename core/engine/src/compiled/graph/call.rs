@@ -1,9 +1,9 @@
-use super::traced::{Run, Traced};
 use super::CompiledGraph;
 use crate::compiled::content::Content;
 use crate::compiled::exact::graph::Row;
 use crate::compiled::host::{NodeError, NodeHandlerExtensions, NodeResponse, NodeResult};
 use crate::compiled::pinning::Located;
+use crate::compiled::trace::collect::Level;
 
 use crate::loader::LoaderError;
 use crate::EvaluationError;
@@ -18,6 +18,11 @@ pub(crate) struct Call<'a> {
     pub(crate) node: &'a str,
     pub(crate) key: &'a str,
     pub(crate) extensions: &'a NodeHandlerExtensions,
+}
+
+pub(crate) struct Run {
+    pub(crate) result: Result<Variable, Box<EvaluationError>>,
+    pub(crate) recording: Level,
 }
 
 pub(crate) enum Load {
@@ -107,13 +112,7 @@ impl Call<'_> {
         let compiled = Self::compiled(graph)?;
         let content = compiled.schemas(graph, self.extensions.loader()).await;
         let extensions = self.sub_extensions(&content, context);
-        let traced = Traced {
-            graph: compiled,
-            content: &content,
-            extensions: &extensions,
-            parent,
-        };
-        Ok(Box::pin(traced.run(input)).await)
+        Ok(Box::pin(compiled.traced_child(&content, &extensions, input, parent)).await)
     }
 
     pub(crate) async fn node(&self, row: Row<'_>, attributes: &TransformAttributes) -> NodeResult {

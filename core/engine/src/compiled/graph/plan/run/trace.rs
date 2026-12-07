@@ -18,16 +18,62 @@ use zen_expression::Variable;
 fn trace_hosted(
     trace: &mut Option<Box<PlanTrace<'_>>>,
     node: NodeIndex,
-    rows: usize,
+    rows: &[usize],
 ) -> Option<Hosted> {
     let trace = trace.as_mut()?;
     let at = trace.hosted.iter().position(|h| h.node == node)?;
     let hosted = trace.hosted.swap_remove(at);
-    (hosted.values.len() == rows).then_some(hosted)
+    if *hosted.at == *rows {
+        return Some(hosted);
+    }
+    let picked: Option<Vec<usize>> = rows
+        .iter()
+        .map(|row| hosted.at.binary_search(row).ok())
+        .collect();
+    let picked = picked?;
+    let walked = match hosted.walked.len() == hosted.at.len() {
+        true => picked.iter().map(|&i| hosted.walked[i].clone()).collect(),
+        false => Vec::new(),
+    };
+    Some(Hosted {
+        node,
+        at: rows.into(),
+        values: picked.iter().map(|&i| hosted.values[i].clone()).collect(),
+        kernel: hosted.kernel.filter(|_| hosted.at.len() == rows.len()),
+        walked,
+    })
+}
+
+fn hosted_partial(
+    trace: &mut Option<Box<PlanTrace<'_>>>,
+    node: NodeIndex,
+    rows: &[usize],
+) -> Option<(Rc<[Variable]>, Vec<Fact>)> {
+    let trace = trace.as_mut()?;
+    let at = trace.hosted.iter().position(|h| h.node == node)?;
+    let hosted = trace.hosted.swap_remove(at);
+    let walked = hosted.walked.len() == hosted.at.len();
+    let picked: Vec<Option<usize>> = rows
+        .iter()
+        .map(|row| hosted.at.binary_search(row).ok())
+        .collect();
+    let values = picked
+        .iter()
+        .map(|at| at.map_or(Variable::Null, |at| hosted.values[at].clone()))
+        .collect();
+    let facts = picked
+        .iter()
+        .map(|at| match (at, walked) {
+            (Some(at), true) => hosted.walked[*at].clone(),
+            _ => Fact::None,
+        })
+        .collect();
+    Some((values, facts))
 }
 
 struct Hosted {
     node: NodeIndex,
+    at: Rc<[usize]>,
     values: Rc<[Variable]>,
     kernel: Option<KernelFacts>,
     walked: Vec<Fact>,
@@ -52,7 +98,7 @@ pub(crate) enum Source<'a> {
 
 pub(crate) struct PlanTrace<'a> {
     pub(crate) events: Vec<BatchEvent<'a>>,
-    kernels: Vec<(NodeIndex, Option<KernelFacts>)>,
+    kernels: Vec<(NodeIndex, Option<Rc<[usize]>>, KernelFacts)>,
     probe: Option<Rc<Probe>>,
     hosted: Vec<Hosted>,
     times: Vec<(NodeIndex, u64)>,
@@ -60,6 +106,7 @@ pub(crate) struct PlanTrace<'a> {
     pub(crate) source: Source<'a>,
     lazy: bool,
     pub(crate) aliased: bool,
+    pub(crate) reserved: bool,
     pub(crate) refused: Option<&'static str>,
 }
 
@@ -75,12 +122,19 @@ impl<'a> PlanTrace<'a> {
             source,
             lazy,
             aliased: true,
+            reserved: false,
             refused: None,
         }
     }
 
     fn refuse(&mut self, reason: &'static str) {
         self.refused.get_or_insert(reason);
+    }
+
+    pub(super) fn settle(&mut self) {
+        self.kernels.clear();
+        self.hosted.clear();
+        self.times.clear();
     }
 
     fn piece(&self, slot: Slot, rows: &Rc<[usize]>) -> Option<Rc<Data<'a>>> {
@@ -163,22 +217,9 @@ impl<'a> Run<'_, 'a> {
                 }
                 true
             }
-            Op::Rows(rows)
-                if self
-                    .graph
-                    .step_at(rows.node)
-                    .is_none_or(|step| matches!(step.kind, Kind::Host(_))) =>
-            {
-                self.refuse("hosted node");
-                false
-            }
             Op::Lane(_) | Op::Table(_) | Op::Loop { .. } => {
                 self.traced_unit(seg, op, positions);
                 true
-            }
-            Op::Child(_) => {
-                self.refuse("sub-decision");
-                false
             }
             _ => false,
         }
@@ -197,6 +238,7 @@ impl<'a> Run<'_, 'a> {
     pub(super) fn hosted_rows(
         &mut self,
         node: NodeIndex,
+        at: &[usize],
         output: &Data<'_>,
         kernel: Option<KernelFacts>,
         walked: Vec<Fact>,
@@ -204,6 +246,7 @@ impl<'a> Run<'_, 'a> {
         if let Some(trace) = self.trace.as_mut() {
             trace.hosted.push(Hosted {
                 node,
+                at: at.into(),
                 values: match trace.aliased {
                     true => output
                         .materialized()
@@ -253,7 +296,9 @@ impl<'a> Run<'_, 'a> {
         if let Some(trace) = self.trace.as_mut() {
             trace.probe = None;
             trace.times.push((node, ns));
-            trace.kernels.push((node, Some(probe.finish())));
+            trace
+                .kernels
+                .push((node, positions.cloned(), probe.finish()));
         }
     }
 
@@ -264,19 +309,166 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    pub(super) fn capture(&mut self, seg: &SegPlan, positions: Option<&Rc<[usize]>>) {
+    fn failed_rows(
+        &self,
+        seg: &SegPlan,
+        entered: Option<&Rc<[usize]>>,
+        positions: Option<&Rc<[usize]>>,
+    ) -> (Rc<[usize]>, Vec<(usize, usize)>) {
+        let total = self.store.rows;
+        let all = || -> Rc<[usize]> { (0..total).collect() };
+        if self.store.errors.generation() == 0 {
+            return (positions.cloned().unwrap_or_else(all), Vec::new());
+        }
+        let graph = self.graph;
+        let cutoff = |row: usize| -> Option<usize> {
+            let crate::EvaluationError::NodeError { node_id, .. } =
+                &**self.store.errors.get(row)?
+            else {
+                return None;
+            };
+            seg.segment.events.iter().position(|event| {
+                graph
+                    .step_at(event.node)
+                    .is_some_and(|step| step.node.id == *node_id)
+            })
+        };
+        let mut live = Vec::new();
+        let mut failed = Vec::new();
+        let mut visit = |row: usize| match self.store.errors.ok(row) {
+            true => live.push(row),
+            false => {
+                if let Some(at) = cutoff(row) {
+                    failed.push((row, at));
+                }
+            }
+        };
+        match entered {
+            Some(entered) => entered.iter().copied().for_each(&mut visit),
+            None => (0..total).for_each(&mut visit),
+        }
+        let live: Rc<[usize]> = match (positions, live.len() == total) {
+            (None, true) => all(),
+            (Some(positions), _) if positions.len() == live.len() => positions.clone(),
+            _ => live.into(),
+        };
+        (live, failed)
+    }
+
+    fn event_rows(live: &Rc<[usize]>, failed: &[(usize, usize)], index: usize) -> Rc<[usize]> {
+        let mut later = failed
+            .iter()
+            .filter(|(_, at)| *at > index)
+            .map(|(row, _)| *row)
+            .peekable();
+        if later.peek().is_none() {
+            return live.clone();
+        }
+        let mut rows: Vec<usize> = live.iter().copied().chain(later).collect();
+        rows.sort_unstable();
+        rows.into()
+    }
+
+    fn traced_nodes(
+        &self,
+        step: &crate::compiled::graph::Step,
+        visible: &[NodeIndex],
+        rows: &Rc<[usize]>,
+    ) -> Vec<Variable> {
+        let wanted = step.nodes
+            && crate::ZEN_CONFIG
+                .nodes_in_context
+                .load(std::sync::atomic::Ordering::Relaxed);
+        let Some(trace) = self.trace.as_ref().filter(|_| wanted) else {
+            return Vec::new();
+        };
+        let nodes = trace.nodes(self.graph, visible, rows);
+        let (Some(parents), Some(entry)) = (self.parents, self.graph.input_name()) else {
+            return nodes;
+        };
+        for (object, &row) in nodes.iter().zip(rows.iter()) {
+            let (Variable::Object(map), Some(parent)) = (object, parents(row)) else {
+                continue;
+            };
+            let mut map = map.borrow_mut();
+            let Some(value) = map.get_str(entry.as_ref()).cloned() else {
+                continue;
+            };
+            let view = value.depth_clone(1);
+            view.dot_insert(Variable::nodes_key().as_ref(), parent);
+            map.insert(entry.as_ref().into(), view);
+        }
+        nodes
+    }
+
+    fn failing_facts(
+        &self,
+        step: &crate::compiled::graph::Step,
+        event: &crate::compiled::graph::schedule::Execute,
+        rows: &Rc<[usize]>,
+    ) -> Facts<'a> {
+        if let Some(facts) = self.hosted_facts(event.node, rows) {
+            return facts;
+        }
+        let (Kind::Node { .. }, Some(trace)) = (&step.kind, self.trace.as_ref()) else {
+            return Facts::None;
+        };
+        crate::compiled::trace::reevaluated("failed row", rows.len());
+        let inputs = trace.input(&event.parents, rows).materialized();
+        let nodes = self.traced_nodes(step, &event.visible, rows);
+        Facts::Rows(CompiledGraph::facts_of(
+            step,
+            &inputs,
+            &nodes,
+            &self.host.extensions.context.replay().rows(rows),
+        ))
+    }
+
+    fn hosted_facts(&self, node: NodeIndex, rows: &[usize]) -> Option<Facts<'a>> {
+        let picked = self.trace.as_ref().and_then(|trace| {
+            let hosted = trace.hosted.iter().find(|hosted| hosted.node == node)?;
+            if hosted.walked.len() != hosted.at.len() {
+                return None;
+            }
+            rows.iter()
+                .map(|row| {
+                    let at = hosted.at.binary_search(row).ok()?;
+                    Some(hosted.walked[at].clone())
+                })
+                .collect::<Option<Vec<Fact>>>()
+        });
+        picked.map(Facts::Rows)
+    }
+
+    pub(super) fn capture(
+        &mut self,
+        seg: &SegPlan,
+        entered: Option<&Rc<[usize]>>,
+        positions: Option<&Rc<[usize]>>,
+    ) {
         if self.trace.as_ref().is_none_or(|t| t.refused.is_some()) {
             return;
         }
-        let rows: Rc<[usize]> = match positions {
-            Some(positions) => positions.clone(),
-            None => (0..self.store.rows).collect(),
-        };
+        let (live, failed) = self.failed_rows(seg, entered, positions);
         let total = self.store.rows;
         let graph = self.graph;
-        for event in seg.segment.events.iter() {
+        for (index, event) in seg.segment.events.iter().enumerate() {
             let Some(step) = graph.step_at(event.node) else {
                 continue;
+            };
+            let rows = Self::event_rows(&live, &failed, index);
+            let failing: Option<(Rc<[usize]>, Facts<'a>)> = {
+                let mut failing: Vec<usize> = failed
+                    .iter()
+                    .filter(|(_, at)| *at == index)
+                    .map(|(row, _)| *row)
+                    .collect();
+                failing.sort_unstable();
+                (!failing.is_empty()).then(|| {
+                    let failing: Rc<[usize]> = failing.into();
+                    let facts = self.failing_facts(step, event, &failing);
+                    (failing, facts)
+                })
             };
             let slot = event.node.index() as Slot;
             let Some(trace) = self.trace.as_mut() else {
@@ -291,9 +483,29 @@ impl<'a> Run<'_, 'a> {
             let kernel = trace
                 .kernels
                 .iter()
-                .position(|(n, _)| *n == event.node)
-                .and_then(|at| trace.kernels.swap_remove(at).1);
+                .position(|(n, _, _)| *n == event.node)
+                .map(|at| trace.kernels.swap_remove(at))
+                .filter(|(_, ran, _)| match ran {
+                    None => rows.len() == total,
+                    Some(ran) => Rc::ptr_eq(ran, &rows) || **ran == *rows,
+                })
+                .map(|(_, _, kernel)| kernel);
             let parents: Box<[Slot]> = event.parents.iter().map(|p| p.index() as Slot).collect();
+            if let Some((failing, facts)) = failing {
+                trace.events.push(BatchEvent {
+                    slot,
+                    parents: parents.clone(),
+                    rows: failing,
+                    input: !matches!(step.kind, Kind::Input),
+                    output: Some(Value::Null),
+                    ns,
+                    facts,
+                    encoding: Encoding::Null,
+                });
+            }
+            if rows.is_empty() {
+                continue;
+            }
             let (input, values, output, facts, encoding) = match &step.kind {
                 Kind::Input => {
                     let values = match &trace.source {
@@ -340,17 +552,10 @@ impl<'a> Run<'_, 'a> {
                 Kind::Node { transform, .. }
                     if !seg.results.iter().any(|(n, _)| *n == event.node) =>
                 {
-                    let nodes = match step.nodes
-                        && crate::ZEN_CONFIG
-                            .nodes_in_context
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        true => trace.nodes(graph, &event.visible, &rows),
-                        false => Vec::new(),
-                    };
                     let inputs: Vec<Variable> =
                         trace.input(&event.parents, &rows).materialized().to_vec();
-                    let hosted = trace_hosted(&mut self.trace, event.node, rows.len());
+                    let nodes = self.traced_nodes(step, &event.visible, &rows);
+                    let hosted = trace_hosted(&mut self.trace, event.node, &rows);
                     let (facts, values): (Facts<'a>, Rc<[Variable]>) = match hosted {
                         Some(hosted) if hosted.walked.len() == rows.len() => {
                             (Facts::Rows(hosted.walked), hosted.values)
@@ -370,7 +575,7 @@ impl<'a> Run<'_, 'a> {
                                         step,
                                         &inputs,
                                         &nodes,
-                                        &self.host.extensions.context.rows(&rows),
+                                        &self.host.extensions.context.replay().rows(&rows),
                                     ))
                                 });
                             (facts, hosted.values)
@@ -384,7 +589,7 @@ impl<'a> Run<'_, 'a> {
                                 step,
                                 &inputs,
                                 &nodes,
-                                &self.host.extensions.context.rows(&rows),
+                                &self.host.extensions.context.replay().rows(&rows),
                             );
                             (Facts::Rows(facts), outputs.into())
                         }
@@ -438,7 +643,7 @@ impl<'a> Run<'_, 'a> {
                     match columned {
                         Some(columned) => {
                             let layer = columned.layer(&rows, total);
-                            let facts = match self.facts(
+                            let facts = self.facts(
                                 step,
                                 event,
                                 body,
@@ -447,13 +652,7 @@ impl<'a> Run<'_, 'a> {
                                 &rows,
                                 &input,
                                 Own::Columns(&columned),
-                            ) {
-                                Some(facts) => facts,
-                                None => {
-                                    self.refuse("node reads $nodes");
-                                    return;
-                                }
-                            };
+                            );
                             let values = Rc::new(match transform.pass_through {
                                 false => Data::record(&rows, layer, None),
                                 true => input.layered(layer),
@@ -496,7 +695,7 @@ impl<'a> Run<'_, 'a> {
                                     .map(|(before, own)| before.clone().merge_clone(own))
                                     .collect(),
                             };
-                            let facts = match self.facts(
+                            let facts = self.facts(
                                 step,
                                 event,
                                 body,
@@ -505,13 +704,7 @@ impl<'a> Run<'_, 'a> {
                                 &rows,
                                 &input,
                                 Own::Values(&own),
-                            ) {
-                                Some(facts) => facts,
-                                None => {
-                                    self.refuse("node reads $nodes");
-                                    return;
-                                }
-                            };
+                            );
                             let complete = keys(&facts).map(|paths| {
                                 own.iter()
                                     .map(|o| paths.iter().all(|p| o.dot(p).is_some()))
@@ -528,9 +721,21 @@ impl<'a> Run<'_, 'a> {
                         }
                     }
                 }
-                Kind::Switch { .. } | Kind::Host(_) => {
-                    self.refuse("hosted node");
-                    return;
+                Kind::Switch { .. } => continue,
+                Kind::Host(_) => {
+                    let Some((values, facts)) = hosted_partial(&mut self.trace, event.node, &rows)
+                    else {
+                        self.refuse("hosted node");
+                        return;
+                    };
+                    let output = Rc::new(Data::plain(rows.clone(), values));
+                    (
+                        true,
+                        output.clone(),
+                        Value::Data(output),
+                        Facts::Rows(facts),
+                        Encoding::Checked(false),
+                    )
                 }
             };
             let Some(trace) = self.trace.as_mut() else {
@@ -551,9 +756,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         if let Some(trace) = self.trace.as_mut() {
-            trace.kernels.clear();
-            trace.hosted.clear();
-            trace.times.clear();
+            trace.settle();
         }
     }
 
@@ -568,7 +771,7 @@ impl<'a> Run<'_, 'a> {
         rows: &Rc<[usize]>,
         input: &Rc<Data<'a>>,
         own: Own<'_, 'a>,
-    ) -> Option<Facts<'a>> {
+    ) -> Facts<'a> {
         let count = rows.len();
         let reason = match (looped, body) {
             (true, _) => match kernel {
@@ -576,7 +779,7 @@ impl<'a> Run<'_, 'a> {
                     let shape = CompiledGraph::node_shape(step, Some(input));
                     let slot = event.node.index() as Slot;
                     match kernel.facts(self.graph.template(), slot, shape, count) {
-                        Ok(facts) => return Some(facts),
+                        Ok(facts) => return facts,
                         Err(reason) => reason,
                     }
                 }
@@ -653,7 +856,7 @@ impl<'a> Run<'_, 'a> {
                         }
                     }
                 };
-                return Some(Facts::Results((keys.clone(), leaves)));
+                return Facts::Results((keys.clone(), leaves));
             }
             (false, Body::Expression { .. }) => "expression without one result per key",
             (false, Body::Table(table)) => {
@@ -663,23 +866,21 @@ impl<'a> Run<'_, 'a> {
                     derived: CompiledGraph::derived_refs(step),
                 };
                 match kernel.map(|kernel| kernel.facts(self.graph.template(), slot, shape, count)) {
-                    Some(Ok(facts)) => return Some(facts),
+                    Some(Ok(facts)) => return facts,
                     Some(Err(reason)) => reason,
                     None => "evaluated outside the batch kernels",
                 }
             }
         };
-        if step.nodes {
-            return None;
-        }
         crate::compiled::trace::reevaluated(reason, count);
+        let nodes = self.traced_nodes(step, &event.visible, rows);
         let inputs = input.materialized();
-        Some(Facts::Rows(CompiledGraph::facts_of(
+        Facts::Rows(CompiledGraph::facts_of(
             step,
             &inputs,
-            &[],
-            &self.host.extensions.context.picked(rows.clone()),
-        )))
+            &nodes,
+            &self.host.extensions.context.replay().picked(rows.clone()),
+        ))
     }
 
     pub(super) fn trace_switch(
@@ -700,6 +901,17 @@ impl<'a> Run<'_, 'a> {
             Some(positions) => positions.clone(),
             None => (0..self.store.rows).collect(),
         };
+        let rows: Rc<[usize]> = match self.store.errors.generation() == 0 {
+            true => rows,
+            false => rows
+                .iter()
+                .copied()
+                .filter(|&row| self.store.errors.ok(row))
+                .collect(),
+        };
+        if rows.is_empty() {
+            return;
+        }
         let slot = node.index() as Slot;
         let template = self.graph.template().clone();
         let statements: Vec<Option<u32>> =

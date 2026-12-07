@@ -633,9 +633,10 @@ impl<'s, 'a> Pass<'s, 'a> {
                                 );
                             }
                             if let Some(from) = laning.take() {
-                                fusions
-                                    .runs
-                                    .ran((Chain::of(&blocks[from..], member), self.layout), at - from);
+                                fusions.runs.ran(
+                                    (Chain::of(&blocks[from..], member), self.layout),
+                                    at - from,
+                                );
                             }
                             self.counts.typed += consumed;
                             if !faulted.is_empty() {
@@ -646,9 +647,10 @@ impl<'s, 'a> Pass<'s, 'a> {
                         }
                         Typed::Lane(units) => {
                             if let Some(from) = laning.take() {
-                                fusions
-                                    .runs
-                                    .ran((Chain::of(&blocks[from..], member), self.layout), at - from);
+                                fusions.runs.ran(
+                                    (Chain::of(&blocks[from..], member), self.layout),
+                                    at - from,
+                                );
                             }
                             for span in &item.units[at..at + units] {
                                 for event in &events[span.start..span.start + span.len] {

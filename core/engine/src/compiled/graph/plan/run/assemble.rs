@@ -13,7 +13,7 @@ use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
 
 impl<'a> Run<'_, 'a> {
-    fn assemble(store: Store<'a>) -> ColumnarOutput<'a> {
+    fn assemble(store: Store<'a>, clean: bool) -> ColumnarOutput<'a> {
         let rows = store.rows;
         let mut store = store;
         let mut groups = std::mem::take(&mut store.groups);
@@ -202,7 +202,13 @@ impl<'a> Run<'_, 'a> {
                 .map(|(path, leaf, presence)| {
                     (
                         path,
-                        OutputColumn::planned(CompiledGraph::cleaned(&leaf), presence),
+                        OutputColumn::planned(
+                            match clean {
+                                true => CompiledGraph::cleaned(&leaf),
+                                false => leaf,
+                            },
+                            presence,
+                        ),
                     )
                 })
                 .collect(),
@@ -362,10 +368,8 @@ impl CompiledGraph {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn plan_traces<'a>(
+    fn plan_traces<'a>(
         &self,
-        content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         columns: &Columns<'_>,
         trace: super::PlanTrace<'a>,
@@ -379,6 +383,7 @@ impl CompiledGraph {
             rows,
         );
         traces.events = trace.events;
+        traces.reserved = trace.reserved;
         let requests = match trace.source {
             super::trace::Source::Rows { requests, .. } => {
                 crate::compiled::trace::Requests::Owned(requests.to_vec())
@@ -388,26 +393,14 @@ impl CompiledGraph {
                 crate::compiled::trace::Requests::derived(data)
             }
         };
-        let mut failures: Vec<Option<(Arc<str>, String)>> = vec![None; rows];
-        for row in 0..rows {
-            let errored = output.errors.get(row).is_some_and(Option::is_some);
-            if !errored {
-                continue;
-            }
-            let fresh = extensions.rerun_row(row);
-            let traced = crate::compiled::traced::Traced {
-                graph: self,
-                content,
-                extensions: &fresh,
-                parent: None,
-            };
-            let request = requests.get(row).unwrap_or(zen_expression::Variable::Null);
-            let run = Box::pin(traced.run(request.deep_clone())).await;
-            failures[row] = crate::compiled::trace::failure(&run.result);
-            if let Some(slot) = traces.replaced.get_mut(row) {
-                *slot = Some(run.recording);
-            }
-        }
+        let failures: Vec<Option<(Arc<str>, String)>> = (0..rows)
+            .map(|row| match output.errors.get(row)?.as_deref()? {
+                crate::EvaluationError::NodeError {
+                    node_id, source, ..
+                } => Some((node_id.clone(), source.to_string())),
+                _ => None,
+            })
+            .collect();
         crate::compiled::trace::TraceBatch::with_failures(
             traces,
             requests,
@@ -428,9 +421,10 @@ impl Plan {
         columns: &'a Columns<'a>,
         admitted: Admitted<'a>,
         traced: Option<crate::compiled::trace::TraceFormat>,
-        whole: bool,
+        given: Option<&[zen_expression::Variable]>,
         parents: Option<super::Parents<'_>>,
     ) -> PlanOutcome<'a> {
+        let whole = given.is_some();
         let Admitted { failures, dated } = admitted;
         let indexes: Vec<usize> = dated.iter().map(|(index, _)| *index).collect();
         let subgraphs = match Subgraphs::wanted(graph) {
@@ -446,26 +440,8 @@ impl Plan {
             Ok(root) => root,
             Err(refusal) => return PlanOutcome::Refused(Arc::from(refusal.to_string())),
         };
-        if traced.is_some() {
-            let hosted = root.reserved
-                || graph.steps.iter().flatten().any(|step| {
-                    matches!(step.kind, Kind::Host(_) | Kind::Switch { .. }) || step.draws()
-                })
-                || root.ops.iter().any(|op| match op {
-                    crate::compiled::graph::plan::Op::Child(_) => true,
-                    crate::compiled::graph::plan::Op::Rows(rows) => graph
-                        .step_at(rows.node)
-                        .is_none_or(|step| matches!(step.kind, Kind::Host(_))),
-                    _ => false,
-                });
-            if hosted {
-                if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {
-                    eprintln!("columnar plan not traced: hosted node");
-                }
-                return PlanOutcome::Untraced;
-            }
-        }
-        if parents.is_none() && extensions.depth == 0 {
+        let top = parents.is_none() && extensions.depth == 0;
+        if top {
             crate::compiled::trace::count_run();
         }
         let overlapping = graph.steps.iter().flatten().any(|step| {
@@ -507,21 +483,26 @@ impl Plan {
             parents,
             trace: traced.map(|_| {
                 let lazy = !overlapping && !hosted_rows;
-                let source = match (lazy && indexes.is_empty(), indexes.is_empty()) {
-                    (true, _) => CompiledGraph::request_data(columns),
-                    (false, plain) => super::trace::Source::Rows {
+                let source = match (given, lazy && indexes.is_empty(), indexes.is_empty()) {
+                    (Some(given), _, plain) => super::trace::Source::Rows {
+                        requests: given.into(),
+                        shared: plain,
+                    },
+                    (None, true, _) => CompiledGraph::request_data(columns),
+                    (None, false, plain) => super::trace::Source::Rows {
                         requests: CompiledGraph::shared_rows(columns),
                         shared: plain && CompiledGraph::flat_scalars(columns),
                     },
                 };
                 let mut trace = super::PlanTrace::new(graph.steps.len(), source, lazy);
                 trace.aliased = overlapping;
+                trace.reserved = root.reserved;
                 Box::new(trace)
             }),
             whole,
             nested: false,
         };
-        if run.store.errors.generation() < run.store.rows {
+        if run.trace.is_some() || run.store.errors.generation() < run.store.rows {
             run.walk(root.clone()).await;
         }
         let Run {
@@ -530,21 +511,22 @@ impl Plan {
             trace,
             ..
         } = run;
-        if let Some(reason) = trace.as_ref().and_then(|t| t.refused) {
-            if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {
-                eprintln!("columnar plan not traced: {reason}");
-            }
-            CompiledGraph::RUNNER.with_borrow_mut(|slot| *slot = runner);
-            return PlanOutcome::Untraced;
-        }
         CompiledGraph::RUNNER.with_borrow_mut(|slot| *slot = runner);
-        let output = Run::assemble(store);
+        let rows = store.rows;
+        let output = Run::assemble(store, extensions.depth == 0);
         let output = match (traced, trace) {
+            (Some(_), Some(trace)) if trace.refused.is_some() => {
+                if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {
+                    eprintln!("plan not traced: {}", trace.refused.unwrap_or_default());
+                }
+                crate::compiled::trace::count_columnar(false, rows);
+                output
+            }
             (Some(format), Some(trace)) => {
-                let batch = Box::pin(
-                    graph.plan_traces(content, extensions, columns, *trace, &output, format),
-                )
-                .await;
+                if top {
+                    crate::compiled::trace::count_columnar(true, rows);
+                }
+                let batch = graph.plan_traces(extensions, columns, *trace, &output, format);
                 output.traced(batch)
             }
             _ => output,
@@ -555,6 +537,5 @@ impl Plan {
 
 pub(crate) enum PlanOutcome<'a> {
     Refused(Arc<str>),
-    Untraced,
     Done(ColumnarOutput<'a>),
 }

@@ -254,6 +254,13 @@ impl Node {
         self.draws > 0 || self.touched
     }
 
+    fn rewound(&self) -> Self {
+        Self {
+            seed: self.seed,
+            ..Self::default()
+        }
+    }
+
     fn count(&mut self, key: u64) -> u64 {
         self.draws += 1;
         match self.counts.binary_search_by_key(&key, |&(k, _)| k) {
@@ -270,14 +277,14 @@ impl Node {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Item {
     parent: Stream,
     index: usize,
     node: Node,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Streams {
     root: Node,
     rows: Vec<Node>,
@@ -367,6 +374,29 @@ impl Streams {
         });
         self.children.insert((parent, index), item);
         Stream::Item(item)
+    }
+
+    fn drew(&self) -> bool {
+        self.root.drew()
+            || self.rows.iter().any(Node::drew)
+            || self.items.iter().any(|item| item.node.drew())
+    }
+
+    fn rewound(&self) -> Self {
+        Self {
+            root: self.root.rewound(),
+            rows: self.rows.iter().map(Node::rewound).collect(),
+            items: self
+                .items
+                .iter()
+                .map(|item| Item {
+                    parent: item.parent,
+                    index: item.index,
+                    node: item.node.rewound(),
+                })
+                .collect(),
+            children: self.children.clone(),
+        }
     }
 
     fn reset(&mut self) {
@@ -689,6 +719,27 @@ impl EvaluationContext {
             return self.clone();
         }
         self.narrowed(Rows::One(self.rows.pick(&self.shared, row)))
+    }
+
+    pub fn replay(&self) -> Self {
+        let streams = self.shared.streams.borrow();
+        if !streams.drew() {
+            return self.clone();
+        }
+        let shared = Shared {
+            now: self.shared.now.clone(),
+            stamp: self.shared.stamp.clone(),
+            timezone: self.shared.timezone,
+            zone: self.shared.zone.clone(),
+            batch: self.shared.batch,
+            streams: RefCell::new(streams.rewound()),
+        };
+        Self {
+            shared: Rc::new(shared),
+            rows: self.rows.clone(),
+            scope: self.scope,
+            field: self.field,
+        }
     }
 
     pub fn reset(&self) {

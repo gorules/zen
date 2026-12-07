@@ -297,6 +297,16 @@ fn options(trace: TraceFormat, seed: u64) -> EvaluationOptions {
     }
 }
 
+fn restored(trace: Value, request: &Variable) -> Value {
+    let back = zen_engine::trace::restore(zen_engine::trace::RestoreArgs {
+        trace: zen_engine::trace::Input::Json(&trace.to_string()),
+        request: zen_engine::trace::Input::Variable(request),
+        documents: None,
+    })
+    .expect("restore");
+    serde_json::to_value(&back).unwrap()
+}
+
 fn untimed(v: Value) -> Value {
     match v {
         Value::Object(map) => Value::Object(
@@ -322,13 +332,6 @@ fn alone(d: &Decision, x: usize, seed: u64) -> (Value, Value) {
     (result, serde_json::to_value(r.trace.unwrap()).unwrap())
 }
 
-fn runs_of(trace: TraceFormat) -> usize {
-    match trace {
-        TraceFormat::Off => 1,
-        _ => ROWS,
-    }
-}
-
 fn rows_match_alone(name: &str, d: &Decision, base: u64) -> Vec<Value> {
     let inputs: Vec<Variable> = (0..ROWS).map(row).collect();
     let singles: Vec<(Value, Value)> = (0..ROWS).map(|x| alone(d, x, row_seed(base, x))).collect();
@@ -337,7 +340,7 @@ fn rows_match_alone(name: &str, d: &Decision, base: u64) -> Vec<Value> {
         let batch = block(d.evaluate_batch(&inputs, options(trace, base)));
         assert_eq!(
             zen_engine::trace::testing::graph_runs() - runs,
-            runs_of(trace),
+            1,
             "{name}: runs per batch"
         );
         for (x, result) in batch.into_iter().enumerate() {
@@ -378,14 +381,15 @@ fn columns_match_alone(name: &str, d: &Decision, base: u64, json: impl Fn(usize)
         let output = block(d.evaluate_columns(&columns, options(trace, base)));
         assert_eq!(
             zen_engine::trace::testing::graph_runs() - runs,
-            runs_of(trace),
+            1,
             "{name}: columnar runs"
         );
         for (x, row) in rows.iter().enumerate() {
             let input = Variable::from(row.clone());
-            let single =
-                block(d.evaluate_with_opts(input, options(TraceFormat::V1, row_seed(base, x))))
-                    .unwrap();
+            let single = block(
+                d.evaluate_with_opts(input.clone(), options(TraceFormat::V1, row_seed(base, x))),
+            )
+            .unwrap();
             let got = serde_json::to_value(output.row(x)).unwrap();
             assert_eq!(
                 got,
@@ -395,7 +399,11 @@ fn columns_match_alone(name: &str, d: &Decision, base: u64, json: impl Fn(usize)
             if trace == TraceFormat::V1 {
                 let t: Value = serde_json::from_str(&output.trace_json(x).unwrap()).unwrap();
                 let doc = serde_json::to_value(single.trace.unwrap()).unwrap();
-                assert_eq!(untimed(t), untimed(doc), "{name}: columnar trace {x}");
+                assert_eq!(
+                    untimed(restored(t, &input)),
+                    untimed(restored(doc, &input)),
+                    "{name}: columnar trace {x}"
+                );
             }
         }
     }

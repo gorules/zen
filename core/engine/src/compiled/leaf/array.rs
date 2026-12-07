@@ -87,7 +87,11 @@ impl Array {
         };
         match typed && dropped {
             true => None,
-            false => Some(out.variable(0).and_then(Result::ok).unwrap_or(Variable::Null)),
+            false => Some(
+                out.variable(0)
+                    .and_then(Result::ok)
+                    .unwrap_or(Variable::Null),
+            ),
         }
     }
 

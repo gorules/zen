@@ -90,8 +90,12 @@ fn outcomes(version: EngineVersion, path: Path, graph: &Value, input: &Value) ->
 }
 
 fn same_on_every_path(graph: &Value, input: &Value, want: Value) {
+    same_on_paths_of(&[EngineVersion::V1, EngineVersion::V2], graph, input, want);
+}
+
+fn same_on_paths_of(versions: &[EngineVersion], graph: &Value, input: &Value, want: Value) {
     for path in [Path::Repeated, Path::Compiled, Path::Batch] {
-        for version in [EngineVersion::V1, EngineVersion::V2] {
+        for &version in versions {
             for (call, got) in outcomes(version, path, graph, input)
                 .into_iter()
                 .enumerate()
@@ -1027,6 +1031,17 @@ fn cyclic_rows_fail_alone_with_children(
     bad: &Value,
     at: &str,
 ) {
+    cyclic_rows_fail_alone_expecting(graph, children, good, bad, at, None);
+}
+
+fn cyclic_rows_fail_alone_expecting(
+    graph: &Value,
+    children: &[(&str, Value)],
+    good: &Value,
+    bad: &Value,
+    at: &str,
+    expected: Option<Value>,
+) {
     let content: Arc<DecisionContent> = Arc::new(serde_json::from_value(graph.clone()).unwrap());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1039,14 +1054,16 @@ fn cyclic_rows_fail_alone_with_children(
                     |error| json!({"error": serde_json::to_value(&error).unwrap().to_string()}),
                 )
         };
-    let want = shown(
-        runtime.block_on(
-            engine_with(EngineVersion::V1, children)
-                .create_decision(content.clone())
-                .unwrap()
-                .evaluate(Variable::from(good.clone())),
-        ),
-    );
+    let want = expected.unwrap_or_else(|| {
+        shown(
+            runtime.block_on(
+                engine_with(EngineVersion::V1, children)
+                    .create_decision(content.clone())
+                    .unwrap()
+                    .evaluate(Variable::from(good.clone())),
+            ),
+        )
+    });
     assert!(want.get("error").is_none(), "{want}");
     let failed = |got: &Value, what: &str| {
         let message = got.get("error").and_then(Value::as_str).unwrap_or_default();
@@ -1186,7 +1203,11 @@ fn version_2_rejects_an_alias_write_under_an_output_path() {
         })]);
         let good = json!({"x": 0, "obj": {"k": 1}});
         let bad = json!({"x": 1, "obj": {"k": 1}});
-        cyclic_rows_fail_alone_on_version_2(&graph, &good, &bad, "a.c");
+        let want = match pass_through {
+            true => json!({"x": 0, "obj": {"k": 1}, "res": {"a": {"k": 1, "c": 0}}}),
+            false => json!({"res": {"a": {"k": 1, "c": 0}}}),
+        };
+        cyclic_rows_fail_alone_expecting(&graph, &[], &good, &bad, "a.c", Some(want));
     }
 }
 
@@ -1243,8 +1264,9 @@ fn version_2_rejects_an_alias_write_inside_a_sub_decision() {
 }
 
 #[test]
-fn version_2_keeps_alias_writes_that_cannot_cycle() {
-    same_on_every_path(
+fn version_2_writes_through_an_alias_stay_in_the_written_key() {
+    same_on_paths_of(
+        &[EngineVersion::V2],
         &expressions(&[
             ("a", "obj"),
             ("a.c", "obj.k"),
@@ -1252,7 +1274,7 @@ fn version_2_keeps_alias_writes_that_cannot_cycle() {
             ("b", "obj"),
         ]),
         &json!({"obj": {"k": 1}}),
-        json!({"a": {"k": 1, "c": 1, "d": [1, 2]}, "b": {"k": 1, "c": 1, "d": [1, 2]}}),
+        json!({"a": {"k": 1, "c": 1, "d": [1, 2]}, "b": {"k": 1}}),
     );
     same_on_every_path(
         &expressions(&[("a", "obj"), ("a.c", "other"), ("a.e", "1")]),
@@ -1483,4 +1505,26 @@ fn responses_serialise_their_trace_in_every_released_mode() {
         .unwrap();
         assert_eq!(both.to_value(), plain["trace"], "{version:?}");
     }
+}
+
+#[test]
+fn version_2_copies_of_one_object_take_their_own_writes() {
+    same_on_paths_of(
+        &[EngineVersion::V2],
+        &expressions(&[
+            ("a", "item"),
+            ("b", "item"),
+            ("a.side", "'left'"),
+            ("b.side", "'right'"),
+            ("b.n", "item.n + 1"),
+        ]),
+        &json!({"item": {"n": 1}}),
+        json!({"a": {"n": 1, "side": "left"}, "b": {"n": 2, "side": "right"}}),
+    );
+    same_on_paths_of(
+        &[EngineVersion::V2],
+        &expressions(&[("a", "item"), ("b", "item"), ("b.n", "item.n + 1")]),
+        &json!({"item": {"n": 1}}),
+        json!({"a": {"n": 1}, "b": {"n": 2}}),
+    );
 }

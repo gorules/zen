@@ -1,5 +1,5 @@
 use super::batch::{Cols, Facts};
-use super::collect::{Fact, Hit, Level, Record, Slot, Template};
+use super::collect::{Fact, Hit, Level, Slot, Template};
 use crate::compiled::leaf::Leaf;
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -276,76 +276,6 @@ impl KernelFacts {
 }
 
 pub(crate) type Recording = Level;
-
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum TraceEvent {
-    Node {
-        node: Slot,
-        parents: SmallVec<[Slot; 4]>,
-        input: Variable,
-        output: Variable,
-        ns: u64,
-        detail: Fact,
-    },
-    Switch {
-        node: Slot,
-        parents: SmallVec<[Slot; 4]>,
-        input: Variable,
-        ns: u64,
-        branches: SmallVec<[u32; 4]>,
-    },
-}
-
-pub(crate) struct Tracer {
-    recording: Recording,
-}
-
-impl Tracer {
-    pub(crate) fn new(template: &Arc<Template>, capacity: usize) -> Self {
-        Self {
-            recording: Level::with_capacity(template.clone(), capacity),
-        }
-    }
-
-    pub(crate) fn record(&mut self, event: TraceEvent) {
-        let record = match event {
-            TraceEvent::Node {
-                node,
-                parents,
-                input,
-                output,
-                ns,
-                detail,
-            } => Record {
-                slot: node,
-                parents,
-                input,
-                output,
-                ns,
-                fact: detail,
-            },
-            TraceEvent::Switch {
-                node,
-                parents,
-                input,
-                ns,
-                branches,
-            } => Record {
-                slot: node,
-                parents,
-                output: input.clone(),
-                input,
-                ns,
-                fact: Fact::Branches(branches),
-            },
-        };
-        self.recording.push(record);
-    }
-
-    pub(crate) fn finish(self) -> Recording {
-        self.recording
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct NodeRecorder {

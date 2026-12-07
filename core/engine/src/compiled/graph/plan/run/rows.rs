@@ -33,7 +33,9 @@ impl<'a> Run<'_, 'a> {
                 continue;
             }
             let value = leaf.get(row);
-            VariableCleaner::new().clean(&value);
+            if self.host.extensions.depth == 0 {
+                VariableCleaner::new().clean(&value);
+            }
             shredder.kept(&value, 0, row);
         }
         shredder.exact_leaves()
@@ -52,7 +54,9 @@ impl<'a> Run<'_, 'a> {
                 continue;
             }
             let value = leaf.get(row);
-            VariableCleaner::new().clean(&value);
+            if self.host.extensions.depth == 0 {
+                VariableCleaner::new().clean(&value);
+            }
             values[row] = Self::topped(value.deep_clone());
         }
         vec![(Arc::from(""), Leaf::Any(values.into()), None)]
@@ -287,7 +291,21 @@ impl<'a> Run<'_, 'a> {
                     .host
                     .extensions
                     .scoped(self.host.extensions.context.rows(&at));
+                let mut walked = None;
                 let results = match &step.node.kind {
+                    _ if self.trace.is_some() => {
+                        let (results, facts) = Box::pin(CompiledGraph::hosted_traced(
+                            step,
+                            &inputs,
+                            &nodes,
+                            &scoped,
+                            self.store.rows > 1,
+                            true,
+                        ))
+                        .await;
+                        walked = Some(facts);
+                        results
+                    }
                     DecisionNodeKind::CustomNode { content } => {
                         Box::pin(CompiledGraph::custom(step, content, inputs, nodes, &scoped)).await
                     }
@@ -302,7 +320,12 @@ impl<'a> Run<'_, 'a> {
                         .await
                     }
                 };
-                self.settle(results, &at)
+                let values = self.settle(results, &at);
+                if let Some(walked) = walked {
+                    let output = Data::plain((0..values.len()).collect(), values.clone().into());
+                    self.hosted_rows(op.node, &at, &output, None, walked);
+                }
+                values
             }
             Kind::Input | Kind::Output => {
                 Census::mark("bounded");
@@ -336,7 +359,7 @@ impl<'a> Run<'_, 'a> {
                     traced.then_some(&mut walked),
                 );
                 if let Some(probe) = probe {
-                    self.hosted_rows(op.node, &output, Some(probe.finish()), walked);
+                    self.hosted_rows(op.node, &at, &output, Some(probe.finish()), walked);
                 }
                 for (i, message) in failures {
                     self.store.errors.fail(at[i], &step.node, Rc::from(message));

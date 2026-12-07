@@ -2,7 +2,6 @@ use crate::compiled::content::Content;
 use crate::compiled::host::NodeHandlerExtensions;
 use crate::compiled::pinning::{self, Invocation};
 use crate::compiled::prepared::Prepared;
-use crate::compiled::traced::Traced;
 use crate::compiled::{ColumnarOutput, CompiledGraph, CompiledPlan, Invalid};
 use crate::decision_graph::graph::DecisionGraphResponse;
 use crate::engine::EvaluationOptions;
@@ -23,7 +22,6 @@ pub(crate) struct CompiledDecision {
     source: Arc<GraphContent>,
     content: Arc<Content>,
     prepared: OnceLock<Planned>,
-    hosted: OnceLock<Planned>,
     loader: DynamicLoader,
     adapter: DynamicCustomNode,
     http_handler: DynamicHttpHandler,
@@ -42,7 +40,6 @@ impl CompiledDecision {
             content: Arc::new(Content::of(&source)),
             source,
             prepared: OnceLock::new(),
-            hosted: OnceLock::new(),
             loader,
             adapter,
             http_handler,
@@ -103,7 +100,9 @@ impl CompiledDecision {
         invocation: &Invocation,
     ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
         if invocation.trace.is_on() {
-            return Box::pin(self.traced(input, invocation)).await;
+            let mut responses =
+                Box::pin(self.traced(std::slice::from_ref(&input), invocation)).await;
+            return responses.swap_remove(0);
         }
 
         let (compiled, content) = Self::compiled(self.prepared()).map_err(Invalid::evaluation)?;
@@ -126,14 +125,7 @@ impl CompiledDecision {
         invocation: &Invocation,
     ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
         if invocation.trace.is_on() {
-            let owned: Vec<Variable> = contexts.iter().map(Variable::deep_clone).collect();
-            let start = std::time::Instant::now();
-            return match self.traced_batch(&owned, contexts, invocation).await {
-                Ok((results, batch)) => {
-                    batch.responses(results, &format!("{:.1?}", start.elapsed()))
-                }
-                Err(invalid) => owned.iter().map(|_| Err(invalid.evaluation())).collect(),
-            };
+            return Box::pin(self.traced(contexts, invocation)).await;
         }
 
         match Self::compiled(self.prepared()) {
@@ -162,41 +154,22 @@ impl CompiledDecision {
         invocation: &Invocation,
     ) -> ColumnarOutput<'a> {
         if invocation.trace.is_on() {
-            if let Ok((compiled, content)) = Self::compiled(self.prepared()) {
-                let content = compiled.schemas(content, &self.loader).await;
-                if let Some(output) = compiled
-                    .evaluate_columns_traced(
-                        &content,
-                        &self.extensions(&content, invocation),
-                        columns,
-                        invocation.trace,
-                    )
-                    .await
-                {
-                    crate::compiled::trace::count_columnar(true, columns.rows);
-                    return output;
-                }
-            }
-            crate::compiled::trace::count_columnar(false, columns.rows);
-            invocation.context.reset();
-            let contexts: Vec<Variable> = (0..columns.rows).map(|row| columns.row(row)).collect();
-            let owned: Vec<Variable> = contexts.iter().map(Variable::deep_clone).collect();
-            return match self.traced_batch(&owned, &contexts, invocation).await {
-                Ok((results, batch)) => {
-                    let results = results
-                        .into_iter()
-                        .map(|result| {
-                            result.map(|result| DecisionGraphResponse {
-                                performance: String::new(),
-                                result,
-                                trace: None,
-                            })
-                        })
-                        .collect();
-                    ColumnarOutput::from_results(results).traced_rows(batch)
+            return match Self::compiled(self.prepared()) {
+                Ok((compiled, content)) => {
+                    let content = compiled.schemas(content, &self.loader).await;
+                    compiled
+                        .evaluate_columns_traced(
+                            &content,
+                            &self.extensions(&content, invocation),
+                            columns,
+                            invocation.trace,
+                        )
+                        .await
                 }
                 Err(invalid) => ColumnarOutput::from_results(
-                    owned.iter().map(|_| Err(invalid.evaluation())).collect(),
+                    (0..columns.rows)
+                        .map(|_| Err(invalid.evaluation()))
+                        .collect(),
                 ),
             };
         }
@@ -217,61 +190,20 @@ impl CompiledDecision {
         }
     }
 
-    pub(crate) async fn traced_batch(
-        &self,
-        owned: &[Variable],
-        requests: &[Variable],
-        invocation: &Invocation,
-    ) -> Result<
-        (
-            Vec<Result<Variable, Box<EvaluationError>>>,
-            crate::compiled::trace::TraceBatch<'static>,
-        ),
-        &Invalid,
-    > {
-        let (compiled, content) = Self::compiled(self.prepared())?;
-        let content = compiled.schemas(content, &self.loader).await;
-        let (results, traces) = compiled
-            .traced_batch(&content, &self.extensions(&content, invocation), owned)
-            .await;
-        let batch = crate::compiled::trace::TraceBatch::new(
-            traces,
-            requests.to_vec(),
-            owned.to_vec(),
-            &results,
-            invocation.trace,
-            &invocation.context,
-        );
-        Ok((results, batch))
-    }
-
     async fn traced(
         &self,
-        input: Variable,
+        inputs: &[Variable],
         invocation: &Invocation,
-    ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
-        let start = std::time::Instant::now();
-        let request = crate::compiled::trace::Request::wanted(invocation.trace, &input);
-        let run = self.run(input, invocation).await?;
-        let evaluation = pinning::evaluation(&invocation.context);
-        crate::compiled::trace::collected(invocation.trace, request, run, start, Some(&evaluation))
-    }
-
-    async fn run(
-        &self,
-        input: Variable,
-        invocation: &Invocation,
-    ) -> Result<crate::compiled::traced::Run, Box<EvaluationError>> {
-        let (compiled, content) = Self::compiled(self.tracing()).map_err(Invalid::evaluation)?;
-        let content = compiled.schemas(content, &self.loader).await;
-        let extensions = self.extensions(&content, invocation);
-        let traced = Traced {
-            graph: compiled,
-            content: &content,
-            extensions: &extensions,
-            parent: None,
-        };
-        Ok(traced.run(input).await)
+    ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
+        match Self::compiled(self.prepared()) {
+            Ok((compiled, content)) => {
+                let content = compiled.schemas(content, &self.loader).await;
+                let extensions = self.extensions(&content, invocation);
+                Box::pin(compiled.traced_inputs(&content, &extensions, inputs, invocation.trace))
+                    .await
+            }
+            Err(invalid) => inputs.iter().map(|_| Err(invalid.evaluation())).collect(),
+        }
     }
 
     pub(crate) async fn trace_pair(
@@ -282,10 +214,21 @@ impl CompiledDecision {
         crate::compiled::trace::TraceDocument,
         crate::compiled::trace::TraceDocument,
     )> {
-        let request = crate::compiled::trace::Request::take(&input);
-        let run = self.run(input, invocation).await.ok()?;
+        let (compiled, content) = Self::compiled(self.prepared()).ok()?;
+        let content = compiled.schemas(content, &self.loader).await;
+        let extensions = self.extensions(&content, invocation);
+        let request = input.deep_clone();
         let evaluation = pinning::evaluation(&invocation.context);
-        crate::compiled::trace::pair(request, run, Some(&evaluation))
+        Box::pin(compiled.traced_with(
+            &content,
+            &extensions,
+            std::slice::from_ref(&input),
+            invocation.trace,
+            |results, batch, _| {
+                crate::compiled::trace::pair(&request, results.first()?, batch?, Some(&evaluation))
+            },
+        ))
+        .await
     }
 
     fn prepared(&self) -> (&Arc<Content>, &CompiledPlan) {
@@ -295,21 +238,6 @@ impl CompiledDecision {
             (Arc::new(owned), plan)
         });
         (content, plan)
-    }
-
-    fn hosted(&self) -> (&Arc<Content>, &CompiledPlan) {
-        let (content, plan) = self.hosted.get_or_init(|| {
-            let (content, plan) = self.content.hosted();
-            (Arc::new(content), plan)
-        });
-        (content, plan)
-    }
-
-    fn tracing(&self) -> (&Arc<Content>, &CompiledPlan) {
-        match self.prepared.get() {
-            None => self.hosted(),
-            _ => self.prepared(),
-        }
     }
 
     fn compiled<'c>(

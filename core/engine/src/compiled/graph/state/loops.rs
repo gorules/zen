@@ -309,7 +309,7 @@ impl CompiledGraph {
             nodes,
             programs: match recorder {
                 Some(_) => Some(step.programs()),
-                None => step.shared_programs(),
+                None => Some(step.programs()),
             },
             recorder,
             context: context.clone(),
@@ -452,7 +452,7 @@ impl CompiledGraph {
                                 {
                                     values.push(value.clone());
                                 }
-                                object.dot_insert(key, value);
+                                object.dot_insert_owned(key, value);
                             }
                             Ok(object)
                         }

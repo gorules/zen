@@ -3,7 +3,6 @@ pub(crate) mod call;
 mod plan;
 mod state;
 mod step;
-pub(crate) mod traced;
 pub use columnar::ColumnarOutput;
 pub(super) mod columnar;
 pub(crate) mod data;
@@ -13,7 +12,6 @@ mod schema;
 
 use crate::compiled::content::Content;
 use crate::compiled::host::graph::walker::StableDiDecisionGraph;
-use crate::compiled::host::NodeHandlerExtensions;
 use crate::{DecisionGraphValidationError, EvaluationError};
 use schedule::Segment;
 use state::Host;
@@ -25,7 +23,6 @@ use std::sync::{Arc, OnceLock};
 use step::{Body, Condition, Kind, Step, Transform};
 use zen_expression::lane::Columns;
 use zen_expression::lane::LaneRunner;
-use zen_expression::Variable;
 
 pub struct CompiledGraph {
     graph: StableDiDecisionGraph,
@@ -95,11 +92,7 @@ impl Debug for CompiledPlan {
 
 impl CompiledPlan {
     pub fn compile(content: &Content) -> Self {
-        Self(CompiledGraph::compile(content, true))
-    }
-
-    pub(crate) fn hosted(content: &Content) -> Self {
-        Self(CompiledGraph::compile(content, false))
+        Self(CompiledGraph::compile(content))
     }
 
     pub fn verdict(&self) -> Result<(), String> {
@@ -155,35 +148,5 @@ impl CompiledGraph {
         self.plan()
             .verdict(self, columns)
             .map_err(|refusal| refusal.to_string())
-    }
-
-    pub(crate) async fn traced_batch(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        inputs: &[Variable],
-    ) -> (
-        Vec<Result<Variable, Box<EvaluationError>>>,
-        crate::compiled::trace::batch::Traces<'static>,
-    ) {
-        let mut traces =
-            crate::compiled::trace::batch::Traces::new(self.template().clone(), 0, inputs.len());
-        let mut results = Vec::with_capacity(inputs.len());
-        for (row, input) in inputs.iter().enumerate() {
-            let fresh = extensions.row(row);
-            let traced = traced::Traced {
-                graph: self,
-                content,
-                extensions: &fresh,
-                parent: None,
-            };
-            let run = Box::pin(traced.run(input.clone())).await;
-            if let Ok(result) = &run.result {
-                crate::decision_graph::cleaner::VariableCleaner::new().clean(result);
-            }
-            traces.replaced[row] = Some(run.recording);
-            results.push(run.result);
-        }
-        (results, traces)
     }
 }

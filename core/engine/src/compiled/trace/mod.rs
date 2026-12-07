@@ -390,18 +390,6 @@ fn policy_converted(
 
 pub(crate) type GraphResult = Result<DecisionGraphResponse, Box<EvaluationError>>;
 
-pub(crate) struct Request(Variable);
-
-impl Request {
-    pub(crate) fn take(context: &Variable) -> Self {
-        Request(context.deep_clone())
-    }
-
-    pub(crate) fn wanted(format: TraceFormat, context: &Variable) -> Option<Self> {
-        (format != TraceFormat::Legacy).then(|| Self::take(context))
-    }
-}
-
 #[doc(hidden)]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Counters {
@@ -510,25 +498,6 @@ pub(crate) fn written_at(
     }
 }
 
-fn cleaned(run: crate::compiled::traced::Run) -> crate::compiled::traced::Run {
-    let crate::compiled::traced::Run {
-        result,
-        recording: mut level,
-    } = run;
-    for key in crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES {
-        level.strip(key);
-    }
-    let mut cleaner = crate::decision_graph::cleaner::VariableCleaner::new();
-    if let Ok(result) = &result {
-        cleaner.clean(result);
-    }
-    level.values(&mut |v| cleaner.clean(v));
-    crate::compiled::traced::Run {
-        result,
-        recording: level,
-    }
-}
-
 pub(crate) fn failure(
     result: &Result<Variable, Box<EvaluationError>>,
 ) -> Option<(Arc<str>, String)> {
@@ -541,66 +510,21 @@ pub(crate) fn failure(
 }
 
 pub(crate) fn pair(
-    request: Request,
-    run: crate::compiled::traced::Run,
+    request: &Variable,
+    result: &Result<Variable, Box<EvaluationError>>,
+    batch: &TraceBatch<'_>,
     evaluation: Option<&Evaluation>,
 ) -> Option<(TraceDocument, TraceDocument)> {
-    let run = cleaned(run);
-    let failed = failure(&run.result);
-    if run.result.is_err() && failed.is_none() {
+    let failed = failure(result);
+    if result.is_err() && failed.is_none() {
         return None;
     }
+    let level = batch.level(0)?;
     let error = failed.as_ref().map(|(n, m)| (&**n, m.as_str()));
     Some((
-        written_at(&run.recording, &request.0, error, evaluation),
-        graph_v1_at(&run.recording.legacy(), &request.0, error, evaluation),
+        written_at(&level, request, error, evaluation),
+        graph_v1_at(&level.legacy(), request, error, evaluation),
     ))
-}
-
-pub(crate) fn collected(
-    format: TraceFormat,
-    request: Option<Request>,
-    run: crate::compiled::traced::Run,
-    start: std::time::Instant,
-    evaluation: Option<&Evaluation>,
-) -> GraphResult {
-    let crate::compiled::traced::Run {
-        result,
-        recording: level,
-    } = cleaned(run);
-    let performance = format!("{:.1?}", start.elapsed());
-    let request = request.map(|request| request.0).unwrap_or(Variable::Null);
-    match result {
-        Ok(result) => {
-            let trace = match format {
-                TraceFormat::Legacy => EvaluationTrace::Graph(level.graph_map()),
-                _ => EvaluationTrace::V1(written_at(&level, &request, None, evaluation)),
-            };
-            Ok(DecisionGraphResponse {
-                performance,
-                result,
-                trace: Some(trace),
-            })
-        }
-        Err(error) => match *error {
-            EvaluationError::NodeError {
-                node_id, source, ..
-            } => {
-                let message = source.to_string();
-                let trace = match format {
-                    TraceFormat::Legacy => level.legacy(),
-                    _ => written_at(&level, &request, Some((&node_id, &message)), evaluation)
-                        .to_variable(),
-                };
-                Err(Box::new(EvaluationError::NodeError {
-                    node_id,
-                    trace: Some(trace),
-                    source,
-                }))
-            }
-            other => Err(Box::new(other)),
-        },
-    }
 }
 
 pub(crate) enum Requests<'a> {
@@ -645,25 +569,6 @@ pub struct TraceBatch<'a> {
 }
 
 impl<'a> TraceBatch<'a> {
-    pub(crate) fn new(
-        traces: batch::Traces<'a>,
-        requests: Vec<Variable>,
-        owned: Vec<Variable>,
-        results: &[Result<Variable, Box<EvaluationError>>],
-        format: TraceFormat,
-        context: &zen_expression::context::EvaluationContext,
-    ) -> Self {
-        Self {
-            hint: std::cell::Cell::new(256),
-            traces,
-            requests: Requests::Owned(requests),
-            owned,
-            failures: results.iter().map(failure).collect(),
-            format,
-            context: context.clone(),
-        }
-    }
-
     pub(crate) fn with_failures(
         traces: batch::Traces<'a>,
         requests: Requests<'a>,
@@ -747,6 +652,10 @@ impl<'a> TraceBatch<'a> {
 
     pub fn format(&self) -> TraceFormat {
         self.format
+    }
+
+    pub(crate) fn recorded(&self, row: usize) -> collect::Level {
+        self.traces.level(row)
     }
 
     fn level(&self, row: usize) -> Option<collect::Level> {

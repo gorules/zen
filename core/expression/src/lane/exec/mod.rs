@@ -1238,7 +1238,7 @@ impl Executor {
                             created
                         }
                     };
-                    let _ = dollar.dot_insert(key, v);
+                    let _ = dollar.dot_insert_owned(key, v);
                     if let Some(env) = ctx.envs.get_mut(row) {
                         env.set_local(Variable::dollar_key(), dollar);
                     }

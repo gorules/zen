@@ -20,7 +20,7 @@ pub(crate) mod table;
 pub(crate) mod trace;
 
 pub use graph::ColumnarOutput;
-pub(crate) use graph::{call, traced, CompiledGraph, CompiledPlan, Invalid};
+pub(crate) use graph::{call, CompiledGraph, CompiledPlan, Invalid};
 pub use output::{OutputColumn, RecordsView};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

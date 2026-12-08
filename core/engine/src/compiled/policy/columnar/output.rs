@@ -27,8 +27,28 @@ pub(super) fn output<'a>(
 pub(super) fn from_results<'a>(
     rows: usize,
     results: Vec<Result<EvaluationResult, EvaluationError>>,
+    rooted: bool,
 ) -> ColumnarOutput<'a> {
-    let (columns, errors) = Shredder::results(results, |result: &EvaluationResult| &result.output);
+    let (columns, errors) = match rooted {
+        true => {
+            let mut values = Vec::with_capacity(rows);
+            let errors = results
+                .into_iter()
+                .map(|result| match result {
+                    Ok(result) => {
+                        values.push(result.output);
+                        None
+                    }
+                    Err(error) => {
+                        values.push(zen_expression::Variable::Null);
+                        Some(error)
+                    }
+                })
+                .collect();
+            (super::sheet::Sheet::rooted(values), errors)
+        }
+        false => Shredder::results(results, |result: &EvaluationResult| &result.output),
+    };
     output(
         rows,
         columns,

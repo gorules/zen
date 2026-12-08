@@ -104,6 +104,13 @@ fn refused<T>(why: &str) -> Option<T> {
 
 impl PolicyPlan {
     fn referable(&self, artifact: &EvalArtifact) -> bool {
+        if Census::on() {
+            return self.referable_now(artifact);
+        }
+        *self.referable.get_or_init(|| self.referable_now(artifact))
+    }
+
+    fn referable_now(&self, artifact: &EvalArtifact) -> bool {
         let fields = &artifact.reference_fields;
         let schema = &artifact.input_schema;
         let flat = fields.iter().all(|field| {
@@ -181,7 +188,9 @@ impl PolicyPlan {
                 else {
                     return refused("opaque pool without an input entry");
                 };
-                let Some(shred) = Shred::of(&sheet.inputs[entry], sheet.rows) else {
+                let column = &columns.columns[entry].1;
+                let plain = (sheet.rows == 1).then(|| Shred::plain(column)).flatten();
+                let Some(shred) = plain.or_else(|| Shred::of(column, sheet.rows)) else {
                     return refused("opaque pool not shreddable");
                 };
                 Some(Pool::Shredded(Rc::new(Entity::shredded(
@@ -458,7 +467,11 @@ impl PolicyPlan {
                         (Leaf::masked(gathered, &valid), Some(valid))
                     }
                 };
-                leaves.push((Arc::from(format!("{}.{name}", field.path)), leaf, present));
+                let mut path = String::with_capacity(field.path.len() + 1 + name.len());
+                path.push_str(&field.path);
+                path.push('.');
+                path.push_str(name);
+                leaves.push((Arc::from(path), leaf, present));
             };
             if let Pool::Listed(_, (child, struct_fields)) = &pool {
                 for (name, column) in *struct_fields {

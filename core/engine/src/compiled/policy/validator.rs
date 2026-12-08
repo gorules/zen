@@ -8,7 +8,6 @@ use zen_expression::variable::Variable;
 use crate::compiled::host::input::dates::DeclaredDates;
 use crate::compiled::leaf::Dating;
 use crate::policy::ir::{DataModelIr, DictionaryIr, Property, PropertyTypeIr};
-use crate::policy::refs::RefPoolIndex;
 use crate::policy::MAX_RECURSION_DEPTH;
 use crate::workspace::db::Db;
 use crate::workspace::types::InputValidationError;
@@ -84,14 +83,14 @@ pub(crate) struct InputSchema {
 
 impl InputSchema {
     pub(crate) fn validate(&self, input: &Variable) -> Vec<InputValidationError> {
-        let ref_pools = RefPoolIndex::from_input(input, self.ref_targets.iter().cloned());
+        let ref_pools = RefIds::of(input, &self.ref_targets);
         let mut validator = InputValidator {
             entities: &self.entities,
             dictionaries: &self.dictionaries,
             ref_pools: &ref_pools,
             errors: Vec::new(),
             depth: 0,
-            path: Vec::new(),
+            path: smallvec::SmallVec::new(),
             dates: None,
         };
 
@@ -235,12 +234,19 @@ impl InputSchema {
     }
 
     pub(crate) fn dates_at(&self, path: &str) -> Option<DatesAt> {
-        let mut segments = path.split('.');
+        self.dates_along(path.split('.'))
+    }
+
+    pub(crate) fn dates_within(&self, path: &str, field: &str) -> Option<DatesAt> {
+        self.dates_along(path.split('.').chain(field.split('.')))
+    }
+
+    fn dates_along<'p>(&self, mut segments: impl Iterator<Item = &'p str>) -> Option<DatesAt> {
         let first = segments.next()?;
-        let mut at = if self.ref_targets.contains(first) {
-            DatesAt::Items(Arc::from(first), 0)
-        } else if self.roots.contains(first) {
-            DatesAt::Entity(Arc::from(first), 0)
+        let mut at = if let Some(target) = self.ref_targets.get(first) {
+            DatesAt::Items(target.clone(), 0)
+        } else if let Some(root) = self.roots.get(first) {
+            DatesAt::Entity(root.clone(), 0)
         } else {
             DatesAt::Property(self.globals.get(first)?.clone(), 0)
         };
@@ -424,13 +430,13 @@ impl DateTexts {
 
     pub(crate) fn read(&self, text: &str) -> Option<Variable> {
         let Some(seen) = &self.seen else {
-            return zen_expression::DateValue::from_text_in(text, self.tz);
+            return zen_expression::DateValue::read_in(text, self.tz);
         };
         let mut seen = seen.borrow_mut();
         if let Some(known) = seen.get(text) {
             return known.clone();
         }
-        let value = zen_expression::DateValue::from_text_in(text, self.tz);
+        let value = zen_expression::DateValue::read_in(text, self.tz);
         if seen.len() < Self::LIMIT {
             seen.insert(Box::from(text), value.clone());
         }
@@ -453,10 +459,10 @@ enum Segment {
 struct InputValidator<'a> {
     entities: &'a HashMap<Arc<str>, Arc<DataModelIr>>,
     dictionaries: &'a HashMap<Arc<str>, Arc<DictionaryIr>>,
-    ref_pools: &'a RefPoolIndex,
+    ref_pools: &'a RefIds,
     errors: Vec<InputValidationError>,
     depth: usize,
-    path: Vec<Segment>,
+    path: smallvec::SmallVec<[Segment; 8]>,
     dates: Option<&'a RefCell<HashMap<Box<str>, bool>>>,
 }
 
@@ -465,13 +471,13 @@ impl InputValidator<'_> {
 
     fn date(&self, text: &str) -> bool {
         let Some(seen) = self.dates else {
-            return zen_expression::DateValue::is_text(text);
+            return zen_expression::DateValue::valid(text);
         };
         let mut seen = seen.borrow_mut();
         if let Some(known) = seen.get(text) {
             return *known;
         }
-        let known = zen_expression::DateValue::is_text(text);
+        let known = zen_expression::DateValue::valid(text);
         if seen.len() < Self::REMEMBERED {
             seen.insert(Box::from(text), known);
         }
@@ -533,11 +539,10 @@ impl InputValidator<'_> {
             if matches!(val, Variable::Null) {
                 continue;
             }
-            let Some(prop) = dm_props
-                .properties
-                .iter()
-                .find(|p| *p.name == *key.as_str())
-            else {
+            let Some(prop) = dm_props.properties.iter().find(|p| {
+                let (name, key) = (p.name.as_bytes(), key.as_str().as_bytes());
+                name.len() == key.len() && name.first() == key.first() && name == key
+            }) else {
                 continue;
             };
             self.path.push(Segment::Name(prop.name.clone()));
@@ -667,6 +672,54 @@ impl InputValidator<'_> {
                 format!("'{id}' (not found)"),
             );
         }
+    }
+}
+
+#[derive(Default)]
+struct RefIds(Vec<(Arc<str>, Ids)>);
+
+enum Ids {
+    Few(Vec<Rc<str>>),
+    Many(HashSet<Rc<str>>),
+}
+
+impl RefIds {
+    const FEW: usize = 16;
+
+    fn of(input: &Variable, targets: &HashSet<Arc<str>>) -> Self {
+        Self(
+            targets
+                .iter()
+                .map(|target| {
+                    let ids: Vec<Rc<str>> = input
+                        .dot(target.as_ref())
+                        .and_then(|pool| pool.as_array())
+                        .map(|items| {
+                            items
+                                .borrow()
+                                .iter()
+                                .filter_map(|item| item.dot("id")?.as_rc_str())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let ids = match ids.len() > Self::FEW {
+                        true => Ids::Many(ids.into_iter().collect()),
+                        false => Ids::Few(ids),
+                    };
+                    (target.clone(), ids)
+                })
+                .collect(),
+        )
+    }
+
+    fn contains(&self, target: &str, id: &str) -> bool {
+        self.0
+            .iter()
+            .find(|(name, _)| name.as_ref() == target)
+            .is_some_and(|(_, ids)| match ids {
+                Ids::Few(ids) => ids.iter().any(|known| known.as_ref() == id),
+                Ids::Many(ids) => ids.contains(id),
+            })
     }
 }
 
@@ -839,14 +892,14 @@ impl Sureness<'_> {
         if matches!(prop.kind, PropertyTypeIr::Reference { .. }) {
             return false;
         }
-        let pools = RefPoolIndex::from_input(&Variable::Null, std::iter::empty());
+        let pools = RefIds::default();
         let mut validator = InputValidator {
             entities: &self.schema.entities,
             dictionaries: &self.schema.dictionaries,
             ref_pools: &pools,
             errors: Vec::new(),
             depth: 0,
-            path: Vec::new(),
+            path: smallvec::SmallVec::new(),
             dates: Some(&self.dates),
         };
         validator.validate_array_of_property(value, prop);
@@ -858,7 +911,7 @@ impl Sureness<'_> {
         if let Some(known) = seen.get(text) {
             return *known;
         }
-        let known = zen_expression::DateValue::is_text(text);
+        let known = zen_expression::DateValue::valid(text);
         if seen.len() < InputValidator::REMEMBERED {
             seen.insert(Box::from(text), known);
         }
@@ -974,14 +1027,14 @@ impl Sureness<'_> {
         if let Some(fits) = self.entity_fits(target, value, 0) {
             return fits;
         }
-        let pools = RefPoolIndex::from_input(&Variable::Null, std::iter::empty());
+        let pools = RefIds::default();
         let mut validator = InputValidator {
             entities: &self.schema.entities,
             dictionaries: &self.schema.dictionaries,
             ref_pools: &pools,
             errors: Vec::new(),
             depth: 0,
-            path: Vec::new(),
+            path: smallvec::SmallVec::new(),
             dates: Some(&self.dates),
         };
         validator.validate_entity(value, target);
@@ -1207,28 +1260,30 @@ impl Sureness<'_> {
     }
 
     fn path(&mut self, path: &str, column: &zen_expression::lane::Column) -> Option<()> {
-        let segments: Vec<&str> = path.split('.').collect();
-        let (first, rest) = segments.split_first()?;
-        if self.schema.ref_targets.contains(*first) {
-            if !self.resolved || !rest.is_empty() {
+        let schema = self.schema;
+        let length = path.bytes().filter(|b| *b == b'.').count() + 1;
+        let mut segments = path.split('.');
+        let first = segments.next()?;
+        let rest = length - 1;
+        if schema.ref_targets.contains(first) {
+            if !self.resolved || rest > 0 {
                 return None;
             }
-            let target: Arc<str> = Arc::from(*first);
-            self.mark(column, |s, row| s.pool(&target, column, row));
+            self.mark(column, |s, row| s.pool(first, column, row));
             return Some(());
         }
-        if segments.len() > MAX_RECURSION_DEPTH / 2 {
+        if length > MAX_RECURSION_DEPTH / 2 {
             self.mark(column, |_, _| false);
             return Some(());
         }
-        let global = self.schema.globals.get(*first).cloned();
-        let start: Option<Arc<str>> = match (self.schema.roots.contains(*first), &global) {
-            (true, _) => Some(Arc::from(*first)),
-            (false, Some(prop)) if !rest.is_empty() => match (&prop.kind, prop.array) {
+        let global = schema.globals.get(first);
+        let start: Option<&str> = match (schema.roots.contains(first), global) {
+            (true, _) => Some(first),
+            (false, Some(prop)) if rest > 0 => match (&prop.kind, prop.array) {
                 (PropertyTypeIr::Relationship { target }, false)
-                    if self.schema.entities.contains_key(target) =>
+                    if schema.entities.contains_key(target) =>
                 {
-                    Some(target.clone())
+                    Some(target)
                 }
                 _ => {
                     self.mark(column, |_, _| false);
@@ -1238,16 +1293,13 @@ impl Sureness<'_> {
             (false, _) => None,
         };
         if let Some(mut entity) = start {
-            for (depth, segment) in rest.iter().enumerate() {
-                let model = self.schema.entities.get(&entity)?.clone();
-                let Some(prop) = model
-                    .properties
-                    .iter()
-                    .find(|p| p.name.as_ref() == *segment)
+            for (depth, segment) in segments.enumerate() {
+                let model = schema.entities.get(entity)?;
+                let Some(prop) = model.properties.iter().find(|p| p.name.as_ref() == segment)
                 else {
                     return Some(());
                 };
-                if depth + 1 == rest.len() {
+                if depth + 1 == rest {
                     if let Some(bad) = self.doubts(prop, column, self.rows) {
                         self.sure
                             .iter_mut()
@@ -1258,9 +1310,9 @@ impl Sureness<'_> {
                 }
                 match (&prop.kind, prop.array) {
                     (PropertyTypeIr::Relationship { target }, false)
-                        if self.schema.entities.contains_key(target) =>
+                        if schema.entities.contains_key(target) =>
                     {
-                        entity = target.clone()
+                        entity = target
                     }
                     _ => {
                         self.mark(column, |_, _| false);
@@ -1268,14 +1320,13 @@ impl Sureness<'_> {
                     }
                 }
             }
-            let target = entity.clone();
-            self.mark(column, |s, row| s.objects(&target, column, row));
+            self.mark(column, |s, row| s.objects(entity, column, row));
             return Some(());
         }
         if let Some(prop) = global {
-            match self.typed(&prop, column) {
+            match self.typed(prop, column) {
                 true => {}
-                false => self.mark(column, |s, row| s.property(&prop, column, row)),
+                false => self.mark(column, |s, row| s.property(prop, column, row)),
             }
         }
         Some(())

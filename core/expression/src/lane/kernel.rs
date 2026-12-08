@@ -574,7 +574,7 @@ impl Kernel {
             .collect()
     }
 
-    pub(crate) fn bind_sites(&self, bound: &[Binding]) -> Vec<Binding> {
+    pub(crate) fn bind_sites(&self, bound: &[Binding]) -> SmallVec<[Binding; 8]> {
         self.sites
             .iter()
             .map(|site| {

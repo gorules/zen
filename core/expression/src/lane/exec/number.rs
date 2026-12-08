@@ -716,7 +716,7 @@ impl Executor {
             match op {
                 NumCmp::Order(c) => match Ops::compared(&x, &y, c, context) {
                     Some(hit) => f.set(dst, lane, Variable::Bool(hit)),
-                    None => f.fault(lane, Fault::Unsupported("Compare")),
+                    None => f.fault(lane, Ops::compare_fault(&x, &y)),
                 },
                 NumCmp::Equal => f.set(dst, lane, Variable::Bool(Ops::equal(&x, &y, context))),
             }

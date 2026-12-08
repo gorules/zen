@@ -195,7 +195,7 @@ impl CompiledGraph {
                         id: &step.node.id,
                         input: input.clone(),
                         nodes: parent.clone(),
-                        programs: None,
+                        programs: Some(step.programs()),
                         recorder: None,
                         context: extensions.context.at(row),
                     };

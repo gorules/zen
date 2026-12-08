@@ -5,7 +5,7 @@ use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal, Sto
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Binding, CellSet, LaneProgram, LaneRunner, Values};
+use zen_expression::lane::{Binding, CellSet, LaneProgram, LaneRunner, SourceInfo, Values};
 use zen_expression::Variable;
 
 pub(super) type OutputCell = (Option<Literal>, Option<OutSource>);
@@ -25,6 +25,10 @@ impl<'c> OutputCells<'c> {
     }
 
     fn summary(cell: &str) -> OutputCell {
+        if let Some(value) = SourceInfo::constant(cell) {
+            let literal = Literal::of(&value);
+            return (literal.clone(), literal.map(OutSource::Literal));
+        }
         let Ok(program) = LaneProgram::standard(cell) else {
             return (None, None);
         };

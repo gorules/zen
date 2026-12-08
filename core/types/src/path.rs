@@ -3,7 +3,17 @@ pub struct DotPath;
 impl DotPath {
     #[inline]
     pub fn tail<'a>(long: &'a str, short: &str) -> Option<&'a str> {
-        long.strip_prefix(short)?.strip_prefix('.')
+        let (at, bytes) = (short.len(), long.as_bytes());
+        match bytes.get(at) {
+            Some(b'.')
+                if at == 0
+                    || bytes[at - 1] == short.as_bytes()[at - 1]
+                        && bytes[..at] == *short.as_bytes() =>
+            {
+                Some(&long[at + 1..])
+            }
+            _ => None,
+        }
     }
 
     #[inline]

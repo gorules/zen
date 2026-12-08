@@ -38,13 +38,14 @@ impl<'a> Entity<'a> {
         goals: &[Arc<str>],
         converted: bool,
         resolved: bool,
-    ) -> Option<Vec<bool>> {
+        validated: bool,
+    ) -> Option<smallvec::SmallVec<[bool; 16]>> {
         let shredded: Vec<&Entity> = entities
             .iter()
             .filter(|entity| entity.hosted.is_some())
             .collect();
         if shredded.is_empty() {
-            return artifact.sure(columns, goals, converted, resolved);
+            return artifact.sure(columns, goals, converted, resolved, validated);
         }
         let parts: Vec<Vec<(&str, Column)>> = shredded
             .iter()
@@ -95,7 +96,7 @@ impl<'a> Entity<'a> {
                 .map_or(*column, |(_, list)| *list);
             replaced = replaced.column(path, column);
         }
-        artifact.sure(&replaced, goals, converted, resolved)
+        artifact.sure(&replaced, goals, converted, resolved, validated)
     }
 
     pub fn new(

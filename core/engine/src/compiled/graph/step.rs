@@ -56,6 +56,17 @@ pub(super) enum Condition {
     Program(Box<LaneProgram>),
 }
 
+pub(super) struct Slot {
+    pub(super) node: Arc<DecisionNode>,
+    step: OnceLock<Step>,
+}
+
+impl Slot {
+    pub(super) fn step(&self) -> &Step {
+        self.step.get_or_init(|| CompiledGraph::step(&self.node))
+    }
+}
+
 pub(super) struct Step {
     pub(super) node: Arc<DecisionNode>,
     pub(super) kind: Kind,
@@ -122,6 +133,15 @@ impl Step {
                             .map(|f| (f.as_ref(), ExpressionKind::Standard)),
                     );
                 }
+                DecisionNodeKind::DecisionNode { content } => {
+                    sources.extend(
+                        content
+                            .transform_attributes
+                            .input_field
+                            .iter()
+                            .map(|f| (f.as_ref(), ExpressionKind::Standard)),
+                    );
+                }
                 DecisionNodeKind::SwitchNode { content } => {
                     sources.extend(
                         content
@@ -160,15 +180,18 @@ impl CompiledGraph {
         DecisionGraph::validate_graph(&graph).map_err(Invalid::Validation)?;
 
         let mut dictionaries = false;
-        let mut steps: Vec<Option<Step>> = Vec::new();
+        let mut steps: Vec<Option<Slot>> = Vec::new();
         for nid in graph.node_indices() {
             let node = graph[nid].clone();
-            let step = Self::step(&node, &mut dictionaries);
+            dictionaries |= Self::dictionary(&node);
             let index = nid.index();
             if steps.len() <= index {
                 steps.resize_with(index + 1, || None);
             }
-            steps[index] = Some(step);
+            steps[index] = Some(Slot {
+                node,
+                step: OnceLock::new(),
+            });
         }
 
         let root = Arc::new(Replay::new(&graph).segment(&[]));
@@ -373,24 +396,21 @@ impl CompiledGraph {
         })
     }
 
-    fn step(node: &Arc<DecisionNode>, dictionaries: &mut bool) -> Step {
+    fn dictionary(node: &DecisionNode) -> bool {
+        let schema = match &node.kind {
+            DecisionNodeKind::InputNode { content } => content.schema.as_deref(),
+            DecisionNodeKind::OutputNode { content } => content.schema.as_deref(),
+            _ => None,
+        };
+        schema.is_some_and(schema_dict::schema_references_dictionary)
+    }
+
+    fn step(node: &Arc<DecisionNode>) -> Step {
         let mut sources: Vec<Arc<str>> = Vec::new();
         let mut cells: Vec<Arc<str>> = Vec::new();
         let kind = match &node.kind {
-            DecisionNodeKind::InputNode { content } => {
-                *dictionaries |= content
-                    .schema
-                    .as_deref()
-                    .is_some_and(schema_dict::schema_references_dictionary);
-                Kind::Input
-            }
-            DecisionNodeKind::OutputNode { content } => {
-                *dictionaries |= content
-                    .schema
-                    .as_deref()
-                    .is_some_and(schema_dict::schema_references_dictionary);
-                Kind::Output
-            }
+            DecisionNodeKind::InputNode { .. } => Kind::Input,
+            DecisionNodeKind::OutputNode { .. } => Kind::Output,
             DecisionNodeKind::SwitchNode { content } => {
                 let conditions = content
                     .statements

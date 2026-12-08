@@ -226,12 +226,7 @@ impl CompiledGraph {
         columns: &Columns<'_>,
         given: Option<&[Variable]>,
     ) -> Admitted<'a> {
-        let Some(step) = self
-            .steps
-            .iter()
-            .flatten()
-            .find(|step| matches!(step.kind, crate::compiled::graph::Kind::Input))
-        else {
+        let Some(step) = self.input_step() else {
             return Admitted::default();
         };
         let validator = Self::validator(step, content, extensions);

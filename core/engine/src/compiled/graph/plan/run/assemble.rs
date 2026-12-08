@@ -444,26 +444,13 @@ impl Plan {
         if top {
             crate::compiled::trace::count_run();
         }
-        let overlapping = graph.steps.iter().flatten().any(|step| {
+        let opaque = root.ops.iter().any(|op| {
             matches!(
-                &step.kind,
-                Kind::Node {
-                    body: crate::compiled::graph::Body::Expression {
-                        overlapping: true,
-                        ..
-                    },
-                    ..
-                }
+                op,
+                crate::compiled::graph::plan::Op::Rows(_)
+                    | crate::compiled::graph::plan::Op::Child(_)
             )
         });
-        let hosted_rows = graph.steps.iter().flatten().any(|step| step.nodes)
-            || root.ops.iter().any(|op| {
-                matches!(
-                    op,
-                    crate::compiled::graph::plan::Op::Rows(_)
-                        | crate::compiled::graph::plan::Op::Child(_)
-                )
-            });
         let mut store = Store::new(root, columns, dated);
         for (row, error) in failures {
             store.errors.set(row, error);
@@ -482,6 +469,19 @@ impl Plan {
             shreds: Vec::new(),
             parents,
             trace: traced.map(|_| {
+                let overlapping = graph.compiled_steps().any(|step| {
+                    matches!(
+                        &step.kind,
+                        Kind::Node {
+                            body: crate::compiled::graph::Body::Expression {
+                                overlapping: true,
+                                ..
+                            },
+                            ..
+                        }
+                    )
+                });
+                let hosted_rows = opaque || graph.compiled_steps().any(|step| step.nodes);
                 let lazy = !overlapping && !hosted_rows;
                 let source = match (given, lazy && indexes.is_empty(), indexes.is_empty()) {
                     (Some(given), _, plain) => super::trace::Source::Rows {

@@ -620,18 +620,26 @@ impl Table {
     }
 
     pub fn programs(&self) -> Vec<&LaneProgram> {
+        let mut programs = Vec::new();
+        self.programs_into(&mut programs);
+        programs
+    }
+
+    pub fn programs_into<'t>(&'t self, programs: &mut impl Extend<&'t LaneProgram>) {
         if let Some(strict) = &self.strict {
-            return self
-                .fields()
-                .chain(self.plain_cells())
-                .chain(strict.cells())
-                .collect();
+            programs.extend(self.fields());
+            for column in &self.columns {
+                if let Column::Plain { cells, .. } = column {
+                    programs.extend(cells.iter().filter_map(|(p, _)| p.as_ref()));
+                }
+            }
+            programs.extend(strict.cells());
+            return;
         }
-        let mut programs: Vec<&LaneProgram> = Vec::new();
         for column in &self.columns {
             match column {
                 Column::Field { field, cells, .. } => {
-                    programs.push(field);
+                    programs.extend(std::iter::once(field.as_ref()));
                     programs.extend(cells.programs());
                 }
                 Column::Plain { cells, .. } => {
@@ -643,7 +651,6 @@ impl Table {
             programs.extend(outputs.full.iter());
             programs.extend(outputs.collect.iter());
         }
-        programs
     }
 
     pub fn fills(&self) -> bool {

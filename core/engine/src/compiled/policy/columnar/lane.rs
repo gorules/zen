@@ -1,17 +1,14 @@
-use super::{Bind, Extent, Fields, Pass, Sheet, Slot};
+use super::{Bind, Extent, Failed, Fields, Leaves, Pass, Sheet, Slot};
 use crate::compiled::bound::Outs;
-use crate::compiled::leaf::{Array, Leaf};
+use crate::compiled::leaf::Leaf;
 use crate::compiled::policy::PolicyPlan;
+use smallvec::{smallvec, SmallVec};
 use std::sync::Arc;
 use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneProgram, Values};
 use zen_expression::{Scope, Variable};
 
 impl<'s, 'a> Pass<'s, 'a> {
-    pub(super) fn run(
-        &mut self,
-        program: &LaneProgram,
-        positions: &[usize],
-    ) -> (Leaf<'a>, Vec<bool>) {
+    pub(super) fn run(&mut self, program: &LaneProgram, positions: &[usize]) -> (Leaf<'a>, Failed) {
         let (mut leaves, failed) = self.run_outs(program, positions);
         let leaf = match leaves.is_empty() {
             true => Leaf::nulls(positions.len()),
@@ -24,7 +21,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         &mut self,
         program: &LaneProgram,
         positions: &[usize],
-    ) -> (Vec<Leaf<'a>>, Vec<bool>) {
+    ) -> (Leaves<'a>, Failed) {
         let p = program.program();
         let nested = p.site_keys.iter().flatten().any(|key| {
             self.sheet
@@ -52,7 +49,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                 }
             }
         }
-        let mut failed = vec![false; positions.len()];
+        self.faults.clear();
+        let mut failed: Failed = smallvec![false; positions.len()];
         if p.writes_env || p.chain || p.opaque() || p.rows {
             if crate::compiled::census::Census::on() {
                 crate::compiled::census::Census::record(
@@ -72,7 +70,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     Ok(value) => values[at] = value,
                     Err(_) => failed[at] = true,
                 });
-            return (vec![Leaf::Any(values.into())], failed);
+            return (smallvec![Leaf::Any(values.into())], failed);
         }
         for key in p.site_keys.iter().flatten() {
             let stale: Vec<usize> = self
@@ -90,13 +88,11 @@ impl<'s, 'a> Pass<'s, 'a> {
             stale.into_iter().for_each(|at| self.retire(at));
         }
         let mut columns = Columns::new(self.sheet.rows);
-        let mut used: Vec<Slot> = Vec::new();
+        let mut used: SmallVec<[Slot; 8]> = SmallVec::new();
         let mut chains: Vec<(Arc<str>, Vec<(usize, Arc<str>)>)> = Vec::new();
         let mut rows = false;
-        let bound: Vec<Binding> = p
-            .site_keys
-            .iter()
-            .map(|key| {
+        let mut bound: SmallVec<[Binding; 8]> = SmallVec::new();
+        bound.extend(p.site_keys.iter().map(|key| {
                 let slot = match key.as_deref() {
                     None => return Binding::Row,
                     Some(key) => match self
@@ -132,8 +128,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                         Binding::Column(used.len() - 1)
                     }
                 }
-            })
-            .collect();
+            }));
         let scopes = match rows {
             true => {
                 if crate::compiled::census::Census::on() {
@@ -147,9 +142,8 @@ impl<'s, 'a> Pass<'s, 'a> {
             }
             false => crate::compiled::bound::Bound::blank(self.sheet.rows),
         };
-        let views: Vec<(Arc<str>, Leaf<'a>)> = used
-            .iter()
-            .filter_map(|slot| match slot {
+        let mut views: SmallVec<[(Arc<str>, Leaf<'a>); 8]> = SmallVec::new();
+        views.extend(used.iter().filter_map(|slot| match slot {
                 Slot::Entry(entry) => Some((
                     self.sheet.entries[*entry].path.clone(),
                     self.sheet.entries[*entry].leaf.clone(),
@@ -170,8 +164,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                         .for_each(|&row| values[row] = self.under(chain, row));
                     Some((key.clone(), Leaf::Any(values.into())))
                 }
-            })
-            .collect();
+            }));
         let parts: Vec<Fields<'a>> = used
             .iter()
             .filter_map(|slot| match slot {
@@ -235,6 +228,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             })
             .collect();
         let (mut next_view, mut next_list) = (views.iter(), lists.iter());
+        columns.columns.reserve_exact(used.len());
         for slot in &used {
             match (slot, cached) {
                 (Slot::Entry(_), _) | (Slot::Under(_), _) | (Slot::Composed(_), true) => {
@@ -254,6 +248,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         let special = self.plan.special(program, &columns);
         let program = special.as_deref().unwrap_or(program);
         Self::prefer_codes(program, &mut outs);
+        let mut faults = Vec::new();
         self.runner.evaluate_sites(
             program,
             &self.state.context,
@@ -262,16 +257,15 @@ impl<'s, 'a> Pass<'s, 'a> {
             &bound,
             subset,
             &mut outs,
-            |at, _, _| {
+            |at, stage, fault| {
                 if let Some(f) = failed.get_mut(at) {
                     *f = true;
                 }
+                faults.push((at, stage, fault));
             },
         );
-        let leaves = outs
-            .iter_mut()
-            .map(|out| Leaf::typed(Array::from_output(out)))
-            .collect();
+        self.faults = faults;
+        let leaves = outs.iter_mut().map(Leaf::output).collect();
         outs.iter_mut()
             .for_each(zen_expression::lane::Output::prefer_text);
         (leaves, failed)

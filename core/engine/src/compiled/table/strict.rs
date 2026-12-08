@@ -107,13 +107,6 @@ impl Table {
         })
     }
 
-    pub fn plain_cells(&self) -> impl Iterator<Item = &LaneProgram> {
-        self.columns.iter().flat_map(|column| match column {
-            Column::Plain { cells, .. } => cells.iter().filter_map(|(p, _)| p.as_ref()).collect(),
-            Column::Field { .. } => Vec::new(),
-        })
-    }
-
     pub fn inputs(&self) -> impl Iterator<Item = (usize, Option<&LaneProgram>)> {
         self.columns
             .iter()
@@ -124,11 +117,11 @@ impl Table {
             })
     }
 
-    pub fn plain<'l>(
+    pub fn plain<'l, F: std::ops::Deref<Target = [bool]>>(
         &self,
         input: usize,
         matching: &mut Matching,
-        mut run: impl FnMut(&LaneProgram, &[usize]) -> (Leaf<'l>, Vec<bool>),
+        mut run: impl FnMut(&LaneProgram, &[usize]) -> (Leaf<'l>, F),
     ) {
         let Some(Column::Plain { cells, empty, .. }) = self.columns.get(input) else {
             return;

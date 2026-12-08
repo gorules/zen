@@ -462,7 +462,7 @@ impl CompiledGraph {
                     id: &node.id,
                     input: base.input.clone(),
                     nodes: base.nodes.clone(),
-                    programs: None,
+                    programs: Some(step.programs()),
                     recorder,
                     context: base.extensions.context.clone(),
                 };

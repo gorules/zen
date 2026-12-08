@@ -47,12 +47,12 @@ pub(super) struct Chosen {
 }
 
 pub(super) struct Fallback {
-    rows: Vec<bool>,
+    rows: smallvec::SmallVec<[bool; 16]>,
     fell: usize,
 }
 
 impl Fallback {
-    pub fn new(rows: Vec<bool>) -> Self {
+    pub fn new(rows: smallvec::SmallVec<[bool; 16]>) -> Self {
         Self { rows, fell: 0 }
     }
 
@@ -71,7 +71,7 @@ impl Fallback {
         self.fell
     }
 
-    pub fn rows(self) -> Vec<bool> {
+    pub fn rows(self) -> smallvec::SmallVec<[bool; 16]> {
         self.rows
     }
 }

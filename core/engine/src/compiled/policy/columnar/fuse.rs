@@ -40,14 +40,14 @@ pub(crate) struct Effects {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Chain {
-    pub blocks: Vec<usize>,
+    pub blocks: smallvec::SmallVec<[usize; 6]>,
     pub member: bool,
 }
 
 impl Chain {
     pub fn of(blocks: &[usize], member: bool) -> Self {
         Self {
-            blocks: blocks.to_vec(),
+            blocks: blocks.into(),
             member,
         }
     }
@@ -61,10 +61,10 @@ pub(super) struct Span {
 }
 
 struct Item {
-    units: Vec<Span>,
+    units: smallvec::SmallVec<[Span; 2]>,
     gate: Option<usize>,
     domain: Option<Option<usize>>,
-    written: Vec<(Arc<str>, bool)>,
+    written: smallvec::SmallVec<[(Arc<str>, bool); 2]>,
 }
 
 pub(super) enum Sink {
@@ -238,8 +238,8 @@ impl Gather {
 
 struct Unit<'p> {
     entity: Option<usize>,
-    programs: Vec<&'p LaneProgram>,
-    writes: Vec<(Arc<str>, bool)>,
+    programs: smallvec::SmallVec<[&'p LaneProgram; 4]>,
+    writes: smallvec::SmallVec<[(Arc<str>, bool); 2]>,
 }
 
 impl Fusions {
@@ -319,7 +319,7 @@ impl Effects {
             }
         };
         let mut reads: Vec<Arc<str>> = Vec::new();
-        for program in programs {
+        for program in programs.list() {
             let p = program.program();
             if p.writes_env || p.chain || p.opaque() || p.rows {
                 return None;
@@ -402,7 +402,7 @@ impl Fused<Sink> {
             return false;
         };
         Pass::block(plan, block).is_some_and(|(programs, _)| {
-            programs.iter().any(|program| {
+            programs.any(|program| {
                 program
                     .program()
                     .site_keys
@@ -561,21 +561,37 @@ impl Fused<Sink> {
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
-    pub(super) fn events(&mut self, segment: Arc<Segment>, rows: &mut Vec<usize>) -> Arc<Segment> {
+    pub(super) fn events(&mut self, segment: Arc<Segment>, rows: &mut super::Live) -> Arc<Segment> {
         let mut last = segment;
-        let mut events: Vec<Event> = last.events.clone();
+        let mut chained: Option<Vec<Event>> = None;
         while let End::Branch { block, .. } = &last.end {
             if !self.quiet(*block) {
                 break;
             }
             let next = self.plan.child(self.artifact, &last, Arc::from([]));
-            events.extend_from_slice(&next.events);
+            chained
+                .get_or_insert_with(|| last.events.clone())
+                .extend_from_slice(&next.events);
             last = next;
         }
+        let head = (chained.is_none()).then(|| last.clone());
+        let events: &[Event] = match (&chained, &head) {
+            (Some(events), _) => events,
+            (None, Some(segment)) => &segment.events,
+            (None, None) => &[],
+        };
         let mut seen = Some(0);
         self.prune(rows, &mut seen);
         let typed = Exports::enabled();
-        for item in self.schedule(&events, rows) {
+        let mut items: smallvec::SmallVec<[Item; 2]> = smallvec::SmallVec::new();
+        self.schedule(events, rows, &mut items);
+        let mut previous: Option<usize> = None;
+        self.ordered = items.iter().flat_map(|item| item.units.iter()).all(|span| {
+            let next = previous.is_none_or(|previous| span.start > previous);
+            previous = Some(span.start);
+            next
+        });
+        for item in &items {
             self.prune(rows, &mut seen);
             if rows.is_empty() {
                 break;
@@ -584,19 +600,19 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some(mut gated) => {
                     let mut local = seen;
                     if !gated.is_empty() {
-                        self.item(&events, &item, &mut gated, &mut local, typed);
+                        self.item(events, item, &mut gated, &mut local, typed);
                     }
                 }
-                None => self.item(&events, &item, rows, &mut seen, typed),
+                None => self.item(events, item, rows, &mut seen, typed),
             }
         }
         self.prune(rows, &mut seen);
         last
     }
 
-    fn prune(&self, rows: &mut Vec<usize>, seen: &mut Option<usize>) {
+    fn prune(&self, rows: &mut super::Live, seen: &mut Option<usize>) {
         if *seen != Some(self.fallback.fell()) {
-            rows.retain(|&row| !self.fallback.fallen(row));
+            rows.retain(|row| !self.fallback.fallen(*row));
             *seen = Some(self.fallback.fell());
         }
     }
@@ -605,18 +621,19 @@ impl<'s, 'a> Pass<'s, 'a> {
         &mut self,
         events: &[Event],
         item: &Item,
-        rows: &mut Vec<usize>,
+        rows: &mut super::Live,
         seen: &mut Option<usize>,
         typed: bool,
     ) {
-        let blocks: Vec<usize> = item.units.iter().map(|span| span.block).collect();
+        let blocks: smallvec::SmallVec<[usize; 8]> =
+            item.units.iter().map(|span| span.block).collect();
         if let (Some(_), true) = (item.domain, typed) {
             if let Some(entity) = self.regroup(item, rows) {
                 let member = entity.is_some();
                 let plan = self.plan;
                 let fusions = &plan.fusions;
                 let mut at = 0;
-                let mut laning: Option<usize> = None;
+                let mut laning: Option<(usize, Option<usize>)> = None;
                 while at < item.units.len() {
                     self.prune(rows, seen);
                     if rows.is_empty() {
@@ -632,11 +649,13 @@ impl<'s, 'a> Pass<'s, 'a> {
                                     start.elapsed().as_nanos(),
                                 );
                             }
-                            if let Some(from) = laning.take() {
-                                fusions.runs.ran(
-                                    (Chain::of(&blocks[from..], member), self.layout),
-                                    at - from,
-                                );
+                            if let Some((from, known)) = laning.take() {
+                                if known != Some(at - from) {
+                                    fusions.runs.ran(
+                                        (Chain::of(&blocks[from..], member), self.layout()),
+                                        at - from,
+                                    );
+                                }
                             }
                             self.counts.typed += consumed;
                             if !faulted.is_empty() {
@@ -646,11 +665,13 @@ impl<'s, 'a> Pass<'s, 'a> {
                             continue;
                         }
                         Typed::Lane(units) => {
-                            if let Some(from) = laning.take() {
-                                fusions.runs.ran(
-                                    (Chain::of(&blocks[from..], member), self.layout),
-                                    at - from,
-                                );
+                            if let Some((from, known)) = laning.take() {
+                                if known != Some(at - from) {
+                                    fusions.runs.ran(
+                                        (Chain::of(&blocks[from..], member), self.layout()),
+                                        at - from,
+                                    );
+                                }
                             }
                             for span in &item.units[at..at + units] {
                                 for event in &events[span.start..span.start + span.len] {
@@ -670,15 +691,19 @@ impl<'s, 'a> Pass<'s, 'a> {
                     let census =
                         Census::on().then(|| (Census::taken(), Instant::now(), rows.len()));
                     if laning.is_none() {
-                        let run = fusions
+                        let known = fusions
                             .runs
-                            .run(&(Chain::of(&blocks[at..], member), self.layout))
-                            .map_or(0, |run| run.min(blocks.len() - at));
-                        if let Some(fused) = (run > 1)
+                            .run(&(Chain::of(&blocks[at..], member), self.layout()));
+                        let several = Self::several(plan, blocks[at], member);
+                        let run = match known.map_or(0, |run| run.min(blocks.len() - at)) {
+                            run if run < 2 && several => 1,
+                            run => run,
+                        };
+                        if let Some(fused) = (run > 1 || several)
                             .then(|| fusions.get(plan, &blocks[at..at + run], member))
                             .flatten()
                         {
-                            self.fused(&fused, entity, rows);
+                            self.fused(&fused, &blocks[at..at + run], entity, rows);
                             self.counts.laned += run;
                             at += run;
                             if let Some((why, start, count)) = census {
@@ -690,7 +715,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                             }
                             continue;
                         }
-                        laning = Some(at);
+                        laning = Some((at, known));
                     }
                     let span = item.units[at];
                     for event in &events[span.start..span.start + span.len] {
@@ -710,17 +735,24 @@ impl<'s, 'a> Pass<'s, 'a> {
                     self.counts.laned += 1;
                     at += 1;
                 }
-                if let (Some(from), true) = (laning, at == item.units.len()) {
-                    fusions
-                        .runs
-                        .ran((Chain::of(&blocks[from..], member), self.layout), at - from);
+                if let (Some((from, known)), true) = (laning, at == item.units.len()) {
+                    if known != Some(at - from) {
+                        fusions.runs.ran(
+                            (Chain::of(&blocks[from..], member), self.layout()),
+                            at - from,
+                        );
+                    }
                 }
                 return;
             }
         }
         self.counts.laned += item.units.len();
         let census = Census::on().then(|| (Instant::now(), rows.len(), item.domain.is_some()));
-        let group = match (item.domain, blocks.len() > 1) {
+        let several = blocks.len() > 1
+            || blocks.first().is_some_and(|&block| {
+                Self::several(self.plan, block, item.domain.flatten().is_some())
+            });
+        let group = match (item.domain, several) {
             (Some(domain), true) => self.regroup(item, rows).and_then(|entity| {
                 let fused = self
                     .plan
@@ -731,7 +763,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             _ => None,
         };
         match group {
-            Some((fused, entity)) => self.fused(&fused, entity, rows),
+            Some((fused, entity)) => self.fused(&fused, &blocks, entity, rows),
             None => {
                 for span in &item.units {
                     for event in &events[span.start..span.start + span.len] {
@@ -756,13 +788,21 @@ impl<'s, 'a> Pass<'s, 'a> {
     fn retry(&mut self, events: &[Event], units: &[Span], mut rows: Vec<usize>) {
         for span in units {
             for event in &events[span.start..span.start + span.len] {
-                rows.retain(|&row| !self.fallback.fallen(row));
+                rows.retain(|row| !self.fallback.fallen(*row));
                 if rows.is_empty() {
                     return;
                 }
                 self.event(*event, &rows);
             }
         }
+    }
+
+    fn several(plan: &PolicyPlan, block: usize, member: bool) -> bool {
+        let native = match member {
+            true => Pass::native(plan, block),
+            false => plan.flat(block).native(),
+        };
+        matches!(native, Some(Native::Assertion { conditions, .. }) if conditions.len() > 1)
     }
 
     fn regroup(&self, item: &Item, rows: &[usize]) -> Option<Option<usize>> {
@@ -777,8 +817,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         entity
     }
 
-    fn schedule(&self, events: &[Event], rows: &[usize]) -> Vec<Item> {
-        let mut items: Vec<Item> = Vec::new();
+    fn schedule(&self, events: &[Event], rows: &[usize], items: &mut smallvec::SmallVec<[Item; 2]>) {
         let mut at = 0;
         while at < events.len() {
             let (block, len) = match events[at..] {
@@ -792,7 +831,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             };
             let merged = unit.as_ref().is_some_and(|unit| {
                 self.merge(
-                    &mut items,
+                    items,
                     Span {
                         block,
                         start: at,
@@ -803,19 +842,20 @@ impl<'s, 'a> Pass<'s, 'a> {
             });
             if !merged {
                 items.push(Item {
-                    units: vec![Span {
+                    units: smallvec::smallvec![Span {
                         block,
                         start: at,
                         len,
                     }],
                     gate: self.plan.gate(block),
                     domain: unit.as_ref().map(|unit| unit.entity),
-                    written: unit.map(|unit| unit.writes).unwrap_or_default(),
+                    written: unit
+                        .map(|unit| unit.writes.into_iter().collect())
+                        .unwrap_or_default(),
                 });
             }
             at += len;
         }
-        items
     }
 
     fn merge(&self, items: &mut [Item], entry: Span, unit: &Unit) -> bool {
@@ -907,12 +947,14 @@ impl<'s, 'a> Pass<'s, 'a> {
                     Some(readable) => readable,
                     None => return Err("table not typable"),
                 };
-                let writes: Vec<(Arc<str>, bool)> = table
+                let writes: smallvec::SmallVec<[(Arc<str>, bool); 2]> = table
                     .picked()
                     .iter()
                     .map(|o| (o.field.clone(), readable))
                     .collect();
-                (entity, table.programs(), writes)
+                let mut programs = smallvec::SmallVec::<[&LaneProgram; 4]>::new();
+                table.programs_into(&mut programs);
+                (entity, programs, writes)
             }
             (Some(_), _) => return Err("table plan on other block"),
             (None, _) => {
@@ -931,17 +973,21 @@ impl<'s, 'a> Pass<'s, 'a> {
                     None => plan.flat(block).native().ok_or("block not native")?,
                 };
                 match (native, len) {
-                    (Native::Expression { key, program }, 1) => {
-                        (entity, vec![program.as_ref()], vec![(key.clone(), true)])
-                    }
-                    (Native::Match { ir, .. }, 2) if self.quiet(block) => {
-                        (entity, Pass::programs(native), vec![(ir.key.clone(), true)])
-                    }
+                    (Native::Expression { key, program }, 1) => (
+                        entity,
+                        smallvec::smallvec![program.as_ref()],
+                        smallvec::smallvec![(key.clone(), true)],
+                    ),
+                    (Native::Match { ir, .. }, 2) if self.quiet(block) => (
+                        entity,
+                        Pass::programs(native).into(),
+                        smallvec::smallvec![(ir.key.clone(), true)],
+                    ),
                     (Native::Match { .. }, 2) => return Err("match arm values read fields"),
                     (Native::Assertion { ir, conditions }, 1) => (
                         entity,
                         conditions.iter().collect(),
-                        vec![(ir.output.clone(), false)],
+                        smallvec::smallvec![(ir.output.clone(), false)],
                     ),
                     _ => return Err("split select and commit"),
                 }
@@ -980,17 +1026,25 @@ impl<'s, 'a> Pass<'s, 'a> {
             })
     }
 
-    fn fused(&mut self, fused: &Fused<Sink>, entity: Option<usize>, rows: &[usize]) {
+    fn fused(
+        &mut self,
+        fused: &Fused<Sink>,
+        blocks: &[usize],
+        entity: Option<usize>,
+        rows: &[usize],
+    ) {
         match entity {
             None => {
                 let (leaves, failed) = self.run_outs(&fused.program, rows);
-                self.fail(rows, &failed);
+                let pending = self.staged(blocks, rows);
                 self.sink(&fused.sinks, leaves, None, rows);
+                self.diagnosed(pending);
+                self.fail(rows, &failed);
             }
             Some(at) => {
                 let (kids, parents) = self.kids(at, rows);
                 let (leaves, failed) = self.member_outs(at, &fused.program, &kids, &parents);
-                self.member_fail(&parents, &failed);
+                self.member_raise(blocks, &parents, &failed);
                 self.sink(&fused.sinks, leaves, Some((at, &kids)), rows);
             }
         }
@@ -999,7 +1053,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn sink(
         &mut self,
         sinks: &[Sink],
-        leaves: Vec<Leaf<'a>>,
+        leaves: impl IntoIterator<Item = Leaf<'a>>,
         member: Option<(usize, &Rc<[usize]>)>,
         rows: &[usize],
     ) {

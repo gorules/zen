@@ -258,9 +258,13 @@ impl Variable {
     }
 
     pub fn dot_insert(&self, key: &str, variable: Variable) -> Option<Variable> {
-        let mut parts = key.split('.');
-        let last_part = parts.next_back()?;
-        let head = parts.try_fold(self.shallow_clone(), |var, part| match var {
+        let Some((parts, last_part)) = key.rsplit_once('.') else {
+            let Variable::Object(object) = self else {
+                return None;
+            };
+            return object.borrow_mut().insert_str(key, variable);
+        };
+        let head = parts.split('.').try_fold(self.shallow_clone(), |var, part| match var {
             Variable::Object(obj) => {
                 let mut obj_ref = obj.borrow_mut();
                 if let Some(existing) = obj_ref.get_str(part) {

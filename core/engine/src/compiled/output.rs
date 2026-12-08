@@ -208,6 +208,9 @@ impl<'a> OutputColumn<'a> {
     }
 
     pub(crate) fn present(&self, row: usize) -> bool {
+        if self.0.len() == 1 && self.1.get().is_none() {
+            return self.0.present_at(row);
+        }
         self.1
             .get_or_init(|| self.0.presence(self.0.len()))
             .as_ref()
@@ -237,11 +240,54 @@ impl<'a> OutputColumn<'a> {
         None
     }
 
+    fn parent(root: &Variable, head: &str) -> Option<Variable> {
+        head.split('.')
+            .try_fold(root.shallow_clone(), |var, part| match var {
+                Variable::Object(object) => {
+                    let mut object = object.borrow_mut();
+                    if let Some(existing) = object.get_str(part) {
+                        return Some(existing.shallow_clone());
+                    }
+                    let fresh = Variable::empty_object();
+                    object.insert_str(part, fresh.shallow_clone());
+                    Some(fresh)
+                }
+                _ => None,
+            })
+            .filter(|at| matches!(at, Variable::Object(_)))
+    }
+
     pub(crate) fn row(columns: &[(Arc<str>, OutputColumn)], row: usize) -> Variable {
+        if let [(path, column)] = columns {
+            if path.is_empty() {
+                if column.kept(path) && !column.present(row) {
+                    return Variable::empty_object();
+                }
+                return match column.get(row) {
+                    Variable::Null => Variable::empty_object(),
+                    value => value,
+                };
+            }
+        }
         if columns.len() <= Self::WIDE {
             let object = Variable::empty_object();
+            let mut parent: Option<(&str, Variable)> = None;
             return Self::each(columns, row, |path, value| {
-                object.dot_insert(path, value);
+                let Some((head, last)) = path.rsplit_once('.') else {
+                    parent = None;
+                    object.dot_insert(path, value);
+                    return;
+                };
+                if let Some((seen, Variable::Object(at))) = &parent {
+                    if *seen == head {
+                        at.borrow_mut().insert_str(last, value);
+                        return;
+                    }
+                }
+                parent = Self::parent(&object, head).map(|at| (head, at));
+                if let Some((_, Variable::Object(at))) = &parent {
+                    at.borrow_mut().insert_str(last, value);
+                }
             })
             .unwrap_or(object);
         }

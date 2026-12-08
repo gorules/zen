@@ -1017,7 +1017,7 @@ impl LaneRunner {
         columns: &Columns,
         bound: &[Binding],
         subset: Option<&[usize]>,
-    ) -> Option<Vec<(usize, kernel::Values)>> {
+    ) -> Option<smallvec::SmallVec<[(usize, kernel::Values); 2]>> {
         let total = subset.map_or(scopes.len(), <[usize]>::len);
         (0..total)
             .map(|at| {
@@ -1183,9 +1183,9 @@ impl LaneRunner {
     ) {
         let p = &program.program;
         let total = subset.map_or(scopes.len(), <[usize]>::len);
-        let regs: Vec<Reg> = match p.outputs.is_empty() {
-            true => vec![p.out],
-            false => p.outputs.clone(),
+        let regs: smallvec::SmallVec<[Reg; 4]> = match p.outputs.is_empty() {
+            true => smallvec::smallvec![p.out],
+            false => p.outputs.iter().copied().collect(),
         };
         let listed = p.layout.is_some() || regs.iter().any(|r| p.kinds[*r as usize] == Kind::List);
         if let (true, false, Some(kernel)) = (total <= Self::SMALL, listed, program.kernel()) {

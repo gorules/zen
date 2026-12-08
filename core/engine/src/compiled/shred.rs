@@ -63,6 +63,30 @@ pub(crate) struct Shelved {
     fields: Vec<(Arc<str>, Leaf<'static>)>,
 }
 
+type Fields = Vec<(Arc<str>, Leaf<'static>)>;
+
+thread_local! {
+    static SPARE: std::cell::RefCell<(Fields, String)> =
+        const { std::cell::RefCell::new((Vec::new(), String::new())) };
+}
+
+impl Drop for Shelved {
+    fn drop(&mut self) {
+        let mut fields = std::mem::take(&mut self.fields);
+        if fields.capacity() > Shredder::ROW_SPARE {
+            return;
+        }
+        fields.clear();
+        let _ = SPARE.try_with(|spare| {
+            if let Ok(mut spare) = spare.try_borrow_mut() {
+                if spare.0.capacity() < fields.capacity() {
+                    spare.0 = fields;
+                }
+            }
+        });
+    }
+}
+
 pub(crate) enum Shaped {
     Kept(Shelved),
     Split(Vec<(Vec<usize>, Shelved)>),
@@ -76,8 +100,15 @@ impl Shelved {
         }
     }
 
+    pub(crate) fn field(&self, at: usize) -> Option<&(Arc<str>, Leaf<'static>)> {
+        self.fields.get(at)
+    }
+
     pub(crate) fn columns(&self) -> zen_expression::lane::Columns<'_> {
-        let mut columns = zen_expression::lane::Columns::new(self.rows);
+        let mut columns = zen_expression::lane::Columns {
+            rows: self.rows,
+            columns: Vec::with_capacity(self.fields.len()),
+        };
         for (path, leaf) in &self.fields {
             columns = columns.column(path, leaf.column());
         }
@@ -313,6 +344,59 @@ impl Shredder {
     }
 
     pub(crate) fn single(input: &Variable, seen: &[Arc<str>]) -> (Shelved, Vec<Arc<str>>) {
+        Self::one(input, seen, true)
+    }
+
+    pub(crate) fn row(input: &Variable) -> Shelved {
+        let mut present: Option<Rc<[u64]>> = None;
+        let (mut fields, mut path) = SPARE
+            .try_with(|spare| {
+                spare
+                    .try_borrow_mut()
+                    .map(|mut spare| (std::mem::take(&mut spare.0), std::mem::take(&mut spare.1)))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if fields.capacity() == 0 {
+            fields.reserve(Self::ROW_FIELDS);
+        }
+        path.clear();
+        if path.capacity() == 0 {
+            path.reserve(Self::ROW_PATH);
+        }
+        Self::flat(
+            input,
+            &mut path,
+            true,
+            &mut |path: &str, value: Variable| {
+                fields.push((Arc::from(path), Self::lone(value, &mut present)));
+            },
+        );
+        let _ = SPARE.try_with(|spare| {
+            if let Ok(mut spare) = spare.try_borrow_mut() {
+                if path.capacity() <= Self::ROW_SPARE * 8 {
+                    spare.1 = path;
+                }
+            }
+        });
+        Shelved { rows: 1, fields }
+    }
+
+    const ROW_FIELDS: usize = 16;
+    const ROW_PATH: usize = 64;
+    const ROW_SPARE: usize = 256;
+
+    fn lone(value: Variable, present: &mut Option<Rc<[u64]>>) -> Leaf<'static> {
+        match Self::vacant(&value) {
+            true => Leaf::masked(
+                Leaf::Any(Rc::from([value])),
+                present.get_or_insert_with(|| Rc::from([1u64])),
+            ),
+            false => Leaf::Any(Rc::from([value])),
+        }
+    }
+
+    fn one(input: &Variable, seen: &[Arc<str>], learn: bool) -> (Shelved, Vec<Arc<str>>) {
         let mut found: Vec<Option<Variable>> = vec![None; seen.len()];
         let mut added: Vec<(Arc<str>, Variable)> = Vec::new();
         let mut index: Option<ahash::HashMap<&str, usize>> = None;
@@ -344,13 +428,9 @@ impl Shredder {
                 }
             },
         );
-        let present: Rc<[u64]> = Rc::from([1u64]);
-        let absent: Rc<[u64]> = Rc::from([0u64]);
+        let mut present: Option<Rc<[u64]>> = None;
         let clashes = |known: &str| added.iter().any(|(path, _)| Self::overlap(known, path));
-        let leaf = |value: Variable| match Self::vacant(&value) {
-            true => Leaf::masked(Leaf::Any(Rc::from([value])), &present),
-            false => Leaf::Any(Rc::from([value])),
-        };
+        let mut leaf = |value: Variable| Self::lone(value, &mut present);
         let mut fields = Vec::with_capacity(seen.len() + added.len());
         let mut vacant: Option<Leaf<'static>> = None;
         for (known, value) in seen.iter().zip(found) {
@@ -359,15 +439,15 @@ impl Shredder {
                 None if !added.is_empty() && clashes(known) => continue,
                 None => vacant
                     .get_or_insert_with(|| {
-                        Leaf::masked(Leaf::Any(Rc::from([Variable::Null])), &absent)
+                        Leaf::masked(Leaf::Any(Rc::from([Variable::Null])), &Rc::from([0u64]))
                     })
                     .clone(),
             };
             fields.push((known.clone(), leaf));
         }
-        let mut fresh = Vec::with_capacity(added.len());
+        let mut fresh = Vec::with_capacity(if learn { added.len() } else { 0 });
         for (path, value) in added {
-            if !path.is_empty() && !seen.iter().any(|known| Self::overlap(known, &path)) {
+            if learn && !path.is_empty() && !seen.iter().any(|known| Self::overlap(known, &path)) {
                 fresh.push(path.clone());
             }
             fields.push((path, leaf(value)));
@@ -1646,6 +1726,56 @@ impl ListBuilder {
 }
 
 impl Shred {
+    pub fn plain(column: &Column) -> Option<Shred> {
+        let (Values::Any([Variable::Array(items)]), true) = (column.values, column.valid(0)) else {
+            return None;
+        };
+        let items = items.borrow();
+        let len = items.len();
+        let mut names: Vec<Arc<str>> = Vec::new();
+        let mut cells: Vec<(Vec<Variable>, Vec<u64>)> = Vec::new();
+        for (at, item) in items.iter().enumerate() {
+            let Variable::Object(map) = item else {
+                return None;
+            };
+            let map = map.borrow();
+            let (shape, values) = map.slots()?;
+            for (key, value) in shape.keys().iter().zip(values) {
+                let key: &str = key;
+                if key.is_empty() || key.contains('.') {
+                    return None;
+                }
+                let field = match names.iter().position(|name| name.as_ref() == key) {
+                    Some(field) => field,
+                    None => {
+                        names.push(Arc::from(key));
+                        cells.push((vec![Variable::Null; len], vec![0u64; len.div_ceil(64)]));
+                        names.len() - 1
+                    }
+                };
+                cells[field].0[at] = value.clone();
+                Bits::set(&mut cells[field].1, at, true);
+            }
+        }
+        let fields = names
+            .into_iter()
+            .zip(cells)
+            .map(|(name, (values, present))| {
+                let valid = (!Bits::full(&present, 0, len)).then_some(present);
+                (name, Array::parts(Store::Any(values), valid, len))
+            })
+            .collect();
+        Some(Shred {
+            frame: Frame {
+                offsets: Rc::from([0, i32::try_from(len).ok()?]),
+                validity: None,
+                children: len,
+            },
+            fields,
+            hosted: Rc::from([]),
+        })
+    }
+
     pub fn of(column: &Column, rows: usize) -> Option<Shred> {
         let capacity = match column.values {
             Values::Any(values) => {
@@ -2503,6 +2633,54 @@ mod tests {
             assert_eq!(render(Shred::of(&column, count)), expected, "round {round}");
         }
         assert!(uniform > 1000 && coded > 1000, "{uniform} {coded}");
+    }
+
+    fn values(shred: Option<Shred>) -> String {
+        let Some(shred) = shred else {
+            return "none".to_string();
+        };
+        let fields: Vec<String> = shred
+            .fields
+            .into_iter()
+            .map(|(name, array)| {
+                let len = array.len();
+                let valid: Vec<bool> = (0..len).map(|at| array.valid(at)).collect();
+                let leaf = Leaf::typed(array);
+                let cells: Vec<String> = (0..len)
+                    .map(|at| match valid[at] {
+                        true => format!("{:?}", leaf.get(at)),
+                        false => "-".to_string(),
+                    })
+                    .collect();
+                format!("{name}={cells:?}")
+            })
+            .collect();
+        format!(
+            "{:?} {:?} {} {:?} {fields:?}",
+            shred.frame.offsets, shred.frame.validity, shred.frame.children, shred.hosted
+        )
+    }
+
+    #[test]
+    fn plain_lists_hold_the_shredded_values() {
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        let mut plain = 0;
+        for round in 0..3000u64 {
+            let rows = random.rows(round % 3);
+            for row in rows.iter().take(4) {
+                let one = std::slice::from_ref(row);
+                let column = Column::new(Values::Any(one));
+                if let Some(shred) = Shred::plain(&column) {
+                    plain += 1;
+                    assert_eq!(
+                        values(Some(shred)),
+                        values(Shred::of(&column, 1)),
+                        "round {round}"
+                    );
+                }
+            }
+        }
+        assert!(plain > 3000, "{plain}");
     }
 
     fn paths(shelved: &Shelved) -> Vec<&str> {

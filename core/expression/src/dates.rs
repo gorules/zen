@@ -17,6 +17,22 @@ impl DateValue {
         VmDate::parses(text)
     }
 
+    pub fn plain_in(text: &str, tz: crate::context::Timezone) -> Option<Option<Variable>> {
+        VmDate::plain_in(text, tz).map(|date| date.map(|date| Variable::Dynamic(Rc::new(date))))
+    }
+
+    pub fn plain_valid(text: &str) -> Option<bool> {
+        VmDate::plain_parses(text)
+    }
+
+    pub fn read_in(text: &str, tz: crate::context::Timezone) -> Option<Variable> {
+        Self::plain_in(text, tz).unwrap_or_else(|| Self::from_text_in(text, tz))
+    }
+
+    pub fn valid(text: &str) -> bool {
+        Self::plain_valid(text).unwrap_or_else(|| Self::is_text(text))
+    }
+
     pub fn reads(text: &str) -> bool {
         crate::lane::date::Date::remembered(text, crate::context::system_timezone()).is_valid()
     }

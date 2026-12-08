@@ -45,7 +45,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             .as_ref()
     }
 
-    pub(super) fn gated(&self, gate: usize, rows: &[usize]) -> Option<Vec<usize>> {
+    pub(super) fn gated(&self, gate: usize, rows: &[usize]) -> Option<super::Live> {
         let held = self.presence(gate)?;
         Some(rows.iter().copied().filter(|&row| held[row]).collect())
     }

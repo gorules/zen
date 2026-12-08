@@ -10,6 +10,9 @@ use zen_expression::Variable;
 impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn host(&mut self, row: usize) -> Option<&mut Host<'s>> {
         self.state.ensure();
+        if self.synced.len() < self.sheet.rows {
+            self.synced.resize(self.sheet.rows, 0);
+        }
         if self.state.hosts[row].is_none() {
             let prepared = self.stores[row].get().is_some();
             let store = self.stores[row].get_or_init(|| {
@@ -102,7 +105,11 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
         let mut done: Vec<usize> = Vec::with_capacity(positions.len());
         for &row in positions {
-            match self.state.failures[row].take().is_some() {
+            let failed = match self.ordered {
+                true => !self.state.failures.is_none(row),
+                false => self.state.failures.take(row).is_some(),
+            };
+            match failed {
                 true => {
                     Pass::dropped("delegate failed", 1);
                     self.fall(row)
@@ -123,6 +130,9 @@ impl<'s, 'a> Pass<'s, 'a> {
                 }
             }
             self.sheet.hosted(path, values, present);
+        }
+        if self.synced.len() < self.sheet.rows {
+            self.synced.resize(self.sheet.rows, 0);
         }
         for &row in &done {
             self.synced[row] = self.sheet.entries.len();

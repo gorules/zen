@@ -131,6 +131,13 @@ impl<'a> Leaf<'a> {
         Leaf::Typed(Rc::new(array))
     }
 
+    pub fn output(out: &mut zen_expression::lane::Output) -> Leaf<'a> {
+        match Array::single(out) {
+            Some(value) => Leaf::Any(Rc::from([value])),
+            None => Leaf::typed(Array::from_output(out)),
+        }
+    }
+
     pub fn masked(inner: Leaf<'a>, mask: &Rc<[u64]>) -> Leaf<'a> {
         let rows = inner.len();
         let trimmed = mask
@@ -878,6 +885,32 @@ impl<'a> Leaf<'a> {
                 .map(|_| Bits::present(input.column.resolved().validity, rows)),
             Leaf::Records(records) => Some(Bits::window(records.validity(), 0, rows)),
             Leaf::Any(_) | Leaf::Typed(_) | Leaf::Templated(_) => None,
+        }
+    }
+
+    pub fn present_at(&self, row: usize) -> bool {
+        match self {
+            Leaf::Masked(masked) => Bits::get(&masked.mask, row) && masked.inner.present_at(row),
+            Leaf::Scattered(scattered) => scattered
+                .positions
+                .iter()
+                .enumerate()
+                .any(|(at, &target)| target == row && scattered.inner.present_at(at)),
+            Leaf::Picked(picked) => picked
+                .positions
+                .get(row)
+                .is_none_or(|&at| picked.source.present_at(at)),
+            Leaf::Stitched(_) => self
+                .presence(self.len())
+                .is_none_or(|bits| Bits::get(&bits, row)),
+            Leaf::Dated(dated) => dated.raw().present_at(row),
+            Leaf::Input(input) => match input.column.resolved().validity {
+                None => true,
+                Some((_, usize::MAX)) => true,
+                Some((bits, offset)) => Bits::get(bits, offset + row),
+            },
+            Leaf::Records(records) => Bits::get(records.validity(), row),
+            Leaf::Any(_) | Leaf::Typed(_) | Leaf::Templated(_) => true,
         }
     }
 

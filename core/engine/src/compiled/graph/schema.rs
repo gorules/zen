@@ -294,7 +294,7 @@ impl Check {
     }
 
     fn dated(dated: bool, text: &str) -> bool {
-        !dated || zen_expression::DateValue::is_text(text)
+        !dated || zen_expression::DateValue::valid(text)
     }
 
     fn counted(min: Option<usize>, max: Option<usize>, count: usize) -> bool {

@@ -195,6 +195,8 @@ pub(crate) struct PolicyPlan {
     special: std::sync::RwLock<Specialized<(usize, u64), Arc<LaneProgram>>>,
     safe: std::sync::OnceLock<Vec<Iteration>>,
     quiet: std::sync::OnceLock<Vec<bool>>,
+    owners: std::sync::OnceLock<Vec<Option<Arc<str>>>>,
+    referable: std::sync::OnceLock<bool>,
     fusions: columnar::Fusions,
     programs: Arc<Programs>,
     rooted: Vec<Option<rooted::Rooted>>,
@@ -206,7 +208,56 @@ struct Rows<'a> {
     context: EvaluationContext,
     hosts: Vec<Option<Host<'a>>>,
     picks: Vec<Vec<(usize, Picked)>>,
-    failures: Vec<Option<EvaluationError>>,
+    failures: Failures,
+}
+
+pub(crate) struct Failures {
+    rows: usize,
+    slots: Vec<Option<EvaluationError>>,
+}
+
+impl Failures {
+    pub(crate) fn new(rows: usize) -> Self {
+        Self {
+            rows,
+            slots: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn is_none(&self, row: usize) -> bool {
+        self.slots.get(row).is_none_or(Option::is_none)
+    }
+
+    pub(crate) fn set(&mut self, row: usize, error: EvaluationError) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(self.rows, || None);
+        }
+        self.slots[row] = Some(error);
+    }
+
+    pub(crate) fn take(&mut self, row: usize) -> Option<EvaluationError> {
+        self.slots.get_mut(row)?.take()
+    }
+
+    pub(crate) fn all(&self) -> bool {
+        self.slots.len() == self.rows && self.slots.iter().all(Option::is_some)
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Option<EvaluationError>> {
+        self.slots
+    }
+
+    fn into_rows(self) -> impl Iterator<Item = Option<EvaluationError>> {
+        let rows = self.rows;
+        self.slots
+            .into_iter()
+            .chain(std::iter::repeat_with(|| None))
+            .take(rows)
+    }
 }
 
 impl Rows<'_> {
@@ -221,7 +272,7 @@ impl Rows<'_> {
     }
 
     fn alive(&self, rows: &mut Vec<usize>) {
-        rows.retain(|&row| self.failures[row].is_none());
+        rows.retain(|&row| self.failures.is_none(row));
     }
 
     fn take(&mut self, row: usize, block: usize) -> Option<Picked> {
@@ -299,6 +350,8 @@ impl PolicyPlan {
             special: std::sync::RwLock::new(Specialized::new(Self::SPECIAL)),
             safe: std::sync::OnceLock::new(),
             quiet: std::sync::OnceLock::new(),
+            owners: std::sync::OnceLock::new(),
+            referable: std::sync::OnceLock::new(),
             fusions: columnar::Fusions::default(),
             programs: artifact.programs(),
         }
@@ -399,7 +452,7 @@ impl PolicyPlan {
     ) -> Vec<Result<EvaluationResult, EvaluationError>> {
         let start = Instant::now();
         let count = requests.len();
-        let mut failures: Vec<Option<EvaluationError>> = (0..count).map(|_| None).collect();
+        let mut failures = Failures::new(count);
         let stores: Vec<Option<Variable>> = requests
             .iter()
             .enumerate()
@@ -407,7 +460,7 @@ impl PolicyPlan {
                 |(row, request)| match artifact.prepare(request, context.timezone(), true) {
                     Ok((store, _)) => Some(store),
                     Err(error) => {
-                        failures[row] = Some(error);
+                        failures.set(row, error);
                         None
                     }
                 },
@@ -479,7 +532,7 @@ impl PolicyPlan {
         let duration = start.elapsed();
         let Rows { failures, .. } = state;
         failures
-            .into_iter()
+            .into_rows()
             .zip(stores)
             .map(|(failure, store)| match (failure, store) {
                 (Some(error), _) => Err(error),
@@ -520,7 +573,7 @@ impl PolicyPlan {
             };
             match host.select(owner, rule) {
                 Ok(picked) => state.picks[row].push((block, picked)),
-                Err(error) => state.failures[row] = Some(error),
+                Err(error) => state.failures.set(row, error),
             }
         }
     }
@@ -563,7 +616,7 @@ impl PolicyPlan {
                     .and_then(|picked| host.commit(owner, rule, picked)),
             };
             if let Err(error) = result {
-                state.failures[row] = Some(error);
+                state.failures.set(row, error);
             }
         }
     }
@@ -867,7 +920,7 @@ impl PolicyPlan {
                         if let Some(host) = state.hosts[row].as_mut() {
                             let committed = host.commit(owner, rule, Picked::Iterated(iterated));
                             if let Err(error) = committed {
-                                state.failures[row] = Some(error);
+                                state.failures.set(row, error);
                             }
                         }
                     }

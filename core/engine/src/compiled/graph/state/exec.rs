@@ -207,7 +207,6 @@ impl CompiledGraph {
             return (Data::plain(rows.clone(), Rc::from(Vec::new())), Vec::new());
         };
         {
-            let wide = rows.len() > 1;
             let rebase = match (&transform.input_field, &transform.base, transform.looped) {
                 (None, _, false) => Some(None),
                 (Some(_), Some(base), false) => Some(Some(base.as_ref())),
@@ -222,8 +221,8 @@ impl CompiledGraph {
                     ..
                 }
             );
-            match (rebase, &transform.output_path, wide) {
-                (Some(rebase), None, true) if !overlapping => {
+            match (rebase, &transform.output_path) {
+                (Some(rebase), None) if !overlapping => {
                     crate::compiled::census::Census::mark("layered");
                     Self::bound(lane, step, data, nodes, extra, rebase, |bound| {
                         Self::layered(
@@ -237,7 +236,7 @@ impl CompiledGraph {
                         )
                     })
                 }
-                (Some(rebase), Some(path), true) if keyed && expression && !overlapping => {
+                (Some(rebase), Some(path)) if keyed && expression && !overlapping => {
                     crate::compiled::census::Census::mark("layered-path");
                     Self::bound(lane, step, data, nodes, extra, rebase, |bound| {
                         Self::layered(
@@ -251,13 +250,13 @@ impl CompiledGraph {
                         )
                     })
                 }
-                (Some(None), Some(path), true) if keyed => {
+                (Some(None), Some(path)) if keyed => {
                     crate::compiled::census::Census::mark("placed");
                     Self::bound(lane, step, data, nodes, extra, None, |bound| {
                         Self::placed(runner, body, path, transform.pass_through, data, bound)
                     })
                 }
-                (None, Some(path), true)
+                (None, Some(path))
                     if transform.looped
                         && !step.nodes
                         && transform

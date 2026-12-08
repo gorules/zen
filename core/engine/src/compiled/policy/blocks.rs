@@ -1,8 +1,8 @@
 use crate::compiled::host::decision_table::index::TableIndex;
-use crate::policy::blocks::{AssertionIr, DecisionTableIr};
+use crate::policy::blocks::{AssertionIr, ConditionOperator, DecisionTableIr};
 use crate::workspace::types::ConditionTrace;
 use ahash::HashMap;
-use std::fmt::{Debug, Write};
+use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -35,29 +35,10 @@ pub(crate) enum Operator {
 }
 
 impl Operator {
-    pub(crate) fn of(operator: &impl Debug) -> Self {
-        struct Named {
-            text: &'static str,
-            at: usize,
-            same: bool,
-        }
-        impl Write for Named {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                let end = self.at + s.len();
-                self.same = self.same && self.text.get(self.at..end) == Some(s);
-                self.at = end;
-                Ok(())
-            }
-        }
-        let mut named = Named {
-            text: "And",
-            at: 0,
-            same: true,
-        };
-        let _ = write!(named, "{operator:?}");
-        match named.same && named.at == named.text.len() {
-            true => Operator::And,
-            false => Operator::Or,
+    pub(crate) fn of(operator: &ConditionOperator) -> Self {
+        match operator {
+            ConditionOperator::And => Operator::And,
+            ConditionOperator::Or => Operator::Or,
         }
     }
 

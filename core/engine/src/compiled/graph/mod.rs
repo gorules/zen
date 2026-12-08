@@ -26,7 +26,7 @@ use zen_expression::lane::LaneRunner;
 
 pub struct CompiledGraph {
     graph: StableDiDecisionGraph,
-    steps: Vec<Option<Step>>,
+    steps: Vec<Option<step::Slot>>,
     root: Arc<Segment>,
     dictionaries: bool,
     plan: OnceLock<plan::Plan>,
@@ -115,7 +115,7 @@ impl CompiledGraph {
 
     pub(crate) fn degraded(&self) -> Vec<(Arc<str>, Arc<str>)> {
         let mut out = Vec::new();
-        for step in self.steps.iter().flatten() {
+        for step in self.compiled_steps() {
             match &step.kind {
                 Kind::Host(Some(why)) => out.push((step.node.id.clone(), why.clone())),
                 Kind::Switch { conditions, .. } => out.extend(conditions.iter().filter_map(
@@ -130,6 +130,10 @@ impl CompiledGraph {
         out
     }
 
+    pub(crate) fn warm(&self) {
+        self.compiled_steps().for_each(drop);
+    }
+
     fn plan(&self) -> &plan::Plan {
         self.plan.get_or_init(|| plan::Plan::analyze(self))
     }
@@ -139,7 +143,7 @@ impl CompiledGraph {
             Arc::new(crate::compiled::trace::collect::Template::new(
                 self.steps
                     .iter()
-                    .map(|step| step.as_ref().map(|step| step.node.clone())),
+                    .map(|slot| slot.as_ref().map(|slot| slot.node.clone())),
             ))
         })
     }

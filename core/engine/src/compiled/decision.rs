@@ -264,7 +264,9 @@ impl CompiledDecision {
     }
 
     pub(crate) fn compile(&self) {
-        self.prepared();
+        if let Ok((compiled, _)) = Self::compiled(self.prepared()) {
+            compiled.warm();
+        }
     }
 
     pub(crate) fn plan_verdict(&self, columns: &Columns) -> Option<Result<(), String>> {

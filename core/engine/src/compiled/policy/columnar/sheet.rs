@@ -54,6 +54,15 @@ impl<'a> Entry<'a> {
 
 impl Units {
     pub(super) fn subset(&self, locals: &[usize]) -> Units {
+        if locals.len() == self.units.len()
+            && locals.iter().enumerate().all(|(at, &local)| at == local)
+        {
+            return Units {
+                member: self.member,
+                units: self.units.clone(),
+                owners: self.owners.clone(),
+            };
+        }
         Units {
             member: self.member,
             units: locals.iter().map(|&local| self.units[local]).collect(),
@@ -65,26 +74,34 @@ impl Units {
 pub(super) struct Sheet<'a> {
     pub(super) rows: usize,
     pub(super) entries: Vec<Entry<'a>>,
-    pub(super) inputs: Vec<Column<'a>>,
     pub(super) entities: Vec<Entity<'a>>,
     pub(super) refs: Vec<Arc<str>>,
     order: Vec<usize>,
 }
 
 impl<'a> Sheet<'a> {
-    pub(super) fn new(columns: &Columns<'a>) -> Option<Self> {
+    pub(super) fn new(
+        columns: &Columns<'a>,
+        writes: usize,
+        shelved: Option<&crate::compiled::shred::Shelved>,
+    ) -> Option<Self> {
         let rows = columns.rows;
-        let mut entries = Vec::with_capacity(columns.columns.len());
-        let mut inputs = Vec::with_capacity(columns.columns.len());
-        for (path, column) in &columns.columns {
-            inputs.push(*column);
+        let spare = writes.min(Self::SPARE) + 2;
+        let mut entries = Vec::with_capacity(columns.columns.len() + spare);
+        for (at, (path, column)) in columns.columns.iter().enumerate() {
             if path.is_empty() || path.contains('[') {
                 return None;
             }
             let present = Bits::validity(column.validity, rows).map(Rc::from);
+            let kept = shelved
+                .and_then(|shelved| shelved.field(at))
+                .filter(|(name, _)| name.as_ref() == *path);
             entries.push(Entry {
-                path: Arc::from(*path),
-                leaf: Normalizer::lean(*column, rows),
+                path: kept.map_or_else(|| Arc::from(*path), |(name, _)| name.clone()),
+                leaf: match kept {
+                    Some((_, Leaf::Any(values))) => Leaf::Any(values.clone()),
+                    _ => Normalizer::lean(*column, rows),
+                },
                 present,
                 input: true,
                 dead: false,
@@ -92,13 +109,14 @@ impl<'a> Sheet<'a> {
         }
         Some(Self {
             rows,
-            order: (0..entries.len()).collect(),
+            order: Vec::new(),
             entries,
-            inputs,
             entities: Vec::new(),
             refs: Vec::new(),
         })
     }
+
+    const SPARE: usize = 32;
 
     pub(super) fn layout(columns: &Columns) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -154,7 +172,7 @@ impl<'a> Sheet<'a> {
         for entity in self.entities.iter_mut() {
             let children = entity.frame.children;
             for field in entity.fields.iter_mut().filter(|field| field.input) {
-                if let Some(at) = schema.dates_at(&format!("{}.{}", entity.path, field.name)) {
+                if let Some(at) = schema.dates_within(&entity.path, &field.name) {
                     field.leaf =
                         Dated::leaf(field.leaf.clone(), children, schema.dating(at, &texts));
                 }
@@ -190,11 +208,13 @@ impl<'a> Sheet<'a> {
     }
 
     pub(super) fn related(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-        match (a == b, DotPath::under(a, b), DotPath::under(b, a)) {
-            (true, _, _) => Some(std::cmp::Ordering::Equal),
-            (_, true, _) => Some(std::cmp::Ordering::Greater),
-            (_, _, true) => Some(std::cmp::Ordering::Less),
-            _ => None,
+        use std::cmp::Ordering;
+        match a.len().cmp(&b.len()) {
+            Ordering::Equal => {
+                (a.as_bytes().last() == b.as_bytes().last() && a == b).then_some(Ordering::Equal)
+            }
+            Ordering::Greater => DotPath::under(a, b).then_some(Ordering::Greater),
+            Ordering::Less => DotPath::under(b, a).then_some(Ordering::Less),
         }
     }
 
@@ -389,6 +409,10 @@ impl<'a> Sheet<'a> {
         self.hosted(path, values, present);
     }
 
+    pub(super) fn rooted(values: Vec<Variable>) -> Vec<(Arc<str>, OutputColumn<'a>)> {
+        vec![(Arc::from(""), OutputColumn::exact(Leaf::Any(values.into())))]
+    }
+
     pub(super) fn object(&self, row: usize) -> Variable {
         self.built(row, true)
     }
@@ -400,7 +424,7 @@ impl<'a> Sheet<'a> {
     fn built(&self, row: usize, owned: bool) -> Variable {
         let object = Variable::empty_object();
         let mut shared: Vec<&str> = Vec::new();
-        for &index in &self.order {
+        for index in self.ordered() {
             let entry = &self.entries[index];
             if entry.dead {
                 continue;
@@ -508,10 +532,28 @@ impl<'a> Sheet<'a> {
     fn push(&mut self, entry: Entry<'a>, replaces: Option<usize>) {
         let index = self.entries.len();
         self.entries.push(entry);
-        match replaces.and_then(|at| self.order.iter().position(|&slot| slot == at)) {
-            Some(slot) => self.order[slot] = index,
+        let slot = replaces.and_then(|at| match self.order.is_empty() {
+            true => (at < index).then_some(at),
+            false => self.order.iter().position(|&slot| slot == at),
+        });
+        match slot {
+            Some(slot) => {
+                if self.order.is_empty() {
+                    self.order.extend(0..index);
+                }
+                self.order[slot] = index;
+            }
+            None if self.order.is_empty() => {}
             None => self.order.push(index),
         }
+    }
+
+    fn ordered(&self) -> impl Iterator<Item = usize> + '_ {
+        let identity = match self.order.is_empty() {
+            true => self.entries.len(),
+            false => 0,
+        };
+        (0..identity).chain(self.order.iter().copied())
     }
 
     pub(super) fn hosted(&mut self, path: Arc<str>, values: Vec<Variable>, present: Vec<u64>) {
@@ -532,45 +574,48 @@ impl<'a> Sheet<'a> {
         );
     }
 
-    pub(super) fn output(&self, finished: &[usize]) -> Vec<(Arc<str>, OutputColumn<'a>)> {
-        let nested = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| !a.dead)
-            .any(|(i, a)| {
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| !b.dead)
-                    .any(|(j, b)| {
-                        i != j
-                            && matches!(
-                                Self::related(&a.path, &b.path),
-                                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-                            )
-                    })
-            });
-        match nested {
-            false => self
-                .order
+    pub(super) fn output(
+        &self,
+        finished: &[usize],
+        rooted: bool,
+    ) -> Vec<(Arc<str>, OutputColumn<'a>)> {
+        let mut paths: smallvec::SmallVec<[&str; 32]> = smallvec::SmallVec::new();
+        paths.extend(
+            self.entries
                 .iter()
-                .map(|&index| (index, &self.entries[index]))
-                .filter(|(_, entry)| !entry.dead)
-                .map(|(index, entry)| {
-                    if let Some(entity) = self.active(index) {
-                        return (
-                            entry.path.clone(),
-                            OutputColumn::exact(entity.records(self.rows)),
-                        );
-                    }
-                    let leaf = match &entry.present {
-                        Some(present) => Leaf::masked(entry.leaf.clone(), present),
-                        None => entry.leaf.clone(),
-                    };
-                    (entry.path.clone(), OutputColumn::exact(leaf))
-                })
-                .collect(),
+                .filter(|entry| !entry.dead)
+                .map(|entry| entry.path.as_ref()),
+        );
+        paths.sort_unstable();
+        let nested = paths.iter().enumerate().any(|(at, path)| {
+            paths[at + 1..]
+                .iter()
+                .take_while(|other| other.starts_with(path))
+                .any(|other| other.len() == path.len() || other.as_bytes()[path.len()] == b'.')
+        });
+        match nested {
+            false => {
+                let mut columns = Vec::with_capacity(paths.len());
+                columns.extend(
+                    self.ordered()
+                        .map(|index| (index, &self.entries[index]))
+                        .filter(|(_, entry)| !entry.dead)
+                        .map(|(index, entry)| {
+                            if let Some(entity) = self.active(index) {
+                                return (
+                                    entry.path.clone(),
+                                    OutputColumn::exact(entity.records(self.rows)),
+                                );
+                            }
+                            let leaf = match &entry.present {
+                                Some(present) => Leaf::masked(entry.leaf.clone(), present),
+                                None => entry.leaf.clone(),
+                            };
+                            (entry.path.clone(), OutputColumn::exact(leaf))
+                        }),
+                );
+                columns
+            }
             true => {
                 if crate::compiled::census::Census::on() {
                     crate::compiled::census::Census::record(
@@ -578,6 +623,13 @@ impl<'a> Sheet<'a> {
                         finished.len(),
                         0,
                     );
+                }
+                if rooted {
+                    let mut values = vec![Variable::Null; self.rows];
+                    for &row in finished {
+                        values[row] = self.object(row);
+                    }
+                    return Self::rooted(values);
                 }
                 let mut shredder = Shredder::new(self.rows);
                 for &row in finished {

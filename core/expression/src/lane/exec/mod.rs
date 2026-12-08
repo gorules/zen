@@ -858,7 +858,7 @@ impl Executor {
                     let (x, y) = (f.take(*a, lane), f.take(*b, lane));
                     match Ops::compared(&x, &y, *c, ctx.context) {
                         Some(hit) => f.set(*dst, lane, Variable::Bool(hit)),
-                        None => f.fault(lane, Fault::Unsupported("Compare")),
+                        None => f.fault(lane, Ops::compare_fault(&x, &y)),
                     }
                 }
             }

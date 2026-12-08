@@ -7,10 +7,12 @@ use crate::compiled::bound::{Bound, Scopes};
 use crate::compiled::content::Content;
 use crate::compiled::graph::data::{Col, Data};
 use crate::compiled::graph::schedule::{End, Outcome, Replay, Segment};
+use crate::compiled::graph::step::Slot;
 use crate::compiled::graph::{data, CompiledGraph, Step};
 use crate::compiled::host::NodeHandlerExtensions;
 use crate::compiled::leaf::Leaf;
 use crate::compiled::trace::record::Probe;
+use crate::model::DecisionNodeKind;
 use petgraph::prelude::NodeIndex;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -61,7 +63,19 @@ impl CompiledGraph {
     }
 
     pub(in crate::compiled::graph) fn step_at(&self, nid: NodeIndex) -> Option<&Step> {
-        self.steps.get(nid.index())?.as_ref()
+        self.steps.get(nid.index())?.as_ref().map(Slot::step)
+    }
+
+    pub(in crate::compiled::graph) fn compiled_steps(&self) -> impl Iterator<Item = &Step> {
+        self.steps.iter().flatten().map(Slot::step)
+    }
+
+    pub(in crate::compiled::graph) fn input_step(&self) -> Option<&Step> {
+        self.steps
+            .iter()
+            .flatten()
+            .find(|slot| matches!(slot.node.kind, DecisionNodeKind::InputNode { .. }))
+            .map(Slot::step)
     }
 
     pub(in crate::compiled::graph) fn scope(input: &Variable, nodes: Option<&Variable>) -> Scope {

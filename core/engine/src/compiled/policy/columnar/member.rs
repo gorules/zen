@@ -1,4 +1,4 @@
-use super::{Bind, Pass, Sheet, Units};
+use super::{Bind, Failed, Leaves, Pass, Sheet, Units};
 use crate::compiled::bound::Outs;
 use crate::compiled::core::list::Kin;
 use crate::compiled::leaf::{Array, ColumnBuilder, Dict, Leaf, Literal};
@@ -6,11 +6,61 @@ use crate::compiled::policy::blocks::MatchSelection;
 use crate::compiled::policy::schedule::{Demand, Event};
 use crate::compiled::policy::site::Pick;
 use crate::compiled::policy::{Native, PolicyPlan};
+use crate::compiled::table::Table;
+use smallvec::SmallVec;
+use zen_expression::lane::Fault;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneProgram, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
+
+pub(super) enum Programs<'p> {
+    Native(SmallVec<[&'p LaneProgram; 4]>),
+    Table(&'p Table),
+}
+
+struct Every<F> {
+    test: F,
+    held: bool,
+}
+
+impl<'p, F: FnMut(&'p LaneProgram) -> bool> Extend<&'p LaneProgram> for Every<F> {
+    fn extend<I: IntoIterator<Item = &'p LaneProgram>>(&mut self, programs: I) {
+        for program in programs {
+            if !self.held {
+                return;
+            }
+            self.held = (self.test)(program);
+        }
+    }
+}
+
+impl<'p> Programs<'p> {
+    pub(super) fn all(&self, test: impl FnMut(&'p LaneProgram) -> bool) -> bool {
+        let mut every = Every { test, held: true };
+        match self {
+            Programs::Native(programs) => every.extend(programs.iter().copied()),
+            Programs::Table(table) => table.programs_into(&mut every),
+        }
+        every.held
+    }
+
+    pub(super) fn any(&self, mut test: impl FnMut(&'p LaneProgram) -> bool) -> bool {
+        !self.all(|program| !test(program))
+    }
+
+    pub(super) fn list(&self) -> SmallVec<[&'p LaneProgram; 4]> {
+        match self {
+            Programs::Native(programs) => programs.clone(),
+            Programs::Table(table) => {
+                let mut programs = SmallVec::new();
+                table.programs_into(&mut programs);
+                programs
+            }
+        }
+    }
+}
 
 pub(super) enum Member {
     Field(usize),
@@ -186,6 +236,15 @@ impl<'s, 'a> Pass<'s, 'a> {
             })
     }
 
+    fn fielded(&self, at: usize, key: &str) -> bool {
+        if key.is_empty() {
+            return true;
+        }
+        let entity = &self.sheet.entities[at];
+        DotPath::tail(key, &entity.name)
+            .is_some_and(|field| !field.is_empty() && !entity.overlaps(field))
+    }
+
     fn field_of(&self, at: usize, key: &Arc<str>) -> Option<Option<Arc<str>>> {
         if key.is_empty() {
             return Some(None);
@@ -203,7 +262,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn block(
         plan: &PolicyPlan,
         block: usize,
-    ) -> Option<(Vec<&LaneProgram>, Vec<&Arc<str>>)> {
+    ) -> Option<(Programs<'_>, SmallVec<[&Arc<str>; 2]>)> {
         match (Self::native(plan, block), &plan.flat(block).table) {
             (Some(native), _) => {
                 let key = match native {
@@ -211,19 +270,22 @@ impl<'s, 'a> Pass<'s, 'a> {
                     Native::Assertion { ir, .. } => &ir.output,
                     Native::Match { ir, .. } => &ir.key,
                 };
-                Some((Self::programs(native), vec![key]))
+                Some((
+                    Programs::Native(Self::programs(native)),
+                    smallvec::smallvec![key],
+                ))
             }
             (None, Some(table)) => Some((
-                table.programs(),
+                Programs::Table(table),
                 table.picked().iter().map(|o| &o.field).collect(),
             )),
             (None, None) => None,
         }
     }
 
-    pub(super) fn programs(native: &Native) -> Vec<&LaneProgram> {
+    pub(super) fn programs(native: &Native) -> SmallVec<[&LaneProgram; 4]> {
         match native {
-            Native::Expression { program, .. } => vec![program.as_ref()],
+            Native::Expression { program, .. } => smallvec::smallvec![program.as_ref()],
             Native::Assertion { conditions, .. } => conditions.iter().collect(),
             Native::Match {
                 conditions, values, ..
@@ -247,7 +309,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         let iterated =
             self.plan.flat(block).member.is_some() || self.plan.flat(block).table.is_some();
-        if !iterated || !keys.iter().all(|key| self.field_of(at, key).is_some()) {
+        if !iterated || !keys.iter().all(|key| self.fielded(at, key)) {
             return false;
         }
         let fits = |program: &LaneProgram, rows: &[usize]| self.fits(at, program, rows, &keys);
@@ -276,7 +338,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     None => values.iter().flatten().all(|program| fits(program, rows)),
                 }
             }
-            _ => programs.into_iter().all(|program| fits(program, rows)),
+            _ => programs.all(|program| fits(program, rows)),
         }
     }
 
@@ -325,10 +387,9 @@ impl<'s, 'a> Pass<'s, 'a> {
         name: &str,
         keys: &[&Arc<str>],
     ) -> bool {
-        let prefix = format!("{name}.");
-        let written: Vec<&str> = keys
+        let written: SmallVec<[&str; 4]> = keys
             .iter()
-            .filter_map(|key| key.strip_prefix(prefix.as_str()))
+            .filter_map(|key| DotPath::tail(key, name))
             .collect();
         program.program().source_fields(path).is_some_and(|fields| {
             fields
@@ -360,7 +421,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         program: &LaneProgram,
         kids: &Rc<[usize]>,
         parents: &Rc<[usize]>,
-    ) -> (Leaf<'a>, Vec<bool>) {
+    ) -> (Leaf<'a>, Failed) {
         let (mut leaves, failed) = self.member_outs(at, program, kids, parents);
         let leaf = match leaves.is_empty() {
             true => Leaf::nulls(kids.len()),
@@ -375,20 +436,19 @@ impl<'s, 'a> Pass<'s, 'a> {
         program: &LaneProgram,
         kids: &Rc<[usize]>,
         parents: &Rc<[usize]>,
-    ) -> (Vec<Leaf<'a>>, Vec<bool>) {
+    ) -> (Leaves<'a>, Failed) {
         let p = program.program();
         let count = kids.len();
-        let mut failed = vec![false; count];
+        let mut failed: Failed = smallvec::smallvec![false; count];
         if count == 0 {
-            return (Vec::new(), failed);
+            return (Leaves::new(), failed);
         }
-        let mut views: Vec<(Arc<str>, Leaf<'a>)> = Vec::new();
+        let mut views: smallvec::SmallVec<[(&str, Leaf<'a>); 8]> = smallvec::SmallVec::new();
         let identity = self.identity(at, kids);
-        let bound: Vec<Binding> = p
-            .site_keys
-            .iter()
-            .map(|key| {
-                let name: Arc<str> = key.as_deref().map_or_else(|| Arc::from(""), Arc::from);
+        let mut exact = true;
+        let mut bound: smallvec::SmallVec<[Binding; 8]> = smallvec::SmallVec::new();
+        bound.extend(p.site_keys.iter().map(|key| {
+                let name: &str = key.as_deref().unwrap_or("");
                 if let Some(position) = views.iter().position(|(k, _)| *k == name) {
                     return Binding::Column(position);
                 }
@@ -415,15 +475,21 @@ impl<'s, 'a> Pass<'s, 'a> {
                     }
                     Member::List => self.siblings_of(at, parents),
                     Member::Closure => return Binding::Row,
-                    Member::Absent | Member::Unsupported => return Binding::Absent,
+                    Member::Absent => return Binding::Absent,
+                    Member::Unsupported => {
+                        exact = false;
+                        return Binding::Absent;
+                    }
                 };
                 views.push((name, leaf));
                 Binding::Column(views.len() - 1)
-            })
-            .collect();
-        let mut columns = Columns::new(count);
+            }));
+        let mut columns = Columns {
+            rows: count,
+            columns: Vec::with_capacity(views.len()),
+        };
         for (name, view) in &views {
-            columns = columns.column(name.as_ref(), view.column());
+            columns = columns.column(name, view.column());
         }
         let scopes = crate::compiled::bound::Bound::blank(count);
         let mut outs = Outs::take();
@@ -434,6 +500,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             true => self.state.context.rows(parents),
             false => self.state.context.clone(),
         };
+        let mut faults = Vec::new();
         self.runner.evaluate_sites(
             program,
             &context,
@@ -442,19 +509,71 @@ impl<'s, 'a> Pass<'s, 'a> {
             &bound,
             None,
             &mut outs,
-            |child, _, _| {
+            |child, stage, fault| {
                 if let Some(f) = failed.get_mut(child) {
                     *f = true;
                 }
+                if exact {
+                    faults.push((child, stage, fault));
+                }
             },
         );
-        let leaves = outs
-            .iter_mut()
-            .map(|out| Leaf::typed(Array::from_output(out)))
-            .collect();
+        self.faults = faults;
+        let leaves = outs.iter_mut().map(Leaf::output).collect();
         outs.iter_mut()
             .for_each(zen_expression::lane::Output::prefer_text);
         (leaves, failed)
+    }
+
+    pub(super) fn member_raise(&mut self, blocks: &[usize], parents: &[usize], failed: &[bool]) {
+        let mut faults = std::mem::take(&mut self.faults);
+        if let Some(stages) = self.stages(blocks).filter(|_| !faults.is_empty()) {
+            faults.sort_by_key(|&(at, stage, _)| match stages.get(stage) {
+                Some(&super::Stage::Condition(_, condition)) => (stage - condition, at, condition),
+                _ => (stage, at, 0),
+            });
+            let mut seen: SmallVec<[usize; 4]> = SmallVec::new();
+            for (at, stage, fault) in faults {
+                let Some(&row) = parents.get(at) else {
+                    continue;
+                };
+                if seen.contains(&row) {
+                    continue;
+                }
+                seen.push(row);
+                match stages.get(stage) {
+                    Some(&super::Stage::Expression(block)) => self.expressed(block, row, fault),
+                    Some(&super::Stage::Condition(block, at)) => {
+                        self.asserted(block, at, row, fault)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.member_fail(parents, failed);
+    }
+
+    fn members_raised(
+        &mut self,
+        block: usize,
+        parents: &[usize],
+        mut faults: Vec<(usize, usize, Fault)>,
+        raise: fn(&mut Self, usize, usize, usize, Fault),
+    ) {
+        if !self.ordered || faults.is_empty() {
+            return;
+        }
+        faults.sort_by_key(|&(at, part, _)| (at, part));
+        let mut seen: SmallVec<[usize; 4]> = SmallVec::new();
+        for (at, part, fault) in faults {
+            let Some(&row) = parents.get(at) else {
+                continue;
+            };
+            if !seen.contains(&row) {
+                seen.push(row);
+                raise(self, block, part, row, fault);
+            }
+        }
     }
 
     pub(super) fn member_fail(&mut self, parents: &[usize], failed: &[bool]) {
@@ -499,16 +618,24 @@ impl<'s, 'a> Pass<'s, 'a> {
         match (event, Self::native(plan, block)) {
             (Event::Commit(_), Some(Native::Expression { key, program })) => {
                 let (leaf, failed) = self.member_run(at, program, &kids, &parents);
-                self.member_fail(&parents, &failed);
+                self.member_raise(&[block], &parents, &failed);
                 self.member_write(at, key, leaf, &kids);
             }
             (Event::Commit(_), Some(Native::Assertion { ir, conditions })) => {
                 let mut truths: Vec<Vec<u64>> = Vec::with_capacity(conditions.len());
-                for program in conditions {
+                let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
+                let mut failing = vec![false; parents.len()];
+                for (condition, program) in conditions.iter().enumerate() {
                     let (leaf, failed) = self.member_run(at, program, &kids, &parents);
-                    self.member_fail(&parents, &failed);
+                    if failed.contains(&true) {
+                        let raised = std::mem::take(&mut self.faults);
+                        faults.extend(raised.into_iter().map(|(kid, _, f)| (kid, condition, f)));
+                        failing.iter_mut().zip(&failed).for_each(|(f, &x)| *f |= x);
+                    }
                     truths.push(leaf.truths(kids.len()));
                 }
+                self.members_raised(block, &parents, faults, Self::asserted);
+                self.member_fail(&parents, &failing);
                 let bits = Self::folded(ir, &truths, kids.len());
                 let leaf = Leaf::typed(Array::parts(
                     crate::compiled::leaf::Store::Bool(bits),
@@ -657,6 +784,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                     }
                     leaves.push(table);
                 }
+                let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
+                let mut failing = vec![false; kids.len()];
                 for (arm, locals) in groups.into_iter().enumerate() {
                     let Some(program) = values[arm].as_ref().filter(|_| !locals.is_empty()) else {
                         continue;
@@ -664,12 +793,21 @@ impl<'s, 'a> Pass<'s, 'a> {
                     let subset: Rc<[usize]> = locals.iter().map(|&local| kids[local]).collect();
                     let owners: Rc<[usize]> = locals.iter().map(|&local| parents[local]).collect();
                     let (leaf, failed) = self.member_run(at, program, &subset, &owners);
-                    self.member_fail(&owners, &failed);
+                    if failed.contains(&true) {
+                        let raised = std::mem::take(&mut self.faults);
+                        faults.extend(raised.into_iter().map(|(i, _, f)| (locals[i], arm, f)));
+                        failed
+                            .iter()
+                            .zip(&locals)
+                            .for_each(|(&f, &local)| failing[local] |= f);
+                    }
                     for (i, &local) in locals.iter().enumerate() {
                         out[local] = Some((leaves.len(), i));
                     }
                     leaves.push(leaf);
                 }
+                self.members_raised(block, &parents, faults, Self::evaluated);
+                self.member_fail(&parents, &failing);
                 let columns: Vec<Column> = leaves.iter().map(Leaf::column).collect();
                 let mut builder = ColumnBuilder::with_capacity(out.len());
                 for cell in &out {
@@ -775,11 +913,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         Self::plain(&leaf).then_some(leaf)
     }
 
-    pub(super) fn attempt(
-        &mut self,
-        units: &Units,
-        program: &LaneProgram,
-    ) -> (Leaf<'a>, Vec<bool>) {
+    pub(super) fn attempt(&mut self, units: &Units, program: &LaneProgram) -> (Leaf<'a>, Failed) {
         match units.member {
             None => self.run(program, &units.units),
             Some(at) => self.member_run(at, program, &units.units, &units.owners),

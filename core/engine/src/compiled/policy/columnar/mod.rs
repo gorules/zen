@@ -21,6 +21,7 @@ use crate::compiled::policy::artifact::Artifact as EvalArtifact;
 use crate::compiled::policy::blocks::MatchSelection;
 use crate::compiled::policy::site::Pick;
 use crate::compiled::shred::Listing;
+use crate::policy::blocks::{BlockKind, ExecutionError};
 use by_block::{ByBlock, Chosen, Fallback};
 pub(super) use fuse::Fusions;
 use member::Member;
@@ -28,8 +29,21 @@ use sheet::{Bind, Sheet, Slot, Units};
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::LaneRunner;
-use zen_expression::{Scope, Variable};
+use zen_expression::lane::{Columns, Fault, LaneRunner};
+
+pub(super) type Failed = smallvec::SmallVec<[bool; 16]>;
+
+pub(super) type Live = smallvec::SmallVec<[usize; 4]>;
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Expression(usize),
+    Match(usize),
+    Condition(usize, usize),
+}
+pub(super) type Leaves<'a> = smallvec::SmallVec<[Leaf<'a>; 2]>;
+use zen_expression::vm::VMError;
+use zen_expression::{IsolateError, Scope, Variable};
 
 struct Listed<'a> {
     key: Rc<str>,
@@ -64,18 +78,25 @@ struct Pass<'s, 'a> {
     chosen: ByBlock<Chosen>,
     members: ByBlock<Vec<Option<usize>>>,
     hosting: ByBlock<Vec<bool>>,
-    owners: Vec<Option<Arc<str>>>,
+    owners: &'s [Option<Arc<str>>],
     kin: Vec<Kin>,
     delegated: bool,
+    ordered: bool,
+    faults: Vec<(usize, usize, Fault)>,
     counts: Paths,
     listed: RefCell<Vec<Listed<'a>>>,
     casts: RefCell<Vec<(usize, Option<Leaf<'a>>)>>,
     present: Vec<OnceCell<Option<Rc<[bool]>>>>,
-    layout: u64,
+    columns: &'s Columns<'a>,
+    layout: OnceCell<u64>,
     absent: Vec<Arc<str>>,
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
+    fn layout(&self) -> u64 {
+        *self.layout.get_or_init(|| Sheet::layout(self.columns))
+    }
+
     fn scope(&mut self, row: usize) -> Scope {
         if !self.shared {
             return Scope::new(self.sheet.view(row));
@@ -125,6 +146,148 @@ impl<'s, 'a> Pass<'s, 'a> {
                 self.fall(row);
             }
         }
+    }
+
+    fn stages(&self, blocks: &[usize]) -> Option<smallvec::SmallVec<[Stage; 4]>> {
+        if !self.ordered {
+            return None;
+        }
+        let mut stages: smallvec::SmallVec<[Stage; 4]> = smallvec::SmallVec::new();
+        for &block in blocks {
+            match self.plan.flat(block).native()? {
+                Native::Expression { .. } => stages.push(Stage::Expression(block)),
+                Native::Match { .. } => stages.push(Stage::Match(block)),
+                Native::Assertion { ir, .. } => stages
+                    .extend((0..ir.conditions.len()).map(|at| Stage::Condition(block, at))),
+            }
+        }
+        Some(stages)
+    }
+
+    fn staged(&mut self, blocks: &[usize], positions: &[usize]) -> Vec<(usize, usize)> {
+        let mut faults = std::mem::take(&mut self.faults);
+        let mut pending = Vec::new();
+        let Some(stages) = self.stages(blocks).filter(|_| !faults.is_empty()) else {
+            return pending;
+        };
+        faults.sort_by_key(|(at, stage, _)| (*at, *stage));
+        let mut last = None;
+        for (at, stage, fault) in faults {
+            if last == Some(at) {
+                continue;
+            }
+            last = Some(at);
+            let Some(&row) = positions.get(at) else {
+                continue;
+            };
+            match stages.get(stage) {
+                Some(&Stage::Expression(block)) => self.expressed(block, row, fault),
+                Some(&Stage::Match(block)) => pending.push((block, row)),
+                Some(&Stage::Condition(block, at)) => self.asserted(block, at, row, fault),
+                None => {}
+            }
+        }
+        pending
+    }
+
+    fn diagnosed(&mut self, mut pending: Vec<(usize, usize)>) {
+        pending.sort_unstable();
+        let plan = self.plan;
+        for group in pending.chunk_by(|a, b| a.0 == b.0) {
+            let block = group[0].0;
+            if let Some(Native::Match { conditions, .. }) = plan.flat(block).native() {
+                self.diagnose(
+                    block,
+                    conditions,
+                    group.iter().map(|&(_, row)| row).collect(),
+                );
+            }
+        }
+    }
+
+    fn raise(&mut self, blocks: &[usize], positions: &[usize], failed: &[bool]) {
+        let pending = self.staged(blocks, positions);
+        self.diagnosed(pending);
+        self.fail(positions, failed);
+    }
+
+    fn conditioned(&mut self, block: usize, arm: usize, positions: &[usize], failed: &[bool]) {
+        let faults = std::mem::take(&mut self.faults);
+        let plan = self.plan;
+        if let (true, BlockKind::Match(ir)) = (self.ordered, &plan.blocks.rules[block].kind) {
+            if let Some(arm) = ir.arms.get(arm) {
+                for (at, _, fault) in faults {
+                    if let Some(&row) = positions.get(at) {
+                        self.raised(block, row, arm.condition.clone(), fault);
+                    }
+                }
+            }
+        }
+        self.fail(positions, failed);
+    }
+
+    fn asserted(&mut self, block: usize, condition: usize, row: usize, fault: Fault) {
+        if let BlockKind::Assertion(ir) = &self.plan.blocks.rules[block].kind {
+            if let Some(condition) = ir.conditions.get(condition) {
+                self.raised(block, row, condition.expression.clone(), fault);
+            }
+        }
+    }
+
+    fn conditions_raised(&mut self, block: usize, condition: usize, positions: &[usize]) {
+        let faults = std::mem::take(&mut self.faults);
+        if !self.ordered {
+            return;
+        }
+        for (at, _, fault) in faults {
+            if let Some(&row) = positions.get(at) {
+                self.asserted(block, condition, row, fault);
+            }
+        }
+    }
+
+    fn valued(&mut self, block: usize, arm: usize, positions: &[usize]) {
+        let faults = std::mem::take(&mut self.faults);
+        if !self.ordered {
+            return;
+        }
+        for (at, _, fault) in faults {
+            if let Some(&row) = positions.get(at) {
+                self.evaluated(block, arm, row, fault);
+            }
+        }
+    }
+
+    fn evaluated(&mut self, block: usize, arm: usize, row: usize, fault: Fault) {
+        if let BlockKind::Match(ir) = &self.plan.blocks.rules[block].kind {
+            if let Some(arm) = ir.arms.get(arm) {
+                self.raised(block, row, arm.value.clone(), fault);
+            }
+        }
+    }
+
+    fn expressed(&mut self, block: usize, row: usize, fault: Fault) {
+        if let BlockKind::Expression(ir) = &self.plan.blocks.rules[block].kind {
+            self.raised(block, row, ir.value.clone(), fault);
+        }
+    }
+
+    fn raised(&mut self, block: usize, row: usize, expression: Arc<str>, fault: Fault) {
+        let trusted = !matches!(
+            fault,
+            Fault::Unsupported(_) | Fault::Vm(VMError::NumberConversionError)
+        );
+        if !trusted || self.fallback.fallen(row) || !self.state.failures.is_none(row) {
+            return;
+        }
+        let error = ExecutionError {
+            block_id: self.plan.blocks.rules[block].id.clone(),
+            policy_path: self.plan.blocks.refs[block].policy_path.clone(),
+            expression,
+            source: IsolateError::VMError { source: fault.vm() },
+        };
+        self.state.failures.set(row, error.into());
+        self.delegated = true;
     }
 
     fn write(&mut self, key: &Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
@@ -200,10 +363,13 @@ impl<'s, 'a> Pass<'s, 'a> {
             return self.delegate(event, positions);
         }
         if let Some(table) = &plan.flat(block).table {
-            let units = |rows: &[usize]| Units {
-                member: None,
-                units: rows.into(),
-                owners: rows.into(),
+            let units = |rows: &[usize]| {
+                let rows: Rc<[usize]> = rows.into();
+                Units {
+                    member: None,
+                    units: rows.clone(),
+                    owners: rows,
+                }
             };
             return match event {
                 Event::Select(block) => self.table_select(block, table, &units(positions)),
@@ -238,18 +404,19 @@ impl<'s, 'a> Pass<'s, 'a> {
                     ..
                 }),
             ) => self.commit(block, ir, values, constants, positions),
-            (Event::Commit(_), Some(Native::Expression { key, program })) => {
-                self.expression(key, program, positions)
+            (Event::Commit(block), Some(Native::Expression { key, program })) => {
+                self.expression(block, key, program, positions)
             }
-            (Event::Commit(_), Some(Native::Assertion { ir, conditions })) => {
-                self.assertion(ir, conditions, positions)
+            (Event::Commit(block), Some(Native::Assertion { ir, conditions })) => {
+                self.assertion(block, ir, conditions, positions)
             }
             _ => self.delegate(event, positions),
         }
     }
 
-    fn walk(&mut self, root: Arc<Segment>, live: Vec<usize>) {
-        let mut stack: Vec<(Arc<Segment>, Vec<usize>)> = vec![(root, live)];
+    fn walk(&mut self, root: Arc<Segment>, live: Live) {
+        let mut stack: smallvec::SmallVec<[(Arc<Segment>, Live); 4]> =
+            smallvec::smallvec![(root, live)];
         while let Some((segment, mut rows)) = stack.pop() {
             let segment = self.events(segment, &mut rows);
             let End::Branch { block, .. } = &segment.end else {
@@ -265,7 +432,12 @@ impl<'s, 'a> Pass<'s, 'a> {
                 ));
                 continue;
             }
-            let mut groups: Vec<(Demand, Vec<usize>)> = Vec::new();
+            if let [row] = rows[..] {
+                let demand = self.demand(*block, row);
+                stack.push((self.plan.child(self.artifact, &segment, demand), rows));
+                continue;
+            }
+            let mut groups: Vec<(Demand, Live)> = Vec::new();
             let mut memo: ahash::HashMap<Vec<u32>, usize> = ahash::HashMap::default();
             for &row in &rows {
                 let key = self.selection(*block, row);
@@ -280,7 +452,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                         at
                     }
                     None => {
-                        groups.push((demand, vec![row]));
+                        groups.push((demand, smallvec::smallvec![row]));
                         groups.len() - 1
                     }
                 };

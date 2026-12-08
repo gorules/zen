@@ -347,7 +347,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn typed(&mut self, units: &[Span], entity: Option<usize>, rows: &[usize]) -> Typed {
         let total = self.sheet.rows;
         let full = rows.len() == total;
-        if Density::sparse(rows.len(), total) {
+        if total < 2 || Density::sparse(rows.len(), total) {
             Census::reason(|| "sparse".into());
             return Typed::Skipped;
         }
@@ -666,7 +666,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     fn siblings_read(&self, entity: usize, block: usize) -> bool {
         let path = &self.sheet.entities[entity].path;
         Pass::block(self.plan, block).is_some_and(|(programs, _)| {
-            programs.iter().any(|program| {
+            programs.any(|program| {
                 program
                     .program()
                     .site_keys

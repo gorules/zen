@@ -21,7 +21,6 @@ use crate::policy::queries::scope::{EntityForm, ReferenceField};
 use crate::policy::refs::RefPoolIndex;
 use crate::workspace::db::Db;
 use crate::workspace::{BlockRef, EvaluateRequest, EvaluationError, EvaluationResult, Trace};
-use zen_types::path::DotPath;
 
 pub(crate) struct Artifact {
     base: Arc<EvalArtifact>,
@@ -154,6 +153,16 @@ impl Artifact {
 
 pub(crate) type Iteration = (Arc<str>, Arc<str>, Option<Arc<str>>);
 
+type Evaluated = Result<EvaluationResult, EvaluationError>;
+
+struct One(Option<Evaluated>);
+
+impl FromIterator<Evaluated> for One {
+    fn from_iter<I: IntoIterator<Item = Evaluated>>(iter: I) -> Self {
+        One(iter.into_iter().next())
+    }
+}
+
 pub(crate) struct Requirements {
     order: Vec<PropertyPath>,
     goals: Vec<Arc<str>>,
@@ -209,32 +218,72 @@ impl Probe {
     }
 }
 
-struct Steps<'p> {
-    probe: &'p Probe,
-    steps: Vec<(Option<usize>, Vec<usize>)>,
+struct Lookup<'c, 'r> {
+    columns: &'r [(&'c str, zen_expression::lane::Column<'c>)],
+    index: Option<(HashMap<&'c str, usize>, HashMap<&'c str, Vec<usize>>)>,
 }
 
-impl<'p> Steps<'p> {
-    fn new(probe: &'p Probe, columns: &zen_expression::lane::Columns) -> Self {
-        let steps = probe
-            .prefixes
-            .iter()
-            .map(|path| {
-                let exact = columns
-                    .columns
+impl<'c, 'r> Lookup<'c, 'r> {
+    const NARROW: usize = 16;
+
+    fn new(columns: &'r zen_expression::lane::Columns<'c>) -> Self {
+        let columns = columns.columns.as_slice();
+        if columns.len() <= Self::NARROW {
+            return Self {
+                columns,
+                index: None,
+            };
+        }
+        let mut exact = HashMap::with_capacity(columns.len());
+        let mut under: HashMap<&'c str, Vec<usize>> = HashMap::new();
+        for (at, (path, _)) in columns.iter().enumerate() {
+            let path: &'c str = path;
+            exact.entry(path).or_insert(at);
+            for (dot, _) in path.match_indices('.') {
+                under.entry(&path[..dot]).or_default().push(at);
+            }
+        }
+        Self {
+            columns,
+            index: Some((exact, under)),
+        }
+    }
+
+    fn exact(&self, path: &str) -> Option<usize> {
+        match &self.index {
+            Some((exact, _)) => exact.get(path).copied(),
+            None => {
+                let (len, last) = (path.len(), path.as_bytes().last());
+                self.columns
                     .iter()
-                    .position(|(p, _)| *p == path.as_str());
-                let under = columns
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (p, _))| DotPath::under(p, path))
-                    .map(|(at, _)| at)
-                    .collect();
-                (exact, under)
-            })
-            .collect();
-        Self { probe, steps }
+                    .position(|(p, _)| p.len() == len && p.as_bytes().last() == last && *p == path)
+            }
+        }
+    }
+
+    fn under(&self, path: &str, mut test: impl FnMut(usize) -> bool) -> bool {
+        match &self.index {
+            Some((_, under)) => under
+                .get(path)
+                .is_some_and(|ats| ats.iter().any(|at| test(*at))),
+            None => self.columns.iter().enumerate().any(|(at, (p, _))| {
+                p.len() > path.len()
+                    && p.as_bytes()[path.len()] == b'.'
+                    && p.starts_with(path)
+                    && test(at)
+            }),
+        }
+    }
+}
+
+struct Steps<'p, 'l, 'c, 'r> {
+    probe: &'p Probe,
+    lookup: &'l Lookup<'c, 'r>,
+}
+
+impl<'p, 'l, 'c, 'r> Steps<'p, 'l, 'c, 'r> {
+    fn new(probe: &'p Probe, lookup: &'l Lookup<'c, 'r>) -> Self {
+        Self { probe, lookup }
     }
 
     fn coded(column: &zen_expression::lane::Column) -> Option<usize> {
@@ -293,16 +342,17 @@ impl<'p> Steps<'p> {
 
     fn always(&self, columns: &zen_expression::lane::Columns) -> bool {
         let rows = columns.rows;
-        for (i, (exact, under)) in self.steps.iter().enumerate() {
-            if let Some(at) = exact {
-                let column = &columns.columns[*at].1;
+        let last = self.probe.prefixes.len();
+        for (i, path) in self.probe.prefixes.iter().enumerate() {
+            if let Some(at) = self.lookup.exact(path) {
+                let column = &columns.columns[at].1;
                 return Self::solid(column, rows)
-                    && (i + 1 == self.steps.len()
+                    && (i + 1 == last
                         || !matches!(column.values, zen_expression::lane::Values::Struct { .. }));
             }
-            if !under
-                .iter()
-                .any(|at| Self::solid(&columns.columns[*at].1, rows))
+            if !self
+                .lookup
+                .under(path, |at| Self::solid(&columns.columns[at].1, rows))
             {
                 return false;
             }
@@ -312,13 +362,14 @@ impl<'p> Steps<'p> {
 
     fn missing(&self, columns: &zen_expression::lane::Columns, row: usize) -> bool {
         let absent = |i: usize| !self.probe.optional[i..].iter().any(|o| *o);
-        for (i, (exact, under)) in self.steps.iter().enumerate() {
-            if let Some(at) = exact {
-                let column = &columns.columns[*at].1;
+        let last = self.probe.prefixes.len();
+        for (i, path) in self.probe.prefixes.iter().enumerate() {
+            if let Some(at) = self.lookup.exact(path) {
+                let column = &columns.columns[at].1;
                 if !Self::held(column, row) {
                     return absent(i);
                 }
-                if i + 1 == self.steps.len() {
+                if i + 1 == last {
                     return false;
                 }
                 let nested = matches!(
@@ -341,9 +392,9 @@ impl<'p> Steps<'p> {
                     _ => false,
                 };
             }
-            if !under
-                .iter()
-                .any(|at| Self::exists(&columns.columns[*at].1, row))
+            if !self
+                .lookup
+                .under(path, |at| Self::exists(&columns.columns[at].1, row))
             {
                 return absent(i);
             }
@@ -370,19 +421,37 @@ impl Requirement {
     }
 }
 
+type Checked = (std::sync::Weak<crate::workspace::db::Snapshot>, Arc<Artifact>);
+
 pub(crate) struct Artifacts {
     kept: std::cell::RefCell<HashMap<Arc<str>, Arc<Artifact>>>,
+    checked: std::cell::RefCell<HashMap<Arc<str>, Checked>>,
 }
 
 impl Default for Artifacts {
     fn default() -> Self {
         Self {
             kept: std::cell::RefCell::new(HashMap::new()),
+            checked: std::cell::RefCell::new(HashMap::new()),
         }
     }
 }
 
 impl Artifacts {
+    fn checked(&self, db: &Db, policy: &str) -> Option<Arc<Artifact>> {
+        let snapshot = db.snapshot();
+        let checked = self.checked.borrow();
+        let (seen, artifact) = checked.get(policy)?;
+        (std::sync::Weak::as_ptr(seen) == Arc::as_ptr(&snapshot)).then(|| artifact.clone())
+    }
+
+    fn check(&self, db: &Db, policy: &Arc<str>, artifact: &Arc<Artifact>) {
+        let snapshot = Arc::downgrade(&db.snapshot());
+        self.checked
+            .borrow_mut()
+            .insert(policy.clone(), (snapshot, artifact.clone()));
+    }
+
     pub(crate) fn get(&self, db: &Db, policy: &str) -> Arc<Artifact> {
         let base = db.eval_artifact(policy);
         if let Some(kept) = self.kept.borrow().get(policy) {
@@ -407,6 +476,9 @@ impl Runtime {
         req: &EvaluateRequest,
         context: &EvaluationContext,
     ) -> Result<EvaluationResult, EvaluationError> {
+        if let Some(artifact) = artifacts.checked(db, &req.policy_path) {
+            return artifact.evaluate(req, false, context);
+        }
         if db.is_graph(&req.policy_path) {
             return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
         }
@@ -414,9 +486,9 @@ impl Runtime {
             return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
         }
         Self::check_imports_resolved(db, &req.policy_path)?;
-        artifacts
-            .get(db, &req.policy_path)
-            .evaluate(req, false, context)
+        let artifact = artifacts.get(db, &req.policy_path);
+        artifacts.check(db, &req.policy_path, &artifact);
+        artifact.evaluate(req, false, context)
     }
 
     pub(crate) fn enhance_trace(
@@ -506,6 +578,12 @@ impl Runtime {
     }
 
     fn check_imports_resolved(db: &Db, entry: &Arc<str>) -> Result<(), EvaluationError> {
+        if db
+            .parsed(entry)
+            .is_none_or(|parsed| parsed.policy.imports().is_empty())
+        {
+            return Ok(());
+        }
         let mut visited: HashSet<Arc<str>> = HashSet::new();
         let mut queue: Vec<Arc<str>> = vec![entry.clone()];
         visited.insert(entry.clone());
@@ -554,9 +632,8 @@ impl Artifact {
     ) -> Result<EvaluationResult, EvaluationError> {
         let plan = self.plan(&req.goals);
         if !req.trace.is_on() && !extras {
-            if let Some(result) = plan
-                .evaluate(self, std::slice::from_ref(req), context)
-                .pop()
+            if let One(Some(result)) =
+                self.columned::<One>(&plan, std::slice::from_ref(req), context)
             {
                 return result;
             }
@@ -570,15 +647,36 @@ impl Artifact {
         )
     }
 
-    fn columned(
+    fn columned<C: FromIterator<Evaluated>>(
         &self,
         plan: &PolicyPlan,
         requests: &[EvaluateRequest],
         context: &EvaluationContext,
-    ) -> Vec<Result<EvaluationResult, EvaluationError>> {
+    ) -> C {
         let Some(first) = requests.first() else {
-            return Vec::new();
+            return std::iter::empty().collect();
         };
+        if let Some(goal) = first
+            .goals
+            .iter()
+            .find(|goal| !self.eval_graph.contains(*goal))
+        {
+            return requests
+                .iter()
+                .map(|_| Err(EvaluationError::GoalNotFound(goal.clone())))
+                .collect();
+        }
+        if let [request] = requests {
+            if let Some(error) = self.invalid(request, context.timezone()) {
+                return std::iter::once(Err(error)).collect();
+            }
+            if let Variable::Object(_) = request.input {
+                let start = std::time::Instant::now();
+                let inputs = std::slice::from_ref(&request.input);
+                let shelved = Shredder::row(&request.input);
+                return self.shredded(plan, requests, inputs, &shelved, context, start, true);
+            }
+        }
         let missing = || Err(EvaluationError::PolicyNotFound(first.policy_path.clone()));
         let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
             (0..requests.len()).map(|_| None).collect();
@@ -588,7 +686,7 @@ impl Artifact {
         if objects.len() < requests.len() {
             let picked: Vec<EvaluateRequest> =
                 objects.iter().map(|&row| requests[row].clone()).collect();
-            let evaluated = self.columned(plan, &picked, &context.rows(&objects));
+            let evaluated: Vec<Evaluated> = self.columned(plan, &picked, &context.rows(&objects));
             Self::placed(&mut results, &objects, evaluated);
             return results
                 .into_iter()
@@ -611,7 +709,7 @@ impl Artifact {
         let inputs: Vec<Variable> = requests.iter().map(|r| r.input.clone()).collect();
         let groups = match Shredder::shaped(&inputs, Self::SHAPE_ROWS, Self::SHAPES) {
             Shaped::Kept(shelved) => {
-                return self.shredded(plan, requests, &inputs, &shelved, context, start)
+                return self.shredded(plan, requests, &inputs, &shelved, context, start, false)
             }
             Shaped::Split(groups) => groups,
         };
@@ -619,13 +717,14 @@ impl Artifact {
             let picked: Vec<EvaluateRequest> =
                 rows.iter().map(|&row| requests[row].clone()).collect();
             let inputs: Vec<Variable> = rows.iter().map(|&row| inputs[row].clone()).collect();
-            let evaluated = self.shredded(
+            let evaluated: Vec<Evaluated> = self.shredded(
                 plan,
                 &picked,
                 &inputs,
                 &shelved,
                 &context.rows(&rows),
                 start,
+                false,
             );
             Self::placed(&mut results, &rows, evaluated);
         }
@@ -641,14 +740,14 @@ impl Artifact {
     fn placed(
         results: &mut [Option<Result<EvaluationResult, EvaluationError>>],
         rows: &[usize],
-        evaluated: Vec<Result<EvaluationResult, EvaluationError>>,
+        evaluated: Vec<Evaluated>,
     ) {
         for (&row, result) in rows.iter().zip(evaluated) {
             results[row] = Some(result);
         }
     }
 
-    fn shredded(
+    fn shredded<C: FromIterator<Evaluated>>(
         &self,
         plan: &PolicyPlan,
         requests: &[EvaluateRequest],
@@ -656,9 +755,10 @@ impl Artifact {
         shelved: &Shelved,
         context: &EvaluationContext,
         start: std::time::Instant,
-    ) -> Vec<Result<EvaluationResult, EvaluationError>> {
+        validated: bool,
+    ) -> C {
         let Some(first) = requests.first() else {
-            return Vec::new();
+            return std::iter::empty().collect();
         };
         let columns = shelved.columns();
         let mut output = plan.evaluate_shredded(
@@ -667,7 +767,9 @@ impl Artifact {
             &first.goals,
             &columns,
             Some(inputs),
+            Some(shelved),
             context,
+            validated,
         );
         let mut errors = std::mem::take(&mut output.errors).into_iter();
         let duration = start.elapsed();
@@ -693,17 +795,14 @@ impl Artifact {
 
     const GOAL_PLANS: usize = 32;
 
-    fn plan(&self, goals: &[Arc<str>]) -> Arc<PolicyPlan> {
+    fn plan(&self, goals: &[Arc<str>]) -> Planned<'_> {
         if goals.is_empty() {
-            return self
-                .compiled
-                .get_or_init(|| {
-                    Arc::new(PolicyPlan::compile(
-                        self,
-                        self.eval_graph.terminal_sinks(&self.members),
-                    ))
-                })
-                .clone();
+            return Planned::Shared(self.compiled.get_or_init(|| {
+                Arc::new(PolicyPlan::compile(
+                    self,
+                    self.eval_graph.terminal_sinks(&self.members),
+                ))
+            }));
         }
         if let Some(plan) = self
             .goal_plans
@@ -711,7 +810,7 @@ impl Artifact {
             .ok()
             .and_then(|p| p.get(goals).cloned())
         {
-            return plan;
+            return Planned::Owned(plan);
         }
         let plan = Arc::new(PolicyPlan::compile(self, goals.to_vec()));
         if let Ok(mut plans) = self.goal_plans.lock() {
@@ -720,7 +819,7 @@ impl Artifact {
             }
             plans.insert(goals.to_vec(), plan.clone());
         }
-        plan
+        Planned::Owned(plan)
     }
 
     pub(crate) fn evaluate_batch(
@@ -761,7 +860,8 @@ impl Artifact {
         for (goals, members) in groups {
             let batch: Vec<EvaluateRequest> =
                 members.iter().map(|&i| requests[i].clone()).collect();
-            let evaluated = self.columned(&self.plan(goals), &batch, &context.rows(&members));
+            let evaluated: Vec<Evaluated> =
+                self.columned(&self.plan(goals), &batch, &context.rows(&members));
             for (index, result) in members.into_iter().zip(evaluated) {
                 results[index] = Some(result);
             }
@@ -780,7 +880,70 @@ impl Artifact {
             .convert_dates(&req.input, tz)
             .unwrap_or_else(|| req.input.clone());
         self.validate_request(req, &input)?;
+        let store = self.store(&input, private);
+        let order_to_run = self.compute_order_to_run(req, &store)?;
+        Ok((store, order_to_run))
+    }
 
+    pub(crate) fn stored(
+        &self,
+        req: &EvaluateRequest,
+        tz: zen_expression::context::Timezone,
+        private: bool,
+        validated: bool,
+    ) -> Result<Variable, EvaluationError> {
+        let input = self
+            .input_schema
+            .convert_dates(&req.input, tz)
+            .unwrap_or_else(|| req.input.clone());
+        match validated {
+            true => {
+                if let Some(goal) = req.goals.iter().find(|g| !self.eval_graph.contains(g)) {
+                    return Err(EvaluationError::GoalNotFound(goal.clone()));
+                }
+            }
+            false => self.validate_request(req, &input)?,
+        }
+        let store = self.store(&input, private);
+        self.missing_inputs(req, &store)?;
+        Ok(store)
+    }
+
+    fn missing_inputs(
+        &self,
+        req: &EvaluateRequest,
+        input: &Variable,
+    ) -> Result<(), EvaluationError> {
+        let (goals, checks) = match req.goals.is_empty() {
+            true => {
+                let requirements = self.requirements();
+                (&requirements.goals, None)
+            }
+            false => match self.goal_checks(&req.goals) {
+                Some(checks) => (&req.goals, Some(checks)),
+                None => return self.compute_order_to_run(req, input).map(|_| ()),
+            },
+        };
+        let checks: &[Requirement] = match &checks {
+            Some(checks) => checks,
+            None => &self.requirements().checks,
+        };
+        let mut missing: Vec<PropertyPath> = checks
+            .iter()
+            .filter(|check| check.missing(input))
+            .map(|check| check.path.clone())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort();
+        Err(EvaluationError::MissingRequiredInputs {
+            goals: goals.clone(),
+            missing,
+        })
+    }
+
+    fn store(&self, input: &Variable, private: bool) -> Variable {
         let store = input.depth_clone(1);
         let ref_targets: HashSet<Arc<str>> = self
             .reference_fields
@@ -815,9 +978,26 @@ impl Artifact {
         if let Some(privacy) = privacy {
             privacy.written.apply(&mut owned, &store);
         }
+        store
+    }
 
-        let order_to_run = self.compute_order_to_run(req, &store)?;
-        Ok((store, order_to_run))
+    fn invalid(
+        &self,
+        request: &EvaluateRequest,
+        tz: zen_expression::context::Timezone,
+    ) -> Option<EvaluationError> {
+        let errors = self.input_schema.validate(&request.input);
+        if errors.is_empty() {
+            return None;
+        }
+        let errors = match self.input_schema.has_dates() {
+            true => match self.input_schema.convert_dates(&request.input, tz) {
+                Some(converted) => self.input_schema.validate(&converted),
+                None => errors,
+            },
+            false => errors,
+        };
+        (!errors.is_empty()).then_some(EvaluationError::InputValidationFailed { errors })
     }
 
     fn validate_request(
@@ -845,10 +1025,12 @@ impl Artifact {
         goals: &[Arc<str>],
         converted: bool,
         resolved: bool,
-    ) -> Option<Vec<bool>> {
+        validated: bool,
+    ) -> Option<smallvec::SmallVec<[bool; 16]>> {
         if !resolved && !self.reference_fields.is_empty() {
             return None;
         }
+        let checked = validated;
         let goal_checks;
         let checks: &[Requirement] = match goals.is_empty() {
             true => &self.requirements().checks,
@@ -857,7 +1039,14 @@ impl Artifact {
                 &goal_checks
             }
         };
-        let Some(mut sure) = self.input_schema.sure(columns, converted, resolved) else {
+        let schema = match checked {
+            true => Some(smallvec::smallvec![true; columns.rows]),
+            false => self
+                .input_schema
+                .sure(columns, converted, resolved)
+                .map(smallvec::SmallVec::from_vec),
+        };
+        let Some(mut sure) = schema else {
             if crate::compiled::census::Census::on() {
                 crate::compiled::census::Census::record(
                     format!(
@@ -869,13 +1058,15 @@ impl Artifact {
             }
             return None;
         };
+        let lookup = Lookup::new(columns);
         for check in checks {
-            let primary = Steps::new(&check.primary, columns);
-            if primary.always(columns) {
+            let primary = Steps::new(&check.primary, &lookup);
+            let several = columns.rows > 1;
+            if several && primary.always(columns) {
                 continue;
             }
-            let alternate = check.alternate.as_ref().map(|a| Steps::new(a, columns));
-            if alternate.as_ref().is_some_and(|a| a.always(columns)) {
+            let alternate = check.alternate.as_ref().map(|a| Steps::new(a, &lookup));
+            if several && alternate.as_ref().is_some_and(|a| a.always(columns)) {
                 continue;
             }
             let mut dropped = 0;
@@ -1311,6 +1502,22 @@ impl EvaluationError {
                 partial_trace: Some(Box::new(crate::compiled::trace::PolicyTrace::Legacy(trace))),
             },
             (other, _) => other,
+        }
+    }
+}
+
+enum Planned<'p> {
+    Shared(&'p Arc<PolicyPlan>),
+    Owned(Arc<PolicyPlan>),
+}
+
+impl std::ops::Deref for Planned<'_> {
+    type Target = PolicyPlan;
+
+    fn deref(&self) -> &PolicyPlan {
+        match self {
+            Planned::Shared(plan) => plan,
+            Planned::Owned(plan) => plan,
         }
     }
 }

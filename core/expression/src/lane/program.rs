@@ -514,6 +514,7 @@ pub struct Program {
     pub layout: Option<Layout>,
     pub isolated: bool,
     pub draws: bool,
+    pub sealed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -660,6 +661,7 @@ impl Program {
         }
         self.frames = self.depth() + 1;
         self.draws = !self.stable();
+        self.sealed = self.opaque_with(&self.site_keys);
     }
 
     fn fields_only(&self, at: usize, reg: Reg) -> bool {
@@ -723,7 +725,7 @@ impl Program {
     }
 
     pub fn opaque(&self) -> bool {
-        self.opaque_with(&self.site_keys)
+        self.sealed
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]

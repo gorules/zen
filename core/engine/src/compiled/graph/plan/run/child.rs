@@ -6,7 +6,7 @@ use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::plan::view::Shape;
 use crate::compiled::graph::plan::{ChildOp, Plan, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Host, Kind};
+use crate::compiled::graph::{CompiledGraph, Host};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::compiled::leaf::{Array, Bits, Leaf};
 use crate::model::DecisionNodeKind;
@@ -25,11 +25,7 @@ struct Produced<'a> {
 
 impl CompiledGraph {
     pub(in crate::compiled::graph) fn input_name(&self) -> Option<Arc<str>> {
-        self.steps
-            .iter()
-            .flatten()
-            .find(|step| matches!(step.kind, Kind::Input))
-            .map(|step| step.node.name.clone())
+        self.input_step().map(|step| step.node.name.clone())
     }
 }
 

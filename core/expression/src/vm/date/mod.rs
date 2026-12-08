@@ -112,6 +112,16 @@ impl VmDate {
         helper::parse_text(text).is_some()
     }
 
+    pub fn plain_in(text: &str, tz: Tz) -> Option<Option<Self>> {
+        helper::plain_in(text, tz).map(|date_time| {
+            date_time.map(|date_time| Self(Some(date_time), Some(Rc::from(text)), OnceCell::new()))
+        })
+    }
+
+    pub fn plain_parses(text: &str) -> Option<bool> {
+        helper::plain_local(text).map(|date_time| date_time.is_some())
+    }
+
     pub fn source(&self) -> Option<&str> {
         self.1.as_deref()
     }
@@ -352,6 +362,32 @@ mod helper {
                 .earliest()?;
             Some(tz.from_utc_datetime(&naive.checked_sub_offset(before.offset().fix())?))
         })
+    }
+
+    pub(crate) fn plain(value: &str) -> Option<Option<NaiveDateTime>> {
+        let bytes = value.as_bytes();
+        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        let number = |from: usize, to: usize| {
+            bytes[from..to].iter().try_fold(0u32, |total, byte| {
+                byte.is_ascii_digit()
+                    .then(|| total * 10 + u32::from(byte - b'0'))
+            })
+        };
+        let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+        Some(
+            NaiveDate::from_ymd_opt(year as i32, month, day)
+                .and_then(|date| date.and_hms_opt(0, 0, 0)),
+        )
+    }
+
+    pub(crate) fn plain_in(value: &str, tz: Tz) -> Option<Option<DateTime<Tz>>> {
+        plain(value).map(|naive| resolve_local(naive?, tz))
+    }
+
+    pub(crate) fn plain_local(value: &str) -> Option<Option<DateTime<Tz>>> {
+        plain_in(value, tz())
     }
 
     pub(crate) fn parse_text_in(value: &str, tz: Tz) -> Option<DateTime<Tz>> {
@@ -673,4 +709,106 @@ impl Drop for PinnedNow {
 
 pub(crate) fn utc_now() -> DateTime<Utc> {
     PINNED.get().unwrap_or_else(Utc::now)
+}
+
+#[cfg(test)]
+mod plain_tests {
+    use super::helper;
+    use chrono_tz::Tz;
+
+    fn texts() -> Vec<String> {
+        let mut texts = Vec::new();
+        for year in [
+            0, 1, 99, 1582, 1600, 1900, 1969, 1970, 2000, 2023, 2024, 2100, 9999,
+        ] {
+            for month in 0..=13 {
+                for day in 0..=32 {
+                    texts.push(format!("{year:04}-{month:02}-{day:02}"));
+                }
+            }
+        }
+        for text in [
+            "2024-1-01",
+            "2024-01-1",
+            "2024/01/01",
+            "20240101",
+            "2024-01-01 ",
+            " 2024-01-01",
+            "+2024-01-01",
+            "-202-01-01",
+            "2024-01-0a",
+            "2024-0a-01",
+            "202a-01-01",
+            "2024_01-01",
+            "2024-01_01",
+            "2024-01-01T00:00:00Z",
+            "2024-01",
+            "2024",
+            "",
+            "９９９９-01-01",
+        ] {
+            texts.push(text.to_string());
+        }
+        texts
+    }
+
+    fn render(value: Option<chrono::DateTime<Tz>>) -> Option<String> {
+        value.map(|value| format!("{} {:?}", value.to_rfc3339(), value.timezone()))
+    }
+
+    #[test]
+    fn plain_matches_parse() {
+        let zones = [
+            Tz::UTC,
+            Tz::Europe__Berlin,
+            Tz::America__New_York,
+            Tz::America__Santiago,
+            Tz::America__Sao_Paulo,
+            Tz::Asia__Tehran,
+            Tz::Pacific__Apia,
+            Tz::Australia__Lord_Howe,
+            Tz::Asia__Kolkata,
+        ];
+        let mut plain = 0;
+        for text in texts() {
+            for tz in zones {
+                let slow = render(helper::parse_text_in(&text, tz));
+                if let Some(quick) = helper::plain_in(&text, tz) {
+                    plain += 1;
+                    assert_eq!(render(quick), slow, "{text} in {tz:?}");
+                }
+            }
+            if let Some(quick) = helper::plain_local(&text) {
+                assert_eq!(
+                    render(quick),
+                    render(helper::parse_text(&text)),
+                    "{text} local"
+                );
+            }
+        }
+        assert_eq!(plain, 13 * 14 * 33 * zones.len());
+    }
+
+    #[test]
+    fn plain_matches_parse_every_day() {
+        let start = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+        let zones = [
+            Tz::America__Santiago,
+            Tz::Asia__Beirut,
+            Tz::America__Havana,
+            Tz::UTC,
+        ];
+        for offset in 0..(200 * 366) {
+            let date = start + chrono::Days::new(offset);
+            let text = date.format("%Y-%m-%d").to_string();
+            for tz in zones {
+                let quick = helper::plain_in(&text, tz).expect("plain shape");
+                assert_eq!(
+                    render(quick),
+                    render(helper::parse_text_in(&text, tz)),
+                    "{text} in {tz:?}"
+                );
+            }
+        }
+    }
 }

@@ -71,11 +71,12 @@ impl Items {
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
+        let dropped = self.tags.get(len..).unwrap_or_default();
+        let values = dropped.iter().filter(|t| **t == Self::VALUE).count();
+        self.values.truncate(self.values.len() - values);
         self.tags.truncate(len);
         self.payload.truncate(len);
         self.scales.truncate(len);
-        let kept = self.tags.iter().filter(|t| **t == Self::VALUE).count();
-        self.values.truncate(kept);
     }
 
     pub(crate) fn push(&mut self, item: Item) {
@@ -122,6 +123,13 @@ impl Items {
         }
     }
 
+    pub(crate) fn value(&self, index: usize) -> Option<&Variable> {
+        match self.tags.get(index) {
+            Some(&Self::VALUE) => self.values.get(*self.payload.get(index)? as usize),
+            _ => None,
+        }
+    }
+
     pub(crate) fn row(&self, index: usize) -> Option<u32> {
         match self.tags.get(index) {
             Some(&Self::ROW) => self.payload.get(index).map(|p| *p as u32),
@@ -134,24 +142,6 @@ impl Items {
             Some(&Self::NUM) => Some((*self.payload.get(index)?, *self.scales.get(index)?)),
             _ => None,
         }
-    }
-
-    pub(crate) fn extend_selected(&mut self, values: &[i64], truths: &[u64], a: usize, b: usize) {
-        let (Some(values), Some(words)) = (values.get(a..b), truths.get(a / 64..b.div_ceil(64)))
-        else {
-            return;
-        };
-        let start = self.payload.len();
-        self.payload.resize(start + values.len() + 1, 0);
-        let (out, first) = (&mut self.payload[start..], a / 64);
-        let mut k = 0;
-        for (i, v) in (a..b).zip(values) {
-            out[k] = *v;
-            k += ((words[i / 64 - first] >> (i % 64)) & 1) as usize;
-        }
-        self.payload.truncate(start + k);
-        self.tags.resize(start + k, Self::NUM);
-        self.scales.resize(start + k, 0);
     }
 
     pub(crate) fn extend_parts(&mut self, parts: impl Iterator<Item = Option<(i64, u8)>>) -> bool {
@@ -169,29 +159,18 @@ impl Items {
         true
     }
 
-    pub(crate) fn extend_rows(&mut self, truths: &[u64], a: usize, b: usize, offset: usize) {
-        let Some(words) = truths.get(a / 64..b.div_ceil(64)) else {
-            return;
-        };
-        let start = self.payload.len();
-        self.payload.resize(start + (b - a) + 1, 0);
-        let (out, first) = (&mut self.payload[start..], a / 64);
-        let mut k = 0;
-        for i in a..b {
-            out[k] = (offset + i) as i64;
-            k += ((words[i / 64 - first] >> (i % 64)) & 1) as usize;
-        }
-        self.payload.truncate(start + k);
-        self.tags.resize(start + k, Self::ROW);
-        self.scales.resize(start + k, 0);
-    }
-
     pub(crate) fn rows(&self, a: usize, b: usize) -> Option<&[i64]> {
         let tags = self.tags.get(a..b)?;
         tags.iter()
             .all(|t| *t == Self::ROW)
             .then(|| self.payload.get(a..b))
             .flatten()
+    }
+
+    pub(crate) fn has_rows(&self, a: usize, b: usize) -> bool {
+        self.tags
+            .get(a..b)
+            .is_some_and(|tags| tags.contains(&Self::ROW))
     }
 
     pub(crate) fn numbers(&self, a: usize, b: usize) -> Option<(&[i64], &[u8])> {
@@ -665,6 +644,10 @@ impl Output {
 
     pub fn take_bits(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.bits)
+    }
+
+    pub fn take_dates(&mut self) -> Vec<Option<DateTime<Tz>>> {
+        std::mem::take(&mut self.dates)
     }
 
     pub fn take_text(&mut self) -> (Vec<u32>, Vec<u8>) {

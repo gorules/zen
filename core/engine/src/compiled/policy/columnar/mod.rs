@@ -37,13 +37,28 @@ enum Stage {
     Match(usize),
     Condition(usize, usize),
 }
+
+impl Stage {
+    fn block(&self) -> usize {
+        match *self {
+            Stage::Expression(block) | Stage::Match(block) | Stage::Condition(block, _) => block,
+        }
+    }
+}
 pub(super) type Leaves<'a> = smallvec::SmallVec<[Leaf<'a>; 2]>;
 use zen_expression::vm::VMError;
 use zen_expression::{IsolateError, Scope};
 
 struct Fields<'a> {
     entity: usize,
+    listed: bool,
     leaves: Vec<(Arc<str>, Leaf<'a>)>,
+}
+
+struct Listed<'a> {
+    entry: usize,
+    source: Leaf<'a>,
+    entity: Option<crate::compiled::policy::entity::Entity<'a>>,
 }
 
 struct Extent<'p> {
@@ -66,10 +81,17 @@ struct Pass<'s, 'a> {
     owners: &'s [Option<Arc<str>>],
     kin: Vec<Kin>,
     ordered: bool,
+    trusted: Vec<bool>,
+    segment: usize,
+    starts: Vec<(usize, usize)>,
+    late: Vec<(usize, (usize, usize), ExecutionError)>,
+    held: Vec<usize>,
+    raised: Vec<(usize, (usize, usize))>,
     faults: Vec<(usize, usize, Fault)>,
     counts: Paths,
     present: Vec<OnceCell<Option<Rc<[bool]>>>>,
     absent: Vec<Arc<str>>,
+    listed: Vec<Listed<'a>>,
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
@@ -104,9 +126,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         Pass::dropped("unsupported block", positions.len());
         for &row in positions {
             if self.state.failures.is_none(row) && !self.fallback.fallen(row) {
-                self.state
-                    .failures
-                    .set(row, crate::workspace::EvaluationError::Unsupported(reason.clone()));
+                self.state.failures.set(
+                    row,
+                    crate::workspace::EvaluationError::Unsupported(reason.clone()),
+                );
             }
         }
     }
@@ -147,29 +170,90 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
         Pass::dropped("lane failed", failed.iter().filter(|&&f| f).count());
         for (&row, &f) in positions.iter().zip(failed) {
-            if f {
+            if f && !self.held.contains(&row) {
                 self.fall(row, "lane failed");
+            }
+        }
+        self.held.clear();
+    }
+
+    fn alone(stages: &[Stage], stage: usize) -> bool {
+        stages
+            .get(stage)
+            .is_some_and(|own| stages.iter().all(|other| other.block() == own.block()))
+    }
+
+    fn postpone(&mut self, block: usize, condition: Option<usize>, row: usize, fault: Fault) {
+        let expression = match (&self.plan.blocks.rules[block].kind, condition) {
+            (BlockKind::Expression(ir), None) => ir.value.clone(),
+            (BlockKind::Assertion(ir), Some(at)) => match ir.conditions.get(at) {
+                Some(condition) => condition.expression.clone(),
+                None => return,
+            },
+            _ => return,
+        };
+        if matches!(
+            fault,
+            Fault::Unsupported(_) | Fault::Vm(VMError::NumberConversionError)
+        ) || self.fallback.fallen(row)
+            || !self.state.failures.is_none(row)
+        {
+            return;
+        }
+        let at = self
+            .starts
+            .get(block)
+            .copied()
+            .unwrap_or((usize::MAX, usize::MAX));
+        let error = self.failure(block, expression, fault);
+        self.held.push(row);
+        match self.late.iter_mut().find(|(late, _, _)| *late == row) {
+            Some(late) if late.1 <= at => {}
+            Some(late) => (late.1, late.2) = (at, error),
+            None => self.late.push((row, at, error)),
+        }
+    }
+
+    fn failure(&self, block: usize, expression: Arc<str>, fault: Fault) -> ExecutionError {
+        ExecutionError {
+            block_id: self.plan.blocks.rules[block].id.clone(),
+            policy_path: self.plan.blocks.refs[block].policy_path.clone(),
+            expression,
+            source: IsolateError::VMError { source: fault.vm() },
+        }
+    }
+
+    fn settle(&mut self) {
+        for (row, at, error) in std::mem::take(&mut self.late) {
+            let earlier = match self.state.failures.is_none(row) {
+                true => !self.fallback.fallen(row),
+                false => self
+                    .raised
+                    .iter()
+                    .any(|&(raised, since)| raised == row && at < since),
+            };
+            if earlier {
+                self.state.failures.set(row, error.into());
             }
         }
     }
 
     fn stages(&self, blocks: &[usize]) -> Option<smallvec::SmallVec<[Stage; 4]>> {
-        if !self.ordered {
-            return None;
-        }
         let mut stages: smallvec::SmallVec<[Stage; 4]> = smallvec::SmallVec::new();
         for &block in blocks {
             match self.plan.flat(block).native()? {
                 Native::Expression { .. } => stages.push(Stage::Expression(block)),
                 Native::Match { .. } => stages.push(Stage::Match(block)),
-                Native::Assertion { ir, .. } => stages
-                    .extend((0..ir.conditions.len()).map(|at| Stage::Condition(block, at))),
+                Native::Assertion { ir, .. } => {
+                    stages.extend((0..ir.conditions.len()).map(|at| Stage::Condition(block, at)))
+                }
             }
         }
         Some(stages)
     }
 
     fn staged(&mut self, blocks: &[usize], positions: &[usize]) -> Vec<(usize, usize)> {
+        self.held.clear();
         let mut faults = std::mem::take(&mut self.faults);
         let mut pending = Vec::new();
         let Some(stages) = self.stages(blocks).filter(|_| !faults.is_empty()) else {
@@ -185,7 +269,15 @@ impl<'s, 'a> Pass<'s, 'a> {
             let Some(&row) = positions.get(at) else {
                 continue;
             };
+            let alone = Self::alone(&stages, stage);
             match stages.get(stage) {
+                Some(&Stage::Expression(block)) if !self.trusts(block) && alone => {
+                    self.postpone(block, None, row, fault)
+                }
+                Some(&Stage::Condition(block, at)) if !self.trusts(block) && alone => {
+                    self.postpone(block, Some(at), row, fault)
+                }
+                Some(stage) if !self.trusts(stage.block()) => {}
                 Some(&Stage::Expression(block)) => self.expressed(block, row, fault),
                 Some(&Stage::Match(block)) => pending.push((block, row)),
                 Some(&Stage::Condition(block, at)) => self.asserted(block, at, row, fault),
@@ -263,6 +355,14 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
+    fn matched(&mut self, block: usize, arm: usize, row: usize, fault: Fault) {
+        if let BlockKind::Match(ir) = &self.plan.blocks.rules[block].kind {
+            if let Some(arm) = ir.arms.get(arm) {
+                self.raised(block, row, arm.condition.clone(), fault);
+            }
+        }
+    }
+
     fn evaluated(&mut self, block: usize, arm: usize, row: usize, fault: Fault) {
         if let BlockKind::Match(ir) = &self.plan.blocks.rules[block].kind {
             if let Some(arm) = ir.arms.get(arm) {
@@ -285,13 +385,11 @@ impl<'s, 'a> Pass<'s, 'a> {
         if !trusted || self.fallback.fallen(row) || !self.state.failures.is_none(row) {
             return;
         }
-        let error = ExecutionError {
-            block_id: self.plan.blocks.rules[block].id.clone(),
-            policy_path: self.plan.blocks.refs[block].policy_path.clone(),
-            expression,
-            source: IsolateError::VMError { source: fault.vm() },
-        };
+        let error = self.failure(block, expression, fault);
         self.state.failures.set(row, error.into());
+        if let Some(&at) = self.starts.get(block) {
+            self.raised.push((row, at));
+        }
     }
 
     fn write(&mut self, key: &Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
@@ -322,7 +420,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .arm(block, row)
                 .and_then(|arm| ir.arms.get(arm))
                 .map(|arm| arm.id.clone()),
-
         });
         let mut demanded = Vec::new();
         pick.collect_reads(plan, &mut demanded);
@@ -345,9 +442,9 @@ impl<'s, 'a> Pass<'s, 'a> {
                 }
                 if selected || self.sheet.entities[at].cached() {
                     Pass::dropped("member block unsupported after selection", positions.len());
-                    positions
-                        .iter()
-                        .for_each(|&row| self.fall(row, "member block unsupported after selection"));
+                    positions.iter().for_each(|&row| {
+                        self.fall(row, "member block unsupported after selection")
+                    });
                     return;
                 }
                 self.retire(at);

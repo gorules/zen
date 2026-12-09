@@ -5,6 +5,7 @@ use crate::compiler::FetchFastTarget;
 use crate::functions::{FunctionKind, InternalFunction};
 use crate::lane::builtins::{Arg, Builtins, ListView, Out, RowContext, Text, TextKernel};
 use crate::lane::columns::{Column, Dictionary, Values};
+use crate::lane::date::Date;
 use crate::lane::effect::Effect;
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -44,9 +45,16 @@ impl Executor {
         let mut hint = 0usize;
         let context = ctx.context;
         let drawn = std::cell::Cell::new(ctx.first);
+        let empty = match c.guarded {
+            true => Variable::empty_array(),
+            false => Variable::Null,
+        };
         let mut call = |first: Arg| -> Result<Out, Fault> {
             let mut args: smallvec::SmallVec<[Arg; 4]> = smallvec::SmallVec::new();
-            args.push(first);
+            args.push(match first {
+                Arg::Null if c.guarded => Arg::Var(&empty),
+                first => first,
+            });
             args.extend(consts.iter().map(Arg::of));
             Builtins::call_hinted(
                 builtin,
@@ -66,12 +74,13 @@ impl Executor {
                 );
             let rows = ctx.columns.map_or(0, |c| c.rows);
             let wide = matches!(col.values, Values::Dict { values, .. } if values.len() > Self::MEMO || values.len() * 4 > rows * 3);
-            if cheap
-                || wide
-                || !matches!(
-                    col.values,
-                    Values::Dict { .. } | Values::Any(_) | Values::List { .. }
-                )
+            if !c.guarded
+                && (cheap
+                    || wide
+                    || !matches!(
+                        col.values,
+                        Values::Dict { .. } | Values::Any(_) | Values::List { .. }
+                    ))
             {
                 Self::column_load(&c.site, &c.scratch, active, f, ctx);
                 Self::step(&c.call, active, f, &mut [], ctx);
@@ -79,6 +88,18 @@ impl Executor {
             }
         }
         let mut done = f.none();
+        if let (
+            true,
+            Some(Some(
+                col @ Column {
+                    values: Values::Any(_),
+                    ..
+                },
+            )),
+        ) = (c.args.is_empty(), column)
+        {
+            done = Self::array_calls(c, col, active, f, ctx);
+        }
         if let (
             true,
             Some(Some(
@@ -95,13 +116,13 @@ impl Executor {
             if len || function.is_some() {
                 for lane in Lanes::of(active) {
                     let row = ctx.base + f.rows[lane] as usize;
-                    let (Some(a), Some(b), true) =
-                        (offsets.get(row), offsets.get(row + 1), list.valid(row))
-                    else {
-                        continue;
+                    let (a, b) = match (offsets.get(row), offsets.get(row + 1), list.valid(row)) {
+                        (Some(a), Some(b), true) => (*a, *b),
+                        (_, _, false) if c.guarded => (0, 0),
+                        _ => continue,
                     };
-                    let a = usize::try_from(*a).unwrap_or(0);
-                    let b = usize::try_from(*b).unwrap_or(0).max(a);
+                    let a = usize::try_from(a).unwrap_or(0);
+                    let b = usize::try_from(b).unwrap_or(0).max(a);
                     let int = match (len, function, child.values) {
                         (true, ..) => i64::try_from(b - a).ok().map(|n| (n, 0)),
                         (false, Some(InternalFunction::Sum), _) if a == b => Some((0, 0)),
@@ -272,6 +293,50 @@ impl Executor {
                 }
             }
         }
+    }
+
+    fn array_calls<M: LaneSet>(
+        c: &LoadCall,
+        col: &Column,
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context,
+    ) -> M {
+        let mut done = f.none();
+        let len = matches!(c.kind, FunctionKind::Internal(InternalFunction::Len));
+        let function = Self::reducer(&c.kind);
+        if !len && function.is_none() {
+            return done;
+        }
+        let empty = Variable::empty_array();
+        for lane in Lanes::of(active) {
+            let row = ctx.base + f.rows[lane] as usize;
+            let items = match col.borrowed(row) {
+                Some(Variable::Array(items)) => items,
+                None | Some(Variable::Null) if c.guarded => match &empty {
+                    Variable::Array(items) => items,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let items = items.borrow();
+            let out = match function {
+                None => Some(Out::Num(Decimal::from(items.len()))),
+                Some(InternalFunction::Sum) if items.is_empty() => Some(Out::Num(Decimal::ZERO)),
+                Some(function) => Self::reduce(
+                    function,
+                    items.iter().map(|item| match item {
+                        Variable::Number(n) => Scaled::parts(n),
+                        _ => None,
+                    }),
+                ),
+            };
+            if let Some(out) = out {
+                f.write(c.dst, lane, Ok(out));
+                done.set(lane);
+            }
+        }
+        done
     }
 
     pub(super) fn with_column_arg<T>(col: &Column, row: usize, f: impl FnOnce(Arg) -> T) -> T {
@@ -677,9 +742,8 @@ impl Executor {
                 for lane in Lanes::of(active) {
                     let row = ctx.base + f.rows[lane] as usize;
                     let hit = match (column.valid(row), column.code(row)) {
-                        (false, _) => null,
                         (true, Some(code)) => Bits::get(&matched, code),
-                        (true, None) => false,
+                        _ => null,
                     };
                     word.put(lane, hit);
                 }
@@ -1031,11 +1095,24 @@ impl Executor {
                 };
                 f.regs[at..at + width].clone_from_slice(src);
             }
+            (Kind::Date, Values::Date(values)) => {
+                let Some(src) = values.get(base..base + width) else {
+                    return false;
+                };
+                for (slot, date) in f.dates[at..at + width].iter_mut().zip(src) {
+                    *slot = Date(*date);
+                }
+            }
             (
                 Kind::Num,
                 Values::Dict {
                     keys,
-                    values: Dictionary::Scaled { mant, scale },
+                    values:
+                        Dictionary::Scaled {
+                            mant,
+                            scale,
+                            valid: None,
+                        },
                 },
             ) => {
                 let Some(codes) = keys.get(base..base + width) else {
@@ -1058,7 +1135,7 @@ impl Executor {
                 Kind::Bool,
                 Values::Dict {
                     keys,
-                    values: Dictionary::Bool { bits },
+                    values: Dictionary::Bool { bits, valid: None },
                 },
             ) => {
                 let Some(codes) = keys.get(base..base + width) else {
@@ -1219,7 +1296,12 @@ impl Executor {
                 Kind::Num,
                 Values::Dict {
                     keys,
-                    values: Dictionary::Scaled { mant, scale },
+                    values:
+                        Dictionary::Scaled {
+                            mant,
+                            scale,
+                            valid: None,
+                        },
                 },
             ) => {
                 for lane in Lanes::of(active) {
@@ -1242,6 +1324,15 @@ impl Executor {
                     let row = index(f, lane);
                     match (column.valid(row), values.get(row)) {
                         (true, Some(value)) => f.regs[at + lane] = value.clone(),
+                        _ => slow.set(lane),
+                    }
+                }
+            }
+            (Kind::Date, Values::Date(values)) => {
+                for lane in Lanes::of(active) {
+                    let row = index(f, lane);
+                    match (column.valid(row), values.get(row)) {
+                        (true, Some(date)) => f.dates[at + lane] = Date(*date),
                         _ => slow.set(lane),
                     }
                 }

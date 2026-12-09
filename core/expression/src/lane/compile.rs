@@ -10,6 +10,7 @@ use crate::lane::program::{
     Binary, ClosureOp, Const, FoldOp, Input, Kind, Layout, Load, LoadCall, MaskId, NumCmp, NumOp,
     ObjectKey, Op, Operand, Program, Reg, Step, Subject, SwitchOp,
 };
+use crate::lane::scaled::Scaled;
 use crate::lexer::{ArithmeticOperator, ComparisonOperator, LogicalOperator, Operator};
 use crate::parser::Node;
 use crate::variable::{Variable, VariableType};
@@ -98,6 +99,7 @@ pub struct LaneCompiler<'a> {
     types: Option<&'a TypesProvider>,
     keys: Vec<String>,
     site_keys: Vec<Option<String>>,
+    sources: Vec<(String, u32)>,
     shared: Option<Vec<(String, Reg)>>,
     dollar: Option<Vec<(String, Reg)>>,
     named: Option<Vec<(String, Reg)>>,
@@ -149,6 +151,7 @@ impl<'a> LaneCompiler<'a> {
             types,
             keys: Vec::new(),
             site_keys: Vec::new(),
+            sources: Vec::new(),
             shared: None,
             dollar: None,
             named: None,
@@ -293,6 +296,7 @@ impl<'a> LaneCompiler<'a> {
             types: None,
             keys: Vec::new(),
             site_keys: Vec::new(),
+            sources: Vec::new(),
             shared: (!assigns).then(Vec::new),
             dollar: resolvable.then(Vec::new),
             named: None,
@@ -387,6 +391,7 @@ impl<'a> LaneCompiler<'a> {
             types: None,
             keys: Vec::new(),
             site_keys: Vec::new(),
+            sources: Vec::new(),
             shared: Some(Vec::new()),
             dollar: None,
             named: Some(Vec::new()),
@@ -674,6 +679,18 @@ impl<'a> LaneCompiler<'a> {
     fn site(&mut self, key: Option<String>) -> u32 {
         self.site_keys.push(key);
         (self.site_keys.len() - 1) as u32
+    }
+
+    fn source_site(&mut self, key: Option<String>) -> u32 {
+        let (Some(key), true) = (key.clone(), self.shared.is_some()) else {
+            return self.site(key);
+        };
+        if let Some((_, site)) = self.sources.iter().find(|(k, _)| *k == key) {
+            return *site;
+        }
+        let site = self.site(Some(key.clone()));
+        self.sources.push((key, site));
+        site
     }
 
     fn indexed(path: &[FetchFastTarget]) -> Option<usize> {
@@ -1078,7 +1095,7 @@ impl<'a> LaneCompiler<'a> {
 
     fn compare_const(&mut self, left: &'a Node<'a>, value: Const, not: bool) -> Result<Reg> {
         let fused = match value {
-            Const::String(_) => self.load_of(left),
+            Const::String(_) | Const::Null => self.load_of(left),
             _ => None,
         };
         match fused {
@@ -1227,7 +1244,15 @@ impl<'a> LaneCompiler<'a> {
             .iter()
             .map(|a| Self::literal(a))
             .collect::<Option<_>>()?;
-        let (load, key) = self.load_of(first)?;
+        let (loaded, guarded) = match first {
+            Node::Binary {
+                left,
+                operator: Operator::Logical(LogicalOperator::NullishCoalescing),
+                right: Node::Array([]),
+            } => (*left, true),
+            node => (*node, false),
+        };
+        let (load, key) = self.load_of(loaded)?;
         let site = self.site(key);
         let args: Box<[u32]> = literals.into_iter().map(|c| self.const_id(c)).collect();
         let returns = FunctionRegistry::get_definition(kind)
@@ -1256,6 +1281,7 @@ impl<'a> LaneCompiler<'a> {
             site,
             kind: kind.clone(),
             args,
+            guarded,
             memo,
             scratch,
             call,
@@ -1399,12 +1425,24 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
-    fn element_field(body: &Program) -> Option<Arc<str>> {
+    fn element_field(body: &Program) -> Option<(Arc<str>, Option<(i64, u8)>)> {
         match body.steps.as_slice() {
             [Step {
                 op: Op::Field { dst, src, key, .. },
                 ..
-            }] if Some(*src) == body.element && *dst == body.out => Some(key.clone()),
+            }] if Some(*src) == body.element && *dst == body.out => Some((key.clone(), None)),
+            [Step {
+                op: Op::Field { dst, src, key, .. },
+                ..
+            }, Step {
+                op: Op::Coalesce { dst: out, a, id },
+                ..
+            }] if Some(*src) == body.element && a == dst && *out == body.out => {
+                match body.consts.get(*id as usize)? {
+                    Const::Number(n) => Some((key.clone(), Some(Scaled::parts(n)?))),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -1441,9 +1479,11 @@ impl<'a> LaneCompiler<'a> {
                     .source
                     .as_ref()
                     .map(|(_, site)| *site)
-                    .zip(Self::element_field(&filter.body))
+                    .zip(Self::element_field(&filter.body).filter(|(_, d)| d.is_none()))
                     .zip(Self::element_field(&map.body))
-                    .map(|((site, filter), field)| (site, Some(filter), field))
+                    .map(|((site, (key, _)), (field, default))| {
+                        (site, Some(key), field, default, filter.guarded)
+                    })
             }
             [Step {
                 op: Op::Closure(map),
@@ -1460,11 +1500,11 @@ impl<'a> LaneCompiler<'a> {
                     .as_ref()
                     .map(|(_, site)| *site)
                     .zip(Self::element_field(&map.body))
-                    .map(|(site, field)| (site, None, field))
+                    .map(|(site, (field, default))| (site, None, field, default, map.guarded))
             }
             _ => None,
         };
-        let Some((site, filter, field)) = shape else {
+        let Some((site, filter, field, default, guarded)) = shape else {
             return;
         };
         let rest = self.top().mask();
@@ -1482,6 +1522,8 @@ impl<'a> LaneCompiler<'a> {
                     site,
                     filter,
                     field,
+                    default,
+                    guarded,
                     rest,
                 })),
             },
@@ -1806,6 +1848,61 @@ impl<'a> LaneCompiler<'a> {
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn node(&mut self, node: &'a Node<'a>) -> Result<Reg> {
+        let common = match node {
+            Node::FunctionCall { .. } | Node::MethodCall { .. }
+                if self.stack.len() == 1 && self.shared.is_some() && self.shareable(node) =>
+            {
+                Some(format!("node:{node:?}"))
+            }
+            _ => None,
+        };
+        if let Some(reg) = self.cached_load(&common) {
+            return Ok(reg);
+        }
+        let out = self.node_once(node)?;
+        self.remember_load(common, out);
+        Ok(out)
+    }
+
+    fn shareable(&self, node: &Node) -> bool {
+        match node {
+            Node::Null | Node::Bool(_) | Node::Number(_) | Node::String(_) => true,
+            Node::Identifier(name) => !name.starts_with('$') && self.named_relation(node).is_none(),
+            Node::Member { node: inner, property } => {
+                !Self::dollar_rooted(node)
+                    && self.named_relation(node).is_none()
+                    && self.shareable(inner)
+                    && self.shareable(property)
+            }
+            Node::Parenthesized(inner) | Node::Unary { node: inner, .. } => self.shareable(inner),
+            Node::Binary { left, right, .. } => self.shareable(left) && self.shareable(right),
+            Node::Conditional {
+                condition,
+                on_true,
+                on_false,
+            } => self.shareable(condition) && self.shareable(on_true) && self.shareable(on_false),
+            Node::Interval { left, right, .. } => self.shareable(left) && self.shareable(right),
+            Node::FunctionCall {
+                kind: kind @ (FunctionKind::Internal(_) | FunctionKind::Deprecated(_)),
+                arguments,
+            } => {
+                Effect::function(kind) != Effect::Random
+                    && arguments.iter().all(|a| self.shareable(a))
+            }
+            Node::MethodCall {
+                kind,
+                this,
+                arguments,
+            } => {
+                Effect::method(kind) != Effect::Random
+                    && self.shareable(this)
+                    && arguments.iter().all(|a| self.shareable(a))
+            }
+            _ => false,
+        }
+    }
+
+    fn node_once(&mut self, node: &'a Node<'a>) -> Result<Reg> {
         if self.named.is_some() {
             if let Some(resolved) = self.resolve_named(node) {
                 return resolved;
@@ -2197,10 +2294,20 @@ impl<'a> LaneCompiler<'a> {
                         })
                     };
                     let list_node = argument(0)?;
-                    let element_key = self.node_key(list_node).map(|k| format!("{k}[]"));
+                    let (unguarded, coalesced) = match list_node {
+                        Node::Binary {
+                            left,
+                            operator: Operator::Logical(LogicalOperator::NullishCoalescing),
+                            right: Node::Array([]),
+                        } => (*left, true),
+                        node => (node, false),
+                    };
+                    let element_key = self.node_key(unguarded).map(|k| format!("{k}[]"));
+                    let guarded = coalesced && self.load_of(unguarded).is_some();
+                    let list_node = if guarded { unguarded } else { list_node };
                     let source = self
                         .load_of(list_node)
-                        .map(|(load, key)| (load, self.site(key)));
+                        .map(|(load, key)| (load, self.source_site(key)));
                     let list = match source {
                         Some(_) => self.alloc(),
                         None => self.node(list_node)?,
@@ -2246,6 +2353,7 @@ impl<'a> LaneCompiler<'a> {
                         imports,
                         sequential,
                         select: false,
+                        guarded,
                     })));
                     dst
                 }

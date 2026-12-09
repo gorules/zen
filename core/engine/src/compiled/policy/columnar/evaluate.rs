@@ -11,24 +11,10 @@ use crate::workspace::{EvaluateRequest, EvaluationError};
 use std::cell::OnceCell;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
-use zen_expression::lane::{Columns, Kind as LaneKind, LaneProgram};
+use zen_expression::lane::Columns;
 use zen_expression::Variable;
 
 impl PolicyPlan {
-    pub(super) fn scalar(program: &LaneProgram) -> bool {
-        let p = program.program();
-        let regs = match p.outputs.is_empty() {
-            true => std::slice::from_ref(&p.out),
-            false => p.outputs.as_slice(),
-        };
-        regs.iter().all(|r| {
-            matches!(
-                p.kinds.get(*r as usize),
-                Some(LaneKind::Num | LaneKind::Bool | LaneKind::Str)
-            )
-        })
-    }
-
     fn safe(&self, artifact: &EvalArtifact) -> &[Iteration] {
         self.safe.get_or_init(|| {
             let mut found: Vec<Iteration> = Vec::new();
@@ -85,7 +71,18 @@ impl PolicyPlan {
             !sheet
                 .entries
                 .iter()
-                .any(|e| Sheet::related(&e.path, path).is_some())
+                .any(|e| match Sheet::related(&e.path, path) {
+                    Some(std::cmp::Ordering::Less) => {
+                        let rest = &path[e.path.len() + 1..];
+                        (0..sheet.rows).any(|row| {
+                            e.leaf
+                                .get(row)
+                                .dot(rest)
+                                .is_some_and(|value| !matches!(value, Variable::Null))
+                        })
+                    }
+                    related => related.is_some(),
+                })
                 && !sheet.refs.iter().any(|r| Sheet::related(r, path).is_some())
                 && self.flats().enumerate().all(|(block, plan)| {
                     plan.iteration.is_some()
@@ -442,10 +439,17 @@ impl PolicyPlan {
                 members: ByBlock::default(),
                 kin: Vec::new(),
                 ordered: false,
+                trusted: Vec::new(),
+                segment: 0,
+                starts: Vec::new(),
+                late: Vec::new(),
+                held: Vec::new(),
+                raised: Vec::new(),
                 faults: Vec::new(),
                 counts: Paths::default(),
                 present: self.gates.iter().map(|_| OnceCell::new()).collect(),
                 absent,
+                listed: Vec::new(),
                 owners: self.owners.get_or_init(|| {
                     self.flats()
                         .map(|plan| plan.iteration.as_ref().map(|(_, path, _)| path.clone()))
@@ -453,6 +457,7 @@ impl PolicyPlan {
                 }),
             };
             pass.walk(self.root.clone(), live);
+            pass.settle();
             for &(row, why) in pass.fallback.reasons() {
                 if pass.state.failures.is_none(row) {
                     pass.state

@@ -8,7 +8,6 @@ mod schedule;
 pub(crate) mod site;
 pub(crate) mod validator;
 
-
 use crate::compiled::core::special::Specialized;
 use crate::compiled::leaf::Literal;
 use crate::compiled::pinning::Located;
@@ -163,7 +162,7 @@ pub(crate) struct PolicyPlan {
     plans: Vec<BlockPlan>,
     roots: Vec<Arc<str>>,
     root: Arc<Segment>,
-    special: std::sync::RwLock<Specialized<(usize, u64), Arc<LaneProgram>>>,
+    special: std::sync::RwLock<Specialized<(usize, u64), Option<Arc<LaneProgram>>>>,
     safe: std::sync::OnceLock<Vec<Iteration>>,
     quiet: std::sync::OnceLock<Vec<bool>>,
     owners: std::sync::OnceLock<Vec<Option<Arc<str>>>>,
@@ -313,13 +312,13 @@ impl PolicyPlan {
     ) -> Option<Arc<LaneProgram>> {
         let key = (program.program().id as usize, Self::signature(columns));
         if let Some(found) = self.special.read().ok().and_then(|cache| cache.get(&key)) {
-            return Some(found);
+            return found;
         }
-        let built = Arc::new(program.specialize_columns(columns).ok()?);
+        let built = program.specialize_columns(columns).ok().map(Arc::new);
         if let Ok(mut cache) = self.special.write() {
             cache.insert(key, built.clone());
         }
-        Some(built)
+        built
     }
 
     fn lane_safe(artifact: &EvalArtifact, owner: &BlockRef, rule: &Block, iter_path: &str) -> bool {

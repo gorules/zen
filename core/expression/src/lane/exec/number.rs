@@ -1,4 +1,3 @@
-use super::frame::Fault;
 use super::frame::{Buffers, Frame};
 use super::Executor;
 use crate::compiler::Compare;
@@ -59,7 +58,9 @@ impl Executor {
         numbers: Option<(&[i64], &[u8])>,
     ) -> Option<(i64, u8)> {
         let (mant, scales) = numbers?;
-        let scale = *scales.first()?;
+        let Some(&scale) = scales.first() else {
+            return matches!(function, InternalFunction::Sum).then_some((0, 0));
+        };
         let uniform = scales.iter().all(|s| *s == scale);
         match function {
             InternalFunction::Sum if uniform => match Self::reduce_ints(function, mant)? {
@@ -469,18 +470,6 @@ impl Executor {
         }
         for lane in Lanes::of(slow) {
             let (x, y) = (f.operand_value(a, lane), f.operand_value(b, lane));
-            let numeric = matches!((&x, &y), (Variable::Number(_), Variable::Number(_)));
-            let unsupported = match op {
-                NumOp::Add => None,
-                NumOp::Subtract => Some("Subtract"),
-                NumOp::Multiply => Some("Multiply"),
-                NumOp::Divide => Some("Divide"),
-                NumOp::Modulo => Some("Modulo"),
-            };
-            if let (false, Some(opcode)) = (numeric, unsupported) {
-                f.fault(lane, Fault::Unsupported(opcode));
-                continue;
-            }
             let r = match op {
                 NumOp::Add => Ops::add(x, y),
                 NumOp::Subtract => Ops::subtract(x, y),

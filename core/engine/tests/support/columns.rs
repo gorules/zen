@@ -471,9 +471,14 @@ impl Built {
                     Child::Text(o, d) => Dictionary::Text {
                         offsets: o,
                         data: d,
+                        valid: None,
                     },
-                    Child::Scaled(m, sc) => Dictionary::Scaled { mant: m, scale: sc },
-                    Child::Bool(bits) => Dictionary::Bool { bits },
+                    Child::Scaled(m, sc) => Dictionary::Scaled {
+                        mant: m,
+                        scale: sc,
+                        valid: None,
+                    },
+                    Child::Bool(bits) => Dictionary::Bool { bits, valid: None },
                     Child::Struct(_, _, fallback) => return Some(Values::Any(fallback)),
                 },
             },

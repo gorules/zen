@@ -5,10 +5,32 @@ use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal, Sto
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Binding, CellSet, LaneProgram, LaneRunner, SourceInfo, Values};
+use zen_expression::lane::{
+    Binding, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Values,
+};
 use zen_expression::Variable;
 
 pub(super) type OutputCell = (Option<Literal>, Option<OutSource>);
+
+#[derive(Clone, Copy)]
+pub(super) enum Dollar<'r> {
+    Path(&'r str),
+    Column(LaneColumn<'r>),
+}
+
+pub(super) enum Held {
+    Path(String),
+    Column(Array),
+}
+
+impl Held {
+    pub(super) fn dollar(&self) -> Dollar<'_> {
+        match self {
+            Held::Path(path) => Dollar::Path(path),
+            Held::Column(array) => Dollar::Column(array.column()),
+        }
+    }
+}
 type BuiltCache = ahash::HashMap<(u64, usize, u8), Option<Rc<Built>>>;
 
 #[derive(Default)]
@@ -131,16 +153,24 @@ impl Table {
         bound: &Bound,
         cells: &CellSet,
         other: usize,
-        reference: &str,
+        dollar: Dollar,
         rows: &[usize],
         mut sink: impl FnMut(usize, bool),
     ) {
         let Some((program, _)) = cells.other(other).filter(|_| !rows.is_empty()) else {
             return;
         };
-        let bind = |key: &str| Self::rebound(bound, reference, key).unwrap_or(Binding::Row);
+        let bind = |key: &str| Self::rebound(bound, dollar, key).unwrap_or(Binding::Row);
         let mut outs = Outs::take();
-        bound.export_with(runner, program, Some(rows), &bind, &mut outs, |_, _, _| {});
+        match dollar {
+            Dollar::Path(_) => {
+                bound.export_with(runner, program, Some(rows), &bind, &mut outs, |_, _, _| {})
+            }
+            Dollar::Column(column) => {
+                let columns = bound.columns.clone().column("$", column);
+                bound.export_over(&columns, runner, program, Some(rows), &bind, &mut outs);
+            }
+        }
         let truths = outs
             .first_mut()
             .map(|out| Leaf::typed(Array::from_output(out)).truths(rows.len()));
@@ -149,26 +179,31 @@ impl Table {
         }
     }
 
-    fn rebound(bound: &Bound, reference: &str, key: &str) -> Option<Binding> {
+    fn rebound(bound: &Bound, dollar: Dollar, key: &str) -> Option<Binding> {
         let rest = match key.strip_prefix('$') {
             Some(rest) if rest.is_empty() || rest.starts_with('.') => rest,
             Some(_) if !key.starts_with("$nodes") => return None,
             _ => return Some((bound.bind)(key)),
         };
-        match (bound.bind)(&format!("{reference}{rest}")) {
-            Binding::Row => None,
-            binding => Some(binding),
+        match dollar {
+            Dollar::Path(reference) => match (bound.bind)(&format!("{reference}{rest}")) {
+                Binding::Row => None,
+                binding => Some(binding),
+            },
+            Dollar::Column(_) => rest
+                .is_empty()
+                .then_some(Binding::Column(bound.columns.columns.len())),
         }
     }
 
-    pub(super) fn referenced(bound: &Bound, cells: &CellSet, reference: &str) -> bool {
+    pub(super) fn referenced(bound: &Bound, cells: &CellSet, dollar: Dollar) -> bool {
         (0..cells.others()).all(|other| {
             cells.other(other).is_some_and(|(program, _)| {
                 let p = program.program();
                 !p.opaque()
                     && p.site_keys.iter().all(|key| {
                         key.as_deref()
-                            .is_some_and(|key| Self::rebound(bound, reference, key).is_some())
+                            .is_some_and(|key| Self::rebound(bound, dollar, key).is_some())
                     })
             })
         })

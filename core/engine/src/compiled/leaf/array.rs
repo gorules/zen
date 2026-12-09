@@ -19,9 +19,10 @@ pub(crate) enum Store {
         dict: Rc<Dict>,
     },
     Any(Vec<Variable>),
+    Date(Vec<Option<chrono::DateTime<chrono_tz::Tz>>>),
     List {
         offsets: Vec<i32>,
-        child: Box<Store>,
+        child: Box<Array>,
     },
 }
 
@@ -66,6 +67,63 @@ impl Array {
                 })
                 .collect(),
         )
+    }
+
+    fn list(out: &Output) -> Option<Store> {
+        let Shape::List(child) = out.shape() else {
+            return None;
+        };
+        let plain = matches!(child.shape(), Shape::Scalar)
+            && child.failed().iter().all(|w| *w == 0)
+            && child.codes().is_none()
+            && out.offsets().len() == out.len() + 1;
+        if !plain {
+            return None;
+        }
+        let ends = |offsets: &[u32]| -> Option<Vec<i32>> {
+            offsets.iter().map(|o| i32::try_from(*o).ok()).collect()
+        };
+        let items = child.len();
+        let boxed = child.boxed_values();
+        let nulls = boxed
+            .iter()
+            .all(|(_, value)| matches!(value, Variable::Null));
+        let valid = (nulls && !boxed.is_empty()).then(|| {
+            let mut bits = Bits::ones(items);
+            for (at, _) in boxed {
+                Bits::set(&mut bits, *at as usize, false);
+            }
+            bits
+        });
+        let values = match child.kind() {
+            _ if child.is_empty() => Store::Scaled {
+                mant: Vec::new(),
+                scale: Vec::new(),
+            },
+            Kind::Num if nulls => Store::Scaled {
+                mant: child.mantissas().to_vec(),
+                scale: child.scales().to_vec(),
+            },
+            Kind::Bool if nulls => Store::Bool(child.bools().to_vec()),
+            Kind::Str if nulls => Store::Text {
+                offsets: ends(child.offsets())?,
+                data: String::from_utf8(child.data().to_vec()).ok()?,
+            },
+            _ => {
+                return Some(Store::List {
+                    offsets: ends(out.offsets())?,
+                    child: Box::new(Self::any(child)),
+                })
+            }
+        };
+        Some(Store::List {
+            offsets: ends(out.offsets())?,
+            child: Box::new(Array {
+                values,
+                valid,
+                rows: items,
+            }),
+        })
     }
 
     pub fn single(out: &Output) -> Option<Variable> {
@@ -134,6 +192,7 @@ impl Array {
                 Store::Scaled { mant, scale }
             }
             Kind::Bool if scalar => Store::Bool(out.take_bits()),
+            Kind::Date if scalar => Store::Date(out.take_dates()),
             Kind::Str
                 if i32::try_from(out.data().len()).is_ok()
                     && std::str::from_utf8(out.data()).is_ok() =>
@@ -144,6 +203,10 @@ impl Array {
                     data: String::from_utf8(data).unwrap_or_default(),
                 }
             }
+            Kind::List => match Self::list(out) {
+                Some(store) => store,
+                None => return Self::any(out),
+            },
             Kind::Dyn if scalar && out.boxed_values().is_empty() => {
                 let failed = out.failed().to_vec();
                 let mut values = out.take_values();
@@ -208,19 +271,30 @@ impl Array {
                 values: dict.dictionary(),
             },
             Store::Any(values) => Values::Any(values),
+            Store::Date(values) => Values::Date(values),
             Store::List { offsets, child } => Values::List {
                 offsets,
-                child: match child.as_ref() {
-                    Store::Text { offsets, data } => Dictionary::Text { offsets, data },
-                    Store::Scaled { mant, scale } => Dictionary::Scaled { mant, scale },
-                    Store::Bool(bits) => Dictionary::Bool { bits },
-                    _ => Dictionary::Any(&[]),
-                },
+                child: child.dictionary(),
             },
         };
         match &self.valid {
             Some(bits) => Column::with_validity(values, bits, 0),
             None => Column::new(values),
+        }
+    }
+
+    fn dictionary(&self) -> Dictionary<'_> {
+        let valid = self.valid.as_deref();
+        match &self.values {
+            Store::Text { offsets, data } => Dictionary::Text {
+                offsets,
+                data,
+                valid,
+            },
+            Store::Scaled { mant, scale } => Dictionary::Scaled { mant, scale, valid },
+            Store::Bool(bits) => Dictionary::Bool { bits, valid },
+            Store::Any(values) => Dictionary::Any(values),
+            Store::Coded { .. } | Store::Date(_) | Store::List { .. } => Dictionary::Any(&[]),
         }
     }
 
@@ -230,55 +304,23 @@ impl Array {
         valid: Option<(&[u64], usize)>,
         positions: &[usize],
     ) -> Option<Store> {
-        let range = |p: usize| -> (usize, usize) {
+        if let Dictionary::Column(_) = child {
+            return None;
+        }
+        let mut ends = Vec::with_capacity(positions.len() + 1);
+        ends.push(0i32);
+        let mut items = Vec::new();
+        for &p in positions {
             let live = valid.is_none_or(|(bits, at)| Bits::get(bits, at + p));
-            match (live, offsets.get(p), offsets.get(p + 1)) {
-                (true, Some(a), Some(b)) => (*a as usize, (*b as usize).max(*a as usize)),
-                _ => (0, 0),
+            if let (true, Some(a), Some(b)) = (live, offsets.get(p), offsets.get(p + 1)) {
+                let a = usize::try_from(*a).ok()?;
+                items.extend(a..usize::try_from(*b).ok()?.max(a));
             }
-        };
-        let mut out = Vec::with_capacity(positions.len() + 1);
-        out.push(0i32);
-        let child = match child {
-            Dictionary::Text { offsets: co, data } => {
-                let (mut offsets, mut text) = (vec![0i32], String::new());
-                for &p in positions {
-                    let (a, b) = range(p);
-                    for i in a..b {
-                        text.push_str(data.get(*co.get(i)? as usize..*co.get(i + 1)? as usize)?);
-                        offsets.push(i32::try_from(text.len()).ok()?);
-                    }
-                    out.push(i32::try_from(offsets.len() - 1).ok()?);
-                }
-                Store::Text {
-                    offsets,
-                    data: text,
-                }
-            }
-            Dictionary::Scaled { mant, scale } => {
-                let (mut m, mut sc) = (Vec::new(), Vec::new());
-                for &p in positions {
-                    let (a, b) = range(p);
-                    m.extend_from_slice(mant.get(a..b)?);
-                    sc.extend_from_slice(scale.get(a..b)?);
-                    out.push(i32::try_from(m.len()).ok()?);
-                }
-                Store::Scaled { mant: m, scale: sc }
-            }
-            Dictionary::Bool { bits } => {
-                let mut flat: Vec<bool> = Vec::new();
-                for &p in positions {
-                    let (a, b) = range(p);
-                    flat.extend((a..b).map(|i| Bits::get(bits, i)));
-                    out.push(i32::try_from(flat.len()).ok()?);
-                }
-                Store::Bool(Bits::of(flat.len(), |i| flat[i]))
-            }
-            _ => return None,
-        };
+            ends.push(i32::try_from(items.len()).ok()?);
+        }
         Some(Store::List {
-            offsets: out,
-            child: Box::new(child),
+            offsets: ends,
+            child: Box::new(Self::gather(&child.column(), &items)),
         })
     }
 
@@ -292,16 +334,19 @@ impl Array {
         if size > positions.len().max(64) {
             return None;
         }
+        if values.column().validity.is_some() {
+            return None;
+        }
         let dict = match values {
-            Dictionary::Text { offsets, data } => Dict::Text {
+            Dictionary::Text { offsets, data, .. } => Dict::Text {
                 offsets: offsets.get(..=size)?.to_vec(),
                 data: data.to_string(),
             },
-            Dictionary::Scaled { mant, scale } => Dict::Scaled {
+            Dictionary::Scaled { mant, scale, .. } => Dict::Scaled {
                 mant: mant.get(..size)?.to_vec(),
                 scale: scale.get(..size)?.to_vec(),
             },
-            Dictionary::Bool { bits } => Dict::Bool(bits.to_vec()),
+            Dictionary::Bool { bits, .. } => Dict::Bool(bits.to_vec()),
             _ => return None,
         };
         let codes: Rc<[i32]> = positions
@@ -387,6 +432,12 @@ impl Array {
             Values::Bool { bits, offset } => {
                 Store::Bool(Bits::of(rows, |i| Bits::get(bits, offset + positions[i])))
             }
+            Values::Date(dates) => Store::Date(
+                positions
+                    .iter()
+                    .map(|&p| dates.get(p).copied().flatten())
+                    .collect(),
+            ),
             Values::Text { .. } | Values::Utf8 { .. } => {
                 let mut offsets = Vec::with_capacity(rows + 1);
                 let mut data = String::new();
@@ -435,7 +486,9 @@ impl Array {
     pub fn broadcast(&self, rows: usize) -> Option<Array> {
         let valid = self.valid.as_deref().is_none_or(|bits| Bits::get(bits, 0));
         let (dict, code) = match &self.values {
-            Store::List { .. } => return Some(Self::gather(&self.column(), &vec![0; rows])),
+            Store::List { .. } | Store::Date(_) => {
+                return Some(Self::gather(&self.column(), &vec![0; rows]))
+            }
             Store::Scaled { mant, scale } => (
                 Rc::new(Dict::Scaled {
                     mant: vec![*mant.first()?],
@@ -577,7 +630,7 @@ impl Array {
                     }
                 }
             }
-            Store::Bool(_) | Store::List { .. } => {
+            Store::Bool(_) | Store::List { .. } | Store::Date(_) => {
                 let positions: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
                 return self.pick(&positions);
             }

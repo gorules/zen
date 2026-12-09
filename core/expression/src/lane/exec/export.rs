@@ -343,24 +343,22 @@ impl<M: LaneSet> Frame<M> {
             Kind::Str if out.coding() => {
                 let boxed = self.boxed[r] & lanes & !failed;
                 let plain = lanes & !failed & !boxed;
-                let mut seen: Vec<((u32, u32), i32)> = Vec::new();
+                let mut seen: Option<((u32, u32), i32)> = None;
                 for lane in 0..n {
                     if !plain.get(lane) {
                         out.push_empty();
                         continue;
                     }
                     let span = self.spans[base + lane];
-                    match (out.coding(), seen.iter().find(|(s, _)| *s == span)) {
-                        (true, Some((_, code))) => out.push_code(*code),
+                    match (out.coding(), seen) {
+                        (true, Some((last, code))) if last == span => out.push_code(code),
                         _ => {
                             out.push_text(
                                 self.arena
                                     .get(span.0 as usize..span.1 as usize)
                                     .unwrap_or_default(),
                             );
-                            if let Some(code) = out.last_code() {
-                                seen.push((span, code));
-                            }
+                            seen = out.last_code().map(|code| (span, code));
                         }
                     }
                 }

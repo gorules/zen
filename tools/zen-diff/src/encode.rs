@@ -316,7 +316,11 @@ impl<'b> Recoded<'b> {
             (_, Foreign::Temporal(temporal)) => Values::Temporal(temporal),
             (Store::Dict(keys, offsets, data), _) => Values::Dict {
                 keys,
-                values: Dictionary::Text { offsets, data },
+                values: Dictionary::Text {
+                    offsets,
+                    data,
+                    valid: None,
+                },
             },
             (Store::Bits(bits, offset), _) => Values::Bool {
                 bits,

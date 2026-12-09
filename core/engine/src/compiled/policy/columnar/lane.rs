@@ -1,7 +1,8 @@
 use super::{Bind, Extent, Failed, Fields, Leaves, Pass, Sheet, Slot};
 use crate::compiled::bound::Outs;
 use crate::compiled::leaf::Leaf;
-use crate::compiled::policy::PolicyPlan;
+use crate::compiled::policy::entity::Entity;
+use crate::compiled::shred::Shred;
 use smallvec::{smallvec, SmallVec};
 use std::sync::Arc;
 use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneProgram, Values};
@@ -29,7 +30,15 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .iter()
                 .any(|e| e.active && e.path.as_ref() == key.as_str() && !e.flat())
         });
-        let cached = nested || !PolicyPlan::scalar(program);
+        let cached = nested
+            || (!Self::scalar(program)
+                && p.site_keys.iter().flatten().any(|key| {
+                    self.sheet
+                        .entities
+                        .iter()
+                        .position(|e| e.active && e.path.as_ref() == key.as_str())
+                        .is_some_and(|at| self.escaping(at, program))
+                }));
         if cached {
             for key in p.site_keys.iter().flatten() {
                 if let Some(entity) = self
@@ -87,48 +96,71 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .collect();
             stale.into_iter().for_each(|at| self.retire(at));
         }
+        let shredded: SmallVec<[(usize, usize); 2]> = p
+            .site_keys
+            .iter()
+            .zip(p.item_sites().iter())
+            .filter_map(|(key, items)| {
+                let (key, items) = key.as_deref().zip(items.as_deref())?;
+                if self
+                    .sheet
+                    .entities
+                    .iter()
+                    .any(|e| e.active && e.path.as_ref() == key)
+                {
+                    return None;
+                }
+                let Bind::Column(entry) = self.sheet.bind(key, positions, false) else {
+                    return None;
+                };
+                Some((entry, self.listing(entry, items)?))
+            })
+            .collect();
         let mut columns = Columns::new(self.sheet.rows);
         let mut used: SmallVec<[Slot; 8]> = SmallVec::new();
         let mut chains: Vec<(Arc<str>, Vec<(usize, Arc<str>)>)> = Vec::new();
         let mut rows = false;
         let mut bound: SmallVec<[Binding; 8]> = SmallVec::new();
         bound.extend(p.site_keys.iter().map(|key| {
-                let slot = match key.as_deref() {
-                    None => return Binding::Row,
-                    Some(key) => match self
-                        .sheet
-                        .entities
-                        .iter()
-                        .position(|e| e.active && e.path.as_ref() == key)
-                    {
-                        Some(entity) => Slot::Composed(entity),
-                        None => match self.sheet.bind(key, positions, false) {
-                            Bind::Absent => return Binding::Absent,
-                            Bind::Row => match chains.iter().position(|(k, _)| k.as_ref() == key) {
-                                Some(at) => Slot::Under(at),
-                                None => match self.projected(key, positions) {
-                                    Some(chain) => {
-                                        chains.push((Arc::from(key), chain));
-                                        Slot::Under(chains.len() - 1)
-                                    }
-                                    None => {
-                                        rows = true;
-                                        return Binding::Row;
-                                    }
-                                },
+            let slot = match key.as_deref() {
+                None => return Binding::Row,
+                Some(key) => match self
+                    .sheet
+                    .entities
+                    .iter()
+                    .position(|e| e.active && e.path.as_ref() == key)
+                {
+                    Some(entity) => Slot::Composed(entity),
+                    None => match self.sheet.bind(key, positions, false) {
+                        Bind::Absent => return Binding::Absent,
+                        Bind::Row => match chains.iter().position(|(k, _)| k.as_ref() == key) {
+                            Some(at) => Slot::Under(at),
+                            None => match self.projected(key, positions) {
+                                Some(chain) => {
+                                    chains.push((Arc::from(key), chain));
+                                    Slot::Under(chains.len() - 1)
+                                }
+                                None => {
+                                    rows = true;
+                                    return Binding::Row;
+                                }
                             },
-                            Bind::Column(entry) => Slot::Entry(entry),
+                        },
+                        Bind::Column(entry) => match shredded.iter().find(|(e, _)| *e == entry) {
+                            Some(&(_, at)) => Slot::Listed(at),
+                            None => Slot::Entry(entry),
                         },
                     },
-                };
-                match used.iter().position(|e| *e == slot) {
-                    Some(at) => Binding::Column(at),
-                    None => {
-                        used.push(slot);
-                        Binding::Column(used.len() - 1)
-                    }
+                },
+            };
+            match used.iter().position(|e| *e == slot) {
+                Some(at) => Binding::Column(at),
+                None => {
+                    used.push(slot);
+                    Binding::Column(used.len() - 1)
                 }
-            }));
+            }
+        }));
         let scopes = match rows {
             true => {
                 if crate::compiled::census::Census::on() {
@@ -144,27 +176,27 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         let mut views: SmallVec<[(Arc<str>, Leaf<'a>); 8]> = SmallVec::new();
         views.extend(used.iter().filter_map(|slot| match slot {
-                Slot::Entry(entry) => Some((
-                    self.sheet.entries[*entry].path.clone(),
-                    self.sheet.entries[*entry].leaf.clone(),
-                )),
-                Slot::Composed(at) if cached => {
-                    let entity = &self.sheet.entities[*at];
-                    let values: Vec<Variable> = (0..self.sheet.rows)
-                        .map(|row| entity.compose(row).unwrap_or(Variable::Null))
-                        .collect();
-                    Some((entity.path.clone(), Leaf::Any(values.into())))
-                }
-                Slot::Composed(_) => None,
-                Slot::Under(at) => {
-                    let (key, chain) = &chains[*at];
-                    let mut values = vec![Variable::Null; self.sheet.rows];
-                    positions
-                        .iter()
-                        .for_each(|&row| values[row] = self.under(chain, row));
-                    Some((key.clone(), Leaf::Any(values.into())))
-                }
-            }));
+            Slot::Entry(entry) => Some((
+                self.sheet.entries[*entry].path.clone(),
+                self.sheet.entries[*entry].leaf.clone(),
+            )),
+            Slot::Composed(at) if cached => {
+                let entity = &self.sheet.entities[*at];
+                let values: Vec<Variable> = (0..self.sheet.rows)
+                    .map(|row| entity.compose(row).unwrap_or(Variable::Null))
+                    .collect();
+                Some((entity.path.clone(), Leaf::Any(values.into())))
+            }
+            Slot::Composed(_) | Slot::Listed(_) => None,
+            Slot::Under(at) => {
+                let (key, chain) = &chains[*at];
+                let mut values = vec![Variable::Null; self.sheet.rows];
+                positions
+                    .iter()
+                    .for_each(|&row| values[row] = self.under(chain, row));
+                Some((key.clone(), Leaf::Any(values.into())))
+            }
+        }));
         let parts: Vec<Fields<'a>> = used
             .iter()
             .filter_map(|slot| match slot {
@@ -172,6 +204,17 @@ impl<'s, 'a> Pass<'s, 'a> {
                     let entity = &self.sheet.entities[*at];
                     Some(Fields {
                         entity: *at,
+                        listed: false,
+                        leaves: (0..entity.fields.len())
+                            .map(|f| (entity.fields[f].name.clone(), entity.view(f)))
+                            .collect(),
+                    })
+                }
+                Slot::Listed(at) => {
+                    let entity = self.listed[*at].entity.as_ref()?;
+                    Some(Fields {
+                        entity: *at,
+                        listed: true,
                         leaves: (0..entity.fields.len())
                             .map(|f| (entity.fields[f].name.clone(), entity.view(f)))
                             .collect(),
@@ -180,15 +223,20 @@ impl<'s, 'a> Pass<'s, 'a> {
                 _ => None,
             })
             .collect();
+        let (listed, entities) = (&self.listed, &self.sheet.entities);
+        let owner = |part: &Fields| match part.listed {
+            true => listed[part.entity].entity.as_ref(),
+            false => entities.get(part.entity),
+        };
         let shapes: Vec<Extent<'_>> = parts
             .iter()
-            .map(|part| {
-                let entity = &self.sheet.entities[part.entity];
-                Extent {
+            .filter_map(|part| {
+                let entity = owner(part)?;
+                Some(Extent {
                     len: entity.frame.children,
                     offsets: entity.frame.offsets.as_ref(),
                     validity: entity.frame.validity.as_deref().map(|bits| (bits, 0)),
-                }
+                })
             })
             .collect();
         let fields: Vec<Vec<(&str, Column)>> = parts
@@ -214,9 +262,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             .iter()
             .zip(&shapes)
             .zip(&parts)
-            .map(|((child, shape), part)| {
-                (
-                    self.sheet.entities[part.entity].path.as_ref(),
+            .filter_map(|((child, shape), part)| {
+                Some((
+                    owner(part)?.path.as_ref(),
                     Column {
                         values: Values::List {
                             offsets: shape.offsets,
@@ -224,7 +272,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                         },
                         validity: shape.validity,
                     },
-                )
+                ))
             })
             .collect();
         let (mut next_view, mut next_list) = (views.iter(), lists.iter());
@@ -236,7 +284,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                         columns = columns.column(path.as_ref(), view.column());
                     }
                 }
-                (Slot::Composed(_), false) => {
+                (Slot::Composed(_), false) | (Slot::Listed(_), _) => {
                     if let Some((path, list)) = next_list.next() {
                         columns = columns.column(path, *list);
                     }
@@ -269,6 +317,66 @@ impl<'s, 'a> Pass<'s, 'a> {
         outs.iter_mut()
             .for_each(zen_expression::lane::Output::prefer_text);
         (leaves, failed)
+    }
+
+    fn listing(&mut self, entry: usize, items: &[Arc<str>]) -> Option<usize> {
+        let leaf = &self.sheet.entries[entry].leaf;
+        let Values::Any(values) = leaf.column().values else {
+            return None;
+        };
+        let source = values.as_ptr();
+        let at = match self.listed.iter().position(|listed| listed.entry == entry) {
+            Some(at) if Self::backing(&self.listed[at].source) == Some(source) => at,
+            found => {
+                let listed = super::Listed {
+                    entry,
+                    source: leaf.clone(),
+                    entity: self.shredded(entry, values),
+                };
+                match found {
+                    Some(at) => {
+                        self.listed[at] = listed;
+                        at
+                    }
+                    None => {
+                        self.listed.push(listed);
+                        self.listed.len() - 1
+                    }
+                }
+            }
+        };
+        let entity = self.listed[at].entity.as_ref()?;
+        items
+            .iter()
+            .all(|name| {
+                entity.field(name).is_none_or(|field| {
+                    !matches!(entity.fields[field].leaf.column().values, Values::Any(_))
+                })
+            })
+            .then_some(at)
+    }
+
+    fn backing(leaf: &Leaf) -> Option<*const Variable> {
+        match leaf.column().values {
+            Values::Any(values) => Some(values.as_ptr()),
+            _ => None,
+        }
+    }
+
+    fn shredded(&self, entry: usize, values: &[Variable]) -> Option<Entity<'a>> {
+        let first = values
+            .iter()
+            .find(|value| !matches!(value, Variable::Null))?;
+        if !matches!(first, Variable::Array(_)) {
+            return None;
+        }
+        let shred = Shred::of(&self.sheet.entries[entry].leaf.column(), self.sheet.rows)?;
+        if !shred.hosted.is_empty() {
+            return None;
+        }
+        let path = self.sheet.entries[entry].path.clone();
+        let entity = Entity::shredded(path.clone(), path, None, entry, shred);
+        entity.flat().then_some(entity)
     }
 
     fn projected(&self, key: &str, positions: &[usize]) -> Option<Vec<(usize, Arc<str>)>> {

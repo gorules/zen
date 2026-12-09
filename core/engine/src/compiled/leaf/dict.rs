@@ -78,9 +78,17 @@ impl Dict {
 
     pub(super) fn dictionary(&self) -> Dictionary<'_> {
         match self {
-            Dict::Text { offsets, data } => Dictionary::Text { offsets, data },
-            Dict::Scaled { mant, scale } => Dictionary::Scaled { mant, scale },
-            Dict::Bool(bits) => Dictionary::Bool { bits },
+            Dict::Text { offsets, data } => Dictionary::Text {
+                offsets,
+                data,
+                valid: None,
+            },
+            Dict::Scaled { mant, scale } => Dictionary::Scaled {
+                mant,
+                scale,
+                valid: None,
+            },
+            Dict::Bool(bits) => Dictionary::Bool { bits, valid: None },
             Dict::Any(values) => Dictionary::Any(values),
         }
     }

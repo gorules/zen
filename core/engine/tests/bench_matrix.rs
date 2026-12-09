@@ -128,7 +128,9 @@ impl Matrix {
     }
 
     fn graph(&mut self, job: GraphJob) {
-        if std::env::var("BENCH_CASE").is_ok_and(|case| !job.case.contains(&case)) {
+        if std::env::var("BENCH_CASE")
+            .is_ok_and(|case| !case.split('|').any(|case| job.case.contains(case)))
+        {
             return;
         }
         let rows = self.cycled(&job.rows);
@@ -544,7 +546,9 @@ impl Matrix {
     }
 
     fn policy(&mut self, job: PolicyJob) {
-        if std::env::var("BENCH_CASE").is_ok_and(|case| !job.case.contains(&case)) {
+        if std::env::var("BENCH_CASE")
+            .is_ok_and(|case| !case.split('|').any(|case| job.case.contains(case)))
+        {
             return;
         }
         let rows = self.cycled(&job.rows);

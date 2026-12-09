@@ -122,12 +122,20 @@ impl<'a> Bound<'a> {
         program: &LaneProgram,
         bind: &dyn Fn(&str) -> Binding,
     ) -> Option<Rc<LaneProgram>> {
+        Self::specialized_over(&self.columns, program, bind)
+    }
+
+    fn specialized_over(
+        columns: &Columns,
+        program: &LaneProgram,
+        bind: &dyn Fn(&str) -> Binding,
+    ) -> Option<Rc<LaneProgram>> {
         let p = program.program();
         let signature: Vec<Option<Kind>> = p
             .keys
             .iter()
             .map(|key| match bind(key) {
-                Binding::Column(index) => self.columns.columns.get(index).map(|(_, c)| c.kind()),
+                Binding::Column(index) => columns.columns.get(index).map(|(_, c)| c.kind()),
                 _ => None,
             })
             .collect();
@@ -140,7 +148,7 @@ impl<'a> Bound<'a> {
         Self::SPECIALIZED.with_borrow_mut(|cache| {
             cache.get_or_insert_with((p.id, signature), || {
                 program
-                    .specialize_bound(&self.columns, bind)
+                    .specialize_bound(columns, bind)
                     .ok()
                     .map(Rc::new)
             })
@@ -198,6 +206,29 @@ impl<'a> Bound<'a> {
             subset,
             outs,
             failure,
+        );
+    }
+
+    pub fn export_over(
+        &self,
+        columns: &Columns,
+        runner: &mut LaneRunner,
+        program: &LaneProgram,
+        subset: Option<&[usize]>,
+        bind: &dyn Fn(&str) -> Binding,
+        outs: &mut Vec<Output>,
+    ) {
+        let specialized = Self::specialized_over(columns, program, bind);
+        let program = specialized.as_deref().unwrap_or(program);
+        runner.evaluate_bound_into(
+            program,
+            &self.context,
+            self.scopes(),
+            columns,
+            bind,
+            subset,
+            outs,
+            |_, _, _| {},
         );
     }
 }

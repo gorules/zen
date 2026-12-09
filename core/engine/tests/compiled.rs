@@ -618,6 +618,7 @@ async fn columnar_tables_match_coded_nulls_against_null_cells() {
         values: Dictionary::Text {
             offsets: &[0, 1, 1],
             data: "x",
+            valid: None,
         },
     });
     let columns = Columns::new(keys.len()).column("k", column);

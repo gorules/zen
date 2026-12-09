@@ -37,6 +37,7 @@ pub(super) enum Bind {
 pub(super) enum Slot {
     Entry(usize),
     Composed(usize),
+    Listed(usize),
     Under(usize),
 }
 
@@ -347,6 +348,36 @@ impl<'a> Sheet<'a> {
             .find(|entity| entity.active && entity.entry == index)
     }
 
+    fn nulled(&self, entity: &Entity, row: usize) -> bool {
+        let Some(entry) = self.entries.get(entity.entry) else {
+            return false;
+        };
+        entity.frame.range(row).is_none()
+            && entry.input
+            && matches!(entry.leaf.get(row), Variable::Null)
+            && Self::present(entry, row)
+    }
+
+    fn records(&self, entity: &Entity<'a>) -> Leaf<'a> {
+        let records = entity.records(self.rows);
+        if entity.frame.validity.is_none() {
+            return records;
+        }
+        let located: Vec<(usize, usize)> = (0..self.rows)
+            .map(|row| match self.nulled(entity, row) {
+                true => (1, 0),
+                false => (0, row),
+            })
+            .collect();
+        match located.iter().any(|&(piece, _)| piece == 1) {
+            true => Leaf::stitched(
+                vec![records, Leaf::Any(Rc::from([Variable::Null]))],
+                located.into(),
+            ),
+            false => records,
+        }
+    }
+
     pub(super) fn retire(&mut self, at: usize) {
         let Some(entity) = self.entities.get(at).filter(|entity| entity.active) else {
             return;
@@ -356,6 +387,8 @@ impl<'a> Sheet<'a> {
         for (row, value) in values.iter_mut().enumerate() {
             if let Some(composed) = entity.compose(row) {
                 *value = composed;
+                Bits::set(&mut present, row, true);
+            } else if self.nulled(entity, row) {
                 Bits::set(&mut present, row, true);
             }
         }
@@ -403,6 +436,8 @@ impl<'a> Sheet<'a> {
             if let Some(entity) = self.active(index) {
                 if let Some(composed) = entity.compose(row) {
                     object.dot_insert(&entry.path, composed);
+                } else if self.nulled(entity, row) {
+                    object.dot_insert(&entry.path, Variable::Null);
                 }
                 continue;
             }
@@ -566,7 +601,7 @@ impl<'a> Sheet<'a> {
                             if let Some(entity) = self.active(index) {
                                 return (
                                     entry.path.clone(),
-                                    OutputColumn::exact(entity.records(self.rows)),
+                                    OutputColumn::exact(self.records(entity)),
                                 );
                             }
                             let leaf = match &entry.present {

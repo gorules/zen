@@ -713,6 +713,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
                     values: Dictionary::Text {
                         offsets: &kind_offsets,
                         data: &kind_data,
+                        valid: None,
                     },
                 }),
             ),
@@ -724,6 +725,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
                         values: Dictionary::Text {
                             offsets: &date_offsets,
                             data: &date_data,
+                            valid: None,
                         },
                     },
                     &date_valid,
@@ -745,6 +747,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
             values: Dictionary::Text {
                 offsets: &root_offsets,
                 data: &root_data,
+                valid: None,
             },
         });
         let placed = Column::new(Values::Dict {
@@ -752,6 +755,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
             values: Dictionary::Text {
                 offsets: &date_offsets,
                 data: &date_data,
+                valid: None,
             },
         });
         let columns = Columns::new(rows)

@@ -1842,7 +1842,9 @@ impl Plan {
                 Dictionary::Text { .. } => Shape::Text,
                 _ => Shape::Dyn,
             },
-            Values::List { .. } | Values::Struct { .. } | Values::Any(_) => Shape::Dyn,
+            Values::List { .. } | Values::Struct { .. } | Values::Any(_) | Values::Date(_) => {
+                Shape::Dyn
+            }
             Values::Decimal128(_) | Values::Float64(_) => Shape::Num,
             Values::Temporal(_) => Shape::Text,
         }

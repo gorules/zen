@@ -138,33 +138,35 @@ impl ColumnBuilder {
                 Some(text) => self.push_text(text),
                 None => self.push_null(),
             },
-            Values::Dict { keys, values } => match keys
-                .get(row)
-                .and_then(|k| usize::try_from(*k).ok())
-            {
-                None => self.push_null(),
-                Some(code) => match values {
-                    Dictionary::Scaled { mant, scale } => match (mant.get(code), scale.get(code)) {
-                        (Some(m), Some(s)) => self.push_scaled(*m, *s),
-                        _ => self.push_null(),
-                    },
-                    Dictionary::Text { offsets, data } => {
-                        let text = offsets
-                            .get(code)
-                            .zip(offsets.get(code + 1))
-                            .and_then(|(a, b)| data.get(*a as usize..*b as usize));
-                        match text {
-                            Some(text) => self.push_text(text),
-                            None => self.push_null(),
+            Values::Dict { keys, values } => {
+                match keys.get(row).and_then(|k| usize::try_from(*k).ok()) {
+                    None => self.push_null(),
+                    Some(code) if !values.valid(code) => self.push_null(),
+                    Some(code) => match values {
+                        Dictionary::Scaled { mant, scale, .. } => {
+                            match (mant.get(code), scale.get(code)) {
+                                (Some(m), Some(s)) => self.push_scaled(*m, *s),
+                                _ => self.push_null(),
+                            }
                         }
-                    }
-                    Dictionary::Bool { bits } => self.push_bool(Bits::get(bits, code)),
-                    Dictionary::Any(values) => {
-                        self.push_variable(values.get(code).cloned().unwrap_or(Variable::Null))
-                    }
-                    Dictionary::Column(inner) => self.push_cell(inner, code),
-                },
-            },
+                        Dictionary::Text { offsets, data, .. } => {
+                            let text = offsets
+                                .get(code)
+                                .zip(offsets.get(code + 1))
+                                .and_then(|(a, b)| data.get(*a as usize..*b as usize));
+                            match text {
+                                Some(text) => self.push_text(text),
+                                None => self.push_null(),
+                            }
+                        }
+                        Dictionary::Bool { bits, .. } => self.push_bool(Bits::get(bits, code)),
+                        Dictionary::Any(values) => {
+                            self.push_variable(values.get(code).cloned().unwrap_or(Variable::Null))
+                        }
+                        Dictionary::Column(inner) => self.push_cell(inner, code),
+                    },
+                }
+            }
             Values::Any(values) => {
                 self.push_variable(values.get(row).cloned().unwrap_or(Variable::Null))
             }

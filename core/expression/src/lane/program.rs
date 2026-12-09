@@ -396,6 +396,8 @@ pub struct FoldOp {
     pub site: u32,
     pub filter: Option<Arc<str>>,
     pub field: Arc<str>,
+    pub default: Option<(i64, u8)>,
+    pub guarded: bool,
     pub rest: MaskId,
 }
 
@@ -406,6 +408,7 @@ pub struct LoadCall {
     pub site: u32,
     pub kind: FunctionKind,
     pub args: Box<[u32]>,
+    pub guarded: bool,
     pub memo: u32,
     pub scratch: Reg,
     pub call: Op,
@@ -439,6 +442,7 @@ pub struct ClosureOp {
     pub imports: Box<[(Reg, Reg)]>,
     pub sequential: bool,
     pub select: bool,
+    pub guarded: bool,
 }
 
 impl Clone for ClosureOp {
@@ -453,6 +457,7 @@ impl Clone for ClosureOp {
             imports: self.imports.clone(),
             sequential: self.sequential,
             select: self.select,
+            guarded: self.guarded,
         }
     }
 }
@@ -515,6 +520,18 @@ pub struct Program {
     pub isolated: bool,
     pub draws: bool,
     pub sealed: bool,
+    pub items: Memo<ItemSites>,
+}
+
+pub type ItemSites = Arc<[Option<Arc<[Arc<str>]>>]>;
+
+#[derive(Debug, Default)]
+pub struct Memo<T>(std::sync::OnceLock<T>);
+
+impl<T> Clone for Memo<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -875,9 +892,77 @@ impl Program {
     }
 
     pub fn source_fields(&self, key: &str) -> Option<Vec<Arc<str>>> {
+        self.source_items(key).map(|(fields, _)| fields)
+    }
+
+    pub fn source_items(&self, key: &str) -> Option<(Vec<Arc<str>>, bool)> {
         let mut fields = Vec::new();
-        self.collect_fields(key, &self.site_keys, &mut fields)
-            .then_some(fields)
+        let escapes = self.collect_fields(key, &self.site_keys, &mut fields, false)?;
+        Some((fields, escapes))
+    }
+
+    pub fn item_sites(&self) -> &ItemSites {
+        self.items.0.get_or_init(|| {
+            self.site_keys
+                .iter()
+                .map(|key| {
+                    key.as_deref()
+                        .and_then(|key| self.source_items(key))
+                        .filter(|(fields, escapes)| !escapes && !fields.is_empty())
+                        .map(|(fields, _)| fields.into())
+                })
+                .collect()
+        })
+    }
+
+    pub fn source_paths(&self, key: &str) -> Option<Vec<Arc<str>>> {
+        let mut paths = Vec::new();
+        self.collect_fields(key, &self.site_keys, &mut paths, true)?;
+        Some(paths)
+    }
+
+    fn item_paths(body: &Program, element: Reg, deep: bool, paths: &mut Vec<Arc<str>>) -> bool {
+        let mut chain: Vec<(Reg, Arc<str>)> = Vec::new();
+        let mut add = |path: &Arc<str>| {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        };
+        for inner in &body.steps {
+            match &inner.op {
+                Op::Field { src, key, dst, .. } if *src == element => {
+                    chain.retain(|(reg, _)| reg != dst);
+                    match deep {
+                        true => chain.push((*dst, key.clone())),
+                        false => add(key),
+                    }
+                }
+                Op::Field { src, key, dst, .. } if chain.iter().any(|(reg, _)| reg == src) => {
+                    let path = chain
+                        .iter()
+                        .find(|(reg, _)| reg == src)
+                        .map(|(_, path)| Arc::from(format!("{path}.{key}")))
+                        .unwrap_or_else(|| key.clone());
+                    chain.retain(|(reg, _)| reg != dst);
+                    chain.push((*dst, path));
+                }
+                op if op.reads(element) => return false,
+                op => {
+                    chain
+                        .iter()
+                        .filter(|(reg, _)| op.reads(*reg))
+                        .for_each(|(_, path)| add(path));
+                    if let Some(dst) = op.dst() {
+                        chain.retain(|(reg, _)| *reg != dst);
+                    }
+                }
+            }
+        }
+        chain
+            .iter()
+            .filter(|(reg, _)| *reg == body.out || body.outputs.contains(reg))
+            .for_each(|(_, path)| add(path));
+        true
     }
 
     fn collect_fields(
@@ -885,7 +970,8 @@ impl Program {
         key: &str,
         keys: &[Option<String>],
         fields: &mut Vec<Arc<str>>,
-    ) -> bool {
+        deep: bool,
+    ) -> Option<bool> {
         let related = |other: &str| {
             other == key || DotPath::indexed(other, key) || DotPath::indexed(key, other)
         };
@@ -908,18 +994,9 @@ impl Program {
                     let element = c.body.element;
                     let clean = c.imports.iter().all(|(from, _)| !lists.contains(from))
                         && element != Some(c.body.out)
-                        && c.body.steps.iter().all(|inner| match (&inner.op, element) {
-                            (Op::Field { src, key, .. }, Some(el)) if *src == el => {
-                                if !fields.contains(key) {
-                                    fields.push(key.clone());
-                                }
-                                true
-                            }
-                            (op, Some(el)) => !op.reads(el),
-                            (_, None) => true,
-                        });
+                        && element.is_none_or(|el| Self::item_paths(&c.body, el, deep, fields));
                     if !clean {
-                        return false;
+                        return None;
                     }
                     matches!(c.kind, ClosureFunction::Filter)
                 }
@@ -940,18 +1017,24 @@ impl Program {
                 {
                     false
                 }
-                _ if source.is_some_and(related) => return false,
+                Op::LoadEq { id, .. }
+                    if source == Some(key)
+                        && matches!(self.consts.get(*id as usize), Some(Const::Null)) =>
+                {
+                    false
+                }
+                _ if source.is_some_and(related) => return None,
                 Op::Len { .. } => false,
                 Op::Call {
                     kind: FunctionKind::Internal(crate::functions::InternalFunction::Len),
                     ..
                 } => false,
-                op if lists.iter().any(|r| op.reads(*r)) => return false,
+                op if lists.iter().any(|r| op.reads(*r)) => return None,
                 _ => false,
             };
             if let Op::Closure(c) = op {
                 if !c.body.collect_nested(key, keys) {
-                    return false;
+                    return None;
                 }
             }
             if let Some(dst) = op.dst() {
@@ -965,7 +1048,12 @@ impl Program {
                 }
             }
         }
-        !loaded.contains(&self.out) && self.outputs.iter().all(|out| !loaded.contains(out))
+        let held = |reg: &Reg| loaded.contains(reg);
+        if held(&self.out) || self.outputs.iter().any(held) {
+            return None;
+        }
+        let escaped = |reg: &Reg| lists.contains(reg);
+        Some(escaped(&self.out) || self.outputs.iter().any(escaped))
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]

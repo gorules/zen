@@ -1288,6 +1288,7 @@ impl ListBuilder {
             match column.values {
                 Values::Any(values) => match values.get(row) {
                     Some(Variable::Array(items)) => self.row(row, &items.borrow()),
+                    Some(Variable::Null) => Bits::set(&mut self.validity, row, false),
                     _ => self.host(row),
                 },
                 Values::List {
@@ -1295,6 +1296,15 @@ impl ListBuilder {
                     ..
                 } => match column.range(row).and_then(|(a, b)| items.get(a..b)) {
                     Some(slice) => self.row(row, slice),
+                    None => self.host(row),
+                },
+                Values::List { child, .. } => match column.range(row) {
+                    Some((a, b)) => {
+                        let child = child.column();
+                        let items: Vec<Variable> =
+                            (a..b).map(|item| child.variable(item)).collect();
+                        self.row(row, &items)
+                    }
                     None => self.host(row),
                 },
                 _ => return None,
@@ -1309,6 +1319,7 @@ impl ListBuilder {
         for row in 0..self.rows {
             match values.get(row) {
                 _ if !column.valid(row) => Bits::set(&mut self.validity, row, false),
+                Some(Variable::Null) => Bits::set(&mut self.validity, row, false),
                 Some(Variable::Array(items)) => {
                     let list = items.borrow();
                     self.children += list.len();

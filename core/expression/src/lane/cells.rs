@@ -1,5 +1,5 @@
 use crate::context::EvaluationContext;
-use crate::lane::date::DynamicVariableExt;
+use crate::lane::date::Date;
 use crate::lane::{Binding, Column, Columns, Kind, LaneProgram, LaneRunner, Values};
 use crate::lane::{Bits, ShortKey};
 use crate::lexer::{ComparisonOperator, Lexer, LogicalOperator, Operator};
@@ -115,6 +115,8 @@ struct Other {
 }
 
 type Keyed = (u64, Box<[u8]>, Vec<u64>);
+
+type KeyDates<'s> = std::cell::OnceCell<Vec<(Date, &'s Vec<u64>)>>;
 
 pub struct CellEnv<'a> {
     pub context: &'a EvaluationContext,
@@ -332,7 +334,14 @@ impl CellSet {
                     .iter_mut()
                     .zip(self.always.iter().zip(region))
                     .for_each(|(b, (a, r))| *b = a | r),
-                None => self.row_bits(column, row, (true, false, false), bits, context),
+                None => self.row_bits(
+                    column,
+                    row,
+                    (true, false, false),
+                    bits,
+                    &KeyDates::new(),
+                    context,
+                ),
             }
         }
         true
@@ -628,22 +637,22 @@ impl CellSet {
         }
     }
 
-    fn dated(&self, value: &Variable, bits: &mut [u64], context: &EvaluationContext) {
-        let Variable::Dynamic(dynamic) = value else {
-            return;
-        };
-        let Some(date) = dynamic.as_date() else {
-            return;
-        };
-        let keys: Box<dyn Iterator<Item = (&[u8], &Vec<u64>)>> = match &self.few {
-            Some(few) => Box::new(few.iter().map(|(_, k, v)| (k.as_ref(), v))),
-            None => Box::new(self.strs.iter().map(|(k, v)| (k.as_ref(), v))),
-        };
-        for (key, matched) in keys {
-            let text = Variable::String(String::from_utf8_lossy(key).as_ref().into());
-            if date.matches(&text, context) {
-                Bits::or(bits, matched);
-            }
+    fn key_date(key: &[u8], context: &EvaluationContext) -> Option<Date> {
+        let date = Date::from_text(&String::from_utf8_lossy(key), context.timezone());
+        date.is_valid().then_some(date)
+    }
+
+    fn key_dates(&self, context: &EvaluationContext) -> Vec<(Date, &Vec<u64>)> {
+        match &self.few {
+            Some(few) => few
+                .iter()
+                .filter_map(|(_, k, v)| Some((Self::key_date(k, context)?, v)))
+                .collect(),
+            None => self
+                .strs
+                .iter()
+                .filter_map(|(k, v)| Some((Self::key_date(k, context)?, v)))
+                .collect(),
         }
     }
 
@@ -675,9 +684,10 @@ impl CellSet {
         let numeric = matches!(column.kind(), Kind::Num);
         let text = matches!(column.kind(), Kind::Str);
         let boolean = matches!(column.values, Values::Bool { .. });
+        let dates = KeyDates::new();
         if column.is_empty() && rows > 0 {
             let (first, rest) = out.split_at_mut(words);
-            self.row_bits(column, 0, (numeric, text, boolean), first, context);
+            self.row_bits(column, 0, (numeric, text, boolean), first, &dates, context);
             rest.chunks_exact_mut(words)
                 .for_each(|chunk| chunk.copy_from_slice(first));
             return;
@@ -694,7 +704,14 @@ impl CellSet {
                         (true, Some(code)) => {
                             bits.copy_from_slice(&table[code * words..(code + 1) * words])
                         }
-                        _ => self.row_bits(column, row, (numeric, text, boolean), bits, context),
+                        _ => self.row_bits(
+                            column,
+                            row,
+                            (numeric, text, boolean),
+                            bits,
+                            &dates,
+                            context,
+                        ),
                     }
                 }
                 return;
@@ -712,6 +729,7 @@ impl CellSet {
                 row,
                 (numeric, text, boolean),
                 &mut out[row * words..(row + 1) * words],
+                &dates,
                 context,
             );
         }
@@ -761,12 +779,13 @@ impl CellSet {
         true
     }
 
-    fn row_bits(
-        &self,
+    fn row_bits<'s>(
+        &'s self,
         column: &Column,
         row: usize,
         (numeric, text, boolean): (bool, bool, bool),
         bits: &mut [u64],
+        dates: &KeyDates<'s>,
         context: &EvaluationContext,
     ) {
         bits.copy_from_slice(&self.always);
@@ -806,11 +825,20 @@ impl CellSet {
                 }
             }
             _ => {
+                if let Some(date) = column.date(row) {
+                    if date.is_valid() {
+                        for (key, matched) in dates.get_or_init(|| self.key_dates(context)) {
+                            if *key == date {
+                                Bits::or(bits, matched);
+                            }
+                        }
+                    }
+                    return;
+                }
                 let value = column.variable(row);
                 if let Some(matched) = self.matched(&value) {
                     Bits::or(bits, matched);
                 }
-                self.dated(&value, bits, context);
                 if let Variable::Number(n) = &value {
                     if let Some(region) = self.region(n) {
                         Bits::or(bits, region);
@@ -887,27 +915,36 @@ impl CellSet {
         })
     }
 
-    fn piece_of(&self, pieces: &Pieces, value: &Variable, context: &EvaluationContext) -> u32 {
+    fn piece_of(&self, pieces: &Pieces, value: &Variable) -> u32 {
         match value {
             Variable::Null => pieces.null,
             Variable::Bool(b) => pieces.truth[usize::from(*b)],
             Variable::String(s) => pieces.text(s.as_bytes()),
             Variable::Number(n) => self.number_piece(pieces, n),
-            Variable::Dynamic(dynamic) => match dynamic.as_date() {
-                Some(date) => pieces
-                    .keys
-                    .iter()
-                    .find(|(_, _, key, _)| {
-                        date.matches(
-                            &Variable::String(String::from_utf8_lossy(key).as_ref().into()),
-                            context,
-                        )
-                    })
-                    .map_or(pieces.other, |(_, _, _, piece)| *piece),
-                None => pieces.other,
-            },
             _ => pieces.other,
         }
+    }
+
+    fn date_piece(
+        pieces: &Pieces,
+        date: Date,
+        dates: &std::cell::OnceCell<Vec<(Date, u32)>>,
+        context: &EvaluationContext,
+    ) -> u32 {
+        if !date.is_valid() {
+            return pieces.other;
+        }
+        dates
+            .get_or_init(|| {
+                pieces
+                    .keys
+                    .iter()
+                    .filter_map(|(_, _, key, piece)| Some((Self::key_date(key, context)?, *piece)))
+                    .collect()
+            })
+            .iter()
+            .find(|(key, _)| *key == date)
+            .map_or(pieces.other, |(_, piece)| *piece)
     }
 
     fn number_piece(&self, pieces: &Pieces, n: &Decimal) -> u32 {
@@ -1040,8 +1077,12 @@ impl CellSet {
                 }
             }
             _ => {
+                let dates = std::cell::OnceCell::new();
                 for (row, piece) in out.iter_mut().enumerate() {
-                    *piece = self.piece_of(pieces, &column.variable(row), context);
+                    *piece = match column.date(row) {
+                        Some(date) => Self::date_piece(pieces, date, &dates, context),
+                        None => self.piece_of(pieces, &column.variable(row)),
+                    };
                 }
             }
         }

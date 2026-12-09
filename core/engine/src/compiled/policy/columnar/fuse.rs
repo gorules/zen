@@ -401,12 +401,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         self.prune(rows, &mut seen);
         let mut items: smallvec::SmallVec<[Item; 2]> = smallvec::SmallVec::new();
         self.schedule(events, rows, &mut items);
-        let mut previous: Option<usize> = None;
-        self.ordered = items.iter().flat_map(|item| item.units.iter()).all(|span| {
-            let next = previous.is_none_or(|previous| span.start > previous);
-            previous = Some(span.start);
-            next
-        });
+        self.trust(&items);
         for item in &items {
             self.prune(rows, &mut seen);
             if rows.is_empty() {
@@ -424,6 +419,42 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
         self.prune(rows, &mut seen);
         last
+    }
+
+    fn trust(&mut self, items: &[Item]) {
+        let blocks = self.plan.blocks.rules.len();
+        if self.trusted.len() != blocks {
+            self.trusted = vec![false; blocks];
+        }
+        if self.starts.len() != blocks {
+            self.starts = vec![(usize::MAX, usize::MAX); blocks];
+        }
+        self.segment += 1;
+        let spans = || items.iter().flat_map(|item| item.units.iter());
+        spans().for_each(|span| self.trusted[span.block] = true);
+        let segment = self.segment;
+        spans().for_each(|span| {
+            let at = &mut self.starts[span.block];
+            *at = match at.0 == segment {
+                true => (segment, at.1.min(span.start)),
+                false => (segment, span.start),
+            };
+        });
+        let mut floor = usize::MAX;
+        for item in items.iter().rev() {
+            for span in &item.units {
+                self.trusted[span.block] &= span.start < floor;
+            }
+            floor = item
+                .units
+                .iter()
+                .map(|span| span.start)
+                .fold(floor, usize::min);
+        }
+    }
+
+    pub(super) fn trusts(&self, block: usize) -> bool {
+        self.trusted.get(block).copied().unwrap_or(false)
     }
 
     fn prune(&self, rows: &mut super::Live, seen: &mut Option<usize>) {
@@ -459,9 +490,13 @@ impl<'s, 'a> Pass<'s, 'a> {
             _ => None,
         };
         match group {
-            Some((fused, entity)) => self.fused(&fused, &blocks, entity, rows),
+            Some((fused, entity)) => {
+                self.ordered = blocks.first().is_some_and(|&block| self.trusts(block));
+                self.fused(&fused, &blocks, entity, rows)
+            }
             None => {
                 for span in &item.units {
+                    self.ordered = self.trusts(span.block);
                     for event in &events[span.start..span.start + span.len] {
                         self.prune(rows, seen);
                         if rows.is_empty() {
@@ -501,7 +536,12 @@ impl<'s, 'a> Pass<'s, 'a> {
         entity
     }
 
-    fn schedule(&self, events: &[Event], rows: &[usize], items: &mut smallvec::SmallVec<[Item; 2]>) {
+    fn schedule(
+        &self,
+        events: &[Event],
+        rows: &[usize],
+        items: &mut smallvec::SmallVec<[Item; 2]>,
+    ) {
         let mut at = 0;
         while at < events.len() {
             let (block, len) = match events[at..] {
@@ -710,8 +750,10 @@ impl<'s, 'a> Pass<'s, 'a> {
             Some(at) => {
                 let (kids, parents) = self.kids(at, rows);
                 let (leaves, failed) = self.member_outs(at, &fused.program, &kids, &parents);
-                self.member_raise(blocks, &parents, &failed);
+                let pending = self.member_staged(blocks, &parents);
                 self.sink(&fused.sinks, leaves, Some((at, &kids)), rows);
+                self.member_diagnosed(at, pending, &kids, &parents);
+                self.member_fail(&parents, &failed);
             }
         }
     }

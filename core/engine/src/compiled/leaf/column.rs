@@ -445,7 +445,7 @@ impl<'a> Leaf<'a> {
             Leaf::Typed(typed) => match &typed.values {
                 Store::Scaled { .. } | Store::Bool(_) | Store::Text { .. } => true,
                 Store::Coded { dict, .. } => !matches!(**dict, Dict::Any(_)),
-                Store::Any(_) | Store::List { .. } => false,
+                Store::Any(_) | Store::List { .. } | Store::Date(_) => false,
             },
             Leaf::Masked(masked) => masked.inner.scalar(),
             Leaf::Scattered(scattered) => scattered.inner.scalar(),
@@ -455,7 +455,9 @@ impl<'a> Leaf<'a> {
                 Values::Dict { values, .. } => {
                     !matches!(values, Dictionary::Any(_) | Dictionary::Column(_))
                 }
-                Values::List { .. } | Values::Struct { .. } | Values::Any(_) => false,
+                Values::List { .. } | Values::Struct { .. } | Values::Any(_) | Values::Date(_) => {
+                    false
+                }
                 _ => true,
             },
             _ => false,

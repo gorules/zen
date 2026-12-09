@@ -558,7 +558,11 @@ impl Anchor {
         let label_column = match label.codes() {
             Some((keys, offsets, data)) => Column::new(Values::Dict {
                 keys,
-                values: Dictionary::Text { offsets, data },
+                values: Dictionary::Text {
+                    offsets,
+                    data,
+                    valid: None,
+                },
             }),
             None => Column::new(Values::Utf8 {
                 offsets: &label_offsets,
@@ -770,7 +774,11 @@ impl Anchor {
         let label_column = match label.codes() {
             Some((keys, offsets, data)) => Column::new(Values::Dict {
                 keys,
-                values: Dictionary::Text { offsets, data },
+                values: Dictionary::Text {
+                    offsets,
+                    data,
+                    valid: None,
+                },
             }),
             None => Column::new(Values::Utf8 {
                 offsets: &label_offsets,
@@ -826,7 +834,11 @@ impl Anchor {
         let risk_column = match risk.codes() {
             Some((keys, offsets, data)) => Column::new(Values::Dict {
                 keys,
-                values: Dictionary::Text { offsets, data },
+                values: Dictionary::Text {
+                    offsets,
+                    data,
+                    valid: None,
+                },
             }),
             None => Column::new(Values::Utf8 {
                 offsets: &risk_offsets,
@@ -1245,6 +1257,7 @@ fn policy_tables_match_coded_nulls_against_null_cells() {
         values: Dictionary::Text {
             offsets: &[0, 1, 1],
             data: "x",
+            valid: None,
         },
     });
     let columns = Columns::new(keys.len()).column("a.k", column);

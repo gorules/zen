@@ -518,6 +518,7 @@ async fn ceiling_multi_switch() {
     let flag_dict = Dictionary::Text {
         offsets: &FLAG_OFFSETS,
         data: FLAG_DATA,
+        valid: None,
     };
     let out_columns: Vec<(&str, Column)> = {
         let mut cols: Vec<(&str, Column)> = Vec::new();

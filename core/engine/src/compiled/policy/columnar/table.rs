@@ -10,7 +10,7 @@ use std::sync::Arc;
 use zen_expression::lane::Fault;
 use zen_expression::Variable;
 
-type Faulted = (usize, (usize, usize), Option<Fault>);
+type Faulted = (usize, usize, (usize, usize), Option<Fault>);
 
 impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn table_select(&mut self, block: usize, table: &Table, units: &Units) {
@@ -97,20 +97,21 @@ impl<'s, 'a> Pass<'s, 'a> {
             return locals.iter().for_each(|&local| sink(local, Variable::Null));
         };
         let subset = units.subset(locals);
-        let leaf = match (units.member, self.ordered) {
-            (None, true) => {
-                let (leaf, failed) = self.run(program, &subset.units);
+        let leaf = match self.ordered {
+            true => {
+                let (leaf, failed) = self.attempt(&subset, program);
                 let mut faults = std::mem::take(&mut self.faults);
                 for (at, _) in failed.iter().enumerate().filter(|(_, &f)| f) {
                     let fault = faults
                         .iter()
                         .position(|(i, _, _)| *i == at)
                         .map(|found| faults.swap_remove(found).2);
-                    faulted.push((subset.units[at], (rule, column), fault));
+                    let order = units.member.map_or(0, |_| subset.units[at]);
+                    faulted.push((subset.owners[at], order, (rule, column), fault));
                 }
                 leaf
             }
-            _ => self.evaluate(&subset, program),
+            false => self.evaluate(&subset, program),
         };
         locals
             .iter()
@@ -122,10 +123,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         if faulted.is_empty() {
             return;
         }
-        faulted.sort_by_key(|(row, cell, _)| (*row, *cell));
+        faulted.sort_by_key(|(row, order, cell, _)| (*row, *order, *cell));
         Pass::dropped("lane failed", faulted.len());
         let mut previous = None;
-        for (row, (rule, column), fault) in faulted {
+        for (row, _, (rule, column), fault) in faulted {
             if previous == Some(row) {
                 continue;
             }
@@ -183,7 +184,11 @@ impl<'s, 'a> Pass<'s, 'a> {
             if let [unit] = units.units[..] {
                 let rule = rule_of(unit, c) as usize;
                 if let Some(Some(value)) = output.constants.get(rule) {
-                    self.put(units, &output.field, Leaf::Any(Rc::from([value.variable()])));
+                    self.put(
+                        units,
+                        &output.field,
+                        Leaf::Any(Rc::from([value.variable()])),
+                    );
                     continue;
                 }
             }

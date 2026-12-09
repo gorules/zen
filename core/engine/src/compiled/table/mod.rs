@@ -9,7 +9,7 @@ mod strict;
 use crate::compiled::bound::{Bound, Outs};
 use crate::compiled::leaf::{Array, Bits, Dict, Literal, Store};
 use crate::compiled::trace::record::FieldColumn;
-use cells::{Built, OutputCells};
+use cells::{Built, Dollar, Held, OutputCells};
 pub(crate) use dispatch::Dispatch;
 pub(crate) use first::First;
 use fused::FusedCells;
@@ -43,7 +43,7 @@ pub(crate) enum Column {
 enum Deferred {
     Field {
         column: usize,
-        reference: Option<String>,
+        reference: Option<Held>,
         values: Vec<Variable>,
         scopes: Option<Vec<zen_expression::Scope>>,
         memo: Vec<Option<bool>>,
@@ -93,7 +93,7 @@ impl Kind {
             Store::Scaled { .. } => Some(Kind::Num),
             Store::Text { .. } => Some(Kind::Text),
             Store::Bool(_) => Some(Kind::Bool),
-            Store::Coded { .. } | Store::List { .. } => Some(Kind::Any),
+            Store::Coded { .. } | Store::List { .. } | Store::Date(_) => Some(Kind::Any),
             Store::Any(values) => values
                 .iter()
                 .any(|v| !matches!(v, Variable::Null))
@@ -777,7 +777,7 @@ impl Table {
                     empty,
                 } => {
                     let mut failed = vec![false; rows];
-                    let (direct, typed) = Self::field_column(runner, bound, field, &mut failed);
+                    let (direct, mut typed) = Self::field_column(runner, bound, field, &mut failed);
                     let column = direct.or_else(|| typed.as_ref().map(Array::column));
                     if let (Some(tapped), Some(Some(name))) =
                         (tapped.as_mut(), self.fields.get(index))
@@ -809,9 +809,13 @@ impl Table {
                             .map(|row| column.map_or(Variable::Null, |c| c.variable(row)))
                             .collect()
                     };
-                    let referenced = direct
-                        .and(field.path())
-                        .filter(|reference| Self::referenced(bound, cells, reference));
+                    let path = direct.and(field.path());
+                    let referenced = match (path, &typed) {
+                        (Some(path), _) => Some(Dollar::Path(path)),
+                        (None, Some(array)) => Some(Dollar::Column(array.column())),
+                        (None, None) => None,
+                    }
+                    .filter(|dollar| Self::referenced(bound, cells, *dollar));
                     let peeled = cells.others() > 0
                         && cells.peelable()
                         && column.is_some_and(|column| {
@@ -883,13 +887,19 @@ impl Table {
                         Bits::and(&mut all[row * words..(row + 1) * words], empty);
                     }
                     if lazy && cells.others() > 0 && !peeled {
+                        let values = match referenced {
+                            Some(_) => Vec::new(),
+                            None => values(&typed),
+                        };
+                        let reference = match (referenced.is_some(), path) {
+                            (false, _) => None,
+                            (true, Some(path)) => Some(Held::Path(path.to_string())),
+                            (true, None) => typed.take().map(Held::Column),
+                        };
                         deferred.push(Deferred::Field {
                             column: index,
-                            reference: referenced.map(str::to_string),
-                            values: match referenced {
-                                Some(_) => Vec::new(),
-                                None => values(&typed),
-                            },
+                            reference,
+                            values,
                             scopes: None,
                             memo: vec![None; rows * cells.others()],
                         });
@@ -1167,7 +1177,7 @@ impl Table {
                             bound,
                             cells,
                             other,
-                            reference,
+                            reference.dollar(),
                             &unknown,
                             |row, pass| memo[row * stride + other] = Some(pass),
                         ),

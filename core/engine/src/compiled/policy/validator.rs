@@ -377,36 +377,6 @@ impl Dating for DatingAt {
     fn convert(&self, value: &Variable) -> Option<Variable> {
         self.dates().convert_at(&self.at, value, &self.texts)
     }
-
-    fn single(&self) -> bool {
-        match &self.at {
-            DatesAt::Property(property, _) => {
-                !property.array && matches!(property.kind, PropertyTypeIr::Date)
-            }
-            _ => false,
-        }
-    }
-
-    fn listed(&self) -> bool {
-        match &self.at {
-            DatesAt::Items(..) => true,
-            DatesAt::Property(property, _) => {
-                property.array && matches!(property.kind, PropertyTypeIr::Relationship { .. })
-            }
-            DatesAt::Entity(..) => false,
-        }
-    }
-
-    fn field(&self, name: &str) -> Option<Rc<dyn Dating>> {
-        let dates = self.dates();
-        let at = dates.step(&self.at, name).filter(|at| dates.holds(at))?;
-        Some(Rc::new(DatingAt {
-            entities: self.entities.clone(),
-            dated: self.dated.clone(),
-            at,
-            texts: self.texts.clone(),
-        }))
-    }
 }
 
 pub(crate) struct DateTexts {

@@ -1,56 +1,30 @@
-use super::typed::{Typed, TypedGroup};
 use super::{Pass, Sheet};
 use crate::compiled::census::Census;
-use crate::compiled::core::fuse::{Fused, Runs};
-use crate::compiled::core::variants::Variants;
-use crate::compiled::leaf::{Array, Bits, Dict, Leaf, Literal, Store};
-use crate::compiled::lowered::Exports;
+use crate::compiled::leaf::{Array, Bits, Leaf, Store};
 use crate::compiled::policy::blocks::Operator;
 use crate::compiled::policy::schedule::{End, Event, Segment};
 use crate::compiled::policy::{Native, PolicyPlan};
-use crate::compiled::shred::Normalizer;
-use crate::compiled::table::Picked;
-use crate::compiled::table::{Table, TableIr};
+use crate::compiled::table::TableIr;
 use crate::policy::blocks::{AssertionIr, BlockKind, DecisionTableIr, MatchIr};
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use zen_expression::lane::{Fusion, LaneProgram};
-use zen_expression::typed::TableSpec;
-use zen_expression::Variable;
 use zen_types::path::DotPath;
 
-type Groups = ahash::HashMap<Chain, Variants<Arc<TypedGroup>>>;
-type Lanes = ahash::HashMap<Vec<usize>, Option<Arc<Fused<Sink>>>>;
+type Lanes = ahash::HashMap<Vec<usize>, Option<Arc<Fused>>>;
 
 #[derive(Default)]
 pub(crate) struct Fusions {
     groups: RwLock<Lanes>,
     effects: RwLock<ahash::HashMap<usize, Option<Arc<Effects>>>>,
-    tables: RwLock<ahash::HashMap<usize, Option<bool>>>,
-    runs: Runs<(Chain, u64)>,
-    pub(super) typed: RwLock<Groups>,
+    tables: RwLock<ahash::HashMap<usize, bool>>,
 }
 
 pub(crate) struct Effects {
     reads: Vec<Arc<str>>,
     writes: Vec<Arc<str>>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct Chain {
-    pub blocks: smallvec::SmallVec<[usize; 6]>,
-    pub member: bool,
-}
-
-impl Chain {
-    pub fn of(blocks: &[usize], member: bool) -> Self {
-        Self {
-            blocks: blocks.into(),
-            member,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,173 +41,14 @@ struct Item {
     written: smallvec::SmallVec<[(Arc<str>, bool); 2]>,
 }
 
+pub(crate) struct Fused {
+    pub program: LaneProgram,
+    pub sinks: Vec<Sink>,
+}
+
 pub(super) enum Sink {
     Write(Arc<str>),
     Assert(Arc<AssertionIr>),
-    Gather(Gather),
-}
-
-pub(super) enum Cell {
-    Constant(Literal),
-    Computed,
-}
-
-pub(super) struct Gather {
-    fields: Vec<Arc<str>>,
-    scalars: Vec<bool>,
-    rules: Vec<Vec<(usize, Cell)>>,
-    computed: usize,
-}
-
-impl Gather {
-    pub fn of(ir: &DecisionTableIr, table: &Table) -> Self {
-        let profile = TableIr::policy(ir);
-        let picked = table.picked();
-        let mut fields: Vec<Arc<str>> = Vec::new();
-        let mut scalars: Vec<bool> = Vec::new();
-        let targets: Vec<usize> = profile
-            .written()
-            .map(|o| match fields.iter().position(|f| f.as_ref() == o.path) {
-                Some(at) => at,
-                None => {
-                    fields.push(Arc::from(o.path));
-                    scalars.push(!o.collect);
-                    fields.len() - 1
-                }
-            })
-            .collect();
-        let mut computed = 0;
-        let rules = profile
-            .rules
-            .iter()
-            .enumerate()
-            .map(|(at, rule)| {
-                profile
-                    .written()
-                    .enumerate()
-                    .filter(|(_, o)| profile.cell(rule, o.id).is_some())
-                    .map(|(column, _)| {
-                        let constant = Self::literal(picked, at, column);
-                        let cell = match constant {
-                            Some(value) => Cell::Constant(value),
-                            None => {
-                                computed += 1;
-                                Cell::Computed
-                            }
-                        };
-                        (targets[column], cell)
-                    })
-                    .collect()
-            })
-            .collect();
-        Self {
-            fields,
-            scalars,
-            rules,
-            computed,
-        }
-    }
-
-    pub fn literal(picked: &[Picked], rule: usize, column: usize) -> Option<Literal> {
-        picked.get(column)?.constants.get(rule)?.clone()
-    }
-
-    fn leaves<'a>(&self, conds: &[Vec<u64>], values: &[Leaf<'a>], count: usize) -> Vec<Leaf<'a>> {
-        let mut masks = vec![0u64; count];
-        for (rule, bits) in conds.iter().enumerate() {
-            for row in Bits::rows(bits) {
-                if let Some(mask) = masks.get_mut(row) {
-                    *mask |= 1 << rule;
-                }
-            }
-        }
-        let gather = |mask: u64, row: usize| -> Vec<Vec<Variable>> {
-            let mut lists = vec![Vec::new(); self.fields.len()];
-            let mut next = 0;
-            for (rule, cells) in self.rules.iter().enumerate() {
-                let matched = mask & (1 << rule) != 0;
-                for (target, cell) in cells {
-                    let taken = matched && !(self.scalars[*target] && !lists[*target].is_empty());
-                    match cell {
-                        Cell::Constant(value) if taken => lists[*target].push(value.variable()),
-                        Cell::Constant(_) => {}
-                        Cell::Computed => {
-                            if taken {
-                                lists[*target].push(
-                                    values
-                                        .get(next)
-                                        .map_or(Variable::Null, |leaf| leaf.get(row)),
-                                );
-                            }
-                            next += 1;
-                        }
-                    }
-                }
-            }
-            lists
-        };
-        let value = |scalar: bool, list: Vec<Variable>| match scalar {
-            true => list.into_iter().next().unwrap_or(Variable::Null),
-            false => Variable::from_array(list),
-        };
-        let typed = |column: Vec<Variable>| {
-            let leaf = Leaf::Any(column.into());
-            Normalizer::cast(&leaf).unwrap_or(leaf)
-        };
-        if self.computed > 0 {
-            let mut columns: Vec<Vec<Variable>> =
-                vec![Vec::with_capacity(count); self.fields.len()];
-            for (row, mask) in masks.iter().enumerate() {
-                for ((column, list), scalar) in columns
-                    .iter_mut()
-                    .zip(gather(*mask, row))
-                    .zip(&self.scalars)
-                {
-                    column.push(value(*scalar, list));
-                }
-            }
-            return columns
-                .into_iter()
-                .zip(&self.scalars)
-                .map(|(column, scalar)| match scalar {
-                    true => typed(column),
-                    false => Leaf::Any(column.into()),
-                })
-                .collect();
-        }
-        let mut seen: ahash::HashMap<u64, i32> = ahash::HashMap::default();
-        let mut distinct: Vec<u64> = Vec::new();
-        let codes: Rc<[i32]> = masks
-            .iter()
-            .map(|mask| {
-                *seen.entry(*mask).or_insert_with(|| {
-                    distinct.push(*mask);
-                    distinct.len() as i32 - 1
-                })
-            })
-            .collect();
-        let mut dicts: Vec<Vec<Variable>> =
-            vec![Vec::with_capacity(distinct.len()); self.fields.len()];
-        for mask in &distinct {
-            for ((dict, list), scalar) in dicts.iter_mut().zip(gather(*mask, 0)).zip(&self.scalars)
-            {
-                dict.push(value(*scalar, list));
-            }
-        }
-        dicts
-            .into_iter()
-            .zip(&self.scalars)
-            .map(|(values, scalar)| match scalar {
-                true => typed(
-                    codes
-                        .iter()
-                        .map(|&code| values[code as usize].clone())
-                        .collect(),
-                ),
-                false => Leaf::typed(Array::coded(codes.clone(), Rc::new(Dict::Any(values)))),
-            })
-            .collect()
-    }
 }
 
 struct Unit<'p> {
@@ -243,7 +58,7 @@ struct Unit<'p> {
 }
 
 impl Fusions {
-    fn table(&self, block: usize, ir: &DecisionTableIr) -> Option<bool> {
+    fn table(&self, block: usize, ir: &DecisionTableIr) -> bool {
         if let Some(found) = self
             .tables
             .read()
@@ -252,12 +67,7 @@ impl Fusions {
         {
             return found;
         }
-        let profile = TableIr::policy(ir);
-        let found = match (profile.typable(), profile.gathers()) {
-            (true, _) => Some(true),
-            (false, true) => Some(false),
-            (false, false) => None,
-        };
+        let found = TableIr::policy(ir).scalar();
         if let Ok(mut cache) = self.tables.write() {
             cache.insert(block, found);
         }
@@ -280,7 +90,7 @@ impl Fusions {
         built
     }
 
-    fn get(&self, plan: &PolicyPlan, blocks: &[usize], member: bool) -> Option<Arc<Fused<Sink>>> {
+    fn get(&self, plan: &PolicyPlan, blocks: &[usize], member: bool) -> Option<Arc<Fused>> {
         if let Some(found) = self
             .groups
             .read()
@@ -289,7 +99,7 @@ impl Fusions {
         {
             return found;
         }
-        let built = Fused::<Sink>::compile(plan, blocks, member).map(Arc::new);
+        let built = Fused::compile(plan, blocks, member).map(Arc::new);
         match self.groups.write() {
             Ok(mut cache) => cache.entry(blocks.to_vec()).or_insert(built).clone(),
             Err(_) => built,
@@ -379,7 +189,7 @@ impl Effects {
     }
 }
 
-impl Fused<Sink> {
+impl Fused {
     fn compile(plan: &PolicyPlan, blocks: &[usize], member: bool) -> Option<Self> {
         let mut entries: Vec<Fusion> = Vec::new();
         let mut sinks = Vec::with_capacity(blocks.len());
@@ -395,6 +205,17 @@ impl Fused<Sink> {
             sinks.extend(sunk);
         }
         Self::build(&entries, sinks)
+    }
+
+    fn build(entries: &[Fusion], sinks: Vec<Sink>) -> Option<Self> {
+        let outputs = entries
+            .iter()
+            .filter(|entry| !matches!(entry, Fusion::Hidden { .. }))
+            .count();
+        let program = LaneProgram::compile_fused(entries).ok()?;
+        let p = program.program();
+        (!(p.writes_env || p.chain || p.opaque() || p.rows) && p.outputs.len() == outputs)
+            .then_some(Self { program, sinks })
     }
 
     fn siblings(plan: &PolicyPlan, block: usize) -> bool {
@@ -463,10 +284,6 @@ impl Fused<Sink> {
 
     fn fusable(ir: &DecisionTableIr) -> bool {
         TableIr::policy(ir).filled()
-    }
-
-    pub(super) fn spec(ir: &DecisionTableIr) -> Option<TableSpec> {
-        TableIr::policy(ir).spec()
     }
 
     fn table(ir: &DecisionTableIr, block: usize) -> Option<(Vec<Fusion>, Vec<Fusion>)> {
@@ -582,7 +399,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         let mut seen = Some(0);
         self.prune(rows, &mut seen);
-        let typed = Exports::enabled();
         let mut items: smallvec::SmallVec<[Item; 2]> = smallvec::SmallVec::new();
         self.schedule(events, rows, &mut items);
         let mut previous: Option<usize> = None;
@@ -600,10 +416,10 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some(mut gated) => {
                     let mut local = seen;
                     if !gated.is_empty() {
-                        self.item(events, item, &mut gated, &mut local, typed);
+                        self.item(events, item, &mut gated, &mut local);
                     }
                 }
-                None => self.item(events, item, rows, &mut seen, typed),
+                None => self.item(events, item, rows, &mut seen),
             }
         }
         self.prune(rows, &mut seen);
@@ -623,129 +439,9 @@ impl<'s, 'a> Pass<'s, 'a> {
         item: &Item,
         rows: &mut super::Live,
         seen: &mut Option<usize>,
-        typed: bool,
     ) {
         let blocks: smallvec::SmallVec<[usize; 8]> =
             item.units.iter().map(|span| span.block).collect();
-        if let (Some(_), true) = (item.domain, typed) {
-            if let Some(entity) = self.regroup(item, rows) {
-                let member = entity.is_some();
-                let plan = self.plan;
-                let fusions = &plan.fusions;
-                let mut at = 0;
-                let mut laning: Option<(usize, Option<usize>)> = None;
-                while at < item.units.len() {
-                    self.prune(rows, seen);
-                    if rows.is_empty() {
-                        break;
-                    }
-                    let began = Census::on().then(|| (Instant::now(), rows.len()));
-                    match self.typed(&item.units[at..], entity, rows) {
-                        Typed::Ran(consumed, faulted) => {
-                            if let Some((start, count)) = began {
-                                Census::record(
-                                    "policy typed | group".into(),
-                                    count,
-                                    start.elapsed().as_nanos(),
-                                );
-                            }
-                            if let Some((from, known)) = laning.take() {
-                                if known != Some(at - from) {
-                                    fusions.runs.ran(
-                                        (Chain::of(&blocks[from..], member), self.layout()),
-                                        at - from,
-                                    );
-                                }
-                            }
-                            self.counts.typed += consumed;
-                            if !faulted.is_empty() {
-                                self.retry(&events, &item.units[at..at + consumed], faulted);
-                            }
-                            at += consumed;
-                            continue;
-                        }
-                        Typed::Lane(units) => {
-                            if let Some((from, known)) = laning.take() {
-                                if known != Some(at - from) {
-                                    fusions.runs.ran(
-                                        (Chain::of(&blocks[from..], member), self.layout()),
-                                        at - from,
-                                    );
-                                }
-                            }
-                            for span in &item.units[at..at + units] {
-                                for event in &events[span.start..span.start + span.len] {
-                                    self.prune(rows, seen);
-                                    if rows.is_empty() {
-                                        break;
-                                    }
-                                    self.event(*event, rows);
-                                }
-                            }
-                            self.counts.laned += units;
-                            at += units;
-                            continue;
-                        }
-                        Typed::Skipped => {}
-                    }
-                    let census =
-                        Census::on().then(|| (Census::taken(), Instant::now(), rows.len()));
-                    if laning.is_none() {
-                        let known = fusions
-                            .runs
-                            .run(&(Chain::of(&blocks[at..], member), self.layout()));
-                        let several = Self::several(plan, blocks[at], member);
-                        let run = match known.map_or(0, |run| run.min(blocks.len() - at)) {
-                            run if run < 2 && several => 1,
-                            run => run,
-                        };
-                        if let Some(fused) = (run > 1 || several)
-                            .then(|| fusions.get(plan, &blocks[at..at + run], member))
-                            .flatten()
-                        {
-                            self.fused(&fused, &blocks[at..at + run], entity, rows);
-                            self.counts.laned += run;
-                            at += run;
-                            if let Some((why, start, count)) = census {
-                                Census::record(
-                                    format!("policy lane | fused | {why}"),
-                                    count,
-                                    start.elapsed().as_nanos(),
-                                );
-                            }
-                            continue;
-                        }
-                        laning = Some((at, known));
-                    }
-                    let span = item.units[at];
-                    for event in &events[span.start..span.start + span.len] {
-                        self.prune(rows, seen);
-                        if rows.is_empty() {
-                            break;
-                        }
-                        self.event(*event, rows);
-                    }
-                    if let Some((why, start, count)) = census {
-                        Census::record(
-                            format!("policy lane | unit | {why}"),
-                            count,
-                            start.elapsed().as_nanos(),
-                        );
-                    }
-                    self.counts.laned += 1;
-                    at += 1;
-                }
-                if let (Some((from, known)), true) = (laning, at == item.units.len()) {
-                    if known != Some(at - from) {
-                        fusions.runs.ran(
-                            (Chain::of(&blocks[from..], member), self.layout()),
-                            at - from,
-                        );
-                    }
-                }
-                return;
-            }
-        }
         self.counts.laned += item.units.len();
         let census = Census::on().then(|| (Instant::now(), rows.len(), item.domain.is_some()));
         let several = blocks.len() > 1
@@ -778,22 +474,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
         if let Some((start, count, domain)) = census {
             Census::record(
-                format!("policy lane | whole item | domain {domain} typed {typed}"),
+                format!("policy lane | whole item | domain {domain}"),
                 count,
                 start.elapsed().as_nanos(),
             );
-        }
-    }
-
-    fn retry(&mut self, events: &[Event], units: &[Span], mut rows: Vec<usize>) {
-        for span in units {
-            for event in &events[span.start..span.start + span.len] {
-                rows.retain(|row| !self.fallback.fallen(*row));
-                if rows.is_empty() {
-                    return;
-                }
-                self.event(*event, &rows);
-            }
         }
     }
 
@@ -921,40 +605,28 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     fn refused(&self, block: usize, len: usize, rows: &[usize]) -> Result<Unit<'s>, &'static str> {
         let plan = self.plan;
-        if self.shared {
-            return Err("shared rows");
-        }
         let (entity, programs, writes) = match (&plan.flat(block).table, &plan.rule(block).kind) {
             (Some(table), BlockKind::DecisionTable(ir)) => {
-                let entity = match self.owners[block] {
-                    Some(_) if Exports::enabled() => {
-                        let at = self.entity_of(block).ok_or("member table without entity")?;
-                        self.supported(at, block, rows)
-                            .then_some(Some(at))
-                            .ok_or("member table unsupported")?
-                    }
-                    Some(_) => return Err("member table untyped"),
-                    None => None,
-                };
+                if self.owners[block].is_some() {
+                    return Err("member table");
+                }
                 if len != 2 {
                     return Err("table split select");
                 }
                 if !self.quiet(block) {
                     return Err("table cells read fields");
                 }
-                let readable = match plan.fusions.table(block, ir) {
-                    Some(false) if !Exports::enabled() => return Err("table not typable"),
-                    Some(readable) => readable,
-                    None => return Err("table not typable"),
-                };
+                if !plan.fusions.table(block, ir) {
+                    return Err("table not scalar");
+                }
                 let writes: smallvec::SmallVec<[(Arc<str>, bool); 2]> = table
                     .picked()
                     .iter()
-                    .map(|o| (o.field.clone(), readable))
+                    .map(|o| (o.field.clone(), true))
                     .collect();
                 let mut programs = smallvec::SmallVec::<[&LaneProgram; 4]>::new();
                 table.programs_into(&mut programs);
-                (entity, programs, writes)
+                (None, programs, writes)
             }
             (Some(_), _) => return Err("table plan on other block"),
             (None, _) => {
@@ -1026,13 +698,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             })
     }
 
-    fn fused(
-        &mut self,
-        fused: &Fused<Sink>,
-        blocks: &[usize],
-        entity: Option<usize>,
-        rows: &[usize],
-    ) {
+    fn fused(&mut self, fused: &Fused, blocks: &[usize], entity: Option<usize>, rows: &[usize]) {
         match entity {
             None => {
                 let (leaves, failed) = self.run_outs(&fused.program, rows);
@@ -1060,27 +726,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         let count = member.map_or(rows.len(), |(_, kids)| kids.len());
         let mut leaves = leaves.into_iter();
         for sink in sinks {
-            if let Sink::Gather(gather) = sink {
-                let conds: Vec<Vec<u64>> = leaves
-                    .by_ref()
-                    .take(gather.rules.len())
-                    .map(|leaf| leaf.truths(count))
-                    .collect();
-                let values: Vec<Leaf<'a>> = leaves.by_ref().take(gather.computed).collect();
-                for (key, leaf) in gather
-                    .fields
-                    .iter()
-                    .zip(gather.leaves(&conds, &values, count))
-                {
-                    match member {
-                        None => self.write(key, leaf, rows),
-                        Some((at, kids)) => self.member_write(at, key, leaf, kids),
-                    }
-                }
-                continue;
-            }
             let leaf = match sink {
-                Sink::Gather(_) => continue,
                 Sink::Write(_) => leaves.next().unwrap_or_else(|| Leaf::nulls(count)),
                 Sink::Assert(ir) if member.is_none() && Self::conjunction(ir) => {
                     let mut bits = Bits::ones(count);
@@ -1104,7 +750,6 @@ impl<'s, 'a> Pass<'s, 'a> {
             let key = match sink {
                 Sink::Write(key) => key,
                 Sink::Assert(ir) => &ir.output,
-                Sink::Gather(_) => continue,
             };
             match member {
                 None => self.write(key, leaf, rows),

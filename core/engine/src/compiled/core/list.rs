@@ -1,8 +1,6 @@
 use crate::compiled::leaf::Bits;
 use std::cell::OnceCell;
 use std::rc::Rc;
-use zen_expression::lane::Column;
-use zen_expression::typed::List;
 
 pub(crate) type Family = (Rc<[usize]>, Rc<[usize]>);
 
@@ -47,14 +45,6 @@ impl Frame {
 
     pub fn identity(&self, kids: &[usize]) -> bool {
         kids.len() == self.children && kids.iter().enumerate().all(|(i, &k)| i == k)
-    }
-
-    pub fn list<'f>(&'f self, validity: Option<&'f [u64]>, fields: Vec<Column<'f>>) -> List<'f> {
-        List::new(
-            &self.offsets,
-            validity.or(self.validity.as_deref()).map(|bits| (bits, 0)),
-            fields,
-        )
     }
 }
 

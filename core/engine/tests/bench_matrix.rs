@@ -333,7 +333,6 @@ impl Matrix {
                         .evaluate_columns(&columns, crate::support::Clock::options())
                         .await;
                     let seen = zen_engine::diagnostics::paths(&output);
-                    paths.typed += seen.typed;
                     paths.laned += seen.laned;
                     paths.hosted += seen.hosted;
                     drop(output.row(0));
@@ -539,7 +538,7 @@ impl Matrix {
             self.record("graph", job.corpus, &job.case, mode, count, ns);
         }
         if let Some((paths, layouts, plans)) = single_paths {
-            let line = json!({ "kind": "paths", "corpus": job.corpus, "case": job.case, "rows": count, "typed": paths.typed, "laned": paths.laned, "hosted": paths.hosted, "layouts": layouts, "plans": plans, "fixed_plans": fixed_plans, "fixed_mismatch": fixed_mismatch });
+            let line = json!({ "kind": "paths", "corpus": job.corpus, "case": job.case, "rows": count, "laned": paths.laned, "hosted": paths.hosted, "layouts": layouts, "plans": plans, "fixed_plans": fixed_plans, "fixed_mismatch": fixed_mismatch });
             writeln!(self.out, "{line}").expect("bench write");
         }
     }
@@ -881,7 +880,7 @@ fn columnar_reasons() {
                 .into_iter()
                 .map(|(key, _, rows, _)| format!("{key} [{rows}]"))
                 .collect();
-            let line = json!({ "kind": "graph", "corpus": corpus, "case": case, "verdict": verdict, "typed": paths.typed, "laned": paths.laned, "hosted": paths.hosted, "errors": errors, "rows": columns.rows, "census": census });
+            let line = json!({ "kind": "graph", "corpus": corpus, "case": case, "verdict": verdict, "laned": paths.laned, "hosted": paths.hosted, "errors": errors, "rows": columns.rows, "census": census });
             writeln!(out, "{line}").expect("write");
         });
     };
@@ -942,7 +941,7 @@ fn columnar_reasons() {
                         .into_iter()
                         .map(|(key, _, rows, _)| format!("{key} [{rows}]"))
                         .collect();
-                    json!({ "kind": "policy", "corpus": corpus, "case": case, "typed": paths.typed, "laned": paths.laned, "hosted": paths.hosted, "errors": errors, "rows": columns.rows, "census": census })
+                    json!({ "kind": "policy", "corpus": corpus, "case": case, "laned": paths.laned, "hosted": paths.hosted, "errors": errors, "rows": columns.rows, "census": census })
                 }
                 Err(e) => {
                     json!({ "kind": "policy", "corpus": corpus, "case": case, "failed": format!("{e:?}") })

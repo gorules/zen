@@ -363,7 +363,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 return Some(key);
             }
         }
-        if let (Some(table), false) = (&self.plan.flat(block).table, self.hosted(block, row)) {
+        if let Some(table) = &self.plan.flat(block).table {
             if let Some(Chosen { firsts, matched }) = self.chosen.get(block) {
                 let outputs = table.picked().len().max(1);
                 let words = table.words();
@@ -389,9 +389,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 key.extend(units.into_iter().flatten());
                 return Some(key);
             }
-        }
-        if self.state.picked(row, block).is_some() {
-            return None;
         }
         match self.plan.flat(block).native() {
             Some(Native::Match { .. }) => Some(vec![3, code(self.arm(block, row))]),

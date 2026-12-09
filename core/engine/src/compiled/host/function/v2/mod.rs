@@ -142,12 +142,8 @@ impl FunctionV2NodeHandler {
             .unwrap_or_else(|| strip::TypeStripper::strip(content.source.deref()))
     }
 
-    pub(crate) fn shared_rows(
-        content: &FunctionContent,
-        extensions: &NodeHandlerExtensions,
-        rows: usize,
-    ) -> bool {
-        rows < 2 || Purity::module(Self::source(content, extensions).as_ref())
+    pub(crate) fn pure(content: &FunctionContent, extensions: &NodeHandlerExtensions) -> bool {
+        Purity::module(Self::source(content, extensions).as_ref())
     }
 
     pub(crate) async fn batch(
@@ -158,7 +154,7 @@ impl FunctionV2NodeHandler {
         rows: Vec<(Variable, Option<Variable>)>,
     ) -> Vec<Result<Variable, NodeError>> {
         let source = Self::source(content, extensions);
-        if rows.len() < 2 || Purity::module(source.as_ref()) {
+        if Purity::module(source.as_ref()) {
             return Self::run(id, &source, extensions, config, rows).await;
         }
         let mut results = Vec::with_capacity(rows.len());

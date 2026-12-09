@@ -4,7 +4,6 @@ mod support;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use support::columns::Built;
-use zen_engine::diagnostics::Paths;
 use zen_engine::model::DecisionContent;
 use zen_engine::{DecisionEngine, EngineVersion, EvaluationOptions, Variable};
 
@@ -30,7 +29,7 @@ fn expression(value: &str) -> Value {
     )
 }
 
-fn columns_match_version_one(graph: Value, rows: Vec<Value>) -> Paths {
+fn columns_match_version_one(graph: Value, rows: Vec<Value>) {
     let content: Arc<DecisionContent> = Arc::new(serde_json::from_value(graph).unwrap());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -59,9 +58,8 @@ fn columns_match_version_one(graph: Value, rows: Vec<Value>) -> Paths {
         .take((rows.len() * 8).max(32))
         .cloned()
         .collect();
-    let paths = columns_match(&runtime, &new, &rows, &wants);
+    columns_match(&runtime, &new, &rows, &wants);
     columns_match(&runtime, &new, &repeated, &wants);
-    paths
 }
 
 fn columns_match(
@@ -69,7 +67,7 @@ fn columns_match(
     new: &zen_engine::Decision,
     rows: &[Value],
     wants: &[Result<Value, String>],
-) -> Paths {
+) {
     let built = Built::lists(rows).or_else(|| Built::new(rows)).unwrap();
     let fields = built.fields();
     let structs = built.structs(&fields);
@@ -93,16 +91,6 @@ fn columns_match(
             ),
         }
     }
-    output.paths()
-}
-
-fn typed_like_version_one(graph: Value, rows: Vec<Value>) {
-    let label = graph.to_string();
-    let paths = columns_match_version_one(graph, rows);
-    assert!(
-        paths.typed > 0 && paths.laned == 0,
-        "{label}: expected typed, got {paths:?}"
-    );
 }
 
 #[test]
@@ -202,7 +190,7 @@ fn dates() -> Vec<Value> {
 }
 
 #[test]
-fn membership_of_a_computed_value_runs_typed() {
+fn membership_of_a_computed_value_matches_version_one() {
     for source in [
         "(n + 1) in nums",
         "(n + 1) not in nums",
@@ -214,7 +202,7 @@ fn membership_of_a_computed_value_runs_typed() {
         "(n + 1) in nums or n == 1",
         "n == 1 and (n - 1) not in nums",
     ] {
-        typed_like_version_one(expression(source), numbers());
+        columns_match_version_one(expression(source), numbers());
     }
     for source in [
         "upper(s) in strs",
@@ -222,15 +210,15 @@ fn membership_of_a_computed_value_runs_typed() {
         "contains(strs, upper(s))",
         "(s + 'x') in strs",
     ] {
-        typed_like_version_one(expression(source), texts());
+        columns_match_version_one(expression(source), texts());
     }
     for source in ["date(ds) in days", "date(ds) not in days"] {
-        typed_like_version_one(expression(source), dates());
+        columns_match_version_one(expression(source), dates());
     }
 }
 
 #[test]
-fn comparing_a_computed_value_of_another_type_runs_typed() {
+fn comparing_a_computed_value_of_another_type_matches_version_one() {
     let rows = vec![
         json!({"n": null, "a": 1, "b": 2, "c": 3, "ds": "2024-01-01", "flag": true}),
         json!({"n": 1, "a": null, "b": 2, "c": 3, "ds": null, "flag": null}),
@@ -254,7 +242,7 @@ fn comparing_a_computed_value_of_another_type_runs_typed() {
         "(a + b) == 'x'",
         "upper(ds) == 1",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
 }
 
@@ -274,7 +262,7 @@ fn table(policy: &str, field: &str, cells: [&str; 2]) -> Value {
 }
 
 #[test]
-fn a_table_cell_on_a_computed_field_runs_typed() {
+fn a_table_cell_on_a_computed_field_matches_version_one() {
     let rows = vec![
         json!({"s": null, "n": null, "a": null, "k": 1}),
         json!({"s": "A", "n": -2, "a": 2, "k": 1}),
@@ -292,7 +280,7 @@ fn a_table_cell_on_a_computed_field_runs_typed() {
             ("a + 1", ["true", "$ > 2"]),
             ("a + 1", ["k == 1", "k == 2 and $ > 0"]),
         ] {
-            typed_like_version_one(table(policy, field, cells), rows.clone());
+            columns_match_version_one(table(policy, field, cells), rows.clone());
         }
     }
 }
@@ -384,8 +372,6 @@ fn policy_columns_keep_the_error_of_a_tested_value() {
     let output = new
         .evaluate_columns_pinned(&path, &[], &columns, &options)
         .unwrap();
-    let paths = output.paths();
-    assert!(paths.typed > 0 && paths.laned == 0, "{paths:?}");
     for (at, row) in rows.iter().enumerate() {
         let request = zen_engine::policy::EvaluateRequest {
             policy_path: path.clone(),
@@ -550,7 +536,7 @@ fn collect_rows() -> Vec<Value> {
 }
 
 #[test]
-fn a_collect_table_runs_typed() {
+fn a_collect_table_matches_version_one() {
     let inputs = json!([{"id": "i0", "field": "tier"}, {"id": "i1", "field": "n"}, {"id": "i2"}]);
     let outputs = json!([{"id": "o0", "field": "points"}, {"id": "o1", "field": "label"}]);
     let rules = vec![
@@ -561,7 +547,7 @@ fn a_collect_table_runs_typed() {
         json!({"_id": "r4", "i0": "", "i1": "", "i2": "n * 2 > 20", "o0": "2", "o1": "'doubled'"}),
     ];
     for path in [None, Some("hits"), Some("result.hits")] {
-        typed_like_version_one(
+        columns_match_version_one(
             collect_table(path, inputs.clone(), outputs.clone(), rules.clone()),
             collect_rows(),
         );
@@ -569,7 +555,7 @@ fn a_collect_table_runs_typed() {
 }
 
 #[test]
-fn a_collect_table_with_nested_and_list_outputs_runs_typed() {
+fn a_collect_table_with_nested_and_list_outputs_matches_version_one() {
     let inputs = json!([{"id": "i0", "field": "tags"}, {"id": "i1"}]);
     let outputs =
         json!([{"id": "o0", "field": "carrier.name"}, {"id": "o1", "field": "carrier.codes"}]);
@@ -579,7 +565,7 @@ fn a_collect_table_with_nested_and_list_outputs_runs_typed() {
         json!({"_id": "r2", "i0": "", "i1": "len(s) > 1", "o0": "'long'", "o1": "[1, 2]"}),
         json!({"_id": "r3", "i0": "", "i1": "tier == null", "o0": "", "o1": ""}),
     ];
-    typed_like_version_one(
+    columns_match_version_one(
         collect_table(Some("carriers"), inputs, outputs, rules),
         collect_rows(),
     );
@@ -609,12 +595,11 @@ fn a_collect_table_feeds_a_later_node() {
             ]
         }}),
     ]);
-    let paths = columns_match_version_one(graph, collect_rows());
-    assert!(paths.typed > 0, "{paths:?}");
+    columns_match_version_one(graph, collect_rows());
 }
 
 #[test]
-fn a_first_hit_table_with_collect_columns_runs_typed() {
+fn a_first_hit_table_with_collect_columns_matches_version_one() {
     let inputs = json!([{"id": "i0", "field": "tier"}, {"id": "i1", "field": "n"}, {"id": "i2"}]);
     let outputs = json!([
         {"id": "o0", "field": "label"},
@@ -639,7 +624,7 @@ fn a_first_hit_table_with_collect_columns_runs_typed() {
         if let Some(path) = path {
             content["outputPath"] = json!(path);
         }
-        typed_like_version_one(
+        columns_match_version_one(
             graph(
                 json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": content}),
             ),
@@ -663,7 +648,7 @@ fn conversions() -> Vec<Value> {
 }
 
 #[test]
-fn number_runs_typed() {
+fn number_matches_version_one() {
     for source in [
         "number(s)",
         "number(s) + 1",
@@ -679,12 +664,12 @@ fn number_runs_typed() {
         "number('42') + n",
         "number(s) > 10 ? 'big' : 'small'",
     ] {
-        typed_like_version_one(expression(source), conversions());
+        columns_match_version_one(expression(source), conversions());
     }
 }
 
 #[test]
-fn type_runs_typed() {
+fn type_matches_version_one() {
     for source in [
         "type(s)",
         "type(n)",
@@ -697,12 +682,12 @@ fn type_runs_typed() {
         "type(n) != 'number'",
         "type(s) == 'string' and n > 0",
     ] {
-        typed_like_version_one(expression(source), conversions());
+        columns_match_version_one(expression(source), conversions());
     }
 }
 
 #[test]
-fn number_in_a_table_cell_runs_typed() {
+fn number_in_a_table_cell_matches_version_one() {
     let table = graph(
         json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
             "hitPolicy": "first",
@@ -716,11 +701,11 @@ fn number_in_a_table_cell_runs_typed() {
             ]
         }}),
     );
-    typed_like_version_one(table, conversions());
+    columns_match_version_one(table, conversions());
 }
 
 #[test]
-fn a_computed_table_output_read_by_a_later_node_runs_typed() {
+fn a_computed_table_output_read_by_a_later_node_matches_version_one() {
     let table = json!({"id": "t", "name": "t", "type": "decisionTableNode", "content": {
         "hitPolicy": "first",
         "passThrough": true,
@@ -740,8 +725,7 @@ fn a_computed_table_output_read_by_a_later_node_runs_typed() {
             {"id": "e2", "key": "label", "value": "result.score > 5 ? 'high' : 'low'"}
         ]
     }});
-    let paths = columns_match_version_one(chain(vec![table, reader]), collect_rows());
-    assert!(paths.typed > 0, "{paths:?}");
+    columns_match_version_one(chain(vec![table, reader]), collect_rows());
     let rows: Vec<Value> = collect_rows()
         .into_iter()
         .filter(|row| row["tier"] == "gold" && row["n"].is_number())
@@ -756,7 +740,7 @@ fn a_computed_table_output_read_by_a_later_node_runs_typed() {
     let reader = json!({"id": "e", "name": "e", "type": "expressionNode", "content": {
         "expressions": [{"id": "e0", "key": "score", "value": "result.score + 1"}]
     }});
-    typed_like_version_one(chain(vec![table.clone(), reader.clone()]), rows.clone());
+    columns_match_version_one(chain(vec![table.clone(), reader.clone()]), rows.clone());
     let switched = json!({
         "nodes": [
             {"id": "in", "name": "in", "type": "inputNode"},
@@ -780,11 +764,11 @@ fn a_computed_table_output_read_by_a_later_node_runs_typed() {
             {"id": "h", "sourceId": "f", "targetId": "out", "type": "edge"}
         ]
     });
-    typed_like_version_one(switched, rows);
+    columns_match_version_one(switched, rows);
 }
 
 #[test]
-fn a_table_cell_or_output_that_always_fails_runs_typed() {
+fn a_table_cell_or_output_that_always_fails_matches_version_one() {
     let table = |inputs: Value, outputs: Value, rules: Vec<Value>| {
         graph(
             json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
@@ -795,7 +779,7 @@ fn a_table_cell_or_output_that_always_fails_runs_typed() {
             }}),
         )
     };
-    typed_like_version_one(
+    columns_match_version_one(
         table(
             json!([{"id": "i0"}, {"id": "i1", "field": "flag"}]),
             json!([{"id": "o0", "field": "out"}]),
@@ -809,7 +793,7 @@ fn a_table_cell_or_output_that_always_fails_runs_typed() {
         ),
         collect_rows(),
     );
-    typed_like_version_one(
+    columns_match_version_one(
         table(
             json!([{"id": "i0", "field": "tier"}]),
             json!([{"id": "o0", "field": "value"}, {"id": "o1", "field": "kind"}]),
@@ -835,7 +819,7 @@ fn object_list_rows() -> Vec<Value> {
 }
 
 #[test]
-fn an_object_list_written_by_an_earlier_node_runs_typed() {
+fn an_object_list_written_by_an_earlier_node_matches_version_one() {
     let reader = json!({"id": "r", "name": "r", "type": "decisionTableNode", "content": {
         "hitPolicy": "first",
         "passThrough": true,
@@ -847,7 +831,7 @@ fn an_object_list_written_by_an_earlier_node_runs_typed() {
             {"_id": "r2", "i0": "", "o0": "'routine'"}
         ]
     }});
-    typed_like_version_one(chain(vec![reader.clone()]), object_list_rows());
+    columns_match_version_one(chain(vec![reader.clone()]), object_list_rows());
     let looped = json!({"id": "t", "name": "t", "type": "decisionTableNode", "content": {
         "hitPolicy": "first",
         "passThrough": true,
@@ -862,8 +846,7 @@ fn an_object_list_written_by_an_earlier_node_runs_typed() {
             {"_id": "r2", "i0": "", "i1": "", "o0": "'c'", "o1": "0"}
         ]
     }});
-    let paths = columns_match_version_one(chain(vec![looped, reader]), object_list_rows());
-    assert!(paths.typed > 0 && paths.laned == 0, "{paths:?}");
+    columns_match_version_one(chain(vec![looped, reader]), object_list_rows());
     let mapped = json!({"id": "m", "name": "m", "type": "expressionNode", "content": {
         "passThrough": true,
         "expressions": [{"id": "m0", "key": "objs", "value": "map(items, {k: #.kind, w: #.v})"}]
@@ -874,12 +857,11 @@ fn an_object_list_written_by_an_earlier_node_runs_typed() {
             {"id": "e1", "key": "any", "value": "some(objs, #.w > 2)"}
         ]
     }});
-    let paths = columns_match_version_one(chain(vec![mapped, reader]), object_list_rows());
-    assert!(paths.typed > 0, "{paths:?}");
+    columns_match_version_one(chain(vec![mapped, reader]), object_list_rows());
 }
 
 #[test]
-fn a_table_cell_without_a_field_that_does_not_parse_runs_typed() {
+fn a_table_cell_without_a_field_that_does_not_parse_matches_version_one() {
     let table = graph(
         json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
             "hitPolicy": "first",
@@ -908,11 +890,11 @@ fn a_table_cell_without_a_field_that_does_not_parse_runs_typed() {
             ]
         }}),
     );
-    typed_like_version_one(table, collect_rows());
+    columns_match_version_one(table, collect_rows());
 }
 
 #[test]
-fn a_table_whose_inputs_are_always_missing_runs_typed() {
+fn a_table_whose_inputs_are_always_missing_matches_version_one() {
     let table = graph(
         json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
             "hitPolicy": "first",
@@ -924,7 +906,7 @@ fn a_table_whose_inputs_are_always_missing_runs_typed() {
             ]
         }}),
     );
-    typed_like_version_one(table, collect_rows());
+    columns_match_version_one(table, collect_rows());
     let table = graph(
         json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
             "hitPolicy": "first",
@@ -960,7 +942,7 @@ fn a_missing_text_equals_a_missing_date() {
         "s != (n > 3 ? date(ds) : null)",
         "(n > 3 ? date(ds) : null) == s",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
     let table = graph(
         json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
@@ -974,7 +956,7 @@ fn a_missing_text_equals_a_missing_date() {
             ]
         }}),
     );
-    typed_like_version_one(table, rows);
+    columns_match_version_one(table, rows);
 }
 
 fn entries(id: &str, pass: bool, pairs: &[(&str, &str)]) -> Value {
@@ -989,8 +971,8 @@ fn entries(id: &str, pass: bool, pairs: &[(&str, &str)]) -> Value {
     }})
 }
 
-fn columns_keep_version_one(graph: Value, rows: Vec<Value>, kept: &[&str]) -> Paths {
-    let paths = columns_match_version_one(graph.clone(), rows.clone());
+fn columns_keep_version_one(graph: Value, rows: Vec<Value>, kept: &[&str]) {
+    columns_match_version_one(graph.clone(), rows.clone());
     let content: Arc<DecisionContent> = Arc::new(serde_json::from_value(graph).unwrap());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1031,16 +1013,6 @@ fn columns_keep_version_one(graph: Value, rows: Vec<Value>, kept: &[&str]) -> Pa
             assert_eq!(actual, expected, "row {at} {pointer}");
         }
     }
-    paths
-}
-
-fn typed_and_kept(graph: Value, rows: Vec<Value>, kept: &[&str]) {
-    let label = graph.to_string();
-    let paths = columns_keep_version_one(graph, rows, kept);
-    assert!(
-        paths.typed > 0 && paths.laned == 0,
-        "{label}: expected typed, got {paths:?}"
-    );
 }
 
 fn composite_rows() -> Vec<Value> {
@@ -1055,7 +1027,7 @@ fn composite_rows() -> Vec<Value> {
 }
 
 #[test]
-fn an_object_read_by_later_entries_runs_typed() {
+fn an_object_read_by_later_entries_matches_version_one() {
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1071,7 +1043,7 @@ fn an_object_read_by_later_entries_runs_typed() {
             ("deep", "$.o.inner.deeper.t"),
         ],
     )]);
-    typed_and_kept(
+    columns_keep_version_one(
         graph,
         composite_rows(),
         &["/o", "/count", "/first", "/label", "/deep"],
@@ -1088,7 +1060,7 @@ fn an_object_with_failing_members_fails_its_rows_like_version_1() {
             ("n", "count(values($.o), # != null)"),
         ],
     )]);
-    typed_and_kept(graph, composite_rows(), &["/o", "/n"]);
+    columns_keep_version_one(graph, composite_rows(), &["/o", "/n"]);
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1099,11 +1071,11 @@ fn an_object_with_failing_members_fails_its_rows_like_version_1() {
             ("q", "len(values({a: s, b: x + 1}))"),
         ],
     )]);
-    typed_and_kept(graph, composite_rows(), &["/o", "/p", "/q", "/t"]);
+    columns_keep_version_one(graph, composite_rows(), &["/o", "/p", "/q", "/t"]);
 }
 
 #[test]
-fn an_empty_object_runs_typed() {
+fn an_empty_object_matches_version_one() {
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1115,7 +1087,7 @@ fn an_empty_object_runs_typed() {
             ("t", "{n: x} == {n: x} or {m: y} != null"),
         ],
     )]);
-    typed_and_kept(graph, composite_rows(), &["/q", "/r", "/t"]);
+    columns_keep_version_one(graph, composite_rows(), &["/q", "/r", "/t"]);
 }
 
 #[test]
@@ -1131,7 +1103,7 @@ fn values_and_keys_of_an_object_keep_version_1_order() {
             ("n", "len(keys({p: 1, q: flag}))"),
         ],
     )]);
-    typed_and_kept(graph, composite_rows(), &["/o", "/v", "/k", "/w", "/n"]);
+    columns_keep_version_one(graph, composite_rows(), &["/o", "/v", "/k", "/w", "/n"]);
 }
 
 #[test]
@@ -1156,12 +1128,11 @@ fn an_object_feeds_a_later_node_like_version_1() {
             ],
         ),
     ]);
-    let paths = columns_keep_version_one(graph, composite_rows(), &["/o", "/p", "/q", "/r", "/t"]);
-    assert!(paths.typed > 0, "{paths:?}");
+    columns_keep_version_one(graph, composite_rows(), &["/o", "/p", "/q", "/r", "/t"]);
 }
 
 #[test]
-fn an_object_of_flags_counted_by_a_later_entry_runs_typed() {
+fn an_object_of_flags_counted_by_a_later_entry_matches_version_one() {
     let graph = chain(vec![entries(
         "offers",
         true,
@@ -1180,7 +1151,7 @@ fn an_object_of_flags_counted_by_a_later_entry_runs_typed() {
             ),
         ],
     )]);
-    typed_and_kept(
+    columns_keep_version_one(
         graph,
         composite_rows(),
         &[
@@ -1192,7 +1163,7 @@ fn an_object_of_flags_counted_by_a_later_entry_runs_typed() {
 }
 
 #[test]
-fn a_part_of_a_split_text_runs_typed() {
+fn a_part_of_a_split_text_matches_version_one() {
     let rows = vec![
         json!({"v": "1.2.3", "sep": "."}),
         json!({"v": "10.x", "sep": ""}),
@@ -1210,7 +1181,7 @@ fn a_part_of_a_split_text_runs_typed() {
         "upper(split(v, '.')[1] ?? 'none')",
         "split('a-b-c', '-')[1] + (v ?? '')",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
     let numbers = vec![
         json!({"v": "1.2.3"}),
@@ -1218,11 +1189,11 @@ fn a_part_of_a_split_text_runs_typed() {
         json!({"v": "x.1"}),
         json!({"v": null}),
     ];
-    typed_like_version_one(expression("number(split(v, '.')[0])"), numbers);
+    columns_match_version_one(expression("number(split(v, '.')[0])"), numbers);
 }
 
 #[test]
-fn member_chains_on_computed_objects_run_typed() {
+fn member_chains_on_computed_objects_match_version_one() {
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1235,7 +1206,7 @@ fn member_chains_on_computed_objects_run_typed() {
             ("u", "$.o.a.zzz"),
         ],
     )]);
-    typed_and_kept(
+    columns_keep_version_one(
         graph,
         composite_rows(),
         &["/o", "/p", "/q", "/r", "/t", "/u"],
@@ -1243,7 +1214,7 @@ fn member_chains_on_computed_objects_run_typed() {
 }
 
 #[test]
-fn an_array_literal_runs_typed() {
+fn an_array_literal_matches_version_one() {
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1254,11 +1225,11 @@ fn an_array_literal_runs_typed() {
             ("d", "[[], [[]], {}]"),
         ],
     )]);
-    typed_and_kept(graph, composite_rows(), &["/a", "/b", "/c", "/d"]);
+    columns_keep_version_one(graph, composite_rows(), &["/a", "/b", "/c", "/d"]);
 }
 
 #[test]
-fn closures_and_folds_over_an_array_literal_run_typed() {
+fn closures_and_folds_over_an_array_literal_match_version_one() {
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1280,7 +1251,7 @@ fn closures_and_folds_over_an_array_literal_run_typed() {
             ("values", "len(values({p: x, q: [y]}))"),
         ],
     )]);
-    typed_and_kept(
+    columns_keep_version_one(
         graph,
         composite_rows(),
         &[
@@ -1290,7 +1261,7 @@ fn closures_and_folds_over_an_array_literal_run_typed() {
 }
 
 #[test]
-fn flatten_runs_typed() {
+fn flatten_matches_version_one() {
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1301,7 +1272,7 @@ fn flatten_runs_typed() {
             ("d", "flatten([])"),
         ],
     )]);
-    typed_and_kept(graph, composite_rows(), &["/a", "/b", "/c", "/d"]);
+    columns_keep_version_one(graph, composite_rows(), &["/a", "/b", "/c", "/d"]);
     let mut rows = composite_rows();
     rows.push(json!({"x": 1, "y": 2, "s": "n", "flag": true, "items": null, "tags": null}));
     columns_keep_version_one(
@@ -1341,7 +1312,7 @@ fn an_array_feeds_a_later_node_like_version_1() {
             ],
         ),
     ]);
-    let paths = columns_keep_version_one(
+    columns_keep_version_one(
         graph,
         composite_rows(),
         &[
@@ -1353,11 +1324,10 @@ fn an_array_feeds_a_later_node_like_version_1() {
             "/decision",
         ],
     );
-    assert!(paths.typed > 0, "{paths:?}");
 }
 
 #[test]
-fn membership_in_a_computed_array_runs_typed() {
+fn membership_in_a_computed_array_matches_version_one() {
     let rows = vec![
         json!({"a": "2024-01-15", "b": "2024-01-15", "c": "2024-02-01", "s": "x", "t": "x"}),
         json!({"a": "2024-03-01", "b": "2024-01-15", "c": null, "s": null, "t": "y"}),
@@ -1370,7 +1340,7 @@ fn membership_in_a_computed_array_runs_typed() {
         "s not in [t, 'q']",
         "contains([t, s], 'z')",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
 }
 
@@ -1386,7 +1356,7 @@ fn indexed_rows() -> Vec<Value> {
 }
 
 #[test]
-fn an_element_of_a_list_runs_typed() {
+fn an_element_of_a_list_matches_version_one() {
     for source in [
         "items[0].price",
         "items[1].on",
@@ -1397,13 +1367,13 @@ fn an_element_of_a_list_runs_typed() {
         "filter(nums ?? [], # > 0)[1]",
         "upper(tags[0] ?? 'none')",
     ] {
-        typed_like_version_one(expression(source), indexed_rows());
+        columns_match_version_one(expression(source), indexed_rows());
     }
     columns_match_version_one(expression("filter(items, #.on)[0].price"), indexed_rows());
 }
 
 #[test]
-fn an_element_of_an_array_literal_runs_typed() {
+fn an_element_of_an_array_literal_matches_version_one() {
     let graph = chain(vec![entries(
         "e",
         false,
@@ -1415,11 +1385,11 @@ fn an_element_of_an_array_literal_runs_typed() {
             ("e", "[x + 1, 2][1]"),
         ],
     )]);
-    typed_and_kept(graph, composite_rows(), &["/a", "/b", "/c", "/d", "/e"]);
+    columns_keep_version_one(graph, composite_rows(), &["/a", "/b", "/c", "/d", "/e"]);
 }
 
 #[test]
-fn an_element_of_a_list_written_by_an_earlier_node_runs_typed() {
+fn an_element_of_a_list_written_by_an_earlier_node_matches_version_one() {
     let graph = chain(vec![
         entries(
             "n1",
@@ -1439,12 +1409,11 @@ fn an_element_of_a_list_written_by_an_earlier_node_runs_typed() {
         .into_iter()
         .filter(|row| !row["items"].is_null())
         .collect();
-    let paths = columns_keep_version_one(graph, rows, &["/first", "/second", "/reasons"]);
-    assert!(paths.typed > 0, "{paths:?}");
+    columns_keep_version_one(graph, rows, &["/first", "/second", "/reasons"]);
 }
 
 #[test]
-fn a_value_compared_with_a_list_runs_typed() {
+fn a_value_compared_with_a_list_matches_version_one() {
     let rows = vec![
         json!({"loc": "DE", "home": "US", "frequent": ["CA", "UK"], "n": 1}),
         json!({"loc": "US", "home": "US", "frequent": [], "n": 2}),
@@ -1464,18 +1433,18 @@ fn a_value_compared_with_a_list_runs_typed() {
             ]
         }}),
     );
-    typed_like_version_one(table, rows.clone());
+    columns_match_version_one(table, rows.clone());
     for source in [
         "loc != frequent",
         "frequent == loc",
         "(frequent ?? []) != n",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
 }
 
 #[test]
-fn membership_in_a_list_that_is_always_missing_runs_typed() {
+fn membership_in_a_list_that_is_always_missing_matches_version_one() {
     let rows = vec![
         json!({"tier": "high", "age": 70}),
         json!({"tier": "low", "age": 10}),
@@ -1497,12 +1466,11 @@ fn membership_in_a_list_that_is_always_missing_runs_typed() {
             ]
         }}),
     ]);
-    let paths = columns_keep_version_one(graph, rows, &["/providers"]);
-    assert!(paths.typed > 0 && paths.laned == 0, "{paths:?}");
+    columns_keep_version_one(graph, rows, &["/providers"]);
 }
 
 #[test]
-fn a_collect_table_with_computed_outputs_runs_typed() {
+fn a_collect_table_with_computed_outputs_matches_version_one() {
     let inputs = json!([{"id": "i0", "field": "tier"}, {"id": "i1", "field": "n"}, {"id": "i2"}]);
     let outputs = json!([
         {"id": "o0", "field": "points"},
@@ -1518,14 +1486,12 @@ fn a_collect_table_with_computed_outputs_runs_typed() {
     ];
     for path in [None, Some("hits"), Some("result.hits")] {
         let graph = collect_table(path, inputs.clone(), outputs.clone(), rules.clone());
-        let label = graph.to_string();
-        let paths = columns_keep_version_one(graph, collect_rows(), &["", "/hits", "/result/hits"]);
-        assert!(paths.typed > 0 && paths.laned == 0, "{label}: {paths:?}");
+        columns_keep_version_one(graph, collect_rows(), &["", "/hits", "/result/hits"]);
     }
 }
 
 #[test]
-fn membership_in_a_list_of_entries_written_earlier_in_the_node_runs_typed() {
+fn membership_in_a_list_of_entries_written_earlier_in_the_node_matches_version_one() {
     let rows = vec![
         json!({"o": null}),
         json!({"o": {"s": "x"}}),
@@ -1541,7 +1507,7 @@ fn membership_in_a_list_of_entries_written_earlier_in_the_node_runs_typed() {
             ("k3", "$.k0 in ['x', $.k0]"),
         ],
     )]);
-    typed_and_kept(graph, rows, &["/k1", "/k2", "/k3"]);
+    columns_keep_version_one(graph, rows, &["/k1", "/k2", "/k3"]);
 }
 
 #[test]
@@ -1557,7 +1523,7 @@ fn a_division_that_overflows_compares_like_version_1() {
         "(a / 0.5) ?? 0",
         "a / 2 == null",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
 }
 
@@ -1586,7 +1552,7 @@ fn a_closure_over_a_missing_list_fails_even_with_a_fallback() {
     ] {
         columns_match_version_one(expression(source), rows.clone());
     }
-    typed_like_version_one(expression("len(filter(objs ?? [], #.on))"), rows);
+    columns_match_version_one(expression("len(filter(objs ?? [], #.on))"), rows);
 }
 
 #[test]
@@ -1601,7 +1567,7 @@ fn an_index_beyond_any_list_fails_like_version_1() {
 }
 
 #[test]
-fn lists_written_by_a_table_feed_flatten_typed() {
+fn lists_written_by_a_table_feed_flatten_like_version_one() {
     let rows = vec![
         json!({"device": "mobile", "tier": "gold"}),
         json!({"device": "tablet", "tier": "none"}),
@@ -1643,8 +1609,7 @@ fn lists_written_by_a_table_feed_flatten_typed() {
             ],
         ),
     ]);
-    let paths = columns_keep_version_one(graph, rows, &["/all", "/count", "/first"]);
-    assert!(paths.typed > 0 && paths.laned == 0, "{paths:?}");
+    columns_keep_version_one(graph, rows, &["/all", "/count", "/first"]);
 }
 
 fn sample_graph(name: &str, count: usize) -> (Arc<DecisionContent>, Vec<Value>) {
@@ -1717,7 +1682,7 @@ fn the_same_columns_take_the_same_paths_on_every_call() {
                 .paths()
         };
         let first = paths(&decision);
-        assert!(first.typed > 0, "{name}: {first:?}");
+        assert!(first.laned > 0, "{name}: {first:?}");
         for call in 1..24 {
             assert_eq!(paths(&decision), first, "{name}: call {call}");
         }
@@ -1859,7 +1824,7 @@ fn text_cells_on_one_column_run_once_per_distinct_value_like_version_1() {
 }
 
 #[test]
-fn wide_decimals_written_by_one_node_are_read_typed_by_the_next() {
+fn wide_decimals_written_by_one_node_are_read_by_the_next() {
     let rows: Vec<Value> = (0..120)
         .map(|i| match i % 9 {
             4 => json!({"d": null, "m": 6000 + i}),
@@ -1880,8 +1845,7 @@ fn wide_decimals_written_by_one_node_are_read_typed_by_the_next() {
             ],
         ),
     ]);
-    let paths = columns_match_version_one(graph, rows);
-    assert!(paths.typed >= 2, "{paths:?}");
+    columns_match_version_one(graph, rows);
 }
 
 #[test]
@@ -1976,7 +1940,7 @@ fn scaled_numbers() -> Vec<Value> {
 }
 
 #[test]
-fn rounding_functions_over_mixed_scales_run_typed() {
+fn rounding_functions_over_mixed_scales_match_version_one() {
     for source in [
         "floor(x)",
         "ceil(x)",
@@ -1989,7 +1953,7 @@ fn rounding_functions_over_mixed_scales_run_typed() {
         "floor(x * k * 1.5)",
         "ceil(x / 4)",
     ] {
-        typed_like_version_one(expression(source), scaled_numbers());
+        columns_match_version_one(expression(source), scaled_numbers());
     }
 }
 
@@ -2072,14 +2036,14 @@ fn keys_with_constant_presence_group_rows_like_version_1() {
             })
         })
         .collect();
-    typed_like_version_one(
+    columns_match_version_one(
         expression("(a * 2 + d) * (c ? 1.25 : 0.75) + (t == 'x' ? 1 : 2) + (b ?? 0)"),
         rows,
     );
 }
 
 #[test]
-fn legacy_dates_of_distinct_texts_run_typed() {
+fn legacy_dates_of_distinct_texts_match_version_one() {
     let rows: Vec<Value> = (0..40)
         .map(|at| match at % 8 {
             0 => json!({"t": format!("2025-03-{:02}T10:{:02}:00Z", at % 28 + 1, at % 60), "u": "2025-01-01"}),
@@ -2098,7 +2062,7 @@ fn legacy_dates_of_distinct_texts_run_typed() {
 }
 
 #[test]
-fn trim_and_type_of_distinct_values_run_typed() {
+fn trim_and_type_of_distinct_values_match_version_one() {
     let rows: Vec<Value> = (0..32)
         .map(|at| match at % 8 {
             0 => json!({"s": format!("  id{at}  "), "n": at}),
@@ -2117,7 +2081,7 @@ fn trim_and_type_of_distinct_values_run_typed() {
         "type(n) != 'number'",
         "type(n) == 'null' ? 0 : n * 2",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
     for source in ["type(n)", "type(s)", "trim(s ?? '') + '|'"] {
         columns_match_version_one(expression(source), rows.clone());
@@ -2125,7 +2089,7 @@ fn trim_and_type_of_distinct_values_run_typed() {
 }
 
 #[test]
-fn comparisons_and_ranges_over_mixed_scales_run_typed() {
+fn comparisons_and_ranges_over_mixed_scales_match_version_one() {
     let values = [
         json!(0.5),
         json!(0.50),
@@ -2160,7 +2124,7 @@ fn comparisons_and_ranges_over_mixed_scales_run_typed() {
         "x not in [1..3]",
         "y > 2.25 and x < 3",
     ] {
-        typed_like_version_one(expression(source), rows.clone());
+        columns_match_version_one(expression(source), rows.clone());
     }
 }
 
@@ -2221,14 +2185,14 @@ fn dollar_rows() -> Vec<Value> {
 }
 
 #[test]
-fn a_table_field_of_dollar_after_a_filled_column_runs_typed() {
+fn a_table_field_of_dollar_after_a_filled_column_matches_version_one() {
     let rules = json!([
         {"_id": "r0", "i0": "\"high\"", "i1": "n > 3", "i2": "len(string(n)) > 0", "o0": "'a'"},
         {"_id": "r1", "i0": "\"high\", \"medium\"", "i1": "", "i2": "$ == \"medium\"", "o0": "'b'"},
         {"_id": "r2", "i0": "\"low\"", "i1": "", "i2": "", "o0": "'c'"},
         {"_id": "r3", "i0": "", "i1": "", "i2": "", "o0": "'d'"}
     ]);
-    typed_like_version_one(dollar_table(rules), dollar_rows());
+    columns_match_version_one(dollar_table(rules), dollar_rows());
 }
 
 #[test]
@@ -2243,7 +2207,7 @@ fn a_table_field_of_dollar_without_a_filled_column_keeps_version_1_results() {
 }
 
 #[test]
-fn membership_in_the_list_being_iterated_runs_typed() {
+fn membership_in_the_list_being_iterated_matches_version_one() {
     let numbers = vec![
         json!({"nums": [1, 2, 4], "n": 1}),
         json!({"nums": [3, 6, 1.5, 3.0], "n": 2}),
@@ -2261,7 +2225,7 @@ fn membership_in_the_list_being_iterated_runs_typed() {
         "all(nums, # / 2 in nums)",
         "map(nums, (# + n) in nums)",
     ] {
-        typed_like_version_one(expression(source), numbers.clone());
+        columns_match_version_one(expression(source), numbers.clone());
     }
     let texts = vec![
         json!({"strs": ["a", "A", "b"]}),
@@ -2274,7 +2238,7 @@ fn membership_in_the_list_being_iterated_runs_typed() {
         "filter(strs, upper(#) in strs)",
         "some(strs, lower(#) not in strs)",
     ] {
-        typed_like_version_one(expression(source), texts.clone());
+        columns_match_version_one(expression(source), texts.clone());
     }
     let mixed = vec![
         json!({"nums": [1, 2, 4]}),
@@ -2310,10 +2274,8 @@ fn membership_in_another_list_of_the_row_matches_version_one() {
         .filter(|row| !row.to_string().contains("null"))
         .cloned()
         .collect();
-    let paths = columns_match_version_one(expression("filter(a, not (# in b))"), clean.clone());
-    assert!(paths.typed > 0 && paths.laned == 0, "{paths:?}");
-    let paths = columns_match_version_one(expression("count(n, # in m)"), clean);
-    assert!(paths.typed > 0 && paths.laned == 0, "{paths:?}");
+    columns_match_version_one(expression("filter(a, not (# in b))"), clean.clone());
+    columns_match_version_one(expression("count(n, # in m)"), clean);
 }
 
 #[test]

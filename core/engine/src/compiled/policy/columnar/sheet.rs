@@ -5,7 +5,7 @@ use crate::compiled::policy::validator::{DateTexts, InputSchema};
 use crate::compiled::shred::{Normalizer, Shredder};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Column, Columns, Dictionary, Values};
+use zen_expression::lane::{Columns, Dictionary, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 
@@ -44,12 +44,6 @@ pub(super) struct Units {
     pub(super) member: Option<usize>,
     pub(super) units: Rc<[usize]>,
     pub(super) owners: Rc<[usize]>,
-}
-
-impl<'a> Entry<'a> {
-    pub(super) fn declared(&self) -> Option<Leaf<'a>> {
-        self.leaf.declared()
-    }
 }
 
 impl Units {
@@ -117,38 +111,6 @@ impl<'a> Sheet<'a> {
     }
 
     const SPARE: usize = 32;
-
-    pub(super) fn layout(columns: &Columns) -> u64 {
-        use std::hash::{Hash, Hasher};
-        fn kind(column: &Column, state: &mut ahash::AHasher, depth: usize) {
-            std::mem::discriminant(&column.values).hash(state);
-            column.validity.is_some().hash(state);
-            if depth == 0 {
-                return;
-            }
-            match column.values {
-                Values::Dict { values, .. } | Values::List { child: values, .. } => {
-                    std::mem::discriminant(&values).hash(state);
-                    if let Dictionary::Column(child) = values {
-                        kind(child, state, depth - 1);
-                    }
-                }
-                Values::Struct { fields, .. } => {
-                    for (name, field) in fields {
-                        name.hash(state);
-                        kind(field, state, depth - 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut state = ahash::AHasher::default();
-        for (path, column) in &columns.columns {
-            path.hash(&mut state);
-            kind(column, &mut state, 2);
-        }
-        state.finish()
-    }
 
     pub(super) fn dates(&mut self, schema: &InputSchema, tz: zen_expression::context::Timezone) {
         if !schema.has_dates() {

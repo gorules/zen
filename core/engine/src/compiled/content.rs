@@ -1,46 +1,17 @@
-use crate::compiled::host::decision_table::index::TableIndex;
 use crate::compiled::host::function::v2::strip::TypeStripper;
 use crate::compiled::CompiledPlan;
 use crate::decision_graph::schema_dict;
 use crate::loader::DynamicLoader;
-use crate::model::{DecisionNode, DecisionNodeKind, FunctionNodeContent, GraphContent};
+use crate::model::{DecisionNodeKind, FunctionNodeContent, GraphContent};
 use ahash::{HashMap, HashMapExt};
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Content {
     graph: GraphContent,
     pub(crate) compiled_plan: Option<Arc<CompiledPlan>>,
     pub(crate) schema_failures: Option<Arc<HashMap<Arc<str>, Arc<str>>>>,
-    pub(crate) indexes: Option<Arc<TableIndexes>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct TableIndexes {
-    tables: HashMap<Arc<str>, (Arc<DecisionNode>, OnceLock<Option<TableIndex>>)>,
-}
-
-impl TableIndexes {
-    fn of(graph: &GraphContent) -> Self {
-        let tables = graph
-            .nodes
-            .iter()
-            .filter(|node| matches!(node.kind, DecisionNodeKind::DecisionTableNode { .. }))
-            .map(|node| (node.id.clone(), (node.clone(), OnceLock::new())))
-            .collect();
-        Self { tables }
-    }
-
-    pub(crate) fn get(&self, id: &str) -> Option<&TableIndex> {
-        let (node, index) = self.tables.get(id)?;
-        index
-            .get_or_init(|| match &node.kind {
-                DecisionNodeKind::DecisionTableNode { content } => TableIndex::graph(content),
-                _ => None,
-            })
-            .as_ref()
-    }
 }
 
 impl Deref for Content {
@@ -65,7 +36,6 @@ impl Content {
             graph,
             compiled_plan: None,
             schema_failures: None,
-            indexes: None,
         }
     }
 
@@ -75,7 +45,6 @@ impl Content {
 
     pub(crate) fn prepare(&mut self) -> Arc<CompiledPlan> {
         self.compile_functions();
-        self.build_dt_indexes();
         match &self.compiled_plan {
             Some(plan) => plan.clone(),
             None => {
@@ -97,12 +66,6 @@ impl Content {
         owned.prepare();
         let _ = owned.resolve_schemas(loader).await;
         Arc::new(owned)
-    }
-
-    fn build_dt_indexes(&mut self) {
-        if self.indexes.is_none() {
-            self.indexes = Some(Arc::new(TableIndexes::of(&self.graph)));
-        }
     }
 
     pub(crate) async fn resolve_schemas(&mut self, loader: &DynamicLoader) -> Result<(), String> {

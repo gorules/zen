@@ -5,7 +5,7 @@ mod trace;
 
 use crate::compiled::bound::{Bound, Scopes};
 use crate::compiled::content::Content;
-use crate::compiled::graph::data::{Col, Data};
+use crate::compiled::graph::data::Data;
 use crate::compiled::graph::schedule::{End, Outcome, Replay, Segment};
 use crate::compiled::graph::step::Slot;
 use crate::compiled::graph::{data, CompiledGraph, Step};
@@ -19,8 +19,6 @@ use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{Binding, Columns};
 use zen_expression::{Scope, Variable};
-
-pub(super) type NodeColumn<'a> = (Arc<str>, Leaf<'a>);
 
 pub(in crate::compiled::graph) struct Host<'r> {
     pub(in crate::compiled::graph) content: &'r Arc<Content>,
@@ -39,10 +37,6 @@ impl<'r> Lane<'r> {
         probe: Option<&'r Rc<Probe>>,
     ) -> Self {
         Self { context, probe }
-    }
-
-    pub(in crate::compiled::graph) fn with(self, context: &'r EvaluationContext) -> Self {
-        Self { context, ..self }
     }
 }
 
@@ -86,30 +80,20 @@ impl CompiledGraph {
         scope
     }
 
-    fn whole(step: &Step, data: &Data, rebase: Option<&str>) -> bool {
+    fn whole(step: &Step, data: &Data) -> bool {
         let leaves = data.leaves();
         if leaves.is_empty() {
             return false;
         }
-        let rebuilt = |key: &str| {
-            rebase.is_some_and(|base| {
-                key == base
-                    || zen_types::path::DotPath::under(key, base)
-                    || zen_types::path::DotPath::under(base, key)
-            })
-        };
-        (step.root && rebase.is_none())
+        step.root
             || step.dynamic
             || leaves.iter().any(|(k, _)| {
-                k.as_ref() == "$"
-                    || k.as_ref() == "$nodes"
-                    || k.starts_with("$nodes.")
-                    || rebuilt(k)
+                k.as_ref() == "$" || k.as_ref() == "$nodes" || k.starts_with("$nodes.")
             })
     }
 
-    fn partials<'a>(step: &Step, data: &Data<'a>) -> Vec<NodeColumn<'a>> {
-        let mut out: Vec<NodeColumn> = Vec::new();
+    fn partials<'a>(step: &Step, data: &Data<'a>) -> Vec<(Arc<str>, Leaf<'a>)> {
+        let mut out: Vec<(Arc<str>, Leaf<'a>)> = Vec::new();
         for path in step.sites.iter().flatten() {
             if data.binding(path).1 && !out.iter().any(|(p, _)| p == path) {
                 out.push((path.clone(), data.partial(path)));
@@ -122,68 +106,23 @@ impl CompiledGraph {
         lane: Lane<'_>,
         step: &Step,
         data: &Data<'a>,
-        nodes: &[Option<Variable>],
-        extra: &[NodeColumn<'a>],
-        rebase: Option<&str>,
         f: impl FnOnce(&Bound) -> R,
     ) -> R {
         let Lane { context, probe } = lane;
         let context = context.picked(data.rows.clone());
-        let with_nodes = |scope: Scope, row: usize| match nodes.get(row).cloned().flatten() {
-            None => scope,
-            Some(n) => {
-                let mut scope = scope;
-                scope.set_local(Variable::nodes_key(), n.clone());
-                scope
-            }
-        };
-        let root = |values: Col| -> Col {
-            match rebase {
-                None => values,
-                Some(base) => values
-                    .iter()
-                    .map(|v| Data::lookup(v, base).unwrap_or(Variable::Null))
-                    .collect(),
-            }
-        };
-        if Self::whole(step, data, rebase) {
+        if Self::whole(step, data) {
             crate::compiled::census::Census::mark("whole");
-            let whole = match rebase {
-                None => data.materialized(),
-                Some(base) => data.subtree(base),
-            };
-            let scopes = whole
+            let scopes = data
+                .materialized()
                 .iter()
-                .enumerate()
-                .map(|(row, v)| with_nodes(Scope::new(v.clone()), row))
+                .map(|v| Scope::new(v.clone()))
                 .collect();
-            let mut bound = Bound::plain(scopes, context).probed(probe);
-            if !extra.is_empty() {
-                for (path, leaf) in extra {
-                    bound.columns = bound.columns.column(path.as_ref(), leaf.column());
-                }
-                let names: Vec<Arc<str>> = extra.iter().map(|(p, _)| p.clone()).collect();
-                bound.bind =
-                    Box::new(
-                        move |key: &str| match names.iter().position(|p| p.as_ref() == key) {
-                            Some(at) => Binding::Column(at),
-                            None => Binding::Row,
-                        },
-                    );
-            }
+            let bound = Bound::plain(scopes, context).probed(probe);
             return f(&bound);
         }
-        let blank = nodes.iter().all(Option::is_none)
-            && matches!(&data.shape, data::Shape::Patched { base: None, .. });
-        let scopes = match blank {
-            true => Bound::blank(data.len()),
-            false => Scopes::Owned(
-                root(data.base())
-                    .iter()
-                    .enumerate()
-                    .map(|(row, v)| with_nodes(Scope::new(v.clone()), row))
-                    .collect(),
-            ),
+        let scopes = match &data.shape {
+            data::Shape::Patched { base: None, .. } => Bound::blank(data.len()),
+            _ => Scopes::Owned(data.base().iter().map(|v| Scope::new(v.clone())).collect()),
         };
         let leaves = data.leaves();
         let mut slots: Vec<Option<usize>> = vec![None; leaves.len()];
@@ -200,26 +139,20 @@ impl CompiledGraph {
         }
         let partials = Self::partials(step, data);
         let offset = columns.columns.len();
-        for (path, leaf) in extra.iter().chain(partials.iter()) {
+        for (path, leaf) in partials.iter() {
             columns = columns.column(path.as_ref(), leaf.column());
         }
-        let names: Vec<Arc<str>> = extra
-            .iter()
-            .chain(partials.iter())
-            .map(|(p, _)| p.clone())
-            .collect();
+        let names: Vec<Arc<str>> = partials.iter().map(|(p, _)| p.clone()).collect();
         let bound = Bound {
             context,
             scopes,
             columns,
             probe: probe.cloned(),
             bind: Box::new(move |key: &str| {
-                let rebased = rebase.and_then(|base| Self::rebased(base, key));
-                let path = rebased.as_deref().unwrap_or(key);
-                if let Some(at) = names.iter().position(|p| p.as_ref() == path) {
+                if let Some(at) = names.iter().position(|p| p.as_ref() == key) {
                     return Binding::Column(offset + at);
                 }
-                match data.binding(path).0 {
+                match data.binding(key).0 {
                     Binding::Column(index) => match slots.get(index).copied().flatten() {
                         Some(slot) => Binding::Column(slot),
                         None => Binding::Row,

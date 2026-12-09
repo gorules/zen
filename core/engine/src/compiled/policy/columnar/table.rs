@@ -1,7 +1,7 @@
 use super::{Chosen, Pass, Units};
 use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf, Literal};
 use crate::compiled::policy::blocks::TableSelection;
-use crate::compiled::policy::schedule::{Demand, Event};
+use crate::compiled::policy::schedule::Demand;
 use crate::compiled::policy::site::Pick;
 use crate::compiled::table::{Matching, Picked, Table};
 use crate::policy::blocks::BlockKind;
@@ -66,15 +66,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         if hosted.is_empty() {
             return;
         }
-        if units.member.is_some() {
-            Pass::dropped("member table cell hosted", hosted.len());
-            hosted.into_iter().for_each(|row| self.fall(row));
-            return;
-        }
-        let rows = self.sheet.rows;
-        let hosting = self.hosting.entry(block, || vec![false; rows]);
-        hosted.iter().for_each(|&row| hosting[row] = true);
-        self.delegate(Event::Select(block), &hosted);
+        Pass::dropped("table cell hosted", hosted.len());
+        hosted
+            .into_iter()
+            .for_each(|row| self.fall(row, "table cell needs per-row evaluation"));
     }
 
     fn put(&mut self, units: &Units, field: &Arc<str>, leaf: Leaf<'a>) {
@@ -146,7 +141,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             if let (Some(cell), Some(fault)) = (cell, fault) {
                 self.raised(block, row, cell, fault);
             }
-            self.fall(row);
+            self.fall(row, "table cell failed");
         }
     }
 
@@ -318,9 +313,6 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn table_demand(&self, block: usize, row: usize) -> Option<Demand> {
-        if self.hosted(block, row) {
-            return None;
-        }
         let table = self.plan.flat(block).table.as_ref()?;
         let Chosen {
             firsts: chosen,

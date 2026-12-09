@@ -264,15 +264,6 @@ impl<'a> Entity<'a> {
         }
     }
 
-    pub fn raw_view(&self, field: usize) -> Option<Leaf<'a>> {
-        let field = &self.fields[field];
-        let raw = field.leaf.declared()?;
-        Some(match &field.present {
-            Some(bits) => Leaf::masked(raw, bits),
-            None => raw,
-        })
-    }
-
     fn object(&self, child: usize) -> Variable {
         let present = self
             .fields

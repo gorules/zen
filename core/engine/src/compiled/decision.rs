@@ -253,7 +253,6 @@ impl CompiledDecision {
             loader: self.loader.clone(),
             custom_node: self.adapter.clone(),
             http_handler: self.http_handler.clone(),
-            dt_indexes: content.indexes.clone(),
             stripped_functions: content.stripped_functions.clone(),
             validator_cache: Arc::new(OnceCell::from(content.validator_cache.clone())),
             prepared: self.children.clone(),

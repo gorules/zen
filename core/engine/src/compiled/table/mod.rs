@@ -24,7 +24,6 @@ pub(crate) use strict::{Matching, Picked};
 use zen_expression::lane::{
     Binding, CellEnv, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Values,
 };
-use zen_expression::typed::TableSpec;
 use zen_expression::Variable;
 
 pub(crate) enum Column {
@@ -94,7 +93,7 @@ impl Kind {
             Store::Scaled { .. } => Some(Kind::Num),
             Store::Text { .. } => Some(Kind::Text),
             Store::Bool(_) => Some(Kind::Bool),
-            Store::Coded { .. } | Store::List { .. } | Store::Dec(_) => Some(Kind::Any),
+            Store::Coded { .. } | Store::List { .. } => Some(Kind::Any),
             Store::Any(values) => values
                 .iter()
                 .any(|v| !matches!(v, Variable::Null))
@@ -156,7 +155,6 @@ pub(crate) struct Table {
     split: Option<Arc<[Arc<str>]>>,
     literal: bool,
     pub stable: bool,
-    pub spec: Option<TableSpec>,
     strict: Option<Box<Strict>>,
 }
 
@@ -351,7 +349,6 @@ impl Table {
             split: None,
             literal: false,
             stable: false,
-            spec: None,
             strict: None,
         };
         match ir.profile.resolve {
@@ -431,7 +428,6 @@ impl Table {
             })
             .collect();
         let mut memo = OutputCells::default();
-        let mut texts: Vec<Vec<String>> = Vec::with_capacity(ir.rules.len());
         for (rule, tested) in ir.rules.iter().zip(tested.iter()) {
             let mut paths = Vec::new();
             let mut full: Vec<(String, &str)> = Vec::new();
@@ -467,7 +463,6 @@ impl Table {
                 }
                 paths.push((Arc::from(output.path), output.collect, column));
             }
-            texts.push(full.iter().map(|(_, cell)| cell.to_string()).collect());
             let literals = full
                 .iter()
                 .map(|(_, cell)| memo.cell(cell).0.clone())
@@ -557,12 +552,6 @@ impl Table {
             .rules
             .iter()
             .all(|rule| rule.values().all(|cell| !clocked(cell.as_ref())));
-        self.spec = ir.spec().or_else(|| ir.collected());
-        if let (Some(spec), Hit::Collect, false) = (&mut self.spec, hit, literal) {
-            for (rule, cells) in spec.rules.iter_mut().zip(texts) {
-                rule.values = cells.into_iter().map(Some).collect();
-            }
-        }
         self.positions = positions;
         self.dispatch = Dispatch::build(&self.columns, rules, self.words);
         self.literal = literal;
@@ -655,20 +644,6 @@ impl Table {
 
     pub fn fills(&self) -> bool {
         self.profile.empty == Empty::Fill
-    }
-
-    pub fn literal(&self) -> bool {
-        self.literal
-    }
-
-    pub fn rules(&self) -> usize {
-        self.outputs.len()
-    }
-
-    pub fn writes(&self, rule: usize, slot: usize) -> bool {
-        self.positions
-            .get(rule * self.all_paths.len() + slot)
-            .is_some_and(Option::is_some)
     }
 
     pub fn paths(&self) -> &Arc<[Arc<str>]> {

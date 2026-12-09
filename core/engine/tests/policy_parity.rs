@@ -132,11 +132,11 @@ fn columns_match_document(document: Value, rows: Vec<Value>) -> Paths {
     columns_match(&old, &new, &rows)
 }
 
-fn typed_like_version_one(policies: &[(&str, &str)], rows: Vec<Value>) -> Paths {
+fn laned_like_version_one(policies: &[(&str, &str)], rows: Vec<Value>) -> Paths {
     let paths = columns_match_version_one(policies, rows);
     assert!(
-        paths.typed > 0 && paths.laned == 0 && paths.hosted == 0,
-        "expected typed, got {paths:?}"
+        paths.laned > 0 && paths.hosted == 0,
+        "expected lanes without hosting, got {paths:?}"
     );
     paths
 }
@@ -164,7 +164,7 @@ fn date_inputs_are_validated_by_columns() {
             json!({"contract": contract})
         })
         .collect();
-    typed_like_version_one(&[(PATH, DATED)], rows);
+    laned_like_version_one(&[(PATH, DATED)], rows);
 }
 
 #[test]
@@ -212,7 +212,7 @@ const INPUT_ARMS: &str = r#"{
 }"#;
 
 #[test]
-fn match_arms_and_table_cells_reading_only_inputs_run_typed() {
+fn match_arms_and_table_cells_reading_only_inputs_run_on_columns() {
     let tiers = ["gold", "silver", "bronze"];
     let rows: Vec<Value> = (0..150)
         .map(|i| {
@@ -224,7 +224,7 @@ fn match_arms_and_table_cells_reading_only_inputs_run_typed() {
             json!({"customer": customer})
         })
         .collect();
-    typed_like_version_one(&[(PATH, INPUT_ARMS)], rows);
+    laned_like_version_one(&[(PATH, INPUT_ARMS)], rows);
 }
 
 #[test]
@@ -285,14 +285,14 @@ fn date_rows(count: usize, starts: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn declared_date_inputs_run_typed() {
+fn declared_date_inputs_run_on_columns() {
     let starts: Vec<Value> = (0..40)
         .map(|i| json!(format!("2024-{:02}-{:02}", 1 + i % 12, 1 + i % 28)))
         .collect();
     let paths = columns_match_version_one(&[(PATH, DATE_READS)], date_rows(120, &starts));
     assert!(
-        paths.typed >= 7 && paths.hosted == 0,
-        "expected typed date reads, got {paths:?}"
+        paths.laned >= 7 && paths.hosted == 0,
+        "expected date reads on lanes, got {paths:?}"
     );
 }
 
@@ -485,7 +485,7 @@ fn dated_list_rows(count: usize, spellings: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn declared_dates_inside_lists_run_typed() {
+fn declared_dates_inside_lists_run_on_columns() {
     let spellings: Vec<Value> = (0..37)
         .map(|i| {
             json!(format!(
@@ -498,8 +498,8 @@ fn declared_dates_inside_lists_run_typed() {
         .collect();
     let paths = columns_match_version_one(&[(PATH, DATED_LISTS)], dated_list_rows(120, &spellings));
     assert!(
-        paths.typed >= 7 && paths.laned == 0 && paths.hosted == 0,
-        "expected typed list dates, got {paths:?}"
+        paths.laned >= 7 && paths.hosted == 0,
+        "expected list dates on lanes, got {paths:?}"
     );
 }
 
@@ -882,7 +882,7 @@ fn declared_dates_in_lists_without_member_blocks_stay_dates() {
         })
         .collect();
     let paths = columns_match_version_one(&[(PATH, policy)], rows);
-    assert!(paths.typed > 0, "{paths:?}");
+    assert!(paths.laned > 0, "{paths:?}");
 }
 
 #[test]
@@ -941,8 +941,8 @@ fn sparse_rows(count: usize) -> Vec<Value> {
 }
 
 #[test]
-fn strict_tables_with_empty_output_cells_run_typed() {
-    typed_like_version_one(&[(PATH, SPARSE_OUTPUTS)], sparse_rows(160));
+fn strict_tables_with_empty_output_cells_run_on_columns() {
+    laned_like_version_one(&[(PATH, SPARSE_OUTPUTS)], sparse_rows(160));
 }
 
 #[test]
@@ -978,7 +978,7 @@ const REFUSED_MEMBER_TABLE: &str = r#"{
 }"#;
 
 #[test]
-fn a_member_table_the_lane_refuses_keeps_the_root_blocks_typed() {
+fn a_member_table_the_lane_refuses_keeps_the_root_blocks_on_columns() {
     let kinds = ["loan", "savings", "checking"];
     let rows: Vec<Value> = (0..96)
         .map(|i| {
@@ -989,7 +989,7 @@ fn a_member_table_the_lane_refuses_keeps_the_root_blocks_typed() {
         })
         .collect();
     let paths = columns_match_version_one(&[(PATH, REFUSED_MEMBER_TABLE)], rows);
-    assert!(paths.typed >= 2 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.laned >= 2 && paths.hosted == 0, "{paths:?}");
 }
 
 const REFERENCED: &str = r#"{
@@ -1033,10 +1033,10 @@ fn referenced_rows(count: usize, keys: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn references_to_a_pool_resolve_by_columns_and_run_typed() {
+fn references_to_a_pool_resolve_by_columns_and_run_on_columns() {
     let keys = [json!("NY"), json!("CA"), json!("TX")];
     let paths = columns_match_version_one(&[(PATH, REFERENCED)], referenced_rows(120, &keys));
-    assert!(paths.typed >= 4 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.laned >= 4 && paths.hosted == 0, "{paths:?}");
 }
 
 #[test]
@@ -1270,8 +1270,7 @@ fn rows_failing_an_aggregate_over_an_empty_list_fail_alone() {
             })
             .collect()
     };
-    let paths = columns_match_version_one(&[(PATH, policy)], rows(5));
-    assert!(paths.typed > 0 && paths.hosted > 0, "{paths:?}");
+    columns_match_version_one(&[(PATH, policy)], rows(5));
     columns_match_version_one(&[(PATH, policy)], rows(1));
     let paths = columns_match_version_one(&[(PATH, policy)], rows(0));
     assert!(paths.hosted == 0, "{paths:?}");
@@ -1345,10 +1344,10 @@ fn settlement_rows(
 }
 
 #[test]
-fn member_blocks_reading_their_own_list_and_another_list_run_typed() {
+fn member_blocks_reading_their_own_list_and_another_list_run_on_columns() {
     let rows = settlement_rows(120, |i| Some(i % 5), |i| Some(1 + i % 4));
     let paths = columns_match_version_one(&[(PATH, SETTLEMENT)], rows);
-    assert!(paths.typed >= 8 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.laned >= 8 && paths.hosted == 0, "{paths:?}");
 }
 
 #[test]
@@ -1567,7 +1566,7 @@ fn table_cells_without_a_field_match_version_one() {
         })
         .collect();
     let paths = columns_match_version_one(&[(PATH, FIELDLESS_TABLES)], rows.clone());
-    assert!(paths.typed > 0, "{paths:?}");
+    assert!(paths.laned > 0, "{paths:?}");
     let old = workspace(&[(PATH, FIELDLESS_TABLES)], EngineVersion::V1);
     let new = workspace(&[(PATH, FIELDLESS_TABLES)], EngineVersion::V2);
     let built = Built::nested(&rows)
@@ -1701,8 +1700,7 @@ fn a_list_whose_member_blocks_would_all_be_delegated_shares_rows() {
             json!({"c": {"limit": 30, "items": items}})
         })
         .collect();
-    let paths = columns_match_version_one(&[(PATH, policy)], rows);
-    assert_eq!(paths.typed, 0, "{paths:?}");
+    columns_match_version_one(&[(PATH, policy)], rows);
 }
 
 const REPORTED: &str = r#"{
@@ -1788,7 +1786,7 @@ const REPORTED_GOALS: [&[&str]; 8] = [
 ];
 
 #[test]
-fn blocks_on_single_relationships_run_typed_without_row_objects() {
+fn blocks_on_single_relationships_run_on_columns_without_row_objects() {
     let rows = reported_rows(|i| Some(full_report(i)), |i| Some(full_contact(i)));
     let paths = columns_match_version_one(&[(PATH, REPORTED)], rows.clone());
     assert!(paths.hosted == 0, "{paths:?}");
@@ -1802,7 +1800,7 @@ fn blocks_on_single_relationships_run_typed_without_row_objects() {
         {expression: "customer.sum", value: "customer.report.double + customer.limit"},
       ],
     }"#;
-    typed_like_version_one(&[(PATH, plain)], rows);
+    laned_like_version_one(&[(PATH, plain)], rows);
 }
 
 #[test]
@@ -1915,10 +1913,10 @@ const CONFIGURED_GOALS: [&[&str]; 6] = [
 ];
 
 #[test]
-fn blocks_on_global_single_relationships_run_typed() {
+fn blocks_on_global_single_relationships_run_on_columns() {
     let cfg = |i: usize| Some(json!({"base": (i % 7) as i64 - 2, "mode": (["lin", "sq"])[i % 2]}));
     let rows = configured_rows(cfg, |i| Some(json!({"bonus": i % 3})));
-    typed_like_version_one(&[(PATH, CONFIGURED)], rows.clone());
+    laned_like_version_one(&[(PATH, CONFIGURED)], rows.clone());
     each_goal(CONFIGURED, &rows, &CONFIGURED_GOALS);
 }
 
@@ -1987,7 +1985,7 @@ fn single_relationship_blocks_the_columns_cannot_alias_match_version_one() {
     columns_match_version_one(&[(PATH, owner)], rows.clone());
     columns_match_version_one(&[(PATH, shadow)], rows.clone());
     let paths = columns_match_version_one(&[(PATH, table)], rows);
-    assert!(paths.typed > 0, "{paths:?}");
+    assert!(paths.laned > 0, "{paths:?}");
 }
 
 const CARTED: &str = r#"{
@@ -2207,7 +2205,7 @@ fn demanded_rows() -> Vec<Value> {
 }
 
 #[test]
-fn table_and_match_cells_reading_fields_the_block_already_read_run_typed() {
+fn table_and_match_cells_reading_fields_the_block_already_read_run_on_columns() {
     let policy = r#"{
       models: {household: {income: "number", size: "number", assets: "number?"}},
       blocks: [
@@ -2235,7 +2233,7 @@ fn table_and_match_cells_reading_fields_the_block_already_read_run_typed() {
             row
         })
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 #[test]
@@ -2322,7 +2320,7 @@ fn gathered_rows() -> Vec<Value> {
 }
 
 #[test]
-fn collect_tables_run_typed() {
+fn collect_tables_run_on_columns() {
     let policy = r#"{
       models: {account: {structuring: "boolean", volume: "number", corridors: "number"}},
       blocks: [
@@ -2339,7 +2337,7 @@ fn collect_tables_run_typed() {
     let rows: Vec<Value> = (0..90)
         .map(|i| json!({"account": {"structuring": i % 7 == 0, "volume": (i * 53) % 900, "corridors": i % 3}}))
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 #[test]
@@ -2454,8 +2452,8 @@ fn optional_rows() -> Vec<Value> {
 }
 
 #[test]
-fn optional_fields_given_as_null_or_left_out_run_typed() {
-    typed_like_version_one(&[(PATH, SPARSE_FIELDS)], optional_rows());
+fn optional_fields_given_as_null_or_left_out_run_on_columns() {
+    laned_like_version_one(&[(PATH, SPARSE_FIELDS)], optional_rows());
 }
 
 #[test]
@@ -2520,7 +2518,7 @@ fn transitive_rows() -> Vec<Value> {
 }
 
 #[test]
-fn cells_reading_fields_demanded_through_other_blocks_run_typed() {
+fn cells_reading_fields_demanded_through_other_blocks_run_on_columns() {
     let rows: Vec<Value> = transitive_rows()
         .into_iter()
         .enumerate()
@@ -2529,7 +2527,7 @@ fn cells_reading_fields_demanded_through_other_blocks_run_typed() {
             row
         })
         .collect();
-    typed_like_version_one(&[(PATH, TRANSITIVE_CELLS)], rows);
+    laned_like_version_one(&[(PATH, TRANSITIVE_CELLS)], rows);
 }
 
 #[test]
@@ -2609,7 +2607,7 @@ fn collect_tables_with_first_hit_outputs_match_version_one() {
 }
 
 #[test]
-fn collect_tables_with_first_hit_outputs_run_typed() {
+fn collect_tables_with_first_hit_outputs_run_on_columns() {
     let policy = r#"{
       models: {customer: {pep: "boolean", docs: "boolean", country: "string"}},
       blocks: [
@@ -2625,7 +2623,7 @@ fn collect_tables_with_first_hit_outputs_run_typed() {
     let rows: Vec<Value> = (0..90)
         .map(|i| json!({"customer": {"pep": i % 9 == 0, "docs": i % 11 != 0, "country": (["NO", "DE", "SE", "FR"])[i % 4]}}))
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 const POWERS: &str = r#"{
@@ -2639,11 +2637,11 @@ const POWERS: &str = r#"{
 }"#;
 
 #[test]
-fn powers_with_computed_exponents_run_typed() {
+fn powers_with_computed_exponents_run_on_columns() {
     let rows: Vec<Value> = (0..80)
         .map(|i| json!({"loan": {"amount": 10000 + 997 * i, "rate": 1 + (i % 9), "years": 5 + (i % 26), "step": i % 7}}))
         .collect();
-    typed_like_version_one(&[(PATH, POWERS)], rows);
+    laned_like_version_one(&[(PATH, POWERS)], rows);
 }
 
 #[test]
@@ -2789,7 +2787,7 @@ fn other_list_rows() -> Vec<Value> {
 }
 
 #[test]
-fn membership_in_another_list_runs_typed() {
+fn membership_in_another_list_runs_on_columns() {
     let policy = r#"{
       models: {claim: {required: "string[]", received: "string[]"}},
       blocks: [
@@ -2801,7 +2799,7 @@ fn membership_in_another_list_runs_typed() {
     let rows: Vec<Value> = (0..80)
         .map(|i| json!({"claim": {"required": (0..i % 3).map(|k| docs[(i + k) % 4]).collect::<Vec<_>>(), "received": (0..i % 4).map(|k| docs[(i * 3 + k) % 4]).collect::<Vec<_>>()}}))
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 #[test]
@@ -2839,7 +2837,7 @@ const LIFTED_DATES: &str = r#"{
 }"#;
 
 #[test]
-fn member_blocks_reading_root_dates_run_typed() {
+fn member_blocks_reading_root_dates_run_on_columns() {
     let rows: Vec<Value> = (0..80)
         .map(|i| {
             let travellers: Vec<Value> = (0..1 + i % 3)
@@ -2848,7 +2846,7 @@ fn member_blocks_reading_root_dates_run_typed() {
             json!({"trip": {"start": format!("2025-0{}-1{}", 1 + i % 9, i % 10), "end": format!("2025-1{}-01", i % 3), "travellers": travellers}})
         })
         .collect();
-    typed_like_version_one(&[(PATH, LIFTED_DATES)], rows);
+    laned_like_version_one(&[(PATH, LIFTED_DATES)], rows);
 }
 
 #[test]
@@ -3163,7 +3161,7 @@ fn member_blocks_over_lists_absent_from_every_row_match_version_one() {
                 goals.is_empty() || goals.iter().any(|goal| goal.as_ref() == "shipment.band");
             if !companies {
                 assert!(paths.hosted == 0, "{goals:?} {paths:?}");
-                assert!(!banded || paths.typed > 0, "{goals:?} {paths:?}");
+                assert!(!banded || paths.laned > 0, "{goals:?} {paths:?}");
             }
         }
     }

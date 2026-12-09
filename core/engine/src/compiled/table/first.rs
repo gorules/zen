@@ -12,15 +12,6 @@ pub(crate) struct First {
 }
 
 impl First {
-    pub fn coded(rules: usize, codes: Vec<i32>) -> First {
-        First {
-            rules,
-            codes,
-            batches: Vec::new(),
-            starts: vec![0],
-        }
-    }
-
     pub(super) fn entries(&self) -> usize {
         self.rules + self.starts.last().copied().unwrap_or(0)
     }

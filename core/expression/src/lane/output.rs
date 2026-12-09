@@ -688,41 +688,6 @@ impl Output {
         }
     }
 
-    pub(crate) fn put(&mut self, at: usize, value: Variable) {
-        match (self.kind, value) {
-            (Kind::Dyn, value) => {
-                if let Some(slot) = self.values.get_mut(at) {
-                    *slot = value;
-                }
-            }
-            (Kind::Num, Variable::Number(n))
-                if crate::lane::scaled::Scaled::parts(&n).is_some() =>
-            {
-                if let (Some((m, s)), Some(mant), Some(scale)) = (
-                    crate::lane::scaled::Scaled::parts(&n),
-                    self.mant.get_mut(at),
-                    self.scale.get_mut(at),
-                ) {
-                    *mant = m;
-                    *scale = s;
-                }
-            }
-            (Kind::Bool, Variable::Bool(b)) => self.set_bit(at, b),
-            (Kind::Str, Variable::String(text)) => self.push_text(text.as_str()),
-            (Kind::Date, value)
-                if !crate::lane::date::Date::sourced(&value)
-                    && crate::lane::date::Date::of(&value).is_some() =>
-            {
-                if let (Some(date), Some(slot)) =
-                    (crate::lane::date::Date::of(&value), self.dates.get_mut(at))
-                {
-                    *slot = date.0;
-                }
-            }
-            (_, value) => self.box_at(at, value),
-        }
-    }
-
     pub(crate) fn box_at(&mut self, at: usize, value: Variable) {
         if let Some(w) = self.boxed.get_mut(at / 64) {
             *w |= 1 << (at % 64);

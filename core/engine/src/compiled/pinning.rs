@@ -95,14 +95,6 @@ impl Located {
         location(&["switch", node, statement])
     }
 
-    pub(crate) fn cell(node: &str, rule: &str, column: &str) -> u64 {
-        location(&["cell", node, rule, column])
-    }
-
-    pub(crate) fn field(node: &str, column: &str) -> u64 {
-        location(&["field", node, column])
-    }
-
     pub(crate) fn function(node: &str) -> u64 {
         location(&["function", node])
     }

@@ -15,7 +15,6 @@ use crate::compiled::host::graph::walker::StableDiDecisionGraph;
 use crate::{DecisionGraphValidationError, EvaluationError};
 use schedule::Segment;
 use state::Host;
-use state::NodeColumn;
 
 use std::cell::RefCell;
 use std::fmt::{Debug, Formatter};
@@ -31,7 +30,6 @@ pub struct CompiledGraph {
     dictionaries: bool,
     plan: OnceLock<plan::Plan>,
     template: OnceLock<Arc<crate::compiled::trace::collect::Template>>,
-    census: usize,
     seen: std::sync::RwLock<Arc<[Arc<str>]>>,
 }
 

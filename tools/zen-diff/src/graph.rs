@@ -167,7 +167,6 @@ impl<'a> GraphRun<'a> {
         for size in self.plan.sizes(rows) {
             self.columns(&compiled, size);
         }
-        zen_engine::diagnostics::set_typed(true);
         if self.host.census {
             self.verdicts(&compiled);
         }
@@ -299,21 +298,19 @@ impl<'a> GraphRun<'a> {
     }
 
     fn columns(&mut self, decision: &Decision, size: usize) {
-        if !["columns.typed", "columns.lane", "columns.traced"]
+        if !["columns", "columns.traced"]
             .iter()
             .any(|family| self.plan.wants_family(family))
         {
             return;
         }
         let values: Vec<Value> = self.cycled(size).iter().map(Variable::to_value).collect();
-        let mut lane: Option<Decision> = None;
         for layout in Layout::ALL {
             let mut built: Option<Option<Shaped>> = None;
             for encoding in self.plan.encodings.clone() {
-                for (family, typed, trace) in [
-                    ("columns.typed", true, TraceFormat::Off),
-                    ("columns.lane", false, TraceFormat::Off),
-                    ("columns.traced", true, TraceFormat::V1),
+                for (family, trace) in [
+                    ("columns", TraceFormat::Off),
+                    ("columns.traced", TraceFormat::V1),
                 ] {
                     let mode = Mode::columns(family, layout, encoding, size);
                     if !self.plan.wants(&mode)
@@ -325,17 +322,12 @@ impl<'a> GraphRun<'a> {
                     else {
                         continue;
                     };
-                    zen_engine::diagnostics::set_typed(typed);
-                    let target = match typed {
-                        true => decision,
-                        false => &*lane.get_or_insert_with(|| self.compiled()),
-                    };
                     let options = self.host.traced(trace);
                     let mut stat = ModeStat::start(&mode, size);
                     stat.skipped = size.saturating_sub(shaped.rows());
                     let aligned = shaped.rows() == size;
                     let mutated = shaped.with(encoding, |columns| {
-                        self.compare_columns(&mode, &mut stat, target, columns, options, aligned)
+                        self.compare_columns(&mode, &mut stat, decision, columns, options, aligned)
                     });
                     self.collector.finish_mode(stat, self.host.census);
                     if mutated {
@@ -391,7 +383,6 @@ impl<'a> GraphRun<'a> {
         };
         let paths = zen_engine::diagnostics::paths(&output);
         let total = stat.paths.get_or_insert_with(PathsOut::default);
-        total.typed += paths.typed;
         total.laned += paths.laned;
         total.hosted += paths.hosted;
         let mut mutated = false;

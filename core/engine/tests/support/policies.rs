@@ -109,10 +109,6 @@ impl Anchor {
         ws
     }
 
-    pub fn typed() -> bool {
-        crate::support::switches().typed
-    }
-
     pub fn base() -> Batch {
         Batch::new("anchor", Self::POLICY, Self::rows(1024, 7))
     }

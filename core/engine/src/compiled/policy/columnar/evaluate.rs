@@ -1,23 +1,20 @@
-use super::output::{from_results, output};
+use super::output::output;
 use super::{ByBlock, Fallback, Pass, Sheet};
 use crate::compiled::census::Census;
 use crate::compiled::diagnostics::Paths;
 use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
 use crate::compiled::policy::entity::Entity;
-use crate::compiled::policy::{BlockPlan, Failures, PolicyPlan, Rows};
-use crate::compiled::shred::{Shred, Shredder};
+use crate::compiled::policy::{Failures, PolicyPlan, Rows};
+use crate::compiled::shred::Shred;
 use crate::compiled::ColumnarOutput;
-use crate::workspace::EvaluateRequest;
-use std::cell::{OnceCell, RefCell};
+use crate::workspace::{EvaluateRequest, EvaluationError};
+use std::cell::OnceCell;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{Columns, Kind as LaneKind, LaneProgram};
 use zen_expression::Variable;
 
 impl PolicyPlan {
-    const DELEGATED_ROOTS: usize = 2;
-    const DELEGATED_MEMBERS: usize = 3;
-
     pub(super) fn scalar(program: &LaneProgram) -> bool {
         let p = program.program();
         let regs = match p.outputs.is_empty() {
@@ -193,34 +190,6 @@ impl PolicyPlan {
         }
     }
 
-    fn delegating(&self) -> bool {
-        let refused = |plan: &&BlockPlan| {
-            plan.native().is_none() && plan.table.is_none() && plan.member.is_none()
-        };
-        let roots = self
-            .flats()
-            .filter(refused)
-            .filter(|plan| plan.iteration.is_none())
-            .count();
-        let members = self
-            .flats()
-            .filter(refused)
-            .filter_map(|plan| plan.iteration.as_ref().map(|(_, path, _)| path))
-            .map(|path| {
-                self.plans
-                    .iter()
-                    .filter(|plan| {
-                        plan.iteration
-                            .as_ref()
-                            .is_some_and(|(_, own, _)| own == path)
-                    })
-                    .count()
-            })
-            .max()
-            .unwrap_or(0);
-        roots >= Self::DELEGATED_ROOTS || members >= Self::DELEGATED_MEMBERS
-    }
-
     fn members_safe(&self, name: &str, path: &str) -> bool {
         let prefix = format!("{name}.");
         self.flats().enumerate().all(|(block, plan)| {
@@ -355,158 +324,94 @@ impl PolicyPlan {
             goals: goals.to_vec(),
             trace: crate::compiled::trace::TraceFormat::Off,
         };
-        let sheet = Sheet::new(columns, self.blocks.refs.len(), shelved);
-        let Some(mut sheet) = sheet else {
-            if Census::on() {
-                let why = match columns.columns.iter().any(|(path, _)| path.is_empty()) {
-                    true => "root column",
-                    false => "nested list column",
-                };
-                Census::record(format!("policy rows | no sheet | {why}"), rows, 0);
-            }
-            let requests: Vec<EvaluateRequest> = (0..rows).map(request).collect();
-            return from_results(rows, self.evaluate(artifact, &requests, context), rooted);
+        let unsupported = |why: &str| -> ColumnarOutput<'a> {
+            let reason: Arc<str> = Arc::from(why);
+            output(
+                rows,
+                Vec::new(),
+                (0..rows)
+                    .map(|_| Some(EvaluationError::Unsupported(reason.clone())))
+                    .collect(),
+                Paths::default(),
+            )
+        };
+        let Some(mut sheet) = Sheet::new(columns, self.blocks.refs.len(), shelved) else {
+            return match columns.columns.iter().any(|(path, _)| path.is_empty()) {
+                true => unsupported("input is not an object"),
+                false => unsupported("input has nested list columns"),
+            };
         };
         let mut errors = Failures::new(rows);
-        let stores: smallvec::SmallVec<[OnceCell<Variable>; 1]> =
-            (0..rows).map(|_| OnceCell::new()).collect();
         sheet.entities = self.entities(artifact, &sheet, columns);
         let unresolved = self.references(artifact, &mut sheet, columns);
-        let referenced = !artifact.reference_fields.is_empty() && unresolved.is_none();
-        if referenced {
-            sheet.entities.clear();
-            sheet.refs = artifact
-                .reference_fields
-                .iter()
-                .map(|field| field.path.clone())
-                .collect();
+        if !artifact.reference_fields.is_empty() && unresolved.is_none() {
+            return unsupported("reference fields");
         }
-        let absent = self.absent(artifact, &sheet);
-        let shared = referenced
-            || self.delegating()
-            || self.flats().any(|plan| match &plan.iteration {
-                Some((_, path, _)) => {
-                    !sheet.entities.iter().any(|e| e.path == *path) && !absent.contains(path)
-                }
-                None => false,
-            });
-        if shared && Census::on() {
+        if Census::on() {
             self.unentitied(artifact, &sheet);
             self.refusals();
         }
-        if shared {
-            sheet.entities.clear();
-            if Census::on() {
-                let why = match (referenced, self.delegating()) {
-                    (true, _) => "reference fields",
-                    (false, true) => "refused blocks",
-                    (false, false) => "iteration without entity",
-                };
-                Census::record(format!("policy rows | shared | {why}"), rows, 0);
-            }
-        }
+        let absent = self.absent(artifact, &sheet);
         sheet.dates(&artifact.input_schema, context.timezone());
         let mut dated: Option<Vec<bool>> = None;
-        let mut fallback: smallvec::SmallVec<[bool; 16]> = smallvec::smallvec![false; rows];
         let mut erred = false;
-        let sure = match shared {
-            true => None,
-            false => Entity::sure(
-                artifact,
-                columns,
-                &sheet.entities,
-                goals,
-                true,
-                unresolved.is_some(),
-                validated,
-            )
-            .map(|mut sure| {
-                if let Some(unresolved) = &unresolved {
-                    sure.iter_mut()
-                        .zip(unresolved)
-                        .for_each(|(sure, missing)| *sure &= !missing);
-                }
-                sure
-            }),
-        };
-        sheet
-            .entities
-            .iter()
-            .filter_map(|entity| entity.hosted.as_deref())
-            .flatten()
-            .for_each(|&row| fallback[row] = true);
-        if Census::on() {
-            let irregular = fallback.iter().filter(|&&f| f).count();
-            if irregular > 0 {
-                Census::record("policy hosted | irregular list".into(), irregular, 0);
+        let sure = Entity::sure(
+            artifact,
+            columns,
+            &sheet.entities,
+            goals,
+            true,
+            unresolved.is_some(),
+            validated,
+        )
+        .map(|mut sure| {
+            if let Some(unresolved) = &unresolved {
+                sure.iter_mut()
+                    .zip(unresolved)
+                    .for_each(|(sure, missing)| *sure &= !missing);
             }
-            let unsure = (0..rows)
-                .filter(|&row| sure.as_ref().is_none_or(|sure| !sure[row]))
-                .count();
-            if unsure > 0 {
-                let why = match (sure.is_some(), shared) {
-                    (_, true) => "shared",
-                    (false, false) => "no columnar validation",
-                    (true, false) => "not validated by columns",
-                };
-                Census::record(format!("policy rows | prepared per row | {why}"), unsure, 0);
+            sure
+        });
+        let refuse = |errors: &mut Failures, row: usize, why: &str| {
+            errors.set(row, EvaluationError::Unsupported(Arc::from(why)));
+        };
+        for entity in &sheet.entities {
+            for &row in entity.hosted.as_deref().unwrap_or_default() {
+                refuse(&mut errors, row, "irregular list");
+                erred = true;
             }
         }
         for row in 0..rows {
-            if sure.as_ref().is_some_and(|sure| sure[row]) {
+            if !errors.is_none(row) || sure.as_ref().is_some_and(|sure| sure[row]) {
                 continue;
             }
-            if !shared
-                && unresolved
-                    .as_ref()
-                    .is_some_and(|unresolved| unresolved[row])
+            if unresolved
+                .as_ref()
+                .is_some_and(|unresolved| unresolved[row])
             {
-                fallback[row] = true;
+                refuse(&mut errors, row, "unresolved reference");
+                erred = true;
                 continue;
             }
             let req = request(row);
-            let dated = dated.get_or_insert_with(|| match shared {
-                true => vec![true; rows],
-                false => sheet.dated(),
-            });
+            let dated = dated.get_or_insert_with(|| sheet.dated());
             if !dated[row]
                 && artifact
                     .input_schema
                     .convert_dates(&req.input, context.timezone())
                     .is_some()
             {
-                fallback[row] = true;
-                if Census::on() {
-                    Census::record("policy hosted | date input".into(), 1, 0);
-                }
+                refuse(&mut errors, row, "date input not laid out in columns");
+                erred = true;
                 continue;
             }
-            match artifact.stored(
-                &req,
-                context.timezone(),
-                shared && inputs.is_some(),
-                validated,
-            ) {
-                Err(error) => {
-                    errors.set(row, error);
-                    erred = true;
-                }
-                Ok(store) if shared => {
-                    let _ = stores[row].set(store);
-                }
-                Ok(_)
-                    if unresolved
-                        .as_ref()
-                        .is_some_and(|unresolved| unresolved[row]) =>
-                {
-                    fallback[row] = true;
-                }
-                Ok(_) => {}
+            if let Err(error) = artifact.stored(&req, context.timezone(), false, validated) {
+                errors.set(row, error);
+                erred = true;
             }
         }
         let base = sheet.entries.len();
-        let settled = !fallback.contains(&true);
-        if erred && settled && errors.all() {
+        if erred && errors.all() {
             return output(
                 rows,
                 sheet.output(&[], rooted),
@@ -514,47 +419,32 @@ impl PolicyPlan {
                 Paths::default(),
             );
         }
-        let live: super::Live = match (erred, settled) {
-            (true, _) => (0..rows)
-                .filter(|&row| errors.is_none(row) && !fallback[row])
-                .collect(),
-            (false, true) => (0..rows).collect(),
-            (false, false) => (0..rows).filter(|&row| !fallback[row]).collect(),
+        let live: super::Live = match erred {
+            true => (0..rows).filter(|&row| errors.is_none(row)).collect(),
+            false => (0..rows).collect(),
         };
         let mut runner = Self::RUNNER.with_borrow_mut(std::mem::take);
-        let (sheet, fallback, errors, owned, fell, counts) = {
+        let (sheet, errors, counts) = {
             let runner = &mut runner;
             let mut pass = Pass {
                 plan: self,
                 artifact,
-                entry: policy_path,
                 sheet,
                 runner,
-                fallback: Fallback::new(fallback),
+                fallback: Fallback::new(smallvec::smallvec![false; rows]),
                 arms: ByBlock::default(),
-                stores: &stores,
                 state: Rows {
                     context: context.clone(),
-                    hosts: Vec::new(),
-                    picks: Vec::new(),
                     failures: errors,
                 },
-                synced: Vec::new(),
-                shared,
                 base,
                 chosen: ByBlock::default(),
                 members: ByBlock::default(),
-                hosting: ByBlock::default(),
                 kin: Vec::new(),
-                delegated: false,
                 ordered: false,
                 faults: Vec::new(),
                 counts: Paths::default(),
-                listed: RefCell::new(Vec::new()),
-                casts: RefCell::new(Vec::new()),
                 present: self.gates.iter().map(|_| OnceCell::new()).collect(),
-                columns,
-                layout: OnceCell::new(),
                 absent,
                 owners: self.owners.get_or_init(|| {
                     self.flats()
@@ -563,135 +453,19 @@ impl PolicyPlan {
                 }),
             };
             pass.walk(self.root.clone(), live);
-            let owning = |pass: &Pass, row: usize| {
-                !pass.fallback.fallen(row)
-                    && pass.state.failures.is_none(row)
-                    && (pass.state.hosts.get(row).is_some_and(Option::is_some)
-                        || pass.stores[row].get().is_some())
-            };
-            let owns = (0..rows).any(|row| owning(&pass, row));
-            if owns {
-                (0..pass.sheet.entities.len()).for_each(|at| pass.sheet.retire(at));
+            for &(row, why) in pass.fallback.reasons() {
+                if pass.state.failures.is_none(row) {
+                    pass.state
+                        .failures
+                        .set(row, EvaluationError::Unsupported(Arc::from(why)));
+                }
             }
-            let owned: Vec<Option<Variable>> = match owns {
-                false => Vec::new(),
-                true => (0..rows)
-                    .map(|row| match owning(&pass, row) {
-                        true => pass
-                            .host(row)
-                            .map(|host| host.state.env().shallow_clone())
-                            .and(pass.stores[row].get().cloned()),
-                        false => None,
-                    })
-                    .collect(),
-            };
-            erred |= pass.delegated;
-            let fell = pass.fallback.fell();
-            (
-                pass.sheet,
-                pass.fallback.rows(),
-                pass.state.failures,
-                owned,
-                fell,
-                pass.counts,
-            )
+            (pass.sheet, pass.state.failures, pass.counts)
         };
         Self::RUNNER.with_borrow_mut(|slot| *slot = runner);
-        let mut errors = errors;
-        let clean = |row: usize| !erred || errors.is_none(row);
-        let (hosted, finished): (
-            smallvec::SmallVec<[usize; 4]>,
-            smallvec::SmallVec<[usize; 4]>,
-        ) = match settled && fell == 0 && !erred {
-            true => (smallvec::SmallVec::new(), (0..rows).collect()),
-            false => (
-                (0..rows)
-                    .filter(|&row| fallback[row] && clean(row))
-                    .collect(),
-                (0..rows)
-                    .filter(|&row| !fallback[row] && clean(row))
-                    .collect(),
-            ),
-        };
-        if hosted.is_empty() && owned.iter().all(Option::is_none) {
-            let columns = sheet.output(&finished, rooted);
-            return output(
-                rows,
-                columns,
-                errors.into_vec(),
-                Paths {
-                    hosted: 0,
-                    ..counts
-                },
-            );
-        }
-        if Census::on() {
-            Census::record("policy hosted | rows".into(), hosted.len(), 0);
-        }
-        let requests: Vec<EvaluateRequest> = hosted.iter().map(|&row| request(row)).collect();
-        context.restart(&hosted);
-        let evaluated = self.evaluate(artifact, &requests, &context.rows(&hosted));
-        if owned.iter().all(Option::is_none) && evaluated.iter().all(Result::is_err) {
-            for (&row, result) in hosted.iter().zip(evaluated) {
-                if let Err(error) = result {
-                    errors.set(row, error);
-                }
-            }
-            return output(
-                rows,
-                sheet.output(&finished, rooted),
-                errors.into_vec(),
-                Paths {
-                    hosted: hosted.len(),
-                    ..counts
-                },
-            );
-        }
-        if Census::on() {
-            Census::record("policy rows | objects after walk".into(), finished.len(), 0);
-        }
-        let columns = match rooted {
-            true => {
-                let mut values = vec![Variable::Null; rows];
-                for &row in &finished {
-                    values[row] = match owned.get(row) {
-                        Some(Some(store)) => store.clone(),
-                        _ => sheet.object(row),
-                    };
-                }
-                for (&row, result) in hosted.iter().zip(evaluated) {
-                    match result {
-                        Ok(result) => values[row] = result.output,
-                        Err(error) => errors.set(row, error),
-                    }
-                }
-                Sheet::rooted(values)
-            }
-            false => {
-                let mut shredder = Shredder::new(rows);
-                for &row in &finished {
-                    match owned.get(row) {
-                        Some(Some(store)) => shredder.kept(store, 0, row),
-                        _ => shredder.kept(&sheet.object(row), 0, row),
-                    }
-                }
-                for (&row, result) in hosted.iter().zip(evaluated) {
-                    match result {
-                        Ok(result) => shredder.kept(&result.output, 0, row),
-                        Err(error) => errors.set(row, error),
-                    }
-                }
-                shredder.exact()
-            }
-        };
-        output(
-            rows,
-            columns,
-            errors.into_vec(),
-            Paths {
-                hosted: hosted.len(),
-                ..counts
-            },
-        )
+        let finished: smallvec::SmallVec<[usize; 4]> =
+            (0..rows).filter(|&row| errors.is_none(row)).collect();
+        let columns = sheet.output(&finished, rooted);
+        output(rows, columns, errors.into_vec(), counts)
     }
 }

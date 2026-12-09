@@ -15,35 +15,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use zen_expression::Variable;
 
-fn trace_hosted(
-    trace: &mut Option<Box<PlanTrace<'_>>>,
-    node: NodeIndex,
-    rows: &[usize],
-) -> Option<Hosted> {
-    let trace = trace.as_mut()?;
-    let at = trace.hosted.iter().position(|h| h.node == node)?;
-    let hosted = trace.hosted.swap_remove(at);
-    if *hosted.at == *rows {
-        return Some(hosted);
-    }
-    let picked: Option<Vec<usize>> = rows
-        .iter()
-        .map(|row| hosted.at.binary_search(row).ok())
-        .collect();
-    let picked = picked?;
-    let walked = match hosted.walked.len() == hosted.at.len() {
-        true => picked.iter().map(|&i| hosted.walked[i].clone()).collect(),
-        false => Vec::new(),
-    };
-    Some(Hosted {
-        node,
-        at: rows.into(),
-        values: picked.iter().map(|&i| hosted.values[i].clone()).collect(),
-        kernel: hosted.kernel.filter(|_| hosted.at.len() == rows.len()),
-        walked,
-    })
-}
-
 fn hosted_partial(
     trace: &mut Option<Box<PlanTrace<'_>>>,
     node: NodeIndex,
@@ -75,7 +46,6 @@ struct Hosted {
     node: NodeIndex,
     at: Rc<[usize]>,
     values: Rc<[Variable]>,
-    kernel: Option<KernelFacts>,
     walked: Vec<Fact>,
 }
 pub(super) type Groups = [(Vec<u64>, Option<Rc<[usize]>>)];
@@ -166,36 +136,6 @@ impl<'a> PlanTrace<'a> {
             gathered.iter().map(|piece| piece.copied()).collect(),
         ))
     }
-
-    fn nodes(
-        &self,
-        graph: &CompiledGraph,
-        visible: &[NodeIndex],
-        rows: &Rc<[usize]>,
-    ) -> Vec<Variable> {
-        let named: Vec<(&str, Rc<[Variable]>)> = visible
-            .iter()
-            .filter_map(|nid| {
-                let step = graph.step_at(*nid)?;
-                let piece = self.piece(nid.index() as Slot, rows)?;
-                Some((step.node.name.as_ref(), piece.materialized()))
-            })
-            .collect();
-        (0..rows.len())
-            .map(|at| {
-                let object = Variable::empty_object();
-                if let Variable::Object(map) = &object {
-                    let mut map = map.borrow_mut();
-                    for (name, values) in &named {
-                        if let Some(value) = values.get(at) {
-                            map.insert((*name).into(), value.clone());
-                        }
-                    }
-                }
-                object
-            })
-            .collect()
-    }
 }
 
 impl<'a> Run<'_, 'a> {
@@ -206,17 +146,6 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
     ) -> bool {
         match op {
-            Op::Typed { units, .. } | Op::Deferred { units, .. } => {
-                let mut seen = self.store.errors.generation();
-                let mut live = positions.cloned();
-                for unit in units {
-                    if self.store.errors.generation() != seen {
-                        live = self.alive(live, &mut seen);
-                    }
-                    self.traced_unit(seg, unit, live.as_ref());
-                }
-                true
-            }
             Op::Lane(_) | Op::Table(_) | Op::Loop { .. } => {
                 self.traced_unit(seg, op, positions);
                 true
@@ -240,7 +169,6 @@ impl<'a> Run<'_, 'a> {
         node: NodeIndex,
         at: &[usize],
         output: &Data<'_>,
-        kernel: Option<KernelFacts>,
         walked: Vec<Fact>,
     ) {
         if let Some(trace) = self.trace.as_mut() {
@@ -255,7 +183,6 @@ impl<'a> Run<'_, 'a> {
                         .collect(),
                     false => output.materialized(),
                 },
-                kernel,
                 walked,
             });
         }
@@ -369,61 +296,6 @@ impl<'a> Run<'_, 'a> {
         rows.into()
     }
 
-    fn traced_nodes(
-        &self,
-        step: &crate::compiled::graph::Step,
-        visible: &[NodeIndex],
-        rows: &Rc<[usize]>,
-    ) -> Vec<Variable> {
-        let wanted = step.nodes
-            && crate::ZEN_CONFIG
-                .nodes_in_context
-                .load(std::sync::atomic::Ordering::Relaxed);
-        let Some(trace) = self.trace.as_ref().filter(|_| wanted) else {
-            return Vec::new();
-        };
-        let nodes = trace.nodes(self.graph, visible, rows);
-        let (Some(parents), Some(entry)) = (self.parents, self.graph.input_name()) else {
-            return nodes;
-        };
-        for (object, &row) in nodes.iter().zip(rows.iter()) {
-            let (Variable::Object(map), Some(parent)) = (object, parents(row)) else {
-                continue;
-            };
-            let mut map = map.borrow_mut();
-            let Some(value) = map.get_str(entry.as_ref()).cloned() else {
-                continue;
-            };
-            let view = value.depth_clone(1);
-            view.dot_insert(Variable::nodes_key().as_ref(), parent);
-            map.insert(entry.as_ref().into(), view);
-        }
-        nodes
-    }
-
-    fn failing_facts(
-        &self,
-        step: &crate::compiled::graph::Step,
-        event: &crate::compiled::graph::schedule::Execute,
-        rows: &Rc<[usize]>,
-    ) -> Facts<'a> {
-        if let Some(facts) = self.hosted_facts(event.node, rows) {
-            return facts;
-        }
-        let (Kind::Node { .. }, Some(trace)) = (&step.kind, self.trace.as_ref()) else {
-            return Facts::None;
-        };
-        crate::compiled::trace::reevaluated("failed row", rows.len());
-        let inputs = trace.input(&event.parents, rows).materialized();
-        let nodes = self.traced_nodes(step, &event.visible, rows);
-        Facts::Rows(CompiledGraph::facts_of(
-            step,
-            &inputs,
-            &nodes,
-            &self.host.extensions.context.replay().rows(rows),
-        ))
-    }
-
     fn hosted_facts(&self, node: NodeIndex, rows: &[usize]) -> Option<Facts<'a>> {
         let picked = self.trace.as_ref().and_then(|trace| {
             let hosted = trace.hosted.iter().find(|hosted| hosted.node == node)?;
@@ -466,7 +338,9 @@ impl<'a> Run<'_, 'a> {
                 failing.sort_unstable();
                 (!failing.is_empty()).then(|| {
                     let failing: Rc<[usize]> = failing.into();
-                    let facts = self.failing_facts(step, event, &failing);
+                    let facts = self
+                        .hosted_facts(event.node, &failing)
+                        .unwrap_or(Facts::None);
                     (failing, facts)
                 })
             };
@@ -549,59 +423,9 @@ impl<'a> Run<'_, 'a> {
                     let values = trace.input(&event.parents, &rows);
                     (true, values, Value::Null, Facts::None, Encoding::Null)
                 }
-                Kind::Node { transform, .. }
-                    if !seg.results.iter().any(|(n, _)| *n == event.node) =>
-                {
-                    let inputs: Vec<Variable> =
-                        trace.input(&event.parents, &rows).materialized().to_vec();
-                    let nodes = self.traced_nodes(step, &event.visible, &rows);
-                    let hosted = trace_hosted(&mut self.trace, event.node, &rows);
-                    let (facts, values): (Facts<'a>, Rc<[Variable]>) = match hosted {
-                        Some(hosted) if hosted.walked.len() == rows.len() => {
-                            (Facts::Rows(hosted.walked), hosted.values)
-                        }
-                        Some(hosted) => {
-                            let data = Data::plain(rows.clone(), inputs.clone().into());
-                            let shape = CompiledGraph::node_shape(step, Some(&data));
-                            let facts = hosted
-                                .kernel
-                                .ok_or("evaluated outside the batch kernels")
-                                .and_then(|kernel| {
-                                    kernel.facts(graph.template(), slot, shape, rows.len())
-                                })
-                                .unwrap_or_else(|reason| {
-                                    crate::compiled::trace::reevaluated(reason, rows.len());
-                                    Facts::Rows(CompiledGraph::facts_of(
-                                        step,
-                                        &inputs,
-                                        &nodes,
-                                        &self.host.extensions.context.replay().rows(&rows),
-                                    ))
-                                });
-                            (facts, hosted.values)
-                        }
-                        None => {
-                            crate::compiled::trace::reevaluated(
-                                "plan hosts the node row by row",
-                                rows.len(),
-                            );
-                            let (facts, outputs) = CompiledGraph::evaluated(
-                                step,
-                                &inputs,
-                                &nodes,
-                                &self.host.extensions.context.replay().rows(&rows),
-                            );
-                            (Facts::Rows(facts), outputs.into())
-                        }
-                    };
-                    let touched = graph.template().touched(slot).is_some();
-                    let encoding = match (transform.pass_through, touched) {
-                        (false, _) => Encoding::Checked(false),
-                        (true, true) => Encoding::Touched(None),
-                        (true, false) => Encoding::Checked(true),
-                    };
-                    let output = Rc::new(Data::plain(rows.clone(), values));
-                    (true, output.clone(), Value::Data(output), facts, encoding)
+                Kind::Node { .. } if !seg.results.iter().any(|(n, _)| *n == event.node) => {
+                    self.refuse("plan hosts the node row by row");
+                    return;
                 }
                 Kind::Node { transform, body } => {
                     let Some(own) = seg
@@ -643,7 +467,7 @@ impl<'a> Run<'_, 'a> {
                     match columned {
                         Some(columned) => {
                             let layer = columned.layer(&rows, total);
-                            let facts = self.facts(
+                            let facts = match self.facts(
                                 step,
                                 event,
                                 body,
@@ -652,7 +476,13 @@ impl<'a> Run<'_, 'a> {
                                 &rows,
                                 &input,
                                 Own::Columns(&columned),
-                            );
+                            ) {
+                                Ok(facts) => facts,
+                                Err(reason) => {
+                                    self.refuse(reason);
+                                    return;
+                                }
+                            };
                             let values = Rc::new(match transform.pass_through {
                                 false => Data::record(&rows, layer, None),
                                 true => input.layered(layer),
@@ -695,7 +525,7 @@ impl<'a> Run<'_, 'a> {
                                     .map(|(before, own)| before.clone().merge_clone(own))
                                     .collect(),
                             };
-                            let facts = self.facts(
+                            let facts = match self.facts(
                                 step,
                                 event,
                                 body,
@@ -704,7 +534,13 @@ impl<'a> Run<'_, 'a> {
                                 &rows,
                                 &input,
                                 Own::Values(&own),
-                            );
+                            ) {
+                                Ok(facts) => facts,
+                                Err(reason) => {
+                                    self.refuse(reason);
+                                    return;
+                                }
+                            };
                             let complete = keys(&facts).map(|paths| {
                                 own.iter()
                                     .map(|o| paths.iter().all(|p| o.dot(p).is_some()))
@@ -771,7 +607,7 @@ impl<'a> Run<'_, 'a> {
         rows: &Rc<[usize]>,
         input: &Rc<Data<'a>>,
         own: Own<'_, 'a>,
-    ) -> Facts<'a> {
+    ) -> Result<Facts<'a>, &'static str> {
         let count = rows.len();
         let reason = match (looped, body) {
             (true, _) => match kernel {
@@ -779,7 +615,7 @@ impl<'a> Run<'_, 'a> {
                     let shape = CompiledGraph::node_shape(step, Some(input));
                     let slot = event.node.index() as Slot;
                     match kernel.facts(self.graph.template(), slot, shape, count) {
-                        Ok(facts) => return facts,
+                        Ok(facts) => return Ok(facts),
                         Err(reason) => reason,
                     }
                 }
@@ -856,7 +692,7 @@ impl<'a> Run<'_, 'a> {
                         }
                     }
                 };
-                return Facts::Results((keys.clone(), leaves));
+                return Ok(Facts::Results((keys.clone(), leaves)));
             }
             (false, Body::Expression { .. }) => "expression without one result per key",
             (false, Body::Table(table)) => {
@@ -866,21 +702,13 @@ impl<'a> Run<'_, 'a> {
                     derived: CompiledGraph::derived_refs(step),
                 };
                 match kernel.map(|kernel| kernel.facts(self.graph.template(), slot, shape, count)) {
-                    Some(Ok(facts)) => return facts,
+                    Some(Ok(facts)) => return Ok(facts),
                     Some(Err(reason)) => reason,
                     None => "evaluated outside the batch kernels",
                 }
             }
         };
-        crate::compiled::trace::reevaluated(reason, count);
-        let nodes = self.traced_nodes(step, &event.visible, rows);
-        let inputs = input.materialized();
-        Facts::Rows(CompiledGraph::facts_of(
-            step,
-            &inputs,
-            &nodes,
-            &self.host.extensions.context.replay().picked(rows.clone()),
-        ))
+        Err(reason)
     }
 
     pub(super) fn trace_switch(

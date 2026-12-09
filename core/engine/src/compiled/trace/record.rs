@@ -106,12 +106,6 @@ impl Probe {
         facts.rows = Some(facts_of);
     }
 
-    pub(crate) fn record_objects(&self, keys: &Arc<[Arc<str>]>, values: &Rc<[Variable]>) {
-        let mut facts = self.facts.borrow_mut();
-        facts.calls += 1;
-        facts.objects = Some((keys.clone(), values.clone()));
-    }
-
     pub(crate) fn finish(&self) -> KernelFacts {
         std::mem::take(&mut *self.facts.borrow_mut())
     }
@@ -283,21 +277,6 @@ pub(crate) struct NodeRecorder {
 }
 
 impl NodeRecorder {
-    pub(crate) fn expression(&self, results: Vec<(Arc<str>, Variable)>) {
-        self.set(Fact::Results(results));
-    }
-
-    pub(crate) fn table_hit(&self, hit: Option<Hit>) {
-        self.set(match hit {
-            Some(hit) => Fact::Hit(hit),
-            None => Fact::Hits(Vec::new()),
-        });
-    }
-
-    pub(crate) fn table_hits(&self, hits: Vec<Hit>) {
-        self.set(Fact::Hits(hits));
-    }
-
     pub(crate) fn data(&self, data: Variable) {
         self.set(Fact::Data(data));
     }

@@ -209,7 +209,7 @@ impl App {
         let out = json!({
             "graph": list(&Families::GRAPH),
             "policy": list(&Families::POLICY),
-            "naming": "family[:layout:encoding][@size]; --modes takes prefixes, e.g. --modes batch,columns.typed:nested",
+            "naming": "family[:layout:encoding][@size]; --modes takes prefixes, e.g. --modes batch,columns:nested",
             "layouts": {"flat": "one column per dotted leaf path", "lists": "lists of scalars as list columns", "nested": "lists of objects as list-of-struct columns", "structs": "objects as struct columns, nested to any depth"},
             "encodings": {"plain": "Built defaults", "arrow": "Decimal128, dictionary text, Temporal dates, bit offsets", "native": "I64/Scaled numbers, Strs text"},
             "sizes": {"quick": [17, 65], "full": [17, 65, 1025, 4097], "note": "the base row count always runs; rows are cycled to each size"},

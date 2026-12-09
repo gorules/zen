@@ -197,7 +197,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         {
             return Member::Unsupported;
         }
-        match self.sheet.bind(key, rows, self.shared) {
+        match self.sheet.bind(key, rows, false) {
             Bind::Column(entry) => Member::Root(entry),
             Bind::Absent => Member::Absent,
             Bind::Row => match self.chain(key, rows) {
@@ -583,7 +583,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         Pass::dropped("member lane failed", failed.iter().filter(|&&f| f).count());
         for (&row, &f) in parents.iter().zip(failed) {
             if f {
-                self.fall(row);
+                self.fall(row, "member lane failed");
             }
         }
     }
@@ -842,7 +842,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     .flatten()
                     .and_then(|arm| ir.arms.get(arm))
                     .map(|arm| arm.id.clone()),
-                arms: Vec::new(),
+
             });
             pick.collect_reads(plan, &mut demanded);
         }
@@ -892,7 +892,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 {
                     return None;
                 }
-                let Bind::Column(entry) = self.sheet.bind(key, &units.units, self.shared) else {
+                let Bind::Column(entry) = self.sheet.bind(key, &units.units, false) else {
                     return None;
                 };
                 let leaf = &self.sheet.entries[entry].leaf;

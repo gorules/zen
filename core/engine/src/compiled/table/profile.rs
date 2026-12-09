@@ -1,9 +1,7 @@
 use crate::policy::blocks::DecisionTableIr;
 use ahash::HashMap;
 use std::sync::Arc;
-use zen_expression::typed::{Hit as Typed, TableRule, TableSpec};
 use zen_types::decision::{DecisionTableContent, DecisionTableHitPolicy};
-use zen_types::path::DotPath;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Resolve {
@@ -188,7 +186,7 @@ impl<'t> TableIr<'t> {
     }
 
     pub fn filled(&self) -> bool {
-        self.typable()
+        self.scalar()
             && self.written().all(|o| {
                 self.rules
                     .iter()
@@ -196,164 +194,12 @@ impl<'t> TableIr<'t> {
             })
     }
 
-    pub fn typable(&self) -> bool {
+    pub fn scalar(&self) -> bool {
         self.rules.len() <= Self::FILLED
             && self.written().next().is_some()
             && self.written().all(|o| !o.collect)
             && self.inputs.iter().all(|input| {
                 input.field.is_some_and(|f| !f.trim().is_empty()) || !self.used(input.id)
             })
-    }
-
-    pub fn gathers(&self) -> bool {
-        self.profile.strict()
-            && self.rules.len() <= Self::FILLED
-            && self.written().any(|o| o.collect)
-            && self.written().all(|o| {
-                self.written()
-                    .all(|other| other.path != o.path || other.collect == o.collect)
-            })
-            && self.inputs.iter().all(|input| {
-                input.field.is_some_and(|f| !f.trim().is_empty()) || !self.used(input.id)
-            })
-    }
-
-    pub fn gathered(&self, computed: impl Fn(usize, usize) -> bool) -> Option<TableSpec> {
-        if !self.gathers() {
-            return None;
-        }
-        let inputs: Vec<&InputIr> = self
-            .inputs
-            .iter()
-            .filter(|input| self.used(input.id))
-            .collect();
-        let rules = self
-            .rules
-            .iter()
-            .enumerate()
-            .map(|(at, rule)| TableRule {
-                cells: inputs
-                    .iter()
-                    .map(|input| self.cell(rule, input.id).map(str::to_string))
-                    .collect(),
-                values: self
-                    .written()
-                    .enumerate()
-                    .map(|(column, o)| {
-                        self.cell(rule, o.id)
-                            .filter(|_| computed(at, column))
-                            .map(str::to_string)
-                    })
-                    .collect(),
-            })
-            .collect();
-        Some(TableSpec {
-            inputs: inputs
-                .iter()
-                .map(|input| input.field.map(str::to_string))
-                .collect(),
-            outputs: Vec::new(),
-            rules,
-            hit: Typed::Strict,
-            selector: false,
-            collect: true,
-        })
-    }
-
-    pub fn spec(&self) -> Option<TableSpec> {
-        if self.collect || self.written().any(|o| o.collect) {
-            return None;
-        }
-        self.specified(false)
-    }
-
-    pub fn collected(&self) -> Option<TableSpec> {
-        if !(self.collect || self.written().any(|o| o.collect)) || self.profile.strict() {
-            return None;
-        }
-        self.specified(true)
-    }
-
-    fn specified(&self, collect: bool) -> Option<TableSpec> {
-        let strict = self.profile.strict();
-        let mut paths: Vec<&str> = Vec::new();
-        for output in self.written() {
-            if strict || !paths.contains(&output.path) {
-                paths.push(output.path);
-            }
-        }
-        let inputs: Vec<&InputIr> = self
-            .inputs
-            .iter()
-            .filter(|input| !strict || self.used(input.id))
-            .collect();
-        match strict {
-            true if !self.typable() => return None,
-            true => {}
-            false => {
-                let nested = paths
-                    .iter()
-                    .any(|a| paths.iter().any(|b| DotPath::under(b, a)));
-                let plain = paths.iter().all(|path| {
-                    path.split('.')
-                        .all(|segment| !segment.is_empty() && !segment.contains(['$', '[', ']']))
-                });
-                let blank = self
-                    .inputs
-                    .iter()
-                    .any(|input| input.field.is_some_and(|field| field.trim().is_empty()))
-                    || self.rules.iter().any(|rule| {
-                        rule.values()
-                            .any(|cell| !cell.is_empty() && cell.trim().is_empty())
-                    });
-                if nested || !plain || blank {
-                    return None;
-                }
-            }
-        }
-        let rules = self
-            .rules
-            .iter()
-            .map(|rule| TableRule {
-                cells: inputs
-                    .iter()
-                    .map(|input| self.cell(rule, input.id).map(str::to_string))
-                    .collect(),
-                values: match strict {
-                    _ if collect => Vec::new(),
-                    true => self
-                        .written()
-                        .map(|o| self.cell(rule, o.id).map(str::to_string))
-                        .collect(),
-                    false => paths
-                        .iter()
-                        .map(|path| {
-                            self.written()
-                                .filter(|o| o.path == *path)
-                                .filter_map(|o| self.cell(rule, o.id))
-                                .last()
-                                .map(str::to_string)
-                        })
-                        .collect(),
-                },
-            })
-            .collect();
-        Some(TableSpec {
-            inputs: inputs
-                .iter()
-                .map(|input| input.field.map(str::to_string))
-                .collect(),
-            outputs: match collect {
-                true => Vec::new(),
-                false => paths.iter().map(|path| path.to_string()).collect(),
-            },
-            rules,
-            hit: match strict {
-                true => Typed::Strict,
-                false => Typed::Lenient,
-            },
-            selector: !strict && !collect,
-            collect,
-        })
     }
 }

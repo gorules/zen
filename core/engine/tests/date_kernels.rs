@@ -4,23 +4,13 @@ mod support;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use support::columns::Built;
-use zen_engine::context::{parse_instant, parse_timezone};
+use zen_engine::context::parse_instant;
 use zen_engine::policy::{EvaluateRequest, PolicyWorkspace};
-use zen_engine::{diagnostics, EngineVersion, EvaluationOptions};
+use zen_engine::{EngineVersion, EvaluationOptions};
 
 const PATH: &str = "main";
 const UNITS: [&str; 8] = [
     "year", "quarter", "month", "week", "day", "hour", "minute", "second",
-];
-const ZONES: [&str; 8] = [
-    "UTC",
-    "America/New_York",
-    "Europe/Berlin",
-    "Asia/Kolkata",
-    "Australia/Lord_Howe",
-    "Pacific/Chatham",
-    "America/Sao_Paulo",
-    "Etc/GMT-14",
 ];
 
 fn workspace(text: &str, version: EngineVersion) -> PolicyWorkspace {
@@ -173,7 +163,7 @@ fn rows() -> Vec<Value> {
 }
 
 #[test]
-fn typed_date_methods_match_the_general_functions_in_every_zone() {
+fn date_methods_match_version_one() {
     let text = policy();
     let rows = rows();
     let built = Built::new(&rows).expect("columns");
@@ -181,43 +171,11 @@ fn typed_date_methods_match_the_general_functions_in_every_zone() {
     let columns = built.columns();
     let path: Arc<str> = Arc::from(PATH);
     let new = workspace(&text, EngineVersion::V2);
-    for zone in ZONES {
-        let options = EvaluationOptions {
-            now: parse_instant("2025-03-20T10:15:30Z"),
-            timezone: parse_timezone(zone),
-            ..Default::default()
-        };
-        let run = |typed: bool| {
-            diagnostics::set_typed(typed);
-            let output = new
-                .evaluate_columns_pinned(&path, &[], &columns, &options)
-                .expect("columnar policy");
-            let paths = output.paths();
-            let results: Vec<Result<Value, String>> = (0..columns.rows)
-                .map(|at| match output.errors[at].as_deref() {
-                    Some(error) => Err(format!("{error:?}")),
-                    None => Ok(Built::normalized(output.row(at).to_value())),
-                })
-                .collect();
-            (paths, results)
-        };
-        let (typed_paths, typed) = run(true);
-        let (_, general) = run(false);
-        diagnostics::set_typed(true);
-        assert!(
-            typed_paths.typed > 0 && typed_paths.hosted == 0,
-            "{zone}: {typed_paths:?}"
-        );
-        for (at, (got, want)) in typed.iter().zip(&general).enumerate() {
-            assert_eq!(got, want, "zone {zone} row {at}: input {}", rows[at]);
-        }
-    }
     let old = workspace(&text, EngineVersion::V1);
     let options = EvaluationOptions {
         now: parse_instant("2025-03-20T10:15:30Z"),
         ..Default::default()
     };
-    diagnostics::set_typed(true);
     let output = new
         .evaluate_columns_pinned(&path, &[], &columns, &options)
         .expect("columnar policy");

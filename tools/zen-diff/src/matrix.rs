@@ -149,7 +149,7 @@ impl Plan {
 pub struct Families;
 
 impl Families {
-    pub const GRAPH: [(&'static str, &'static str); 11] = [
+    pub const GRAPH: [(&'static str, &'static str); 10] = [
         (
             "single",
             "V2 decision without compile(), rows evaluated one after another",
@@ -179,21 +179,11 @@ impl Families {
             "evaluate_batch on a fresh V2 decision, rows cycled to each size",
         ),
         ("batch.traced", "evaluate_batch with tracing on"),
-        (
-            "columns.typed",
-            "evaluate_columns with the typed tier enabled",
-        ),
-        (
-            "columns.lane",
-            "evaluate_columns with the typed tier disabled (lane and hosted only)",
-        ),
-        (
-            "columns.traced",
-            "evaluate_columns with the typed tier and tracing on",
-        ),
+        ("columns", "evaluate_columns on the compiled V2 decision"),
+        ("columns.traced", "evaluate_columns with tracing on"),
     ];
 
-    pub const POLICY: [(&'static str, &'static str); 7] = [
+    pub const POLICY: [(&'static str, &'static str); 6] = [
         ("single", "V2 workspace evaluate"),
         (
             "traced",
@@ -211,13 +201,6 @@ impl Families {
             "batch",
             "V2 workspace evaluate_batch, rows cycled to each size",
         ),
-        (
-            "columns.typed",
-            "V2 workspace evaluate_columns with the typed tier enabled",
-        ),
-        (
-            "columns.lane",
-            "V2 workspace evaluate_columns with the typed tier disabled",
-        ),
+        ("columns", "V2 workspace evaluate_columns"),
     ];
 }

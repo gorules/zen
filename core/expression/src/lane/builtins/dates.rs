@@ -137,60 +137,6 @@ impl Dates {
         Ok(Self::counterpart(Self::var(args, 1)?, ctx.context()))
     }
 
-    pub(crate) fn unit_of(text: &str) -> Option<DurationUnit> {
-        DurationUnit::parse(text)
-    }
-
-    pub(crate) fn zone_of(text: &str) -> Option<Tz> {
-        Tz::from_str(text).ok()
-    }
-
-    pub(crate) fn truth_of(
-        method: &MethodKind,
-        date: &Date,
-        context: &crate::context::EvaluationContext,
-    ) -> Option<Option<bool>> {
-        let MethodKind::DateMethod(method) = method;
-        if let DateMethod::IsValid = method {
-            return Some(Some(date.is_valid()));
-        }
-        let Some(dt) = date.0 else {
-            return matches!(
-                method,
-                DateMethod::IsYesterday
-                    | DateMethod::IsToday
-                    | DateMethod::IsTomorrow
-                    | DateMethod::IsLeapYear
-            )
-            .then_some(None);
-        };
-        let day = Some(DurationUnit::Day);
-        Some(Some(match method {
-            DateMethod::IsYesterday => date.is_same(&Date::yesterday(context), day),
-            DateMethod::IsToday => date.is_same(&Date::now(context), day),
-            DateMethod::IsTomorrow => date.is_same(&Date::tomorrow(context), day),
-            DateMethod::IsLeapYear => dt.date_naive().leap_year(),
-            _ => return None,
-        }))
-    }
-
-    pub(crate) fn ordered(
-        method: &MethodKind,
-        this: &Date,
-        other: &Date,
-        unit: Option<DurationUnit>,
-    ) -> Option<bool> {
-        let MethodKind::DateMethod(method) = method;
-        Some(match method {
-            DateMethod::IsSame => this.is_same(other, unit),
-            DateMethod::IsBefore => this.is_before(other, unit),
-            DateMethod::IsAfter => this.is_after(other, unit),
-            DateMethod::IsSameOrBefore => this.is_same_or_before(other, unit),
-            DateMethod::IsSameOrAfter => this.is_same_or_after(other, unit),
-            _ => return None,
-        })
-    }
-
     fn date(d: Date) -> Out {
         Out::Date(d)
     }

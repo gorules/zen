@@ -105,9 +105,6 @@ impl Templated {
 
 pub(crate) trait Dating {
     fn convert(&self, value: &Variable) -> Option<Variable>;
-    fn single(&self) -> bool;
-    fn listed(&self) -> bool;
-    fn field(&self, name: &str) -> Option<Rc<dyn Dating>>;
 }
 
 pub(crate) struct Dated<'a> {
@@ -116,7 +113,6 @@ pub(crate) struct Dated<'a> {
     dating: Rc<dyn Dating>,
     dense: OnceCell<Leaf<'a>>,
     marks: OnceCell<Vec<u64>>,
-    changed: OnceCell<bool>,
 }
 
 impl std::fmt::Debug for Dated<'_> {
@@ -136,16 +132,11 @@ impl<'a> Dated<'a> {
             dating,
             dense: OnceCell::new(),
             marks: OnceCell::new(),
-            changed: OnceCell::new(),
         }))
     }
 
     pub fn raw(&self) -> &Leaf<'a> {
         &self.raw
-    }
-
-    pub fn dating(&self) -> &Rc<dyn Dating> {
-        &self.dating
     }
 
     pub fn settled(&self) -> bool {
@@ -158,22 +149,6 @@ impl<'a> Dated<'a> {
         }
         let value = self.raw.get(row);
         self.dating.convert(&value).unwrap_or(value)
-    }
-
-    pub fn changed(&self) -> bool {
-        *self.changed.get_or_init(|| match self.marks.get() {
-            Some(marks) => marks.iter().any(|word| *word != 0),
-            None => (0..self.len).any(|row| self.dating.convert(&self.raw.get(row)).is_some()),
-        })
-    }
-
-    pub fn declared(&self) -> bool {
-        self.dating.single()
-            && matches!(
-                crate::compiled::shred::Normalizer::class(&self.raw.column().values),
-                Some(zen_expression::typed::Class::Text)
-            )
-            && self.changed()
     }
 
     pub fn marks(&self) -> &[u64] {

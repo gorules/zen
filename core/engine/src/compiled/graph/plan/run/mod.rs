@@ -1,6 +1,5 @@
 use crate::compiled::census::Census;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::typed::TypedOp;
 use crate::compiled::graph::plan::view::M;
 use crate::compiled::graph::plan::{JoinMode, Layout, Op, Program, SegEnd, SegPlan};
 use crate::compiled::graph::CompiledGraph;
@@ -16,6 +15,7 @@ use zen_expression::Variable;
 mod assemble;
 pub(crate) use assemble::PlanOutcome;
 mod child;
+mod dedup;
 mod fanout;
 mod gather;
 mod lane;
@@ -24,7 +24,6 @@ mod rows;
 mod store;
 mod table;
 mod trace;
-mod typed;
 pub(crate) use trace::PlanTrace;
 
 pub(crate) type Parents<'r> = &'r dyn Fn(usize) -> Option<Variable>;
@@ -35,7 +34,6 @@ struct Run<'r, 'a> {
     runner: LaneRunner,
     host: Host<'r>,
     store: Store<'a>,
-    settled: bool,
     failures: Vec<(usize, usize)>,
     shreds: Vec<(Leaf<'a>, Shredded<'a>)>,
     parents: Option<Parents<'r>>,
@@ -105,7 +103,7 @@ impl<'a> Run<'_, 'a> {
             match op {
                 Op::Lane(lane) => {
                     if matches!(lane.program, Program::Expression) {
-                        self.store.counts.1 += 1;
+                        self.store.laned += 1;
                     }
                     match Census::on() {
                         true => self.timed(seg, op, positions),
@@ -113,17 +111,12 @@ impl<'a> Run<'_, 'a> {
                     }
                 }
                 Op::Table(table) => {
-                    self.store.counts.1 += 1;
+                    self.store.laned += 1;
                     match Census::on() {
                         true => self.timed(seg, op, positions),
                         false => self.table(seg, table, positions),
                     }
                 }
-                Op::Typed { op, units } => match Census::on() {
-                    true => self.grouped(seg, op, units, positions),
-                    false => self.typed(seg, op, units, positions),
-                },
-                Op::Deferred { op, units } => self.deferred(seg, op, units, positions),
                 Op::Rows(op) => {
                     Census::begin();
                     let start = std::time::Instant::now();
@@ -307,29 +300,12 @@ impl<'a> Run<'_, 'a> {
     fn timed(&mut self, seg: &SegPlan, op: &Op, positions: Option<&Rc<[usize]>>) {
         let start = std::time::Instant::now();
         self.unit(seg, op, positions);
-        let rows = positions.map_or(self.store.rows, |p| p.len());
-        if let Some(key) = op.census(self.graph) {
-            let what = match op {
-                Op::Table(_) => "table",
-                _ => "lane",
-            };
-            Census::fallback(key, what, rows, start.elapsed().as_nanos());
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grouped(
-        &mut self,
-        seg: &SegPlan,
-        op: &TypedOp,
-        units: &[Op],
-        positions: Option<&Rc<[usize]>>,
-    ) {
-        let start = std::time::Instant::now();
-        self.typed(seg, op, units, positions);
+        let what = match op {
+            Op::Table(_) => "lane | table",
+            _ => "lane | lane",
+        };
         Census::record(
-            "typed | group".into(),
+            what.into(),
             positions.map_or(self.store.rows, |p| p.len()),
             start.elapsed().as_nanos(),
         );

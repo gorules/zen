@@ -171,7 +171,6 @@ impl<'a> PolicyRun<'a> {
                 self.columns(&goals, &members, size);
             }
         }
-        zen_engine::diagnostics::set_typed(true);
         self.collector.report(case)
     }
 
@@ -331,10 +330,7 @@ impl<'a> PolicyRun<'a> {
     }
 
     fn columns(&mut self, goals: &[Arc<str>], members: &[&Row], size: usize) {
-        if !["columns.typed", "columns.lane"]
-            .iter()
-            .any(|family| self.plan.wants_family(family))
-        {
+        if !self.plan.wants_family("columns") {
             return;
         }
         let values: Vec<Value> = (0..size)
@@ -343,28 +339,22 @@ impl<'a> PolicyRun<'a> {
         for layout in Layout::ALL {
             let mut built: Option<Option<Shaped>> = None;
             for encoding in self.plan.encodings.clone() {
-                for (family, typed) in [("columns.typed", true), ("columns.lane", false)] {
-                    let mode = Mode::columns(family, layout, encoding, size);
-                    if !self.plan.wants(&mode)
-                        || !self.collector.affordable(&mode, self.plan.budget)
-                    {
-                        continue;
-                    }
-                    let Some(shaped) = built.get_or_insert_with(|| Shaped::new(&values, layout))
-                    else {
-                        continue;
-                    };
-                    zen_engine::diagnostics::set_typed(typed);
-                    let mut stat = ModeStat::start(&mode, size);
-                    stat.skipped = size.saturating_sub(shaped.rows());
-                    let aligned = shaped.rows() == size;
-                    let mutated = shaped.with(encoding, |columns| {
-                        self.compare_columns(&mode, &mut stat, goals, members, columns, aligned)
-                    });
-                    self.collector.finish_mode(stat, self.host.census);
-                    if mutated {
-                        built = None;
-                    }
+                let mode = Mode::columns("columns", layout, encoding, size);
+                if !self.plan.wants(&mode) || !self.collector.affordable(&mode, self.plan.budget) {
+                    continue;
+                }
+                let Some(shaped) = built.get_or_insert_with(|| Shaped::new(&values, layout)) else {
+                    continue;
+                };
+                let mut stat = ModeStat::start(&mode, size);
+                stat.skipped = size.saturating_sub(shaped.rows());
+                let aligned = shaped.rows() == size;
+                let mutated = shaped.with(encoding, |columns| {
+                    self.compare_columns(&mode, &mut stat, goals, members, columns, aligned)
+                });
+                self.collector.finish_mode(stat, self.host.census);
+                if mutated {
+                    built = None;
                 }
             }
         }
@@ -427,7 +417,6 @@ impl<'a> PolicyRun<'a> {
         };
         let paths = zen_engine::diagnostics::paths(&output);
         let total = stat.paths.get_or_insert_with(PathsOut::default);
-        total.typed += paths.typed;
         total.laned += paths.laned;
         total.hosted += paths.hosted;
         let mut mutated = false;

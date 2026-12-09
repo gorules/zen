@@ -1,12 +1,8 @@
-use crate::compiled::exact::graph::NodeRecorder;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::{Body, CompiledGraph, Kind, Step, Transform};
-use crate::compiled::trace::collect::Fact;
 use crate::compiled::trace::record::{LoopBody, NodeShape};
 use crate::model::DecisionNodeKind;
 use std::rc::Rc;
-use zen_expression::context::EvaluationContext;
-use zen_expression::Variable;
 
 impl CompiledGraph {
     pub(in crate::compiled::graph) fn keyed_results(step: &Step) -> bool {
@@ -115,43 +111,5 @@ impl CompiledGraph {
             total += count;
         }
         Some(spans.into())
-    }
-
-    pub(in crate::compiled::graph) fn facts_of(
-        step: &Step,
-        inputs: &[Variable],
-        nodes: &[Variable],
-        context: &EvaluationContext,
-    ) -> Vec<Fact> {
-        Self::evaluated(step, inputs, nodes, context).0
-    }
-
-    pub(in crate::compiled::graph) fn evaluated(
-        step: &Step,
-        inputs: &[Variable],
-        nodes: &[Variable],
-        context: &EvaluationContext,
-    ) -> (Vec<Fact>, Vec<Variable>) {
-        let mut outputs = Vec::with_capacity(inputs.len());
-        let facts = inputs
-            .iter()
-            .enumerate()
-            .map(|(position, input)| {
-                let recorder = NodeRecorder::default();
-                outputs.push(
-                    Self::walked(
-                        step,
-                        input.clone(),
-                        nodes.get(position).cloned(),
-                        true,
-                        &context.at(position),
-                        Some(&recorder),
-                    )
-                    .unwrap_or(Variable::Null),
-                );
-                recorder.finish(None)
-            })
-            .collect();
-        (facts, outputs)
     }
 }

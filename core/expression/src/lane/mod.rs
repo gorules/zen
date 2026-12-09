@@ -8,7 +8,6 @@ pub(crate) mod effect;
 mod exec;
 mod foreign;
 mod interval;
-mod kernel;
 mod key;
 mod mask;
 mod ops;
@@ -51,8 +50,7 @@ use crate::scope::Scope;
 use crate::variable::Variable;
 use crate::{ExpressionKind, IsolateError};
 use bumpalo::Bump;
-use kernel::Kernel;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 enum Source {
@@ -85,8 +83,6 @@ pub struct LaneProgram {
     kind: ExpressionKind,
     source: Source,
     constant: Option<Const>,
-    hints: Option<Arc<Hints>>,
-    kernel: OnceLock<Option<Arc<Kernel>>>,
     labels: Arc<[u64]>,
 }
 
@@ -136,8 +132,6 @@ impl LaneProgram {
             kind,
             source: Source::Single(source.into()),
             constant,
-            hints: hints.map(|h| Arc::new(h.clone())),
-            kernel: OnceLock::new(),
             labels: match label {
                 0 => Arc::from([]),
                 label => Arc::from([label]),
@@ -224,8 +218,6 @@ impl LaneProgram {
             kind: ExpressionKind::Standard,
             source: Source::Cells(owned.into()),
             constant: None,
-            hints: None,
-            kernel: OnceLock::from(None),
             labels: Arc::from([]),
         })
     }
@@ -364,8 +356,6 @@ impl LaneProgram {
             kind,
             source: Source::Single(source.into()),
             constant: None,
-            hints: None,
-            kernel: OnceLock::new(),
             labels: Arc::from([]),
         })
     }
@@ -459,8 +449,6 @@ impl LaneProgram {
             kind: ExpressionKind::Standard,
             source: Source::Fused(entries.to_vec().into()),
             constant: None,
-            hints: hints.map(|h| Arc::new(h.clone())),
-            kernel: OnceLock::from(None),
             labels: Arc::from([]),
         })
     }
@@ -502,8 +490,6 @@ impl LaneProgram {
             kind: ExpressionKind::Standard,
             source: Source::Many(owned.into(), chain),
             constant: None,
-            hints: hints.map(|h| Arc::new(h.clone())),
-            kernel: OnceLock::new(),
             labels: match labels.iter().any(|&label| label != 0) {
                 true => Arc::from(labels),
                 false => Arc::from([]),
@@ -748,56 +734,6 @@ impl LaneProgram {
     pub fn program(&self) -> &Program {
         &self.program
     }
-
-    pub fn without_kernel(&self) -> Self {
-        let mut program = self.clone();
-        program.kernel = OnceLock::from(None);
-        program
-    }
-
-    pub fn try_kernel(&self, scope: &Scope, context: &EvaluationContext) -> Option<Variable> {
-        self.kernel()?.run(scope, context)
-    }
-
-    pub fn has_kernel(&self) -> bool {
-        self.kernel().is_some()
-    }
-
-    fn kernel(&self) -> Option<&Kernel> {
-        self.kernel.get_or_init(|| self.build_kernel()).as_deref()
-    }
-
-    fn build_kernel(&self) -> Option<Arc<Kernel>> {
-        if self.program.isolated {
-            return None;
-        }
-        let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        match &self.source {
-            Source::Single(source) => {
-                let tokens = lexer.tokenize(&bump, source).ok()?;
-                let parser = Parser::try_new(&tokens, &bump).ok()?;
-                let parsed = match self.kind {
-                    ExpressionKind::Standard => parser.standard().parse(),
-                    ExpressionKind::Unary => parser.unary().parse(),
-                };
-                parsed.error().ok()?;
-                Kernel::compile(parsed.root, self.hints.as_deref(), &self.program).map(Arc::new)
-            }
-            Source::Many(entries, chain) => {
-                let mut roots = Vec::with_capacity(entries.len());
-                for (key, source) in entries.iter() {
-                    let tokens = lexer.tokenize(&bump, source).ok()?;
-                    let parsed = Parser::try_new(&tokens, &bump).ok()?.standard().parse();
-                    parsed.error().ok()?;
-                    roots.push((key.as_str(), parsed.root));
-                }
-                Kernel::compile_many(&roots, *chain, self.hints.as_deref(), &self.program)
-                    .map(Arc::new)
-            }
-            Source::Cells(_) | Source::Fused(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -848,9 +784,6 @@ impl LaneRunner {
         context: &EvaluationContext,
         scope: &Scope,
     ) -> Result<Variable, IsolateError> {
-        if let Some(value) = program.kernel().and_then(|k| k.run(scope, context)) {
-            return Ok(value);
-        }
         let p = &program.program;
         self.frames(p);
         let roots = std::slice::from_ref(scope);
@@ -879,9 +812,6 @@ impl LaneRunner {
         scopes: &[Scope],
         mut sink: impl FnMut(usize, Result<Variable, IsolateError>),
     ) {
-        if let Some(kernel) = program.kernel() {
-            return self.evaluate_kernel(program, context, kernel, scopes, sink);
-        }
         let p = &program.program;
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
@@ -901,136 +831,7 @@ impl LaneRunner {
         }
     }
 
-    fn evaluate_kernel(
-        &mut self,
-        program: &LaneProgram,
-        context: &EvaluationContext,
-        kernel: &Kernel,
-        scopes: &[Scope],
-        mut sink: impl FnMut(usize, Result<Variable, IsolateError>),
-    ) {
-        let p = &program.program;
-        let mut values: Vec<Option<Variable>> = Vec::with_capacity(Word::LANES);
-        let mut misses = 0usize;
-        for (chunk, roots) in scopes.chunks(Word::LANES).enumerate() {
-            let start = chunk * Word::LANES;
-            values.clear();
-            self.rows.clear();
-            match misses * 4 > start.max(Word::LANES) {
-                true => self.rows.extend(0..roots.len() as u32),
-                false => {
-                    for (lane, scope) in roots.iter().enumerate() {
-                        let value = kernel.run(scope, context);
-                        if value.is_none() {
-                            self.rows.push(lane as u32);
-                        }
-                        values.push(value);
-                    }
-                    misses += self.rows.len();
-                }
-            }
-            if self.rows.is_empty() {
-                for (lane, value) in values.drain(..).enumerate() {
-                    sink(start + lane, Ok(value.unwrap_or_default()));
-                }
-                continue;
-            }
-            values.resize(roots.len(), None);
-            self.frames(p);
-            let mut ctx = Context::new(p, roots, context);
-            ctx.first = start;
-            Executor::run(p, &mut self.frames, &mut ctx, &self.rows);
-            let frame = &mut self.frames[0];
-            let mut slow = 0usize;
-            for (lane, value) in values.drain(..).enumerate() {
-                let result = match value {
-                    Some(value) => Ok(value),
-                    None => {
-                        slow += 1;
-                        frame
-                            .take_result(p, slow - 1)
-                            .map_err(|source| IsolateError::VMError { source })
-                    }
-                };
-                sink(start + lane, result);
-            }
-        }
-    }
-
-    const SMALL: usize = 4;
-
     pub fn evaluate_many(
-        &mut self,
-        program: &LaneProgram,
-        context: &EvaluationContext,
-        scopes: &[Scope],
-        mask: Option<&[bool]>,
-        mut sink: impl FnMut(usize, Option<Result<Vec<Variable>, (usize, IsolateError)>>),
-    ) {
-        let Some(kernel) = program.kernel() else {
-            return self.evaluate_many_lane(program, context, scopes, mask, sink);
-        };
-        let wanted = |row: usize| mask.is_none_or(|m| m.get(row).copied().unwrap_or(false));
-        let mut values: Vec<Option<kernel::Values>> = Vec::with_capacity(scopes.len());
-        let mut slow = vec![false; scopes.len()];
-        let (mut tried, mut misses) = (0usize, 0usize);
-        for (row, scope) in scopes.iter().enumerate() {
-            if !wanted(row) {
-                values.push(None);
-                continue;
-            }
-            let value = match tried >= Word::LANES && misses * 4 > tried {
-                true => None,
-                false => {
-                    tried += 1;
-                    kernel.run_all(scope, row, None, &[], context)
-                }
-            };
-            if value.is_none() {
-                misses += 1;
-                slow[row] = true;
-            }
-            values.push(value);
-        }
-        let mut lane: Vec<Option<Result<Vec<Variable>, (usize, IsolateError)>>> = Vec::new();
-        if slow.iter().any(|s| *s) {
-            lane.resize_with(scopes.len(), || None);
-            self.evaluate_many_lane(program, context, scopes, Some(&slow), |row, result| {
-                if let Some(slot) = lane.get_mut(row) {
-                    *slot = result;
-                }
-            });
-        }
-        for (row, value) in values.into_iter().enumerate() {
-            match (value, wanted(row)) {
-                (_, false) => sink(row, None),
-                (Some(value), true) => sink(row, Some(Ok(value.into_vec()))),
-                (None, true) => sink(row, lane.get_mut(row).and_then(Option::take)),
-            }
-        }
-    }
-
-    fn kernel_rows(
-        kernel: &Kernel,
-        context: &EvaluationContext,
-        scopes: &[Scope],
-        columns: &Columns,
-        bound: &[Binding],
-        subset: Option<&[usize]>,
-    ) -> Option<smallvec::SmallVec<[(usize, kernel::Values); 2]>> {
-        let total = subset.map_or(scopes.len(), <[usize]>::len);
-        (0..total)
-            .map(|at| {
-                let row = subset.map_or(at, |list| list[at]);
-                let scope = scopes.get(row)?;
-                kernel
-                    .run_all(scope, row, Some(columns), bound, context)
-                    .map(|values| (row, values))
-            })
-            .collect()
-    }
-
-    fn evaluate_many_lane(
         &mut self,
         program: &LaneProgram,
         context: &EvaluationContext,
@@ -1089,22 +890,6 @@ impl LaneRunner {
         mut sink: impl FnMut(usize, Result<Vec<Variable>, (usize, IsolateError)>),
     ) {
         let p = &program.program;
-        let total = subset.map_or(scopes.len(), <[usize]>::len);
-        if let (true, Some(kernel)) = (total <= Self::SMALL, program.kernel()) {
-            let bound = kernel.bind(bind);
-            if let Some(rows) = Self::kernel_rows(kernel, context, scopes, columns, &bound, subset)
-            {
-                let many = !p.outputs.is_empty();
-                for (row, mut values) in rows {
-                    let values = match many {
-                        true => values.into_vec(),
-                        false => values.pop().into_iter().collect(),
-                    };
-                    sink(row, Ok(values));
-                }
-                return;
-            }
-        }
         let bound: Vec<Binding> = p
             .site_keys
             .iter()
@@ -1187,24 +972,6 @@ impl LaneRunner {
             true => smallvec::smallvec![p.out],
             false => p.outputs.iter().copied().collect(),
         };
-        let listed = p.layout.is_some() || regs.iter().any(|r| p.kinds[*r as usize] == Kind::List);
-        if let (true, false, Some(kernel)) = (total <= Self::SMALL, listed, program.kernel()) {
-            let kbound = kernel.bind_sites(bound);
-            if let Some(rows) = Self::kernel_rows(kernel, context, scopes, columns, &kbound, subset)
-            {
-                outs.resize_with(regs.len(), Output::new);
-                for (reg, out) in regs.iter().zip(outs.iter_mut()) {
-                    out.reset(p.kinds[*reg as usize], total);
-                }
-                for (at, (_, values)) in rows.into_iter().enumerate() {
-                    let skip = values.len().saturating_sub(regs.len());
-                    for (out, value) in outs.iter_mut().zip(values.into_iter().skip(skip)) {
-                        out.put(at, value);
-                    }
-                }
-                return;
-            }
-        }
         outs.resize_with(regs.len(), Output::new);
         for (reg, out) in regs.iter().zip(outs.iter_mut()) {
             match (&p.layout, p.outputs.is_empty()) {

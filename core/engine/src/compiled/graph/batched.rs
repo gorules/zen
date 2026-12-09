@@ -1,7 +1,7 @@
+use super::call::Row;
 use super::call::{Call, Load};
 use super::{CompiledGraph, Step};
 use crate::compiled::content::Content;
-use crate::compiled::exact::graph::Row;
 use crate::compiled::exact::Attributes;
 use crate::compiled::host::custom::{CustomDecisionNode, CustomNodeRequest};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
@@ -11,10 +11,7 @@ use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
-use zen_types::decision::{
-    CustomNodeContent, DecisionNodeContent, DecisionNodeKind, TransformAttributes,
-    TransformExecutionMode,
-};
+use zen_types::decision::{CustomNodeContent, DecisionNodeContent, TransformExecutionMode};
 
 pub(crate) enum Failure {
     Loader(LoaderError),
@@ -23,26 +20,25 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    fn copy(&self, key: &str) -> Option<Box<dyn Error>> {
+    fn copy(&self, key: &str) -> Box<dyn Error> {
         match self {
             Failure::Loader(LoaderError::NotFound(missing)) => {
-                Some(LoaderError::NotFound(missing.clone()).into())
+                LoaderError::NotFound(missing.clone()).into()
             }
-            Failure::Loader(LoaderError::Internal { .. }) => None,
-            Failure::Kind(kind) => Some(Call::kind(key, kind)),
-            Failure::Compiled(graph) => Call::compiled(graph).err(),
+            Failure::Loader(LoaderError::Internal { key, source }) => LoaderError::Internal {
+                key: key.clone(),
+                source: anyhow::anyhow!(source.to_string()),
+            }
+            .into(),
+            Failure::Kind(kind) => Call::kind(key, kind),
+            Failure::Compiled(graph) => {
+                Call::compiled(graph).err().unwrap_or_else(Call::uncompiled)
+            }
         }
     }
 }
 
 impl CompiledGraph {
-    pub(super) fn batchable(attributes: &TransformAttributes, count: usize) -> bool {
-        match attributes.execution_mode {
-            TransformExecutionMode::Loop => count >= 1,
-            TransformExecutionMode::Single => count >= 2,
-        }
-    }
-
     pub(super) async fn resolve(
         content: &DecisionNodeContent,
         extensions: &NodeHandlerExtensions,
@@ -121,66 +117,15 @@ impl CompiledGraph {
             .collect()
     }
 
-    fn scripts(&self, pending: &mut Vec<Arc<str>>) -> bool {
-        self.steps
-            .iter()
-            .flatten()
-            .any(|step| match &step.node.kind {
-                DecisionNodeKind::FunctionNode { .. } | DecisionNodeKind::CustomNode { .. } => true,
-                DecisionNodeKind::DecisionNode { content } => {
-                    pending.push(content.key.clone());
-                    false
-                }
-                _ => false,
-            })
-    }
-
-    async fn scriptless(graph: &Arc<Content>, extensions: &NodeHandlerExtensions) -> bool {
-        let mut pending: Vec<Arc<str>> = Vec::new();
-        let mut seen: Vec<Arc<str>> = Vec::new();
-        let mut current = graph.clone();
-        loop {
-            match Call::compiled(&current) {
-                Ok(compiled) if !compiled.scripts(&mut pending) => {}
-                _ => return false,
-            }
-            let next = loop {
-                match pending.pop() {
-                    None => return true,
-                    Some(key) if seen.contains(&key) => continue,
-                    Some(key) => break key,
-                }
-            };
-            seen.push(next.clone());
-            match Self::resolve_key(&next, extensions).await {
-                Ok(child) => current = child,
-                Err(_) => return false,
-            }
-        }
-    }
-
     pub(super) async fn nested(
         step: &Step,
         content: &DecisionNodeContent,
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
-    ) -> Option<Vec<Result<Variable, NodeError>>> {
+    ) -> Vec<Result<Variable, NodeError>> {
         let attributes = &content.transform_attributes;
-        if !Self::batchable(attributes, inputs.len()) {
-            return None;
-        }
         let looped = matches!(attributes.execution_mode, TransformExecutionMode::Loop);
-        let mut resolved = None;
-        if looped {
-            let graph = Self::resolve(content, extensions).await;
-            if let Ok(graph) = &graph {
-                if !Self::scriptless(graph, extensions).await {
-                    return None;
-                }
-            }
-            resolved = Some(graph);
-        }
         let mut results: Vec<Result<Variable, NodeError>> = Vec::with_capacity(inputs.len());
         let mut calls: Vec<Variable> = Vec::with_capacity(inputs.len());
         let mut parents: Vec<Option<Variable>> = Vec::with_capacity(inputs.len());
@@ -233,10 +178,9 @@ impl CompiledGraph {
             spans.push((row, start, calls.len()));
             results.push(Ok(Variable::Null));
         }
-        let graph = match (calls.is_empty(), resolved) {
-            (true, _) => None,
-            (false, Some(graph)) => Some(graph),
-            (false, None) => Some(Self::resolve(content, extensions).await),
+        let graph = match calls.is_empty() {
+            true => None,
+            false => Some(Self::resolve(content, extensions).await),
         };
         let outputs = match graph {
             None => Vec::new(),
@@ -257,11 +201,12 @@ impl CompiledGraph {
             Some(Err(failure)) => calls
                 .iter()
                 .map(|_| {
-                    failure
-                        .copy(&content.key)
-                        .map(|source| Err(NodeError::new(step.node.id.clone(), source)))
+                    Err(NodeError::new(
+                        step.node.id.clone(),
+                        failure.copy(&content.key),
+                    ))
                 })
-                .collect::<Option<Vec<_>>>()?,
+                .collect(),
         };
         let mut outputs = outputs.into_iter();
         for (row, start, end) in spans {
@@ -287,7 +232,7 @@ impl CompiledGraph {
                 )
             });
         }
-        Some(results)
+        results
     }
 
     pub(super) async fn custom(

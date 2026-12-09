@@ -2389,10 +2389,6 @@ struct SpecLane {
     failures: Vec<String>,
     compared: usize,
     unstable: usize,
-    kernels: usize,
-    compiled: usize,
-    rows: usize,
-    hits: usize,
 }
 
 impl SpecLane {
@@ -2482,44 +2478,6 @@ impl SpecLane {
             }
         };
         let scopes = || cases.iter().map(|c| Self::scope(c)).collect::<Vec<_>>();
-        let plain = program.without_kernel();
-        self.compiled += 1;
-        match (program.has_kernel(), program.program().draws) {
-            (true, _) => self.kernels += 1,
-            (false, true) => {}
-            (false, false) => self
-                .failures
-                .push(format!("{expression} | compiled without a kernel")),
-        }
-        for case in cases.iter() {
-            self.rows += 1;
-            if self
-                .guarded(|_| program.try_kernel(&Self::scope(case), &conformance::Spec::context()))
-                .flatten()
-                .is_some()
-            {
-                self.hits += 1;
-            }
-        }
-        for (case, want) in cases.iter().zip(&want) {
-            let got = match self.guarded(|r| {
-                r.evaluate_one(&plain, &conformance::Spec::context(), &Self::scope(case))
-                    .map(conformance::Spec::settle)
-            }) {
-                Some(got) => Self::normalize(&kind, got),
-                None => Err(format!("{}: lane", conformance::Spec::PANIC)),
-            };
-            let got = match (want, got) {
-                (Err(w), Err(g))
-                    if w.starts_with(conformance::Spec::PANIC)
-                        && g.starts_with(conformance::Spec::PANIC) =>
-                {
-                    Err(w.clone())
-                }
-                (_, got) => got,
-            };
-            self.compare("width 1 without kernel", case, want, got);
-        }
         for (case, want) in cases.iter().zip(&want) {
             let got = match self.guarded(|r| {
                 r.evaluate_one(&program, &conformance::Spec::context(), &Self::scope(case))
@@ -2551,17 +2509,6 @@ impl SpecLane {
             .unwrap_or_else(|| Self::panicked(n));
         for ((case, want), got) in cases.iter().zip(&want).zip(batch) {
             self.compare("batch", case, want, Self::normalize(&kind, got));
-        }
-        let batch = self
-            .guarded(|r| r.evaluate(&plain, &conformance::Spec::context(), &scopes()))
-            .unwrap_or_else(|| Self::panicked(n));
-        for ((case, want), got) in cases.iter().zip(&want).zip(batch) {
-            self.compare(
-                "batch without kernel",
-                case,
-                want,
-                Self::normalize(&kind, got),
-            );
         }
         if let Ok(specialized) = program.specialize(&scopes()) {
             for (case, want) in cases.iter().zip(&want) {
@@ -2622,10 +2569,6 @@ fn lane_matches_spec() {
         failures: Vec::new(),
         compared: 0,
         unstable: 0,
-        kernels: 0,
-        compiled: 0,
-        rows: 0,
-        hits: 0,
     };
     let mut standard = Differential::new(ExpressionKind::Standard);
     let mut unary = Differential::new(ExpressionKind::Unary);
@@ -2644,14 +2587,10 @@ fn lane_matches_spec() {
         }
     }
     eprintln!(
-        "spec cases {} | lane row comparisons {} | skipped {} cases whose stack result is nondeterministic | kernels for {} of {} compiled groups, {}/{} rows settled in the kernel",
+        "spec cases {} | lane row comparisons {} | skipped {} cases whose stack result is nondeterministic",
         cases.len(),
         lane.compared,
-        lane.unstable,
-        lane.kernels,
-        lane.compiled,
-        lane.hits,
-        lane.rows
+        lane.unstable
     );
     let shown: Vec<String> = lane.failures.iter().take(60).cloned().collect();
     assert!(

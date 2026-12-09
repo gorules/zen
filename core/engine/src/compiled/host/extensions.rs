@@ -1,4 +1,3 @@
-use crate::compiled::content::TableIndexes;
 use crate::compiled::host::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::compiled::host::function::http_handler::DynamicHttpHandler;
 use crate::compiled::host::function::v2::function::{Function, FunctionConfig};
@@ -46,7 +45,6 @@ pub struct NodeHandlerExtensions {
     pub(crate) custom_node: DynamicCustomNode,
     pub(crate) http_handler: DynamicHttpHandler,
     pub(crate) stripped_functions: Option<Arc<ahash::HashMap<Arc<str>, Arc<str>>>>,
-    pub(crate) dt_indexes: Option<Arc<TableIndexes>>,
     pub(crate) prepared: Arc<crate::compiled::prepared::Prepared>,
     pub(crate) context: zen_expression::context::EvaluationContext,
     pub(crate) settings: Settings,
@@ -62,7 +60,6 @@ impl Default for NodeHandlerExtensions {
             loader: Arc::new(NoopLoader::default()),
             custom_node: Arc::new(NoopCustomNode::default()),
             stripped_functions: None,
-            dt_indexes: None,
             http_handler: None,
             prepared: Default::default(),
             context: Default::default(),
@@ -101,13 +98,6 @@ impl NodeHandlerExtensions {
     pub(crate) fn scoped(&self, context: zen_expression::context::EvaluationContext) -> Self {
         Self {
             context,
-            ..self.clone()
-        }
-    }
-
-    pub(crate) fn isolated(&self) -> Self {
-        Self {
-            function_runtime: Default::default(),
             ..self.clone()
         }
     }

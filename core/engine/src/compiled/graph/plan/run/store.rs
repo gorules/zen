@@ -2,11 +2,10 @@ use crate::compiled::graph::errors::SharedErrors;
 use crate::compiled::graph::plan::view::{Expr, MaskId, Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{SegPlan, Source};
 use crate::compiled::leaf::{Bits, Dict, Leaf, Records};
-use crate::compiled::shred::{Listing, Normalizer};
+use crate::compiled::shred::Normalizer;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
-use zen_expression::typed::Outputs;
 use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
@@ -84,15 +83,6 @@ pub(super) struct Group<'a> {
     pub positions: Option<Rc<[usize]>>,
     pub leaves: Vec<Flat<'a>>,
 }
-pub(super) struct Lowered {
-    pub out: Outputs,
-    pub keyed: Option<(Vec<u32>, usize)>,
-    pub select: Option<Vec<u64>>,
-    pub prefault: Option<Vec<u64>>,
-}
-type Shown<'a> = (Leaf<'a>, Option<Rc<[u64]>>);
-type Cached<'a> = (SlotId, Rc<str>, Option<Rc<Listing<'a>>>);
-pub(super) type Prepared<'a> = (Rc<Listing<'a>>, Option<Vec<u64>>, Option<Vec<u64>>);
 pub(super) struct Branch {
     pub seg: Arc<SegPlan>,
     pub positions: Option<Rc<[usize]>>,
@@ -126,10 +116,7 @@ pub(crate) struct Store<'a> {
     pub(super) errors: SharedErrors,
     pub(super) groups: Vec<Group<'a>>,
     pub(super) hints: Vec<(SlotId, Rc<[i32]>, usize)>,
-    views: Vec<(SlotId, bool, Option<Shown<'a>>)>,
-    viewed: Vec<(SlotId, M, bool, Leaf<'a>)>,
-    listings: std::cell::RefCell<Vec<Cached<'a>>>,
-    pub(super) counts: (usize, usize),
+    pub(super) laned: usize,
     pub(super) vacant: Vec<SlotId>,
 }
 
@@ -195,10 +182,7 @@ impl<'a> Store<'a> {
             errors: SharedErrors::new(rows),
             groups: Vec::new(),
             hints: Vec::new(),
-            views: Vec::new(),
-            viewed: Vec::new(),
-            listings: std::cell::RefCell::new(Vec::new()),
-            counts: (0, 0),
+            laned: 0,
             vacant: Vec::new(),
         }
     }
@@ -220,34 +204,6 @@ impl<'a> Store<'a> {
         };
         self.masked.retain(|(slot, m, _)| kept(*slot, *m));
         self.hints.retain(|(slot, ..)| kept(*slot, M::All));
-        self.views.retain(|(slot, ..)| kept(*slot, M::All));
-        self.viewed.retain(|(slot, m, ..)| kept(*slot, *m));
-        self.listings
-            .get_mut()
-            .retain(|(slot, ..)| kept(*slot, M::All));
-    }
-
-    pub(super) fn listing(&self, slot: SlotId, chain: &[&str]) -> Option<Rc<Listing<'a>>> {
-        let key = chain.join("\n");
-        if let Some((.., found)) = self
-            .listings
-            .borrow()
-            .iter()
-            .find(|(s, k, _)| *s == slot && k.as_ref() == key)
-        {
-            return found.clone();
-        }
-        let built = match chain.split_last() {
-            None => Listing::leaf(&self.leaf(slot), self.rows),
-            Some((field, rest)) => self
-                .listing(slot, rest)
-                .and_then(|parent| parent.nested(field)),
-        }
-        .map(Rc::new);
-        self.listings
-            .borrow_mut()
-            .push((slot, Rc::from(key), built.clone()));
-        built
     }
 
     pub(super) fn leaf(&self, slot: SlotId) -> Leaf<'a> {
@@ -428,46 +384,6 @@ impl<'a> Store<'a> {
         let masked = Leaf::masked(leaf, &mask);
         self.masked.push((r.slot, r.present, masked.clone()));
         masked
-    }
-
-    pub(super) fn viewed(
-        &mut self,
-        seg: &SegPlan,
-        r: Ref,
-        code: bool,
-    ) -> (Leaf<'a>, Option<Rc<[u64]>>) {
-        let leaf = self.leaf(r.slot);
-        let code = code && matches!(leaf.column().values, Values::Text { .. });
-        let base = match self
-            .views
-            .iter()
-            .find(|(slot, coded, _)| *slot == r.slot && *coded == code)
-        {
-            Some((.., view)) => view.clone(),
-            None => {
-                let view = Normalizer::typed(&leaf, self.rows, code)
-                    .map(|(leaf, faults)| (leaf, faults.map(Rc::from)));
-                self.views.push((r.slot, code, view.clone()));
-                view
-            }
-        };
-        let Some((base, faults)) = base else {
-            return (self.value(seg, r), None);
-        };
-        if Self::implied(seg, r) {
-            return (base, faults);
-        }
-        if let Some((.., cached)) = self
-            .viewed
-            .iter()
-            .find(|(slot, m, coded, _)| *slot == r.slot && *m == r.present && *coded == code)
-        {
-            return (cached.clone(), faults);
-        }
-        let mask = self.mask(seg, r.present);
-        let masked = Leaf::masked(base, &mask);
-        self.viewed.push((r.slot, r.present, code, masked.clone()));
-        (masked, faults)
     }
 
     pub(super) fn shape(&mut self, seg: &SegPlan, node: &Node) -> Shaped<'a> {

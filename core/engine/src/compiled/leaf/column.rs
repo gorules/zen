@@ -22,13 +22,6 @@ pub(crate) enum Leaf<'a> {
 }
 
 impl<'a> Leaf<'a> {
-    pub fn declared(&self) -> Option<Leaf<'a>> {
-        match self {
-            Leaf::Dated(dated) if dated.declared() => Some(dated.raw().clone()),
-            _ => None,
-        }
-    }
-
     pub fn items(&self) -> Option<Items<'a>> {
         if let Leaf::Dated(dated) = self {
             return dated.dense().items();
@@ -63,28 +56,6 @@ impl<'a> Leaf<'a> {
                         records.nulled.clone(),
                     ))))
                 }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub fn coded(&self) -> Option<(Rc<[i32]>, usize, Option<Rc<[u64]>>)> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().coded();
-        }
-        match self {
-            Leaf::Templated(templated) => Some((
-                templated.codes.clone(),
-                templated.templates.len(),
-                Some(templated.valid.as_slice().into()),
-            )),
-            Leaf::Typed(array) => match array.store() {
-                Store::Coded { codes, dict } => Some((
-                    codes.clone(),
-                    dict.len()?,
-                    array.validity_bits().map(Rc::from),
-                )),
                 _ => None,
             },
             _ => None,
@@ -472,7 +443,7 @@ impl<'a> Leaf<'a> {
         }
         match self {
             Leaf::Typed(typed) => match &typed.values {
-                Store::Scaled { .. } | Store::Bool(_) | Store::Text { .. } | Store::Dec(_) => true,
+                Store::Scaled { .. } | Store::Bool(_) | Store::Text { .. } => true,
                 Store::Coded { dict, .. } => !matches!(**dict, Dict::Any(_)),
                 Store::Any(_) | Store::List { .. } => false,
             },
@@ -521,16 +492,6 @@ impl<'a> Leaf<'a> {
                 }
                 Leaf::typed(builder.finish())
             }
-        }
-    }
-
-    pub fn expand_coded(&self, ids: &[u32], codes: &Rc<[i32]>) -> Leaf<'a> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().expand_coded(ids, codes);
-        }
-        match self {
-            Leaf::Typed(typed) => Leaf::typed(typed.expand_coded(ids, codes)),
-            other => other.expand(ids),
         }
     }
 

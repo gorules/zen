@@ -33,7 +33,6 @@ impl Status {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PathsOut {
-    pub typed: usize,
     pub laned: usize,
     pub hosted: usize,
 }

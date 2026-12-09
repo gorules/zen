@@ -214,7 +214,6 @@ impl<'a> Run<'_, 'a> {
                 extensions: &extensions,
             },
             store,
-            settled: true,
             failures: Vec::new(),
             shreds: Vec::new(),
             parents: Some(&parents),
@@ -334,12 +333,7 @@ impl<'a> Run<'_, 'a> {
             .extensions
             .scoped(self.host.extensions.context.picked(at.clone()));
         let (results, walked) = Box::pin(CompiledGraph::hosted_traced(
-            step,
-            &inputs,
-            &nodes,
-            &scoped,
-            at.len() > 1,
-            false,
+            step, &inputs, &nodes, &scoped, false,
         ))
         .await;
         let mut failed = Vec::new();
@@ -368,7 +362,7 @@ impl<'a> Run<'_, 'a> {
             })
             .collect();
         let output = Data::plain((0..values.len()).collect(), finished);
-        self.hosted_rows(op.node, at, &output, None, walked);
+        self.hosted_rows(op.node, at, &output, walked);
         Produced {
             leaves: Self::child_keys(op, &values),
             failed,

@@ -1,7 +1,6 @@
-use crate::compiled::policy::blocks::TableIndexes;
 use crate::compiled::policy::private::{Owned, Privacy, Written};
 use crate::compiled::policy::validator::InputSchema;
-use crate::compiled::policy::{Host, PolicyPlan};
+use crate::compiled::policy::PolicyPlan;
 use crate::compiled::shred::{Shaped, Shelved, Shredder};
 use crate::policy::evaluator::EvalArtifact;
 use std::ops::Deref;
@@ -11,16 +10,15 @@ use zen_expression::context::EvaluationContext;
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use zen_expression::variable::Variable;
 
-use zen_expression::lane::{Bits, Programs};
+use zen_expression::lane::Bits;
 
-use crate::compiled::trace::{PolicyTrace, TraceFormat};
 use crate::policy::blocks::Block;
 use crate::policy::ir::PropertyPath;
 use crate::policy::queries::dependency::{DataModelPaths, WriteScope};
 use crate::policy::queries::scope::{EntityForm, ReferenceField};
 use crate::policy::refs::RefPoolIndex;
 use crate::workspace::db::Db;
-use crate::workspace::{BlockRef, EvaluateRequest, EvaluationError, EvaluationResult, Trace};
+use crate::workspace::{BlockRef, EvaluateRequest, EvaluationError, EvaluationResult};
 
 pub(crate) struct Artifact {
     base: Arc<EvalArtifact>,
@@ -29,10 +27,6 @@ pub(crate) struct Artifact {
     goal_plans: Mutex<HashMap<Vec<Arc<str>>, Arc<PolicyPlan>>>,
     requirements: OnceLock<Requirements>,
     goal_checks: Mutex<HashMap<Vec<Arc<str>>, Arc<[Requirement]>>>,
-    programs: OnceLock<Arc<Programs>>,
-    pub(crate) indexes: TableIndexes,
-    documents: Arc<[Arc<crate::model::DecisionContent>]>,
-    documents_json: OnceLock<Arc<str>>,
     privacy: OnceLock<Privacy>,
 }
 
@@ -53,96 +47,7 @@ impl Artifact {
             goal_plans: Mutex::new(HashMap::new()),
             requirements: OnceLock::new(),
             goal_checks: Mutex::new(HashMap::new()),
-            programs: OnceLock::new(),
-            indexes: TableIndexes::default(),
-            documents: Self::release_of(db, policy),
-            documents_json: OnceLock::new(),
             privacy: OnceLock::new(),
-        }
-    }
-
-    fn release_of(db: &Db, policy: &str) -> Arc<[Arc<crate::model::DecisionContent>]> {
-        let mut seen: Vec<Arc<str>> = vec![Arc::from(policy)];
-        let mut out: Vec<Arc<crate::model::DecisionContent>> = Vec::new();
-        let mut at = 0;
-        while at < seen.len() {
-            let path = seen[at].clone();
-            at += 1;
-            let Some(doc) = db.raw_document(&path) else {
-                continue;
-            };
-            if let crate::model::DecisionContent::Policy(policy) = doc.as_ref() {
-                for import in &policy.0.imports {
-                    if !seen.iter().any(|s| s == import) {
-                        seen.push(import.clone());
-                    }
-                }
-            }
-            out.push(doc);
-        }
-        Arc::from(out)
-    }
-
-    pub(crate) fn snapshot(&self, req: &EvaluateRequest, extras: bool) -> Option<Variable> {
-        (req.trace == TraceFormat::V1).then(|| match extras {
-            true => req.input.deep_clone(),
-            false => req.input.clone(),
-        })
-    }
-
-    fn documents_json(&self) -> &str {
-        self.documents_json.get_or_init(|| {
-            Arc::from(serde_json::to_string(&*self.documents).unwrap_or_else(|_| "[]".to_string()))
-        })
-    }
-
-    fn converted(
-        &self,
-        request: &Variable,
-        trace: PolicyTrace,
-        context: &EvaluationContext,
-    ) -> PolicyTrace {
-        match trace {
-            PolicyTrace::Legacy(trace) => PolicyTrace::V1(crate::compiled::trace::policy_v1(
-                trace,
-                request,
-                self.documents_json(),
-                Some(&crate::compiled::pinning::evaluation(context)),
-            )),
-            other => other,
-        }
-    }
-
-    pub(crate) fn finish(
-        &self,
-        req: &EvaluateRequest,
-        request: Option<Variable>,
-        result: Result<EvaluationResult, EvaluationError>,
-        context: &EvaluationContext,
-    ) -> Result<EvaluationResult, EvaluationError> {
-        let Some(request) = request.filter(|_| req.trace == TraceFormat::V1) else {
-            return result;
-        };
-        match result {
-            Ok(mut result) => {
-                result.trace = result.trace.map(|t| self.converted(&request, t, context));
-                Ok(result)
-            }
-            Err(EvaluationError::ExpressionFailed {
-                policy_path,
-                block_id,
-                expression,
-                source,
-                partial_trace,
-            }) => Err(EvaluationError::ExpressionFailed {
-                policy_path,
-                block_id,
-                expression,
-                source,
-                partial_trace: partial_trace
-                    .map(|t| Box::new(self.converted(&request, *t, context))),
-            }),
-            Err(other) => Err(other),
         }
     }
 
@@ -477,7 +382,7 @@ impl Runtime {
         context: &EvaluationContext,
     ) -> Result<EvaluationResult, EvaluationError> {
         if let Some(artifact) = artifacts.checked(db, &req.policy_path) {
-            return artifact.evaluate(req, false, context);
+            return artifact.evaluate(req, context);
         }
         if db.is_graph(&req.policy_path) {
             return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
@@ -488,7 +393,7 @@ impl Runtime {
         Self::check_imports_resolved(db, &req.policy_path)?;
         let artifact = artifacts.get(db, &req.policy_path);
         artifacts.check(db, &req.policy_path, &artifact);
-        artifact.evaluate(req, false, context)
+        artifact.evaluate(req, context)
     }
 
     pub(crate) fn enhance_trace(
@@ -510,7 +415,7 @@ impl Runtime {
         }
         artifacts
             .get(db, &req.policy_path)
-            .evaluate(&req, true, context)
+            .evaluate(&req, context)
     }
 
     pub(crate) fn evaluate_columns<'a>(
@@ -621,30 +526,17 @@ impl Artifact {
             goals: Vec::new(),
             trace: invocation.trace,
         };
-        self.evaluate(&request, false, &invocation.context)
+        self.evaluate(&request, &invocation.context)
     }
 
     pub(crate) fn evaluate(
         &self,
         req: &EvaluateRequest,
-        extras: bool,
         context: &EvaluationContext,
     ) -> Result<EvaluationResult, EvaluationError> {
         let plan = self.plan(&req.goals);
-        if !req.trace.is_on() && !extras {
-            if let One(Some(result)) =
-                self.columned::<One>(&plan, std::slice::from_ref(req), context)
-            {
-                return result;
-            }
-        }
-        let request = self.snapshot(req, extras);
-        self.finish(
-            req,
-            request,
-            plan.traced(self, req, extras, context),
-            context,
-        )
+        let One(result) = self.columned::<One>(&plan, std::slice::from_ref(req), context);
+        result.unwrap_or_else(|| Err(EvaluationError::PolicyNotFound(req.policy_path.clone())))
     }
 
     fn columned<C: FromIterator<Evaluated>>(
@@ -692,16 +584,12 @@ impl Artifact {
                 .into_iter()
                 .enumerate()
                 .map(|(row, result)| {
-                    result
-                        .or_else(|| {
-                            plan.evaluate(
-                                self,
-                                std::slice::from_ref(&requests[row]),
-                                &context.at(row),
-                            )
-                            .pop()
-                        })
-                        .unwrap_or_else(missing)
+                    result.unwrap_or_else(|| match objects.contains(&row) {
+                        true => missing(),
+                        false => Err(EvaluationError::Unsupported(Arc::from(
+                            "input is not an object",
+                        ))),
+                    })
                 })
                 .collect();
         }
@@ -782,12 +670,8 @@ impl Artifact {
                 }),
                 Some(error) => match std::rc::Rc::try_unwrap(error) {
                     Ok(crate::EvaluationError::Policy(error)) => Err(error),
-                    _ => plan
-                        .evaluate(self, std::slice::from_ref(&requests[row]), &context.at(row))
-                        .pop()
-                        .unwrap_or_else(|| {
-                            Err(EvaluationError::PolicyNotFound(first.policy_path.clone()))
-                        }),
+                    Ok(other) => Err(EvaluationError::Unsupported(Arc::from(other.to_string()))),
+                    Err(shared) => Err(EvaluationError::Unsupported(Arc::from(shared.to_string()))),
                 },
             })
             .collect()
@@ -839,22 +723,12 @@ impl Artifact {
             (0..requests.len()).map(|_| None).collect();
         let mut groups: Vec<(&[Arc<str>], Vec<usize>)> = Vec::new();
         for (index, request) in requests.iter().enumerate() {
-            match request.trace.is_on() {
-                true => {
-                    let context = context.at(index);
-                    let snapshot = self.snapshot(request, false);
-                    let traced = self
-                        .plan(&request.goals)
-                        .traced(self, request, false, &context);
-                    results[index] = Some(self.finish(request, snapshot, traced, &context))
-                }
-                false => match groups
-                    .iter_mut()
-                    .find(|(g, _)| *g == request.goals.as_slice())
-                {
-                    Some((_, members)) => members.push(index),
-                    None => groups.push((&request.goals, vec![index])),
-                },
+            match groups
+                .iter_mut()
+                .find(|(g, _)| *g == request.goals.as_slice())
+            {
+                Some((_, members)) => members.push(index),
+                None => groups.push((&request.goals, vec![index])),
             }
         }
         for (goals, members) in groups {
@@ -867,22 +741,6 @@ impl Artifact {
             }
         }
         results.into_iter().flatten().collect()
-    }
-
-    pub(crate) fn prepare(
-        &self,
-        req: &EvaluateRequest,
-        tz: zen_expression::context::Timezone,
-        private: bool,
-    ) -> Result<(Variable, Vec<PropertyPath>), EvaluationError> {
-        let input = self
-            .input_schema
-            .convert_dates(&req.input, tz)
-            .unwrap_or_else(|| req.input.clone());
-        self.validate_request(req, &input)?;
-        let store = self.store(&input, private);
-        let order_to_run = self.compute_order_to_run(req, &store)?;
-        Ok((store, order_to_run))
     }
 
     pub(crate) fn stored(
@@ -1312,10 +1170,6 @@ impl Artifact {
 }
 
 impl Artifact {
-    pub(crate) fn privatise(&self, store: &Variable) {
-        self.privacy().written.apply(&mut Owned::default(), store);
-    }
-
     fn privacy(&self) -> &Privacy {
         self.privacy.get_or_init(|| {
             let mut root = Written::default();
@@ -1366,19 +1220,6 @@ impl Artifact {
         }
     }
 
-    pub(crate) fn programs(&self) -> Arc<Programs> {
-        self.programs
-            .get_or_init(|| {
-                Arc::new(Host::programs(
-                    self.rule_by_ref
-                        .iter()
-                        .filter(|(owner, _)| self.members.contains(&owner.policy_path))
-                        .map(|(_, rule)| rule.as_ref()),
-                ))
-            })
-            .clone()
-    }
-
     pub(crate) fn writers_of_longest_prefix(&self, prop: &str) -> &[BlockRef] {
         let graph = &self.eval_graph;
         let direct = graph.demand_writers_for(prop);
@@ -1400,7 +1241,6 @@ impl Artifact {
 pub(crate) trait StoreOps {
     fn hydrate_references(&self, reference_fields: &[ReferenceField], pool_index: &RefPoolIndex);
     fn unshared_insert(&self, path: &str, value: Variable);
-    fn snapshot(&self, order: &[PropertyPath]) -> HashMap<Arc<str>, Variable>;
 }
 
 impl StoreOps for Variable {
@@ -1465,15 +1305,6 @@ impl StoreOps for Variable {
         }
     }
 
-    fn snapshot(&self, order: &[PropertyPath]) -> HashMap<Arc<str>, Variable> {
-        let mut props = HashMap::new();
-        for path in order {
-            if let Some(val) = self.dot(path) {
-                props.insert(path.clone(), val.deep_clone());
-            }
-        }
-        props
-    }
 }
 
 impl From<crate::policy::blocks::ExecutionError> for EvaluationError {
@@ -1483,27 +1314,6 @@ impl From<crate::policy::blocks::ExecutionError> for EvaluationError {
 }
 
 impl EvaluationError {
-    pub(crate) fn partially_traced(self, trace: Option<Trace>) -> Self {
-        match (self, trace) {
-            (
-                EvaluationError::ExpressionFailed {
-                    policy_path,
-                    block_id,
-                    expression,
-                    source,
-                    ..
-                },
-                Some(trace),
-            ) => EvaluationError::ExpressionFailed {
-                policy_path,
-                block_id,
-                expression,
-                source,
-                partial_trace: Some(Box::new(crate::compiled::trace::PolicyTrace::Legacy(trace))),
-            },
-            (other, _) => other,
-        }
-    }
 }
 
 enum Planned<'p> {

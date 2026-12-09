@@ -202,7 +202,6 @@ impl CompiledGraph {
             dictionaries,
             plan: OnceLock::new(),
             template: OnceLock::new(),
-            census: crate::compiled::census::Census::id(),
             seen: Default::default(),
         })
     }

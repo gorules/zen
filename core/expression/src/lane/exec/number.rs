@@ -271,8 +271,6 @@ impl Executor {
         done
     }
 
-    const NARROW: usize = 8;
-
     #[inline]
     pub(super) fn scaled_at<M: LaneSet>(
         o: Operand,
@@ -435,27 +433,6 @@ impl Executor {
         done
     }
 
-    pub(super) fn lane_cmp<M: LaneSet>(
-        op: NumCmp,
-        a: Operand,
-        b: Operand,
-        lanes: M,
-        f: &Frame<M>,
-    ) -> (M, M) {
-        let (mut done, mut word) = (f.none(), f.none());
-        for lane in Lanes::of(lanes) {
-            let (Some(x), Some(y)) = (Self::scaled_at(a, lane, f), Self::scaled_at(b, lane, f))
-            else {
-                continue;
-            };
-            if let Some(o) = Scaled::compare(x, y) {
-                word.put(lane, op.test(o));
-                done.set(lane);
-            }
-        }
-        (done, word)
-    }
-
     pub(super) fn num<M: LaneSet>(
         op: NumOp,
         dst: Reg,
@@ -468,11 +445,11 @@ impl Executor {
         let fast = active & !slow;
         let d = dst as usize;
         f.boxed[d] &= !fast;
-        let done = match (op, f.width < Self::NARROW, b) {
-            (NumOp::Add | NumOp::Subtract | NumOp::Multiply, false, _) => {
+        let done = match (op, b) {
+            (NumOp::Add | NumOp::Subtract | NumOp::Multiply, _) => {
                 Self::scaled_num(op, dst, a, b, fast, f)
             }
-            (NumOp::Divide, _, Operand::Num(n)) => Self::divide_const(dst, a, n, fast, f),
+            (NumOp::Divide, Operand::Num(n)) => Self::divide_const(dst, a, n, fast, f),
             _ => Self::lane_num(op, dst, a, b, fast, f),
         };
         for lane in Lanes::of(fast & !done) {
@@ -698,10 +675,7 @@ impl Executor {
         let slow = active & (f.operand_boxed(a) | f.operand_boxed(b));
         let fast = active & !slow;
         let d = dst as usize;
-        let (done, mut word) = match f.width < Self::NARROW {
-            true => Self::lane_cmp(op, a, b, fast, f),
-            false => Self::scaled_cmp(op, a, b, fast, f),
-        };
+        let (done, mut word) = Self::scaled_cmp(op, a, b, fast, f);
         for lane in Lanes::of(fast & !done) {
             let (x, y) = (f.num(a, lane), f.num(b, lane));
             let hit = match op {

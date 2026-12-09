@@ -619,7 +619,7 @@ impl Anchor {
         ws: &PolicyWorkspace,
         columns: &zen_expression::lane::Columns,
         failures: &mut Vec<String>,
-    ) -> (usize, usize, usize) {
+    ) -> (usize, usize) {
         let output = ws
             .evaluate_columns_pinned(
                 &Arc::from(Anchor::PATH),
@@ -659,11 +659,7 @@ impl Anchor {
                 ));
             }
         }
-        (
-            output.paths().typed,
-            output.paths().laned,
-            output.paths().hosted,
-        )
+        (output.paths().laned, output.paths().hosted)
     }
 
     fn time(rows: usize, mut f: impl FnMut() -> f64) -> f64 {
@@ -857,7 +853,7 @@ impl Batch {
         reference: &Reference,
         ws: &PolicyWorkspace,
         failures: &mut Vec<String>,
-    ) -> Vec<(usize, usize, usize)> {
+    ) -> Vec<(usize, usize)> {
         let mut counts = Vec::new();
         let built = Built::new(&self.values).expect("flat columns");
         counts.push(Anchor::check(
@@ -1228,13 +1224,7 @@ fn policy_column_order_is_path_independent() {
                 .iter()
                 .map(|(path, _)| path.as_ref())
                 .collect();
-            assert_eq!(
-                got,
-                order,
-                "call {call}: typed {}, laned {}",
-                output.paths().typed,
-                output.paths().laned
-            );
+            assert_eq!(got, order, "call {call}: laned {}", output.paths().laned);
             assert!(
                 (0..output.rows).all(|row| output.errors[row].is_some() == (row % 2 == 1)),
                 "call {call}: errors"
@@ -1281,7 +1271,7 @@ fn policy_tables_match_coded_nulls_against_null_cells() {
 }
 
 #[test]
-fn policy_anchor_is_fully_typed() {
+fn policy_anchor_runs_in_lanes() {
     let reference = Reference::open("anchor");
     let batch = Anchor::base();
     let mut failures = Vec::new();
@@ -1293,16 +1283,14 @@ fn policy_anchor_is_fully_typed() {
         failures.len(),
         failures.join("\n")
     );
-    for (typed, laned, hosted) in counts {
+    for (laned, hosted) in counts {
         assert_eq!(hosted, 0, "anchor rows hosted");
-        if Anchor::typed() {
-            assert_eq!((typed, laned), (8, 0), "anchor units typed / laned");
-        }
+        assert_eq!(laned, 8, "anchor units laned");
     }
 }
 
 #[test]
-fn policy_typed_falls_back_per_unit() {
+fn policy_columns_with_split_run_in_lanes() {
     let reference = Reference::open("anchor");
     let batch = Anchor::fallback();
     assert_ne!(batch.policy, Anchor::POLICY);
@@ -1315,40 +1303,25 @@ fn policy_typed_falls_back_per_unit() {
         failures.len(),
         failures.join("\n")
     );
-    for (typed, laned, hosted) in counts {
+    for (laned, hosted) in counts {
         assert_eq!(hosted, 0, "rows hosted");
-        if Anchor::typed() {
-            assert!(typed > 0 && laned > 0, "units typed {typed}, laned {laned}");
-            assert_eq!(typed + laned, 9, "units typed {typed}, laned {laned}");
-        }
+        assert_eq!(laned, 9, "units laned");
     }
 }
 
 #[test]
-fn policy_typed_fuses_lane_runs() {
+fn policy_columns_fuse_lane_runs() {
     let reference = Reference::open("anchor");
     assert_ne!(Anchor::fused_policy(), Anchor::POLICY);
     let ws = Anchor::workspace_with(&Anchor::fused_policy());
     let mut failures = Vec::new();
-    let counts: Vec<(usize, usize, usize)> = [5, 6, 7]
+    let counts: Vec<(usize, usize)> = [5, 6, 7]
         .into_iter()
         .flat_map(|seed| Anchor::fusion(seed).checked(&reference, &ws, &mut failures))
         .collect();
-    for (call, (typed, laned, hosted)) in counts.into_iter().enumerate() {
+    for (call, (laned, hosted)) in counts.into_iter().enumerate() {
         assert_eq!(hosted, 0, "rows hosted");
-        if Anchor::typed() {
-            assert_eq!(
-                typed + laned,
-                10,
-                "call {call}: units typed {typed}, laned {laned}"
-            );
-            if call < 2 {
-                assert!(
-                    typed > 0 && laned >= 2,
-                    "call {call}: units typed {typed}, laned {laned}"
-                );
-            }
-        }
+        assert_eq!(laned, 10, "call {call}: units laned");
     }
     failures.extend(reference.missing());
     assert!(
@@ -1360,32 +1333,19 @@ fn policy_typed_fuses_lane_runs() {
 }
 
 #[test]
-fn policy_typed_member_tables_and_math() {
+fn policy_columns_member_tables_and_math() {
     let reference = Reference::open("anchor");
     let policy = Anchor::members_policy();
     assert!(policy.contains("account.band") && policy.contains("customer.square"));
     let ws = Anchor::workspace_with(&policy);
     let mut failures = Vec::new();
-    let counts: Vec<(usize, usize, usize)> = [5, 9]
+    let counts: Vec<(usize, usize)> = [5, 9]
         .into_iter()
         .flat_map(|seed| Anchor::members(seed).checked(&reference, &ws, &mut failures))
         .collect();
-    for (call, (typed, laned, hosted)) in counts.into_iter().enumerate() {
+    for (call, (laned, hosted)) in counts.into_iter().enumerate() {
         assert_eq!(hosted, 0, "rows hosted");
-        if Anchor::typed() {
-            assert_eq!(
-                typed + laned,
-                15,
-                "call {call}: units typed {typed}, laned {laned}"
-            );
-            if call < 2 {
-                assert_eq!(
-                    (typed, laned),
-                    (15, 0),
-                    "call {call}: units typed {typed}, laned {laned}"
-                );
-            }
-        }
+        assert_eq!(laned, 15, "call {call}: units laned");
     }
     failures.extend(reference.missing());
     assert!(
@@ -1397,16 +1357,11 @@ fn policy_typed_member_tables_and_math() {
 }
 
 #[test]
-fn policy_typed_lists_and_closures() {
+fn policy_columns_lists_and_closures() {
     let reference = Reference::open("anchor");
     let batch = Anchor::lists();
     let mut failures = Vec::new();
-    for (typed, laned, hosted) in batch.checked(&reference, &batch.workspace(), &mut failures) {
-        eprintln!("lists typed {typed} laned {laned} hosted {hosted}");
-        if Anchor::typed() {
-            assert!(typed > 0, "units typed {typed}, laned {laned}");
-        }
-    }
+    batch.checked(&reference, &batch.workspace(), &mut failures);
     failures.extend(reference.missing());
     assert!(
         failures.is_empty(),
@@ -1417,17 +1372,12 @@ fn policy_typed_lists_and_closures() {
 }
 
 #[test]
-fn policy_typed_strings() {
+fn policy_columns_strings() {
     let reference = Reference::open("anchor");
     let [first, second] = Anchor::strings();
     let ws = first.workspace();
     let mut failures = Vec::new();
-    for (typed, laned, hosted) in first.checked(&reference, &ws, &mut failures) {
-        eprintln!("strings typed {typed} laned {laned} hosted {hosted}");
-        if Anchor::typed() {
-            assert!(typed > laned, "units typed {typed}, laned {laned}");
-        }
-    }
+    first.checked(&reference, &ws, &mut failures);
     second.checked(&reference, &ws, &mut failures);
     failures.extend(reference.missing());
     assert!(
@@ -1444,17 +1394,12 @@ fn policy_typed_strings() {
 }
 
 #[test]
-fn policy_typed_dates() {
+fn policy_columns_dates() {
     let reference = Reference::open("anchor");
     let [first, second] = Anchor::dates();
     let ws = first.workspace();
     let mut failures = Vec::new();
-    for (typed, laned, hosted) in first.checked(&reference, &ws, &mut failures) {
-        eprintln!("dates typed {typed} laned {laned} hosted {hosted}");
-        if Anchor::typed() {
-            assert!(typed > laned, "units typed {typed}, laned {laned}");
-        }
-    }
+    first.checked(&reference, &ws, &mut failures);
     second.checked(&reference, &ws, &mut failures);
     failures.extend(reference.missing());
     assert!(
@@ -1471,24 +1416,16 @@ fn policy_typed_dates() {
 }
 
 #[test]
-fn policy_typed_extremes() {
+fn policy_columns_extremes() {
     let reference = Reference::open("anchor");
     let [first, second] = Anchor::extremes();
     let ws = Anchor::workspace();
     let mut failures = Vec::new();
     let counts = first.checked(&reference, &ws, &mut failures);
     assert_eq!(counts.len(), 2, "flat and struct-list columns");
-    for (typed, laned, hosted) in counts {
-        eprintln!("extremes typed {typed} laned {laned} hosted {hosted}");
+    for (laned, hosted) in counts {
         assert_eq!(hosted, 0, "hosted rows");
-        if Anchor::typed() {
-            assert!(typed > 0, "anchor units typed {typed}");
-            assert_eq!(
-                typed + laned,
-                8,
-                "anchor units typed {typed} / laned {laned}"
-            );
-        }
+        assert_eq!(laned, 8, "anchor units laned");
     }
     second.checked(&reference, &ws, &mut failures);
     failures.extend(reference.missing());
@@ -1849,9 +1786,7 @@ fn policy_columns_take_the_same_paths_on_every_call() {
         };
         let ws = Anchor::workspace_with(policy);
         let first = paths(&ws);
-        if Anchor::typed() {
-            assert!(first.typed > 0, "case {at}: {first:?}");
-        }
+        assert!(first.laned > 0, "case {at}: {first:?}");
         for call in 1..24 {
             assert_eq!(paths(&ws), first, "case {at}: call {call}");
         }

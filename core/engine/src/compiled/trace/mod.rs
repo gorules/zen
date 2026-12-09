@@ -354,18 +354,6 @@ pub fn policy_pair(
     )
 }
 
-pub(crate) fn policy_v1(
-    trace: Trace,
-    request: &Variable,
-    documents: &str,
-    evaluation: Option<&Evaluation>,
-) -> TraceDocument {
-    match policy_native(trace, request, evaluation) {
-        Ok(doc) => doc,
-        Err(trace) => policy_converted(&trace, request, documents, evaluation),
-    }
-}
-
 fn policy_converted(
     trace: &Trace,
     request: &Variable,
@@ -453,10 +441,6 @@ pub fn columnar_traced() -> (usize, usize) {
 #[doc(hidden)]
 pub fn batch_writes() -> (usize, usize) {
     COUNTERS.with_borrow(|c| (c.columnar, c.rowwise))
-}
-
-pub(crate) fn reevaluated(reason: &'static str, rows: usize) {
-    count(|c| *c.reevaluated.entry(reason).or_default() += rows);
 }
 
 #[doc(hidden)]
@@ -810,6 +794,7 @@ impl From<crate::workspace::types::EvaluationError> for crate::workspace::Evalua
             },
             Legacy::CompilationErrors { policy_path } => Self::CompilationErrors { policy_path },
             Legacy::GoalNotFound(goal) => Self::GoalNotFound(goal),
+            Legacy::Unsupported(reason) => Self::Unsupported(reason),
             Legacy::MissingRequiredInputs { goals, missing } => {
                 Self::MissingRequiredInputs { goals, missing }
             }

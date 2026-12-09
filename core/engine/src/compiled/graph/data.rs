@@ -1309,14 +1309,6 @@ impl<'a> Data<'a> {
         }
     }
 
-    pub fn column_at(&self, path: &str) -> Leaf<'a> {
-        match self.binding(path).0 {
-            Binding::Column(index) => self.leaves()[index].1.clone(),
-            Binding::Absent => Leaf::nulls(self.len()),
-            Binding::Row => Leaf::Any((0..self.len()).map(|row| self.resolve(path, row)).collect()),
-        }
-    }
-
     pub fn binding(&self, path: &str) -> (Binding, bool) {
         if path == "$" || path.starts_with("$.") || path.starts_with("$nodes") {
             return (Binding::Row, false);

@@ -214,8 +214,7 @@ impl<'a> Run<'_, 'a> {
                 .collect(),
             errors: store.errors.take(),
             paths: crate::compiled::diagnostics::Paths {
-                typed: store.counts.0,
-                laned: store.counts.1,
+                laned: store.laned,
                 hosted: 0,
             },
             traces: None,
@@ -464,7 +463,6 @@ impl Plan {
                 extensions,
             },
             store,
-            settled: true,
             failures: Vec::new(),
             shreds: Vec::new(),
             parents,

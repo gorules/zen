@@ -860,7 +860,7 @@ impl Executor {
         rest: &mut [Frame<M>],
         ctx: &mut Context,
     ) {
-        if active.count() == 1 || c.body.draws {
+        if c.body.draws {
             for lane in Lanes::of(active) {
                 let r = match Self::list_of(c, lane, f, ctx) {
                     Ok(list @ Variable::Array(_)) => Self::single(c, lane, &list, f, rest, ctx),
@@ -889,17 +889,6 @@ impl Executor {
                 Ok(_) => f.fail(lane, Ops::error("Begin", "Unsupported type")),
                 Err(e) => f.fail(lane, e),
             }
-        }
-
-        if lists.len() == 1 && matches!(lists.first(), Some((_, Pending::Array(_), _))) {
-            if let Some((lane, Pending::Array(list), _)) = lists.pop() {
-                let r = Self::single(c, lane, &list, f, rest, ctx);
-                f.put(c.dst, lane, r);
-            }
-            scratch.lists = lists;
-            scratch.done = done;
-            f.scratch = scratch;
-            return;
         }
 
         let typed = match children {

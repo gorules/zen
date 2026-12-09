@@ -46,17 +46,14 @@ impl Clock {
 
 #[allow(dead_code)]
 pub struct Switches {
-    pub typed: bool,
     pub census: bool,
 }
 
 #[allow(dead_code)]
 pub fn switches() -> Switches {
     let switches = Switches {
-        typed: std::env::var("ZEN_TYPED").map_or(true, |v| v.trim() != "0"),
         census: std::env::var("ZEN_CENSUS").is_ok(),
     };
-    zen_engine::diagnostics::set_typed(switches.typed);
     zen_engine::diagnostics::set_census(switches.census);
     switches
 }

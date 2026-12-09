@@ -99,7 +99,6 @@ impl<'a> Run<'_, 'a> {
             step,
             body,
             &items,
-            &[],
         );
         let mut values = vec![Variable::Null; rows];
         for (row, start, end) in spans {

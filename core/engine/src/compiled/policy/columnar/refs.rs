@@ -365,8 +365,7 @@ impl PolicyPlan {
         let fields = fields
             .iter()
             .map(|(name, column)| {
-                Normalizer::class(&column.values)?;
-                Some(Field {
+                Normalizer::scalar(&column.values).then(|| Field {
                     name: Arc::from(*name),
                     leaf: Normalizer::lean(*column, child.len()).pick(&index),
                     present: None,
@@ -475,7 +474,9 @@ impl PolicyPlan {
             };
             if let Pool::Listed(_, (child, struct_fields)) = &pool {
                 for (name, column) in *struct_fields {
-                    Normalizer::class(&column.values)?;
+                    if !Normalizer::scalar(&column.values) {
+                        return None;
+                    }
                     let mut valid = vec![0u64; rows.div_ceil(64)];
                     for (row, item) in found.iter().enumerate() {
                         if item.is_some_and(|item| child.valid(item) && column.valid(item)) {

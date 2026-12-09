@@ -14,7 +14,7 @@ The binary lands in `target/tool/zen-diff`.
 | command | does |
 |---|---|
 | `zen-diff check <case>...` | runs every mode and prints a JSON summary; exit 0 match, 1 difference, 2 case could not run or was gated, 3 timeout |
-| `zen-diff paths <case>` | same run with the census on: typed, lane and hosted row counts per mode, census reasons, compile and plan verdicts |
+| `zen-diff paths <case>` | same run with the census on: lane and hosted counts per mode, census reasons, compile and plan verdicts |
 | `zen-diff shrink <case>` | cuts a diverging case down to the fewest rows that still give the same fingerprint, and prints the smaller case |
 | `zen-diff modes` | lists the mode families, layouts, encodings and sizes |
 | `zen-diff serve [dir] --host 127.0.0.1 --port 4780` | serves the findings in `dir` (default `../zen-parity`); each finding can be flagged for fixing or marked won't fix; `--host 0.0.0.0` opens it to the LAN |
@@ -23,7 +23,7 @@ Common flags:
 
 - `--rows FILE`: rows from `.jsonl`, `.json` (array), `.json5` or `.csv` (dotted headers, cells read as JSON when they parse)
 - `--depth quick|full`: quick runs sizes 17 and 65 with plain columns; full adds 1025 and 4097 rows and the `arrow` and `native` encodings
-- `--modes batch,columns.typed:nested`: only modes whose name starts with one of these
+- `--modes batch,columns:nested`: only modes whose name starts with one of these
 - `--sizes 1,64,4097`: replaces the size list (the case's own row count always runs)
 - `--goals a,b`: policy goals for every row
 - `--now`, `--tz`: evaluation instant and zone (default `2025-03-20T10:15:30Z`, `UTC`)
@@ -58,11 +58,11 @@ A case is a JSON5 file in the conformance suite format, or a raw JDM graph or po
 
 ## Modes
 
-`family[:layout:encoding][@size]`, for example `columns.typed:nested:arrow@4097`.
+`family[:layout:encoding][@size]`, for example `columns:nested:arrow@4097`.
 
 Graph families: `single`, `cold`, `compiled`, `engine`, `traced`, `traced.legacy`, `batch`,
-`batch.traced`, `columns.typed`, `columns.lane`, `columns.traced`.
-Policy families: `single`, `traced`, `enhanced`, `engine`, `batch`, `columns.typed`, `columns.lane`.
+`batch.traced`, `columns`, `columns.traced`.
+Policy families: `single`, `traced`, `enhanced`, `engine`, `batch`, `columns`.
 
 Traced modes compare results only. Trace payloads (the graph error `trace` and the policy
 `partial_trace`) are dropped before comparing, since the trace has its own contract.

@@ -1642,28 +1642,7 @@ impl<'a> LaneCompiler<'a> {
         Some(self.constant(value))
     }
 
-    pub(crate) fn folder() -> Self {
-        LaneCompiler {
-            stack: vec![Builder::default()],
-            aliases: Vec::new(),
-            writes_env: false,
-            hints: None,
-            types: None,
-            keys: Vec::new(),
-            site_keys: Vec::new(),
-            shared: None,
-            dollar: None,
-            named: None,
-            folding: false,
-            pure: Default::default(),
-            assigning: Default::default(),
-            unresolved: false,
-            indexing: false,
-            draws: Default::default(),
-        }
-    }
-
-    pub(crate) fn fold_value(&mut self, node: &'a Node<'a>) -> Option<Const> {
+    fn fold_value(&mut self, node: &'a Node<'a>) -> Option<Const> {
         if self.folding || Self::literal(node).is_some() || !self.pure(node) {
             return None;
         }

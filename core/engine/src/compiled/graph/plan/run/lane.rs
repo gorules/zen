@@ -1,8 +1,7 @@
+use super::dedup::Dedup;
 use super::store::Entries;
 use super::Run;
 use crate::compiled::bound::{Bound, Outs};
-use crate::compiled::core::exec::Dedup;
-use crate::compiled::graph::plan::typed::Deferred;
 use crate::compiled::graph::plan::{LaneOp, Program, SegPlan};
 use crate::compiled::graph::{Body, CompiledGraph, Condition, Kind};
 use crate::compiled::leaf::{Array, Leaf, Records};
@@ -11,6 +10,8 @@ use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, LaneProgram};
 
 impl<'a> Run<'_, 'a> {
+    const SPECIALIZE_ROWS: usize = 2;
+
     fn program<'g>(
         graph: &'g CompiledGraph,
         op: &'g LaneOp,
@@ -85,14 +86,14 @@ impl<'a> Run<'_, 'a> {
             };
             columns = columns.column(key.as_ref(), view);
         }
-        let program = match (op.specialized.get(), self.settled) {
-            (Some(special), _) => special.as_ref().unwrap_or(program),
-            (None, true) if rows >= Deferred::TYPED_ROWS => op
+        let program = match op.specialized.get() {
+            Some(special) => special.as_ref().unwrap_or(program),
+            None if rows >= Self::SPECIALIZE_ROWS => op
                 .specialized
                 .get_or_init(|| program.specialize_columns(&columns).ok())
                 .as_ref()
                 .unwrap_or(program),
-            (None, _) => program,
+            None => program,
         };
         let scopes = Bound::blank(rows);
         let mut outs = Outs::take();
@@ -156,13 +157,7 @@ impl<'a> Run<'_, 'a> {
                 out.detach();
             }
         }
-        let one = rows == 1 && local == 1 && !uniform && keyed.is_none();
         for (slot, out) in op.outs.iter().zip(outs.iter_mut()) {
-            if let Some(value) = one.then(|| Array::single(out)).flatten() {
-                let leaf = self.store.place(Leaf::Any(Rc::from([value])), positions);
-                self.store.slots[*slot as usize] = Some(leaf);
-                continue;
-            }
             let array = Array::from_output(out);
             let leaf = match (uniform, &keyed) {
                 (true, _) => match Self::templated(&array, local) {

@@ -1,8 +1,3 @@
-pub(crate) mod graph;
-pub(super) mod policy;
-mod table;
-
-pub(crate) use table::RowTable;
 use zen_expression::Variable;
 
 pub(crate) struct Failure;
@@ -12,10 +7,6 @@ impl Failure {
 
     pub fn expression(source: &str) -> String {
         format!(r#"{}: "{source}""#, Self::EXPRESSION)
-    }
-
-    pub fn cyclic(key: &str) -> String {
-        format!("cyclic value at {key}")
     }
 
     pub fn input(error: impl std::fmt::Display) -> String {

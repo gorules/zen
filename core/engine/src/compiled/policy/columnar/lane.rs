@@ -102,7 +102,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                         .position(|e| e.active && e.path.as_ref() == key)
                     {
                         Some(entity) => Slot::Composed(entity),
-                        None => match self.sheet.bind(key, positions, self.shared) {
+                        None => match self.sheet.bind(key, positions, false) {
                             Bind::Absent => return Binding::Absent,
                             Bind::Row => match chains.iter().position(|(k, _)| k.as_ref() == key) {
                                 Some(at) => Slot::Under(at),
@@ -272,12 +272,11 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn projected(&self, key: &str, positions: &[usize]) -> Option<Vec<(usize, Arc<str>)>> {
-        if self.shared
-            || self
-                .sheet
-                .entities
-                .iter()
-                .any(|e| e.active && Sheet::related(key, &e.path).is_some())
+        if self
+            .sheet
+            .entities
+            .iter()
+            .any(|e| e.active && Sheet::related(key, &e.path).is_some())
         {
             return None;
         }

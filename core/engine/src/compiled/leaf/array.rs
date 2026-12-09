@@ -19,7 +19,6 @@ pub(crate) enum Store {
         dict: Rc<Dict>,
     },
     Any(Vec<Variable>),
-    Dec(Vec<rust_decimal::Decimal>),
     List {
         offsets: Vec<i32>,
         child: Box<Store>,
@@ -209,7 +208,6 @@ impl Array {
                 values: dict.dictionary(),
             },
             Store::Any(values) => Values::Any(values),
-            Store::Dec(values) => Values::Dec(values),
             Store::List { offsets, child } => Values::List {
                 offsets,
                 child: match child.as_ref() {
@@ -457,10 +455,6 @@ impl Array {
                 )
             }
             Store::Coded { codes, dict } => (dict.clone(), *codes.first()?),
-            Store::Dec(values) => (
-                Rc::new(Dict::Any(vec![Variable::Number(*values.first()?)])),
-                0,
-            ),
             Store::Any(values) => match values.first()? {
                 Variable::Array(items)
                     if items.borrow().iter().all(|item| {
@@ -514,24 +508,6 @@ impl Array {
         }
     }
 
-    pub fn expand_coded(&self, ids: &[u32], codes: &Rc<[i32]>) -> Array {
-        if self.valid.is_some() || codes.len() != ids.len() {
-            return self.expand(ids);
-        }
-        let dict = match &self.values {
-            Store::Scaled { mant, scale } => Dict::Scaled {
-                mant: mant.clone(),
-                scale: scale.clone(),
-            },
-            Store::Text { offsets, data } => Dict::Text {
-                offsets: offsets.clone(),
-                data: data.clone(),
-            },
-            _ => return self.expand(ids),
-        };
-        Array::coded(codes.clone(), Rc::new(dict))
-    }
-
     pub fn expand(&self, ids: &[u32]) -> Array {
         let code = |id: u32| match self.valid(id as usize) {
             true => id as i32,
@@ -572,7 +548,6 @@ impl Array {
                 };
                 return Array::coded(codes, dict.clone());
             }
-            Store::Dec(values) => Dict::Any(values.iter().map(|d| Variable::Number(*d)).collect()),
             Store::Any(values) if values.iter().all(shared) => Dict::Any(values.clone()),
             Store::Any(values) => {
                 let values = ids

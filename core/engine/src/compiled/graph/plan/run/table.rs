@@ -1,7 +1,7 @@
+use super::dedup::Dedup;
 use super::store::{Spread, Store};
 use super::Run;
 use crate::compiled::bound::Bound;
-use crate::compiled::core::exec::Dedup;
 use crate::compiled::graph::plan::{SegPlan, TableMode, TableOp};
 use crate::compiled::graph::{Body, Kind};
 use crate::compiled::leaf::Mask;

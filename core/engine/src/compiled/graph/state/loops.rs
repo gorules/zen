@@ -1,236 +1,24 @@
 use crate::compiled::bound::Bound;
-use crate::compiled::exact::graph::{NodeRecorder, Row};
+use crate::compiled::exact::Failure;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::state::Lane;
-use crate::compiled::graph::{Body, CompiledGraph, Kind, Step, Transform};
+use crate::compiled::graph::{Body, CompiledGraph, Kind, Step};
 use crate::compiled::leaf;
 use crate::compiled::leaf::Mask;
-use crate::compiled::leaf::{ColumnBuilder, Leaf};
+use crate::compiled::leaf::{Array, ColumnBuilder, Leaf};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{LaneProgram, LaneRunner};
 use zen_expression::{Scope, Variable};
 use zen_types::path::DotPath;
 
 impl CompiledGraph {
-    pub(in crate::compiled::graph) fn transformed(
-        runner: &mut LaneRunner,
-        lane: Lane<'_>,
-        step: &Step,
-        body: &Body,
-        transform: &Transform,
-        inputs: &[Variable],
-        nodes: &[Option<Variable>],
-    ) -> Vec<Result<Variable, String>> {
-        let Lane { context, probe } = lane;
-        let effective: Vec<Result<Variable, String>> = match &transform.input_field {
-            None => inputs.iter().cloned().map(Ok).collect(),
-            Some((program, _)) => {
-                let scopes: Vec<Scope> = inputs
-                    .iter()
-                    .enumerate()
-                    .map(|(row, i)| Self::scope(i, nodes.get(row).and_then(Option::as_ref)))
-                    .collect();
-                runner
-                    .evaluate(program, context, &scopes)
-                    .into_iter()
-                    .map(|r| r.map_err(crate::compiled::exact::Failure::input))
-                    .collect()
-            }
-        };
-
-        let mut outputs: Vec<Result<Variable, String>> = match transform.looped {
-            false => {
-                let rows: Vec<usize> = (0..inputs.len())
-                    .filter(|&r| effective[r].is_ok())
-                    .collect();
-                let body_inputs: Vec<Variable> = rows
-                    .iter()
-                    .filter_map(|&r| effective[r].as_ref().ok().cloned())
-                    .collect();
-                let body_nodes: Vec<Option<Variable>> = rows
-                    .iter()
-                    .map(|&r| nodes.get(r).cloned().flatten())
-                    .collect();
-                let mut produced = Self::items(
-                    runner,
-                    Lane::new(&context.rows(&rows), probe),
-                    step,
-                    body,
-                    &body_inputs,
-                    &body_nodes,
-                )
-                .into_iter();
-                effective
-                    .into_iter()
-                    .map(|e| e.and_then(|_| produced.next().unwrap_or_else(|| Ok(Variable::Null))))
-                    .collect()
-            }
-            true => {
-                let mut owners: Vec<(usize, usize)> = Vec::new();
-                let mut items: Vec<Variable> = Vec::new();
-                let mut item_nodes: Vec<Option<Variable>> = Vec::new();
-                let mut shaped: Vec<Result<usize, String>> = Vec::with_capacity(inputs.len());
-                for (row, value) in effective.iter().enumerate() {
-                    match value {
-                        Err(e) => shaped.push(Err(e.clone())),
-                        Ok(value) => match value.as_array() {
-                            None => shaped.push(Err("Expected an array".to_string())),
-                            Some(array) => {
-                                let array = array.borrow();
-                                shaped.push(Ok(array.len()));
-                                for (index, item) in array.iter().enumerate() {
-                                    owners.push((row, index));
-                                    items.push(item.clone());
-                                    item_nodes.push(nodes.get(row).cloned().flatten());
-                                }
-                            }
-                        },
-                    }
-                }
-                let looped = match Self::draws(body) {
-                    true => context.items(&owners),
-                    false => context.clone(),
-                };
-                let mut produced =
-                    Self::items(runner, lane.with(&looped), step, body, &items, &item_nodes)
-                        .into_iter();
-                let mut item_inputs = items.into_iter();
-                shaped
-                    .into_iter()
-                    .map(|shape| {
-                        let count = shape?;
-                        let mut collected = Vec::with_capacity(count);
-                        let mut failure: Option<String> = None;
-                        for _ in 0..count {
-                            let output = produced.next().unwrap_or_else(|| Ok(Variable::Null));
-                            let item = item_inputs.next().unwrap_or(Variable::Null);
-                            match (output, failure.is_some()) {
-                                (_, true) => {}
-                                (Err(e), false) => failure = Some(e),
-                                (Ok(out), false) => {
-                                    collected.push(crate::compiled::exact::Attributes::item(
-                                        transform.pass_through,
-                                        &item,
-                                        out,
-                                    ))
-                                }
-                            }
-                        }
-                        match failure {
-                            Some(e) => Err(e),
-                            None => Ok(Variable::from_array(collected)),
-                        }
-                    })
-                    .collect()
-            }
-        };
-
-        for (row, output) in outputs.iter_mut().enumerate() {
-            let Ok(value) = output else {
-                continue;
-            };
-            *value = crate::compiled::exact::Attributes::finish(
-                transform.output_path.as_deref(),
-                transform.pass_through,
-                &inputs[row],
-                std::mem::take(value),
-            );
-        }
-        outputs
-    }
-
-    pub(in crate::compiled::graph) fn looped<'a>(
-        runner: &mut LaneRunner,
-        lane: Lane<'_>,
-        step: &Step,
-        body: &Body,
-        transform: &Transform,
-        path: &Arc<str>,
-        data: &Data<'a>,
-    ) -> (Data<'a>, Vec<(usize, String)>) {
-        let context = lane.context;
-        let source = transform
-            .input_field
-            .as_ref()
-            .and_then(|(program, _)| program.path())
-            .unwrap_or_default();
-        let lists = data.subtree(source);
-        let mut items: Vec<Variable> = Vec::new();
-        let mut owners: Vec<(usize, usize)> = Vec::new();
-        let draws = Self::draws(body);
-        let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(lists.len());
-        let mut failures = Vec::new();
-        for (row, list) in lists.iter().enumerate() {
-            match list.as_array() {
-                Some(array) => {
-                    let start = items.len();
-                    items.extend(array.borrow().iter().cloned());
-                    if draws {
-                        owners.extend((0..items.len() - start).map(|index| (row, index)));
-                    }
-                    spans.push(Some((start, items.len())));
-                }
-                None => {
-                    failures.push((row, "Expected an array".to_string()));
-                    spans.push(None);
-                }
-            }
-        }
-        let looped = match draws {
-            true => context.items(&owners),
-            false => context.clone(),
-        };
-        let produced = Self::items(runner, lane.with(&looped), step, body, &items, &[]);
-        let mut values = Vec::with_capacity(spans.len());
-        for (row, span) in spans.into_iter().enumerate() {
-            let Some((start, end)) = span else {
-                values.push(Variable::Null);
-                continue;
-            };
-            let mut collected = Vec::with_capacity(end - start);
-            let mut failure = None;
-            for (item, output) in items[start..end].iter().zip(&produced[start..end]) {
-                match output {
-                    Ok(out) => collected.push(crate::compiled::exact::Attributes::item(
-                        transform.pass_through,
-                        item,
-                        out.clone(),
-                    )),
-                    Err(e) => {
-                        failure = Some(e.clone());
-                        break;
-                    }
-                }
-            }
-            match failure {
-                Some(e) => {
-                    failures.push((row, e));
-                    values.push(Variable::Null);
-                }
-                None => values.push(Variable::from_array(collected)),
-            }
-        }
-        let layer = Layer::new(
-            Arc::from([path.clone()]),
-            vec![Leaf::Any(values.into())],
-            None,
-        );
-        let output = match transform.pass_through {
-            true => data.layered(layer),
-            false => Data::record(&data.rows, layer, None),
-        };
-        (output, failures)
-    }
-
     pub(in crate::compiled::graph) fn items(
         runner: &mut LaneRunner,
         lane: Lane<'_>,
         step: &Step,
         body: &Body,
         inputs: &[Variable],
-        nodes: &[Option<Variable>],
     ) -> Vec<Result<Variable, String>> {
         let Lane { context, probe } = lane;
         if inputs.iter().any(Self::foreign) {
@@ -238,36 +26,23 @@ impl CompiledGraph {
                 .filter(|&i| !Self::foreign(&inputs[i]))
                 .collect();
             let kept_inputs: Vec<Variable> = kept.iter().map(|&i| inputs[i].clone()).collect();
-            let kept_nodes: Vec<Option<Variable>> = kept
-                .iter()
-                .map(|&i| nodes.get(i).cloned().flatten())
-                .collect();
             let mut produced = Self::items(
                 runner,
                 Lane::new(&context.rows(&kept), probe),
                 step,
                 body,
                 &kept_inputs,
-                &kept_nodes,
             )
             .into_iter();
             return inputs
                 .iter()
-                .enumerate()
-                .map(|(i, input)| match Self::foreign(input) {
-                    true => Self::walked(
-                        step,
-                        input.clone(),
-                        nodes.get(i).cloned().flatten(),
-                        false,
-                        &context.at(i),
-                        None,
-                    ),
+                .map(|input| match Self::foreign(input) {
+                    true => Err("V2 plan cannot run node: loop item is not an object".to_string()),
                     false => produced.next().unwrap_or(Ok(Variable::Null)),
                 })
                 .collect();
         }
-        match Self::item_data(step, body, inputs, nodes) {
+        match Self::item_data(step, body, inputs) {
             Some(data) => {
                 let (output, failures) = Self::item_run(runner, lane, step, body, &data);
                 let values = output.materialized();
@@ -280,7 +55,7 @@ impl CompiledGraph {
                 }
                 results
             }
-            None => Self::body(runner, lane, body, inputs, nodes),
+            None => Self::body(runner, lane, body, inputs),
         }
     }
 
@@ -291,32 +66,8 @@ impl CompiledGraph {
         }
     }
 
-    pub(in crate::compiled::graph) fn foreign(value: &Variable) -> bool {
+    fn foreign(value: &Variable) -> bool {
         !matches!(value, Variable::Null | Variable::Object(_))
-    }
-
-    pub(in crate::compiled::graph) fn walked(
-        step: &Step,
-        input: Variable,
-        nodes: Option<Variable>,
-        transforms: bool,
-        context: &EvaluationContext,
-        recorder: Option<&NodeRecorder>,
-    ) -> Result<Variable, String> {
-        let row = Row {
-            id: &step.node.id,
-            input,
-            nodes,
-            programs: match recorder {
-                Some(_) => Some(step.programs()),
-                None => Some(step.programs()),
-            },
-            recorder,
-            context: context.clone(),
-        };
-        row.now(&step.node, None, transforms)
-            .map(|response| response.output)
-            .map_err(|error| error.source.to_string())
     }
 
     pub(in crate::compiled::graph) fn item_keys(
@@ -376,20 +127,77 @@ impl CompiledGraph {
         body: &Body,
         data: &Data<'a>,
     ) -> (Data<'a>, Vec<(usize, String)>) {
-        Self::bound(lane, step, data, &[], &[], None, |bound| {
-            Self::layered(runner, body, false, data, bound, None, false)
+        Self::bound(lane, step, data, |bound| {
+            Self::layered(runner, body, data, bound)
         })
     }
 
-    fn item_data<'a>(
-        step: &Step,
+    fn layered<'a>(
+        runner: &mut LaneRunner,
         body: &Body,
-        inputs: &[Variable],
-        nodes: &[Option<Variable>],
-    ) -> Option<Data<'a>> {
-        if inputs.len() < 2 || nodes.iter().any(Option::is_some) {
-            return None;
+        input: &Data<'a>,
+        bound: &Bound,
+    ) -> (Data<'a>, Vec<(usize, String)>) {
+        let rows = input.rows.clone();
+        let mut failures = Vec::new();
+        match body {
+            Body::Expression {
+                program,
+                entries,
+                keys,
+                ..
+            } => {
+                let mut outs = Vec::new();
+                bound.export(runner, program, None, &mut outs, |row, stage, _| {
+                    failures.push((
+                        row,
+                        Failure::expression(
+                            entries
+                                .get(stage)
+                                .map(|(_, v)| v.as_ref())
+                                .unwrap_or_default(),
+                        ),
+                    ))
+                });
+                for (out, (_, source)) in outs.iter_mut().zip(entries.iter()) {
+                    if source.contains('$') {
+                        out.detach();
+                    }
+                }
+                let leaves: Vec<Leaf> = outs
+                    .iter_mut()
+                    .map(|out| Leaf::typed(Array::from_output(out)))
+                    .collect();
+                if let Some(probe) = &bound.probe {
+                    probe.record_results(keys, &leaves);
+                }
+                let layer = Layer::new(keys.clone(), leaves, None);
+                (Data::record(&rows, layer, None), failures)
+            }
+            Body::Table(table) if table.first_hit() => {
+                let (columns, present, unmatched) = table.columns(table.first(runner, bound));
+                let layer = Layer::new(table.paths().clone(), columns, Some(present));
+                (Data::record(&rows, layer, Some(unmatched.into())), failures)
+            }
+            Body::Table(table) if table.collects() => {
+                let collected = table.first_collect(runner, bound);
+                let layer = Layer::new(collected.paths, collected.columns, Some(collected.present));
+                (
+                    Data::record(&rows, layer, Some(collected.unmatched.into())),
+                    failures,
+                )
+            }
+            Body::Table(table) => {
+                let outs = table.evaluate(runner, bound);
+                (
+                    Data::plain(rows, outs.into_iter().map(|o| table.value(o)).collect()),
+                    failures,
+                )
+            }
         }
+    }
+
+    fn item_data<'a>(step: &Step, body: &Body, inputs: &[Variable]) -> Option<Data<'a>> {
         let keys = Self::item_keys(step, body)?;
         let mut leaves = Vec::with_capacity(keys.len());
         let mut present = Vec::with_capacity(keys.len());
@@ -419,14 +227,9 @@ impl CompiledGraph {
         lane: Lane<'_>,
         body: &Body,
         inputs: &[Variable],
-        nodes: &[Option<Variable>],
     ) -> Vec<Result<Variable, String>> {
         let Lane { context, probe } = lane;
-        let scopes: Vec<Scope> = inputs
-            .iter()
-            .enumerate()
-            .map(|(row, i)| Self::scope(i, nodes.get(row).and_then(Option::as_ref)))
-            .collect();
+        let scopes: Vec<Scope> = inputs.iter().map(|i| Scope::new(i.clone())).collect();
         match body {
             Body::Expression {
                 program,
@@ -456,7 +259,7 @@ impl CompiledGraph {
                             }
                             Ok(object)
                         }
-                        Some(Err((stage, _))) => Err(crate::compiled::exact::Failure::expression(
+                        Some(Err((stage, _))) => Err(Failure::expression(
                             entries
                                 .get(stage)
                                 .map(|(_, v)| v.as_ref())

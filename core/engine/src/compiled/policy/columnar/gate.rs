@@ -7,12 +7,6 @@ impl<'s, 'a> Pass<'s, 'a> {
     fn held(&self, path: &str) -> Option<Rc<[bool]>> {
         let rows = self.sheet.rows;
         let object = |value: Option<Variable>| matches!(value, Some(Variable::Object(_)));
-        if self.shared {
-            let held: Vec<bool> = (0..rows)
-                .map(|row| object(self.stores[row].get().and_then(|store| store.dot(path))))
-                .collect();
-            return (!held.iter().all(|&h| h)).then(|| held.into());
-        }
         let inputs = || {
             self.sheet.entries[..self.base]
                 .iter()

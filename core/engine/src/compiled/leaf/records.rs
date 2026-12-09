@@ -144,14 +144,6 @@ impl<'a> Records<'a> {
             .as_deref()
     }
 
-    pub fn plain(&self) -> bool {
-        self.nulled.is_none()
-    }
-
-    pub fn alive(&self, rows: usize) -> bool {
-        (0..rows.min(self.rows)).any(|row| self.valid(row))
-    }
-
     pub fn new(
         rows: usize,
         offsets: Vec<i32>,

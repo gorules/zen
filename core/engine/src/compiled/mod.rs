@@ -9,7 +9,6 @@ pub(crate) mod exact;
 mod graph;
 pub(crate) mod host;
 mod leaf;
-mod lowered;
 mod output;
 pub(crate) mod pinning;
 pub(crate) mod policy;

@@ -1,9 +1,7 @@
-pub(crate) mod census;
 mod run;
 pub(crate) use run::{Parents, PlanOutcome};
 pub(crate) mod refusal;
 pub(crate) mod subgraphs;
-mod typed;
 mod view;
 
 use crate::compiled::content::Content;
@@ -107,14 +105,6 @@ pub(crate) enum TableMode {
 pub(crate) enum Op {
     Lane(Box<LaneOp>),
     Table(TableOp),
-    Typed {
-        op: Box<typed::TypedOp>,
-        units: Vec<Op>,
-    },
-    Deferred {
-        op: Box<typed::Deferred>,
-        units: Vec<Op>,
-    },
     Select {
         a: Ref,
         b: Ref,
@@ -193,11 +183,10 @@ pub(crate) enum JoinMode {
 pub(crate) struct RowsOp {
     pub node: NodeIndex,
     pub view: Node,
-    pub whole: Option<SlotId>,
     pub nodes: Option<Vec<(Arc<str>, Ref)>>,
     pub out: SlotId,
     pub keys: Vec<(Arc<str>, SlotId, M)>,
-    pub reason: Arc<str>,
+    pub refusal: Refusal,
 }
 
 pub(crate) struct RowsCond {
@@ -1151,7 +1140,7 @@ impl<'g> Builder<'g> {
         step: &Step,
         input: &Node,
         visible: &[NodeIndex],
-        reason: Arc<str>,
+        refusal: Refusal,
     ) -> Node {
         let nodes = self.nodes(step, visible);
         let out = self.slot(Shape::Dyn);
@@ -1182,22 +1171,13 @@ impl<'g> Builder<'g> {
             Kind::Host(_) | Kind::Input => self.nested(input),
             _ => input.clone(),
         };
-        let whole = match step.kind {
-            Kind::Node { .. } => self
-                .objects
-                .iter()
-                .find(|(n, _)| n == input)
-                .map(|(_, found)| found.slot),
-            _ => None,
-        };
         self.catalog.ops.push(Op::Rows(Box::new(RowsOp {
             node,
             view: materialized,
-            whole,
             nodes,
             out,
             keys,
-            reason,
+            refusal,
         })));
         let merged = match pass_through && view.leaf.is_none() {
             true => self
@@ -1569,13 +1549,7 @@ impl<'g> Builder<'g> {
             let output = match planned {
                 Ok(output) => output,
                 Err(reason) => {
-                    let hosted = self.rows(
-                        event.node,
-                        step,
-                        &data,
-                        &event.visible,
-                        Arc::from(reason.to_string()),
-                    );
+                    let hosted = self.rows(event.node, step, &data, &event.visible, reason.clone());
                     self.hosted.push(reason);
                     match (&step.kind, data.leaf.is_none()) {
                         (Kind::Output, true) => data.clone(),
@@ -1607,7 +1581,6 @@ impl<'g> Builder<'g> {
                         .ok(),
                 };
                 let mut acc = merged.unwrap_or_else(|| self.join(&views, JoinMode::Ending));
-                self.typed();
                 self.reserved = Self::unreserved(&mut acc);
                 let mut empty = None;
                 for (_, child) in acc.fields.iter_mut() {
@@ -1631,7 +1604,6 @@ impl<'g> Builder<'g> {
                 visible,
                 ..
             } => {
-                self.typed();
                 let step = self.graph.step_at(*node).ok_or(Refusal::MissingSwitch)?;
                 let Kind::Switch { first, conditions } = &step.kind else {
                     return Err(Refusal::NotSwitch);

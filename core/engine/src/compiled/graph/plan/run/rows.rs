@@ -9,9 +9,7 @@ use crate::compiled::host::NodeError;
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::shred::Shredder;
-use crate::compiled::trace::record::Probe;
 use crate::decision_graph::cleaner::VariableCleaner;
-use crate::model::DecisionNodeKind;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -253,17 +251,25 @@ impl<'a> Run<'_, 'a> {
         let Some(step) = graph.step_at(op.node) else {
             return;
         };
-        let whole = op.whole.filter(|_| self.store.rows == 1).map(|slot| Node {
-            leaf: Some(Ref {
-                slot,
-                present: M::All,
-            }),
-            obj: None,
-            fields: Vec::new(),
-        });
+        let runnable = match step.kind {
+            Kind::Input | Kind::Output => true,
+            Kind::Host(_) => CompiledGraph::external(step),
+            _ => false,
+        };
+        if !runnable {
+            let message: Rc<str> = Rc::from(format!("V2 plan cannot run node: {:?}", op.refusal));
+            let at: Vec<usize> = match positions {
+                Some(positions) => positions.to_vec(),
+                None => (0..self.store.rows).collect(),
+            };
+            for &row in &at {
+                self.store.errors.fail(row, &step.node, message.clone());
+            }
+            self.emitted(op, vec![Variable::Null; at.len()], positions);
+            return;
+        }
         let data = match step.kind {
-            Kind::Node { .. } if whole.is_some() => None,
-            Kind::Node { .. } | Kind::Output => self.columnar(seg, &op.view, positions),
+            Kind::Output => self.columnar(seg, &op.view, positions),
             _ => None,
         };
         if let (Kind::Output, Some(data)) = (&step.kind, &data) {
@@ -280,7 +286,7 @@ impl<'a> Run<'_, 'a> {
         }
         let (at, inputs, nodes) = self.inputs(
             seg,
-            data.is_none().then_some(whole.as_ref().unwrap_or(&op.view)),
+            data.is_none().then_some(&op.view),
             &op.nodes,
             positions,
         );
@@ -292,42 +298,25 @@ impl<'a> Run<'_, 'a> {
                     .extensions
                     .scoped(self.host.extensions.context.rows(&at));
                 let mut walked = None;
-                let results = match &step.node.kind {
-                    _ if self.trace.is_some() => {
+                let results = match self.trace.is_some() {
+                    true => {
                         let (results, facts) = Box::pin(CompiledGraph::hosted_traced(
-                            step,
-                            &inputs,
-                            &nodes,
-                            &scoped,
-                            self.store.rows > 1,
-                            true,
+                            step, &inputs, &nodes, &scoped, true,
                         ))
                         .await;
                         walked = Some(facts);
                         results
                     }
-                    DecisionNodeKind::CustomNode { content } => {
-                        Box::pin(CompiledGraph::custom(step, content, inputs, nodes, &scoped)).await
-                    }
-                    _ => {
-                        Box::pin(CompiledGraph::hosted(
-                            step,
-                            &inputs,
-                            &nodes,
-                            &scoped,
-                            self.store.rows > 1,
-                        ))
-                        .await
-                    }
+                    false => Box::pin(CompiledGraph::hosted(step, &inputs, &nodes, &scoped)).await,
                 };
                 let values = self.settle(results, &at);
                 if let Some(walked) = walked {
                     let output = Data::plain((0..values.len()).collect(), values.clone().into());
-                    self.hosted_rows(op.node, &at, &output, None, walked);
+                    self.hosted_rows(op.node, &at, &output, walked);
                 }
                 values
             }
-            Kind::Input | Kind::Output => {
+            _ => {
                 Census::mark("bounded");
                 let (values, failures) = graph
                     .bounded(
@@ -343,48 +332,11 @@ impl<'a> Run<'_, 'a> {
                 }
                 values
             }
-            _ => {
-                let data =
-                    data.unwrap_or_else(|| Data::plain((0..inputs.len()).collect(), inputs.into()));
-                let traced = self.trace.is_some();
-                let mut walked = Vec::new();
-                let probe = traced.then(|| Probe::new(CompiledGraph::wants_fields(step)));
-                let context = self.host.extensions.context.rows(&at);
-                let (output, failures) = graph.rowwise(
-                    &mut self.runner,
-                    crate::compiled::graph::state::Lane::new(&context, probe.as_ref()),
-                    step,
-                    data,
-                    &nodes,
-                    traced.then_some(&mut walked),
-                );
-                if let Some(probe) = probe {
-                    self.hosted_rows(op.node, &at, &output, Some(probe.finish()), walked);
-                }
-                for (i, message) in failures {
-                    self.store.errors.fail(at[i], &step.node, Rc::from(message));
-                }
-                if !op.keys.is_empty() {
-                    for (path, slot, present) in &op.keys {
-                        let (leaf, bits) = match present {
-                            M::All => (output.column_at(path), None),
-                            _ => {
-                                let (leaf, bits) = output.present(path);
-                                (leaf, Some(bits))
-                            }
-                        };
-                        let leaf = self.store.place(leaf, positions);
-                        self.store.slots[*slot as usize] = Some(leaf);
-                        if let Some(bits) = bits {
-                            let bits = self.store.spread(&bits.into(), positions);
-                            self.store.produce(*present, bits);
-                        }
-                    }
-                    return;
-                }
-                output.materialized().to_vec()
-            }
         };
+        self.emitted(op, values, positions);
+    }
+
+    fn emitted(&mut self, op: &RowsOp, values: Vec<Variable>, positions: Option<&Rc<[usize]>>) {
         if !op.keys.is_empty() {
             for (path, slot, present) in &op.keys {
                 let mut bits = vec![0u64; values.len().div_ceil(64)];
@@ -416,7 +368,7 @@ impl<'a> Run<'_, 'a> {
         let kind = self.graph.step_at(op.node).map_or("?", |step| step.label());
         let rows = positions.map_or(self.store.rows, |p| p.len());
         Census::record(
-            format!("{kind} | {} | {}", op.reason, Census::path()),
+            format!("{kind} | {} | {}", op.refusal, Census::path()),
             rows,
             Census::elapsed(),
         );

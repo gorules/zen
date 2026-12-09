@@ -870,12 +870,6 @@ impl Date {
             && !Self::from_text(text, Tz::Etc__GMTMinus14).is_valid()
     }
 
-    pub(crate) fn fixed(text: &str) -> Option<Date> {
-        let utc = Self::from_text(text, Tz::UTC);
-        let east = Self::from_text(text, Tz::Etc__GMTMinus14);
-        (utc.is_valid() && utc == east).then_some(utc)
-    }
-
     pub(crate) fn matches(&self, other: &Variable, context: &EvaluationContext) -> bool {
         self.0.is_some() && Self::coerce(other, context).is_some_and(|other| other == *self)
     }

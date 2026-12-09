@@ -1,7 +1,7 @@
 use super::{Bind, Failed, Leaves, Pass, Sheet, Units};
 use crate::compiled::bound::Outs;
 use crate::compiled::core::list::Kin;
-use crate::compiled::leaf::{Array, ColumnBuilder, Dict, Leaf, Literal};
+use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal};
 use crate::compiled::policy::blocks::MatchSelection;
 use crate::compiled::policy::schedule::{Demand, Event};
 use crate::compiled::policy::site::Pick;
@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::Fault;
+use zen_expression::vm::VMError;
 use zen_expression::lane::{Binding, Column, Columns, Dictionary, Kind, LaneProgram, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
@@ -68,6 +69,7 @@ struct Spread<'a> {
     offsets: Vec<i32>,
     len: usize,
     fields: Vec<(Arc<str>, Leaf<'a>)>,
+    items: Option<Vec<u64>>,
 }
 
 pub(super) enum Member {
@@ -75,7 +77,8 @@ pub(super) enum Member {
     Nested(usize, Arc<str>),
     Root(usize),
     Under(Rc<[(usize, Arc<str>)]>),
-    List,
+    Owned(Option<usize>, Arc<str>, Box<Member>),
+    List(usize),
     Closure,
     Absent,
     Unsupported,
@@ -152,27 +155,42 @@ impl<'s, 'a> Pass<'s, 'a> {
             return Member::Closure;
         };
         let entity = &self.sheet.entities[at];
-        let owned = |field: &str| {
+        let owner = |field: &str| {
             entity
                 .owner
                 .as_deref()
-                .is_some_and(|owner| DotPath::within(field, owner))
+                .filter(|owner| DotPath::within(field, owner))
         };
         match DotPath::tail(key, &entity.name) {
-            Some(field) if owned(field) => {
-                let rooted = entity.owner.as_deref().and_then(|owner| {
-                    let shadowed = entity
-                        .fields
-                        .iter()
-                        .any(|f| DotPath::within(&f.name, owner) || DotPath::under(owner, &f.name));
-                    let rest =
-                        DotPath::tail(field, owner).filter(|rest| !rest.is_empty() && !shadowed)?;
-                    let (parent, _) = entity.path.rsplit_once('.')?;
-                    Some(format!("{parent}.{rest}"))
-                });
-                match rooted {
-                    Some(rooted) => self.rooted(&rooted, rows),
-                    None => Member::Unsupported,
+            Some(field) if let Some(owner) = owner(field) => {
+                let rooted = DotPath::tail(field, owner)
+                    .zip(entity.path.rsplit_once('.'))
+                    .map(|(rest, (parent, _))| {
+                        (rest, self.rooted(&format!("{parent}.{rest}"), rows))
+                    });
+                let mut shadows = entity
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| DotPath::overlaps(&f.name, owner));
+                let plain = |rooted: &Member| {
+                    entity.items.is_none() || !matches!(rooted, Member::Root(_) | Member::Under(_))
+                };
+                match (rooted, shadows.next(), shadows.next()) {
+                    (Some((_, rooted)), None, _) if plain(&rooted) => rooted,
+                    (
+                        Some((
+                            rest,
+                            rooted @ (Member::Root(_) | Member::Under(_) | Member::Absent),
+                        )),
+                        shadow,
+                        None,
+                    ) if shadow.is_none_or(|(_, f)| *f.name == *owner) => Member::Owned(
+                        shadow.map(|(field, _)| field),
+                        Arc::from(rest),
+                        Box::new(rooted),
+                    ),
+                    _ => Member::Unsupported,
                 }
             }
             Some(field) if entity.overlaps(field) => {
@@ -191,19 +209,23 @@ impl<'s, 'a> Pass<'s, 'a> {
             }
             Some(field) => entity.field(field).map_or(Member::Absent, Member::Field),
             None if key == entity.name.as_ref() || key.starts_with('$') => Member::Unsupported,
-            None if key == entity.path.as_ref() => Member::List,
+            None if key == entity.path.as_ref() => Member::List(at),
             None => self.rooted(key, rows),
         }
     }
 
     fn rooted(&self, key: &str, rows: &[usize]) -> Member {
-        if self
+        let mut related = self
             .sheet
             .entities
             .iter()
-            .any(|e| e.active && Sheet::related(key, &e.path).is_some())
-        {
-            return Member::Unsupported;
+            .enumerate()
+            .filter(|(_, e)| e.active && Sheet::related(key, &e.path).is_some());
+        if let Some((list, entity)) = related.next() {
+            return match *entity.path == *key && related.next().is_none() {
+                true => Member::List(list),
+                false => Member::Unsupported,
+            };
         }
         match self.sheet.bind(key, rows, false) {
             Bind::Column(entry) => Member::Root(entry),
@@ -228,6 +250,18 @@ impl<'s, 'a> Pass<'s, 'a> {
             })
         };
         self.sheet.under(key, rows, raw)
+    }
+
+    fn owned(&self, member: &Member, parents: &Rc<[usize]>) -> Leaf<'a> {
+        match member {
+            Member::Root(entry) => self
+                .broadcast(*entry, parents)
+                .unwrap_or_else(|| self.sheet.entries[*entry].leaf.pick(parents)),
+            Member::Under(chain) => {
+                Leaf::Any(parents.iter().map(|&row| self.under(chain, row)).collect())
+            }
+            _ => Leaf::nulls(parents.len()),
+        }
     }
 
     pub(super) fn under(&self, chain: &[(usize, Arc<str>)], row: usize) -> Variable {
@@ -263,8 +297,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn native(plan: &PolicyPlan, block: usize) -> Option<&Native> {
-        let plan = plan.flat(block);
-        plan.native().or(plan.member.as_ref())
+        plan.flat(block).native()
     }
 
     pub(super) fn block(
@@ -315,12 +348,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         let Some((programs, keys)) = Self::block(self.plan, block) else {
             return false;
         };
-        let iterated =
-            self.plan.flat(block).member.is_some() || self.plan.flat(block).table.is_some();
-        if !iterated || !keys.iter().all(|key| self.fielded(at, key)) {
+        if !keys.iter().all(|key| self.fielded(at, key)) {
             return false;
         }
-        let fits = |program: &LaneProgram, rows: &[usize]| self.fits(at, program, rows, &keys);
+        let fits = |program: &LaneProgram, rows: &[usize]| self.fits(at, program, rows);
         match (event, Self::native(self.plan, block)) {
             (
                 Some(Event::Select(_)),
@@ -350,17 +381,49 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    fn fits(&self, at: usize, program: &LaneProgram, rows: &[usize], keys: &[&Arc<str>]) -> bool {
-        let entity = &self.sheet.entities[at];
+    fn fits(&self, at: usize, program: &LaneProgram, rows: &[usize]) -> bool {
         let p = program.program();
         !(p.writes_env || p.chain || p.opaque() || p.rows)
             && p.site_keys
                 .iter()
-                .all(|k| match self.site(at, k.as_deref(), rows) {
-                    Member::Unsupported => false,
-                    Member::List => Self::siblings(program, &entity.path, &entity.name, keys),
-                    _ => true,
-                })
+                .all(|k| !matches!(self.site(at, k.as_deref(), rows), Member::Unsupported))
+    }
+
+    fn sequential(&self, at: usize, block: usize) -> bool {
+        let entity = &self.sheet.entities[at];
+        Self::block(self.plan, block).is_some_and(|(programs, keys)| {
+            programs.any(|program| {
+                program
+                    .program()
+                    .site_keys
+                    .iter()
+                    .flatten()
+                    .any(|key| **key == *entity.path)
+                    && !Self::siblings(program, &entity.path, &entity.name, &keys)
+            })
+        })
+    }
+
+    fn waves(
+        &self,
+        at: usize,
+        kids: &[usize],
+        parents: &[usize],
+    ) -> Vec<(Rc<[usize]>, Rc<[usize]>)> {
+        let frame = &self.sheet.entities[at].frame;
+        let mut waves: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+        for (&kid, &row) in kids.iter().zip(parents) {
+            let position = kid - frame.range(row).map_or(kid, |(start, _)| start);
+            if waves.len() <= position {
+                waves.resize_with(position + 1, Default::default);
+            }
+            waves[position].0.push(kid);
+            waves[position].1.push(row);
+        }
+        waves
+            .into_iter()
+            .map(|(kids, parents)| (kids.into(), parents.into()))
+            .collect()
     }
 
     fn arm_rows(
@@ -451,6 +514,10 @@ impl<'s, 'a> Pass<'s, 'a> {
             offsets,
             len: index.len(),
             fields,
+            items: entity
+                .items
+                .as_ref()
+                .map(|items| Bits::gather(items, &index)),
         }
     }
 
@@ -492,7 +559,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     self.site(at, key.as_deref(), parents),
                     Member::Root(_)
                         | Member::Under(_)
-                        | Member::List
+                        | Member::List(_)
                         | Member::Absent
                         | Member::Closure
                 )
@@ -617,17 +684,31 @@ impl<'s, 'a> Pass<'s, 'a> {
                             .collect(),
                     )
                 }
-                Member::Root(entry) => self
-                    .broadcast(entry, parents)
-                    .unwrap_or_else(|| self.sheet.entries[entry].leaf.pick(parents)),
-                Member::Under(chain) => {
-                    Leaf::Any(parents.iter().map(|&row| self.under(&chain, row)).collect())
+                member @ (Member::Root(_) | Member::Under(_)) => self.owned(&member, parents),
+                Member::Owned(shadow, rest, owner) => {
+                    let theirs = self.owned(&owner, parents);
+                    let entity = &self.sheet.entities[at];
+                    let own = shadow.map(|field| (field, entity.view(field)));
+                    Leaf::Any(
+                        kids.iter()
+                            .enumerate()
+                            .map(|(i, &kid)| match &own {
+                                _ if entity.void(kid) => Variable::Null,
+                                Some((field, view)) if entity.holds(*field, kid) => {
+                                    view.get(kid).dot(&rest).unwrap_or(Variable::Null)
+                                }
+                                _ => theirs.get(i),
+                            })
+                            .collect(),
+                    )
                 }
-                Member::List if self.sheet.entities[at].flat() && !self.escaping(at, program) => {
-                    spreads.push((views.len(), self.siblings_of(at, program, parents)));
+                Member::List(list)
+                    if self.sheet.entities[list].flat() && !self.escaping(list, program) =>
+                {
+                    spreads.push((views.len(), self.siblings_of(list, program, parents)));
                     Leaf::nulls(0)
                 }
-                Member::List => self.composed(at, parents),
+                Member::List(list) => self.composed(list, parents),
                 Member::Closure => return Binding::Row,
                 Member::Absent => return Binding::Absent,
                 Member::Unsupported => {
@@ -651,11 +732,12 @@ impl<'s, 'a> Pass<'s, 'a> {
         let items: smallvec::SmallVec<[Column; 1]> = spreads
             .iter()
             .zip(&parts)
-            .map(|((_, spread), fields)| {
-                Column::new(Values::Struct {
+            .map(|((_, spread), fields)| Column {
+                values: Values::Struct {
                     fields,
                     len: spread.len,
-                })
+                },
+                validity: spread.items.as_deref().map(|bits| (bits, 0)),
             })
             .collect();
         let mut columns = Columns {
@@ -714,19 +796,32 @@ impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn member_diagnosed(
         &mut self,
         at: usize,
-        mut pending: Vec<(usize, usize)>,
+        mut pending: Vec<(usize, usize, Fault)>,
         kids: &Rc<[usize]>,
         parents: &Rc<[usize]>,
     ) {
-        pending.sort_unstable();
+        pending.sort_by_key(|&(block, local, _)| (block, local));
         let plan = self.plan;
         let total = self.sheet.entities[at].frame.children;
         for group in pending.chunk_by(|a, b| a.0 == b.0) {
             let block = group[0].0;
             if let Some(Native::Match { conditions, .. }) = Self::native(plan, block) {
-                let open: Vec<usize> = group.iter().map(|&(_, local)| local).collect();
+                let mut open: Vec<usize> = group.iter().map(|&(_, local, _)| local).collect();
+                let valued = group
+                    .iter()
+                    .map(|(_, local, fault)| (*local, fault.clone()))
+                    .collect();
                 let mut scratch: Vec<Option<usize>> = vec![None; total];
-                self.member_select(at, block, conditions, kids, parents, open, &mut scratch);
+                self.member_chose(
+                    at,
+                    block,
+                    conditions,
+                    kids,
+                    parents,
+                    &mut open,
+                    &mut scratch,
+                    valued,
+                );
             }
         }
     }
@@ -735,38 +830,26 @@ impl<'s, 'a> Pass<'s, 'a> {
         &mut self,
         blocks: &[usize],
         parents: &[usize],
-    ) -> Vec<(usize, usize)> {
-        self.held.clear();
+    ) -> Vec<(usize, usize, Fault)> {
         let mut pending = Vec::new();
         let mut faults = std::mem::take(&mut self.faults);
-        if let Some(stages) = self.stages(blocks).filter(|_| !faults.is_empty()) {
-            faults.sort_by_key(|&(at, stage, _)| match stages.get(stage) {
-                Some(&super::Stage::Condition(_, condition)) => (stage - condition, at, condition),
-                _ => (stage, at, 0),
+        if let Some(stages) = (!faults.is_empty()).then(|| self.stages(blocks)).flatten() {
+            faults.retain(|(_, _, fault)| {
+                !matches!(fault, Fault::Vm(VMError::NumberConversionError))
             });
-            let mut seen: SmallVec<[usize; 4]> = SmallVec::new();
             for (at, stage, fault) in faults {
                 let Some(&row) = parents.get(at) else {
                     continue;
                 };
-                if seen.contains(&row) {
-                    continue;
-                }
-                seen.push(row);
-                let alone = Self::alone(&stages, stage);
                 match stages.get(stage) {
-                    Some(&super::Stage::Expression(block)) if !self.trusts(block) && alone => {
-                        self.postpone(block, None, row, fault)
-                    }
-                    Some(&super::Stage::Condition(block, at)) if !self.trusts(block) && alone => {
-                        self.postpone(block, Some(at), row, fault)
-                    }
-                    Some(stage) if !self.trusts(stage.block()) => {}
                     Some(&super::Stage::Expression(block)) => self.expressed(block, row, fault),
                     Some(&super::Stage::Condition(block, at)) => {
                         self.asserted(block, at, row, fault)
                     }
-                    Some(&super::Stage::Match(block)) => pending.push((block, at)),
+                    Some(&super::Stage::Match(block)) => pending.push((block, at, fault)),
+                    Some(super::Stage::Table(block, expression)) => {
+                        self.blame(*block, row, expression.clone(), fault)
+                    }
                     None => {}
                 }
             }
@@ -778,20 +861,11 @@ impl<'s, 'a> Pass<'s, 'a> {
         &mut self,
         block: usize,
         parents: &[usize],
-        mut faults: Vec<(usize, usize, Fault)>,
+        faults: Vec<(usize, usize, Fault)>,
         raise: fn(&mut Self, usize, usize, usize, Fault),
     ) {
-        if !self.ordered || faults.is_empty() {
-            return;
-        }
-        faults.sort_by_key(|&(at, part, _)| (at, part));
-        let mut seen: SmallVec<[usize; 4]> = SmallVec::new();
         for (at, part, fault) in faults {
-            let Some(&row) = parents.get(at) else {
-                continue;
-            };
-            if !seen.contains(&row) {
-                seen.push(row);
+            if let Some(&row) = parents.get(at) {
                 raise(self, block, part, row, fault);
             }
         }
@@ -801,13 +875,11 @@ impl<'s, 'a> Pass<'s, 'a> {
         if !failed.contains(&true) {
             return;
         }
-        Pass::dropped("member lane failed", failed.iter().filter(|&&f| f).count());
         for (&row, &f) in parents.iter().zip(failed) {
-            if f && !self.held.contains(&row) {
-                self.fall(row, "member lane failed");
+            if f {
+                self.faulted(row, "member lane failed");
             }
         }
-        self.held.clear();
     }
 
     pub(super) fn member_write(
@@ -818,14 +890,47 @@ impl<'s, 'a> Pass<'s, 'a> {
         kids: &Rc<[usize]>,
     ) {
         if let Some(Some(field)) = self.field_of(at, key) {
-            self.sheet.entities[at].write(field, leaf, kids);
-            self.sheet.relink(at);
+            self.sheet.entities[at].write(field.clone(), Self::settled(leaf), kids);
+            self.sheet.relink(at, &field);
         }
     }
 
+    pub(super) fn settled(leaf: Leaf<'a>) -> Leaf<'a> {
+        let typed = match leaf.column().values {
+            Values::Any(values) => crate::compiled::shred::Shred::scalars(values),
+            _ => None,
+        };
+        typed.map_or(leaf, Leaf::typed)
+    }
+
     pub(super) fn member(&mut self, at: usize, block: usize, event: Event, positions: &[usize]) {
-        let plan = self.plan;
         let (kids, parents) = self.kids(at, positions);
+        if !self.sequential(at, block) {
+            return self.member_on(at, block, event, kids, parents);
+        }
+        if let Event::Commit(_) = event {
+            for (kids, parents) in self.waves(at, &kids, &parents) {
+                self.member_on(
+                    at,
+                    block,
+                    Event::Select(block),
+                    kids.clone(),
+                    parents.clone(),
+                );
+                self.member_on(at, block, event, kids, parents);
+            }
+        }
+    }
+
+    fn member_on(
+        &mut self,
+        at: usize,
+        block: usize,
+        event: Event,
+        kids: Rc<[usize]>,
+        parents: Rc<[usize]>,
+    ) {
+        let plan = self.plan;
         if let (None, Some(table)) = (Self::native(plan, block), &plan.flat(block).table) {
             let units = Units {
                 member: Some(at),
@@ -876,7 +981,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             ) if !self.split(at, pick, conditions, &parents) => {
                 let total = self.sheet.entities[at].frame.children;
                 let (leaf, failed) = self.member_run(at, pick, &kids, &parents);
-                if self.ordered && failed.contains(&true) {
+                if failed.contains(&true) {
                     let faulted: Vec<usize> = (0..kids.len()).filter(|&i| failed[i]).collect();
                     let mut scratch: Vec<Option<usize>> = vec![None; total];
                     self.member_select(
@@ -1049,6 +1154,21 @@ impl<'s, 'a> Pass<'s, 'a> {
         mut open: Vec<usize>,
         chosen: &mut [Option<usize>],
     ) {
+        self.member_chose(at, block, conditions, kids, parents, &mut open, chosen, Vec::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn member_chose(
+        &mut self,
+        at: usize,
+        block: usize,
+        conditions: &[Option<LaneProgram>],
+        kids: &Rc<[usize]>,
+        parents: &Rc<[usize]>,
+        open: &mut Vec<usize>,
+        chosen: &mut [Option<usize>],
+        valued: Vec<(usize, Fault)>,
+    ) {
         let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
         let mut failing: Failed = smallvec::smallvec![false; kids.len()];
         for (arm, condition) in conditions.iter().enumerate() {
@@ -1068,7 +1188,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 faults.extend(raised.into_iter().map(|(i, _, f)| (open[i], arm, f)));
                 failed
                     .iter()
-                    .zip(&open)
+                    .zip(open.iter())
                     .for_each(|(&f, &local)| failing[local] |= f);
             }
             let mut next = Vec::with_capacity(open.len());
@@ -1078,9 +1198,14 @@ impl<'s, 'a> Pass<'s, 'a> {
                     false => next.push(local),
                 }
             }
-            open = next;
+            *open = next;
         }
         self.members_raised(block, parents, faults, Self::matched);
+        for (local, fault) in valued {
+            if let (Some(arm), Some(&row)) = (chosen[kids[local]], parents.get(local)) {
+                self.evaluated(block, arm, row, fault);
+            }
+        }
         self.member_fail(parents, &failing);
     }
 
@@ -1178,21 +1303,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         match units.member {
             None => self.run(program, &units.units),
             Some(at) => self.member_run(at, program, &units.units, &units.owners),
-        }
-    }
-
-    pub(super) fn evaluate(&mut self, units: &Units, program: &LaneProgram) -> Leaf<'a> {
-        match units.member {
-            None => {
-                let (leaf, failed) = self.run(program, &units.units);
-                self.fail(&units.units, &failed);
-                leaf
-            }
-            Some(at) => {
-                let (leaf, failed) = self.member_run(at, program, &units.units, &units.owners);
-                self.member_fail(&units.owners, &failed);
-                leaf
-            }
         }
     }
 }

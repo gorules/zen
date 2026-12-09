@@ -1685,29 +1685,6 @@ impl<'a> Data<'a> {
             })
     }
 
-    pub fn counts(&self, path: &str) -> Option<Vec<Option<u32>>> {
-        let Shape::Patched { leaves, .. } = &self.shape else {
-            return None;
-        };
-        let Read::Leaf(index) = Self::read(leaves, path) else {
-            return None;
-        };
-        let leaf = &leaves[index].1;
-        Some(
-            (0..self.len())
-                .map(|row| match leaf.listed(row) {
-                    Some((records, at)) => {
-                        records.range(at).map(|(start, end)| (end - start) as u32)
-                    }
-                    None => leaf
-                        .get(row)
-                        .as_array()
-                        .map(|items| items.borrow().len() as u32),
-                })
-                .collect(),
-        )
-    }
-
     pub fn lists(&self, row: usize, id: usize, at: usize) -> Option<SmallVec<[&str; 2]>> {
         let Shape::Patched {
             base: None,

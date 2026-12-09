@@ -1,11 +1,12 @@
 use crate::compiled::census::Census;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::view::M;
+use crate::compiled::graph::plan::view::{SlotId, M};
 use crate::compiled::graph::plan::{JoinMode, Layout, Op, Program, SegEnd, SegPlan};
 use crate::compiled::graph::CompiledGraph;
 use crate::compiled::graph::Host;
 use crate::compiled::host::graph::walker::GraphWalker;
 use crate::compiled::leaf::{Bits, Leaf};
+use petgraph::prelude::NodeIndex;
 use std::rc::Rc;
 use std::sync::Arc;
 use store::{Branch, Group, Mark, Pending, Shredded, Store};
@@ -45,6 +46,47 @@ struct Run<'r, 'a> {
 impl<'a> Run<'_, 'a> {
     fn alive(&self, positions: Option<Rc<[usize]>>, seen: &mut usize) -> Option<Rc<[usize]>> {
         self.store.errors.alive(positions, seen)
+    }
+
+    #[cold]
+    fn fail(&mut self, node: NodeIndex, message: &Arc<str>, positions: Option<&Rc<[usize]>>) {
+        let Some(step) = self.graph.step_at(node) else {
+            return;
+        };
+        let message: Rc<str> = Rc::from(message.as_ref());
+        let at: Vec<usize> = match positions {
+            Some(positions) => positions.to_vec(),
+            None => (0..self.store.rows).collect(),
+        };
+        for row in at {
+            if self.store.errors.ok(row) {
+                self.store.errors.fail(row, &step.node, message.clone());
+            }
+        }
+    }
+
+    #[cold]
+    fn assembled(
+        &mut self,
+        keys: &[Arc<str>],
+        from: &[SlotId],
+        out: SlotId,
+        positions: Option<&Rc<[usize]>>,
+    ) {
+        let leaves: Vec<Leaf<'a>> = from.iter().map(|slot| self.store.leaf(*slot)).collect();
+        let mut values = vec![Variable::Null; self.store.rows];
+        let at: Box<dyn Iterator<Item = usize>> = match positions {
+            Some(positions) => Box::new(positions.iter().copied()),
+            None => Box::new(0..self.store.rows),
+        };
+        for row in at {
+            let object = Variable::empty_object();
+            for (key, leaf) in keys.iter().zip(&leaves) {
+                object.dot_insert_owned(key, leaf.get(row));
+            }
+            values[row] = object;
+        }
+        self.store.slots[out as usize] = Some(Leaf::Any(values.into()));
     }
 
     async fn walk(&mut self, root: Arc<SegPlan>) {
@@ -126,7 +168,14 @@ impl<'a> Run<'_, 'a> {
                         self.counted(op, positions);
                     }
                 }
-                Op::Loop { node, list, out } => self.looped(seg, *node, *list, *out, positions),
+                Op::Loop {
+                    node,
+                    list,
+                    out,
+                    nodes,
+                } => self.looped(seg, *node, *list, *out, nodes, positions),
+                Op::Fail { node, message } => self.fail(*node, message, positions),
+                Op::Assemble { keys, from, out } => self.assembled(keys, from, *out, positions),
                 Op::Child(op) => {
                     Census::begin();
                     Box::pin(self.child(seg, op, positions)).await;

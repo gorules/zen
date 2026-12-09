@@ -298,6 +298,22 @@ fn function_nodes_see_the_pinned_clock_and_stream() {
 }
 
 #[test]
+fn function_node_expressions_use_the_pinned_context() {
+    let d = graph(json!({
+        "id": "calc", "name": "calc", "type": "functionNode",
+        "content": {"source": "import zen from 'zen';\nexport const handler = async (input) => ({ t: zen.evaluateExpression('d().timestamp()', {}), today: zen.evaluateExpression('d().isToday()', {}), zone: zen.evaluateExpression('d().offsetName()', {}), r: zen.evaluateExpression('rand(1000000)', {}), x: zen.evaluateExpression('x + 1', input), big: zen.evaluateUnaryExpression('> 10', { $: input.x }) })"}
+    }));
+    let (a, _) = evaluated(&d, 11, options(TraceFormat::Off, NOW, 5));
+    assert_eq!(a["t"], json!(1_793_784_600_125i64));
+    assert_eq!(a["today"], json!(true));
+    assert_eq!(a["zone"], json!("Europe/Berlin"));
+    assert_eq!(a["x"], json!(12));
+    assert_eq!(a["big"], json!(true));
+    let (b, _) = evaluated(&d, 11, options(TraceFormat::Off, NOW, 5));
+    assert_eq!(a, b);
+}
+
+#[test]
 fn batch_rows_replay_alone() {
     let d = expressions();
     let inputs: Vec<Variable> = (0..6).map(input).collect();

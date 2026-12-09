@@ -14,6 +14,9 @@ use rquickjs::{CatchResultExt, Ctx, Function, Object};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Instant;
+use zen_expression::context::EvaluationContext;
+use zen_expression::lane::{LaneProgram, LaneRunner};
+use zen_expression::{ExpressionKind, IsolateError, Scope, Variable};
 
 use crate::compiled::host::function::http_handler::DynamicHttpHandler;
 
@@ -113,6 +116,8 @@ impl RuntimeListener for ZenListener {
                 return Ok(());
             };
 
+            let _ = ctx.store_userdata(Pinned { slot: slot.clone() });
+
             ctx.globals()
                 .set(
                     "__evaluate",
@@ -170,14 +175,62 @@ impl RuntimeListener for ZenListener {
     }
 }
 
+thread_local! {
+    static RUNNER: std::cell::RefCell<LaneRunner> = std::cell::RefCell::new(LaneRunner::new());
+}
+
+fn laned(
+    source: &str,
+    kind: ExpressionKind,
+    context: Variable,
+    evaluation: &EvaluationContext,
+) -> Result<Variable, IsolateError> {
+    let program = LaneProgram::compile(source, kind)?;
+    let scope = Scope::new(context);
+    RUNNER.with_borrow_mut(|runner| runner.evaluate_one(&program, evaluation, &scope))
+}
+
+fn unary(
+    source: &str,
+    context: Variable,
+    evaluation: &EvaluationContext,
+) -> Result<bool, IsolateError> {
+    let referenced = context
+        .as_object()
+        .is_some_and(|object| object.borrow().contains_key(&Variable::dollar_key()));
+    if !referenced {
+        return Err(IsolateError::MissingContextReference);
+    }
+    laned(source, ExpressionKind::Unary, context, evaluation)?
+        .as_bool()
+        .ok_or(IsolateError::ValueCastError)
+}
+
+#[derive(rquickjs::JsLifetime)]
+struct Pinned {
+    slot: crate::compiled::pinning::JsSlot,
+}
+
+fn pinned(ctx: &Ctx<'_>) -> EvaluationContext {
+    ctx.userdata::<Pinned>()
+        .and_then(|pinned| pinned.slot.current())
+        .unwrap_or_default()
+}
+
 fn evaluate_expression<'js>(
     ctx: Ctx<'js>,
     expression: String,
     context: JsValue,
 ) -> rquickjs::Result<JsValue> {
-    let s = zen_expression::evaluate_expression(expression.as_str(), context.0).or_throw(&ctx)?;
-
-    Ok(JsValue(s))
+    let evaluation = pinned(&ctx);
+    laned(
+        &expression,
+        ExpressionKind::Standard,
+        context.0,
+        &evaluation,
+    )
+    .map(JsValue)
+    .or_throw(&ctx)
 }
 
 fn evaluate_unary_expression<'js>(
@@ -185,10 +238,8 @@ fn evaluate_unary_expression<'js>(
     expression: String,
     context: JsValue,
 ) -> rquickjs::Result<bool> {
-    let s =
-        zen_expression::evaluate_unary_expression(expression.as_str(), context.0).or_throw(&ctx)?;
-
-    Ok(s)
+    let evaluation = pinned(&ctx);
+    unary(&expression, context.0, &evaluation).or_throw(&ctx)
 }
 
 fn evaluate<'js>(

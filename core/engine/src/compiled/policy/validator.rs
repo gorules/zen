@@ -221,10 +221,6 @@ impl InputSchema {
         steps > 0
     }
 
-    pub(crate) fn has_dated(&self, entity: &str) -> bool {
-        self.dated.contains(entity)
-    }
-
     pub(crate) fn has_dates(&self) -> bool {
         !self.dated.is_empty()
             || self

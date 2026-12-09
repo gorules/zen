@@ -8,7 +8,6 @@ use std::sync::Arc;
 use zen_expression::Variable;
 
 pub(crate) type Results = (Arc<[Arc<str>]>, Vec<Leaf<'static>>);
-pub(crate) type Objects = (Arc<[Arc<str>]>, Rc<[Variable]>);
 pub(crate) type RuleHits = Vec<SmallVec<[u32; 4]>>;
 
 pub(crate) struct FieldColumn {
@@ -23,8 +22,8 @@ pub(crate) struct KernelFacts {
     hits: Option<RuleHits>,
     results: Option<Results>,
     rows: Option<Vec<Fact>>,
-    objects: Option<Objects>,
     fields: Option<Vec<FieldColumn>>,
+    spans: Option<Vec<(usize, u32, u32)>>,
     calls: usize,
 }
 
@@ -33,24 +32,10 @@ pub(crate) struct Probe {
     facts: RefCell<KernelFacts>,
 }
 
-pub(crate) enum NodeShape {
-    Hosted,
-    Expression {
-        keyed: bool,
-    },
-    Table {
-        first: bool,
-        derived: bool,
-    },
-    Loop {
-        spans: Option<Rc<[(u32, u32)]>>,
-        inner: LoopBody,
-    },
-}
-
 pub(crate) enum LoopBody {
     Results,
     FirstDerived,
+    Table { first: bool },
     Other,
 }
 
@@ -106,50 +91,300 @@ impl Probe {
         facts.rows = Some(facts_of);
     }
 
+    pub(crate) fn record_spans(&self, spans: &[(usize, usize, usize)]) {
+        self.facts.borrow_mut().spans = Some(
+            spans
+                .iter()
+                .map(|&(row, start, end)| (row, start as u32, (end - start) as u32))
+                .collect(),
+        );
+    }
+
+    pub(crate) fn restore(&self, facts: KernelFacts) {
+        *self.facts.borrow_mut() = facts;
+    }
+
     pub(crate) fn finish(&self) -> KernelFacts {
         std::mem::take(&mut *self.facts.borrow_mut())
     }
 }
 
 impl KernelFacts {
-    pub(crate) fn facts<'x>(
+    pub(crate) fn picked(self, at: &[usize]) -> Self {
+        fn pick<T: Clone>(values: &[T], at: &[usize]) -> Option<Vec<T>> {
+            at.iter().map(|&i| values.get(i).cloned()).collect()
+        }
+        Self {
+            first: self.first.and_then(|first| pick(&first, at)),
+            hits: self.hits.and_then(|hits| pick(&hits, at)),
+            results: self.results.and_then(|(keys, leaves)| {
+                let positions: Rc<[usize]> = at.into();
+                leaves
+                    .iter()
+                    .all(|leaf| at.iter().all(|&i| i < leaf.len()))
+                    .then(|| (keys, leaves.iter().map(|leaf| leaf.pick(&positions)).collect()))
+            }),
+            rows: self.rows.and_then(|rows| pick(&rows, at)),
+            fields: self.fields.and_then(|fields| {
+                fields
+                    .into_iter()
+                    .map(|field| {
+                        Some(FieldColumn {
+                            values: pick(&field.values, at)?,
+                            failed: pick(&field.failed, at)?,
+                            name: field.name,
+                        })
+                    })
+                    .collect()
+            }),
+            spans: None,
+            calls: self.calls,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.spans
+            .iter()
+            .flatten()
+            .map(|&(_, start, count)| (start + count) as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn tabled(&self) -> bool {
+        self.fields.is_some() || self.hits.is_some()
+    }
+
+    fn items(&self) -> Option<Vec<Fact>> {
+        if self.tabled() {
+            return None;
+        }
+        self.spans.as_ref()?;
+        let total = self.total();
+        if total == 0 {
+            return Some(Vec::new());
+        }
+        if self.calls != 1 {
+            return None;
+        }
+        if let Some(rows) = self.rows.as_ref().filter(|rows| rows.len() >= total) {
+            return Some(rows[..total].to_vec());
+        }
+        if let Some((keys, leaves)) = self
+            .results
+            .as_ref()
+            .filter(|(_, leaves)| leaves.iter().all(|leaf| leaf.len() >= total))
+        {
+            return Some(
+                (0..total)
+                    .map(|item| {
+                        Fact::Results(
+                            keys.iter()
+                                .cloned()
+                                .zip(leaves.iter().map(|leaf| leaf.get(item)))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        let first = self.first.as_ref().filter(|first| first.len() >= total)?;
+        Some(
+            first[..total]
+                .iter()
+                .map(|rule| match rule {
+                    Some(rule) => Fact::Hit(Hit {
+                        rule: *rule,
+                        refs: None,
+                    }),
+                    None => Fact::None,
+                })
+                .collect(),
+        )
+    }
+
+    fn joined_spans(&self, other: &KernelFacts) -> Option<Vec<(usize, u32, u32)>> {
+        let offset = self.total() as u32;
+        Some(
+            self.spans
+                .as_ref()?
+                .iter()
+                .copied()
+                .chain(
+                    other
+                        .spans
+                        .as_ref()?
+                        .iter()
+                        .map(|&(row, start, count)| (row, start + offset, count)),
+                )
+                .collect(),
+        )
+    }
+
+    fn concat<T>(
+        head: Option<Vec<T>>,
+        head_len: usize,
+        tail: Option<Vec<T>>,
+        tail_len: usize,
+    ) -> Result<Option<Vec<T>>, ()> {
+        match (head, tail) {
+            (None, None) => Ok(None),
+            (Some(head), None) if head.len() == head_len && tail_len == 0 => Ok(Some(head)),
+            (None, Some(tail)) if tail.len() == tail_len && head_len == 0 => Ok(Some(tail)),
+            (Some(mut head), Some(tail)) if head.len() == head_len && tail.len() == tail_len => {
+                head.extend(tail);
+                Ok(Some(head))
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn joined_fields(
+        head: Option<Vec<FieldColumn>>,
+        head_len: usize,
+        tail: Option<Vec<FieldColumn>>,
+        tail_len: usize,
+    ) -> Result<Option<Vec<FieldColumn>>, ()> {
+        match (head, tail) {
+            (None, None) => Ok(None),
+            (Some(head), None) if tail_len == 0 => Ok(Some(head)),
+            (None, Some(tail)) if head_len == 0 => Ok(Some(tail)),
+            (Some(head), Some(tail)) if head.len() == tail.len() => head
+                .into_iter()
+                .zip(tail)
+                .map(|(head, tail)| {
+                    if head.name != tail.name {
+                        return Err(());
+                    }
+                    let values = Self::concat(Some(head.values), head_len, Some(tail.values), tail_len)?;
+                    let failed = Self::concat(Some(head.failed), head_len, Some(tail.failed), tail_len)?;
+                    Ok(FieldColumn {
+                        name: head.name,
+                        values: values.unwrap_or_default(),
+                        failed: failed.unwrap_or_default(),
+                    })
+                })
+                .collect::<Result<Vec<_>, ()>>()
+                .map(Some),
+            _ => Err(()),
+        }
+    }
+
+    pub(crate) fn joined(self, other: KernelFacts) -> KernelFacts {
+        let refused = KernelFacts {
+            calls: self.calls + other.calls,
+            ..KernelFacts::default()
+        };
+        let Some(spans) = self.joined_spans(&other) else {
+            return refused;
+        };
+        if self.tabled() || other.tabled() {
+            let (a, b) = (self.total(), other.total());
+            let joined = (|| {
+                Ok::<_, ()>(KernelFacts {
+                    first: Self::concat(self.first, a, other.first, b)?,
+                    hits: Self::concat(self.hits, a, other.hits, b)?,
+                    fields: Self::joined_fields(self.fields, a, other.fields, b)?,
+                    spans: Some(spans),
+                    calls: 1,
+                    ..KernelFacts::default()
+                })
+            })();
+            return joined.unwrap_or(refused);
+        }
+        let (Some(head), Some(tail)) = (self.items(), other.items()) else {
+            return refused;
+        };
+        KernelFacts {
+            rows: Some(head.into_iter().chain(tail).collect()),
+            spans: Some(spans),
+            calls: 1,
+            ..KernelFacts::default()
+        }
+    }
+
+    pub(crate) fn loop_facts<'x>(
         self,
         template: &Template,
         slot: Slot,
-        shape: NodeShape,
-        count: usize,
+        rows: &[usize],
+        inner: LoopBody,
     ) -> Result<Facts<'x>, &'static str> {
-        if matches!(shape, NodeShape::Hosted) {
-            return Err("hosted node");
-        }
         if self.calls != 1 {
             return Err("evaluated outside the batch kernels");
         }
-        match shape {
-            NodeShape::Hosted => Err("hosted node"),
-            NodeShape::Loop { spans, inner } => self.looped(spans, inner).ok_or("loop"),
-            NodeShape::Expression { keyed: true } if self.rows.is_some() => self
-                .rows
-                .filter(|rows| rows.len() == count)
-                .map(Facts::Rows)
-                .ok_or("expression results not captured"),
-            NodeShape::Expression { keyed: true } => {
-                if let Some(results) = self
-                    .results
-                    .filter(|(_, leaves)| leaves.iter().all(|leaf| leaf.len() == count))
-                {
-                    return Ok(Facts::Results((results.0, Cols::Owned(results.1))));
-                }
-                self.objects
-                    .filter(|(_, values)| values.len() == count)
-                    .map(|(keys, values)| Facts::Objects(keys, values))
-                    .ok_or("expression results not captured")
+        let recorded = self.spans.as_ref().ok_or("loop spans not captured")?;
+        let mut by_row: Vec<Option<(u32, u32)>> = Vec::new();
+        for &(row, start, count) in recorded {
+            if by_row.len() <= row {
+                by_row.resize(row + 1, None);
             }
-            NodeShape::Expression { keyed: false } => Err("expression without one result per key"),
-            NodeShape::Table { first, derived } => {
-                self.table(template, slot, first, derived, count)
-            }
+            by_row[row] = Some((start, count));
         }
+        let spans: Rc<[(u32, u32)]> = rows
+            .iter()
+            .map(|&row| by_row.get(row).copied().flatten())
+            .collect::<Option<_>>()
+            .ok_or("loop row without a span")?;
+        let end = spans
+            .iter()
+            .map(|&(start, count)| (start + count) as usize)
+            .max()
+            .unwrap_or(0);
+        if let LoopBody::Table { first } = inner {
+            let count = match first {
+                true => self.first.as_ref().map(Vec::len),
+                false => self.hits.as_ref().map(Vec::len),
+            }
+            .filter(|count| *count >= end)
+            .ok_or("loop table rules not captured")?;
+            let facts = self.table(template, slot, first, false, count)?;
+            return Ok(Facts::Loop(spans, Box::new(facts)));
+        }
+        if matches!(inner, LoopBody::Other) {
+            return Err("loop");
+        }
+        if let Some(items) = &self.rows {
+            if items.len() < end {
+                return Err("loop");
+            }
+            return Ok(Facts::Rows(
+                spans
+                    .iter()
+                    .map(|&(start, count)| {
+                        Fact::Items(items[start as usize..(start + count) as usize].to_vec())
+                    })
+                    .collect(),
+            ));
+        }
+        let inner = match inner {
+            LoopBody::Results => {
+                let (keys, leaves) = self
+                    .results
+                    .filter(|(_, leaves)| leaves.iter().all(|leaf| leaf.len() >= end))
+                    .ok_or("loop")?;
+                Facts::Results((keys, Cols::Owned(leaves)))
+            }
+            LoopBody::FirstDerived => {
+                Facts::First(self.first.filter(|first| first.len() >= end).ok_or("loop")?)
+            }
+            LoopBody::Table { .. } | LoopBody::Other => return Err("loop"),
+        };
+        Ok(Facts::Loop(spans, Box::new(inner)))
+    }
+
+    pub(crate) fn table_facts<'x>(
+        self,
+        template: &Template,
+        slot: Slot,
+        first: bool,
+        derived: bool,
+        count: usize,
+    ) -> Result<Facts<'x>, &'static str> {
+        if self.calls != 1 {
+            return Err("evaluated outside the batch kernels");
+        }
+        self.table(template, slot, first, derived, count)
     }
 
     fn table<'x>(
@@ -231,41 +466,6 @@ impl KernelFacts {
             rule,
             refs: Some(refs),
         })
-    }
-
-    fn looped<'x>(self, spans: Option<Rc<[(u32, u32)]>>, inner: LoopBody) -> Option<Facts<'x>> {
-        let spans = spans?;
-        let total = spans
-            .iter()
-            .map(|(_, count)| *count as usize)
-            .sum::<usize>();
-        if let (LoopBody::Results, Some(rows)) = (&inner, &self.rows) {
-            if rows.len() != total {
-                return None;
-            }
-            let mut rows = rows.iter();
-            return Some(Facts::Rows(
-                spans
-                    .iter()
-                    .map(|(_, count)| {
-                        Fact::Items(rows.by_ref().take(*count as usize).cloned().collect())
-                    })
-                    .collect(),
-            ));
-        }
-        let inner = match inner {
-            LoopBody::Results => {
-                let (keys, leaves) = self
-                    .results
-                    .filter(|(_, leaves)| leaves.iter().all(|leaf| leaf.len() == total))?;
-                Facts::Results((keys, Cols::Owned(leaves)))
-            }
-            LoopBody::FirstDerived => {
-                Facts::First(self.first.filter(|first| first.len() == total)?)
-            }
-            LoopBody::Other => return None,
-        };
-        Some(Facts::Loop(spans, Box::new(inner)))
     }
 }
 

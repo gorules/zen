@@ -133,7 +133,7 @@ impl Differential {
             }
             None if cases.iter().any(|c| exempt(c)) => {}
             matched => {
-                if got != want {
+                if !support::agree(want, got) {
                     let location = matched.map(|case| suite.location(case)).unwrap_or_else(|| {
                         format!("{}:{} [{}]", suite.file, suite.line, suite.name)
                     });
@@ -154,11 +154,7 @@ impl Differential {
         got: &Result<Variable, String>,
         out: &mut Vec<String>,
     ) {
-        let same = match (want, got) {
-            (Ok(a), Ok(b)) => Spec::same(a, b),
-            (Err(a), Err(b)) => a == b,
-            _ => false,
-        };
+        let same = support::agree_by(want, got, Spec::same);
         let mode_name = format!("{mode:?}").to_lowercase();
         if let Some(engines) = case.engines.as_ref().filter(|e| e.covers(mode)) {
             match engines.intended {
@@ -167,11 +163,17 @@ impl Differential {
                         out.push(format!("{failure} | {mode_name} (intended)"));
                     }
                 }
-                false if same => out.push(format!(
+                false if match (want, got) {
+                    (Err(want), Err(got)) => want == got,
+                    _ => same,
+                } =>
+                {
+                    out.push(format!(
                     "{} {mode_name} | input {}: matches the reference now; remove {mode_name} from the engines note",
                     suite.location(case),
                     case.input_text
-                )),
+                    ))
+                }
                 false => {}
             }
             return;

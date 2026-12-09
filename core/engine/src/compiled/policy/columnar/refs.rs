@@ -1,47 +1,61 @@
+use super::sheet::Link;
 use super::Sheet;
 use crate::compiled::census::Census;
 use crate::compiled::core::list::Frame;
-use crate::compiled::leaf::{Array, Bits, Leaf};
+use crate::compiled::leaf::{Bits, Dated, Leaf};
 use crate::compiled::policy::artifact::Artifact as EvalArtifact;
 use crate::compiled::policy::entity::{Entity, Field};
+use crate::compiled::policy::validator::{DateTexts, InputSchema};
 use crate::compiled::policy::PolicyPlan;
-use crate::compiled::shred::{Normalizer, Shred};
+use crate::compiled::shred::Shred;
 use crate::policy::queries::scope::ReferenceField;
 use std::rc::Rc;
 use std::sync::Arc;
+use zen_expression::context::Timezone;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
 use zen_expression::Variable;
+use zen_types::path::DotPath;
 
-type Items<'a> = (Column<'a>, &'a [(&'a str, Column<'a>)]);
-
-struct Listed<'a> {
+struct Listed {
     path: Arc<str>,
     target: Arc<str>,
     entry: usize,
     frame: Frame,
     index: Rc<[usize]>,
-    pool: Pool<'a>,
+    items: Option<Rc<[u64]>>,
 }
 
 #[derive(Clone)]
 enum Pool<'a> {
     Absent,
-    Listed(Column<'a>, Items<'a>),
     Entity(usize),
     Shredded(Rc<Entity<'a>>),
 }
 
-enum Finder<'p> {
-    Nothing,
-    Listed {
-        pool: Column<'p>,
-        child: Column<'p>,
-        ids: Column<'p>,
-    },
-    Framed {
-        frame: &'p Frame,
-        ids: Column<'p>,
-    },
+struct Finder<'p> {
+    frame: &'p Frame,
+    ids: Column<'p>,
+    items: Option<&'p [u64]>,
+}
+
+#[derive(Default)]
+struct Slots {
+    index: Vec<usize>,
+    voids: Vec<usize>,
+}
+
+impl Slots {
+    fn push(&mut self, finder: Option<&Finder>, row: usize, item: Option<Option<&str>>) -> bool {
+        let found = match item {
+            None => {
+                self.voids.push(self.index.len());
+                Some(0)
+            }
+            Some(text) => text.and_then(|text| Finder::find(finder, row, text)),
+        };
+        self.index.push(found.unwrap_or(0));
+        found.is_some()
+    }
 }
 
 impl<'a> Pool<'a> {
@@ -49,49 +63,63 @@ impl<'a> Pool<'a> {
         match self {
             Pool::Entity(at) => sheet.entities.get(*at),
             Pool::Shredded(entity) => Some(entity),
-            Pool::Absent | Pool::Listed(..) => None,
+            Pool::Absent => None,
         }
     }
 
-    fn finder<'p>(&'p self, sheet: &'p Sheet<'a>) -> Finder<'p> {
-        if let Pool::Listed(pool, (child, fields)) = self {
-            return match fields.iter().find(|(name, _)| *name == "id") {
-                Some((_, ids)) => Finder::Listed {
-                    pool: *pool,
-                    child: *child,
-                    ids: *ids,
-                },
-                None => Finder::Nothing,
-            };
-        }
-        let Some(entity) = self.entity(sheet) else {
-            return Finder::Nothing;
-        };
-        match entity.field("id") {
-            Some(at) => Finder::Framed {
-                frame: &entity.frame,
-                ids: entity.fields[at].leaf.column(),
-            },
-            None => Finder::Nothing,
-        }
+    fn finder<'p>(&'p self, sheet: &'p Sheet<'a>) -> Option<Finder<'p>> {
+        let entity = self.entity(sheet)?;
+        Some(Finder {
+            frame: &entity.frame,
+            ids: entity.fields[entity.field("id")?].leaf.column(),
+            items: entity.items.as_deref(),
+        })
     }
 }
 
 impl Finder<'_> {
-    fn find(&self, row: usize, text: &str) -> Option<usize> {
-        let (ids, (a, b), child) = match self {
-            Finder::Nothing => return None,
-            Finder::Listed { pool, child, ids } => (ids, pool.range(row)?, Some(child)),
-            Finder::Framed { frame, ids } => (ids, frame.range(row)?, None),
-        };
+    fn find(finder: Option<&Self>, row: usize, text: &str) -> Option<usize> {
+        let Finder { frame, ids, items } = finder?;
+        let (a, b) = frame.range(row)?;
         (a..b).rev().find(|&item| {
-            child.is_none_or(|child| child.valid(item))
+            items.is_none_or(|items| Bits::get(items, item))
                 && ids.valid(item)
                 && match ids.text(item) {
                     Some(id) => id == text,
                     None => matches!(ids.variable(item), Variable::String(id) if *id == *text),
                 }
         })
+    }
+}
+
+struct Dater<'s> {
+    schema: &'s InputSchema,
+    tz: Timezone,
+    texts: Option<Rc<DateTexts>>,
+}
+
+impl Dater<'_> {
+    fn leaf<'a>(&mut self, target: &str, name: &str, leaf: Leaf<'a>, len: usize) -> Leaf<'a> {
+        let Some(at) = self.schema.dates_within(target, name) else {
+            return leaf;
+        };
+        let texts = self
+            .texts
+            .get_or_insert_with(|| Rc::new(DateTexts::remembered(self.tz)));
+        Dated::leaf(leaf, len, self.schema.dating(at, texts))
+    }
+
+    fn fields<'a>(&mut self, target: &str, fields: Vec<Field<'a>>, len: usize) -> Vec<Field<'a>> {
+        fields
+            .into_iter()
+            .map(|field| match field.input {
+                false => field,
+                true => Field {
+                    leaf: self.leaf(target, &field.name, field.leaf.clone(), len),
+                    ..field
+                },
+            })
+            .collect()
     }
 }
 
@@ -110,27 +138,50 @@ impl PolicyPlan {
         *self.referable.get_or_init(|| self.referable_now(artifact))
     }
 
+    fn hydrated(artifact: &EvalArtifact, field: &ReferenceField) -> bool {
+        field
+            .path
+            .split_once('.')
+            .is_none_or(|(root, _)| artifact.input_schema.root(root))
+    }
+
+    pub(super) fn unhydrated(artifact: &EvalArtifact) -> bool {
+        artifact
+            .reference_fields
+            .iter()
+            .any(|field| !Self::hydrated(artifact, field))
+    }
+
     fn referable_now(&self, artifact: &EvalArtifact) -> bool {
-        let fields = &artifact.reference_fields;
         let schema = &artifact.input_schema;
-        let flat = fields.iter().all(|field| {
-            !schema.has_dated(&field.target)
-                && field
-                    .path
-                    .split_once('.')
-                    .is_some_and(|(root, rest)| schema.root(root) && !rest.contains('.'))
+        let fields: Vec<&ReferenceField> = artifact
+            .reference_fields
+            .iter()
+            .filter(|field| Self::hydrated(artifact, field))
+            .collect();
+        let flat = fields.iter().all(|field| match field.path.split_once('.') {
+            Some((_, rest)) => !rest.contains('.'),
+            None => !schema.root(&field.path),
         });
         let related = |a: &str, b: &str| Sheet::related(a, b).is_some();
         let free = |field: &ReferenceField| {
             (0..self.blocks.rules.len()).all(|block| {
-                let iteration = self.flat(block).iteration.as_ref().map(|(_, path, _)| path);
-                let pooled = field.array && iteration.is_some_and(|path| *path == field.target);
+                let alias = self.flat(block).iteration.as_ref();
+                let iteration = alias.map(|(_, path, _)| path);
+                let pooled = iteration.is_some_and(|path| *path == field.target);
                 let iterated = iteration.is_some_and(|path| {
                     related(path, &field.path) || (!pooled && related(path, &field.target))
                 });
                 let written = self.rule(block).kind.write_sites().iter().any(|site| {
-                    related(&site.path, &field.path)
-                        || (!pooled && related(&site.path, &field.target))
+                    let path: Arc<str> = match alias {
+                        Some((name, path, _)) => match DotPath::tail(&site.path, name) {
+                            Some(rest) => Arc::from(format!("{path}.{rest}")),
+                            None if *site.path == **name => path.clone(),
+                            None => site.path.clone(),
+                        },
+                        None => site.path.clone(),
+                    };
+                    related(&path, &field.path) || (!pooled && related(&path, &field.target))
                 });
                 !iterated && !written
             })
@@ -138,8 +189,12 @@ impl PolicyPlan {
         let safe =
             |field: &ReferenceField| !field.array || self.readers_safe(artifact, &field.path);
         if Census::on() {
-            let why = match (flat, fields.iter().all(free), fields.iter().all(safe)) {
-                (false, _, _) => "nested or dated",
+            let why = match (
+                flat,
+                fields.iter().all(|field| free(field)),
+                fields.iter().all(|field| safe(field)),
+            ) {
+                (false, _, _) => "nested",
                 (_, false, _) => "blocks on the pool or the reference",
                 (_, _, false) => "readers not safe",
                 _ => "",
@@ -151,229 +206,148 @@ impl PolicyPlan {
         flat && fields.iter().all(|field| free(field) && safe(field))
     }
 
-    fn nested(columns: &Columns, path: &str) -> bool {
-        columns.columns.iter().any(|(at, _)| {
-            Sheet::related(at, path).is_some_and(|order| order != std::cmp::Ordering::Equal)
+    fn inside(columns: &Columns, path: &str) -> bool {
+        columns.columns.iter().any(|(at, column)| {
+            Sheet::related(at, path) == Some(std::cmp::Ordering::Less)
+                && (0..columns.rows).any(|row| {
+                    column.valid(row)
+                        && column
+                            .variable(row)
+                            .dot(&path[at.len() + 1..])
+                            .is_some_and(|value| !matches!(value, Variable::Null))
+                })
         })
     }
 
     fn pool<'a>(sheet: &Sheet<'a>, columns: &Columns<'a>, target: &str) -> Option<Pool<'a>> {
-        let Some(pool) = columns.find(target).map(|at| columns.columns[at].1) else {
+        if let Some(at) = sheet
+            .entities
+            .iter()
+            .position(|entity| entity.active && entity.path.as_ref() == target)
+        {
+            return Some(Pool::Entity(at));
+        }
+        let Some(entry) = columns.find(target) else {
             return Some(Pool::Absent);
         };
-        match pool.values {
-            Values::List {
-                child: Dictionary::Column(child),
-                ..
-            } => match child.values {
-                Values::Struct { fields, .. } => Some(Pool::Listed(pool, (*child, fields))),
-                _ => refused("pool items are not records"),
-            },
-            Values::Any(_)
-            | Values::List {
-                child: Dictionary::Any(_),
-                ..
-            } => {
-                if let Some(at) = sheet
-                    .entities
-                    .iter()
-                    .position(|entity| entity.active && entity.path.as_ref() == target)
-                {
-                    return Some(Pool::Entity(at));
-                }
-                let Some(entry) = sheet
-                    .entries
-                    .iter()
-                    .position(|e| e.input && e.path.as_ref() == target)
-                else {
-                    return refused("opaque pool without an input entry");
+        let column = columns.columns[entry].1;
+        let (name, path) = (Arc::from(""), Arc::from(target));
+        let entity = match Entity::new(name, path, None, entry, column) {
+            Some(entity) => entity,
+            None => {
+                let plain = (sheet.rows == 1).then(|| Shred::plain(&column)).flatten();
+                let Some(shred) = plain.or_else(|| Shred::entity(&column, sheet.rows)) else {
+                    return refused("pool is not a list");
                 };
-                let column = &columns.columns[entry].1;
-                let plain = (sheet.rows == 1).then(|| Shred::plain(column)).flatten();
-                let Some(shred) = plain.or_else(|| Shred::of(column, sheet.rows)) else {
-                    return refused("opaque pool not shreddable");
-                };
-                Some(Pool::Shredded(Rc::new(Entity::shredded(
-                    Arc::from(""),
-                    Arc::from(target),
-                    None,
-                    entry,
-                    shred,
-                ))))
+                Entity::shredded(Arc::from(""), Arc::from(target), None, entry, shred)
             }
-            _ => refused("pool is not a list"),
-        }
+        };
+        Some(Pool::Shredded(Rc::new(entity)))
     }
 
-    fn loose(
-        key: Column,
-        values: &[Variable],
-        rows: usize,
-        finder: &Finder,
+    fn listed(
+        field: &ReferenceField,
+        entry: usize,
+        columns: &Columns,
+        finder: Option<&Finder>,
         unresolved: &mut [bool],
-    ) -> Option<(Frame, Vec<usize>)> {
+    ) -> Option<Listed> {
+        let key = columns.columns[entry].1;
+        let rows = columns.rows;
+        let child = match key.values {
+            Values::List { child, .. } => Some(match child {
+                Dictionary::Column(child) => *child,
+                other => other.column(),
+            }),
+            Values::Any(_) => None,
+            _ => return refused("references are not a list"),
+        };
         let mut offsets: Vec<i32> = Vec::with_capacity(rows + 1);
         offsets.push(0);
         let mut validity = Bits::ones(rows);
-        let mut index = Vec::new();
+        let mut slots = Slots::default();
         for (row, missing) in unresolved.iter_mut().enumerate().take(rows) {
-            match values.get(row) {
-                _ if !key.valid(row) => Bits::set(&mut validity, row, false),
-                Some(Variable::Array(items)) => {
-                    for item in items.borrow().iter() {
-                        let found = match item {
-                            Variable::String(text) => finder.find(row, text),
-                            _ => None,
+            match (child, key.values) {
+                (Some(child), _) => match key.range(row) {
+                    Some((a, b)) => (a..b.min(child.len())).for_each(|element| {
+                        let value;
+                        let item = match (child.valid(element), child.text(element)) {
+                            (false, _) => None,
+                            (true, Some(text)) => Some(Some(text)),
+                            (true, None) => {
+                                value = child.variable(element);
+                                Some(value.as_str())
+                            }
                         };
-                        *missing |= found.is_none();
-                        index.push(found.unwrap_or(0));
+                        *missing |= !slots.push(finder, row, item);
+                    }),
+                    None => Bits::set(&mut validity, row, false),
+                },
+                (None, Values::Any(values)) => match values.get(row) {
+                    Some(Variable::Array(items)) if key.valid(row) => {
+                        items.borrow().iter().for_each(|item| {
+                            let item = match item {
+                                Variable::Null => None,
+                                other => Some(other.as_str()),
+                            };
+                            *missing |= !slots.push(finder, row, item);
+                        })
                     }
-                }
-                _ => {
-                    *missing = true;
-                    Bits::set(&mut validity, row, false);
-                }
-            }
-            offsets.push(i32::try_from(index.len()).ok()?);
-        }
-        let validity = (validity != Bits::ones(rows)).then(|| Rc::from(validity));
-        let frame = Frame {
-            offsets: offsets.into(),
-            validity,
-            children: index.len(),
-        };
-        Some((frame, index))
-    }
-
-    fn listed<'a>(
-        field: &ReferenceField,
-        entry: usize,
-        columns: &Columns<'a>,
-        pool: &Pool<'a>,
-        finder: &Finder,
-        unresolved: &mut [bool],
-    ) -> Option<Listed<'a>> {
-        let key = columns.columns[entry].1;
-        let rows = columns.rows;
-        let (frame, index) = match key.values {
-            Values::List { offsets, child } => {
-                let child = match child {
-                    Dictionary::Column(child) => *child,
-                    other => other.column(),
-                };
-                let children = child.len();
-                let mut index = vec![0usize; children];
-                for (row, missing) in unresolved.iter_mut().enumerate() {
-                    let Some((a, b)) = key.range(row) else {
-                        continue;
-                    };
-                    for element in a..b.min(children) {
-                        let found = match child.valid(element) {
-                            false => None,
-                            true => match child.text(element) {
-                                Some(text) => finder.find(row, text),
-                                None => match child.variable(element) {
-                                    Variable::String(text) => finder.find(row, &text),
-                                    _ => None,
-                                },
-                            },
-                        };
-                        match found {
-                            Some(item) => index[element] = item,
-                            None => *missing = true,
-                        }
+                    Some(value) if key.valid(row) && !matches!(value, Variable::Null) => {
+                        *missing = true;
+                        Bits::set(&mut validity, row, false);
                     }
-                }
-                let validity = Bits::partial(key.validity, rows)
-                    .map(|(bits, offset)| Rc::from(Bits::window(bits, offset, rows)));
-                let frame = Frame {
-                    offsets: Rc::from(offsets),
-                    validity,
-                    children,
-                };
-                (frame, index)
+                    _ => Bits::set(&mut validity, row, false),
+                },
+                _ => {}
             }
-            Values::Any(values) => Self::loose(key, values, rows, finder, unresolved)?,
-            _ => return refused("references are not a list"),
-        };
-        if frame.span(rows).is_none() {
-            return refused("reference offsets");
+            offsets.push(i32::try_from(slots.index.len()).ok()?);
         }
+        let children = slots.index.len();
+        let items = (!slots.voids.is_empty()).then(|| {
+            let mut bits = Bits::ones(children);
+            slots
+                .voids
+                .iter()
+                .for_each(|&void| Bits::set(&mut bits, void, false));
+            Rc::from(bits)
+        });
         Some(Listed {
             path: field.path.clone(),
             target: field.target.clone(),
             entry,
-            frame,
-            index: index.into(),
-            pool: pool.clone(),
+            frame: Frame {
+                offsets: offsets.into(),
+                validity: (validity != Bits::ones(rows)).then(|| Rc::from(validity)),
+                children,
+            },
+            index: slots.index.into(),
+            items,
         })
     }
 
-    fn view<'a>(&self, sheet: &Sheet<'a>, listed: Listed<'a>) -> Option<Entity<'a>> {
+    fn view<'a>(
+        sheet: &Sheet<'a>,
+        listed: Listed,
+        pool: &Pool<'a>,
+        dater: &mut Dater,
+    ) -> Entity<'a> {
         let Listed {
             path,
             target,
             entry,
             frame,
             index,
-            pool: source,
+            items,
         } = listed;
-        let pool = sheet
-            .entities
-            .iter()
-            .position(|entity| entity.active && entity.path == target);
-        if let Some(pool) = pool {
-            if frame.children > 0 && sheet.entities[pool].frame.children == 0 {
-                return refused("empty pool");
-            }
-            let fields = sheet.entities[pool].gathered(&index);
-            return Some(Entity::linked(
-                path,
-                entry,
-                frame,
-                fields,
-                Some((pool, index)),
-            ));
-        }
-        if self.flats().any(|plan| {
-            plan.iteration
-                .as_ref()
-                .is_some_and(|(_, own, _)| *own == target)
-        }) {
-            return refused("pool without entity");
-        }
-        let (child, fields) = match source {
-            Pool::Listed(_, items) => items,
-            Pool::Shredded(entity) => {
-                if frame.children > 0 && entity.frame.children == 0 {
-                    return refused("empty pool");
-                }
-                let fields = entity.gathered(&index);
-                return Some(Entity::linked(path, entry, frame, fields, None));
-            }
-            Pool::Entity(_) => return refused("pool entity inactive"),
-            Pool::Absent => {
-                return (frame.children == 0)
-                    .then(|| Entity::linked(path, entry, frame, Vec::new(), None));
-            }
+        let fields = pool.entity(sheet).map_or_else(Vec::new, |entity| {
+            dater.fields(&target, entity.gathered(&index), frame.children)
+        });
+        let link = match pool {
+            Pool::Entity(at) => Some((*at, index)),
+            _ => None,
         };
-        if Bits::partial(child.validity, child.len()).is_some()
-            || (frame.children > 0 && child.len() == 0)
-        {
-            return refused("pool items missing");
-        }
-        let fields = fields
-            .iter()
-            .map(|(name, column)| {
-                Normalizer::scalar(&column.values).then(|| Field {
-                    name: Arc::from(*name),
-                    leaf: Normalizer::lean(*column, child.len()).pick(&index),
-                    present: None,
-                    input: true,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Entity::linked(path, entry, frame, fields, None))
+        Entity::linked(path, entry, frame, fields, link, items)
     }
 
     pub(super) fn references<'a>(
@@ -381,20 +355,27 @@ impl PolicyPlan {
         artifact: &EvalArtifact,
         sheet: &mut Sheet<'a>,
         columns: &Columns<'a>,
+        tz: Timezone,
     ) -> Option<Vec<bool>> {
-        let fields = &artifact.reference_fields;
-        if fields.is_empty() || !self.referable(artifact) {
+        if artifact.reference_fields.is_empty() || !self.referable(artifact) {
             return None;
         }
+        let fields = artifact
+            .reference_fields
+            .iter()
+            .filter(|field| Self::hydrated(artifact, field));
+        let mut dater = Dater {
+            schema: &artifact.input_schema,
+            tz,
+            texts: None,
+        };
         let rows = columns.rows;
         let mut unresolved = vec![false; rows];
-        let mut keys: Vec<Arc<str>> = Vec::new();
-        let mut leaves: Vec<(Arc<str>, Leaf<'a>, Option<Rc<[u64]>>)> = Vec::new();
-        let mut lists: Vec<Listed<'a>> = Vec::new();
+        let mut views: Vec<Entity<'a>> = Vec::new();
         let mut pools: Vec<(Arc<str>, Pool<'a>)> = Vec::new();
         for field in fields {
-            if Self::nested(columns, &field.path) {
-                return refused("reference beside a composite column");
+            if Self::inside(columns, &field.path) {
+                return refused("reference inside a composite column");
             }
             let Some(entry) = columns.find(&field.path) else {
                 continue;
@@ -410,102 +391,72 @@ impl PolicyPlan {
             };
             let finder = pool.finder(sheet);
             if field.array {
-                lists.push(Self::listed(
-                    field,
-                    entry,
-                    columns,
-                    &pool,
-                    &finder,
-                    &mut unresolved,
-                )?);
+                let listed = Self::listed(field, entry, columns, finder.as_ref(), &mut unresolved)?;
+                views.push(Self::view(sheet, listed, &pool, &mut dater));
                 continue;
             }
-            let mut found: Vec<Option<usize>> = vec![None; rows];
+            let mut found = vec![0u64; rows.div_ceil(64)];
             let mut nulls: Option<Vec<u64>> = None;
-            for (row, slot) in found.iter_mut().enumerate() {
-                if !key.valid(row) {
-                    continue;
-                }
-                let text = match key.variable(row) {
-                    Variable::Null => {
+            let mut picks = vec![0usize; rows];
+            for (row, pick) in picks.iter_mut().enumerate() {
+                let text = match (key.valid(row), key.variable(row)) {
+                    (false, _) => continue,
+                    (true, Variable::Null) => {
                         let bits = nulls.get_or_insert_with(|| vec![0u64; rows.div_ceil(64)]);
                         Bits::set(bits, row, true);
                         continue;
                     }
-                    Variable::String(text) => text,
-                    _ => {
+                    (true, Variable::String(text)) => text,
+                    (true, _) => {
                         unresolved[row] = true;
                         continue;
                     }
                 };
-                match finder.find(row, &text) {
-                    Some(item) => *slot = Some(item),
+                match Finder::find(finder.as_ref(), row, &text) {
+                    Some(item) => {
+                        *pick = item;
+                        Bits::set(&mut found, row, true);
+                    }
                     None => unresolved[row] = true,
                 }
             }
-            keys.push(field.path.clone());
+            sheet.kill(&field.path);
             if let Some(nulls) = nulls {
-                let nulls: Rc<[u64]> = Rc::from(nulls);
                 let values: Rc<[Variable]> = (0..rows).map(|_| Variable::Null).collect();
-                leaves.push((
-                    field.path.clone(),
-                    Leaf::masked(Leaf::Any(values), &nulls),
-                    Some(nulls),
-                ));
+                sheet.linked(field.path.clone(), Leaf::Any(values), nulls);
             }
-            if found.iter().all(Option::is_none) {
-                continue;
-            }
-            let picks: Vec<usize> = found.iter().map(|item| item.unwrap_or(0)).collect();
-            let mut masked = |name: &str, gathered: Leaf<'a>, valid: Vec<u64>| {
-                let full = valid.iter().map(|w| w.count_ones() as usize).sum::<usize>() == rows;
-                let (leaf, present) = match full {
-                    true => (gathered, None),
-                    false => {
-                        let valid: Rc<[u64]> = Rc::from(valid);
-                        (Leaf::masked(gathered, &valid), Some(valid))
-                    }
-                };
-                let mut path = String::with_capacity(field.path.len() + 1 + name.len());
-                path.push_str(&field.path);
-                path.push('.');
-                path.push_str(name);
-                leaves.push((Arc::from(path), leaf, present));
-            };
-            if let Pool::Listed(_, (child, struct_fields)) = &pool {
-                for (name, column) in *struct_fields {
-                    if !Normalizer::scalar(&column.values) {
-                        return None;
-                    }
-                    let mut valid = vec![0u64; rows.div_ceil(64)];
-                    for (row, item) in found.iter().enumerate() {
-                        if item.is_some_and(|item| child.valid(item) && column.valid(item)) {
-                            Bits::set(&mut valid, row, true);
-                        }
-                    }
-                    masked(name, Leaf::typed(Array::gather(column, &picks)), valid);
-                }
+            if Bits::none(&found) {
                 continue;
             }
             let Some(entity) = pool.entity(sheet) else {
                 continue;
             };
-            let picks: Rc<[usize]> = picks.into();
-            for item in &entity.fields {
-                let mut valid = vec![0u64; rows.div_ceil(64)];
-                for (row, at) in found.iter().enumerate() {
-                    if at.is_some_and(|at| item.leaf.valid_at(at)) {
-                        Bits::set(&mut valid, row, true);
-                    }
-                }
-                masked(&item.name, item.leaf.pick(&picks), valid);
+            let link = Link {
+                path: field.path.clone(),
+                pool: match pool {
+                    Pool::Entity(at) => Some(at),
+                    _ => None,
+                },
+                picks: picks.into(),
+                found: found.into(),
+            };
+            let leaves: Vec<(Arc<str>, Leaf<'a>)> = (0..entity.fields.len())
+                .map(|at| {
+                    let name = &entity.fields[at].name;
+                    let leaf = match entity.fields[at].input {
+                        true => {
+                            dater.leaf(&field.target, name, entity.view(at), entity.frame.children)
+                        }
+                        false => entity.view(at),
+                    };
+                    (name.clone(), leaf)
+                })
+                .collect();
+            for (name, leaf) in leaves {
+                sheet.single(&link, &name, &leaf);
             }
+            sheet.links.push(link);
         }
-        let views: Vec<Entity<'a>> = lists
-            .into_iter()
-            .map(|listed| self.view(sheet, listed))
-            .collect::<Option<_>>()?;
-        sheet.resolve(&keys, leaves);
         sheet.entities.extend(views);
         if Census::on() {
             let missing = unresolved.iter().filter(|&&missing| missing).count();

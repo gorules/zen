@@ -306,8 +306,23 @@ impl CompiledGraph {
         }
     }
 
-    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
-        if !leaf.objects() {
+    fn arrays(leaf: &Leaf) -> bool {
+        let any = |v: &Variable| matches!(v, Variable::Array(_));
+        match leaf {
+            Leaf::Any(values) => values.iter().any(any),
+            _ => match leaf.column().values {
+                Values::Any(values) => values.iter().any(any),
+                Values::Dict {
+                    values: Dictionary::Any(values),
+                    ..
+                } => values.iter().any(any),
+                _ => false,
+            },
+        }
+    }
+
+    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>, nested: bool) -> Leaf<'a> {
+        if !leaf.objects() && !(nested && Self::arrays(leaf)) {
             return leaf.clone();
         }
         let reserved = match leaf {

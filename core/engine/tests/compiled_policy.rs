@@ -133,12 +133,12 @@ impl Differential {
             {
                 continue;
             }
-            if single != want {
+            if !support::agree(&want, &single) {
                 self.failures.push(format!(
                     "{label} single {input}\n  driver   {want:?}\n  compiled {single:?}"
                 ));
             }
-            if batched != want {
+            if !support::agree(&want, &batched) {
                 self.failures.push(format!(
                     "{label} batch {input}\n  driver   {want:?}\n  compiled {batched:?}"
                 ));
@@ -269,7 +269,8 @@ impl Columnar {
                 Some(error) => Err(Reference::debug(error)),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want && !reference.ordered(|| Canon::key(label, &[], &input)) {
+            if !support::agree(&want, &got) && !reference.ordered(|| Canon::key(label, &[], &input))
+            {
                 failures.push(format!(
                     "{label} columnar row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     input.to_value()
@@ -656,7 +657,8 @@ impl Anchor {
                 Some(error) => Err(Reference::debug(error)),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want && !reference.ordered(|| Canon::key(suite, &[], &input)) {
+            if !support::agree(&want, &got) && !reference.ordered(|| Canon::key(suite, &[], &input))
+            {
                 failures.push(format!(
                     "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     input.to_value()
@@ -971,7 +973,7 @@ fn policy_columnar_shredded_irregular_lists() {
                 }),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want {
+            if !support::agree(&want, &got) {
                 failures.push(format!(
                     "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     columns.row(row).to_value()
@@ -1055,7 +1057,7 @@ fn policy_columnar_converts_declared_dates_without_hosting() {
                 }),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want {
+            if !support::agree(&want, &got) {
                 failures.push(format!(
                     "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     columns.row(row).to_value()
@@ -1180,7 +1182,7 @@ fn policy_member_blocks_reading_their_own_list_match_the_driver() {
                     }),
                     None => Ok(Built::normalized(output.row(row).to_value())),
                 };
-                if got != want {
+                if !support::agree(&want, &got) {
                     failures.push(format!(
                         "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                         columns.row(row).to_value()

@@ -8,14 +8,14 @@ use crate::compiled::content::Content;
 use crate::compiled::core::segments::Children;
 use crate::compiled::graph::call::Call;
 use crate::compiled::graph::schedule::{End, Outcome, Segment};
-use crate::compiled::graph::{Body, CompiledGraph, Condition, Kind, Step};
+use crate::compiled::graph::{Body, CompiledGraph, Condition, Kind, Step, Transform};
 use crate::compiled::leaf::Literal;
 use crate::compiled::pinning::Located;
 use crate::compiled::table::Table;
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::model::DecisionNodeKind;
 use petgraph::prelude::NodeIndex;
-use refusal::{ChildRefusal, Hosted, Needs, Refusal};
+use refusal::{ChildRefusal, Hosted, Refusal};
 use std::sync::{Arc, OnceLock, RwLock};
 use subgraphs::{Closure, Subgraphs};
 use view::{Masks, Node, Ref, Resolved, Shape, SlotId, Slots, M};
@@ -79,6 +79,30 @@ pub(crate) struct LaneOp {
     pub specialized: OnceLock<Option<LaneProgram>>,
     pub own: Option<Box<Reduced>>,
     pub sources: Vec<(Arc<str>, Arc<str>)>,
+    pub scope: Option<Box<Scoped>>,
+}
+
+pub(crate) struct Scoped {
+    pub input: Ref,
+    pub nodes: Option<Vec<(Arc<str>, Ref)>>,
+}
+
+#[derive(Clone, Copy)]
+enum Origin<'v> {
+    View(&'v Node, Option<&'v str>),
+    Value(Ref),
+}
+
+enum Read {
+    Column(Ref),
+    Absent,
+    Row,
+}
+
+enum Placed {
+    Missing,
+    Found(Node, String),
+    Row,
 }
 
 pub(crate) struct Reduced {
@@ -93,6 +117,7 @@ pub(crate) struct TableOp {
     pub present: Vec<M>,
     pub matched: M,
     pub mode: TableMode,
+    pub scope: Option<Box<Scoped>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -151,6 +176,16 @@ pub(crate) enum Op {
         node: NodeIndex,
         list: Ref,
         out: SlotId,
+        nodes: Option<Vec<(Arc<str>, Ref)>>,
+    },
+    Fail {
+        node: NodeIndex,
+        message: Arc<str>,
+    },
+    Assemble {
+        keys: Arc<[Arc<str>]>,
+        from: Vec<SlotId>,
+        out: SlotId,
     },
     Child(Box<ChildOp>),
 }
@@ -189,19 +224,10 @@ pub(crate) struct RowsOp {
     pub refusal: Refusal,
 }
 
-pub(crate) struct RowsCond {
-    pub index: usize,
-    pub node: NodeIndex,
-    pub input: Ref,
-    pub nodes: Option<Vec<(Arc<str>, Ref)>>,
-    pub reason: Arc<str>,
-}
-
 pub(crate) enum Cond {
     Always,
     Never,
     Lane(Box<LaneOp>),
-    Rows(Box<RowsCond>),
 }
 
 pub(crate) enum SegEnd {
@@ -236,6 +262,7 @@ struct Nested {
 
 struct Builder<'g> {
     graph: &'g CompiledGraph,
+    visible: Box<[NodeIndex]>,
     masks: Masks,
     catalog: Catalog,
     views: Vec<(NodeIndex, Node)>,
@@ -332,75 +359,150 @@ impl<'g> Builder<'g> {
         Ok(root)
     }
 
-    fn read(&mut self, view: &Node, key: &str, base: Option<&str>) -> Result<Option<Ref>, Refusal> {
-        let rebased = match base {
-            Some(base) => CompiledGraph::rebased(base, key).ok_or_else(|| Refusal::Rebase {
-                key: Arc::from(key),
-                base: Arc::from(base),
-            })?,
-            None => Arc::from(key),
-        };
-        let key = rebased.as_ref();
-        let (view, key) = match key.strip_prefix("$nodes.") {
-            Some(rest) => {
-                let (name, path) = rest.split_once('.').unwrap_or((rest, ""));
-                if !crate::ZEN_CONFIG
-                    .nodes_in_context
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return Ok(None);
-                }
-                let named = self
-                    .graph
-                    .steps
-                    .iter()
-                    .flatten()
-                    .filter(|s| s.node.name.as_ref() == name)
-                    .count();
-                if named > 1 {
-                    return Err(Refusal::DuplicateName(Arc::from(name)));
-                }
-                let found = self
-                    .views
-                    .iter()
-                    .rev()
-                    .find(|(n, _)| {
-                        self.graph
-                            .step_at(*n)
-                            .is_some_and(|s| s.node.name.as_ref() == name)
-                    })
-                    .map(|(_, v)| v.clone());
-                let Some(found) = found else {
-                    return Ok(None);
-                };
-                if path.is_empty() {
-                    return Err(Refusal::WholeNodes);
-                }
-                (found, path.to_string())
-            }
-            None => (view.clone(), key.to_string()),
-        };
-        let key = key.as_str();
-        if key.starts_with('$') {
-            return Err(Refusal::RowRead(Arc::from(key)));
+    fn read(&mut self, view: &Node, key: &str, base: Option<&str>) -> Read {
+        if let Some(rest) = key.strip_prefix("$nodes.") {
+            return self.node_read(rest);
         }
-        match view.resolve(key, &self.catalog)? {
-            Resolved::Leaf(leaf) => Ok(Some(leaf)),
-            Resolved::Absent => Ok(None),
-            Resolved::Object(node) => {
+        if key.starts_with('$') {
+            return Read::Row;
+        }
+        match base {
+            Some(base) => match base.strip_prefix("$nodes.") {
+                Some(rest) => self.node_read(&format!("{rest}.{key}")),
+                None if base.starts_with('$') => Read::Row,
+                None => self.resolved(view, &format!("{base}.{key}")),
+            },
+            None => self.resolved(view, key),
+        }
+    }
+
+    fn locate(&self, rest: &str, whole: bool) -> Placed {
+        let (name, path) = rest.split_once('.').unwrap_or((rest, ""));
+        if !crate::ZEN_CONFIG
+            .nodes_in_context
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Placed::Missing;
+        }
+        let found = self
+            .views
+            .iter()
+            .rev()
+            .find(|(n, _)| {
+                self.graph
+                    .step_at(*n)
+                    .is_some_and(|s| s.node.name.as_ref() == name)
+            })
+            .map(|(_, v)| v.clone());
+        let Some(found) = found else {
+            return Placed::Missing;
+        };
+        let named = self
+            .graph
+            .steps
+            .iter()
+            .flatten()
+            .filter(|s| s.node.name.as_ref() == name)
+            .count();
+        if named > 1 || (path.is_empty() && !whole) || path.split('.').any(|s| s == "$nodes") {
+            return Placed::Row;
+        }
+        Placed::Found(found, path.to_string())
+    }
+
+    fn node_read(&mut self, rest: &str) -> Read {
+        match self.locate(rest, false) {
+            Placed::Missing => Read::Absent,
+            Placed::Row => Read::Row,
+            Placed::Found(view, path) => self.resolved(&view, &path),
+        }
+    }
+
+    fn resolved(&mut self, view: &Node, key: &str) -> Read {
+        match view.resolve(key, &self.catalog) {
+            Err(_) => Read::Row,
+            Ok(Resolved::Leaf(leaf)) => Read::Column(leaf),
+            Ok(Resolved::Absent) => Read::Absent,
+            Ok(Resolved::Object(node)) => {
                 let slot = self.whole(&node).slot;
-                Ok(Some(Ref {
+                Read::Column(Ref {
                     slot,
                     present: node.obj.unwrap_or(M::None),
-                }))
+                })
             }
-            Resolved::Extract(from, path) => {
+            Ok(Resolved::Extract(from, path)) => {
                 let out = self.slot(Shape::Dyn);
                 self.catalog.ops.push(Op::Extract { from, path, out });
                 let present = self.masks.valued(out);
-                Ok(Some(Ref { slot: out, present }))
+                Read::Column(Ref { slot: out, present })
             }
         }
+    }
+
+    fn null(&mut self) -> Ref {
+        let slot = match self
+            .null
+            .filter(|slot| (*slot as usize) < self.catalog.slots.len())
+        {
+            Some(slot) => slot,
+            None => {
+                let slot = self.slot(Shape::Null);
+                self.catalog.ops.push(Op::Null { out: slot });
+                self.null = Some(slot);
+                slot
+            }
+        };
+        Ref {
+            slot,
+            present: M::All,
+        }
+    }
+
+    fn value(&mut self, view: &Node, path: &str) -> Ref {
+        if let Some(rest) = path.strip_prefix("$nodes.") {
+            return match self.locate(rest, true) {
+                Placed::Found(found, at) if at.is_empty() => self.whole(&found),
+                Placed::Found(found, at) => self.value(&found, &at),
+                Placed::Missing | Placed::Row => self.null(),
+            };
+        }
+        match view.resolve(path, &self.catalog) {
+            Ok(Resolved::Leaf(leaf)) => leaf,
+            Ok(Resolved::Absent) => self.null(),
+            Ok(Resolved::Object(node)) => self.whole(&node),
+            Ok(Resolved::Extract(from, path)) => self.extract(from, path),
+            Err(_) => {
+                let from = self.whole(view);
+                self.extract(from, path.split('.').map(Arc::from).collect())
+            }
+        }
+    }
+
+    fn extract(&mut self, from: Ref, path: Vec<Arc<str>>) -> Ref {
+        let out = self.slot(Shape::Dyn);
+        self.catalog.ops.push(Op::Extract { from, path, out });
+        Ref {
+            slot: out,
+            present: M::All,
+        }
+    }
+
+    fn origin(&mut self, origin: Origin) -> Ref {
+        match origin {
+            Origin::Value(value) => value,
+            Origin::View(view, None) => self.whole(view),
+            Origin::View(view, Some(base)) => self.value(view, base),
+        }
+    }
+
+    fn scoped(&mut self, node: NodeIndex, origin: Origin) -> Box<Scoped> {
+        let input = self.origin(origin);
+        let visible = self.visible.clone();
+        let nodes = self
+            .graph
+            .step_at(node)
+            .and_then(|step| self.nodes(step, &visible));
+        Box::new(Scoped { input, nodes })
     }
 
     fn lane(
@@ -408,36 +510,35 @@ impl<'g> Builder<'g> {
         node: NodeIndex,
         kind: Program,
         program: &LaneProgram,
-        input: &Node,
-        base: Option<&str>,
+        origin: Origin,
         outs: Vec<SlotId>,
-    ) -> Result<LaneOp, Refusal> {
-        let needs = Needs::of(program);
-        if needs.any() {
-            return Err(Refusal::Program(needs));
-        }
+    ) -> LaneOp {
         let p = program.program();
         let mut reads: Vec<(Arc<str>, Ref)> = Vec::new();
         let mut bound = Vec::with_capacity(p.site_keys.len());
         for key in &p.site_keys {
-            let Some(key) = key.as_deref() else {
-                bound.push(Site::Row);
-                continue;
-            };
-            bound.push(match self.read(input, key, base)? {
-                None => Site::Absent,
-                Some(leaf) => match reads.iter().position(|(k, _)| k.as_ref() == key) {
-                    Some(at) => Site::Column(at),
-                    None => {
-                        reads.push((Arc::from(key), leaf));
-                        Site::Column(reads.len() - 1)
+            let site = match (key.as_deref(), origin, p.writes_env) {
+                (None, _, _) | (_, Origin::Value(_), _) | (_, _, true) => Site::Row,
+                (Some(key), Origin::View(view, base), false) => {
+                    match reads.iter().position(|(k, _)| k.as_ref() == key) {
+                        Some(at) => Site::Column(at),
+                        None => match self.read(view, key, base) {
+                            Read::Row => Site::Row,
+                            Read::Absent => Site::Absent,
+                            Read::Column(leaf) => {
+                                reads.push((Arc::from(key), leaf));
+                                Site::Column(reads.len() - 1)
+                            }
+                        },
                     }
-                },
-            });
+                }
+            };
+            bound.push(site);
         }
-        let stable = p.stable() && !p.opaque();
+        let scope = (p.writes_env || p.needs_rows(&bound)).then(|| self.scoped(node, origin));
+        let stable = p.stable() && !p.opaque() && scope.is_none();
         let uniform = reads.is_empty() && stable;
-        Ok(LaneOp {
+        LaneOp {
             node,
             program: kind,
             reads,
@@ -448,7 +549,8 @@ impl<'g> Builder<'g> {
             specialized: OnceLock::new(),
             own: None,
             sources: Vec::new(),
-        })
+            scope,
+        }
     }
 
     fn literal(text: &str) -> Option<Literal> {
@@ -480,7 +582,7 @@ impl<'g> Builder<'g> {
         let (Some(value), true) = (Self::literal(right), Self::path(left.trim())) else {
             return Ok(None);
         };
-        let Resolved::Leaf(leaf) = input.resolve(left.trim(), &self.catalog)? else {
+        let Ok(Resolved::Leaf(leaf)) = input.resolve(left.trim(), &self.catalog) else {
             return Ok(None);
         };
         let shape = match (&value, self.catalog.shape(leaf.slot)) {
@@ -526,8 +628,8 @@ impl<'g> Builder<'g> {
         if !Self::path(path) {
             return self.coalesce(input, path);
         }
-        Ok(match input.resolve(path, &self.catalog)? {
-            Resolved::Leaf(leaf) if self.masks.implied(leaf) => Some(Node {
+        Ok(match input.resolve(path, &self.catalog) {
+            Ok(Resolved::Leaf(leaf)) if self.masks.implied(leaf) => Some(Node {
                 leaf: Some(Ref {
                     slot: leaf.slot,
                     present: M::All,
@@ -535,21 +637,10 @@ impl<'g> Builder<'g> {
                 obj: None,
                 fields: Vec::new(),
             }),
-            Resolved::Object(mut node) if node.leaf.is_none() && !source.contains('$') => {
+            Ok(Resolved::Object(mut node)) if node.leaf.is_none() && !source.contains('$') => {
                 let obj = node.obj.unwrap_or(M::None);
                 if obj != M::All {
-                    let null = match self
-                        .null
-                        .filter(|slot| (*slot as usize) < self.catalog.slots.len())
-                    {
-                        Some(slot) => slot,
-                        None => {
-                            let slot = self.slot(Shape::Null);
-                            self.catalog.ops.push(Op::Null { out: slot });
-                            self.null = Some(slot);
-                            slot
-                        }
-                    };
+                    let null = self.null().slot;
                     let missing = self.masks.not(obj);
                     node.leaf = Some(Ref {
                         slot: null,
@@ -562,7 +653,59 @@ impl<'g> Builder<'g> {
         })
     }
 
-    fn expression(&mut self, node: NodeIndex, step: &Step, input: &Node) -> Result<Node, Refusal> {
+    fn source<'v>(
+        &mut self,
+        node: NodeIndex,
+        transform: &'v Transform,
+        input: &'v Node,
+        arrayed: bool,
+    ) -> Origin<'v> {
+        let whole = match arrayed {
+            true => Origin::Value(self.whole(input)),
+            false => Origin::View(input, None),
+        };
+        let viewable = match (&transform.base, arrayed) {
+            (Some(base), false) => self.viewable(input, base),
+            _ => None,
+        };
+        match (&transform.input_field, &transform.base, viewable) {
+            (None, _, _) => whole,
+            (Some(_), Some(base), Some(true)) => Origin::View(input, Some(base)),
+            (Some(_), Some(base), Some(false)) => Origin::Value(self.value(input, base)),
+            (Some((program, _)), _, _) => Origin::Value(self.field(node, program, whole)),
+        }
+    }
+
+    fn viewable(&self, input: &Node, base: &str) -> Option<bool> {
+        let (view, at) = match base.strip_prefix("$nodes.") {
+            Some(rest) => match self.locate(rest, true) {
+                Placed::Missing => return Some(true),
+                Placed::Row => return None,
+                Placed::Found(found, at) => (found, at),
+            },
+            None if base.starts_with('$') => return None,
+            None => (input.clone(), base.to_string()),
+        };
+        Some(at.is_empty() || view.viewable(&at, &self.catalog))
+    }
+
+    fn field(&mut self, node: NodeIndex, program: &LaneProgram, origin: Origin) -> Ref {
+        let slot = self.slot(Shape::Dyn);
+        let op = self.lane(node, Program::Field, program, origin, vec![slot]);
+        self.catalog.ops.push(Op::Lane(Box::new(op)));
+        Ref {
+            slot,
+            present: M::All,
+        }
+    }
+
+    fn expression(
+        &mut self,
+        node: NodeIndex,
+        step: &Step,
+        input: &Node,
+        arrayed: bool,
+    ) -> Result<Node, Refusal> {
         let Kind::Node {
             body:
                 Body::Expression {
@@ -571,6 +714,7 @@ impl<'g> Builder<'g> {
                     empty,
                     entries,
                     fragments,
+                    opaque,
                     ..
                 },
             transform,
@@ -578,26 +722,6 @@ impl<'g> Builder<'g> {
         else {
             return Err(Refusal::NotExpression);
         };
-        if transform.input_field.is_some() && transform.base.is_none() {
-            return Err(Refusal::DynamicInputField);
-        }
-        if matches!(
-            &step.kind,
-            Kind::Node {
-                body: Body::Expression { walked: true, .. },
-                ..
-            }
-        ) {
-            return Err(Refusal::OverlappingCopies);
-        }
-        if let Some(base) = &transform.base {
-            if matches!(
-                input.resolve(base, &self.catalog)?,
-                Resolved::Leaf(_) | Resolved::Extract(..)
-            ) {
-                return Err(Refusal::ScalarInputField);
-            }
-        }
         if keys.is_empty()
             && transform.input_field.is_none()
             && transform.output_path.is_none()
@@ -615,10 +739,15 @@ impl<'g> Builder<'g> {
             true => vec![p.out],
             false => p.outputs.clone(),
         };
-        if regs.len() != keys.len() {
+        if regs.len() != keys.len() && !keys.is_empty() {
             return Err(Refusal::OutputArity);
         }
-        let aliasable = transform.base.is_none() && !p.opaque() && !p.writes_env && !p.chain;
+        let origin = self.source(node, transform, input, arrayed);
+        let aliasable = matches!(origin, Origin::View(_, None))
+            && !opaque
+            && !p.opaque()
+            && !p.writes_env
+            && !p.chain;
         let mut aliases: Vec<Option<Node>> = Vec::with_capacity(keys.len());
         for (key, fragment) in keys.iter().zip(fragments.iter()) {
             let root = format!("$.{}", key.split('.').next().unwrap_or_default());
@@ -676,12 +805,6 @@ impl<'g> Builder<'g> {
             .zip(aliases.iter_mut())
             .zip(fragments.iter())
         {
-            if keys.iter().filter(|k| *k == key).count() > 1 {
-                return Err(Refusal::DuplicateExpressionKey);
-            }
-            if key.split('.').any(str::is_empty) {
-                return Err(Refusal::EmptyKeySegment);
-            }
             let path = match &transform.output_path {
                 Some(prefix) => format!("{prefix}.{key}"),
                 None => key.to_string(),
@@ -713,19 +836,66 @@ impl<'g> Builder<'g> {
                 )?,
             }
         }
+        if let (true, Some(prefix)) = (keys.is_empty(), &transform.output_path) {
+            out.insert_object(prefix, M::All)?;
+        }
         if !outs.is_empty() {
-            let mut op = self.lane(
-                node,
-                Program::Expression,
-                lane_program,
-                input,
-                transform.base.as_deref(),
-                outs,
-            )?;
+            let mut op = self.lane(node, Program::Expression, lane_program, origin, outs);
             op.own = reduced.map(Box::new);
             op.sources = sources;
             self.catalog.ops.push(Op::Lane(Box::new(op)));
         }
+        self.results.push((node, out.clone()));
+        match transform.pass_through {
+            true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
+            false => Ok(out),
+        }
+    }
+
+    fn assembled(
+        &mut self,
+        node: NodeIndex,
+        step: &Step,
+        input: &Node,
+        arrayed: bool,
+    ) -> Result<Node, Refusal> {
+        let Kind::Node {
+            body: Body::Expression { program, keys, .. },
+            transform,
+        } = &step.kind
+        else {
+            return Err(Refusal::NotExpression);
+        };
+        let p = program.program();
+        let regs = match p.outputs.is_empty() {
+            true => 1,
+            false => p.outputs.len(),
+        };
+        if regs != keys.len() {
+            return Err(Refusal::OutputArity);
+        }
+        let origin = self.source(node, transform, input, arrayed);
+        let from: Vec<SlotId> = keys.iter().map(|_| self.slot(Shape::Dyn)).collect();
+        let op = self.lane(node, Program::Expression, program, origin, from.clone());
+        self.catalog.ops.push(Op::Lane(Box::new(op)));
+        let slot = self.slot(Shape::Dyn);
+        self.catalog.ops.push(Op::Assemble {
+            keys: keys.clone(),
+            from,
+            out: slot,
+        });
+        let leaf = Node {
+            leaf: Some(Ref {
+                slot,
+                present: M::All,
+            }),
+            obj: None,
+            fields: Vec::new(),
+        };
+        let out = match &transform.output_path {
+            Some(path) => Node::wrap(leaf, path),
+            None => leaf,
+        };
         self.results.push((node, out.clone()));
         match transform.pass_through {
             true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
@@ -739,44 +909,48 @@ impl<'g> Builder<'g> {
         step: &Step,
         table: &Table,
         input: &Node,
+        arrayed: bool,
     ) -> Result<Node, Refusal> {
         let Kind::Node { transform, .. } = &step.kind else {
             return Err(Refusal::NotTable);
         };
-        if transform.input_field.is_some() {
-            return Err(Refusal::TableInputField);
-        }
-        let mode = match (table.first_hit(), table.collects(), &transform.output_path) {
-            (true, _, _) => TableMode::First,
-            (false, true, _) => TableMode::Collected,
-            (false, false, _) if transform.output_path.is_some() || !transform.pass_through => {
-                TableMode::Rows
-            }
-            _ => return Err(Refusal::CollectTable),
+        let paths = table.output_paths();
+        let keys: Vec<&str> = paths.iter().map(|path| path.as_ref()).collect();
+        let mode = match (
+            table.first_hit(),
+            table.collects(),
+            CompiledGraph::overlapping(&keys),
+        ) {
+            (true, _, false) => TableMode::First,
+            (false, true, false) => TableMode::Collected,
+            _ => TableMode::Rows,
         };
+        let origin = self.source(node, transform, input, arrayed);
+        let mut scoped = matches!(origin, Origin::Value(_));
         let mut reads: Vec<(Arc<str>, Option<Ref>)> = Vec::new();
         for program in table.programs() {
             let p = program.program();
-            if p.opaque() || p.writes_env || p.chain {
-                return Err(Refusal::TableNeedsRows);
-            }
+            scoped |= p.opaque() || p.writes_env || p.chain;
             for key in p.site_keys.iter() {
                 let Some(key) = key.as_deref() else {
                     continue;
                 };
-                if key.starts_with("$.") {
-                    return Err(Refusal::TableCellRead(Arc::from(key)));
-                }
                 if key == "$" || reads.iter().any(|(k, _)| k.as_ref() == key) {
                     continue;
                 }
-                if key.starts_with('$') && !key.starts_with("$nodes.") {
-                    return Err(Refusal::TableRead(Arc::from(key)));
+                let read = match origin {
+                    Origin::View(view, base) => self.read(view, key, base),
+                    Origin::Value(_) => Read::Row,
+                };
+                match read {
+                    Read::Column(leaf) => reads.push((Arc::from(key), Some(leaf))),
+                    Read::Absent => reads.push((Arc::from(key), None)),
+                    Read::Row => scoped = true,
                 }
-                let leaf = self.read(input, key, None)?;
-                reads.push((Arc::from(key), leaf));
             }
         }
+        let scope = scoped.then(|| self.scoped(node, origin));
+        let replaced = !table.first_hit() && !table.collects() && transform.output_path.is_none();
         let out = match mode {
             TableMode::Rows => {
                 let slot = self.slot(Shape::Dyn);
@@ -787,6 +961,7 @@ impl<'g> Builder<'g> {
                     present: Vec::new(),
                     matched: M::All,
                     mode,
+                    scope,
                 }));
                 match &transform.output_path {
                     Some(path) => {
@@ -812,7 +987,6 @@ impl<'g> Builder<'g> {
                 }
             }
             _ => {
-                let paths = table.output_paths();
                 let mut out = Node::root(M::None);
                 let mut outs = Vec::with_capacity(paths.len());
                 let mut present = Vec::with_capacity(paths.len());
@@ -841,6 +1015,7 @@ impl<'g> Builder<'g> {
                     present,
                     matched,
                     mode,
+                    scope,
                 }));
                 match &transform.output_path {
                     None => out,
@@ -858,7 +1033,7 @@ impl<'g> Builder<'g> {
             }
         };
         self.results.push((node, out.clone()));
-        match transform.pass_through {
+        match transform.pass_through && !replaced {
             true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
             false => Ok(out),
         }
@@ -1150,10 +1325,10 @@ impl<'g> Builder<'g> {
             _ => false,
         };
         let keyed = match pass_through && input.leaf.is_some() {
-            true => Err(Refusal::ArrayInput),
-            false => self.attempt(|b| b.keyed(step)),
+            true => None,
+            false => self.attempt(|b| b.keyed(step)).ok(),
         };
-        let Keyed { view, keys } = keyed.unwrap_or_else(|_| {
+        let Keyed { view, keys } = keyed.unwrap_or_else(|| {
             let leaf = Node {
                 leaf: Some(Ref {
                     slot: out,
@@ -1345,31 +1520,43 @@ impl<'g> Builder<'g> {
         })
     }
 
-    fn looped(&mut self, node: NodeIndex, step: &Step, input: &Node) -> Result<Node, Refusal> {
+    fn looped(
+        &mut self,
+        node: NodeIndex,
+        step: &Step,
+        input: &Node,
+        arrayed: bool,
+    ) -> Result<Node, Refusal> {
         let Kind::Node { transform, .. } = &step.kind else {
             return Err(Refusal::NotLoop);
         };
-        let (Some(path), Some((program, _)), false) =
-            (&transform.output_path, &transform.input_field, step.nodes)
-        else {
-            return Err(Refusal::Loop);
+        let whole = match arrayed {
+            true => Origin::Value(self.whole(input)),
+            false => Origin::View(input, None),
         };
-        let list = match program.path() {
-            Some(source) => self
-                .read(input, source, None)?
-                .ok_or(Refusal::LoopSourceAbsent)?,
-            None => {
-                let slot = self.slot(Shape::Dyn);
-                let op = self.lane(node, Program::Field, program, input, None, vec![slot])?;
-                self.catalog.ops.push(Op::Lane(Box::new(op)));
-                Ref {
-                    slot,
-                    present: M::All,
+        let list = match &transform.input_field {
+            None => self.origin(whole),
+            Some((program, _)) => {
+                let read = match (program.path(), arrayed) {
+                    (Some(source), false) => self.read(input, source, None),
+                    _ => Read::Row,
+                };
+                match read {
+                    Read::Column(list) => list,
+                    Read::Absent => self.null(),
+                    Read::Row => self.field(node, program, whole),
                 }
             }
         };
+        let visible = self.visible.clone();
+        let nodes = self.nodes(step, &visible);
         let out = self.slot(Shape::List);
-        self.catalog.ops.push(Op::Loop { node, list, out });
+        self.catalog.ops.push(Op::Loop {
+            node,
+            list,
+            out,
+            nodes,
+        });
         let leaf = Node {
             leaf: Some(Ref {
                 slot: out,
@@ -1377,6 +1564,10 @@ impl<'g> Builder<'g> {
             }),
             obj: None,
             fields: Vec::new(),
+        };
+        let Some(path) = &transform.output_path else {
+            self.results.push((node, leaf.clone()));
+            return Ok(leaf);
         };
         let output = Node::wrap(leaf, path);
         self.results.push((node, output.clone()));
@@ -1396,7 +1587,7 @@ impl<'g> Builder<'g> {
 
     fn lists(step: &Step, arrayed: bool) -> bool {
         match &step.kind {
-            Kind::Input | Kind::Switch { .. } | Kind::Output => arrayed,
+            Kind::Input | Kind::Switch { .. } | Kind::Output | Kind::Fail(_) => arrayed,
             Kind::Host(_) => true,
             Kind::Node { body, transform } => {
                 (arrayed && transform.pass_through)
@@ -1510,6 +1701,7 @@ impl<'g> Builder<'g> {
     fn segment(mut self, segment: Arc<Segment>, layout: &Layout) -> Result<SegPlan, Refusal> {
         for event in segment.events.iter() {
             let step = self.graph.step_at(event.node).ok_or(Refusal::MissingStep)?;
+            self.visible = event.visible.clone();
             let data = match step.kind {
                 Kind::Input => self.input(layout)?,
                 _ => self.data(&event.parents),
@@ -1531,20 +1723,30 @@ impl<'g> Builder<'g> {
                     self.attempt(|b| b.child(event.node, step, &data, &event.visible))
                 }
                 Kind::Output | Kind::Host(_) => Err(Self::reason(step)),
-                Kind::Node { .. } if arrayed => Err(Refusal::ArrayInput),
-                Kind::Node { .. } => match Plan::analyze_step(step) {
-                    Err(reason) => Err(reason),
-                    Ok(()) => match &step.kind {
-                        Kind::Node { transform, .. } if transform.looped => {
-                            self.attempt(|b| b.looped(event.node, step, &data))
-                        }
-                        Kind::Node {
-                            body: Body::Table(table),
-                            ..
-                        } => self.attempt(|b| b.table(event.node, step, table, &data)),
-                        _ => self.attempt(|b| b.expression(event.node, step, &data)),
-                    },
-                },
+                Kind::Fail(message) => {
+                    self.catalog.ops.push(Op::Fail {
+                        node: event.node,
+                        message: message.clone(),
+                    });
+                    Ok(data.clone())
+                }
+                Kind::Node { transform, .. } if transform.looped => {
+                    self.attempt(|b| b.looped(event.node, step, &data, arrayed))
+                }
+                Kind::Node {
+                    body: Body::Table(table),
+                    ..
+                } => self.attempt(|b| b.table(event.node, step, table, &data, arrayed)),
+                Kind::Node {
+                    body:
+                        Body::Expression {
+                            overlapping: true, ..
+                        },
+                    ..
+                } => self.attempt(|b| b.assembled(event.node, step, &data, arrayed)),
+                Kind::Node { .. } => {
+                    self.attempt(|b| b.expression(event.node, step, &data, arrayed))
+                }
             };
             let output = match planned {
                 Ok(output) => output,
@@ -1608,6 +1810,7 @@ impl<'g> Builder<'g> {
                 let Kind::Switch { first, conditions } = &step.kind else {
                     return Err(Refusal::NotSwitch);
                 };
+                self.visible = visible.clone();
                 let input = self.data(parents);
                 let arrayed = parents.iter().any(|parent| self.arrays.contains(parent));
                 let mut built = Vec::with_capacity(conditions.len());
@@ -1615,50 +1818,19 @@ impl<'g> Builder<'g> {
                     built.push(match condition {
                         Condition::Always => Cond::Always,
                         Condition::Invalid(_) => Cond::Never,
-                        Condition::Program(_) if arrayed => {
-                            let refusal = Refusal::Condition(Box::new(Refusal::ArrayInput));
-                            let reason = Arc::from(refusal.to_string());
-                            self.hosted.push(refusal);
-                            let whole = self.whole(&input);
-                            let nodes = self.nodes(step, visible);
-                            Cond::Rows(Box::new(RowsCond {
-                                index,
-                                node: *node,
-                                input: whole,
-                                nodes,
-                                reason,
-                            }))
-                        }
                         Condition::Program(program) => {
-                            let lane = self.attempt(|b| {
-                                let out = b.slot(Shape::Bool);
-                                b.lane(
-                                    *node,
-                                    Program::Condition(index),
-                                    program,
-                                    &input,
-                                    None,
-                                    vec![out],
-                                )
-                            });
-                            let op = match lane {
-                                Ok(op) => op,
-                                Err(refusal) => {
-                                    let refusal = Refusal::Condition(Box::new(refusal));
-                                    let reason = Arc::from(refusal.to_string());
-                                    self.hosted.push(refusal);
-                                    let whole = self.whole(&input);
-                                    let nodes = self.nodes(step, visible);
-                                    built.push(Cond::Rows(Box::new(RowsCond {
-                                        index,
-                                        node: *node,
-                                        input: whole,
-                                        nodes,
-                                        reason,
-                                    })));
-                                    continue;
-                                }
+                            let origin = match arrayed {
+                                true => Origin::Value(self.whole(&input)),
+                                false => Origin::View(&input, None),
                             };
+                            let out = self.slot(Shape::Bool);
+                            let op = self.lane(
+                                *node,
+                                Program::Condition(index),
+                                program,
+                                origin,
+                                vec![out],
+                            );
                             match op.uniform && program.program().timeless() {
                                 true => {
                                     let scope = zen_expression::Scope::default();
@@ -1743,6 +1915,7 @@ impl SegPlan {
         let segment = graph.child(&self.segment, outcome);
         let builder = Builder {
             graph,
+            visible: Box::default(),
             masks: self.masks.clone(),
             catalog: Catalog {
                 slots: self.slots.clone(),
@@ -1766,51 +1939,6 @@ impl Plan {
         Plan {
             roots: RwLock::new(Vec::new()),
         }
-    }
-
-    pub fn analyze_step(step: &Step) -> Result<(), Refusal> {
-        let schema = step.schema && !matches!(step.kind, Kind::Input);
-        let nodes = step.nodes && !step.statics;
-        if nodes || step.root || step.dynamic || schema {
-            return Err(match (nodes, step.root, step.dynamic) {
-                (true, _, _) => Refusal::Nodes,
-                (_, true, _) => Refusal::Root,
-                (_, _, true) => Self::dynamic(step),
-                _ => Refusal::Schema,
-            });
-        }
-        match &step.kind {
-            Kind::Input | Kind::Output | Kind::Switch { .. } => Ok(()),
-            Kind::Node { .. } => Ok(()),
-            Kind::Host(_) => Err(Builder::reason(step)),
-        }
-    }
-
-    fn dynamic(step: &Step) -> Refusal {
-        let mut programs: Vec<&LaneProgram> = Vec::new();
-        match &step.kind {
-            Kind::Node { body, transform } => {
-                match body {
-                    Body::Expression { program, .. } => programs.push(program),
-                    Body::Table(table) => programs.extend(table.programs()),
-                }
-                programs.extend(transform.input_field.iter().map(|(p, _)| p));
-            }
-            Kind::Switch { conditions, .. } => {
-                programs.extend(conditions.iter().filter_map(|(_, c)| match c {
-                    Condition::Program(p) => Some(p.as_ref()),
-                    _ => None,
-                }))
-            }
-            _ => {}
-        }
-        Refusal::Dynamic(
-            programs
-                .iter()
-                .map(|p| Needs::of(p))
-                .filter(Needs::dynamic)
-                .collect(),
-        )
     }
 
     pub fn verdict(&self, graph: &CompiledGraph, columns: &Columns) -> Result<(), Refusal> {
@@ -1944,6 +2072,7 @@ impl Plan {
     ) -> Bound {
         let builder = Builder {
             graph,
+            visible: Box::default(),
             masks: Masks::default(),
             catalog: Catalog::default(),
             views: Vec::new(),

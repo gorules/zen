@@ -1,7 +1,7 @@
 use crate::compiled::policy::private::{Owned, Privacy, Written};
 use crate::compiled::policy::validator::InputSchema;
 use crate::compiled::policy::PolicyPlan;
-use crate::compiled::shred::{Shaped, Shelved, Shredder};
+use crate::compiled::shred::{Shelved, Shredder};
 use crate::policy::evaluator::EvalArtifact;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -269,11 +269,13 @@ impl<'p, 'l, 'c, 'r> Steps<'p, 'l, 'c, 'r> {
         let absent = |i: usize| !self.probe.optional[i..].iter().any(|o| *o);
         let last = self.probe.prefixes.len();
         for (i, path) in self.probe.prefixes.iter().enumerate() {
-            if let Some(at) = self.lookup.exact(path) {
+            let under = |at: usize| Self::exists(&columns.columns[at].1, row);
+            if let Some(at) = self
+                .lookup
+                .exact(path)
+                .filter(|&at| Self::held(&columns.columns[at].1, row))
+            {
                 let column = &columns.columns[at].1;
-                if !Self::held(column, row) {
-                    return absent(i);
-                }
                 if i + 1 == last {
                     return false;
                 }
@@ -297,10 +299,7 @@ impl<'p, 'l, 'c, 'r> Steps<'p, 'l, 'c, 'r> {
                     _ => false,
                 };
             }
-            if !self
-                .lookup
-                .under(path, |at| Self::exists(&columns.columns[at].1, row))
-            {
+            if !self.lookup.under(path, under) {
                 return absent(i);
             }
         }
@@ -562,10 +561,10 @@ impl Artifact {
             if let Some(error) = self.invalid(request, context.timezone()) {
                 return std::iter::once(Err(error)).collect();
             }
-            if let Variable::Object(_) = request.input {
+            if let Variable::Object(_) | Variable::Null = request.input {
                 let start = std::time::Instant::now();
                 let inputs = std::slice::from_ref(&request.input);
-                let shelved = Shredder::row(&request.input);
+                let shelved = Shredder::row(&Self::shape(&request.input));
                 return self.shredded(plan, requests, inputs, &shelved, context, start, true);
             }
         }
@@ -573,7 +572,7 @@ impl Artifact {
         let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
             (0..requests.len()).map(|_| None).collect();
         let objects: Vec<usize> = (0..requests.len())
-            .filter(|&row| matches!(requests[row].input, Variable::Object(_)))
+            .filter(|&row| matches!(requests[row].input, Variable::Object(_) | Variable::Null))
             .collect();
         if objects.len() < requests.len() {
             let picked: Vec<EvaluateRequest> =
@@ -586,44 +585,26 @@ impl Artifact {
                 .map(|(row, result)| {
                     result.unwrap_or_else(|| match objects.contains(&row) {
                         true => missing(),
-                        false => Err(EvaluationError::Unsupported(Arc::from(
-                            "input is not an object",
-                        ))),
+                        false => Err(EvaluationError::InputValidationFailed {
+                            errors: self.input_schema.validate(&requests[row].input),
+                        }),
                     })
                 })
                 .collect();
         }
         let start = std::time::Instant::now();
         let inputs: Vec<Variable> = requests.iter().map(|r| r.input.clone()).collect();
-        let groups = match Shredder::shaped(&inputs, Self::SHAPE_ROWS, Self::SHAPES) {
-            Shaped::Kept(shelved) => {
-                return self.shredded(plan, requests, &inputs, &shelved, context, start, false)
-            }
-            Shaped::Split(groups) => groups,
-        };
-        for (rows, shelved) in groups {
-            let picked: Vec<EvaluateRequest> =
-                rows.iter().map(|&row| requests[row].clone()).collect();
-            let inputs: Vec<Variable> = rows.iter().map(|&row| inputs[row].clone()).collect();
-            let evaluated: Vec<Evaluated> = self.shredded(
-                plan,
-                &picked,
-                &inputs,
-                &shelved,
-                &context.rows(&rows),
-                start,
-                false,
-            );
-            Self::placed(&mut results, &rows, evaluated);
-        }
-        results
-            .into_iter()
-            .map(|result| result.unwrap_or_else(missing))
-            .collect()
+        let shapes: Vec<Variable> = inputs.iter().map(Self::shape).collect();
+        let shelved = Shredder::layered(&shapes);
+        self.shredded(plan, requests, &inputs, &shelved, context, start, false)
     }
 
-    const SHAPE_ROWS: usize = 16;
-    const SHAPES: usize = 4;
+    fn shape(input: &Variable) -> Variable {
+        match input {
+            Variable::Null => Variable::empty_object(),
+            input => input.clone(),
+        }
+    }
 
     fn placed(
         results: &mut [Option<Result<EvaluationResult, EvaluationError>>],
@@ -664,7 +645,10 @@ impl Artifact {
         (0..requests.len())
             .map(|row| match errors.next().flatten() {
                 None => Ok(EvaluationResult {
-                    output: output.row(row),
+                    output: match inputs[row] {
+                        Variable::Null => Variable::Null,
+                        _ => output.row(row),
+                    },
                     duration,
                     trace: None,
                 }),

@@ -59,14 +59,14 @@ impl PolicyPlan {
                     columns.columns[entry].1,
                 )
                 .or_else(|| {
-                    Shred::of(&columns.columns[entry].1, sheet.rows)
+                    Shred::entity(&columns.columns[entry].1, sheet.rows)
                         .map(|shred| Entity::shredded(name, path, owner, entry, shred))
                 })
             })
             .collect()
     }
 
-    fn absent(&self, artifact: &EvalArtifact, sheet: &Sheet) -> Vec<Arc<str>> {
+    fn absent(&self, sheet: &Sheet) -> Vec<Arc<str>> {
         let missing = |path: &str| {
             !sheet
                 .entries
@@ -95,28 +95,8 @@ impl PolicyPlan {
                 })
         };
         let mut absent: Vec<Arc<str>> = Vec::new();
-        for (_, path, owner) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
-            if absent.contains(path) {
-                continue;
-            }
-            let (mut at, mut above) = (path.clone(), owner.clone());
-            let mut found = false;
-            for _ in 0..16 {
-                if !missing(&at) {
-                    break;
-                }
-                match above
-                    .as_deref()
-                    .and_then(|owner| artifact.entity_sources.get(owner))
-                {
-                    Some(source) => (at, above) = (source.path.clone(), source.owner.clone()),
-                    None => {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if found {
+        for (_, path, _) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
+            if !absent.contains(path) && missing(path) {
                 absent.push(path.clone());
             }
         }
@@ -164,7 +144,7 @@ impl PolicyPlan {
     #[cold]
     fn refusals(&self) {
         for (block, plan) in self.flats().enumerate() {
-            if let (Some(why), None, None) = (plan.refused(), &plan.table, &plan.member) {
+            if let (Some(why), None) = (plan.refused(), &plan.table) {
                 let table = match &self.rule(block).kind {
                     crate::policy::blocks::BlockKind::DecisionTable(ir) => {
                         crate::compiled::table::Table::compile(
@@ -199,7 +179,7 @@ impl PolicyPlan {
             if own.as_ref() != path {
                 return true;
             }
-            if plan.member.is_none() && plan.table.is_none() {
+            if plan.native().is_none() && plan.table.is_none() {
                 return self.rule(block).kind.write_sites().iter().all(|site| {
                     site.path
                         .strip_prefix(prefix.as_str())
@@ -224,7 +204,7 @@ impl PolicyPlan {
                         .all(|k| match k.as_deref() {
                             None => true,
                             Some(k) if k == name || k.starts_with('$') => false,
-                            Some(k) if k == path => Pass::siblings(program, path, name, &keys),
+                            Some(k) if k == path => true,
                             Some(k) => match k.strip_prefix(prefix.as_str()) {
                                 Some(field) => !field.is_empty(),
                                 None => Sheet::related(k, path).is_none(),
@@ -266,12 +246,13 @@ impl PolicyPlan {
                 || matches!(
                     (
                         self.flat(block).native(),
-                        self.flat(block).iterated,
                         &self.flat(block).table,
                         &self.flat(block).iteration
                     ),
-                    (Some(_), false, _, None) | (None, _, Some(_), None)
+                    (Some(_), _, None) | (None, Some(_), None)
                 )
+                || (self.flat(block).iteration.is_some()
+                    && (self.flat(block).native().is_some() || self.flat(block).table.is_some()))
         })
     }
 
@@ -340,27 +321,46 @@ impl PolicyPlan {
         };
         let mut errors = Failures::new(rows);
         sheet.entities = self.entities(artifact, &sheet, columns);
-        let unresolved = self.references(artifact, &mut sheet, columns);
+        let unresolved = self.references(artifact, &mut sheet, columns, context.timezone());
         if !artifact.reference_fields.is_empty() && unresolved.is_none() {
-            return unsupported("reference fields");
+            let reason: Arc<str> = Arc::from("reference fields");
+            return output(
+                rows,
+                Vec::new(),
+                (0..rows)
+                    .map(|row| {
+                        let req = request(row);
+                        Some(
+                            match artifact.stored(&req, context.timezone(), false, validated) {
+                                Err(error) => error,
+                                Ok(_) => EvaluationError::Unsupported(reason.clone()),
+                            },
+                        )
+                    })
+                    .collect(),
+                Paths::default(),
+            );
         }
         if Census::on() {
             self.unentitied(artifact, &sheet);
             self.refusals();
         }
-        let absent = self.absent(artifact, &sheet);
+        let absent = self.absent(&sheet);
         sheet.dates(&artifact.input_schema, context.timezone());
         let mut dated: Option<Vec<bool>> = None;
         let mut erred = false;
-        let sure = Entity::sure(
-            artifact,
-            columns,
-            &sheet.entities,
-            goals,
-            true,
-            unresolved.is_some(),
-            validated,
-        )
+        let sure = match PolicyPlan::unhydrated(artifact) {
+            true => None,
+            false => Entity::sure(
+                artifact,
+                columns,
+                &sheet.entities,
+                goals,
+                true,
+                unresolved.is_some(),
+                validated,
+            ),
+        }
         .map(|mut sure| {
             if let Some(unresolved) = &unresolved {
                 sure.iter_mut()
@@ -372,25 +372,32 @@ impl PolicyPlan {
         let refuse = |errors: &mut Failures, row: usize, why: &str| {
             errors.set(row, EvaluationError::Unsupported(Arc::from(why)));
         };
+        let mut odd: Vec<Option<&str>> = match &unresolved {
+            Some(unresolved) => unresolved
+                .iter()
+                .map(|&missing| missing.then_some("unresolved reference"))
+                .collect(),
+            None => vec![None; rows],
+        };
         for entity in &sheet.entities {
             for &row in entity.hosted.as_deref().unwrap_or_default() {
-                refuse(&mut errors, row, "irregular list");
-                erred = true;
+                odd[row] = Some("irregular list");
             }
         }
         for row in 0..rows {
-            if !errors.is_none(row) || sure.as_ref().is_some_and(|sure| sure[row]) {
-                continue;
-            }
-            if unresolved
-                .as_ref()
-                .is_some_and(|unresolved| unresolved[row])
-            {
-                refuse(&mut errors, row, "unresolved reference");
-                erred = true;
+            let sure = sure.as_ref().is_some_and(|sure| sure[row]);
+            if !errors.is_none(row) || (sure && odd[row].is_none()) {
                 continue;
             }
             let req = request(row);
+            if let Some(why) = odd[row] {
+                match artifact.stored(&req, context.timezone(), false, validated) {
+                    Err(error) => errors.set(row, error),
+                    Ok(_) => refuse(&mut errors, row, why),
+                }
+                erred = true;
+                continue;
+            }
             let dated = dated.get_or_insert_with(|| sheet.dated());
             if !dated[row]
                 && artifact
@@ -438,13 +445,6 @@ impl PolicyPlan {
                 chosen: ByBlock::default(),
                 members: ByBlock::default(),
                 kin: Vec::new(),
-                ordered: false,
-                trusted: Vec::new(),
-                segment: 0,
-                starts: Vec::new(),
-                late: Vec::new(),
-                held: Vec::new(),
-                raised: Vec::new(),
                 faults: Vec::new(),
                 counts: Paths::default(),
                 present: self.gates.iter().map(|_| OnceCell::new()).collect(),
@@ -457,7 +457,6 @@ impl PolicyPlan {
                 }),
             };
             pass.walk(self.root.clone(), live);
-            pass.settle();
             for &(row, why) in pass.fallback.reasons() {
                 if pass.state.failures.is_none(row) {
                     pass.state

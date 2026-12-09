@@ -3,8 +3,8 @@ use super::Run;
 use crate::compiled::census::Census;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::plan::view::{Node, Ref, M};
-use crate::compiled::graph::plan::{RowsCond, RowsOp, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Condition, Kind};
+use crate::compiled::graph::plan::{RowsOp, SegPlan};
+use crate::compiled::graph::{CompiledGraph, Kind};
 use crate::compiled::host::NodeError;
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Bits, Leaf};
@@ -12,7 +12,6 @@ use crate::compiled::shred::Shredder;
 use crate::decision_graph::cleaner::VariableCleaner;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
@@ -372,68 +371,5 @@ impl<'a> Run<'_, 'a> {
             rows,
             Census::elapsed(),
         );
-    }
-
-    pub(super) fn rows_condition(
-        &mut self,
-        seg: &SegPlan,
-        op: &RowsCond,
-        positions: Option<&Rc<[usize]>>,
-    ) -> Vec<u64> {
-        if !Census::on() {
-            return self.conditioned(seg, op, positions);
-        }
-        let start = Instant::now();
-        let bits = self.conditioned(seg, op, positions);
-        let rows = positions.map_or(self.store.rows, |p| p.len());
-        Census::record(
-            format!("switch | {} | rows", op.reason),
-            rows,
-            start.elapsed().as_nanos(),
-        );
-        bits
-    }
-
-    fn conditioned(
-        &mut self,
-        seg: &SegPlan,
-        op: &RowsCond,
-        positions: Option<&Rc<[usize]>>,
-    ) -> Vec<u64> {
-        let mut bits = vec![0u64; self.store.rows.div_ceil(64)];
-        let Some(Kind::Switch { conditions, .. }) =
-            self.graph.step_at(op.node).map(|step| &step.kind)
-        else {
-            return bits;
-        };
-        let Some((_, Condition::Program(program))) = conditions.get(op.index) else {
-            return bits;
-        };
-        let view = Node {
-            leaf: Some(op.input),
-            obj: None,
-            fields: Vec::new(),
-        };
-        let (at, inputs, nodes) = self.inputs(seg, Some(&view), &op.nodes, positions);
-        let scopes: Vec<zen_expression::Scope> = inputs
-            .iter()
-            .enumerate()
-            .map(|(i, input)| CompiledGraph::scope(input, nodes.get(i).and_then(Option::as_ref)))
-            .collect();
-        let context = match program.program().draws {
-            true => self.host.extensions.context.rows(&at),
-            false => self.host.extensions.context.clone(),
-        };
-        for (result, &row) in self
-            .runner
-            .evaluate(program, &context, &scopes)
-            .into_iter()
-            .zip(&at)
-        {
-            if matches!(result, Ok(Variable::Bool(true))) {
-                Bits::set(&mut bits, row, true);
-            }
-        }
-        bits
     }
 }

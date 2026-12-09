@@ -115,7 +115,9 @@ impl CompiledGraph {
         let mut out = Vec::new();
         for step in self.compiled_steps() {
             match &step.kind {
-                Kind::Host(Some(why)) => out.push((step.node.id.clone(), why.clone())),
+                Kind::Host(Some(why)) | Kind::Fail(why) => {
+                    out.push((step.node.id.clone(), why.clone()))
+                }
                 Kind::Switch { conditions, .. } => out.extend(conditions.iter().filter_map(
                     |(_, condition)| match condition {
                         Condition::Invalid(why) => Some((step.node.id.clone(), why.clone())),

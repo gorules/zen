@@ -1,8 +1,6 @@
-use crate::compiled::graph::data::Data;
-use crate::compiled::graph::{Body, CompiledGraph, Kind, Step, Transform};
-use crate::compiled::trace::record::{LoopBody, NodeShape};
+use crate::compiled::graph::{Body, CompiledGraph, Kind, Step};
+use crate::compiled::trace::record::LoopBody;
 use crate::model::DecisionNodeKind;
-use std::rc::Rc;
 
 impl CompiledGraph {
     pub(in crate::compiled::graph) fn keyed_results(step: &Step) -> bool {
@@ -53,63 +51,30 @@ impl CompiledGraph {
             })
     }
 
-    pub(in crate::compiled::graph) fn node_shape(
-        step: &Step,
-        data: Option<&Data<'_>>,
-    ) -> NodeShape {
-        let Kind::Node { body, transform } = &step.kind else {
-            return NodeShape::Hosted;
-        };
-        if transform.looped {
-            let spans = data.and_then(|data| Self::loop_spans(transform, data));
-            let inner = match body {
-                Body::Expression { .. } if Self::keyed_results(step) => LoopBody::Results,
-                Body::Table(table) if table.first_hit() && Self::derived_refs(step) => {
-                    LoopBody::FirstDerived
-                }
-                _ => LoopBody::Other,
-            };
-            return NodeShape::Loop { spans, inner };
-        }
-        match body {
-            Body::Expression { .. } => NodeShape::Expression {
-                keyed: Self::keyed_results(step),
+    pub(in crate::compiled::graph) fn loop_body(step: &Step) -> LoopBody {
+        match &step.kind {
+            Kind::Node {
+                body: Body::Expression { .. },
+                ..
+            } if Self::keyed_results(step) => LoopBody::Results,
+            Kind::Node {
+                body: Body::Table(table),
+                ..
+            } => match table.first_hit() && Self::derived_refs(step) {
+                true => LoopBody::FirstDerived,
+                false => LoopBody::Table {
+                    first: table.first_hit(),
+                },
             },
-            Body::Table(table) => NodeShape::Table {
-                first: table.first_hit(),
-                derived: Self::derived_refs(step),
-            },
+            _ => LoopBody::Other,
         }
     }
 
     pub(in crate::compiled::graph) fn wants_fields(step: &Step) -> bool {
         matches!(
             &step.kind,
-            Kind::Node { body: Body::Table(table), transform }
-                if !transform.looped && !(table.first_hit() && Self::derived_refs(step))
+            Kind::Node { body: Body::Table(table), .. }
+                if !(table.first_hit() && Self::derived_refs(step))
         )
-    }
-
-    fn loop_spans(transform: &Transform, data: &Data<'_>) -> Option<Rc<[(u32, u32)]>> {
-        let source = transform
-            .input_field
-            .as_ref()
-            .and_then(|(program, _)| program.path())?;
-        let mut spans: Vec<(u32, u32)> = Vec::with_capacity(data.len());
-        let mut total = 0u32;
-        if let Some(counts) = data.counts(source) {
-            for count in counts {
-                let count = count?;
-                spans.push((total, count));
-                total += count;
-            }
-            return Some(spans.into());
-        }
-        for list in data.subtree(source).iter() {
-            let count = list.as_array()?.borrow().len() as u32;
-            spans.push((total, count));
-            total += count;
-        }
-        Some(spans.into())
     }
 }

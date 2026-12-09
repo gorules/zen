@@ -66,11 +66,20 @@ impl Units {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Link {
+    pub(super) path: Arc<str>,
+    pub(super) pool: Option<usize>,
+    pub(super) picks: Rc<[usize]>,
+    pub(super) found: Rc<[u64]>,
+}
+
 pub(super) struct Sheet<'a> {
     pub(super) rows: usize,
     pub(super) entries: Vec<Entry<'a>>,
     pub(super) entities: Vec<Entity<'a>>,
     pub(super) refs: Vec<Arc<str>>,
+    pub(super) links: Vec<Link>,
     order: Vec<usize>,
 }
 
@@ -108,6 +117,7 @@ impl<'a> Sheet<'a> {
             entries,
             entities: Vec::new(),
             refs: Vec::new(),
+            links: Vec::new(),
         })
     }
 
@@ -278,28 +288,49 @@ impl<'a> Sheet<'a> {
         }
     }
 
-    pub(super) fn resolve(
-        &mut self,
-        keys: &[Arc<str>],
-        fields: Vec<(Arc<str>, Leaf<'a>, Option<Rc<[u64]>>)>,
-    ) {
-        for entry in self.entries.iter_mut() {
-            if keys.iter().any(|key| *key == entry.path) {
-                entry.dead = true;
-            }
+    pub(super) fn kill(&mut self, path: &str) {
+        self.entries
+            .iter_mut()
+            .filter(|entry| {
+                Self::related(&entry.path, path)
+                    .is_some_and(|order| order != std::cmp::Ordering::Less)
+            })
+            .for_each(|entry| entry.dead = true);
+    }
+
+    pub(super) fn linked(&mut self, path: Arc<str>, leaf: Leaf<'a>, present: Vec<u64>) {
+        let present: Option<Rc<[u64]>> =
+            (!Bits::full(&present, 0, self.rows)).then(|| present.into());
+        let leaf = match &present {
+            Some(bits) => Leaf::masked(leaf, bits),
+            None => leaf,
+        };
+        let previous = self
+            .entries
+            .iter()
+            .rposition(|entry| !entry.dead && entry.input && entry.path == path);
+        if let Some(at) = previous {
+            self.entries[at].dead = true;
         }
-        for (path, leaf, present) in fields {
-            self.push(
-                Entry {
-                    path,
-                    leaf,
-                    present,
-                    input: true,
-                    dead: false,
-                },
-                None,
-            );
-        }
+        self.push(
+            Entry {
+                path,
+                leaf,
+                present,
+                input: true,
+                dead: false,
+            },
+            previous,
+        );
+    }
+
+    pub(super) fn single(&mut self, link: &Link, name: &str, leaf: &Leaf<'a>) {
+        let picked = leaf.pick(&link.picks);
+        let present = Bits::of(self.rows, |row| {
+            Bits::get(&link.found, row) && picked.valid_at(row)
+        });
+        let path = Arc::from([&*link.path, ".", name].concat());
+        self.linked(path, picked, present);
     }
 
     pub(super) fn present(entry: &Entry, row: usize) -> bool {
@@ -309,7 +340,17 @@ impl<'a> Sheet<'a> {
             .is_none_or(|present| Bits::get(present, row))
     }
 
-    pub(super) fn relink(&mut self, pool: usize) {
+    pub(super) fn relink(&mut self, pool: usize, name: &str) {
+        if let Some(field) = self.entities[pool].field(name) {
+            let leaf = self.entities[pool].view(field);
+            let links: Vec<Link> = self
+                .links
+                .iter()
+                .filter(|link| link.pool == Some(pool))
+                .cloned()
+                .collect();
+            links.iter().for_each(|link| self.single(link, name, &leaf));
+        }
         for at in 0..self.entities.len() {
             let Some(index) = self.entities[at]
                 .link
@@ -328,6 +369,7 @@ impl<'a> Sheet<'a> {
         self.entities.get(at).is_some_and(|entity| {
             entity.active
                 && (entity.link.is_some()
+                    || self.links.iter().any(|link| link.pool == Some(at))
                     || self.entities.iter().any(|other| {
                         other.active && other.link.as_ref().is_some_and(|(pool, _)| *pool == at)
                     }))

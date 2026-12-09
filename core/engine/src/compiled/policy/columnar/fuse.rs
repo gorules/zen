@@ -200,7 +200,7 @@ impl Fused {
             if member && Self::siblings(plan, block) {
                 return None;
             }
-            let (unit, sunk) = Self::entries(plan, block, member)?;
+            let (unit, sunk) = Self::entries(plan, block)?;
             entries.extend(unit);
             sinks.extend(sunk);
         }
@@ -234,11 +234,7 @@ impl Fused {
         })
     }
 
-    pub(super) fn entries(
-        plan: &PolicyPlan,
-        block: usize,
-        member: bool,
-    ) -> Option<(Vec<Fusion>, Vec<Sink>)> {
+    pub(super) fn entries(plan: &PolicyPlan, block: usize) -> Option<(Vec<Fusion>, Vec<Sink>)> {
         let mut entries: Vec<Fusion> = Vec::new();
         let mut sinks = Vec::new();
         if let BlockKind::DecisionTable(ir) = &plan.rule(block).kind {
@@ -252,10 +248,7 @@ impl Fused {
             }
             return Some((entries, sinks));
         }
-        let native = match member {
-            true => Pass::native(plan, block)?,
-            false => plan.flat(block).native()?,
-        };
+        let native = plan.flat(block).native()?;
         match native {
             Native::Expression { key, program } => {
                 entries.push(Fusion::Output {
@@ -401,7 +394,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         self.prune(rows, &mut seen);
         let mut items: smallvec::SmallVec<[Item; 2]> = smallvec::SmallVec::new();
         self.schedule(events, rows, &mut items);
-        self.trust(&items);
         for item in &items {
             self.prune(rows, &mut seen);
             if rows.is_empty() {
@@ -419,42 +411,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
         self.prune(rows, &mut seen);
         last
-    }
-
-    fn trust(&mut self, items: &[Item]) {
-        let blocks = self.plan.blocks.rules.len();
-        if self.trusted.len() != blocks {
-            self.trusted = vec![false; blocks];
-        }
-        if self.starts.len() != blocks {
-            self.starts = vec![(usize::MAX, usize::MAX); blocks];
-        }
-        self.segment += 1;
-        let spans = || items.iter().flat_map(|item| item.units.iter());
-        spans().for_each(|span| self.trusted[span.block] = true);
-        let segment = self.segment;
-        spans().for_each(|span| {
-            let at = &mut self.starts[span.block];
-            *at = match at.0 == segment {
-                true => (segment, at.1.min(span.start)),
-                false => (segment, span.start),
-            };
-        });
-        let mut floor = usize::MAX;
-        for item in items.iter().rev() {
-            for span in &item.units {
-                self.trusted[span.block] &= span.start < floor;
-            }
-            floor = item
-                .units
-                .iter()
-                .map(|span| span.start)
-                .fold(floor, usize::min);
-        }
-    }
-
-    pub(super) fn trusts(&self, block: usize) -> bool {
-        self.trusted.get(block).copied().unwrap_or(false)
     }
 
     fn prune(&self, rows: &mut super::Live, seen: &mut Option<usize>) {
@@ -476,9 +432,9 @@ impl<'s, 'a> Pass<'s, 'a> {
         self.counts.laned += item.units.len();
         let census = Census::on().then(|| (Instant::now(), rows.len(), item.domain.is_some()));
         let several = blocks.len() > 1
-            || blocks.first().is_some_and(|&block| {
-                Self::several(self.plan, block, item.domain.flatten().is_some())
-            });
+            || blocks
+                .first()
+                .is_some_and(|&block| Self::several(self.plan, block));
         let group = match (item.domain, several) {
             (Some(domain), true) => self.regroup(item, rows).and_then(|entity| {
                 let fused = self
@@ -490,13 +446,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             _ => None,
         };
         match group {
-            Some((fused, entity)) => {
-                self.ordered = blocks.first().is_some_and(|&block| self.trusts(block));
-                self.fused(&fused, &blocks, entity, rows)
-            }
+            Some((fused, entity)) => self.fused(&fused, &blocks, entity, rows),
             None => {
                 for span in &item.units {
-                    self.ordered = self.trusts(span.block);
                     for event in &events[span.start..span.start + span.len] {
                         self.prune(rows, seen);
                         if rows.is_empty() {
@@ -516,12 +468,8 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    fn several(plan: &PolicyPlan, block: usize, member: bool) -> bool {
-        let native = match member {
-            true => Pass::native(plan, block),
-            false => plan.flat(block).native(),
-        };
-        matches!(native, Some(Native::Assertion { conditions, .. }) if conditions.len() > 1)
+    fn several(plan: &PolicyPlan, block: usize) -> bool {
+        matches!(plan.flat(block).native(), Some(Native::Assertion { conditions, .. }) if conditions.len() > 1)
     }
 
     fn regroup(&self, item: &Item, rows: &[usize]) -> Option<Option<usize>> {
@@ -681,7 +629,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 };
                 let native = match entity {
                     Some(_) => Pass::native(plan, block).ok_or("member block not native")?,
-                    None if plan.flat(block).iterated => return Err("iterated block"),
                     None => plan.flat(block).native().ok_or("block not native")?,
                 };
                 match (native, len) {

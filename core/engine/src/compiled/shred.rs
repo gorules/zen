@@ -63,11 +63,6 @@ impl Drop for Shelved {
     }
 }
 
-pub(crate) enum Shaped {
-    Kept(Shelved),
-    Split(Vec<(Vec<usize>, Shelved)>),
-}
-
 impl Shelved {
     pub(crate) fn whole(values: &[Variable]) -> Self {
         Self {
@@ -96,6 +91,7 @@ pub(crate) struct Shred {
     pub frame: Frame,
     pub fields: Vec<(Arc<str>, Array)>,
     pub hosted: Rc<[usize]>,
+    pub items: Option<Rc<[u64]>>,
 }
 
 impl Shredder {
@@ -165,24 +161,23 @@ impl Shredder {
             .collect()
     }
 
-    pub(crate) fn shaped(inputs: &[Variable], least: usize, most: usize) -> Shaped {
-        let (shredder, clashing) = Self::scanned(inputs);
-        let Some((groups, rest)) = shredder.shapes(&clashing, least, most) else {
-            let clashing = shredder.paths(&clashing);
-            return Shaped::Kept(Self::shelved(inputs, shredder, clashing));
-        };
-        let mut split: Vec<(Vec<usize>, Shelved)> = groups
-            .into_iter()
-            .map(|rows| {
-                let shelved = shredder.picked(&rows);
-                (rows, shelved)
+    pub(crate) fn layered(inputs: &[Variable]) -> Shelved {
+        let rows = inputs.len();
+        let mut shredder = Self::new(rows);
+        for (row, input) in inputs.iter().enumerate() {
+            shredder.kept(input, 0, row);
+        }
+        let mut columns: Vec<Option<_>> = shredder.columns.into_iter().map(Some).collect();
+        let fields = shredder
+            .nodes
+            .iter()
+            .filter_map(|node| columns[node.column?].take())
+            .map(|(path, values, present)| {
+                let leaf = Self::field(&path, values, present, rows);
+                (path, leaf)
             })
             .collect();
-        if !rest.is_empty() {
-            let picked: Vec<Variable> = rest.iter().map(|&row| inputs[row].clone()).collect();
-            split.push((rest, Self::rows(&picked)));
-        }
-        Shaped::Split(split)
+        Shelved { rows, fields }
     }
 
     fn scanned(inputs: &[Variable]) -> (Self, Vec<usize>) {
@@ -196,82 +191,6 @@ impl Shredder {
             })
             .collect();
         (shredder, clashing)
-    }
-
-    fn shapes(
-        &self,
-        clashing: &[usize],
-        least: usize,
-        most: usize,
-    ) -> Option<(Vec<Vec<usize>>, Vec<usize>)> {
-        if clashing.is_empty() {
-            return None;
-        }
-        let present: Vec<&[u64]> = clashing
-            .iter()
-            .filter_map(|&node| self.nodes[node].column)
-            .map(|column| self.columns[column].2.as_slice())
-            .collect();
-        let mut index: ahash::HashMap<Vec<u64>, usize> = Default::default();
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut signature = vec![0u64; present.len().div_ceil(64)];
-        for row in 0..self.rows {
-            signature.fill(0);
-            for (at, bits) in present.iter().enumerate() {
-                if Bits::get(bits, row) {
-                    Bits::set(&mut signature, at, true);
-                }
-            }
-            let group = match index.get(&signature) {
-                Some(&group) => group,
-                None => {
-                    groups.push(Vec::new());
-                    index.insert(signature.clone(), groups.len() - 1);
-                    groups.len() - 1
-                }
-            };
-            groups[group].push(row);
-        }
-        let mut order: Vec<usize> = (0..groups.len())
-            .filter(|&group| groups[group].len() >= least)
-            .collect();
-        order.sort_by_key(|&group| std::cmp::Reverse(groups[group].len()));
-        order.truncate(most);
-        let split: Vec<Vec<usize>> = order
-            .iter()
-            .map(|&group| std::mem::take(&mut groups[group]))
-            .collect();
-        let mut rest: Vec<usize> = groups.into_iter().flatten().collect();
-        rest.sort_unstable();
-        (!split.is_empty() && (split.len() > 1 || !rest.is_empty())).then_some((split, rest))
-    }
-
-    fn picked(&self, rows: &[usize]) -> Shelved {
-        let fields = self
-            .columns
-            .iter()
-            .filter_map(|(path, values, present)| {
-                let mut kept = vec![0u64; rows.len().div_ceil(64)];
-                let mut any = false;
-                let values: Vec<Variable> = rows
-                    .iter()
-                    .enumerate()
-                    .map(|(at, &row)| match Bits::get(present, row) {
-                        true => {
-                            Bits::set(&mut kept, at, true);
-                            any = true;
-                            values[row].clone()
-                        }
-                        false => Variable::Null,
-                    })
-                    .collect();
-                any.then(|| (path.clone(), Self::field(path, values, kept, rows.len())))
-            })
-            .collect();
-        Shelved {
-            rows: rows.len(),
-            fields,
-        }
     }
 
     fn field(
@@ -1026,9 +945,17 @@ impl FieldBuilder {
         self.len += 1;
     }
 
-    fn run<'v>(&mut self, mut values: impl Iterator<Item = &'v Variable>, capacity: usize) {
+    fn run<'v>(
+        &mut self,
+        mut values: impl Iterator<Item = &'v Variable>,
+        capacity: usize,
+        nulls: bool,
+    ) {
         while let Some(value) = self.quick(&mut values) {
-            self.push(value, capacity);
+            match (nulls, value) {
+                (true, Variable::Null) => self.missing(),
+                _ => self.push(value, capacity),
+            }
         }
     }
 
@@ -1144,16 +1071,18 @@ struct ListBuilder {
     fields: Vec<FieldBuilder>,
     shapes: Vec<(Rc<Shape>, Vec<usize>)>,
     hosted: Vec<usize>,
+    voids: Option<Vec<usize>>,
 }
 
 impl ListBuilder {
     const CHUNK: usize = 64;
 
-    fn new(rows: usize, capacity: usize) -> Self {
+    fn new(rows: usize, capacity: usize, nulls: bool, voids: bool) -> Self {
         let mut offsets = Vec::with_capacity(rows + 1);
         offsets.push(0);
         Self {
-            nulls: false,
+            voids: voids.then(Vec::new),
+            nulls,
             primitive: false,
             rows,
             offsets,
@@ -1219,11 +1148,17 @@ impl ListBuilder {
             self.children += 1;
             return Some(());
         }
-        let Variable::Object(map) = item else {
-            return None;
-        };
         let child = self.children;
-        let map = map.borrow();
+        let map = match (item, &mut self.voids) {
+            (Variable::Object(map), _) => map.borrow(),
+            (Variable::Null, Some(voids)) => {
+                voids.push(child);
+                self.fields.iter_mut().for_each(FieldBuilder::missing);
+                self.children += 1;
+                return Some(());
+            }
+            _ => return None,
+        };
         let touched = match map.slots() {
             Some((_, values)) => {
                 let layout = self.layout(map.shape()?)?;
@@ -1268,6 +1203,9 @@ impl ListBuilder {
             self.fields
                 .iter_mut()
                 .for_each(|field| field.truncate(start));
+            if let Some(voids) = &mut self.voids {
+                voids.retain(|&child| child < start);
+            }
             self.children = start;
             self.host(row);
         }
@@ -1373,7 +1311,7 @@ impl ListBuilder {
     }
 
     fn spread(&mut self, items: &[(usize, Ref<'_, [Variable]>)]) {
-        let (capacity, start) = (self.capacity, self.children - items.len());
+        let (capacity, start, nulls) = (self.capacity, self.children - items.len(), self.nulls);
         let shapes = &self.shapes;
         for (index, field) in self.fields.iter_mut().enumerate() {
             let slot = |layout: usize| {
@@ -1392,9 +1330,11 @@ impl ListBuilder {
                 Some(at) => field.run(
                     items.iter().filter_map(|(_, values)| values.get(at)),
                     capacity,
+                    nulls,
                 ),
                 None => items.iter().for_each(|(layout, values)| {
                     match slot(*layout).and_then(|at| values.get(at)) {
+                        Some(Variable::Null) if nulls => field.missing(),
                         Some(value) => field.push(value, capacity),
                         None => field.missing(),
                     }
@@ -1408,6 +1348,13 @@ impl ListBuilder {
             true => None,
             false => Some(Rc::from(self.validity)),
         };
+        let items = self.voids.filter(|voids| !voids.is_empty()).map(|voids| {
+            let mut bits = Bits::ones(self.children);
+            voids
+                .iter()
+                .for_each(|&child| Bits::set(&mut bits, child, false));
+            Rc::from(bits)
+        });
         Shred {
             frame: Frame {
                 offsets: self.offsets.into(),
@@ -1416,11 +1363,32 @@ impl ListBuilder {
             },
             fields: self.fields.into_iter().map(FieldBuilder::array).collect(),
             hosted: self.hosted.into(),
+            items,
         }
     }
 }
 
 impl Shred {
+    pub(crate) fn scalars(values: &[Variable]) -> Option<Array> {
+        let mut field = FieldBuilder::new(Arc::from(""), 0, false);
+        for value in values {
+            match value {
+                Variable::Null => field.missing(),
+                Variable::Number(_) | Variable::String(_) | Variable::Bool(_) => {
+                    field.push(value, values.len());
+                    if matches!(field.cells, Cells::Any(_)) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if matches!(field.cells, Cells::Empty) {
+            return None;
+        }
+        Some(field.array().1)
+    }
+
     pub fn plain(column: &Column) -> Option<Shred> {
         let (Values::Any([Variable::Array(items)]), true) = (column.values, column.valid(0)) else {
             return None;
@@ -1468,13 +1436,27 @@ impl Shred {
             },
             fields,
             hosted: Rc::from([]),
+            items: None,
         })
     }
 
     pub fn of(column: &Column, rows: usize) -> Option<Shred> {
+        Self::shred(column, rows, false, false)
+    }
+
+    pub fn entity(column: &Column, rows: usize) -> Option<Shred> {
+        Self::shred(column, rows, false, true)
+    }
+
+    pub fn sparse(column: &Column, rows: usize) -> Option<Shred> {
+        Self::shred(column, rows, true, true)
+    }
+
+    fn shred(column: &Column, rows: usize, nulls: bool, voids: bool) -> Option<Shred> {
         let capacity = match column.values {
             Values::Any(values) => {
-                if let Some(shred) = ListBuilder::new(rows, 0).uniform(column, values) {
+                if let Some(shred) = ListBuilder::new(rows, 0, nulls, voids).uniform(column, values)
+                {
                     return shred;
                 }
                 values
@@ -1489,34 +1471,7 @@ impl Shred {
             Values::List { child, .. } => child.len(),
             _ => return None,
         };
-        ListBuilder::new(rows, capacity).each(column)
-    }
-}
-
-impl Normalizer {
-    pub(crate) fn scalar(values: &Values) -> bool {
-        match values {
-            Values::Scaled { .. }
-            | Values::I64(_)
-            | Values::Dec(_)
-            | Values::Bool { .. }
-            | Values::Text { .. }
-            | Values::Utf8 { .. } => true,
-            Values::Dict { values, .. } => match values {
-                Dictionary::Scaled { .. } | Dictionary::Bool { .. } | Dictionary::Text { .. } => {
-                    true
-                }
-                Dictionary::Column(column) => matches!(
-                    column.values,
-                    Values::Scaled { .. }
-                        | Values::Bool { .. }
-                        | Values::Text { .. }
-                        | Values::Utf8 { .. }
-                ),
-                Dictionary::Any(_) => false,
-            },
-            _ => false,
-        }
+        ListBuilder::new(rows, capacity, nulls, voids).each(column)
     }
 }
 
@@ -1761,14 +1716,27 @@ mod tests {
                     _ => 0,
                 })
                 .sum();
-            let generic = ListBuilder::new(count, capacity).each(&column);
+            let generic = ListBuilder::new(count, capacity, false, false).each(&column);
             coded += recoded(&generic);
             let expected = render(generic);
-            if let Some(shred) = ListBuilder::new(count, capacity).uniform(&column, &rows) {
+            if let Some(shred) =
+                ListBuilder::new(count, capacity, false, false).uniform(&column, &rows)
+            {
                 uniform += 1;
                 assert_eq!(render(shred), expected, "round {round}");
             }
             assert_eq!(render(Shred::of(&column, count)), expected, "round {round}");
+            let sparse = render(ListBuilder::new(count, capacity, true, true).each(&column));
+            if let Some(shred) =
+                ListBuilder::new(count, capacity, true, true).uniform(&column, &rows)
+            {
+                assert_eq!(render(shred), sparse, "round {round}");
+            }
+            assert_eq!(
+                render(Shred::sparse(&column, count)),
+                sparse,
+                "round {round}"
+            );
         }
         assert!(uniform > 1000 && coded > 1000, "{uniform} {coded}");
     }
@@ -1848,60 +1816,28 @@ mod tests {
     }
 
     #[test]
-    fn batch_rows_split_by_the_shape_of_clashing_paths() {
+    fn layered_rows_put_shells_before_the_paths_under_them() {
         let rows: Vec<Variable> = [
-            json!({"a": null}),
-            json!({"a": {"b": 1}}),
-            json!({"a": {"b": 2}}),
+            json!({"a": {"b": {"c": 1}}}),
             json!({"a": {}}),
-            json!({"a": null, "z": 1}),
-            json!({"z": 2}),
-            json!({"a": {"b": 3}}),
+            json!({"a": {"b": "x"}, "z": 1}),
+            json!({"a": null}),
         ]
         .into_iter()
         .map(Variable::from)
         .collect();
-        let same = |picked: &Shelved, group: &[usize]| {
-            let inputs: Vec<Variable> = group.iter().map(|&row| rows[row].clone()).collect();
-            let fresh = Shredder::rows(&inputs);
-            let mut want = paths(&fresh);
-            let mut got = paths(picked);
-            want.sort();
-            got.sort();
-            assert_eq!(got, want, "paths of {group:?}");
-            for (path, leaf) in &picked.fields {
-                let (_, other) = fresh.fields.iter().find(|(p, _)| p == path).unwrap();
-                for row in 0..group.len() {
-                    assert_eq!(leaf.get(row), other.get(row), "{path} row {row}");
-                    assert_eq!(
-                        leaf.column().valid(row),
-                        other.column().valid(row),
-                        "{path} row {row}"
-                    );
-                }
-            }
-        };
-        let Shaped::Split(groups) = Shredder::shaped(&rows, 2, 4) else {
-            panic!("expected a split");
-        };
-        let found: Vec<&[usize]> = groups.iter().map(|(group, _)| group.as_slice()).collect();
-        assert_eq!(found, [&[1, 2, 5, 6][..], &[0, 3, 4][..]]);
-        for (group, shelved) in &groups {
-            same(shelved, group);
-        }
-        let Shaped::Split(groups) = Shredder::shaped(&rows, 4, 4) else {
-            panic!("expected a split");
-        };
-        let found: Vec<&[usize]> = groups.iter().map(|(group, _)| group.as_slice()).collect();
-        assert_eq!(found, [&[1, 2, 5, 6][..], &[0, 3, 4][..]]);
-        for (group, shelved) in &groups {
-            same(shelved, group);
-        }
-        assert!(matches!(Shredder::shaped(&rows, 5, 4), Shaped::Kept(_)));
-        assert!(matches!(
-            Shredder::shaped(&rows[1..3], 1, 4),
-            Shaped::Kept(_)
-        ));
+        let shelved = Shredder::layered(&rows);
+        assert_eq!(paths(&shelved), ["a", "a.b", "a.b.c", "z"]);
+        let column = |at: usize| shelved.fields[at].1.column();
+        let shell = column(0);
+        assert_eq!(
+            (0..4).map(|row| shell.valid(row)).collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
+        assert_eq!(shell.variable(1).to_value(), json!({}));
+        assert_eq!(shelved.fields[1].1.get(2).to_value(), json!("x"));
+        assert!(!column(1).valid(0));
+        assert_eq!(shelved.fields[2].1.get(0).to_value(), json!(1));
     }
 
     #[test]

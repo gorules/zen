@@ -27,6 +27,7 @@ pub(super) struct Entity<'a> {
     pub active: bool,
     pub hosted: Option<Rc<[usize]>>,
     pub link: Option<(usize, Rc<[usize]>)>,
+    pub items: Option<Rc<[u64]>>,
     cache: Option<Vec<Variable>>,
 }
 
@@ -65,11 +66,12 @@ impl<'a> Entity<'a> {
         let items: Vec<Column> = parts
             .iter()
             .zip(&shredded)
-            .map(|(fields, entity)| {
-                Column::new(Values::Struct {
+            .map(|(fields, entity)| Column {
+                values: Values::Struct {
                     fields,
                     len: entity.frame.children,
-                })
+                },
+                validity: entity.items(),
             })
             .collect();
         let lists: Vec<(usize, Column)> = items
@@ -116,9 +118,7 @@ impl<'a> Entity<'a> {
         let Values::Struct { fields, len } = child.values else {
             return None;
         };
-        if Bits::partial(child.validity, len).is_some() {
-            return None;
-        }
+        let items = Bits::validity(child.validity, len).map(Rc::from);
         let fields = fields
             .iter()
             .map(|(name, column)| Field {
@@ -144,6 +144,7 @@ impl<'a> Entity<'a> {
             active: true,
             hosted: None,
             link: None,
+            items,
             cache: None,
         })
     }
@@ -154,6 +155,7 @@ impl<'a> Entity<'a> {
         frame: Frame,
         fields: Vec<Field<'a>>,
         link: Option<(usize, Rc<[usize]>)>,
+        items: Option<Rc<[u64]>>,
     ) -> Self {
         Self {
             name: Arc::from(""),
@@ -165,11 +167,25 @@ impl<'a> Entity<'a> {
             active: true,
             hosted: None,
             link,
+            items,
             cache: None,
         }
     }
 
+    pub fn items(&self) -> Option<(&[u64], usize)> {
+        self.items.as_deref().map(|bits| (bits, 0))
+    }
+
+    pub fn void(&self, child: usize) -> bool {
+        self.items
+            .as_ref()
+            .is_some_and(|items| !Bits::get(items, child))
+    }
+
     pub fn gathered(&self, index: &Rc<[usize]>) -> Vec<Field<'a>> {
+        if self.frame.children == 0 {
+            return Vec::new();
+        }
         self.fields
             .iter()
             .map(|field| Field {
@@ -216,6 +232,7 @@ impl<'a> Entity<'a> {
             active: true,
             hosted: Some(shred.hosted),
             link: None,
+            items: shred.items,
             cache: None,
         }
     }
@@ -230,6 +247,10 @@ impl<'a> Entity<'a> {
 
     pub fn overlaps(&self, name: &str) -> bool {
         self.fields.iter().any(|f| DotPath::nested(&f.name, name))
+    }
+
+    pub fn holds(&self, field: usize, child: usize) -> bool {
+        Self::present(&self.fields[field], child)
     }
 
     fn present(field: &Field, child: usize) -> bool {
@@ -265,6 +286,9 @@ impl<'a> Entity<'a> {
     }
 
     fn object(&self, child: usize) -> Variable {
+        if self.void(child) {
+            return Variable::Null;
+        }
         let present = self
             .fields
             .iter()
@@ -332,8 +356,13 @@ impl<'a> Entity<'a> {
                 )
             })
             .collect();
+        let nulled = self.items.as_ref().map(|items| {
+            let mut nulled: Vec<u64> = items.iter().map(|word| !word).collect();
+            Bits::trim(&mut nulled, self.frame.children);
+            Rc::from(nulled)
+        });
         Leaf::Records(Rc::new(crate::compiled::leaf::Records::new(
-            rows, offsets, valid, fields, None,
+            rows, offsets, valid, fields, nulled,
         )))
     }
 
@@ -363,10 +392,11 @@ impl<'a> Entity<'a> {
         let total = self.frame.children;
         let full = kids.len() == total;
         let (leaf, present) = match full {
-            true => (leaf, None),
+            true => (leaf, self.items.clone()),
             false => {
                 let mut bits = vec![0u64; total.div_ceil(64)];
                 kids.iter()
+                    .filter(|&&child| !self.void(child))
                     .for_each(|&child| Bits::set(&mut bits, child, true));
                 (
                     Leaf::scattered(leaf, kids.clone(), total),

@@ -688,7 +688,8 @@ fn d19_whitespace_cell() {
     let table = Table::new("first", &[Some("n")], &["a"], &[&["  ", "1"], &["", "2"]]);
     table
         .run(json!({"n": 6}))
-        .expect(r#"{"a":1}"#, "ERROR ExpressionFailed/ParserError");
+        .released(None, Some("ERROR ExpressionFailed/ParserError"))
+        .expect(r#"{"a":1}"#, r#"{"n":6,"a":1}"#);
 }
 
 #[test]
@@ -701,7 +702,8 @@ fn d20_unparsable_cell() {
     );
     table
         .run(json!({"n": 6}))
-        .expect(r#"{"a":2}"#, "ERROR ExpressionFailed/ParserError");
+        .released(None, Some("ERROR ExpressionFailed/ParserError"))
+        .expect(r#"{"a":2}"#, "ERROR ExpressionFailed/VMError");
 }
 
 #[test]

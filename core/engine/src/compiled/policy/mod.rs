@@ -15,7 +15,6 @@ use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
 use crate::compiled::table::{Table, TableIr};
 use crate::policy::blocks::Block;
 use crate::policy::blocks::{AssertionIr, BlockKind, MatchIr};
-use crate::workspace::types::BlockRef;
 use crate::workspace::EvaluationError;
 use schedule::{Blocks, Demand, End, Replay, Segment};
 use std::cell::RefCell;
@@ -24,7 +23,6 @@ use zen_expression::context::EvaluationContext;
 use zen_expression::lane::SourceInfo;
 use zen_expression::lane::{LaneProgram, LaneRunner};
 use zen_expression::ExpressionKind;
-use zen_types::path::DotPath;
 
 enum Native {
     Expression {
@@ -49,6 +47,7 @@ enum Refused {
     Kind,
     Iterated,
     Compile(Arc<str>),
+    Unparsed(Arc<str>),
 }
 
 impl std::fmt::Display for Refused {
@@ -57,14 +56,19 @@ impl std::fmt::Display for Refused {
             Refused::Kind => f.write_str("block kind"),
             Refused::Iterated => f.write_str("iteration not lane safe"),
             Refused::Compile(why) => write!(f, "compile: {why}"),
+            Refused::Unparsed(expression) => write!(f, "does not parse: {expression}"),
         }
     }
 }
 
 impl Native {
     fn program(source: &str, label: u64) -> Result<LaneProgram, Refused> {
-        LaneProgram::located(source, ExpressionKind::Standard, label)
-            .map_err(|e| Refused::Compile(Arc::from(e.to_string())))
+        LaneProgram::located(source, ExpressionKind::Standard, label).map_err(|e| {
+            match zen_expression::compile_expression(source) {
+                Err(_) => Refused::Unparsed(Arc::from(source)),
+                Ok(_) => Refused::Compile(Arc::from(e.to_string())),
+            }
+        })
     }
 
     fn optional(source: &str, label: u64) -> Result<Option<LaneProgram>, Refused> {
@@ -141,9 +145,7 @@ impl Native {
 
 struct BlockPlan {
     native: Result<Native, Refused>,
-    iterated: bool,
     table: Option<Table>,
-    member: Option<Native>,
     iteration: Option<Iteration>,
 }
 
@@ -231,28 +233,15 @@ impl PolicyPlan {
         let plans = blocks
             .rules
             .iter()
-            .zip(&blocks.refs)
-            .map(|(rule, owner)| {
-                let iteration = artifact.iteration(rule);
-                let (native, iterated) = match &iteration {
-                    None => (Native::compile(rule), false),
-                    Some((_, path, _)) if Self::lane_safe(artifact, owner, rule, path) => {
-                        (Native::compile(rule), true)
+            .map(|rule| BlockPlan {
+                native: Native::compile(rule),
+                table: match &rule.kind {
+                    BlockKind::DecisionTable(ir) if !ir.draws() => {
+                        Table::compile(TableIr::policy(ir)).ok()
                     }
-                    Some(_) => (Err(Refused::Iterated), false),
-                };
-                BlockPlan {
-                    native,
-                    iterated,
-                    table: match &rule.kind {
-                        BlockKind::DecisionTable(ir) if !ir.draws() => {
-                            Table::compile(TableIr::policy(ir)).ok()
-                        }
-                        _ => None,
-                    },
-                    member: iteration.as_ref().and_then(|_| Native::compile(rule).ok()),
-                    iteration,
-                }
+                    _ => None,
+                },
+                iteration: artifact.iteration(rule),
             })
             .collect::<Vec<BlockPlan>>();
         let (rooted, gates) = rooted::Rooted::compile(artifact, &blocks.rules, &plans);
@@ -319,31 +308,6 @@ impl PolicyPlan {
             cache.insert(key, built.clone());
         }
         built
-    }
-
-    fn lane_safe(artifact: &EvalArtifact, owner: &BlockRef, rule: &Block, iter_path: &str) -> bool {
-        let Some(reads) = artifact.reads.get(owner) else {
-            return false;
-        };
-        let overlaps =
-            |a: &str, b: &str| a == b || DotPath::indexed(a, b) || DotPath::indexed(b, a);
-        let writes: Vec<Arc<str>> = rule
-            .kind
-            .write_sites()
-            .into_iter()
-            .map(|w| w.path)
-            .collect();
-        let reads_safe = reads.iter().all(|read| {
-            !read.unresolved
-                && !overlaps(&read.path, iter_path)
-                && writes.iter().all(|w| !overlaps(&read.path, w))
-        });
-        reads_safe
-            && rule
-                .kind
-                .expressions(&rule.id)
-                .iter()
-                .all(|e| !SourceInfo::reads_root(&e.source) && !SourceInfo::reads_dollar(&e.source))
     }
 
     fn child(&self, artifact: &EvalArtifact, segment: &Segment, demand: Demand) -> Arc<Segment> {

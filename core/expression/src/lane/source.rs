@@ -1,11 +1,11 @@
 use super::Const;
 use crate::functions::{FunctionKind, InternalFunction};
-use crate::lexer::{ComparisonOperator, Identifier, Lexer, LogicalOperator, Operator, TokenKind};
+use crate::lexer::{ComparisonOperator, Lexer, LogicalOperator, Operator};
 use crate::parser::{Node, Parser};
 use crate::variable::Variable;
 use bumpalo::Bump;
 use rust_decimal::Decimal;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 pub struct SourceInfo;
 
@@ -121,6 +121,10 @@ impl SourceInfo {
                     next.root = true;
                     next.roots += 1;
                 }
+                Node::Member {
+                    node: Node::Root,
+                    property: Node::String(key),
+                } if *key != "$" => next.fields += 1,
                 Node::Identifier(name) => {
                     next.dollar |= *name == "$";
                     next.env |= *name != "$";
@@ -131,15 +135,6 @@ impl SourceInfo {
                     ..
                 } => next.rand = true,
                 _ => {}
-            }
-            if let Node::Member {
-                node: Node::Root,
-                property: Node::String(key),
-            } = node
-            {
-                if *key != "$" {
-                    next.fields += 1;
-                }
             }
             at.set(next);
         });
@@ -164,35 +159,6 @@ impl SourceInfo {
         }
     }
 
-    pub fn reads_whole_root(source: &str, unary: bool) -> bool {
-        if source.trim().is_empty() {
-            return false;
-        }
-        let summary = Self::summary(source, unary);
-        !summary.parses || summary.roots != summary.fields
-    }
-
-    pub fn with_dollar(source: &str, value: &str) -> Option<String> {
-        let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        let tokens = lexer.tokenize(&bump, source).ok()?;
-        let mut out = String::with_capacity(source.len() + value.len() + 2);
-        let mut at = 0usize;
-        for token in tokens.iter() {
-            if token.kind != TokenKind::Identifier(Identifier::ContextReference) {
-                continue;
-            }
-            let (start, end) = (token.span.0 as usize, token.span.1 as usize);
-            out.push_str(source.get(at..start)?);
-            out.push('(');
-            out.push_str(value);
-            out.push(')');
-            at = end;
-        }
-        out.push_str(source.get(at..)?);
-        Some(out)
-    }
-
     pub fn renamed(source: &str, unary: bool, from: &str, to: &str) -> Option<String> {
         if !source.contains(from) {
             return Some(source.to_string());
@@ -208,35 +174,30 @@ impl SourceInfo {
         if parsed.error().is_err() {
             return None;
         }
-        let uses = Cell::new(0usize);
-        let shadowed = Cell::new(false);
-        let (uses_ref, shadowed_ref) = (&uses, &shadowed);
-        parsed.root.walk(move |node| match node {
-            Node::Identifier(name) if *name == from => uses_ref.set(uses_ref.get() + 1),
+        let named = |node: &Node| match node {
+            Node::Identifier(name) if *name == from => Some(name.as_ptr() as usize),
+            _ => None,
+        };
+        let bound = RefCell::new(Vec::new());
+        parsed.root.walk(|node| match node {
             Node::Closure {
-                alias: Some(alias), ..
-            } if *alias == from => shadowed_ref.set(true),
+                body,
+                alias: Some(alias),
+            } if *alias == from => body.walk(|inner| bound.borrow_mut().extend(named(inner))),
             _ => {}
         });
-        if shadowed.get() {
-            return None;
-        }
-        let tokens = tokens.iter().collect::<Vec<_>>();
-        let sites: Vec<(usize, usize)> = tokens
-            .iter()
-            .enumerate()
-            .filter(|(at, token)| {
-                token.kind == TokenKind::Literal
-                    && token.value == from
-                    && !at.checked_sub(1).is_some_and(|before| {
-                        tokens[before].kind == TokenKind::Operator(Operator::Dot)
-                    })
-            })
-            .map(|(_, token)| (token.span.0 as usize, token.span.1 as usize))
-            .collect();
-        if sites.len() != uses.get() {
-            return None;
-        }
+        let base = source.as_ptr() as usize;
+        let sites = RefCell::new(Vec::new());
+        parsed.root.walk(|node| {
+            if let Some(at) = named(node).filter(|at| !bound.borrow().contains(at)) {
+                sites.borrow_mut().push(
+                    at.checked_sub(base)
+                        .map(|start| (start, start + from.len())),
+                );
+            }
+        });
+        let mut sites = sites.into_inner().into_iter().collect::<Option<Vec<_>>>()?;
+        sites.sort_unstable();
         let mut out = String::with_capacity(source.len() + sites.len() * to.len());
         let mut at = 0usize;
         for (start, end) in sites {
@@ -298,6 +259,11 @@ impl SourceInfo {
 
     pub fn reads_dollar(source: &str) -> bool {
         Self::any(source, |s| s.dollar)
+    }
+
+    pub fn whole_root(source: &str, unary: bool) -> bool {
+        let summary = Self::summary(source, unary);
+        summary.parses && summary.roots > summary.fields
     }
 
     pub fn reads_env(source: &str) -> bool {

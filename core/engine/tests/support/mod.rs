@@ -103,3 +103,21 @@ pub fn policy_error(
         _ => None,
     }
 }
+
+#[allow(dead_code)]
+pub fn agree_by<T, E>(
+    want: &Result<T, E>,
+    got: &Result<T, E>,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
+    match (want, got) {
+        (Ok(want), Ok(got)) => same(want, got),
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
+pub fn agree<T: PartialEq, E>(want: &Result<T, E>, got: &Result<T, E>) -> bool {
+    agree_by(want, got, T::eq)
+}

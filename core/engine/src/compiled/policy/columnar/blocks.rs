@@ -4,7 +4,7 @@ use crate::compiled::policy::Native;
 use crate::policy::blocks::{AssertionIr, MatchIr};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{LaneProgram, Scaled, Values};
+use zen_expression::lane::{Fault, LaneProgram, Scaled, Values};
 use zen_expression::Variable;
 
 impl<'s, 'a> Pass<'s, 'a> {
@@ -170,14 +170,14 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut chosen: Vec<Option<usize>> = vec![None; self.sheet.rows];
         if let Some(pick) = pick {
             let (leaf, failed) = self.run(pick, positions);
-            if self.ordered && failed.contains(&true) {
+            if failed.contains(&true) {
                 let faulted: Vec<usize> = positions
                     .iter()
                     .zip(&failed)
                     .filter(|(_, &f)| f)
                     .map(|(&row, _)| row)
                     .collect();
-                self.diagnose(block, conditions, faulted);
+                self.diagnose(block, conditions, faulted.into_iter().map(|row| (row, None)).collect());
             }
             self.fail(positions, &failed);
             Self::arms_each(&leaf, positions.len(), |at, arm| {
@@ -219,20 +219,37 @@ impl<'s, 'a> Pass<'s, 'a> {
         &mut self,
         block: usize,
         conditions: &[Option<LaneProgram>],
-        mut open: Vec<usize>,
+        mut open: Vec<(usize, Option<Fault>)>,
     ) {
         for (arm, condition) in conditions.iter().enumerate() {
-            let Some(program) = condition.as_ref().filter(|_| !open.is_empty()) else {
+            if open.is_empty() {
                 break;
+            }
+            let Some(program) = condition.as_ref() else {
+                for (row, fault) in open {
+                    if let Some(fault) = fault {
+                        self.evaluated(block, arm, row, fault);
+                    }
+                }
+                return;
             };
-            let (leaf, failed) = self.run(program, &open);
-            self.conditioned(block, arm, &open, &failed);
-            open = open
-                .iter()
-                .enumerate()
-                .filter(|&(at, _)| !failed[at] && !leaf.truthy(at))
-                .map(|(_, &row)| row)
-                .collect();
+            let rows: Vec<usize> = open.iter().map(|&(row, _)| row).collect();
+            let (leaf, failed) = self.run(program, &rows);
+            self.conditioned(block, arm, &rows, &failed);
+            let mut next = Vec::with_capacity(open.len());
+            for (at, (row, fault)) in open.into_iter().enumerate() {
+                if failed[at] {
+                    continue;
+                }
+                if !leaf.truthy(at) {
+                    next.push((row, fault));
+                    continue;
+                }
+                if let Some(fault) = fault {
+                    self.evaluated(block, arm, row, fault);
+                }
+            }
+            open = next;
         }
     }
 

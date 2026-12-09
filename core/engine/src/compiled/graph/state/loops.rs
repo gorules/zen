@@ -19,30 +19,10 @@ impl CompiledGraph {
         step: &Step,
         body: &Body,
         inputs: &[Variable],
+        nodes: &[Option<Variable>],
     ) -> Vec<Result<Variable, String>> {
-        let Lane { context, probe } = lane;
-        if inputs.iter().any(Self::foreign) {
-            let kept: Vec<usize> = (0..inputs.len())
-                .filter(|&i| !Self::foreign(&inputs[i]))
-                .collect();
-            let kept_inputs: Vec<Variable> = kept.iter().map(|&i| inputs[i].clone()).collect();
-            let mut produced = Self::items(
-                runner,
-                Lane::new(&context.rows(&kept), probe),
-                step,
-                body,
-                &kept_inputs,
-            )
-            .into_iter();
-            return inputs
-                .iter()
-                .map(|input| match Self::foreign(input) {
-                    true => Err("V2 plan cannot run node: loop item is not an object".to_string()),
-                    false => produced.next().unwrap_or(Ok(Variable::Null)),
-                })
-                .collect();
-        }
-        match Self::item_data(step, body, inputs) {
+        let foreign = inputs.iter().any(Self::foreign);
+        match Self::item_data(step, body, inputs).filter(|_| nodes.is_empty() && !foreign) {
             Some(data) => {
                 let (output, failures) = Self::item_run(runner, lane, step, body, &data);
                 let values = output.materialized();
@@ -55,7 +35,7 @@ impl CompiledGraph {
                 }
                 results
             }
-            None => Self::body(runner, lane, body, inputs),
+            None => Self::body(runner, lane, body, inputs, nodes),
         }
     }
 
@@ -227,9 +207,14 @@ impl CompiledGraph {
         lane: Lane<'_>,
         body: &Body,
         inputs: &[Variable],
+        nodes: &[Option<Variable>],
     ) -> Vec<Result<Variable, String>> {
         let Lane { context, probe } = lane;
-        let scopes: Vec<Scope> = inputs.iter().map(|i| Scope::new(i.clone())).collect();
+        let scopes: Vec<Scope> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| Self::scope(input, nodes.get(i).and_then(Option::as_ref)))
+            .collect();
         match body {
             Body::Expression {
                 program,

@@ -22,7 +22,7 @@ pub(super) enum Body {
         entries: Box<[(Arc<str>, Arc<str>)]>,
         fragments: Box<[Arc<str>]>,
         overlapping: bool,
-        walked: bool,
+        opaque: bool,
         keys: Arc<[Arc<str>]>,
     },
     Table(Box<Table>),
@@ -48,6 +48,7 @@ pub(super) enum Kind {
         transform: Box<Transform>,
     },
     Host(Option<Arc<str>>),
+    Fail(Arc<str>),
 }
 
 pub(super) enum Condition {
@@ -71,7 +72,6 @@ pub(super) struct Step {
     pub(super) node: Arc<DecisionNode>,
     pub(super) kind: Kind,
     pub(super) nodes: bool,
-    pub(super) statics: bool,
     pub(super) root: bool,
     pub(super) schema: bool,
     pub(super) sites: Vec<Option<Arc<str>>>,
@@ -254,16 +254,8 @@ impl CompiledGraph {
                 !rest.starts_with("nodes") && !rest.starts_with('.') && !rest.starts_with('{')
             })
         });
-        let overlapping = entries
-            .iter()
-            .any(|(key, _)| key.split('.').any(str::is_empty))
-            || entries.iter().enumerate().any(|(i, (a, _))| {
-                entries
-                    .iter()
-                    .skip(i + 1)
-                    .any(|(b, _)| DotPath::overlaps(a, b))
-            });
-        let dollar = overlapping && entries.iter().any(|(_, source)| source.contains('$'));
+        let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_ref()).collect();
+        let overlapping = Self::overlapping(&keys);
         let mut expanded: Vec<(Arc<str>, Arc<str>, Arc<str>)> = Vec::with_capacity(entries.len());
         for (key, source) in entries.iter() {
             let read = format!("$.{}", key.split('.').next().unwrap_or_default());
@@ -286,7 +278,8 @@ impl CompiledGraph {
             .collect();
         let program =
             LaneProgram::compile_many_located(&refs, true, &labels).map_err(|e| e.to_string())?;
-        let walked = dollar || (overlapping && Self::writes_through_alias(&entries, &program));
+        let keys: Vec<&str> = expanded.iter().map(|(key, _, _)| key.as_ref()).collect();
+        let overlapping = Self::overlapping(&keys);
         let empty: Box<[bool]> = expanded
             .iter()
             .map(|(_, _, fragment)| fragment.trim() == "{}")
@@ -310,35 +303,15 @@ impl CompiledGraph {
                 fragments,
                 empty,
                 overlapping,
-                walked,
+                opaque,
             },
         })
     }
 
-    fn writes_through_alias(entries: &[(Arc<str>, Arc<str>)], program: &LaneProgram) -> bool {
-        let p = program.program();
-        let regs: &[_] = match p.outputs.is_empty() {
-            true => std::slice::from_ref(&p.out),
-            false => &p.outputs,
-        };
-        entries.iter().enumerate().any(|(i, (key, source))| {
-            let under = entries
-                .iter()
-                .take(i)
-                .any(|(earlier, _)| DotPath::under(key, earlier));
-            let typed = regs
-                .get(i)
-                .and_then(|reg| p.kinds.get(*reg as usize))
-                .is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        zen_expression::lane::Kind::Num
-                            | zen_expression::lane::Kind::Bool
-                            | zen_expression::lane::Kind::Str
-                            | zen_expression::lane::Kind::Date
-                    )
-                });
-            under && !typed && !SourceInfo::scalar(source)
+    pub(super) fn overlapping(keys: &[&str]) -> bool {
+        keys.iter().enumerate().any(|(at, a)| {
+            a.split('.').any(str::is_empty)
+                || keys[at + 1..].iter().any(|b| DotPath::overlaps(a, b))
         })
     }
 
@@ -379,6 +352,10 @@ impl CompiledGraph {
             }
         }
         sources.extend(content.inputs.iter().filter_map(|i| i.field.clone()));
+        let (transform, extra) = match Self::transform(node, &content.transform_attributes) {
+            Ok(transform) => transform,
+            Err(why) => return Ok(Kind::Fail(Arc::from(why))),
+        };
         if sources
             .iter()
             .chain(cells.iter())
@@ -387,7 +364,6 @@ impl CompiledGraph {
             return Err("table draws".into());
         }
         let table = Table::compile(TableIr::graph(content))?;
-        let (transform, extra) = Self::transform(node, &content.transform_attributes)?;
         sources.extend(extra);
         Ok(Kind::Node {
             body: Body::Table(Box::new(table)),
@@ -436,7 +412,7 @@ impl CompiledGraph {
             }
             DecisionNodeKind::ExpressionNode { content } => {
                 Self::expression_kind(&node.id, content, &mut sources)
-                    .unwrap_or_else(|why| Kind::Host(Some(Arc::from(why))))
+                    .unwrap_or_else(|why| Kind::Fail(Arc::from(why)))
             }
             DecisionNodeKind::DecisionTableNode { content } => {
                 Self::table_kind(&node.id, content, &mut sources, &mut cells)
@@ -478,7 +454,7 @@ impl CompiledGraph {
                 }
                 programs.extend(transform.input_field.iter().map(|(p, _)| p));
             }
-            Kind::Input | Kind::Output | Kind::Host(_) => {}
+            Kind::Input | Kind::Output | Kind::Host(_) | Kind::Fail(_) => {}
         }
         let base = match &kind {
             Kind::Node { transform, .. } => transform.base.clone(),
@@ -528,15 +504,6 @@ impl CompiledGraph {
             node: node.clone(),
             programs: OnceLock::new(),
             item_keys: OnceLock::new(),
-            statics: match &kind {
-                Kind::Host(_) => false,
-                Kind::Node {
-                    body: Body::Table(_),
-                    ..
-                } => false,
-                _ if reads.root => false,
-                _ => Self::statics(&sites),
-            },
             nodes: matches!(kind, Kind::Host(_)) || reads.nodes,
             root: match &kind {
                 Kind::Node {
@@ -588,11 +555,5 @@ impl CompiledGraph {
             Some(_) => None,
             None => Some(Arc::from(format!("{base}.{key}"))),
         }
-    }
-
-    fn statics(sites: &[Option<Arc<str>>]) -> bool {
-        sites
-            .iter()
-            .all(|key| key.as_deref().is_some_and(|key| key != "$nodes"))
     }
 }

@@ -388,6 +388,24 @@ impl Node {
         }
     }
 
+    pub fn viewable(&self, path: &str, slots: &impl Slots) -> bool {
+        match self.resolve(path, slots) {
+            Ok(Resolved::Object(_) | Resolved::Absent) => true,
+            Ok(Resolved::Leaf(_) | Resolved::Extract(..)) => false,
+            Err(Refusal::ValueOrObject(_)) => path
+                .split('.')
+                .try_fold(self, |node, segment| {
+                    node.fields
+                        .iter()
+                        .find(|(k, _)| k.as_ref() == segment)
+                        .map(|(_, child)| child)
+                })
+                .and_then(|node| node.leaf)
+                .is_some_and(|leaf| slots.shape(leaf.slot).scalar()),
+            Err(_) => false,
+        }
+    }
+
     pub fn wrap(node: Node, path: &str) -> Node {
         let mut segments: Vec<&str> = path.split('.').collect();
         let mut current = node;

@@ -4,7 +4,10 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ops::Index;
-use zen_expression::lane::{Column, Columns, Fusion, LaneProgram, LaneRunner, Output, Values};
+use std::sync::Arc;
+use zen_expression::lane::{
+    Column, Columns, Fusion, LaneProgram, LaneRunner, Output, Term, Values,
+};
 use zen_expression::variable::VariableType;
 use zen_expression::{ExpressionKind, Isolate, Scope, Variable};
 
@@ -3497,12 +3500,13 @@ fn lane_builtin_failures_keep_messages() {
 
 #[test]
 fn lane_isolated_cells_keep_evaluating_after_a_fault() {
-    let program = LaneProgram::compile_cells(&[
-        ("> 1", Some("a")),
-        ("x * 2 > 3", None),
-        ("< 10", Some("a")),
-        ("$ == b", Some("a")),
-    ])
+    let at = |cell: &str| Term::bind(Term::unary(cell), Term::text("a"), Term::Bool(false));
+    let program = LaneProgram::compile_cells(Arc::from([
+        at("> 1"),
+        Term::text("x * 2 > 3"),
+        at("< 10"),
+        at("$ == b"),
+    ]))
     .expect("compile");
     let mant = [0i64, 5, 20, 7];
     let scale = [0u8; 4];

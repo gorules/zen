@@ -1020,27 +1020,17 @@ fn engine_with(version: EngineVersion, children: &[(&str, Value)]) -> DecisionEn
         .with_version(version)
 }
 
-fn cyclic_rows_fail_alone_on_version_2(graph: &Value, good: &Value, bad: &Value, at: &str) {
-    cyclic_rows_fail_alone_with_children(graph, &[], good, bad, at);
+fn copied_on_version_2(graph: &Value, good: &Value, bad: &Value, copied: Value) {
+    copied_with_children(graph, &[], good, bad, None, copied);
 }
 
-fn cyclic_rows_fail_alone_with_children(
+fn copied_with_children(
     graph: &Value,
     children: &[(&str, Value)],
     good: &Value,
     bad: &Value,
-    at: &str,
-) {
-    cyclic_rows_fail_alone_expecting(graph, children, good, bad, at, None);
-}
-
-fn cyclic_rows_fail_alone_expecting(
-    graph: &Value,
-    children: &[(&str, Value)],
-    good: &Value,
-    bad: &Value,
-    at: &str,
     expected: Option<Value>,
+    copied: Value,
 ) {
     let content: Arc<DecisionContent> = Arc::new(serde_json::from_value(graph.clone()).unwrap());
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1065,12 +1055,9 @@ fn cyclic_rows_fail_alone_expecting(
         )
     });
     assert!(want.get("error").is_none(), "{want}");
-    let failed = |got: &Value, what: &str| {
-        let message = got.get("error").and_then(Value::as_str).unwrap_or_default();
-        assert!(
-            message.contains("cyclic value at") && message.contains(at),
-            "{what}: {got}"
-        );
+    let wanted = |input: &Value| match input == bad {
+        true => &copied,
+        false => &want,
     };
     for trace in [
         zen_engine::trace::TraceFormat::Off,
@@ -1089,16 +1076,16 @@ fn cyclic_rows_fail_alone_expecting(
                 decision.compile();
             }
             for call in 0..3 {
-                let one = |input: &Value| {
-                    shown(runtime.block_on(
+                for input in [bad, good] {
+                    let got = shown(runtime.block_on(
                         decision.evaluate_with_opts(Variable::from(input.clone()), options),
-                    ))
-                };
-                failed(
-                    &one(bad),
-                    &format!("{trace:?} compiled {compiled} call {call}"),
-                );
-                assert_eq!(one(good), want, "{trace:?} compiled {compiled} call {call}");
+                    ));
+                    assert_eq!(
+                        &got,
+                        wanted(input),
+                        "{trace:?} compiled {compiled} call {call} input {input}"
+                    );
+                }
             }
             for rows in [
                 vec![bad.clone()],
@@ -1108,22 +1095,19 @@ fn cyclic_rows_fail_alone_expecting(
                 let batch = runtime.block_on(decision.evaluate_batch(&inputs, options));
                 assert_eq!(batch.len(), rows.len());
                 for (row, (input, got)) in rows.iter().zip(batch).enumerate() {
-                    let got = shown(got);
-                    let what = format!(
+                    assert_eq!(
+                        &shown(got),
+                        wanted(input),
                         "{trace:?} compiled {compiled} batch of {} row {row}",
                         rows.len()
                     );
-                    match input == bad {
-                        true => failed(&got, &what),
-                        false => assert_eq!(got, want, "{what}"),
-                    }
                 }
             }
         }
     }
 }
 
-fn cyclic_columns_fail_alone_on_version_2(graph: &Value, flags: &[i64], at: &str) {
+fn copied_in_columns_on_version_2(graph: &Value, flags: &[i64], want: impl Fn(i64) -> Value) {
     use zen_engine::columns::{Column, Columns, Values};
     let content: Arc<DecisionContent> = Arc::new(serde_json::from_value(graph.clone()).unwrap());
     let decision = DecisionEngine::default()
@@ -1147,48 +1131,56 @@ fn cyclic_columns_fail_alone_on_version_2(graph: &Value, flags: &[i64], at: &str
             ..Default::default()
         };
         let output = runtime.block_on(decision.evaluate_columns(&columns, options));
-        for (row, flag) in flags.iter().enumerate() {
-            let error = output.errors[row].as_ref().map(|error| error.to_string());
-            match flag {
-                1 => assert!(
-                    error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("cyclic value at") && e.contains(at)),
-                    "{trace:?} row {row}: {error:?}"
-                ),
-                _ => assert!(error.is_none(), "{trace:?} row {row}: {error:?}"),
-            }
+        for (row, &flag) in flags.iter().enumerate() {
+            assert!(
+                output.errors[row].is_none(),
+                "{trace:?} row {row}: {:?}",
+                output.errors[row].as_ref().map(|error| error.to_string())
+            );
+            assert_eq!(
+                output.row(row).to_value(),
+                want(flag),
+                "{trace:?} row {row}"
+            );
         }
     }
 }
 
 #[test]
-fn version_2_rejects_an_entry_that_writes_an_object_into_its_own_alias() {
+fn version_2_copies_an_object_written_into_its_own_alias() {
     let graph = expressions(&[("a", "obj"), ("a.c", "x == 1 ? obj : 0")]);
     let good = json!({"x": 0, "obj": {"k": 1}});
     let bad = json!({"x": 1, "obj": {"k": 1}});
-    cyclic_rows_fail_alone_on_version_2(&graph, &good, &bad, "a.c");
-    cyclic_columns_fail_alone_on_version_2(&graph, &[0, 1, 0, 1], "a.c");
+    copied_on_version_2(&graph, &good, &bad, json!({"a": {"k": 1, "c": {"k": 1}}}));
+    copied_in_columns_on_version_2(&graph, &[0, 1, 0, 1], |flag| match flag {
+        1 => json!({"a": {"k": 1, "c": {"k": 1}}}),
+        _ => json!({"a": {"k": 1, "c": 0}}),
+    });
 }
 
 #[test]
-fn version_2_rejects_an_entry_that_writes_an_input_object_into_itself() {
+fn version_2_copies_an_input_object_written_into_itself() {
     let graph = expressions(&[("a", "a"), ("a.c", "x == 1 ? a : 0")]);
     let good = json!({"x": 0, "a": {"k": 1}});
     let bad = json!({"x": 1, "a": {"k": 1}});
-    cyclic_rows_fail_alone_on_version_2(&graph, &good, &bad, "a.c");
+    copied_on_version_2(&graph, &good, &bad, json!({"a": {"k": 1, "c": {"k": 1}}}));
 }
 
 #[test]
-fn version_2_rejects_an_alias_write_deep_inside_the_aliased_object() {
+fn version_2_copies_an_object_written_deep_inside_its_alias() {
     let graph = expressions(&[("a", "obj"), ("a.k.z", "x == 1 ? [obj] : 0")]);
     let good = json!({"x": 0, "obj": {"k": {"q": 1}}});
     let bad = json!({"x": 1, "obj": {"k": {"q": 1}}});
-    cyclic_rows_fail_alone_on_version_2(&graph, &good, &bad, "a.k.z");
+    copied_on_version_2(
+        &graph,
+        &good,
+        &bad,
+        json!({"a": {"k": {"q": 1, "z": [{"k": {"q": 1}}]}}}),
+    );
 }
 
 #[test]
-fn version_2_rejects_an_alias_write_under_an_output_path() {
+fn version_2_copies_an_object_written_into_its_alias_under_an_output_path() {
     for pass_through in [false, true] {
         let graph = chained(vec![json!({
             "id": "node", "name": "node", "type": "expressionNode",
@@ -1203,16 +1195,22 @@ fn version_2_rejects_an_alias_write_under_an_output_path() {
         })]);
         let good = json!({"x": 0, "obj": {"k": 1}});
         let bad = json!({"x": 1, "obj": {"k": 1}});
-        let want = match pass_through {
-            true => json!({"x": 0, "obj": {"k": 1}, "res": {"a": {"k": 1, "c": 0}}}),
-            false => json!({"res": {"a": {"k": 1, "c": 0}}}),
+        let (want, copied) = match pass_through {
+            true => (
+                json!({"x": 0, "obj": {"k": 1}, "res": {"a": {"k": 1, "c": 0}}}),
+                json!({"x": 1, "obj": {"k": 1}, "res": {"a": {"k": 1, "c": {"k": 1}}}}),
+            ),
+            false => (
+                json!({"res": {"a": {"k": 1, "c": 0}}}),
+                json!({"res": {"a": {"k": 1, "c": {"k": 1}}}}),
+            ),
         };
-        cyclic_rows_fail_alone_expecting(&graph, &[], &good, &bad, "a.c", Some(want));
+        copied_with_children(&graph, &[], &good, &bad, Some(want), copied);
     }
 }
 
 #[test]
-fn version_2_rejects_an_alias_write_inside_a_loop_item() {
+fn version_2_copies_an_object_written_into_its_alias_inside_a_loop_item() {
     let graph = graph(json!({
         "id": "node", "name": "node", "type": "expressionNode",
         "content": {
@@ -1226,11 +1224,16 @@ fn version_2_rejects_an_alias_write_inside_a_loop_item() {
     }));
     let good = json!({"items": [{"x": 0, "o": {"k": 1}}, {"x": 0, "o": {"k": 2}}]});
     let bad = json!({"items": [{"x": 0, "o": {"k": 1}}, {"x": 1, "o": {"k": 2}}]});
-    cyclic_rows_fail_alone_on_version_2(&graph, &good, &bad, "a.c");
+    copied_on_version_2(
+        &graph,
+        &good,
+        &bad,
+        json!([{"a": {"k": 1, "c": 0}}, {"a": {"k": 2, "c": {"k": 2}}}]),
+    );
 }
 
 #[test]
-fn version_2_rejects_an_alias_write_through_a_value_read_from_an_earlier_node() {
+fn version_2_copies_an_object_written_into_its_alias_through_a_value_from_an_earlier_node() {
     let graph = chained(vec![
         json!({"id": "first", "name": "first", "type": "expressionNode", "content": {
             "expressions": [{"id": "a", "key": "a", "value": "obj"}, {"id": "b", "key": "x", "value": "x"}]
@@ -1248,11 +1251,16 @@ fn version_2_rejects_an_alias_write_through_a_value_read_from_an_earlier_node() 
     ]);
     let good = json!({"x": 0, "obj": {"k": 1}});
     let bad = json!({"x": 1, "obj": {"k": 1}});
-    cyclic_rows_fail_alone_on_version_2(&graph, &good, &bad, "a.c");
+    copied_on_version_2(
+        &graph,
+        &good,
+        &bad,
+        json!({"a": {"k": 1, "c": {"k": 1}}, "seen": 1}),
+    );
 }
 
 #[test]
-fn version_2_rejects_an_alias_write_inside_a_sub_decision() {
+fn version_2_copies_an_object_written_into_its_alias_inside_a_sub_decision() {
     let child = expressions(&[("a", "obj"), ("a.c", "x == 1 ? obj : 0")]);
     let graph = chained(vec![json!({
         "id": "sub", "name": "sub", "type": "decisionNode",
@@ -1260,7 +1268,14 @@ fn version_2_rejects_an_alias_write_inside_a_sub_decision() {
     })]);
     let good = json!({"x": 0, "obj": {"k": 1}});
     let bad = json!({"x": 1, "obj": {"k": 1}});
-    cyclic_rows_fail_alone_with_children(&graph, &[("child.json", child)], &good, &bad, "a.c");
+    copied_with_children(
+        &graph,
+        &[("child.json", child)],
+        &good,
+        &bad,
+        None,
+        json!({"a": {"k": 1, "c": {"k": 1}}}),
+    );
 }
 
 #[test]
@@ -1431,11 +1446,7 @@ fn a_table_output_reads_the_value_its_rule_tested_last() {
         {"_id": "r1", "i0": "", "i1": "", "i2": "", "o0": "$", "o1": "'left over'"}
     ]);
     for policy in ["first", "collect"] {
-        for (rules, planned) in [
-            (rules.clone(), true),
-            (tested.clone(), true),
-            (unknown.clone(), false),
-        ] {
+        for rules in [rules.clone(), tested.clone(), unknown.clone()] {
             let graph = table(policy, rules);
             for input in &inputs {
                 let want = outcomes(EngineVersion::V1, Path::Repeated, &graph, input).remove(0);
@@ -1449,7 +1460,7 @@ fn a_table_output_reads_the_value_its_rule_tested_last() {
                 .unwrap();
             decision.compile();
             let degraded = zen_engine::diagnostics::degraded(&decision).unwrap_or_default();
-            assert_eq!(degraded.is_empty(), planned, "{policy} {degraded:?}");
+            assert!(degraded.is_empty(), "{policy} {degraded:?}");
         }
     }
 }

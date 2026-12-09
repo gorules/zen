@@ -21,7 +21,6 @@ impl<'a> Run<'_, 'a> {
             .map(|condition| match condition {
                 Cond::Always => Some(self.store.ones.clone()),
                 Cond::Never => None,
-                Cond::Rows(op) => Some(self.rows_condition(seg, op, positions).into()),
                 Cond::Lane(op) => {
                     let uniform = op.uniform;
                     let first: Rc<[usize]>;

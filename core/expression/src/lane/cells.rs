@@ -184,6 +184,7 @@ pub struct CellSet {
     others: Vec<Other>,
     owners: Vec<Option<usize>>,
     optimistic: Vec<u64>,
+    broken: Vec<u64>,
     ranged: bool,
 }
 
@@ -449,15 +450,22 @@ impl CellSet {
             }
         };
 
+        let mut broken = vec![0u64; words];
         let others: Vec<Other> = others
             .into_iter()
             .filter_map(|(source, rules)| {
                 let mut bits = vec![0u64; words];
                 rules.iter().for_each(|r| Self::set(&mut bits, *r));
-                LaneProgram::unary(&source).ok().map(|program| Other {
-                    program,
-                    rules: bits,
-                })
+                match LaneProgram::unary(&source) {
+                    Ok(program) => Some(Other {
+                        program,
+                        rules: bits,
+                    }),
+                    Err(_) => {
+                        Bits::or(&mut broken, &bits);
+                        None
+                    }
+                }
             })
             .collect();
         let mut owners = vec![None; rules];
@@ -491,6 +499,7 @@ impl CellSet {
             others,
             owners,
             optimistic,
+            broken,
         })
     }
 
@@ -1115,6 +1124,10 @@ impl CellSet {
 
     pub fn others(&self) -> usize {
         self.others.len()
+    }
+
+    pub fn broken(&self) -> &[u64] {
+        &self.broken
     }
 
     pub fn other(&self, index: usize) -> Option<(&LaneProgram, &[u64])> {

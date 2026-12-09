@@ -143,14 +143,12 @@ impl Rooted {
     fn native(rule: &Arc<Block>) -> BlockPlan {
         BlockPlan {
             native: Native::compile(rule),
-            iterated: false,
             table: match &rule.kind {
                 BlockKind::DecisionTable(ir) if !ir.draws() => {
                     Table::compile(TableIr::policy(ir)).ok()
                 }
                 _ => None,
             },
-            member: None,
             iteration: None,
         }
     }
@@ -182,9 +180,7 @@ impl Rooted {
         });
         let plan = BlockPlan {
             native: Err(Refused::Iterated),
-            iterated: false,
             table: None,
-            member: None,
             iteration: None,
         };
         Some((rule, plan))

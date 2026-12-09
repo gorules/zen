@@ -1,13 +1,13 @@
 use super::store::{Columned, Shaped, Store};
 use super::Run;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::{Op, SegPlan};
+use crate::compiled::graph::plan::{Op, Program, SegPlan};
 use crate::compiled::graph::schedule::End;
 use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::trace::batch::{BatchEvent, Cols, Encoding, Facts, Value};
 use crate::compiled::trace::collect::{Fact, Slot};
-use crate::compiled::trace::record::{KernelFacts, NodeShape, Probe};
+use crate::compiled::trace::record::{KernelFacts, Probe};
 use petgraph::prelude::NodeIndex;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -154,6 +154,13 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    fn positions(ran: &[usize], rows: &[usize]) -> Option<Vec<usize>> {
+        let mut at = ran.iter().enumerate();
+        rows.iter()
+            .map(|row| at.find(|(_, r)| *r == row).map(|(i, _)| i))
+            .collect()
+    }
+
     fn refuse(&mut self, reason: &'static str) {
         if let Some(trace) = self.trace.as_mut() {
             trace.refuse(reason);
@@ -216,16 +223,24 @@ impl<'a> Run<'_, 'a> {
         match op {
             Op::Lane(lane) => self.lane(seg, lane, positions, true),
             Op::Table(table) => self.table(seg, table, positions),
-            Op::Loop { node, list, out } => self.looped(seg, *node, *list, *out, positions),
+            Op::Loop {
+                node,
+                list,
+                out,
+                nodes,
+            } => self.looped(seg, *node, *list, *out, nodes, positions),
             _ => {}
         }
         let ns = start.elapsed().as_nanos() as u64;
+        let field = matches!(op, Op::Lane(lane) if matches!(lane.program, Program::Field));
         if let Some(trace) = self.trace.as_mut() {
             trace.probe = None;
             trace.times.push((node, ns));
-            trace
-                .kernels
-                .push((node, positions.cloned(), probe.finish()));
+            if !field {
+                trace
+                    .kernels
+                    .push((node, positions.cloned(), probe.finish()));
+            }
         }
     }
 
@@ -354,16 +369,26 @@ impl<'a> Run<'_, 'a> {
                 .filter(|(n, _)| *n == event.node)
                 .map(|(_, ns)| *ns)
                 .sum();
+            let looped = matches!(&step.kind, Kind::Node { transform, .. } if transform.looped);
             let kernel = trace
                 .kernels
                 .iter()
                 .position(|(n, _, _)| *n == event.node)
                 .map(|at| trace.kernels.swap_remove(at))
-                .filter(|(_, ran, _)| match ran {
-                    None => rows.len() == total,
-                    Some(ran) => Rc::ptr_eq(ran, &rows) || **ran == *rows,
-                })
-                .map(|(_, _, kernel)| kernel);
+                .and_then(|(_, ran, kernel)| {
+                    let at = match &ran {
+                        None if rows.len() == total => return Some(kernel),
+                        None => rows.to_vec(),
+                        Some(ran) if Rc::ptr_eq(ran, &rows) || **ran == *rows => {
+                            return Some(kernel)
+                        }
+                        Some(ran) => Self::positions(ran, &rows)?,
+                    };
+                    Some(match looped {
+                        true => kernel,
+                        false => kernel.picked(&at),
+                    })
+                });
             let parents: Box<[Slot]> = event.parents.iter().map(|p| p.index() as Slot).collect();
             if let Some((failing, facts)) = failing {
                 trace.events.push(BatchEvent {
@@ -474,7 +499,6 @@ impl<'a> Run<'_, 'a> {
                                 transform.looped,
                                 kernel,
                                 &rows,
-                                &input,
                                 Own::Columns(&columned),
                             ) {
                                 Ok(facts) => facts,
@@ -532,7 +556,6 @@ impl<'a> Run<'_, 'a> {
                                 transform.looped,
                                 kernel,
                                 &rows,
-                                &input,
                                 Own::Values(&own),
                             ) {
                                 Ok(facts) => facts,
@@ -557,7 +580,7 @@ impl<'a> Run<'_, 'a> {
                         }
                     }
                 }
-                Kind::Switch { .. } => continue,
+                Kind::Switch { .. } | Kind::Fail(_) => continue,
                 Kind::Host(_) => {
                     let Some((values, facts)) = hosted_partial(&mut self.trace, event.node, &rows)
                     else {
@@ -605,16 +628,15 @@ impl<'a> Run<'_, 'a> {
         looped: bool,
         kernel: Option<KernelFacts>,
         rows: &Rc<[usize]>,
-        input: &Rc<Data<'a>>,
         own: Own<'_, 'a>,
     ) -> Result<Facts<'a>, &'static str> {
         let count = rows.len();
         let reason = match (looped, body) {
             (true, _) => match kernel {
                 Some(kernel) => {
-                    let shape = CompiledGraph::node_shape(step, Some(input));
                     let slot = event.node.index() as Slot;
-                    match kernel.facts(self.graph.template(), slot, shape, count) {
+                    let inner = CompiledGraph::loop_body(step);
+                    match kernel.loop_facts(self.graph.template(), slot, rows, inner) {
                         Ok(facts) => return Ok(facts),
                         Err(reason) => reason,
                     }
@@ -697,11 +719,11 @@ impl<'a> Run<'_, 'a> {
             (false, Body::Expression { .. }) => "expression without one result per key",
             (false, Body::Table(table)) => {
                 let slot = event.node.index() as Slot;
-                let shape = NodeShape::Table {
-                    first: table.first_hit(),
-                    derived: CompiledGraph::derived_refs(step),
-                };
-                match kernel.map(|kernel| kernel.facts(self.graph.template(), slot, shape, count)) {
+                let (first, derived) = (table.first_hit(), CompiledGraph::derived_refs(step));
+                let template = self.graph.template();
+                let facts =
+                    kernel.map(|kernel| kernel.table_facts(template, slot, first, derived, count));
+                match facts {
                     Some(Ok(facts)) => return Ok(facts),
                     Some(Err(reason)) => reason,
                     None => "evaluated outside the batch kernels",

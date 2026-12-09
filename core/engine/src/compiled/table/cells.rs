@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{
-    Binding, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Values,
+    Binding, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Term, Values,
 };
 use zen_expression::Variable;
 
@@ -35,23 +35,23 @@ type BuiltCache = ahash::HashMap<(u64, usize, u8), Option<Rc<Built>>>;
 
 #[derive(Default)]
 pub(super) struct OutputCells<'c> {
-    cells: ahash::HashMap<&'c str, OutputCell>,
-    many: ahash::HashMap<Vec<(String, &'c str)>, Option<LaneProgram>>,
+    cells: ahash::HashMap<&'c Term, OutputCell>,
+    many: ahash::HashMap<Vec<(String, &'c Term)>, Option<LaneProgram>>,
 }
 
 impl<'c> OutputCells<'c> {
-    pub(super) fn cell(&mut self, cell: &'c str) -> &OutputCell {
+    pub(super) fn cell(&mut self, cell: &'c Term) -> &OutputCell {
         self.cells
             .entry(cell)
             .or_insert_with(|| Self::summary(cell))
     }
 
-    fn summary(cell: &str) -> OutputCell {
-        if let Some(value) = SourceInfo::constant(cell) {
+    fn summary(cell: &Term) -> OutputCell {
+        if let Some(value) = cell.source().and_then(SourceInfo::constant) {
             let literal = Literal::of(&value);
             return (literal.clone(), literal.map(OutSource::Literal));
         }
-        let Ok(program) = LaneProgram::standard(cell) else {
+        let Ok(program) = LaneProgram::compile_term(cell) else {
             return (None, None);
         };
         let literal = program.literal();
@@ -82,13 +82,12 @@ impl<'c> OutputCells<'c> {
         (constant, source)
     }
 
-    pub(super) fn many(&mut self, entries: &[(String, &'c str)]) -> Option<LaneProgram> {
+    pub(super) fn many(&mut self, entries: &[(String, &'c Term)]) -> Option<LaneProgram> {
         self.many
             .entry(entries.to_vec())
             .or_insert_with(|| {
-                let refs: Vec<(&str, &str)> =
-                    entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-                LaneProgram::compile_many(&refs, false).ok()
+                let owned = entries.iter().map(|(k, v)| (k.clone(), (*v).clone()));
+                LaneProgram::compile_terms(owned.collect()).ok()
             })
             .clone()
     }

@@ -57,13 +57,6 @@ impl Strict {
         let words = ir.rules.len().div_ceil(64).max(1);
         let mut runner = LaneRunner::new();
         let mut outputs = Vec::new();
-        let fields: Vec<&str> = ir.written().map(|column| column.path).collect();
-        if fields.iter().enumerate().any(|(at, field)| {
-            fields[..at].contains(field)
-                && ir.written().nth(at).is_some_and(|column| !column.collect)
-        }) {
-            return Err("output field written by two scalar columns".into());
-        }
         for column in ir.written() {
             let mut filled = vec![0u64; words];
             let mut cells = Vec::with_capacity(ir.rules.len());
@@ -72,7 +65,7 @@ impl Strict {
                     Some(source) => {
                         Bits::set(&mut filled, index, true);
                         cells.push(Some(
-                            LaneProgram::standard(source).map_err(|e| e.to_string())?,
+                            LaneProgram::compile_term(source).map_err(|e| e.to_string())?,
                         ));
                     }
                     None => cells.push(None),
@@ -115,6 +108,31 @@ impl Table {
                 Column::Field { field, .. } => (at, Some(field.as_ref())),
                 Column::Plain { .. } => (at, None),
             })
+    }
+
+    pub fn program(&self, input: usize, rule: usize) -> Option<&LaneProgram> {
+        match self.columns.get(input) {
+            Some(Column::Plain { cells, owners, .. }) => {
+                cells.get((*owners.get(rule)?)?)?.0.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn unparsed(&self, input: usize, rule: usize) -> bool {
+        match self.columns.get(input) {
+            Some(Column::Plain { owners, empty, .. }) => {
+                !Bits::get(empty, rule) && owners.get(rule).is_some_and(Option::is_none)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn blank(&self, input: usize) -> &[u64] {
+        match self.columns.get(input) {
+            Some(Column::Field { empty, .. } | Column::Plain { empty, .. }) => empty,
+            None => &[],
+        }
     }
 
     pub fn plain<'l, F: std::ops::Deref<Target = [bool]>>(
@@ -201,6 +219,17 @@ impl Table {
         if strict.ordered.get(input).copied().unwrap_or(false) {
             for (local, hosted) in host.iter_mut().enumerate() {
                 if !column.valid(local) || column.number(local).is_none() {
+                    *hosted = true;
+                }
+            }
+        }
+        if cells.broken().iter().any(|&word| word != 0) {
+            for (local, hosted) in host.iter_mut().enumerate() {
+                if all[local * words..(local + 1) * words]
+                    .iter()
+                    .zip(cells.broken())
+                    .any(|(a, b)| a & b != 0)
+                {
                     *hosted = true;
                 }
             }

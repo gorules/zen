@@ -82,7 +82,6 @@ impl<'a> Cols<'a> {
 pub(crate) enum Facts<'a> {
     None,
     Results((Arc<[Arc<str>]>, Cols<'a>)),
-    Objects(Arc<[Arc<str>]>, Rc<[Variable]>),
     First(Vec<Option<u32>>),
     Branches(Vec<SmallVec<[u32; 4]>>),
     Rows(Vec<Fact>),
@@ -101,14 +100,6 @@ impl Facts<'_> {
                     .map(|(index, key)| (key.clone(), leaves.get(index, position)))
                     .collect(),
             ),
-            Facts::Objects(keys, values) => {
-                let object = values.get(position).cloned().unwrap_or(Variable::Null);
-                Fact::Results(
-                    keys.iter()
-                        .map(|key| (key.clone(), object.dot(key).unwrap_or(Variable::Null)))
-                        .collect(),
-                )
-            }
             Facts::First(rules) => match rules.get(position).copied().flatten() {
                 Some(rule) => Fact::Hit(Hit {
                     rule,
@@ -480,7 +471,7 @@ impl<'a> Traces<'a> {
                     .events
                     .iter()
                     .map(|event| match &event.facts {
-                        Facts::Results((keys, _)) | Facts::Objects(keys, _) => sorted_keys(keys),
+                        Facts::Results((keys, _)) => sorted_keys(keys),
                         Facts::Loop(_, inner) => match inner.as_ref() {
                             Facts::Results((keys, _)) => sorted_keys(keys),
                             _ => None,
@@ -1208,7 +1199,7 @@ impl<'a> Traces<'a> {
             _ => None,
         };
         let results = match (&event.facts, span) {
-            (Facts::Results(_) | Facts::Objects(..), _) => true,
+            (Facts::Results(_), _) => true,
             (Facts::Loop(_, inner), Some((_, count))) => {
                 count > 0 && matches!(inner.as_ref(), Facts::Results(_))
             }
@@ -1469,20 +1460,6 @@ impl<'a> Traces<'a> {
                     out,
                 )
             }
-            Facts::Objects(keys, values) => {
-                let Some(order) = &plan.order[at] else {
-                    return Err("results keys");
-                };
-                let object = values.get(position).cloned().unwrap_or(Variable::Null);
-                writer.results(
-                    slot,
-                    order.iter().map(|&i| {
-                        let key = &*keys[i as usize];
-                        (key, object.dot(key).unwrap_or(Variable::Null))
-                    }),
-                    out,
-                )
-            }
             Facts::Loop(_, inner) => {
                 let Some((start, count)) = span else {
                     return Err("loop span");
@@ -1690,16 +1667,6 @@ impl<'a> Traces<'a> {
                 .iter()
                 .map(|&k| (&*keys[k as usize], leaves.get(k as usize, position)))
                 .collect()],
-            Facts::Objects(keys, values) => {
-                let object = values.get(position).cloned().unwrap_or(Variable::Null);
-                vec![order
-                    .iter()
-                    .map(|&k| {
-                        let key = &*keys[k as usize];
-                        (key, object.dot(key).unwrap_or(Variable::Null))
-                    })
-                    .collect()]
-            }
             Facts::Loop(spans, inner) => match (spans.get(position), inner.as_ref()) {
                 (Some(&(start, count)), Facts::Results((keys, leaves))) => (start..start + count)
                     .map(|item| {
@@ -1750,11 +1717,6 @@ impl<'a> Traces<'a> {
                     (0..leaves.len())
                         .all(|index| super::rows::null_free(&leaves.get(index, item as usize)))
                 })
-            }
-            Facts::Objects(keys, values) => {
-                let object = values.get(position).cloned().unwrap_or(Variable::Null);
-                keys.iter()
-                    .all(|key| object.dot(key).is_some_and(|v| super::rows::null_free(&v)))
             }
             _ => false,
         }

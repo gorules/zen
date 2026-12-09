@@ -22,7 +22,8 @@ use std::sync::Arc;
 use strict::Strict;
 pub(crate) use strict::{Matching, Picked};
 use zen_expression::lane::{
-    Binding, CellEnv, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Values,
+    Binding, CellEnv, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Term,
+    Values,
 };
 use zen_expression::Variable;
 
@@ -176,18 +177,12 @@ impl Table {
             .map(|i| i.id)
             .chain(ir.outputs.iter().map(|o| o.id))
             .collect();
-        let mut seen: std::collections::HashSet<Vec<&str>> =
+        let mut seen: std::collections::HashSet<Vec<Option<&Term>>> =
             std::collections::HashSet::with_capacity(ir.rules.len());
         let keep: Vec<bool> = ir
             .rules
             .iter()
-            .map(|rule| {
-                seen.insert(
-                    ids.iter()
-                        .map(|id| ir.cell(rule, id).unwrap_or(""))
-                        .collect(),
-                )
-            })
+            .map(|rule| seen.insert(ids.iter().map(|id| ir.cell(rule, id)).collect()))
             .collect();
         let origins = all
             .into_iter()
@@ -205,7 +200,7 @@ impl Table {
     }
 
     pub fn compile(ir: TableIr) -> Result<Self, String> {
-        let (ir, origins) = Self::reachable(ir);
+        let (ir, origins) = Self::reachable(ir.resolved());
         let rules = ir.rules.len();
         let words = rules.div_ceil(64).max(1);
         let strict = ir.profile.strict();
@@ -213,7 +208,7 @@ impl Table {
         let mut columns = Vec::with_capacity(ir.inputs.len());
         let mut fields: Vec<Option<Arc<str>>> = Vec::with_capacity(ir.inputs.len());
         let mut ordered = Vec::new();
-        let mut plain_sources: Vec<(usize, usize, Arc<str>)> = Vec::new();
+        let mut plain_sources: Vec<(usize, usize, Term)> = Vec::new();
         for input in ir.inputs.iter() {
             let cells = ir.cells(input.id);
             if strict && cells.iter().all(Option::is_none) {
@@ -224,44 +219,20 @@ impl Table {
                 true => input.field.filter(|f| !f.trim().is_empty()),
                 false => input.field,
             };
-            match field {
+            let broken = field.is_some_and(|field| !SourceInfo::parses(field, false));
+            match field.filter(|_| !broken) {
                 Some(field) => {
-                    if !strict && SourceInfo::reads_dollar(field) {
-                        return Err("table field reads `$`".into());
+                    let program = match &input.value {
+                        Some(value) => LaneProgram::compile_term(value),
+                        None => LaneProgram::standard(field),
                     }
-                    if !strict
-                        && (SourceInfo::reads_whole_root(field, false)
-                            || cells
-                                .iter()
-                                .flatten()
-                                .any(|cell| SourceInfo::reads_whole_root(cell, true)))
-                    {
-                        return Err("table reads the whole root".into());
-                    }
-                    if strict
-                        && cells
-                            .iter()
-                            .flatten()
-                            .any(|cell| LaneProgram::unary(cell).is_err())
-                    {
-                        return Err("table cell does not parse".into());
-                    }
-                    let program = LaneProgram::standard(field).map_err(|e| e.to_string())?;
-                    let set = CellSet::compile(&cells).map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())?;
+                    let texts: Vec<Option<&str>> = cells
+                        .iter()
+                        .map(|cell| cell.and_then(Term::source))
+                        .collect();
+                    let set = CellSet::compile(&texts).map_err(|e| e.to_string())?;
                     if strict {
-                        let dollar = (0..set.others()).all(|other| {
-                            set.other(other).is_some_and(|(program, _)| {
-                                program
-                                    .program()
-                                    .site_keys
-                                    .iter()
-                                    .flatten()
-                                    .all(|key| key.starts_with('$'))
-                            })
-                        });
-                        if !dollar {
-                            return Err("table cell reads beyond `$`".into());
-                        }
                         ordered.push(set.ranged());
                     }
                     columns.push(Column::Field {
@@ -275,26 +246,19 @@ impl Table {
                     if strict {
                         ordered.push(false);
                     }
-                    let mut distinct: Vec<(Arc<str>, Option<LaneProgram>, Vec<u64>)> = Vec::new();
+                    let mut distinct: Vec<(&Term, Option<LaneProgram>, Vec<u64>)> = Vec::new();
                     for (rule, cell) in cells.iter().enumerate() {
-                        let Some(cell) = cell else {
+                        let Some(cell) = *cell else {
                             continue;
                         };
-                        let parses = SourceInfo::parses(cell, false);
-                        if SourceInfo::reads_dollar(cell) && parses {
-                            return Err("table cell without a field reads `$`".into());
-                        }
-                        if SourceInfo::reads_whole_root(cell, false) && parses {
-                            return Err("table reads the whole root".into());
-                        }
-                        match distinct.iter_mut().find(|(s, _, _)| s.as_ref() == *cell) {
+                        match distinct.iter_mut().find(|(s, _, _)| *s == cell) {
                             Some((_, _, bits)) => bit(bits, rule),
                             None => {
                                 let mut bits = vec![0u64; words];
                                 bit(&mut bits, rule);
                                 distinct.push((
-                                    Arc::from(*cell),
-                                    LaneProgram::standard(cell).ok(),
+                                    cell,
+                                    LaneProgram::compile_term(cell).ok().filter(|_| !broken),
                                     bits,
                                 ));
                             }
@@ -313,12 +277,9 @@ impl Table {
                             }
                         }
                     }
-                    if strict && distinct.iter().any(|(_, program, _)| program.is_none()) {
-                        return Err("table cell does not parse".into());
-                    }
                     for (cell, (source, program, _)) in distinct.iter().enumerate() {
                         if program.is_some() {
-                            plain_sources.push((columns.len(), cell, source.clone()));
+                            plain_sources.push((columns.len(), cell, (*source).clone()));
                         }
                     }
                     columns.push(Column::Plain {
@@ -358,11 +319,7 @@ impl Table {
         Ok(table)
     }
 
-    fn rows(
-        &mut self,
-        ir: &TableIr,
-        plain_sources: &[(usize, usize, Arc<str>)],
-    ) -> Result<(), String> {
+    fn rows(&mut self, ir: &TableIr, plain_sources: &[(usize, usize, Term)]) -> Result<(), String> {
         let rules = self.rules;
         let mut all_paths: Vec<Arc<str>> = Vec::new();
         for output in ir.written() {
@@ -371,68 +328,12 @@ impl Table {
             }
         }
         let mut outputs = Vec::with_capacity(rules);
-        let usable = |field: &str| {
-            !field.trim().is_empty()
-                && !SourceInfo::draws(field)
-                && !SourceInfo::reads_dollar(field)
-        };
-        let plain = |field: &str| {
-            crate::compiled::trace::plain_path(field)
-                && LaneProgram::standard(field).is_ok_and(|program| program.path() == Some(field))
-        };
-        let probed: Vec<(Vec<&str>, bool)> = ir
-            .rules
-            .iter()
-            .map(|rule| {
-                let filled = ir
-                    .inputs
-                    .iter()
-                    .filter(|input| ir.cell(rule, input.id).is_some());
-                let fields: Vec<&str> = filled.clone().filter_map(|input| input.field).collect();
-                let bare = filled.clone().any(|input| input.field.is_none());
-                (fields, bare)
-            })
-            .collect();
-        let tested: Vec<Vec<Option<String>>> = ir
-            .rules
-            .iter()
-            .enumerate()
-            .map(|(at, rule)| {
-                let value: Option<&str> = match ir.profile.strict() {
-                    true => None,
-                    false => match probed[at].0.last() {
-                        Some(field) => Some(*field).filter(|field| usable(field)),
-                        None => match probed[..at]
-                            .iter()
-                            .rev()
-                            .find(|(fields, _)| !fields.is_empty())
-                        {
-                            Some((fields, false)) if fields.len() == 1 => {
-                                Some(fields[0]).filter(|field| usable(field) && plain(field))
-                            }
-                            Some(_) => None,
-                            None => Some("null"),
-                        },
-                    },
-                };
-                ir.outputs
-                    .iter()
-                    .map(|output| {
-                        let cell = ir.cell(rule, output.id)?;
-                        match SourceInfo::reads_dollar(cell) {
-                            true => SourceInfo::with_dollar(cell, value?),
-                            false => None,
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
         let mut memo = OutputCells::default();
-        for (rule, tested) in ir.rules.iter().zip(tested.iter()) {
+        for rule in ir.rules.iter() {
             let mut paths = Vec::new();
-            let mut full: Vec<(String, &str)> = Vec::new();
-            let mut collect: Vec<(String, &str)> = Vec::new();
-            let written: Vec<(usize, &profile::OutputIr, &str)> = ir
+            let mut full: Vec<(String, &Term)> = Vec::new();
+            let mut collect: Vec<(String, &Term)> = Vec::new();
+            let written: Vec<(usize, &profile::OutputIr, &Term)> = ir
                 .outputs
                 .iter()
                 .enumerate()
@@ -442,13 +343,6 @@ impl Table {
                 })
                 .collect();
             for (at, &(column, output, cell)) in written.iter().enumerate() {
-                let cell = tested[column].as_deref().unwrap_or(cell);
-                if SourceInfo::reads_dollar(cell) {
-                    return Err("table output cell reads `$`".into());
-                }
-                if SourceInfo::reads_whole_root(cell, false) {
-                    return Err("table reads the whole root".into());
-                }
                 let shadowed = !output.collect
                     && written[at + 1..].iter().any(|(_, later, _)| {
                         !later.collect && zen_types::path::DotPath::within(output.path, later.path)
@@ -551,7 +445,7 @@ impl Table {
         self.stable = ir
             .rules
             .iter()
-            .all(|rule| rule.values().all(|cell| !clocked(cell.as_ref())));
+            .all(|rule| rule.values().all(|cell| !cell.any(&clocked)));
         self.positions = positions;
         self.dispatch = Dispatch::build(&self.columns, rules, self.words);
         self.literal = literal;
@@ -563,7 +457,7 @@ impl Table {
         Ok(())
     }
 
-    fn empty(cells: &[Option<&str>], words: usize) -> Vec<u64> {
+    fn empty<T>(cells: &[Option<T>], words: usize) -> Vec<u64> {
         let mut empty = vec![0u64; words];
         for (rule, cell) in cells.iter().enumerate() {
             if cell.is_none() {

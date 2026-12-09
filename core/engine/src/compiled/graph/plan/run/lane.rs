@@ -1,13 +1,14 @@
 use super::dedup::Dedup;
 use super::store::Entries;
 use super::Run;
-use crate::compiled::bound::{Bound, Outs};
-use crate::compiled::graph::plan::{LaneOp, Program, SegPlan};
+use crate::compiled::bound::{Bound, Outs, Scopes};
+use crate::compiled::graph::plan::{LaneOp, Program, Scoped, SegPlan};
 use crate::compiled::graph::{Body, CompiledGraph, Condition, Kind};
 use crate::compiled::leaf::{Array, Leaf, Records};
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, LaneProgram};
+use zen_expression::Scope;
 
 impl<'a> Run<'_, 'a> {
     const SPECIALIZE_ROWS: usize = 2;
@@ -95,7 +96,16 @@ impl<'a> Run<'_, 'a> {
                 .unwrap_or(program),
             None => program,
         };
-        let scopes = Bound::blank(rows);
+        let scopes = match &op.scope {
+            None => Bound::blank(rows),
+            Some(scope) => {
+                let mut scopes: Vec<Scope> = vec![Scope::default(); rows];
+                for (row, scope) in self.scoped(seg, scope, positions) {
+                    scopes[row] = scope;
+                }
+                Scopes::Owned(scopes)
+            }
+        };
         let mut outs = Outs::take();
         let mut failures = std::mem::take(&mut self.failures);
         failures.clear();
@@ -176,7 +186,8 @@ impl<'a> Run<'_, 'a> {
         match (report, op.program, graph.step_at(op.node), entries) {
             (true, Program::Field, Some(step), _) => {
                 if let Some((source, _)) = Self::program(graph, op) {
-                    self.fielded(step, source, &columns, positions, &failures);
+                    let scoped = op.scope.is_some().then(|| scopes.slice());
+                    self.fielded(step, source, &columns, scoped, positions, &failures);
                 }
             }
             (true, _, Some(step), Some(entries)) => {
@@ -192,6 +203,7 @@ impl<'a> Run<'_, 'a> {
         step: &crate::compiled::graph::Step,
         source: &LaneProgram,
         columns: &Columns,
+        scoped: Option<&[Scope]>,
         positions: Option<&Rc<[usize]>>,
         failures: &[(usize, usize)],
     ) {
@@ -200,7 +212,10 @@ impl<'a> Run<'_, 'a> {
             if !self.store.errors.ok(row) {
                 continue;
             }
-            let scope = zen_expression::Scope::new(columns.row(row));
+            let scope = match scoped.and_then(|scopes| scopes.get(row)) {
+                Some(scope) => scope.clone(),
+                None => Scope::new(columns.row(row)),
+            };
             let message = match self
                 .runner
                 .evaluate(
@@ -216,6 +231,23 @@ impl<'a> Run<'_, 'a> {
             };
             self.store.errors.fail(row, &step.node, Rc::from(message));
         }
+    }
+
+    pub(super) fn scoped(
+        &mut self,
+        seg: &SegPlan,
+        scope: &Scoped,
+        positions: Option<&Rc<[usize]>>,
+    ) -> Vec<(usize, Scope)> {
+        let value = self.store.value(seg, scope.input);
+        let (at, _, nodes) = self.inputs(seg, None, &scope.nodes, positions);
+        at.iter()
+            .enumerate()
+            .map(|(i, &row)| {
+                let nodes = nodes.get(i).and_then(Option::as_ref);
+                (row, CompiledGraph::scope(&value.get(row), nodes))
+            })
+            .collect()
     }
 
     fn report(

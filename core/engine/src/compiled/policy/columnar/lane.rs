@@ -74,11 +74,18 @@ impl<'s, 'a> Pass<'s, 'a> {
                 true => self.state.context.rows(positions),
                 false => self.state.context.clone(),
             };
+            let mut faults = Vec::new();
             self.runner
                 .evaluate_with(program, &context, &scopes, |at, result| match result {
                     Ok(value) => values[at] = value,
-                    Err(_) => failed[at] = true,
+                    Err(error) => {
+                        failed[at] = true;
+                        if let zen_expression::IsolateError::VMError { source } = error {
+                            faults.push((at, 0, zen_expression::lane::Fault::Vm(source)));
+                        }
+                    }
                 });
+            self.faults = faults;
             return (smallvec![Leaf::Any(values.into())], failed);
         }
         for key in p.site_keys.iter().flatten() {
@@ -236,6 +243,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     len: entity.frame.children,
                     offsets: entity.frame.offsets.as_ref(),
                     validity: entity.frame.validity.as_deref().map(|bits| (bits, 0)),
+                    items: entity.items(),
                 })
             })
             .collect();
@@ -251,11 +259,12 @@ impl<'s, 'a> Pass<'s, 'a> {
         let structs: Vec<Column> = fields
             .iter()
             .zip(&shapes)
-            .map(|(f, shape)| {
-                Column::new(Values::Struct {
+            .map(|(f, shape)| Column {
+                values: Values::Struct {
                     fields: f,
                     len: shape.len,
-                })
+                },
+                validity: shape.items,
             })
             .collect();
         let lists: Vec<(&str, Column)> = structs
@@ -370,7 +379,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         if !matches!(first, Variable::Array(_)) {
             return None;
         }
-        let shred = Shred::of(&self.sheet.entries[entry].leaf.column(), self.sheet.rows)?;
+        let shred = Shred::sparse(&self.sheet.entries[entry].leaf.column(), self.sheet.rows)?;
         if !shred.hosted.is_empty() {
             return None;
         }

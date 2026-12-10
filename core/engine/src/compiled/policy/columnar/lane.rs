@@ -68,7 +68,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                     0,
                 );
             }
-            let scopes: Vec<Scope> = positions.iter().map(|&row| self.scope(row)).collect();
+            let mut scopes: Vec<Scope> = positions.iter().map(|&row| self.scope(row)).collect();
+            self.localize(program, &mut scopes, positions);
             let mut values = vec![Variable::Null; positions.len()];
             let context = match p.draws {
                 true => self.state.context.rows(positions),
@@ -87,21 +88,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 });
             self.faults = faults;
             return (smallvec![Leaf::Any(values.into())], failed);
-        }
-        for key in p.site_keys.iter().flatten() {
-            let stale: Vec<usize> = self
-                .sheet
-                .entities
-                .iter()
-                .enumerate()
-                .filter(|(_, entity)| {
-                    entity.active
-                        && Sheet::related(key, &entity.path)
-                            .is_some_and(|o| o != std::cmp::Ordering::Equal)
-                })
-                .map(|(at, _)| at)
-                .collect();
-            stale.into_iter().for_each(|at| self.retire(at));
         }
         let shredded: SmallVec<[(usize, usize); 2]> = p
             .site_keys
@@ -123,7 +109,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some((entry, self.listing(entry, items)?))
             })
             .collect();
-        let mut columns = Columns::new(self.sheet.rows);
         let mut used: SmallVec<[Slot; 8]> = SmallVec::new();
         let mut chains: Vec<(Arc<str>, Vec<(usize, Arc<str>)>)> = Vec::new();
         let mut rows = false;
@@ -131,6 +116,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         bound.extend(p.site_keys.iter().map(|key| {
             let slot = match key.as_deref() {
                 None => return Binding::Row,
+                Some(key) if let Some(at) = self.field_column(key) => Slot::Evaluated(at),
                 Some(key) => match self
                     .sheet
                     .entities
@@ -195,6 +181,10 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some((entity.path.clone(), Leaf::Any(values.into())))
             }
             Slot::Composed(_) | Slot::Listed(_) => None,
+            Slot::Evaluated(at) => {
+                let (key, leaf) = &self.evaluated[*at];
+                Some((key.clone(), leaf.clone()))
+            }
             Slot::Under(at) => {
                 let (key, chain) = &chains[*at];
                 let mut values = vec![Variable::Null; self.sheet.rows];
@@ -285,10 +275,11 @@ impl<'s, 'a> Pass<'s, 'a> {
             })
             .collect();
         let (mut next_view, mut next_list) = (views.iter(), lists.iter());
-        columns.columns.reserve_exact(used.len());
+        let mut columns = Columns::with_capacity(self.sheet.rows, used.len());
         for slot in &used {
             match (slot, cached) {
-                (Slot::Entry(_), _) | (Slot::Under(_), _) | (Slot::Composed(_), true) => {
+                (Slot::Entry(_) | Slot::Under(_) | Slot::Evaluated(_), _)
+                | (Slot::Composed(_), true) => {
                     if let Some((path, view)) = next_view.next() {
                         columns = columns.column(path.as_ref(), view.column());
                     }

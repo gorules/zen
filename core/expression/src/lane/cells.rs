@@ -6,7 +6,7 @@ use crate::lexer::{ComparisonOperator, Lexer, LogicalOperator, Operator};
 use crate::parser::{Node, Parser};
 use crate::scope::Scope;
 use crate::variable::Variable;
-use crate::IsolateError;
+use crate::ExpressionKind;
 use ahash::HashMap;
 use bumpalo::Bump;
 use chrono_tz::Tz;
@@ -352,13 +352,13 @@ impl CellSet {
         bits[rule / 64] |= 1 << (rule % 64);
     }
 
-    pub fn compile(cells: &[Option<&str>]) -> Result<Self, IsolateError> {
+    pub fn compile(cells: &[Option<&str>], labels: &[u64]) -> Self {
         let rules = cells.len();
         let words = rules.div_ceil(64).max(1);
         let mut always = vec![0u64; words];
         let mut equal: HashMap<Key, Vec<u64>> = HashMap::default();
         let mut ranges: Vec<(Arc<str>, Vec<usize>)> = Vec::new();
-        let mut others: Vec<(Arc<str>, Vec<usize>)> = Vec::new();
+        let mut others: Vec<(Arc<str>, u64, Vec<usize>)> = Vec::new();
         let mut bounds: Vec<Decimal> = Vec::new();
 
         for (rule, cell) in cells.iter().enumerate() {
@@ -393,10 +393,16 @@ impl CellSet {
                         None => ranges.push((Arc::from(source), vec![rule])),
                     }
                 }
-                Shape::Other => match others.iter_mut().find(|(s, _)| s.as_ref() == source) {
-                    Some((_, r)) => r.push(rule),
-                    None => others.push((Arc::from(source), vec![rule])),
-                },
+                Shape::Other => {
+                    let label = labels.get(rule).copied().unwrap_or(0);
+                    match others
+                        .iter_mut()
+                        .find(|(s, l, _)| label == 0 && *l == 0 && s.as_ref() == source)
+                    {
+                        Some((_, _, r)) => r.push(rule),
+                        None => others.push((Arc::from(source), label, vec![rule])),
+                    }
+                }
             }
         }
 
@@ -453,10 +459,10 @@ impl CellSet {
         let mut broken = vec![0u64; words];
         let others: Vec<Other> = others
             .into_iter()
-            .filter_map(|(source, rules)| {
+            .filter_map(|(source, label, rules)| {
                 let mut bits = vec![0u64; words];
                 rules.iter().for_each(|r| Self::set(&mut bits, *r));
-                match LaneProgram::unary(&source) {
+                match LaneProgram::located(&source, ExpressionKind::Unary, label) {
                     Ok(program) => Some(Other {
                         program,
                         rules: bits,
@@ -480,7 +486,7 @@ impl CellSet {
         }
 
         let ranged = !ranges.is_empty();
-        Ok(Self {
+        Self {
             rules,
             words,
             always,
@@ -500,7 +506,7 @@ impl CellSet {
             owners,
             optimistic,
             broken,
-        })
+        }
     }
 
     fn probe(bounds: &[Decimal], region: usize) -> Decimal {
@@ -1118,6 +1124,7 @@ impl CellSet {
             let p = other.program.program();
             !p.opaque()
                 && !p.writes_env
+                && !p.draws
                 && p.site_keys.iter().all(|key| key.as_deref() == Some("$"))
         })
     }

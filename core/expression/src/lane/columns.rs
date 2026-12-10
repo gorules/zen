@@ -603,15 +603,63 @@ impl<'a> Column<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct Columns<'a> {
     pub rows: usize,
-    pub columns: Vec<(&'a str, Column<'a>)>,
+    columns: Vec<(&'a str, Column<'a>)>,
+    base: &'a [(&'a str, Column<'a>)],
+}
+
+impl<'a> std::ops::Index<usize> for Columns<'a> {
+    type Output = (&'a str, Column<'a>);
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match index.checked_sub(self.base.len()) {
+            Some(at) => &self.columns[at],
+            None => &self.base[index],
+        }
+    }
 }
 
 impl<'a> Columns<'a> {
     pub fn new(rows: usize) -> Self {
+        Self::with_capacity(rows, 0)
+    }
+
+    pub fn with_capacity(rows: usize, capacity: usize) -> Self {
         Self {
             rows,
-            columns: Vec::new(),
+            columns: Vec::with_capacity(capacity),
+            base: &[],
         }
+    }
+
+    pub fn over(&'a self) -> Self {
+        match self.base.is_empty() {
+            true => Self {
+                rows: self.rows,
+                columns: Vec::new(),
+                base: &self.columns,
+            },
+            false => Self {
+                rows: self.rows,
+                columns: self.columns.clone(),
+                base: self.base,
+            },
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.base.len() + self.columns.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<&(&'a str, Column<'a>)> {
+        (index < self.len()).then(|| &self[index])
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(&'a str, Column<'a>)> {
+        self.base.iter().chain(&self.columns)
     }
 
     pub fn column(mut self, path: &'a str, column: Column<'a>) -> Self {
@@ -625,25 +673,27 @@ impl<'a> Columns<'a> {
     }
 
     pub fn resolved(&self) -> Option<Columns<'a>> {
-        self.columns
-            .iter()
+        self.iter()
             .any(|(_, column)| column.foreign())
             .then(|| Columns {
                 rows: self.rows,
                 columns: self
-                    .columns
                     .iter()
                     .map(|(path, column)| (*path, column.resolved()))
                     .collect(),
+                base: &[],
             })
     }
 
     pub fn find(&self, path: &str) -> Option<usize> {
-        self.columns.iter().rposition(|(p, _)| *p == path)
+        match self.columns.iter().rposition(|(p, _)| *p == path) {
+            Some(at) => Some(self.base.len() + at),
+            None => self.base.iter().rposition(|(p, _)| *p == path),
+        }
     }
 
     pub fn bind(&self, path: &str) -> Binding {
-        let covered = self.columns.iter().any(|(p, _)| DotPath::nested(p, path));
+        let covered = self.iter().any(|(p, _)| DotPath::nested(p, path));
         match (covered, self.find(path)) {
             (true, _) => Binding::Row,
             (false, Some(i)) => Binding::Column(i),
@@ -653,7 +703,7 @@ impl<'a> Columns<'a> {
 
     pub fn row_of(&self, roots: &[std::sync::Arc<str>], row: usize) -> Variable {
         let object = Variable::empty_object();
-        for (path, column) in &self.columns {
+        for (path, column) in self.iter() {
             let wanted = roots.iter().any(|root| {
                 path.strip_prefix(root.as_ref())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
@@ -663,10 +713,7 @@ impl<'a> Columns<'a> {
             }
             let column = column.resolved();
             let nested = matches!(column.values, Values::Any(_))
-                && self
-                    .columns
-                    .iter()
-                    .any(|(other, _)| DotPath::under(other, path));
+                && self.iter().any(|(other, _)| DotPath::under(other, path));
             let value = match nested {
                 true => column.variable(row).depth_clone(usize::MAX),
                 false => column.variable(row),
@@ -680,7 +727,7 @@ impl<'a> Columns<'a> {
 
     pub fn row(&self, row: usize) -> Variable {
         let object = Variable::empty_object();
-        for (path, column) in &self.columns {
+        for (path, column) in self.iter() {
             let column = column.resolved();
             let value = match column.values {
                 Values::Any(_) => column.variable(row).depth_clone(usize::MAX),

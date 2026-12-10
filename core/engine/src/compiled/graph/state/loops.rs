@@ -89,6 +89,7 @@ impl CompiledGraph {
                 match key.starts_with('$') {
                     true if unary && (key == "$" || key.starts_with("$.")) => {}
                     true => return None,
+                    false if zen_expression::lane::Term::field_at(key).is_some() => {}
                     false if !keys.iter().any(|k| k.as_ref() == key) => keys.push(Arc::from(key)),
                     false => {}
                 }

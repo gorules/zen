@@ -14,6 +14,7 @@ pub enum Term {
     Choose(Arc<[Term; 3]>),
     Truth(Arc<Term>),
     All(Arc<[Term]>),
+    Field(u32),
 }
 
 impl Term {
@@ -43,6 +44,18 @@ impl Term {
         Self::All(tests.into())
     }
 
+    pub fn field(at: usize) -> Self {
+        Self::Field(at as u32)
+    }
+
+    pub fn field_key(at: usize) -> String {
+        format!("#{at}")
+    }
+
+    pub fn field_at(key: &str) -> Option<usize> {
+        key.strip_prefix('#')?.parse().ok()
+    }
+
     pub fn source(&self) -> Option<&str> {
         match self {
             Term::Text(source) | Term::Unary(source) => Some(source),
@@ -53,7 +66,7 @@ impl Term {
     pub fn any(&self, test: &impl Fn(&str) -> bool) -> bool {
         match self {
             Term::Text(source) | Term::Unary(source) => test(source),
-            Term::Bool(_) => false,
+            Term::Bool(_) | Term::Field(_) => false,
             Term::Bind(terms) | Term::Choose(terms) => terms.iter().any(|term| term.any(test)),
             Term::Truth(term) => term.any(test),
             Term::All(terms) => terms.iter().any(|term| term.any(test)),
@@ -65,6 +78,9 @@ impl Term {
             Term::Text(source) => return Self::parse(bump, source, false),
             Term::Unary(source) => return Self::parse(bump, source, true),
             Term::Bool(value) => Node::Bool(*value),
+            Term::Field(at) => Node::Parenthesized(bump.alloc(Node::Identifier(
+                bump.alloc_str(&Self::field_key(*at as usize)),
+            ))),
             Term::Bind(terms) => {
                 let [source, dollar, merged] = &**terms;
                 let dollar = dollar.node(bump)?;

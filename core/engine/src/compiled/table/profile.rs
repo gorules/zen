@@ -1,7 +1,9 @@
-use crate::policy::blocks::DecisionTableIr;
+use crate::compiled::pinning::Located;
+use crate::policy::blocks::{DecisionTableIr, ROW_ID_KEY};
 use ahash::HashMap;
+use std::cell::OnceCell;
 use std::sync::Arc;
-use zen_expression::lane::{SourceInfo, Term};
+use zen_expression::lane::{LaneProgram, SourceInfo, Term};
 use zen_types::decision::{DecisionTableContent, DecisionTableHitPolicy};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,6 +68,27 @@ pub(crate) struct InputIr<'t> {
     pub id: &'t Arc<str>,
     pub field: Option<&'t str>,
     pub value: Option<Term>,
+    pub rowed: bool,
+    broken: OnceCell<bool>,
+}
+
+impl<'t> InputIr<'t> {
+    fn new(id: &'t Arc<str>, field: Option<&'t str>) -> Self {
+        Self {
+            id,
+            field,
+            value: None,
+            rowed: false,
+            broken: OnceCell::new(),
+        }
+    }
+
+    pub fn broken(&self) -> bool {
+        *self.broken.get_or_init(|| {
+            self.field
+                .is_some_and(|field| LaneProgram::standard(field).is_err())
+        })
+    }
 }
 
 pub(crate) struct OutputIr<'t> {
@@ -80,6 +103,8 @@ pub(crate) struct TableIr<'t> {
     pub inputs: Vec<InputIr<'t>>,
     pub outputs: Vec<OutputIr<'t>>,
     pub rules: Vec<Rule>,
+    pub ids: Vec<Arc<str>>,
+    site: &'t str,
     raw: &'t [Raw],
 }
 
@@ -93,11 +118,7 @@ impl<'t> TableIr<'t> {
             inputs: content
                 .inputs
                 .iter()
-                .map(|input| InputIr {
-                    id: &input.id,
-                    field: input.field.as_deref(),
-                    value: None,
-                })
+                .map(|input| InputIr::new(&input.id, input.field.as_deref()))
                 .collect(),
             outputs: content
                 .outputs
@@ -112,6 +133,8 @@ impl<'t> TableIr<'t> {
                 })
                 .collect(),
             rules: Vec::new(),
+            ids: Vec::new(),
+            site: "",
             raw: &content.rules,
         }
     }
@@ -128,11 +151,12 @@ impl<'t> TableIr<'t> {
             inputs: ir
                 .inputs
                 .iter()
-                .map(|input| InputIr {
-                    id: &input.id,
-                    field: input.field.as_deref(),
-                    value: None,
+                .filter(|input| {
+                    ir.rules
+                        .iter()
+                        .any(|rule| rule.get(&input.id).is_some_and(|cell| !cell.is_empty()))
                 })
+                .map(|input| InputIr::new(&input.id, input.field.as_deref()))
                 .collect(),
             outputs: ir
                 .outputs
@@ -144,12 +168,52 @@ impl<'t> TableIr<'t> {
                 })
                 .collect(),
             rules: Vec::new(),
+            ids: Vec::new(),
+            site: "",
             raw: &ir.rules,
         }
     }
 
+    pub fn at(self, site: &'t str) -> Self {
+        Self { site, ..self }
+    }
+
     pub fn cell<'r>(&self, rule: &'r Rule, id: &str) -> Option<&'r Term> {
         rule.get(id)
+    }
+
+    pub fn draws(&self, rule: usize) -> bool {
+        self.inputs
+            .iter()
+            .map(|input| input.id)
+            .chain(self.outputs.iter().map(|output| output.id))
+            .any(|id| self.label(rule, id) != 0)
+    }
+
+    pub fn label(&self, rule: usize, column: &str) -> u64 {
+        match self.cell(&self.rules[rule], column) {
+            Some(cell) if cell.any(&SourceInfo::draws) => {
+                Located::cell(self.site, &self.ids[rule], column)
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn labels(&self, column: &str) -> Vec<u64> {
+        (0..self.rules.len())
+            .map(|rule| self.label(rule, column))
+            .collect()
+    }
+
+    pub fn field_label(&self, input: &InputIr, field: &str) -> u64 {
+        let draws = match &input.value {
+            Some(value) => value.any(&SourceInfo::draws),
+            None => SourceInfo::draws(field),
+        };
+        match draws {
+            true => Located::field(self.site, input.id),
+            false => 0,
+        }
     }
 
     pub fn cells(&self, id: &str) -> Vec<Option<&Term>> {
@@ -157,6 +221,16 @@ impl<'t> TableIr<'t> {
     }
 
     pub fn resolved(mut self) -> Self {
+        self.ids = self
+            .raw
+            .iter()
+            .enumerate()
+            .map(|(at, rule)| {
+                rule.get(ROW_ID_KEY)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from(at.to_string()))
+            })
+            .collect();
         self.rules = self
             .raw
             .iter()
@@ -179,12 +253,9 @@ impl<'t> TableIr<'t> {
             .map(|(at, input)| (at, input.id))
             .chain(self.outputs.iter().map(|o| (self.inputs.len(), o.id)))
             .collect();
-        let mut walk = Walk {
-            ir: &self,
-            carried: vec![None; self.rules.len()],
-            values: HashMap::default(),
-        };
         let strict = self.profile.strict();
+        let mut walk = Walk::new(&self, Refs::Columns);
+        let mut chained = Walk::new(&self, Refs::Chains);
         let mut fields: Vec<(usize, Option<Term>)> = Vec::new();
         let mut rewritten: Vec<(usize, Arc<str>, Term)> = Vec::new();
         for at in 0..self.inputs.len() {
@@ -192,7 +263,7 @@ impl<'t> TableIr<'t> {
                 continue;
             };
             if Walk::reads(field) {
-                fields.push((at, Some(walk.first(at, self.rules.len()))));
+                fields.push((at, Some(chained.first(at, self.rules.len()))));
             }
             let rowed = (0..self.rules.len()).any(|rule| {
                 walk.filled(rule, at).is_some_and(|cell| {
@@ -234,7 +305,7 @@ impl<'t> TableIr<'t> {
         for (at, value) in fields {
             match value {
                 Some(value) => self.inputs[at].value = Some(value),
-                None => self.inputs[at].field = None,
+                None => self.inputs[at].rowed = true,
             }
         }
         for (rule, id, term) in rewritten {
@@ -307,24 +378,37 @@ impl Dollar {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Refs {
+    Columns,
+    Chains,
+}
+
 struct Walk<'w, 't> {
     ir: &'w TableIr<'t>,
+    refs: Refs,
     carried: Vec<Option<Dollar>>,
     values: HashMap<(usize, usize), Term>,
 }
 
-impl<'w> Walk<'w, '_> {
+impl<'w, 't> Walk<'w, 't> {
+    fn new(ir: &'w TableIr<'t>, refs: Refs) -> Self {
+        Self {
+            ir,
+            refs,
+            carried: vec![None; ir.rules.len()],
+            values: HashMap::default(),
+        }
+    }
+
     fn reads(source: &str) -> bool {
         SourceInfo::parses(source, false)
             && (SourceInfo::reads_dollar(source) || SourceInfo::whole_root(source, false))
     }
 
     fn field(&self, at: usize) -> Option<&'w str> {
-        self.ir
-            .inputs
-            .get(at)?
-            .field
-            .filter(|field| SourceInfo::parses(field, false))
+        let input = self.ir.inputs.get(at)?;
+        input.field.filter(|_| !input.broken())
     }
 
     fn filled(&self, rule: usize, at: usize) -> Option<&'w str> {
@@ -346,8 +430,9 @@ impl<'w> Walk<'w, '_> {
 
     fn value(&mut self, rule: usize, at: usize) -> Term {
         let field = self.field(at).unwrap_or_default();
-        if !Self::reads(field) {
-            return Term::text(field);
+        match (self.refs, Self::reads(field)) {
+            (Refs::Columns, _) | (Refs::Chains, false) => return Term::field(at),
+            (Refs::Chains, true) => {}
         }
         if let Some(value) = self.values.get(&(rule, at)) {
             return value.clone();

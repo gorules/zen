@@ -492,7 +492,7 @@ impl Anchor {
     ) -> Option<Vec<Value>> {
         use zen_expression::lane::{Column, Columns, Dictionary, LaneProgram, Output, Values};
         let rows = columns.rows;
-        let find = |path: &str| columns.find(path).map(|i| columns.columns[i].1);
+        let find = |path: &str| columns.find(path).map(|i| columns[i].1);
         let (accounts, rate) = (find("customer.accounts")?, find("customer.rate")?);
         let Values::List {
             offsets,
@@ -697,7 +697,7 @@ impl Anchor {
     ) {
         use zen_expression::lane::{Column, Columns, Dictionary, LaneProgram, Output, Values};
         let rows = columns.rows;
-        let find = |path: &str| columns.find(path).map(|i| columns.columns[i].1);
+        let find = |path: &str| columns.find(path).map(|i| columns[i].1);
         let (Some(accounts), Some(rate)) = (find("customer.accounts"), find("customer.rate"))
         else {
             return;
@@ -921,18 +921,18 @@ fn policy_columnar_shredded_irregular_lists() {
     let columns = built.columns();
     let at = columns.find("customer.accounts").expect("accounts column");
     let mut cells: Vec<Variable> = (0..columns.rows)
-        .map(|row| columns.columns[at].1.variable(row))
+        .map(|row| columns[at].1.variable(row))
         .collect();
     let mut valid = vec![0u64; columns.rows.div_ceil(64)];
     (0..columns.rows)
-        .filter(|&row| columns.columns[at].1.valid(row))
+        .filter(|&row| columns[at].1.valid(row))
         .for_each(|row| valid[row / 64] |= 1 << (row % 64));
     for row in [3usize, 40] {
         cells[row] = Variable::Null;
         valid[row / 64] |= 1 << (row % 64);
     }
     let mut nulled = zen_expression::lane::Columns::new(columns.rows);
-    for (index, (path, column)) in columns.columns.iter().enumerate() {
+    for (index, (path, column)) in columns.iter().enumerate() {
         nulled = match index == at {
             true => nulled.column(
                 path,

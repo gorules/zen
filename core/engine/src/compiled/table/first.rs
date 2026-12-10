@@ -1,4 +1,4 @@
-use super::{Batch, Deferred, Hit, Table};
+use super::{Batch, Deferred, Evaluated, Hit, Table};
 use crate::compiled::bound::{Bound, Outs};
 use crate::compiled::leaf::Array;
 use zen_expression::lane::LaneRunner;
@@ -89,7 +89,9 @@ impl Table {
     }
 
     pub fn first(&self, runner: &mut LaneRunner, bound: &Bound) -> First {
-        let first = self.chosen_first(runner, bound);
+        let first = self.evaluating(runner, bound, |runner, bound, evaluated| {
+            self.chosen_first(runner, bound, evaluated)
+        });
         if let Some(probe) = &bound.probe {
             probe.record_first(self.origins_of(&first));
         }
@@ -102,11 +104,19 @@ impl Table {
             .collect()
     }
 
-    fn chosen_first(&self, runner: &mut LaneRunner, bound: &Bound) -> First {
+    fn chosen_first(
+        &self,
+        runner: &mut LaneRunner,
+        bound: &Bound,
+        evaluated: &[Option<Evaluated>],
+    ) -> First {
         if let (Some(dispatch), true) = (&self.dispatch, self.literal) {
-            if let (Some(keys), Some(chosen)) =
-                (self.keyed(dispatch, runner, bound), &dispatch.chosen)
-            {
+            let mut tapped = Self::tapping(bound);
+            if let (Some(keys), Some(chosen)) = (
+                self.keyed(dispatch, bound, evaluated, &mut tapped),
+                &dispatch.chosen,
+            ) {
+                Self::tapped(bound, tapped);
                 return First {
                     rules: self.outputs.len(),
                     codes: keys
@@ -118,7 +128,7 @@ impl Table {
                 };
             }
         }
-        let (candidates, deferred) = self.candidates(runner, bound, true);
+        let (candidates, deferred) = self.candidates(runner, bound, true, evaluated);
         self.choose(runner, bound, &candidates, deferred)
     }
 
@@ -127,7 +137,7 @@ impl Table {
         runner: &mut LaneRunner,
         bound: &Bound,
         candidates: &[u64],
-        mut deferred: Vec<Deferred>,
+        mut deferred: Vec<Deferred<'_>>,
     ) -> First {
         let rows = bound.rows();
         let words = self.words;

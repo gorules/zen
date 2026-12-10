@@ -181,7 +181,8 @@ impl<'a> OutputColumn<'a> {
             fields: records
                 .fields()
                 .iter()
-                .map(|(key, leaf, present)| (key.as_str(), leaf.column(), present.as_ref()))
+                .zip(records.names())
+                .map(|((_, leaf, present), name)| (name.as_ref(), leaf.column(), present.as_ref()))
                 .collect(),
         })
     }

@@ -273,8 +273,9 @@ impl<'a> LaneCompiler<'a> {
     pub fn compile_isolated(
         roots: &[(&'a str, &'a Node<'a>)],
         hints: Option<&'a Hints>,
+        labels: &[u64],
     ) -> Result<Program> {
-        let mut program = Self::compile_entries(roots, false, hints, true, false, &[])?;
+        let mut program = Self::compile_entries(roots, false, hints, true, false, labels)?;
         program.isolated = true;
         Ok(program)
     }
@@ -464,7 +465,7 @@ impl<'a> LaneCompiler<'a> {
         for target in &path {
             match target {
                 FetchFastTarget::Begin => {}
-                FetchFastTarget::String(s) if !s.contains('.') && !s.is_empty() => {
+                FetchFastTarget::String(s) if DotPath::plain(s) => {
                     segments.push(s.clone())
                 }
                 FetchFastTarget::Root => return Some((Reg::MAX, Vec::new())),
@@ -535,7 +536,7 @@ impl<'a> LaneCompiler<'a> {
             property: Node::String(segment),
         } = base
         {
-            dotted |= segment.contains('.') || segment.is_empty();
+            dotted |= !DotPath::plain(segment);
             base = inner;
             chain = true;
         }
@@ -726,7 +727,7 @@ impl<'a> LaneCompiler<'a> {
         for p in path {
             match p {
                 FetchFastTarget::Begin => {}
-                FetchFastTarget::String(s) if s.contains('.') => return None,
+                FetchFastTarget::String(s) if !DotPath::plain(s) => return None,
                 FetchFastTarget::String(s) => {
                     if !key.is_empty() {
                         key.push('.');
@@ -835,7 +836,9 @@ impl<'a> LaneCompiler<'a> {
             Node::Member {
                 node,
                 property: Node::String(p),
-            } if !p.contains('.') => self.node_key(node).map(|k| format!("{k}.{p}")),
+            } if DotPath::plain(p) => {
+                self.node_key(node).map(|k| format!("{k}.{p}"))
+            }
             Node::FunctionCall {
                 kind: FunctionKind::Closure(ClosureFunction::Filter),
                 arguments,

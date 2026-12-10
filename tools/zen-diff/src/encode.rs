@@ -41,14 +41,12 @@ impl Shaped {
             return self.finish(&columns, work);
         }
         let stores: Vec<Recoded> = columns
-            .columns
             .iter()
             .map(|(_, column)| Recoded::of(column, columns.rows, encoding))
             .collect();
         let foreign: Vec<Foreign> = stores.iter().map(Recoded::foreign).collect();
         let mut recoded = Columns::new(columns.rows);
-        for (((path, column), store), wrapper) in columns.columns.iter().zip(&stores).zip(&foreign)
-        {
+        for (((path, column), store), wrapper) in columns.iter().zip(&stores).zip(&foreign) {
             recoded = recoded.column(path, store.column(column, wrapper));
         }
         self.finish(&recoded, work)
@@ -59,7 +57,7 @@ impl Shaped {
             return work(columns);
         }
         let bump = Bump::new();
-        let entries: Vec<(&str, Column)> = columns.columns.clone();
+        let entries: Vec<(&str, Column)> = columns.iter().copied().collect();
         let mut out = Columns::new(columns.rows);
         for (name, column) in Tree::group(&bump, columns.rows, entries) {
             out = out.column(name, column);

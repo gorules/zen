@@ -1,7 +1,7 @@
 use crate::compiled::content::Content;
 use crate::compiled::graph::call::Row;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::{call, schema, CompiledGraph, Step};
+use crate::compiled::graph::{call, schema, CompiledGraph, External, Step};
 use crate::compiled::host::custom::CustomNodeHandler;
 use crate::compiled::host::function::v2::FunctionV2NodeHandler;
 use crate::compiled::host::function::FunctionNodeHandler;
@@ -102,17 +102,18 @@ impl CompiledGraph {
 
     pub(in crate::compiled::graph) async fn hosted_traced(
         step: &Step,
+        external: &External,
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
         transforms: bool,
     ) -> (Vec<Result<Variable, NodeError>>, Vec<Fact>) {
-        let fresh = match &step.node.kind {
-            DecisionNodeKind::FunctionNode {
-                content: FunctionNodeContent::Version2(content),
-            } => !FunctionV2NodeHandler::pure(content, extensions),
-            DecisionNodeKind::DecisionNode { .. } => true,
-            _ => false,
+        let fresh = match external {
+            External::Function(FunctionNodeContent::Version2(content)) => {
+                !FunctionV2NodeHandler::pure(content, extensions)
+            }
+            External::Decision(_) => true,
+            External::Function(_) | External::Custom(_) => false,
         };
         let mut results = Vec::with_capacity(inputs.len());
         let mut facts = Vec::with_capacity(inputs.len());
@@ -135,7 +136,8 @@ impl CompiledGraph {
                 },
             };
             let recorder = NodeRecorder::default();
-            let result = Box::pin(Self::dispatch(step, base, &recorder, transforms)).await;
+            let result =
+                Box::pin(Self::dispatch(step, external, base, &recorder, transforms)).await;
             let (result, fact) = match result {
                 Ok(response) => {
                     let fact = recorder.finish(response.trace_data.as_ref());
@@ -154,19 +156,20 @@ impl CompiledGraph {
 
     async fn dispatch(
         step: &Step,
+        external: &External,
         base: NodeContextBase,
         recorder: &NodeRecorder,
         transforms: bool,
     ) -> NodeResult {
         let node = &step.node;
-        match &node.kind {
-            DecisionNodeKind::FunctionNode { content } => {
+        match external {
+            External::Function(content) => {
                 DecisionGraph::handle(base, content.clone(), FunctionNodeHandler).await
             }
-            DecisionNodeKind::CustomNode { content } => {
+            External::Custom(content) => {
                 DecisionGraph::handle(base, content.clone(), CustomNodeHandler).await
             }
-            DecisionNodeKind::DecisionNode { content } => {
+            External::Decision(content) => {
                 let call = call::Call {
                     node: &node.id,
                     key: &content.key,
@@ -187,10 +190,6 @@ impl CompiledGraph {
                 };
                 call.node(row, attributes).await
             }
-            _ => Err(NodeError::new(
-                node.id.clone(),
-                format!("V2 plan cannot run node: {}", step.label()),
-            )),
         }
     }
 

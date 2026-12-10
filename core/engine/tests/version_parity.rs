@@ -1539,3 +1539,58 @@ fn version_2_copies_of_one_object_take_their_own_writes() {
         json!({"a": {"n": 1}, "b": {"n": 2}}),
     );
 }
+
+#[test]
+fn a_table_field_that_fails_to_compile_matches_only_empty_cells() {
+    let input = json!({"x": 3});
+    same_on_every_path(
+        &table("first", "len(x, 1)", &["> 1", ""]),
+        &input,
+        json!({"out": 1}),
+    );
+    same_on_every_path(
+        &table("collect", "upper(x, 2)", &["> 1", "", "null"]),
+        &input,
+        json!([{"out": 1}]),
+    );
+}
+
+#[test]
+fn a_dollar_after_a_field_that_fails_to_compile_reads_the_last_good_field() {
+    let node = |policy: &str, fields: [&str; 2], rules: Value| {
+        graph(
+            json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
+                "hitPolicy": policy,
+                "inputs": [{"id": "i0", "field": fields[0]}, {"id": "i1", "field": fields[1]}],
+                "outputs": [{"id": "o0", "field": "o"}],
+                "rules": rules
+            }}),
+        )
+    };
+    let input = json!({"x": 3, "s": "t"});
+    same_on_every_path(
+        &node(
+            "first",
+            ["x", "upper(x, 2)"],
+            json!([
+                {"_id": "r0", "i0": "> 1", "i1": "== null", "o0": "$"},
+                {"_id": "r1", "i0": "> 1", "i1": "", "o0": "$"}
+            ]),
+        ),
+        &input,
+        json!({"o": 3}),
+    );
+    same_on_every_path(
+        &node(
+            "collect",
+            ["abs()", "s"],
+            json!([
+                {"_id": "r0", "i0": "", "i1": "\"t\"", "o0": "$"},
+                {"_id": "r1", "i0": "1", "i1": "\"t\"", "o0": "1"},
+                {"_id": "r2", "i0": "", "i1": "", "o0": "$ + \"!\""}
+            ]),
+        ),
+        &input,
+        json!([{"o": "t"}, {"o": "t!"}]),
+    );
+}

@@ -11,10 +11,11 @@ pub(super) struct FusedCells {
 impl Table {
     pub(super) fn fused(
         columns: &[Column],
-        plain: &[(usize, usize, Term)],
+        plain: &[(usize, usize, Term, u64)],
         lazy: bool,
     ) -> Option<FusedCells> {
         let mut entries: Vec<Term> = Vec::new();
+        let mut labels: Vec<u64> = Vec::new();
         let mut cells: Vec<(usize, usize)> = Vec::new();
         for (index, column) in columns.iter().enumerate() {
             match column {
@@ -24,18 +25,19 @@ impl Table {
                     let Some(target) = field.single_term() else {
                         continue;
                     };
-                    let sources: Option<Vec<Term>> = (0..set.others())
+                    let sources: Option<Vec<(Term, u64)>> = (0..set.others())
                         .map(|other| {
-                            set.other(other)
-                                .and_then(|(program, _)| program.single_term())
-                                .cloned()
+                            let (program, _) = set.other(other)?;
+                            let label = program.labels().first().copied().unwrap_or(0);
+                            Some((program.single_term()?.clone(), label))
                         })
                         .collect();
                     let Some(sources) = sources else {
                         continue;
                     };
-                    for (other, source) in sources.into_iter().enumerate() {
+                    for (other, (source, label)) in sources.into_iter().enumerate() {
                         entries.push(Term::bind(source, target.clone(), Term::Bool(false)));
+                        labels.push(label);
                         cells.push((index, other));
                     }
                 }
@@ -45,9 +47,11 @@ impl Table {
                     || plain.len() <= 8
                     || !programs.iter().flat_map(|(p, _)| p).any(Self::heavy) =>
                 {
-                    for (_, cell, source) in plain.iter().filter(|(column, _, _)| *column == index)
+                    for (_, cell, source, label) in
+                        plain.iter().filter(|(column, _, _, _)| *column == index)
                     {
                         entries.push(source.clone());
+                        labels.push(*label);
                         cells.push((index, *cell));
                     }
                 }
@@ -57,7 +61,7 @@ impl Table {
         if entries.is_empty() || entries.len() > Self::FUSED {
             return None;
         }
-        LaneProgram::compile_cells(entries.into())
+        LaneProgram::compile_cells(entries.into(), &labels)
             .ok()
             .map(|program| FusedCells { program, cells })
     }

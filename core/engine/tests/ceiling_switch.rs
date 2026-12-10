@@ -563,7 +563,6 @@ async fn ceiling_multi_switch() {
         .map(|(_, valid)| valid.iter().zip(&out.pass).map(|(a, b)| a & b).collect())
         .collect();
     let pass_columns: Vec<(&str, Column)> = columns
-        .columns
         .iter()
         .zip(&pass_valid)
         .map(|((path, column), valid)| (*path, Column::with_validity(column.values, valid, 0)))

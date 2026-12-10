@@ -742,7 +742,7 @@ fn cells() -> bool {
             })
             .collect();
         let refs: Vec<Option<&str>> = cells.iter().map(|c| Some(c.as_str())).collect();
-        let set = zen_expression::lane::CellSet::compile(&refs).expect("cells");
+        let set = zen_expression::lane::CellSet::compile(&refs, &[]);
         let values: Vec<Variable> = (0..ROWS)
             .map(|i| match i % 2 {
                 0 => Variable::from(serde_json::json!(
@@ -1049,7 +1049,7 @@ fn main() {
                 p.needs_rows(&bound),
                 p.kinds
             );
-            for (k, c) in &columns.columns {
+            for (k, c) in columns.iter() {
                 if k.contains("status") || k.contains("watch") {
                     println!("  column {k} {:?}", c.kind());
                 }

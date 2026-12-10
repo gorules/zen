@@ -1,4 +1,4 @@
-use super::core::pack;
+use super::core::{pack, same_prim};
 use super::value::{eq, Key, Obj, Val};
 use super::{bad, R};
 use base64::Engine;
@@ -159,13 +159,6 @@ pub(crate) fn infer_shape(b64: Option<&Val>) -> Option<Shape> {
         inputs: if b.is_empty() { 0 } else { n },
         fail,
     })
-}
-
-pub(crate) fn same_prim(a: &Val, b: &Val) -> bool {
-    match (a, b) {
-        (Val::Arr(_) | Val::Obj(_), _) => a.ptr() == b.ptr(),
-        _ => eq(a, b),
-    }
 }
 
 pub(crate) fn sweep_of(at: Option<&Val>) -> Option<(String, u64)> {

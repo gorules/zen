@@ -150,7 +150,7 @@ impl<'a> Store<'a> {
             .slots
             .iter()
             .map(|info| match info.source {
-                Source::Input(index) => input.columns.get(index).map(|(_, column)| {
+                Source::Input(index) => input.get(index).map(|(_, column)| {
                     let leaf = std::cell::OnceCell::new();
                     if let Some((_, dated)) = dated.iter().find(|(at, _)| *at == index) {
                         let _ = leaf.set(dated.clone());
@@ -266,7 +266,6 @@ impl<'a> Store<'a> {
             return false;
         };
         self.input
-            .columns
             .get(*index)
             .and_then(|(_, column)| column.resolved_validity())
             .is_some_and(|(bits, offset)| Bits::range(bits, offset, offset + self.rows, false))
@@ -302,7 +301,6 @@ impl<'a> Store<'a> {
                 Source::Input(index) => {
                     match self
                         .input
-                        .columns
                         .get(index)
                         .and_then(|(_, c)| c.resolved_validity())
                     {

@@ -37,52 +37,66 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut matching = table.matching(count);
         let mut prefixes: Vec<Vec<u64>> = Vec::new();
         let mut suspects = Suspects::default();
-        for (input, field) in table.inputs() {
+        for (input, tested) in table.inputs() {
             prefixes.push(matching.all.clone());
-            let Some(field) = field else {
-                let plains = &mut suspects.plains;
-                table.plain(input, &mut matching, |program, locals| {
-                    let (leaf, failed) = self.attempt(&units.subset(locals), program);
-                    let mut faults = std::mem::take(&mut self.faults);
-                    let source = program.program().id;
-                    for (at, &local) in locals.iter().enumerate() {
-                        if !failed.get(at).copied().unwrap_or(false) {
-                            continue;
-                        }
-                        let outcome = faults
-                            .iter()
-                            .position(|(i, _, _)| *i == at)
-                            .map(|found| faults.swap_remove(found).2)
-                            .filter(|fault| {
-                                !matches!(fault, Fault::Vm(VMError::NumberConversionError))
-                            })
-                            .map(Err);
-                        plains.push((input, source, local, outcome));
+            let (leaf, faults) = match table.field(input) {
+                None => (None, Vec::new()),
+                Some(field) => match self
+                    .direct(units, field)
+                    .filter(|leaf| tested.is_none() || Self::plain(leaf))
+                {
+                    Some(leaf) => (Some(leaf), Vec::new()),
+                    None => {
+                        let (leaf, faults) = self.field_values(units, field);
+                        (Some(leaf), faults)
                     }
-                    (leaf, failed)
-                });
-                Self::unhost(&mut matching, input, &mut suspects, None);
-                continue;
-            };
-            let (leaf, faults) = match self.direct(units, field) {
-                Some(leaf) => (leaf, Vec::new()),
-                None => self.field_values(units, field),
+                },
             };
             let held = (!faults.is_empty()).then(|| matching.host.clone());
-            table.matched(
-                self.runner,
-                &self.state.context,
-                input,
-                &leaf,
-                &mut matching,
-            );
+            let values = match (tested, leaf) {
+                (Some(_), Some(leaf)) => {
+                    let context = match table.draws {
+                        true => self.state.context.rows(&units.owners),
+                        false => self.state.context.clone(),
+                    };
+                    table.matched(self.runner, &context, input, &leaf, &mut matching);
+                    Some(leaf)
+                }
+                (_, leaf) => {
+                    if let Some(leaf) = leaf {
+                        self.hold(units, input, leaf);
+                    }
+                    let plains = &mut suspects.plains;
+                    table.plain(input, &mut matching, |program, locals| {
+                        let (leaf, failed) = self.attempt(&units.subset(locals), program);
+                        let mut faults = std::mem::take(&mut self.faults);
+                        let source = program.program().id;
+                        for (at, &local) in locals.iter().enumerate() {
+                            if !failed.get(at).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let outcome = faults
+                                .iter()
+                                .position(|(i, _, _)| *i == at)
+                                .map(|found| faults.swap_remove(found).2)
+                                .filter(|fault| {
+                                    !matches!(fault, Fault::Vm(VMError::NumberConversionError))
+                                })
+                                .map(Err);
+                            plains.push((input, source, local, outcome));
+                        }
+                        (leaf, failed)
+                    });
+                    None
+                }
+            };
             if let Some(held) = held {
                 for (local, fault) in faults {
                     matching.host[local] = held[local];
                     suspects.fields.push((local, input, fault));
                 }
             }
-            Self::unhost(&mut matching, input, &mut suspects, Some(&leaf));
+            Self::unhost(&mut matching, input, &mut suspects, values.as_ref());
         }
         if !suspects.fields.is_empty() || !suspects.hosted.is_empty() {
             self.table_suspects(block, table, units, &matching, &prefixes, suspects);
@@ -93,7 +107,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             Some(at) => self.sheet.entities[at].frame.children,
             None => self.sheet.rows,
         };
-        let collects = table.gathers();
+        let collects = table.gathers() || self.trace.is_some();
         let chosen = self.chosen.entry(block, || Chosen {
             firsts: vec![u32::MAX; total * outputs],
             matched: match collects {
@@ -110,6 +124,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                 chosen.matched[unit * words..(unit + 1) * words].copy_from_slice(rules);
             }
         }
+        self.inputs_tested(block, table, units);
+        self.evaluated.clear();
     }
 
     fn unhost(
@@ -156,7 +172,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         (leaf, kept)
     }
 
-    fn table_columns(ir: &DecisionTableIr, compiled: usize) -> Option<Vec<usize>> {
+    pub(super) fn table_columns(ir: &DecisionTableIr, compiled: usize) -> Option<Vec<usize>> {
         let kept: Vec<usize> = match compiled == ir.inputs.len() {
             true => (0..ir.inputs.len()).collect(),
             false => (0..ir.inputs.len())
@@ -171,7 +187,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         (kept.len() == compiled).then_some(kept)
     }
 
-    fn cells_tested(
+    pub(super) fn cells_tested(
         &mut self,
         values: &mut [(usize, usize, Variable)],
         rules: usize,
@@ -250,10 +266,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         let ir = ir.clone();
         let words = table.words();
-        let inputs: Vec<Option<Arc<str>>> = table
-            .inputs()
-            .map(|(_, field)| field.map(|field| Arc::from(field.source().unwrap_or_default())))
-            .collect();
+        let tested: Vec<bool> = table.inputs().map(|(_, field)| field.is_some()).collect();
         let mut locals: Vec<usize> = suspects
             .fields
             .iter()
@@ -262,7 +275,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             .collect();
         locals.sort_unstable();
         locals.dedup();
-        let Some(columns) = Self::table_columns(&ir, inputs.len()) else {
+        let Some(columns) = Self::table_columns(&ir, tested.len()) else {
             let mut rows: Vec<usize> = locals.iter().map(|&local| units.owners[local]).collect();
             rows.dedup();
             Pass::dropped("table cell hosted", rows.len());
@@ -295,7 +308,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     .map(|(_, _, fault)| fault.clone())
             };
             let outcome = |input: usize, rule: usize| -> Outcome {
-                if inputs[input].is_some() {
+                if tested[input] {
                     return diagnosed
                         .iter()
                         .find(|(l, i, r, _)| *l == local && *i == input && *r == rule)
@@ -329,7 +342,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     if !collects && pending == 0 && any {
                         break;
                     }
-                    for input in 0..inputs.len() {
+                    for input in 0..tested.len() {
                         if !Bits::get(&prefixes[input][span.clone()], rule) {
                             continue 'rules;
                         }
@@ -337,8 +350,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                             continue;
                         }
                         if let Some(fault) = field(input) {
-                            verdict =
-                                Verdict::Failed(inputs[input].clone().unwrap_or_default(), fault);
+                            let source = table.field(input).and_then(LaneProgram::source);
+                            verdict = Verdict::Failed(Arc::from(source.unwrap_or_default()), fault);
                             break 'rules;
                         }
                         if !suspects.hosted.contains(&(local, input)) {
@@ -649,8 +662,14 @@ impl<'s, 'a> Pass<'s, 'a> {
         let matched = (!matched.is_empty()).then_some(matched.as_slice());
         let mut demanded = Vec::new();
         match self.entity_of(block) {
-            None => Pick::Table(TableSelection::used(table.used(chosen, matched, row)))
-                .collect_reads(plan, &mut demanded),
+            None => {
+                Pick::Table(TableSelection::used(table.used(chosen, matched, row)))
+                    .collect_reads(plan, &mut demanded);
+                if self.plan.gate(block).is_some() {
+                    demanded.sort();
+                    demanded.dedup();
+                }
+            }
             Some(at) => {
                 let (a, b) = self.sheet.entities[at].frame.range(row).unwrap_or((0, 0));
                 for child in a..b {

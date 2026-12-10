@@ -69,25 +69,24 @@ impl Executor {
                 let valid: M = column.valid_mask(ctx.base, width);
                 let entry = &f.prefixes[at];
                 let long = keys.iter().any(|(_, _, text)| text.len() > 8);
-                for (lane, ((pick, len), word)) in picks
-                    .iter_mut()
-                    .zip(&entry.lens)
-                    .zip(&entry.words)
-                    .enumerate()
-                {
+                for ((pick, len), word) in picks.iter_mut().zip(&entry.lens).zip(&entry.words) {
                     let mut chosen = fallback;
                     for (case, (n, key, _)) in keys.iter().enumerate().rev() {
                         let hit = (*n == *len) & (*key == *word);
                         chosen = [chosen, case as u8][hit as usize];
                     }
-                    if long && chosen != fallback && keys[chosen as usize].2.len() > 8 {
-                        let text = data.get(window[lane] as usize..window[lane + 1] as usize);
-                        chosen = keys
-                            .iter()
-                            .position(|(_, _, case)| text == Some(*case))
-                            .map_or(fallback, |at| at as u8);
-                    }
                     *pick = chosen;
+                }
+                if long {
+                    for (lane, (pick, _)) in picks.iter_mut().zip(&entry.lens).enumerate() {
+                        if *pick != fallback && keys[*pick as usize].2.len() > 8 {
+                            let text = data.get(window[lane] as usize..window[lane + 1] as usize);
+                            *pick = keys
+                                .iter()
+                                .position(|(_, _, case)| text == Some(*case))
+                                .map_or(fallback, |at| at as u8);
+                        }
+                    }
                 }
                 for lane in Lanes::of(active & !valid) {
                     picks[lane] = fallback;

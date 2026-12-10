@@ -246,16 +246,10 @@ impl CompiledGraph {
             _ => true,
         };
         let clean = columns
-            .columns
             .iter()
             .all(|(path, _)| !path.split('.').any(|part| part.starts_with('$')));
-        let paths: Arc<[Arc<str>]> = columns
-            .columns
-            .iter()
-            .map(|(path, _)| Arc::from(*path))
-            .collect();
+        let paths: Arc<[Arc<str>]> = columns.iter().map(|(path, _)| Arc::from(*path)).collect();
         let leaves: Vec<Leaf<'a>> = columns
-            .columns
             .iter()
             .map(|(_, column)| match scalar(column) {
                 true => Leaf::input(*column, rows),
@@ -263,7 +257,6 @@ impl CompiledGraph {
             })
             .collect();
         let present: Vec<Option<Vec<u64>>> = columns
-            .columns
             .iter()
             .map(|(_, column)| match column.validity {
                 None => None,
@@ -283,7 +276,6 @@ impl CompiledGraph {
         });
         let all: Rc<[usize]> = (0..rows).collect();
         let containers = columns
-            .columns
             .iter()
             .zip(&leaves)
             .filter(|((_, column), _)| !scalar(column))
@@ -299,12 +291,10 @@ impl CompiledGraph {
         use zen_expression::Variable;
         use zen_types::symbol::Symbol;
         let shapes: Vec<(Box<[Symbol]>, bool)> = columns
-            .columns
             .iter()
             .map(|(path, column)| {
                 let nested = matches!(column.values, Values::Any(_))
                     && columns
-                        .columns
                         .iter()
                         .any(|(other, _)| zen_types::path::DotPath::under(other, path));
                 (path.split('.').map(Symbol::from).collect(), nested)
@@ -313,7 +303,7 @@ impl CompiledGraph {
         (0..columns.rows)
             .map(|row| {
                 let object = Variable::empty_object();
-                for ((_, column), (segments, nested)) in columns.columns.iter().zip(&shapes) {
+                for ((_, column), (segments, nested)) in columns.iter().zip(&shapes) {
                     let column = column.resolved();
                     let value = match nested {
                         true => column.variable(row).depth_clone(usize::MAX),
@@ -330,7 +320,6 @@ impl CompiledGraph {
 
     fn flat_scalars(columns: &Columns<'_>) -> bool {
         columns
-            .columns
             .iter()
             .all(|(path, column)| !path.contains('.') && !matches!(column.values, Values::Any(_)))
     }

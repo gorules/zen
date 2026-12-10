@@ -1,4 +1,5 @@
 use crate::compiled::content::Content;
+use crate::compiled::graph::plan::refusal::Hosted;
 use crate::compiled::graph::schedule::Replay;
 use crate::compiled::graph::{CompiledGraph, Invalid};
 use crate::compiled::host::graph::graph::DecisionGraph;
@@ -10,8 +11,9 @@ use std::sync::{Arc, OnceLock};
 use zen_expression::lane::{LaneProgram, Programs, Reads, SourceInfo};
 use zen_expression::ExpressionKind;
 use zen_types::decision::{
-    DecisionNode, DecisionTableContent, ExpressionNodeContent, SwitchStatementHitPolicy,
-    TransformAttributes, TransformExecutionMode,
+    CustomNodeContent, DecisionNode, DecisionNodeContent, DecisionTableContent,
+    ExpressionNodeContent, FunctionNodeContent, SwitchStatementHitPolicy, TransformAttributes,
+    TransformExecutionMode,
 };
 use zen_types::path::DotPath;
 
@@ -47,8 +49,24 @@ pub(super) enum Kind {
         body: Body,
         transform: Box<Transform>,
     },
-    Host(Option<Arc<str>>),
+    Host(External),
     Fail(Arc<str>),
+}
+
+pub(super) enum External {
+    Function(FunctionNodeContent),
+    Decision(DecisionNodeContent),
+    Custom(CustomNodeContent),
+}
+
+impl External {
+    pub(super) fn hosted(&self) -> Hosted {
+        match self {
+            External::Function(_) => Hosted::Function,
+            External::Decision(_) => Hosted::Decision,
+            External::Custom(_) => Hosted::Custom,
+        }
+    }
 }
 
 pub(super) enum Condition {
@@ -356,14 +374,7 @@ impl CompiledGraph {
             Ok(transform) => transform,
             Err(why) => return Ok(Kind::Fail(Arc::from(why))),
         };
-        if sources
-            .iter()
-            .chain(cells.iter())
-            .any(|s| SourceInfo::draws(s))
-        {
-            return Err("table draws".into());
-        }
-        let table = Table::compile(TableIr::graph(content))?;
+        let table = Table::compile(TableIr::graph(content).at(node))?;
         sources.extend(extra);
         Ok(Kind::Node {
             body: Body::Table(Box::new(table)),
@@ -416,11 +427,17 @@ impl CompiledGraph {
             }
             DecisionNodeKind::DecisionTableNode { content } => {
                 Self::table_kind(&node.id, content, &mut sources, &mut cells)
-                    .unwrap_or_else(|why| Kind::Host(Some(Arc::from(why))))
+                    .unwrap_or_else(|why| Kind::Fail(Arc::from(why)))
             }
-            DecisionNodeKind::FunctionNode { .. }
-            | DecisionNodeKind::DecisionNode { .. }
-            | DecisionNodeKind::CustomNode { .. } => Kind::Host(None),
+            DecisionNodeKind::FunctionNode { content } => {
+                Kind::Host(External::Function(content.clone()))
+            }
+            DecisionNodeKind::DecisionNode { content } => {
+                Kind::Host(External::Decision(content.clone()))
+            }
+            DecisionNodeKind::CustomNode { content } => {
+                Kind::Host(External::Custom(content.clone()))
+            }
         };
         let mut kind = kind;
         if let Kind::Node { body, transform } = &mut kind {

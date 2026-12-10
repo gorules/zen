@@ -9,6 +9,7 @@ mod output;
 mod refs;
 mod sheet;
 mod table;
+mod trace;
 
 use super::schedule::{Demand, End, Event, Segment};
 use super::{Native, PolicyPlan, Refused, Rows};
@@ -25,7 +26,7 @@ use sheet::{Bind, Sheet, Slot, Units};
 use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Fault, Fusion, LaneRunner};
+use zen_expression::lane::{Fault, Fusion, LaneProgram, LaneRunner, Term};
 
 pub(super) type Failed = smallvec::SmallVec<[bool; 16]>;
 
@@ -41,6 +42,7 @@ enum Stage {
 pub(super) type Leaves<'a> = smallvec::SmallVec<[Leaf<'a>; 2]>;
 use zen_expression::vm::VMError;
 use zen_expression::{IsolateError, Scope};
+use zen_types::symbol::Symbol;
 
 struct Fields<'a> {
     entity: usize,
@@ -79,11 +81,43 @@ struct Pass<'s, 'a> {
     present: Vec<OnceCell<Option<Rc<[bool]>>>>,
     absent: Vec<Arc<str>>,
     listed: Vec<Listed<'a>>,
+    evaluated: Vec<(Arc<str>, Leaf<'a>)>,
+    trace: Option<Box<trace::Recorder>>,
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
     fn scope(&mut self, row: usize) -> Scope {
         Scope::new(self.sheet.view(row))
+    }
+
+    fn field_column(&self, key: &str) -> Option<usize> {
+        self.evaluated.iter().position(|(field, _)| **field == *key)
+    }
+
+    fn hold(&mut self, units: &Units, input: usize, leaf: Leaf<'a>) {
+        let rows = match units.member {
+            Some(at) => self.sheet.entities[at].frame.children,
+            None => self.sheet.rows,
+        };
+        let leaf = match units.units.len() == rows {
+            true => leaf,
+            false => Leaf::scattered(leaf, units.units.clone(), rows),
+        };
+        self.evaluated
+            .push((Arc::from(Term::field_key(input)), leaf));
+    }
+
+    fn localize(&self, program: &LaneProgram, scopes: &mut [Scope], units: &[usize]) {
+        for key in program.program().site_keys.iter().flatten() {
+            let Some(at) = self.field_column(key) else {
+                continue;
+            };
+            let leaf = &self.evaluated[at].1;
+            let name = Symbol::from(key.as_str());
+            for (scope, &unit) in scopes.iter_mut().zip(units) {
+                scope.set_local(name.clone(), leaf.get(unit));
+            }
+        }
     }
 
     fn scopes(&mut self, positions: &[usize]) -> Vec<Scope> {
@@ -336,6 +370,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn write(&mut self, key: &Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
+        self.wrote(key, &leaf, positions);
         if !key.is_empty() {
             self.sheet.write(key.clone(), leaf, positions);
         }
@@ -366,10 +401,15 @@ impl<'s, 'a> Pass<'s, 'a> {
         });
         let mut demanded = Vec::new();
         pick.collect_reads(plan, &mut demanded);
+        if self.plan.gate(block).is_some() {
+            demanded.sort();
+            demanded.dedup();
+        }
         demanded.into()
     }
 
     fn event(&mut self, event: Event, positions: &[usize]) {
+        self.recorded(event, positions);
         let plan = self.plan;
         let block = match event {
             Event::Select(block) | Event::Commit(block) => block,
@@ -380,7 +420,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             }
             let selected = self.members.has(block) || self.chosen.has(block);
             if let Some(at) = self.entity_of(block) {
-                if self.supported_in(at, block, positions, Some(&event)) {
+                if self.supported(at, block) {
                     return self.member(at, block, event, positions);
                 }
                 if selected || self.sheet.entities[at].cached() {
@@ -424,7 +464,10 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some(Native::Match {
                     conditions, pick, ..
                 }),
-            ) => self.select(block, conditions, pick.as_deref(), positions),
+            ) => {
+                self.select(block, conditions, pick.as_deref(), positions);
+                self.rows_tested(block, positions);
+            }
             (
                 Event::Commit(block),
                 Some(Native::Match {

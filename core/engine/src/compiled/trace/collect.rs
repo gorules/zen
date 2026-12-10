@@ -16,7 +16,9 @@ pub(crate) struct NodeT {
     pub(crate) id: Arc<str>,
     pub(crate) rules: Vec<RuleT>,
     pub(crate) statements: Vec<Arc<str>>,
-    pub(crate) head: Option<String>,
+    pub(crate) head: String,
+    pub(crate) bare: Option<String>,
+    pub(crate) structural: bool,
     pub(crate) key: String,
     pub(crate) results_at: Option<String>,
     pub(crate) touched: Option<Arc<[Arc<str>]>>,
@@ -249,27 +251,24 @@ impl NodeT {
             _ => Vec::new(),
         };
         let (kind, attrs) = super::native::Kind::of(&node);
-        let head = matches!(
+        let mut bare = String::with_capacity(64);
+        bare.push_str("{\"id\":");
+        write_str(&node.id, &mut bare);
+        if node.name != node.id {
+            bare.push_str(",\"name\":");
+            write_str(&node.name, &mut bare);
+        }
+        let head = format!("{bare},\"type\":\"{}\",\"perf\":", kind.name());
+        bare.push_str(",\"perf\":");
+        let bare = (kind == super::native::Kind::Function).then_some(bare);
+        let structural = matches!(
             kind,
             super::native::Kind::Input
                 | super::native::Kind::Output
                 | super::native::Kind::Table
                 | super::native::Kind::Expression
                 | super::native::Kind::Switch
-        )
-        .then(|| {
-            let mut head = String::with_capacity(64);
-            head.push_str("{\"id\":");
-            write_str(&node.id, &mut head);
-            if node.name != node.id {
-                head.push_str(",\"name\":");
-                write_str(&node.name, &mut head);
-            }
-            head.push_str(",\"type\":\"");
-            head.push_str(kind.name());
-            head.push_str("\",\"perf\":");
-            head
-        });
+        );
         let mut key = String::with_capacity(node.id.len() + 2);
         write_str(&node.id, &mut key);
         let results_at = attrs
@@ -310,6 +309,8 @@ impl NodeT {
             rules,
             statements,
             head,
+            bare,
+            structural,
             key,
             results_at,
             touched,
@@ -392,10 +393,11 @@ impl Template {
             return Refs::new();
         };
         let env = super::native::table_env(&node.node, input);
+        let fetched = matches!(env, Variable::Object(_) | Variable::Null);
         rule.cells
             .iter()
             .filter_map(|(k, _)| super::format::graph::cell_field(k))
-            .filter(|f| !f.is_empty())
+            .filter(|f| fetched && !f.is_empty())
             .map(|f| (Arc::from(f), super::native::dotted_or_null(&env, f)))
             .collect()
     }
@@ -694,62 +696,5 @@ impl Level {
             map.insert((&*id).into(), entry);
         }
         Variable::from_object(map)
-    }
-}
-
-pub enum PolicyFact {
-    Expression {
-        property: Arc<str>,
-        value: Variable,
-    },
-    Match {
-        arms: Vec<(Arc<str>, bool)>,
-        matched: Option<Arc<str>>,
-        value: Variable,
-    },
-    Assertion {
-        conditions: Vec<(Arc<str>, bool)>,
-        result: bool,
-    },
-    Table {
-        rows: Vec<u32>,
-        ids: Vec<Option<Arc<str>>>,
-        evaluations: Vec<Vec<(Arc<str>, Variable)>>,
-        input_pass: Option<String>,
-    },
-}
-
-impl PolicyFact {
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            PolicyFact::Expression { .. } => "expression",
-            PolicyFact::Match { .. } => "match",
-            PolicyFact::Assertion { .. } => "assertion",
-            PolicyFact::Table { .. } => "decisionTable",
-        }
-    }
-}
-
-pub struct PolicyExecution {
-    pub block: Arc<str>,
-    pub policy: Option<Arc<str>>,
-    pub member: Option<Arc<str>>,
-    pub fact: PolicyFact,
-    pub operands: Vec<(Arc<str>, Variable)>,
-    pub writes: Vec<(Arc<str>, Variable)>,
-    pub reads: Vec<Arc<str>>,
-}
-
-pub struct PolicyLevel {
-    pub engine_version: Option<Arc<str>>,
-    pub executions: Vec<PolicyExecution>,
-    pub properties: Option<Vec<(Arc<str>, Variable)>>,
-}
-
-impl PolicyLevel {
-    pub(crate) fn simple(&self) -> bool {
-        self.executions
-            .iter()
-            .all(|e| e.operands.is_empty() && e.writes.is_empty() && e.reads.is_empty())
     }
 }

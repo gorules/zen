@@ -6,14 +6,14 @@ use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::plan::view::Shape;
 use crate::compiled::graph::plan::{ChildOp, Plan, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Host};
+use crate::compiled::graph::{CompiledGraph, External, Host, Kind};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::compiled::leaf::{Array, Bits, Leaf};
 use crate::model::DecisionNodeKind;
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Column, Columns};
+use zen_expression::lane::Columns;
 use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
@@ -153,16 +153,10 @@ impl<'a> Run<'_, 'a> {
                 failed: Vec::new(),
             };
         };
-        let columns = Columns {
-            rows: count,
-            columns: op
-                .layout
-                .0
-                .iter()
-                .zip(&leaves)
-                .map(|((path, _), leaf)| (path.as_ref(), leaf.column()))
-                .collect::<Vec<(&str, Column)>>(),
-        };
+        let columns = op.layout.0.iter().zip(&leaves).fold(
+            Columns::with_capacity(count, leaves.len()),
+            |columns, ((path, _), leaf)| columns.deferred(path, leaf.column()),
+        );
         let call = Call {
             node: id,
             key: &content.key,
@@ -317,7 +311,7 @@ impl<'a> Run<'_, 'a> {
                 failed: Vec::new(),
             };
         };
-        let DecisionNodeKind::DecisionNode { content } = &step.node.kind else {
+        let Kind::Host(external @ External::Decision(content)) = &step.kind else {
             return Produced {
                 leaves: Vec::new(),
                 failed: Vec::new(),
@@ -333,7 +327,7 @@ impl<'a> Run<'_, 'a> {
             .extensions
             .scoped(self.host.extensions.context.picked(at.clone()));
         let (results, walked) = Box::pin(CompiledGraph::hosted_traced(
-            step, &inputs, &nodes, &scoped, false,
+            step, external, &inputs, &nodes, &scoped, false,
         ))
         .await;
         let mut failed = Vec::new();

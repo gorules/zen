@@ -18,16 +18,16 @@ pub(super) enum Dollar<'r> {
     Column(LaneColumn<'r>),
 }
 
-pub(super) enum Held {
+pub(super) enum Held<'v> {
     Path(String),
-    Column(Array),
+    Column(LaneColumn<'v>),
 }
 
-impl Held {
+impl Held<'_> {
     pub(super) fn dollar(&self) -> Dollar<'_> {
         match self {
             Held::Path(path) => Dollar::Path(path),
-            Held::Column(array) => Dollar::Column(array.column()),
+            Held::Column(column) => Dollar::Column(*column),
         }
     }
 }
@@ -36,7 +36,7 @@ type BuiltCache = ahash::HashMap<(u64, usize, u8), Option<Rc<Built>>>;
 #[derive(Default)]
 pub(super) struct OutputCells<'c> {
     cells: ahash::HashMap<&'c Term, OutputCell>,
-    many: ahash::HashMap<Vec<(String, &'c Term)>, Option<LaneProgram>>,
+    many: ahash::HashMap<Vec<(String, &'c Term, u64)>, Option<LaneProgram>>,
 }
 
 impl<'c> OutputCells<'c> {
@@ -51,7 +51,7 @@ impl<'c> OutputCells<'c> {
             let literal = Literal::of(&value);
             return (literal.clone(), literal.map(OutSource::Literal));
         }
-        let Ok(program) = LaneProgram::compile_term(cell) else {
+        let Ok(program) = LaneProgram::compile_term(cell, 0) else {
             return (None, None);
         };
         let literal = program.literal();
@@ -82,12 +82,13 @@ impl<'c> OutputCells<'c> {
         (constant, source)
     }
 
-    pub(super) fn many(&mut self, entries: &[(String, &'c Term)]) -> Option<LaneProgram> {
+    pub(super) fn many(&mut self, entries: &[(String, &'c Term, u64)]) -> Option<LaneProgram> {
         self.many
             .entry(entries.to_vec())
             .or_insert_with(|| {
-                let owned = entries.iter().map(|(k, v)| (k.clone(), (*v).clone()));
-                LaneProgram::compile_terms(owned.collect()).ok()
+                let owned = entries.iter().map(|(k, v, _)| (k.clone(), (*v).clone()));
+                let labels: Vec<u64> = entries.iter().map(|(_, _, label)| *label).collect();
+                LaneProgram::compile_terms(owned.collect(), &labels).ok()
             })
             .clone()
     }
@@ -166,7 +167,7 @@ impl Table {
                 bound.export_with(runner, program, Some(rows), &bind, &mut outs, |_, _, _| {})
             }
             Dollar::Column(column) => {
-                let columns = bound.columns.clone().column("$", column);
+                let columns = bound.columns.over().column("$", column);
                 bound.export_over(&columns, runner, program, Some(rows), &bind, &mut outs);
             }
         }
@@ -191,7 +192,7 @@ impl Table {
             },
             Dollar::Column(_) => rest
                 .is_empty()
-                .then_some(Binding::Column(bound.columns.columns.len())),
+                .then_some(Binding::Column(bound.columns.len())),
         }
     }
 
@@ -346,7 +347,7 @@ impl Table {
                 }
                 OutSource::Path(path) => match (bound.bind)(path) {
                     Binding::Column(index) => {
-                        let (_, column) = bound.columns.columns.get(index)?;
+                        let (_, column) = bound.columns.get(index)?;
                         match column.values {
                             Values::Any(_) | Values::List { .. } | Values::Dict { .. } => None,
                             _ => Some(Array::gather(column, lanes)),

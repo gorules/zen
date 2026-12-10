@@ -132,13 +132,13 @@ impl CompiledGraph {
                 if let (Some(slot @ None), Some((leaf, column))) =
                     (slots.get_mut(index), leaves.get(index))
                 {
-                    *slot = Some(columns.columns.len());
+                    *slot = Some(columns.len());
                     columns = columns.column(leaf.as_ref(), column.column());
                 }
             }
         }
         let partials = Self::partials(step, data);
-        let offset = columns.columns.len();
+        let offset = columns.len();
         for (path, leaf) in partials.iter() {
             columns = columns.column(path.as_ref(), leaf.column());
         }

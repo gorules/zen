@@ -289,7 +289,7 @@ struct Plan<'a> {
     narrow: Vec<std::cell::Cell<(u32, u32)>>,
     hit_keys: std::cell::RefCell<Keys>,
     hitters: Vec<OnceCell<Option<Hitter>>>,
-    heads: Vec<Option<Box<str>>>,
+    heads: Vec<Box<str>>,
     labels: Vec<Option<Box<[Box<str>]>>>,
     keyers: Vec<OnceCell<Option<Keyer>>>,
     keys: std::cell::RefCell<Keys>,
@@ -297,13 +297,27 @@ struct Plan<'a> {
     positions: Vec<Box<[u32]>>,
     order: Vec<Option<Box<[u32]>>>,
     edits: Vec<Option<crate::compiled::graph::data::Edits<'a>>>,
+    walk: std::cell::RefCell<Walk>,
 }
 
+#[derive(Default)]
 struct Walk {
     free: SmallVec<[(usize, bool); 8]>,
     ran: SmallVec<[Option<(usize, usize)>; 16]>,
     values: SmallVec<[Option<Variable>; 16]>,
     inputs: SmallVec<[Option<Variable>; 16]>,
+}
+
+impl Walk {
+    fn reset(&mut self, slots: usize) {
+        self.free.clear();
+        self.ran.clear();
+        self.ran.resize(slots, None);
+        self.values.clear();
+        self.values.resize(slots, None);
+        self.inputs.clear();
+        self.inputs.resize(slots, None);
+    }
 }
 
 const ABSENT: u32 = u32::MAX;
@@ -479,6 +493,7 @@ impl<'a> Traces<'a> {
                         _ => None,
                     })
                     .collect(),
+                walk: Default::default(),
             }
         })
     }
@@ -959,6 +974,40 @@ impl<'a> Traces<'a> {
         Some(merged)
     }
 
+    fn input_value(&self, walk: &mut Walk, event: &BatchEvent<'a>, parents: &[Slot]) -> Variable {
+        if !event.input {
+            return Variable::Null;
+        }
+        if let Some(Some(merged)) = walk.inputs.get(event.slot as usize) {
+            return merged.clone();
+        }
+        let values: SmallVec<[Variable; 4]> = parents
+            .iter()
+            .filter_map(|p| self.value(walk, *p))
+            .collect();
+        GraphWalker::merge_values(values.iter())
+    }
+
+    fn decoded(&self, walk: &mut Walk, slots: &[Slot]) -> Option<Variable> {
+        let mut merged: Option<Variable> = None;
+        for slot in slots {
+            let value = self.value(walk, *slot)?;
+            merged = Some(match merged {
+                None => value,
+                Some(cur) => super::native::deep_merge(&cur, &value),
+            });
+        }
+        merged
+    }
+
+    fn sourced(&self, walk: &mut Walk, parents: &[Slot]) -> SmallVec<[(Slot, Variable); 4]> {
+        parents
+            .iter()
+            .filter_map(|p| self.value(walk, *p).map(|value| (*p, value)))
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_row(
         &self,
         row: usize,
@@ -966,29 +1015,48 @@ impl<'a> Traces<'a> {
         owned: Option<&Variable>,
         engine: Option<&str>,
         evaluation: Option<&crate::compiled::trace::Evaluation>,
+        failure: Option<(&str, &str)>,
         out: &mut String,
-    ) -> Result<(), &'static str> {
-        if self.reserved {
-            return Err("reserved output");
-        }
+    ) {
         let plan = self.plan();
         let mut writer = RowWriter::new(&self.template);
-        let mut walk = Walk {
-            free: SmallVec::new(),
-            ran: SmallVec::from_elem(None, self.slots),
-            values: SmallVec::from_elem(None, self.slots),
-            inputs: SmallVec::from_elem(None, self.slots),
-        };
+        let mut walk = plan.walk.borrow_mut();
+        walk.reset(self.slots);
         writer.begin(engine, evaluation, out);
         let mut key = plan.keys.borrow_mut();
+        let last = failure.and_then(|_| {
+            (0..self.events.len())
+                .rev()
+                .find(|at| plan.positions[*at][row] != ABSENT)
+        });
         for (at, event) in self.events.iter().enumerate() {
             let position = plan.positions[at][row];
             if position == ABSENT {
                 continue;
             }
             let position = position as usize;
-            let Some(head) = plan.heads[at].as_deref() else {
-                return Err("node kind");
+            let node = self.template.node(event.slot);
+            let structural = node.is_some_and(|n| n.structural);
+            let failed = last == Some(at) && matches!(event.output, Some(Value::Null));
+            let row_fact = match &event.facts {
+                Facts::Rows(facts) => facts.get(position),
+                _ => None,
+            };
+            let built;
+            let head: &str = match failed || node.is_some_and(|n| n.bare.is_some()) {
+                false => &plan.heads[at],
+                true => {
+                    let error = failure
+                        .filter(|(id, _)| node.is_some_and(|n| *id == &*n.id))
+                        .map(|(_, message)| message);
+                    built = writer.head_of(
+                        event.slot,
+                        row_fact.unwrap_or(&Fact::None),
+                        event.ns,
+                        failed.then_some(error),
+                    );
+                    &built
+                }
             };
             let parents: SmallVec<[Slot; 4]> = event
                 .parents
@@ -997,53 +1065,108 @@ impl<'a> Traces<'a> {
                 .filter(|p| walk.ran.get(*p as usize).is_some_and(Option::is_some))
                 .collect();
             let mut shown: SmallVec<[Slot; 4]> = SmallVec::new();
+            let mut explicit = false;
+            let merged = match (writer.first(), parents.len(), event.input) {
+                (false, 2.., true) => self.merged(&mut walk, &parents),
+                _ => None,
+            };
             match (writer.first(), parents.as_slice(), event.input) {
                 (true, [], false) => {}
-                (false, [p], true) => {
-                    let Some(Some((pe, pp))) = walk.ran.get(*p as usize).copied() else {
-                        return Err("input shape");
-                    };
-                    if !self.events[pe].container(pp) {
-                        return Err("input shape");
-                    }
-                }
-                (false, [_, _, ..], true) => {
-                    let merged = self.merged(&mut walk, &parents).ok_or("merge")?;
+                (false, [p], true)
+                    if walk
+                        .ran
+                        .get(*p as usize)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|(pe, pp)| self.events[pe].container(pp)) => {}
+                (false, [_, _, ..], true) if merged.is_some() => {
                     let open: SmallVec<[Slot; 4]> = writer.open().iter().copied().collect();
                     let reordered = open.len() == parents.len()
                         && open != parents
                         && parents.iter().all(|parent| open.contains(parent));
                     if reordered
-                        && self
-                            .merged(&mut walk, &open)
-                            .is_some_and(|other| super::rows::same(&other, &merged))
+                        && merged.as_ref().is_some_and(|merged| {
+                            self.merged(&mut walk, &open)
+                                .is_some_and(|other| super::native::veq(&other, merged))
+                        })
                     {
                         shown = open;
                     }
                     if let Some(slot) = walk.inputs.get_mut(event.slot as usize) {
-                        *slot = Some(merged);
+                        *slot = merged;
                     }
                 }
-                _ => return Err("input shape"),
+                _ => explicit = true,
             }
-            let shown = match shown.is_empty() {
-                true => &parents,
-                false => &shown,
-            };
-            if !writer.node(head, shown, out) {
-                return Err("node");
+            if explicit {
+                let input = self.input_value(&mut walk, event, &parents);
+                let open: SmallVec<[Slot; 8]> = writer.open().iter().copied().collect();
+                let open = self.decoded(&mut walk, &open);
+                let merged = self.decoded(&mut walk, &parents);
+                let sources = self.sourced(&mut walk, &parents);
+                writer.sources(request.get(), sources.into_iter());
+                writer.input(
+                    head,
+                    &input,
+                    open.as_ref(),
+                    &parents,
+                    merged.as_ref(),
+                    request.get(),
+                    out,
+                );
+                if let Some(slot) = walk.inputs.get_mut(event.slot as usize) {
+                    *slot = Some(input);
+                }
+            } else {
+                let shown = match shown.is_empty() {
+                    true => &parents,
+                    false => &shown,
+                };
+                let open: SmallVec<[Slot; 8]> = writer.open().iter().copied().collect();
+                let input = match (
+                    writer.first() || open.as_slice() == shown.as_slice(),
+                    shown.as_slice(),
+                ) {
+                    (true, _) | (false, []) => None,
+                    (false, [p]) => self.value(&mut walk, *p),
+                    (false, _) => walk.inputs.get(event.slot as usize).cloned().flatten(),
+                };
+                match input {
+                    None => {
+                        writer.node(head, shown, out);
+                    }
+                    Some(input) => {
+                        let parts: SmallVec<[Variable; 8]> = open
+                            .iter()
+                            .filter_map(|slot| self.value(&mut walk, *slot))
+                            .collect();
+                        let parts: SmallVec<[&Variable; 8]> = parts.iter().collect();
+                        match parts.len() == open.len() && super::native::merges_to(&parts, &input)
+                        {
+                            true => writer.node(head, &open, out),
+                            false => writer.merged_input(head, &input, shown, out),
+                        };
+                    }
+                }
             }
             if let Some(slot) = walk.ran.get_mut(event.slot as usize) {
                 *slot = Some((at, position));
             }
+            let generic = explicit
+                || self.reserved
+                || !structural
+                || matches!(
+                    row_fact,
+                    Some(Fact::Data(_) | Fact::Sub(_) | Fact::Items(_) | Fact::Branches(_))
+                );
             let parent = parents.first().copied();
-            let mark = out.len();
+            let start = out.len();
             let merged = walk
                 .inputs
                 .get(event.slot as usize)
                 .is_some_and(Option::is_some);
-            let columnar = match (parent, merged, self.keyer(plan, at)) {
-                (Some(_), false, Some(keyer)) => self
+            let columnar = match (generic, parent, merged, self.keyer(plan, at)) {
+                (false, Some(_), false, Some(keyer)) => self
                     .fact(at, position)
                     .filter(|fact| *fact < keyer.facts)
                     .map(|fact| (keyer, keyer.key(fact, position))),
@@ -1075,7 +1198,8 @@ impl<'a> Traces<'a> {
                 }
             }
             let mut bodies = plan.bodies[at].borrow_mut();
-            let keyed = columnar.is_none()
+            let mut keyed = !generic
+                && columnar.is_none()
                 && !bodies.off
                 && parent.is_some()
                 && self.keyed(plan, at, position, &walk, &mut key, false);
@@ -1093,78 +1217,52 @@ impl<'a> Traces<'a> {
                     bodies.texts = Default::default();
                 }
             }
-            writer.request_only();
-            let encoded = self.encode(
-                plan,
-                at,
-                position,
-                parent,
-                &mut walk,
-                request,
-                owned,
-                &mut writer,
-                out,
-            );
-            match writer.missed() {
-                false => encoded?,
-                true => {
-                    let (hit, miss) = plan.narrow[at].get();
-                    let narrow = match miss <= hit {
-                        false => None,
-                        true => {
-                            out.truncate(mark);
-                            writer.retry();
-                            writer.sources(request.get(), std::iter::empty());
-                            super::rows::unresolved(true);
-                            let narrow = self.encode(
-                                plan,
-                                at,
-                                position,
-                                parent,
-                                &mut walk,
-                                request,
-                                owned,
-                                &mut writer,
-                                out,
-                            );
-                            let resolved = !super::rows::unresolved(true);
-                            plan.narrow[at].set(match resolved {
-                                true => (hit.saturating_add(1), miss),
-                                false => (hit, miss.saturating_add(1)),
-                            });
-                            resolved.then_some(narrow)
-                        }
-                    };
-                    match narrow {
-                        Some(narrow) => narrow?,
-                        None => {
-                            out.truncate(mark);
-                            writer.retry();
-                            let sources: SmallVec<[(Slot, Variable); 4]> = parents
-                                .iter()
-                                .filter_map(|p| self.value(&mut walk, *p).map(|value| (*p, value)))
-                                .collect();
-                            writer.sources(request.get(), sources.into_iter());
-                            self.encode(
-                                plan,
-                                at,
-                                position,
-                                parent,
-                                &mut walk,
-                                request,
-                                owned,
-                                &mut writer,
-                                out,
-                            )?;
-                        }
-                    }
-                }
+            let encoded = match generic {
+                true => Err("generic"),
+                false => self.structural(
+                    plan,
+                    at,
+                    position,
+                    parent,
+                    &parents,
+                    &mut walk,
+                    request,
+                    owned,
+                    &mut writer,
+                    start,
+                    out,
+                ),
+            };
+            if encoded.is_err() {
+                out.truncate(start);
+                writer.retry();
+                let input = self.input_value(&mut walk, event, &parents);
+                let output = self.value(&mut walk, event.slot).unwrap_or(Variable::Null);
+                let fact = match row_fact {
+                    Some(fact) => fact.clone(),
+                    None => event.facts.at(position, &self.template, event.slot, &input),
+                };
+                let sources = self.sourced(&mut walk, &parents);
+                writer.sources(request.get(), sources.into_iter());
+                writer.record(
+                    &super::rows::Shown {
+                        slot: event.slot,
+                        input: &input,
+                        output: &output,
+                        fact: &fact,
+                        request: request.get(),
+                        failed,
+                    },
+                    out,
+                );
+                keyed = false;
+                pending = None;
             }
             if keyed && !bodies.off {
-                bodies.texts.insert(key.words.clone(), out[mark..].into());
+                bodies.texts.insert(key.words.clone(), out[start..].into());
             }
             if let Some((keyer, code)) = pending {
-                let text = Body::Text(out[mark..].into());
+                let text = Body::Text(out[start..].into());
                 match &mut *keyer.bodies.borrow_mut() {
                     Bodied::Dense(bodies) => bodies[code as usize] = text,
                     Bodied::Sparse(bodies) => {
@@ -1176,7 +1274,55 @@ impl<'a> Traces<'a> {
             writer.end(event.slot, out);
         }
         writer.finish(out);
-        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn structural(
+        &self,
+        plan: &Plan<'a>,
+        at: usize,
+        position: usize,
+        parent: Option<Slot>,
+        parents: &[Slot],
+        walk: &mut Walk,
+        request: &Asked,
+        owned: Option<&Variable>,
+        writer: &mut RowWriter<'_>,
+        start: usize,
+        out: &mut String,
+    ) -> Result<(), &'static str> {
+        writer.request_only();
+        let encoded = self.encode(
+            plan, at, position, parent, walk, request, owned, writer, out,
+        );
+        if !writer.missed() {
+            return encoded;
+        }
+        let (hit, miss) = plan.narrow[at].get();
+        if miss <= hit {
+            out.truncate(start);
+            writer.retry();
+            writer.sources(request.get(), std::iter::empty());
+            super::rows::unresolved(true);
+            let narrow = self.encode(
+                plan, at, position, parent, walk, request, owned, writer, out,
+            );
+            let resolved = !super::rows::unresolved(true);
+            plan.narrow[at].set(match resolved {
+                true => (hit.saturating_add(1), miss),
+                false => (hit, miss.saturating_add(1)),
+            });
+            if resolved {
+                return narrow;
+            }
+        }
+        out.truncate(start);
+        writer.retry();
+        let sources = self.sourced(walk, parents);
+        writer.sources(request.get(), sources.into_iter());
+        self.encode(
+            plan, at, position, parent, walk, request, owned, writer, out,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1290,7 +1436,7 @@ impl<'a> Traces<'a> {
                         (Variable::Array(a), Some(Variable::Array(b))) => Rc::ptr_eq(a, b),
                         _ => false,
                     };
-                    if !same && !super::rows::same(&value, request) {
+                    if !same && !super::native::veq(&value, request) {
                         return Err("request changed");
                     }
                     if super::rows::reserved(request) && !writer.output(&value, out) {
@@ -1300,10 +1446,7 @@ impl<'a> Traces<'a> {
             },
             Encoding::Results(complete) => {
                 if !complete.get(position).copied().unwrap_or(false) {
-                    let value = self.value(walk, slot).ok_or("results output")?;
-                    if !writer.output(&value, out) {
-                        return Err("value");
-                    }
+                    return Err("generic");
                 }
             }
             Encoding::Checked(pass) => {
@@ -1326,34 +1469,30 @@ impl<'a> Traces<'a> {
                 let fits = results
                     && writer
                         .expected(slot, before.as_ref(), &entries, span.is_some())
-                        .is_some_and(|expected| super::rows::same(&expected, &after));
-                match (before, fits) {
-                    (None, true) => {}
-                    (None, false) => {
+                        .is_some_and(|expected| super::native::veq(&expected, &after));
+                match (before, fits, span) {
+                    (None, true, _) => {}
+                    (None, false, _) => {
                         if !writer.output(&after, out) {
                             return Err("value");
                         }
                     }
-                    (Some(_), true) => match span {
-                        None => writer.output_from("input+results", out),
-                        Some(_) => {
-                            writer.output_from("input+items+results", out);
-                            items = true;
-                        }
-                    },
-                    (Some(before), false) => {
+                    (Some(_), true, None) => writer.output_from("input+results", out),
+                    (Some(_), true, Some(_)) => {
+                        writer.output_from("input+items+results", out);
+                        items = true;
+                    }
+                    (Some(before), false, _) => {
                         let (Variable::Object(a), Variable::Object(b)) = (&before, &after) else {
                             return Err("checked shape");
                         };
-                        {
-                            let (a, b) = (a.borrow(), b.borrow());
-                            for (key, value) in b.iter() {
-                                writer.touched(key, a.get(key), Some(value));
-                            }
-                            for (key, value) in a.iter() {
-                                if !b.contains_key(key) {
-                                    writer.touched(key, Some(value), None);
-                                }
+                        let (a, b) = (a.borrow(), b.borrow());
+                        for (key, value) in b.iter() {
+                            writer.touched(key, a.get(key), Some(value));
+                        }
+                        for (key, value) in a.iter() {
+                            if !b.contains_key(key) {
+                                writer.touched(key, Some(value), None);
                             }
                         }
                         if !writer.edits(results.then_some("input"), out) {
@@ -1372,72 +1511,78 @@ impl<'a> Traces<'a> {
                         listed_free && self.null_free(plan, at, position, &fetched, walk)
                     }
                 };
-                if results && free {
-                    match span {
-                        None => writer.output_from("input+results", out),
-                        Some(_) => {
-                            writer.output_from("input+items+results", out);
-                            items = true;
-                        }
+                match (results, free, span) {
+                    (true, true, None) => writer.output_from("input+results", out),
+                    (true, true, Some(_)) => {
+                        writer.output_from("input+items+results", out);
+                        items = true;
                     }
-                } else {
-                    let (Some(keys), Some(parent)) = (self.template.touched(slot), parent) else {
-                        return Err("touched");
-                    };
-                    let edited = match (&plan.edits[at], &event.output, &event.encoding) {
-                        (Some(edits), Some(Value::Data(after)), Encoding::Touched(Some(input)))
-                            if walk.inputs.get(slot as usize).is_none_or(Option::is_none) =>
-                        {
-                            let texts: std::cell::RefCell<Vec<(String, String)>> =
-                                Default::default();
-                            let parents: SmallVec<[Slot; 4]> = event
-                                .parents
-                                .iter()
-                                .copied()
-                                .filter(|p| walk.ran.get(*p as usize).is_some_and(Option::is_some))
-                                .collect();
-                            let edited = after.edit(
-                                input,
-                                edits,
-                                position,
-                                &mut |pointer, before, after| {
-                                    writer.diff_at(pointer, before, after)
-                                },
-                                &mut |pointer, leaf, row| match self
-                                    .listed(walk, &parents, leaf, row)
-                                {
-                                    Some((text, _)) => {
-                                        texts.borrow_mut().push((pointer.to_string(), text));
-                                        true
-                                    }
-                                    None => false,
-                                },
-                            );
-                            for (pointer, text) in texts.into_inner() {
-                                writer.set_text(&pointer, text);
+                    _ => {
+                        let (Some(keys), Some(parent)) = (self.template.touched(slot), parent)
+                        else {
+                            return Err("touched");
+                        };
+                        let edited = match (&plan.edits[at], &event.output, &event.encoding) {
+                            (
+                                Some(edits),
+                                Some(Value::Data(after)),
+                                Encoding::Touched(Some(input)),
+                            ) if walk.inputs.get(slot as usize).is_none_or(Option::is_none) => {
+                                let texts: std::cell::RefCell<Vec<(String, String)>> =
+                                    Default::default();
+                                let parents: SmallVec<[Slot; 4]> = event
+                                    .parents
+                                    .iter()
+                                    .copied()
+                                    .filter(|p| {
+                                        walk.ran.get(*p as usize).is_some_and(Option::is_some)
+                                    })
+                                    .collect();
+                                let edited = after.edit(
+                                    input,
+                                    edits,
+                                    position,
+                                    &mut |pointer, before, after| {
+                                        writer.diff_at(pointer, before, after)
+                                    },
+                                    &mut |pointer, leaf, row| match self
+                                        .listed(walk, &parents, leaf, row)
+                                    {
+                                        Some((text, _)) => {
+                                            texts.borrow_mut().push((pointer.to_string(), text));
+                                            true
+                                        }
+                                        None => false,
+                                    },
+                                );
+                                for (pointer, text) in texts.into_inner() {
+                                    writer.set_text(&pointer, text);
+                                }
+                                edited
                             }
-                            edited
+                            _ => false,
+                        };
+                        if !edited {
+                            let before = match walk.inputs.get(slot as usize).cloned().flatten() {
+                                Some(merged) => Some(merged),
+                                None => self.value(walk, parent),
+                            };
+                            let (Some(before), Some(after)) = (before, self.value(walk, slot))
+                            else {
+                                return Err("touched input");
+                            };
+                            let (Variable::Object(a), Variable::Object(b)) = (&before, &after)
+                            else {
+                                return Err("touched shape");
+                            };
+                            let (a, b) = (a.borrow(), b.borrow());
+                            for key in keys.iter() {
+                                writer.touched(key, a.get_str(key), b.get_str(key));
+                            }
                         }
-                        _ => false,
-                    };
-                    if !edited {
-                        let before = match walk.inputs.get(slot as usize).cloned().flatten() {
-                            Some(merged) => Some(merged),
-                            None => self.value(walk, parent),
-                        };
-                        let (Some(before), Some(after)) = (before, self.value(walk, slot)) else {
-                            return Err("touched input");
-                        };
-                        let (Variable::Object(a), Variable::Object(b)) = (&before, &after) else {
-                            return Err("touched shape");
-                        };
-                        let (a, b) = (a.borrow(), b.borrow());
-                        for key in keys.iter() {
-                            writer.touched(key, a.get_str(key), b.get_str(key));
+                        if !writer.edits(results.then_some("input"), out) {
+                            return Err("value");
                         }
-                    }
-                    if !writer.edits(results.then_some("input"), out) {
-                        return Err("value");
                     }
                 }
             }

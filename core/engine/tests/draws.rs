@@ -990,6 +990,93 @@ fn table_rules_draw_by_rule_and_column() {
     }
 }
 
+fn table(id: &str, hit: &str, inputs: Value, outputs: Value, rules: Value, extra: Value) -> Value {
+    let mut content =
+        json!({"hitPolicy": hit, "inputs": inputs, "outputs": outputs, "rules": rules});
+    if let (Some(map), Some(extra)) = (content.as_object_mut(), extra.as_object()) {
+        map.extend(extra.clone());
+    }
+    json!({"id": id, "name": id, "type": "decisionTableNode", "content": content})
+}
+
+#[test]
+fn table_cells_draw_alike_on_every_path() {
+    let same = json!([
+        {"_id": "a", "i1": "rand(10) > 5", "o1": "rand(1000000)"},
+        {"_id": "b", "i1": "rand(10) > 5", "o1": "rand(1000000)"},
+        {"_id": "c", "i1": "", "o1": "-1"}
+    ]);
+    let d = decision(
+        chain(vec![
+            input(),
+            table(
+                "plain",
+                "first",
+                json!([{"id": "i1", "name": "p"}]),
+                json!([{"id": "o1", "name": "p", "field": "p"}]),
+                json!([
+                    {"_id": "a", "i1": "rand(10) > 5 and x > 1", "o1": "rand(1000000)"},
+                    {"_id": "b", "i1": "rand(10) > 5", "o1": "rand(1000000)"},
+                    {"_id": "c", "i1": "", "o1": "-1"}
+                ]),
+                json!({"passThrough": true}),
+            ),
+            table(
+                "same",
+                "first",
+                json!([{"id": "i1", "name": "x", "field": "x"}]),
+                json!([{"id": "o1", "name": "s", "field": "s"}]),
+                same.clone(),
+                json!({"passThrough": true}),
+            ),
+            table(
+                "gathered",
+                "collect",
+                json!([{"id": "i1", "name": "x", "field": "x"}]),
+                json!([{"id": "o1", "name": "g", "field": "g"}]),
+                same,
+                json!({"passThrough": true, "outputPath": "gathered"}),
+            ),
+            table(
+                "drawn",
+                "first",
+                json!([{"id": "i1", "name": "f", "field": "rand(10) + x"}]),
+                json!([{"id": "o1", "name": "f", "field": "f"}]),
+                json!([
+                    {"_id": "a", "i1": "> 8", "o1": "$ * 1000 + rand(1000)"},
+                    {"_id": "b", "i1": "", "o1": "$"}
+                ]),
+                json!({"passThrough": true}),
+            ),
+            table(
+                "each",
+                "first",
+                json!([{"id": "i1", "name": "n", "field": "n"}]),
+                json!([{"id": "o1", "name": "e", "field": "e"}]),
+                json!([
+                    {"_id": "a", "i1": "rand(10) > 3", "o1": "rand(1000000)"},
+                    {"_id": "b", "i1": "", "o1": "n"}
+                ]),
+                json!({"passThrough": true, "inputField": "items", "outputPath": "each", "executionMode": "loop"}),
+            ),
+            output(),
+        ]),
+        &[],
+    );
+    let rows = agree("drawing tables", &d, 151);
+    let first = |key: &str| distinct(rows.iter().map(|r| r[key].clone()));
+    assert!(first("p") > 2, "{rows:?}");
+    assert!(first("s") > 2, "{rows:?}");
+    assert!(first("f") > 2, "{rows:?}");
+    let picked: Vec<Value> = rows
+        .iter()
+        .flat_map(|r| r["each"].as_array().unwrap().clone())
+        .map(|item| item["e"].clone())
+        .collect();
+    assert!(distinct(picked) > 10);
+    assert_eq!(unrowed_draws(), 0);
+}
+
 fn located_policy(extra: bool) -> zen_engine::policy::PolicyDocument {
     let mut document = serde_json::to_value(policy_document()).unwrap();
     if extra {
@@ -1063,4 +1150,352 @@ fn a_seed_is_written_only_when_a_row_draws() {
             false => assert!(t.get("seed").is_none(), "row {x}: {t}"),
         }
     }
+}
+
+fn table_policy(extra: bool) -> zen_engine::policy::PolicyDocument {
+    let mut rules = vec![
+        json!({"_id": "r1", "i1": "rand(10) > 6", "o1": "rand(1000000)"}),
+        json!({"_id": "r2", "i1": "> 3", "o1": "rand(1000000) + 1"}),
+        json!({"_id": "r3", "i1": "", "o1": "rand(1000)"}),
+    ];
+    if extra {
+        rules.insert(
+            0,
+            json!({"_id": "r0", "i1": "rand(10) > 20", "o1": "rand(5)"}),
+        );
+    }
+    let mut document = serde_json::to_value(policy_document()).unwrap();
+    let blocks = document["blocks"].as_array_mut().unwrap();
+    blocks.push(
+        json!({"id": "dt-customer", "type": "decisionTable", "props": {"data": {
+            "hitPolicy": "first",
+            "columns": [
+                {"id": "i1", "field": "customer.age", "kind": "input"},
+                {"id": "o1", "field": "customer.tier", "kind": "output"}
+            ],
+            "rules": rules
+        }}}),
+    );
+    blocks.push(
+        json!({"id": "dt-company", "type": "decisionTable", "props": {"data": {
+            "hitPolicy": "first",
+            "columns": [
+                {"id": "i1", "field": "company.revenue", "kind": "input"},
+                {"id": "o1", "field": "company.bonus", "kind": "output"}
+            ],
+            "rules": [
+                {"_id": "c1", "i1": "> 50 and rand(10) > 4", "o1": "rand(1000000)"},
+                {"_id": "c2", "i1": "", "o1": "rand(1000000) * 2"}
+            ]
+        }}}),
+    );
+    serde_json::from_value(document).unwrap()
+}
+
+#[test]
+fn policy_tables_draw_per_row_by_rule_and_column() {
+    let run = |extra: bool| {
+        let mut ws = zen_engine::Workspace::new().with_version(zen_engine::EngineVersion::V2);
+        ws.set_policy("policy", table_policy(extra));
+        let base = 137;
+        let singles: Vec<Value> = (0..ROWS)
+            .map(|x| {
+                let r = ws
+                    .evaluate_pinned(
+                        &policy_request(x, TraceFormat::Off),
+                        &pinned(row_seed(base, x)),
+                    )
+                    .unwrap();
+                serde_json::to_value(&r.output).unwrap()
+            })
+            .collect();
+        let requests: Vec<_> = (0..ROWS)
+            .map(|x| policy_request(x, TraceFormat::Off))
+            .collect();
+        let batch = ws.evaluate_batch_pinned(&requests, &pinned(base));
+        for (x, result) in batch.into_iter().enumerate() {
+            assert_eq!(
+                serde_json::to_value(&result.unwrap().output).unwrap(),
+                singles[x],
+                "policy table batch row {x} ({extra})"
+            );
+        }
+        let rows: Vec<Value> = (0..ROWS).map(policy_input).collect();
+        let built = Built::nested(&rows).expect("columns");
+        let columns = built.columns();
+        let output = ws
+            .evaluate_columns_pinned(&Arc::from("policy"), &[], &columns, &pinned(base))
+            .unwrap();
+        for (x, single) in singles.iter().enumerate() {
+            assert_eq!(
+                &serde_json::to_value(output.row(x)).unwrap(),
+                single,
+                "policy table columnar row {x} ({extra})"
+            );
+        }
+        singles
+    };
+    let plain = run(false);
+    let extra = run(true);
+    assert_eq!(plain, extra);
+    assert_eq!(
+        distinct(plain.iter().map(|v| v["customer"]["tier"].clone())),
+        ROWS
+    );
+    let bonuses: Vec<Value> = plain
+        .iter()
+        .flat_map(|v| v["customer"]["companies"].as_array().unwrap().clone())
+        .map(|c| c["bonus"].clone())
+        .collect();
+    assert!(bonuses.iter().all(Value::is_number), "{bonuses:?}");
+    assert!(distinct(bonuses.iter().cloned()) > bonuses.len() / 2);
+    assert_eq!(unrowed_draws(), 0);
+}
+
+fn dollar_tables(version: zen_engine::EngineVersion, rooted: bool) -> Decision {
+    let first = table(
+        "first",
+        "first",
+        json!([{"id": "i1", "name": "d", "field": "rand(100)"}, {"id": "i2", "name": "x", "field": "x"}]),
+        json!([{"id": "o1", "name": "band", "field": "band"}, {"id": "o2", "name": "v", "field": "v"}]),
+        json!([
+            {"_id": "a", "i1": "< 50", "i2": "", "o1": "'low'", "o2": "$"},
+            {"_id": "b", "i1": "> 1000", "i2": "> 100", "o1": "'never'", "o2": "$"},
+            {"_id": "c", "i1": "", "i2": "", "o1": "'high'", "o2": "$ + 0"}
+        ]),
+        json!({"passThrough": true, "outputPath": "first"}),
+    );
+    let gathered = table(
+        "gathered",
+        "collect",
+        json!([{"id": "i1", "name": "d", "field": "rand(100) + x"}]),
+        json!([{"id": "o1", "name": "rule", "field": "rule"}, {"id": "o2", "name": "v", "field": "v"}]),
+        json!([
+            {"_id": "a", "i1": "< 60", "o1": "'a'", "o2": "$"},
+            {"_id": "b", "i1": ">= 40", "o1": "'b'", "o2": "{d: $}"}
+        ]),
+        json!({"passThrough": true, "outputPath": "gathered"}),
+    );
+    let plain = table(
+        "plain",
+        "first",
+        json!([{"id": "i1", "name": "d", "field": "rand(100)"}, {"id": "i2", "name": "p"}]),
+        json!([{"id": "o1", "name": "band", "field": "band"}, {"id": "o2", "name": "v", "field": "v"}]),
+        json!([
+            {"_id": "a", "i1": "$ < 50 and $root != null", "i2": "$ < 50", "o1": "'low'", "o2": "$"},
+            {"_id": "b", "i1": "", "i2": "", "o1": "'high'", "o2": "$"}
+        ]),
+        json!({"passThrough": true, "outputPath": "plain"}),
+    );
+    let nodes = match rooted {
+        true => vec![input(), plain, output()],
+        false => vec![input(), first, gathered, output()],
+    };
+    DecisionEngine::default()
+        .with_version(version)
+        .with_loader(Arc::new(MemoryLoader::default()))
+        .create_decision(content(chain(nodes)))
+        .unwrap()
+}
+
+fn banded_hold(name: &str, rows: &[Value], key: &str) {
+    for row in rows {
+        let banded = &row[key];
+        let v = banded["v"].as_f64().unwrap();
+        let low = banded["band"] == json!("low");
+        assert_eq!(v < 50.0, low, "{name}: {row}");
+        assert!(low || banded["band"] == json!("high"), "{name}: {row}");
+    }
+    assert!(distinct(rows.iter().map(|r| r[key]["band"].clone())) == 2 || rows.len() < 20);
+}
+
+fn dollars_hold(name: &str, rows: &[Value]) {
+    banded_hold(name, rows, "first");
+    for row in rows {
+        let gathered = row["gathered"].as_array().unwrap();
+        assert!(!gathered.is_empty(), "{name}: {row}");
+        let mut values = Vec::new();
+        for item in gathered {
+            let v = match item["rule"].as_str().unwrap() {
+                "a" => item["v"].as_f64().unwrap(),
+                _ => item["v"]["d"].as_f64().unwrap(),
+            };
+            match item["rule"].as_str().unwrap() {
+                "a" => assert!(v < 60.0, "{name}: {row}"),
+                _ => assert!(v >= 40.0, "{name}: {row}"),
+            }
+            values.push(v);
+        }
+        assert!(values.windows(2).all(|w| w[0] == w[1]), "{name}: {row}");
+    }
+}
+
+fn dollar_singles(d: &Decision) -> Vec<Value> {
+    (0..40)
+        .map(|x| {
+            let r = block(d.evaluate_with_opts(row(x % ROWS), options(TraceFormat::Off, x as u64)));
+            serde_json::to_value(&r.unwrap().result).unwrap()
+        })
+        .collect()
+}
+
+fn untraced_agree(name: &str, d: &Decision, base: u64) -> Vec<Value> {
+    let singles: Vec<Value> = (0..ROWS)
+        .map(|x| {
+            let r =
+                block(d.evaluate_with_opts(row(x), options(TraceFormat::Off, row_seed(base, x))));
+            serde_json::to_value(&r.unwrap().result).unwrap()
+        })
+        .collect();
+    let inputs: Vec<Variable> = (0..ROWS).map(row).collect();
+    let batch = block(d.evaluate_batch(&inputs, options(TraceFormat::Off, base)));
+    for (x, result) in batch.into_iter().enumerate() {
+        let result = serde_json::to_value(&result.unwrap().result).unwrap();
+        assert_eq!(result, singles[x], "{name}: batch row {x}");
+    }
+    let rows: Vec<Value> = (0..ROWS).map(row_json).collect();
+    let built = Built::new(&rows).expect("columns");
+    let columns = built.columns();
+    let output = block(d.evaluate_columns(&columns, options(TraceFormat::Off, base)));
+    for (x, single) in singles.iter().enumerate() {
+        let got = serde_json::to_value(output.row(x)).unwrap();
+        assert_eq!(&got, single, "{name}: columnar row {x}");
+    }
+    singles
+}
+
+#[test]
+fn a_dollar_in_a_cell_is_the_field_value_its_rule_matched() {
+    let v1 = dollar_singles(&dollar_tables(zen_engine::EngineVersion::V1, false));
+    dollars_hold("v1", &v1);
+    assert!(distinct(v1.iter().map(|r| r["first"]["v"].clone())) > 10);
+    let rooted = dollar_singles(&dollar_tables(zen_engine::EngineVersion::V1, true));
+    banded_hold("v1 rooted", &rooted, "plain");
+    let v2 = dollar_tables(zen_engine::EngineVersion::V2, false);
+    let v2_rooted = dollar_tables(zen_engine::EngineVersion::V2, true);
+    for base in [3, 59, 211] {
+        dollars_hold("v2 paths", &agree("dollar tables", &v2, base));
+        banded_hold(
+            "v2 rooted paths",
+            &untraced_agree("rooted dollar table", &v2_rooted, base),
+            "plain",
+        );
+    }
+    let singles = dollar_singles(&v2);
+    dollars_hold("v2 singles", &singles);
+    assert!(distinct(singles.iter().map(|r| r["first"]["v"].clone())) > 10);
+    banded_hold("v2 rooted", &dollar_singles(&v2_rooted), "plain");
+    assert_eq!(unrowed_draws(), 0);
+}
+
+fn banded_policy() -> zen_engine::policy::PolicyDocument {
+    let table = |id: &str, read: &str, output: &str| {
+        json!({"id": id, "type": "decisionTable", "props": {"data": {
+            "hitPolicy": "first",
+            "columns": [
+                {"id": "i1", "field": "rand(100)", "kind": "input"},
+                {"id": "o1", "field": output, "kind": "output"}
+            ],
+            "rules": [
+                {"_id": "low", "i1": format!("$ < 50 and {read} >= 0"), "o1": "'low'"},
+                {"_id": "high", "i1": format!("$ >= 50 and {read} >= 0"), "o1": "'high'"}
+            ]
+        }}})
+    };
+    let mut document = serde_json::to_value(policy_document()).unwrap();
+    let blocks = document["blocks"].as_array_mut().unwrap();
+    blocks.truncate(2);
+    blocks.push(table("dt-customer", "customer.age", "customer.band"));
+    blocks.push(table(
+        "dt-indexed",
+        "customer.companies[0].revenue",
+        "customer.indexed",
+    ));
+    blocks.push(table("dt-company", "company.revenue", "company.band"));
+    blocks.push(table(
+        "dt-company-indexed",
+        "customer.companies[0].revenue",
+        "company.indexed",
+    ));
+    serde_json::from_value(document).unwrap()
+}
+
+fn bands(output: &Value) -> Vec<Value> {
+    let customer = &output["customer"];
+    [customer["band"].clone(), customer["indexed"].clone()]
+        .into_iter()
+        .chain(
+            customer["companies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| [c["band"].clone(), c["indexed"].clone()]),
+        )
+        .collect()
+}
+
+fn bands_hold(name: &str, outputs: &[Value]) {
+    let all: Vec<Value> = outputs.iter().flat_map(bands).collect();
+    for band in &all {
+        assert!(
+            *band == json!("low") || *band == json!("high"),
+            "{name}: {outputs:?}"
+        );
+    }
+    assert_eq!(
+        distinct(outputs.iter().map(|o| o["customer"]["band"].clone())),
+        2
+    );
+    assert_eq!(distinct(all), 2);
+}
+
+#[test]
+fn a_policy_cell_reads_the_field_its_column_evaluated_once() {
+    const RUNS: usize = 40;
+    let base = 41;
+    let singles = |version: zen_engine::EngineVersion| -> Vec<Value> {
+        let mut ws = zen_engine::Workspace::new().with_version(version);
+        ws.set_policy("policy", banded_policy());
+        (0..RUNS)
+            .map(|x| {
+                let r = ws
+                    .evaluate_pinned(
+                        &policy_request(x, TraceFormat::Off),
+                        &pinned(row_seed(base, x)),
+                    )
+                    .unwrap();
+                serde_json::to_value(&r.output).unwrap()
+            })
+            .collect()
+    };
+    bands_hold("v1", &singles(zen_engine::EngineVersion::V1));
+    let v2 = singles(zen_engine::EngineVersion::V2);
+    bands_hold("v2 singles", &v2);
+    let mut ws = zen_engine::Workspace::new().with_version(zen_engine::EngineVersion::V2);
+    ws.set_policy("policy", banded_policy());
+    for trace in [TraceFormat::V1, TraceFormat::Off] {
+        let requests: Vec<_> = (0..RUNS).map(|x| policy_request(x, trace)).collect();
+        let batch = ws.evaluate_batch_pinned(&requests, &pinned(base));
+        for (x, result) in batch.into_iter().enumerate() {
+            assert_eq!(
+                serde_json::to_value(&result.unwrap().output).unwrap(),
+                v2[x],
+                "banded policy batch row {x} ({trace:?})"
+            );
+        }
+    }
+    let rows: Vec<Value> = (0..RUNS).map(policy_input).collect();
+    let built = Built::nested(&rows).expect("columns");
+    let columns = built.columns();
+    let output = ws
+        .evaluate_columns_pinned(&Arc::from("policy"), &[], &columns, &pinned(base))
+        .unwrap();
+    for (x, single) in v2.iter().enumerate() {
+        assert_eq!(
+            &serde_json::to_value(output.row(x)).unwrap(),
+            single,
+            "banded policy columnar row {x}"
+        );
+    }
+    assert_eq!(unrowed_draws(), 0);
 }

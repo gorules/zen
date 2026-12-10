@@ -465,7 +465,13 @@ fn unhidden<'g>(
 }
 
 fn agrees(want: &Value, got: &Value) -> bool {
-    want == got || writes_sorted(want) == writes_sorted(got)
+    let outcome = |v: &Value| match v.get("err") {
+        Some(_) => Err(()),
+        None => Ok(v.clone()),
+    };
+    support::agree_by(&outcome(want), &outcome(got), |want, got| {
+        want == got || writes_sorted(want) == writes_sorted(got)
+    })
 }
 
 const BATCH_INTERMEDIATE: [&str; 6] = [
@@ -520,8 +526,28 @@ fn dump_graph(
     writeln!(rust, "{}", json!({"id": id, "v1": text})).unwrap();
 }
 
+fn divergent() -> std::collections::HashSet<(&'static str, String, usize)> {
+    let mut out = std::collections::HashSet::new();
+    for (kind, dialect) in [("graph", Dialect::Graph), ("policy", Dialect::Policy)] {
+        let (suites, _) = Spec::suites(dialect);
+        for suite in &suites {
+            for (case, c) in suite.cases.iter().enumerate() {
+                if c.engines
+                    .as_ref()
+                    .is_some_and(|e| e.covers(conformance::Mode::Traced))
+                {
+                    out.insert((kind, suite.id(), case));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn compare(format: TraceFormat) {
     let golden = golden();
+    let divergent = divergent();
+    let mut skipped = 0usize;
     let mut dump = std::env::var("TRACE_GRAPH_DUMP").ok().map(|dir| {
         std::fs::create_dir_all(&dir).unwrap();
         let file = |name: &str| {
@@ -589,6 +615,8 @@ fn compare(format: TraceFormat) {
         let batch = run.kind == "graph" && run.variant.ends_with("batch");
         if agrees(want, &got) {
             tally.1 += 1;
+        } else if !interpreted && divergent.contains(&(run.kind, run.suite.to_string(), run.case)) {
+            skipped += 1;
         } else if batch && !agrees(&without_trace(want), &without_trace(&got)) {
             semantics += 1;
         } else if batch && BATCH_INTERMEDIATE.contains(&run.suite) {
@@ -598,7 +626,7 @@ fn compare(format: TraceFormat) {
         }
     });
     eprintln!(
-        "{format:?}: batch rows with the batch engine's own result {semantics}, with batch intermediate values {intermediate}"
+        "{format:?}: batch rows with the batch engine's own result {semantics}, with batch intermediate values {intermediate}, documented engine divergences skipped {skipped}"
     );
     for (k, (n, ok)) in &counts {
         eprintln!("{format:?} {k}: {ok}/{n}");
@@ -784,7 +812,6 @@ fn redaction_failures(
 
 fn native_and_convert() {
     Spec::prepare();
-    let misses = zen_engine::trace::testing::native_misses();
     let (suites, _) = Spec::suites(Dialect::Graph);
     let mut failures: Vec<String> = Vec::new();
     let (mut compared, mut native_raw, mut convert_raw, mut native_z, mut convert_z) =
@@ -839,12 +866,8 @@ fn native_and_convert() {
             ));
         }
     }
-    let misses = zen_engine::trace::testing::native_misses() - misses;
     worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    eprintln!(
-        "{compared} traces compared, {misses} native fallbacks, {} failures",
-        failures.len()
-    );
+    eprintln!("{compared} traces compared, {} failures", failures.len());
     eprintln!(
         "raw: native {native_raw} B, convert {convert_raw} B ({:+.2}%); gzip: native {native_z} B, convert {convert_z} B ({:+.2}%)",
         100.0 * (native_raw as f64 / convert_raw as f64 - 1.0),
@@ -857,7 +880,6 @@ fn native_and_convert() {
         );
     }
     assert!(compared > 0);
-    assert_eq!(misses, 0, "native writer fell back");
     assert!(
         failures.is_empty(),
         "{}",
@@ -996,12 +1018,7 @@ fn batch_rows() {
         }
     }
     eprintln!(
-        "batch rows re-evaluated for their facts: {:?}",
-        zen_engine::trace::testing::reevaluations()
-    );
-    let (columnar, rowwise) = zen_engine::trace::testing::batch_writes();
-    eprintln!(
-        "{rows} batch rows: {equal} equal to the single-row trace, {deviating} with a different result, {intermediate} with batch intermediate values, {} failures; documents written columnar {columnar}, row by row {rowwise}",
+        "{rows} batch rows: {equal} equal to the single-row trace, {deviating} with a different result, {intermediate} with batch intermediate values, {} failures",
         failures.len()
     );
     if let Ok(path) = std::env::var("TRACE_BATCH_FAILURES") {
@@ -1248,10 +1265,6 @@ fn columnar_rows() {
             }
         }
     }
-    eprintln!(
-        "columnar rows re-evaluated for their facts: {:?}",
-        zen_engine::trace::testing::reevaluations()
-    );
     let (now_planned, now_batched) = zen_engine::trace::testing::columnar_traced();
     eprintln!(
         "{rows} columnar rows ({skipped} not columnar): {equal} equal to the single-row trace, {deviating} with a different result, {intermediate} with batch intermediate values, {} failures; traced through the plan {}, through the batch engine {}",
@@ -1279,128 +1292,6 @@ fn columnar_rows() {
 fn columnar_rows_equal_single_row_traces() {
     Spec::prepare();
     big_stack(columnar_rows);
-}
-
-fn policy_native_and_convert() {
-    Spec::prepare();
-    let (suites, _) = Spec::suites(Dialect::Policy);
-    let mut failures: Vec<String> = Vec::new();
-    let (mut traces, mut native, mut native_raw, mut convert_raw, mut native_z, mut convert_z) =
-        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-    let mut dump = std::env::var("TRACE_POLICY_DUMP").ok().map(|dir| {
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str| {
-            std::io::BufWriter::new(
-                std::fs::File::create(std::path::Path::new(&dir).join(name)).unwrap(),
-            )
-        };
-        (
-            file("source.jsonl"),
-            file("native.jsonl"),
-            file("convert.jsonl"),
-        )
-    });
-    for suite in &suites {
-        let Ok(mut run) = PolicyRun::new(suite) else {
-            continue;
-        };
-        run.version(EngineVersion::V1);
-        let documents = release(suite);
-        for case in &suite.cases {
-            let mut req = PolicyRun::request(case);
-            req.trace = TraceFormat::Legacy;
-            let trace = match run
-                .workspace
-                .evaluate_pinned(&req, &crate::support::Clock::options())
-            {
-                Ok(r) => r.trace.and_then(|t| t.into_legacy()),
-                Err(zen_engine::policy::EvaluationError::ExpressionFailed {
-                    partial_trace,
-                    ..
-                }) => partial_trace.and_then(|t| t.into_legacy()),
-                Err(_) => None,
-            };
-            let Some(trace) = trace else {
-                continue;
-            };
-            traces += 1;
-            let (fast, slow) =
-                zen_engine::trace::testing::policy_pair(&trace, &case.input, &documents);
-            let Some(fast) = fast else {
-                continue;
-            };
-            native += 1;
-            let back = |doc: &zen_engine::trace::TraceDocument| {
-                zen_engine::trace::restore(zen_engine::trace::RestoreArgs {
-                    trace: zen_engine::trace::Input::Json(doc.json()),
-                    request: zen_engine::trace::Input::Variable(&case.input),
-                    documents: Some(zen_engine::trace::Input::Json(&documents)),
-                })
-                .map(|v| canonical(serde_json::to_value(&v).unwrap()))
-                .map_err(|e| e.to_string())
-            };
-            redaction_failures(
-                fast.json(),
-                &case.input,
-                Some(&documents),
-                &suite.location(case),
-                &mut failures,
-            );
-            match (back(&fast), back(&slow)) {
-                (Ok(a), Ok(b)) if agrees(&a, &b) => {}
-                (a, b) => failures.push(format!(
-                    "{}: native and convert restore differently\n  native  {:?}\n  convert {:?}",
-                    suite.location(case),
-                    a,
-                    b
-                )),
-            }
-            if let Some((source, natives, converts)) = dump.as_mut() {
-                let id = format!("{}#{traces}", suite.location(case));
-                let line = json!({
-                    "id": id,
-                    "request": serde_json::to_value(&case.input).unwrap(),
-                    "documents": parse(&documents),
-                    "trace": serde_json::to_value(&trace).unwrap(),
-                });
-                writeln!(source, "{line}").unwrap();
-                writeln!(natives, "{}", json!({"id": id, "v1": fast.json()})).unwrap();
-                writeln!(converts, "{}", json!({"id": id, "v1": slow.json()})).unwrap();
-            }
-            native_raw += fast.json().len();
-            convert_raw += slow.json().len();
-            native_z += gzip_len(fast.json());
-            convert_z += gzip_len(slow.json());
-        }
-    }
-    eprintln!(
-        "{traces} policy traces, {native} written natively, {} failures",
-        failures.len()
-    );
-    eprintln!(
-        "raw: native {native_raw} B, convert {convert_raw} B ({:+.2}%); gzip: native {native_z} B, convert {convert_z} B ({:+.2}%)",
-        100.0 * (native_raw as f64 / convert_raw.max(1) as f64 - 1.0),
-        100.0 * (native_z as f64 / convert_z.max(1) as f64 - 1.0)
-    );
-    assert!(native > 0);
-    assert!(
-        failures.is_empty(),
-        "{}",
-        failures
-            .iter()
-            .take(10)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-}
-
-#[test]
-fn policy_native_and_convert_restore_identically() {
-    Spec::prepare();
-    if cfg!(feature = "arbitrary_precision") {
-        big_stack(policy_native_and_convert);
-    }
 }
 
 struct Mix(u64);

@@ -1,29 +1,37 @@
 use crate::compiled::graph::{Body, CompiledGraph, Kind, Step};
 use crate::compiled::trace::record::LoopBody;
 use crate::model::DecisionNodeKind;
+use std::sync::Arc;
 
 impl CompiledGraph {
-    pub(in crate::compiled::graph) fn keyed_results(step: &Step) -> bool {
+    fn original(step: &Step) -> Option<(Vec<&Arc<str>>, &[Arc<str>])> {
         let (Kind::Node { body, .. }, DecisionNodeKind::ExpressionNode { content }) =
             (&step.kind, &step.node.kind)
         else {
-            return false;
+            return None;
         };
-        let Body::Expression {
-            keys, overlapping, ..
-        } = body
-        else {
-            return false;
+        let Body::Expression { keys, .. } = body else {
+            return None;
         };
-        let original: Vec<&std::sync::Arc<str>> = content
+        let original = content
             .expressions
             .iter()
             .filter(|e| !e.key.is_empty() && !e.value.is_empty())
             .map(|e| &e.key)
             .collect();
-        !overlapping
-            && original.len() == keys.len()
-            && original.iter().zip(keys.iter()).all(|(a, b)| a == &b)
+        Some((original, keys))
+    }
+
+    pub(in crate::compiled::graph) fn entry_results(step: &Step) -> bool {
+        Self::original(step).is_some_and(|(original, keys)| {
+            original.len() == keys.len() && original.iter().zip(keys.iter()).all(|(a, b)| *a == b)
+        })
+    }
+
+    pub(in crate::compiled::graph) fn named_results(step: &Step) -> Option<Arc<[Arc<str>]>> {
+        let (original, _) = Self::original(step)?;
+        let names: Vec<&str> = original.iter().map(|key| key.as_ref()).collect();
+        (!Self::overlapping(&names)).then(|| original.into_iter().cloned().collect())
     }
 
     pub(in crate::compiled::graph) fn derived_refs(step: &Step) -> bool {
@@ -56,7 +64,7 @@ impl CompiledGraph {
             Kind::Node {
                 body: Body::Expression { .. },
                 ..
-            } if Self::keyed_results(step) => LoopBody::Results,
+            } if Self::entry_results(step) => LoopBody::Results,
             Kind::Node {
                 body: Body::Table(table),
                 ..

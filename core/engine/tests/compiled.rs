@@ -510,7 +510,7 @@ async fn struct_inputs_match_the_walker() {
             continue;
         }
         let inner_columns = inner_built.columns();
-        let fields: Vec<(&str, Column)> = inner_columns.columns.clone();
+        let fields: Vec<(&str, Column)> = inner_columns.iter().copied().collect();
         let mut valid = vec![0u64; rows.len().div_ceil(64)];
         rows.iter()
             .enumerate()
@@ -518,7 +518,7 @@ async fn struct_inputs_match_the_walker() {
             .for_each(|(i, _)| valid[i / 64] |= 1 << (i % 64));
         let rest_columns = rest_built.columns();
         let mut columns = Columns::new(rows.len());
-        for (path, column) in rest_columns.columns.iter().filter(|(p, _)| *p != "__pad") {
+        for (path, column) in rest_columns.iter().filter(|(p, _)| *p != "__pad") {
             columns = columns.column(path, *column);
         }
         columns = columns.column(

@@ -19,7 +19,7 @@ use state::Host;
 use std::cell::RefCell;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, OnceLock};
-use step::{Body, Condition, Kind, Step, Transform};
+use step::{Body, Condition, External, Kind, Step, Transform};
 use zen_expression::lane::Columns;
 use zen_expression::lane::LaneRunner;
 
@@ -115,9 +115,7 @@ impl CompiledGraph {
         let mut out = Vec::new();
         for step in self.compiled_steps() {
             match &step.kind {
-                Kind::Host(Some(why)) | Kind::Fail(why) => {
-                    out.push((step.node.id.clone(), why.clone()))
-                }
+                Kind::Fail(why) => out.push((step.node.id.clone(), why.clone())),
                 Kind::Switch { conditions, .. } => out.extend(conditions.iter().filter_map(
                     |(_, condition)| match condition {
                         Condition::Invalid(why) => Some((step.node.id.clone(), why.clone())),

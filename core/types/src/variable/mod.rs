@@ -284,6 +284,36 @@ impl Variable {
         object.insert_str(last_part, variable)
     }
 
+    pub fn escaped_insert(&self, path: &str, variable: Variable) -> Option<Variable> {
+        use crate::path::DotPath;
+        let Some((parts, last)) = path.rsplit_once('.') else {
+            let Variable::Object(object) = self else {
+                return None;
+            };
+            return object
+                .borrow_mut()
+                .insert_str(&DotPath::unescape(path), variable);
+        };
+        let head = parts.split('.').try_fold(self.shallow_clone(), |var, part| match var {
+            Variable::Object(obj) => {
+                let part = DotPath::unescape(part);
+                let mut obj_ref = obj.borrow_mut();
+                if let Some(existing) = obj_ref.get_str(&part) {
+                    return Some(existing.shallow_clone());
+                }
+                let fresh = Self::empty_object();
+                obj_ref.insert_str(&part, fresh.shallow_clone());
+                Some(fresh)
+            }
+            _ => None,
+        })?;
+        let Variable::Object(object) = head else {
+            return None;
+        };
+        let mut object = object.borrow_mut();
+        object.insert_str(&DotPath::unescape(last), variable)
+    }
+
     pub fn dot_insert_owned(&self, key: &str, variable: Variable) -> Option<Variable> {
         let mut parts = key.split('.');
         let last_part = parts.next_back()?;

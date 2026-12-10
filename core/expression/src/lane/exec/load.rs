@@ -24,6 +24,85 @@ impl Executor {
     const MEMO: usize = 256;
 
     #[inline(never)]
+    fn list_reduce<M: LaneSet>(
+        c: &LoadCall,
+        list: &Column,
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context,
+    ) -> M {
+        let mut done = f.none();
+        let Values::List { offsets, child } = list.values else {
+            return done;
+        };
+        let len = matches!(c.kind, FunctionKind::Internal(InternalFunction::Len));
+        let function = Self::reducer(&c.kind);
+        if !len && function.is_none() {
+            return done;
+        }
+        let child = &child.column();
+        for lane in Lanes::of(active) {
+            let row = ctx.base + f.rows[lane] as usize;
+            let (a, b) = match (offsets.get(row), offsets.get(row + 1), list.valid(row)) {
+                (Some(a), Some(b), true) => (*a, *b),
+                (_, _, false) if c.guarded => (0, 0),
+                _ => continue,
+            };
+            let a = usize::try_from(a).unwrap_or(0);
+            let b = usize::try_from(b).unwrap_or(0).max(a);
+            let int = match (len, function, child.values) {
+                (true, ..) => i64::try_from(b - a).ok().map(|n| (n, 0)),
+                (false, Some(InternalFunction::Sum), _) if a == b => Some((0, 0)),
+                (false, Some(function), Values::I64(v)) if child.validity.is_none() => v
+                    .get(a..b)
+                    .and_then(|items| Self::reduce_ints(function, items))
+                    .map(|n| (n, 0)),
+                (false, Some(function), Values::Scaled { mant, scale })
+                    if child.validity.is_none() =>
+                {
+                    mant.get(a..b)
+                        .zip(scale.get(a..b))
+                        .and_then(|(mant, scale)| Self::reduce_scaled(function, mant, scale))
+                }
+                _ => None,
+            };
+            match (int, function, f.kind(c.dst)) {
+                (Some((v, s)), Some(InternalFunction::Avg), _) => {
+                    let r = Scaled::decimal(v, s).checked_div(Decimal::from(b - a));
+                    if let Some(n) = r {
+                        f.write_num(c.dst, lane, n);
+                        done.set(lane);
+                        continue;
+                    }
+                }
+                (Some((v, s)), _, Kind::Num) => {
+                    let at = f.at(c.dst, lane);
+                    f.mant[at] = v;
+                    f.scales[at] = s;
+                    f.wide[c.dst as usize].unset(lane);
+                    f.boxed[c.dst as usize].unset(lane);
+                    done.set(lane);
+                    continue;
+                }
+                (Some((v, s)), _, _) => {
+                    f.write_num(c.dst, lane, Scaled::decimal(v, s));
+                    done.set(lane);
+                    continue;
+                }
+                _ => {}
+            }
+            let out = function.and_then(|function| {
+                Self::reduce(function, (a..b).map(|i| Self::child_number(child, i)))
+            });
+            if let (false, Some(n)) = (len, out) {
+                f.write_num(c.dst, lane, n);
+                done.set(lane);
+            }
+        }
+        done
+    }
+
+    #[inline(never)]
     pub(super) fn load_call<M: LaneSet>(
         c: &LoadCall,
         active: M,
@@ -100,83 +179,8 @@ impl Executor {
         {
             done = Self::array_calls(c, col, active, f, ctx);
         }
-        if let (
-            true,
-            Some(Some(
-                list @ Column {
-                    values: Values::List { offsets, child },
-                    ..
-                },
-            )),
-        ) = (c.args.is_empty(), column)
-        {
-            let len = matches!(c.kind, FunctionKind::Internal(InternalFunction::Len));
-            let function = Self::reducer(&c.kind);
-            let child = &child.column();
-            if len || function.is_some() {
-                for lane in Lanes::of(active) {
-                    let row = ctx.base + f.rows[lane] as usize;
-                    let (a, b) = match (offsets.get(row), offsets.get(row + 1), list.valid(row)) {
-                        (Some(a), Some(b), true) => (*a, *b),
-                        (_, _, false) if c.guarded => (0, 0),
-                        _ => continue,
-                    };
-                    let a = usize::try_from(a).unwrap_or(0);
-                    let b = usize::try_from(b).unwrap_or(0).max(a);
-                    let int = match (len, function, child.values) {
-                        (true, ..) => i64::try_from(b - a).ok().map(|n| (n, 0)),
-                        (false, Some(InternalFunction::Sum), _) if a == b => Some((0, 0)),
-                        (false, Some(function), Values::I64(v)) if child.validity.is_none() => v
-                            .get(a..b)
-                            .and_then(|items| Self::reduce_ints(function, items))
-                            .map(|n| (n, 0)),
-                        (false, Some(function), Values::Scaled { mant, scale })
-                            if child.validity.is_none() =>
-                        {
-                            mant.get(a..b)
-                                .zip(scale.get(a..b))
-                                .and_then(|(mant, scale)| {
-                                    Self::reduce_scaled(function, mant, scale)
-                                })
-                        }
-                        _ => None,
-                    };
-                    match (int, function, f.kind(c.dst)) {
-                        (Some((v, s)), Some(InternalFunction::Avg), _) => {
-                            let r = Scaled::decimal(v, s)
-                                .checked_div(Decimal::from(b - a))
-                                .map(Out::Num);
-                            if let Some(out) = r {
-                                f.write(c.dst, lane, Ok(out));
-                                done.set(lane);
-                                continue;
-                            }
-                        }
-                        (Some((v, s)), _, Kind::Num) => {
-                            let at = f.at(c.dst, lane);
-                            f.mant[at] = v;
-                            f.scales[at] = s;
-                            f.wide[c.dst as usize].unset(lane);
-                            f.boxed[c.dst as usize].unset(lane);
-                            done.set(lane);
-                            continue;
-                        }
-                        (Some((v, s)), _, _) => {
-                            f.write(c.dst, lane, Ok(Out::Num(Scaled::decimal(v, s))));
-                            done.set(lane);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let out = function.and_then(|function| {
-                        Self::reduce(function, (a..b).map(|i| Self::child_number(child, i)))
-                    });
-                    if let (false, Some(out)) = (len, out) {
-                        f.write(c.dst, lane, Ok(out));
-                        done.set(lane);
-                    }
-                }
-            }
+        if let (true, Some(Some(list))) = (c.args.is_empty(), column) {
+            done |= Self::list_reduce(c, list, active, f, ctx);
         }
         if let (
             FunctionKind::Internal(InternalFunction::Contains),
@@ -210,7 +214,7 @@ impl Executor {
                         usize::try_from(*b).unwrap_or(0),
                     );
                     let hit = (a..b).any(|i| child.valid(i) && child.bytes(i) == Some(needle));
-                    f.write(c.dst, lane, Ok(Out::Bool(hit)));
+                    f.write_bool(c.dst, lane, hit);
                     done.set(lane);
                 }
             }
@@ -283,7 +287,7 @@ impl Executor {
                     Err(e) => Err(Fault::Vm(e)),
                 }),
             };
-            f.write_call(c.dst, lane, r);
+            f.settle(c.dst, lane, r);
             if let (Some(code), false, true) =
                 (share, f.boxed[c.dst as usize].get(lane), f.alive.get(lane))
             {
@@ -321,8 +325,8 @@ impl Executor {
             };
             let items = items.borrow();
             let out = match function {
-                None => Some(Out::Num(Decimal::from(items.len()))),
-                Some(InternalFunction::Sum) if items.is_empty() => Some(Out::Num(Decimal::ZERO)),
+                None => Some(Decimal::from(items.len())),
+                Some(InternalFunction::Sum) if items.is_empty() => Some(Decimal::ZERO),
                 Some(function) => Self::reduce(
                     function,
                     items.iter().map(|item| match item {
@@ -331,8 +335,8 @@ impl Executor {
                     }),
                 ),
             };
-            if let Some(out) = out {
-                f.write(c.dst, lane, Ok(out));
+            if let Some(n) = out {
+                f.write_num(c.dst, lane, n);
                 done.set(lane);
             }
         }
@@ -879,7 +883,7 @@ impl Executor {
                     haystack.and_then(|h| Ops::membership(f.take(*a, lane), &h, ctx.context))
                 }
             };
-            f.put(*dst, lane, result.map(Variable::Bool));
+            f.settle(*dst, lane, result.map(Variable::Bool));
         }
     }
 

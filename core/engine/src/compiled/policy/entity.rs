@@ -28,6 +28,7 @@ pub(super) struct Entity<'a> {
     pub hosted: Option<Rc<[usize]>>,
     pub link: Option<(usize, Rc<[usize]>)>,
     pub items: Option<Rc<[u64]>>,
+    pub single: Option<Rc<[u64]>>,
     cache: Option<Vec<Variable>>,
 }
 
@@ -48,17 +49,29 @@ impl<'a> Entity<'a> {
         if shredded.is_empty() {
             return artifact.sure(columns, goals, converted, resolved, validated);
         }
-        let parts: Vec<Vec<(&str, Column)>> = shredded
+        let names: Vec<Vec<std::borrow::Cow<str>>> = shredded
             .iter()
             .map(|entity| {
                 entity
                     .fields
                     .iter()
-                    .map(|field| match &field.leaf {
+                    .map(|field| DotPath::unescape(&field.name))
+                    .collect()
+            })
+            .collect();
+        let parts: Vec<Vec<(&str, Column)>> = shredded
+            .iter()
+            .zip(&names)
+            .map(|(entity, names)| {
+                entity
+                    .fields
+                    .iter()
+                    .zip(names)
+                    .map(|(field, name)| match &field.leaf {
                         Leaf::Dated(dated) if !dated.settled() => {
-                            (field.name.as_ref(), dated.raw().column())
+                            (name.as_ref(), dated.raw().column())
                         }
-                        leaf => (field.name.as_ref(), leaf.column()),
+                        leaf => (name.as_ref(), leaf.column()),
                     })
                     .collect()
             })
@@ -91,7 +104,7 @@ impl<'a> Entity<'a> {
             })
             .collect();
         let mut replaced = Columns::new(columns.rows);
-        for (index, (path, column)) in columns.columns.iter().enumerate() {
+        for (index, (path, column)) in columns.iter().enumerate() {
             let column = lists
                 .iter()
                 .find(|(entry, _)| *entry == index)
@@ -122,7 +135,7 @@ impl<'a> Entity<'a> {
         let fields = fields
             .iter()
             .map(|(name, column)| Field {
-                name: Arc::from(*name),
+                name: Arc::from(DotPath::escape(name).as_ref()),
                 leaf: Normalizer::lean(*column, len),
                 present: None,
                 input: true,
@@ -145,6 +158,7 @@ impl<'a> Entity<'a> {
             hosted: None,
             link: None,
             items,
+            single: None,
             cache: None,
         })
     }
@@ -168,6 +182,7 @@ impl<'a> Entity<'a> {
             hosted: None,
             link,
             items,
+            single: None,
             cache: None,
         }
     }
@@ -233,6 +248,7 @@ impl<'a> Entity<'a> {
             hosted: Some(shred.hosted),
             link: None,
             items: shred.items,
+            single: None,
             cache: None,
         }
     }
@@ -242,7 +258,7 @@ impl<'a> Entity<'a> {
     }
 
     pub fn flat(&self) -> bool {
-        self.fields.iter().all(|f| !f.name.contains('.'))
+        self.fields.iter().all(|f| DotPath::plain(&f.name))
     }
 
     pub fn overlaps(&self, name: &str) -> bool {
@@ -302,10 +318,10 @@ impl<'a> Entity<'a> {
                 };
                 (field, value)
             });
-        if self.fields.iter().any(|field| field.name.contains('.')) {
+        if !self.flat() {
             let object = Variable::empty_object();
             for (field, value) in present {
-                object.dot_insert(&field.name, value);
+                object.escaped_insert(&field.name, value);
             }
             return object;
         }
@@ -314,6 +330,13 @@ impl<'a> Entity<'a> {
             map.insert(Symbol::from(field.name.as_ref()), value);
         }
         Variable::from_object(map)
+    }
+
+    pub fn item(&self, child: usize) -> Variable {
+        match &self.cache {
+            Some(cache) => cache[child].shallow_clone(),
+            None => self.object(child),
+        }
     }
 
     pub fn materialize(&mut self) {
@@ -330,6 +353,10 @@ impl<'a> Entity<'a> {
         self.cache.is_some()
     }
 
+    pub fn objects(&self) -> &[Variable] {
+        self.cache.as_deref().unwrap_or_default()
+    }
+
     pub fn records(&self, rows: usize) -> Leaf<'a> {
         let offsets: Vec<i32> = self
             .frame
@@ -340,8 +367,10 @@ impl<'a> Entity<'a> {
             Some(bits) => Bits::window(bits, 0, rows),
             None => Bits::ones(rows),
         };
-        let fields = self
-            .fields
+        let layered = self.layered();
+        let fields = layered
+            .as_deref()
+            .unwrap_or(&self.fields)
             .iter()
             .map(|field| {
                 let present: Rc<[u64]> = match (&field.present, field.input) {
@@ -366,8 +395,75 @@ impl<'a> Entity<'a> {
         )))
     }
 
+    fn layered(&self) -> Option<Vec<Field<'a>>> {
+        let under = |field: &Field| {
+            self.fields
+                .iter()
+                .any(|other| DotPath::under(&field.name, &other.name))
+        };
+        if !self.fields.iter().any(under) {
+            return None;
+        }
+        let children = self.frame.children;
+        let layered = self
+            .fields
+            .iter()
+            .filter(|field| !under(field))
+            .map(|root| {
+                let group: Vec<&Field> = self
+                    .fields
+                    .iter()
+                    .filter(|field| DotPath::within(&field.name, &root.name))
+                    .collect();
+                let mut present = vec![0u64; children.div_ceil(64)];
+                let values: Rc<[Variable]> = (0..children)
+                    .map(|child| {
+                        let object = Variable::empty_object();
+                        for field in group.iter().filter(|field| Self::present(field, child)) {
+                            object.escaped_insert(
+                                &field.name,
+                                field.leaf.get(child).depth_clone(usize::MAX),
+                            );
+                        }
+                        let reached =
+                            root.name
+                                .split('.')
+                                .try_fold(object, |value, segment| match value {
+                                    Variable::Object(map) => map
+                                        .borrow()
+                                        .get_str(&DotPath::unescape(segment))
+                                        .map(Variable::shallow_clone),
+                                    _ => None,
+                                });
+                        match reached {
+                            Some(value) => {
+                                Bits::set(&mut present, child, true);
+                                value
+                            }
+                            None => Variable::Null,
+                        }
+                    })
+                    .collect();
+                Field {
+                    name: root.name.clone(),
+                    leaf: Leaf::Any(values),
+                    present: Some(present.into()),
+                    input: false,
+                }
+            });
+        Some(layered.collect())
+    }
+
     pub fn compose(&self, row: usize) -> Option<Variable> {
         let (a, b) = self.frame.range(row)?;
+        if b == a + 1
+            && self
+                .single
+                .as_ref()
+                .is_some_and(|single| Bits::get(single, row))
+        {
+            return Some(self.item(a));
+        }
         Some(Variable::from_array(match &self.cache {
             Some(cache) => cache[a..b].iter().map(Variable::shallow_clone).collect(),
             None => (a..b).map(|child| self.object(child)).collect(),
@@ -378,11 +474,11 @@ impl<'a> Entity<'a> {
         if let Some(cache) = &self.cache {
             let key = Symbol::from(name.as_ref());
             for (local, &child) in kids.iter().enumerate() {
-                match (cache.get(child), name.contains('.')) {
-                    (Some(object), true) => {
-                        object.dot_insert(&name, leaf.get(local));
+                match (cache.get(child), DotPath::plain(&name)) {
+                    (Some(object), false) => {
+                        object.escaped_insert(&name, leaf.get(local));
                     }
-                    (Some(Variable::Object(map)), false) => {
+                    (Some(Variable::Object(map)), true) => {
                         map.borrow_mut().insert(key.clone(), leaf.get(local));
                     }
                     _ => {}

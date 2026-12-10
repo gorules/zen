@@ -173,6 +173,12 @@ impl CallFault {
     }
 }
 
+impl From<VMError> for Fault {
+    fn from(error: VMError) -> Self {
+        Fault::Vm(error)
+    }
+}
+
 impl Fault {
     pub fn vm(self) -> VMError {
         match self {
@@ -969,41 +975,61 @@ impl<M: LaneSet> Frame<M> {
         }
     }
 
-    #[inline]
-    pub(super) fn write(&mut self, reg: Reg, lane: usize, result: Result<Out, VMError>) {
+    pub(super) fn write_num(&mut self, reg: Reg, lane: usize, n: Decimal) {
         let r = reg as usize;
-        match (self.kinds[r], result) {
-            (Kind::Num, Ok(Out::Num(n))) => {
+        match self.kinds[r] {
+            Kind::Num => {
                 self.put_number(reg, lane, n);
                 self.boxed[r].unset(lane);
             }
-            (Kind::Bool, Ok(Out::Bool(b))) => {
+            _ => self.set(reg, lane, Variable::Number(n)),
+        }
+    }
+
+    pub(super) fn write_bool(&mut self, reg: Reg, lane: usize, b: bool) {
+        let r = reg as usize;
+        match self.kinds[r] {
+            Kind::Bool => {
                 self.bits[r].put(lane, b);
                 self.boxed[r].unset(lane);
             }
-            (Kind::Date, Ok(Out::Date(d))) => {
+            _ => self.set(reg, lane, Variable::Bool(b)),
+        }
+    }
+
+    pub(super) fn write_date(&mut self, reg: Reg, lane: usize, d: Date) {
+        let r = reg as usize;
+        match self.kinds[r] {
+            Kind::Date => {
                 let at = self.at(reg, lane);
                 self.dates[at] = d;
                 self.boxed[r].unset(lane);
             }
-            (_, Ok(out)) => self.set(reg, lane, out.variable()),
-            (_, Err(e)) => self.fail(lane, e),
+            _ => self.set(reg, lane, d.variable()),
         }
     }
 
-    #[inline]
-    pub(super) fn write_call(&mut self, reg: Reg, lane: usize, result: Result<Out, Fault>) {
-        match result {
-            Ok(out) => self.write(reg, lane, Ok(out)),
-            Err(fault) => self.fault(lane, fault),
+    #[inline(always)]
+    pub(super) fn write(&mut self, reg: Reg, lane: usize, out: Out) {
+        match out {
+            Out::Num(n) => self.write_num(reg, lane, n),
+            Out::Bool(b) => self.write_bool(reg, lane, b),
+            Out::Date(d) => self.write_date(reg, lane, d),
+            Out::Str(s) => self.set(reg, lane, Variable::String(s)),
+            Out::Var(v) => self.set(reg, lane, v),
         }
     }
 
-    #[inline]
-    pub(super) fn put(&mut self, reg: Reg, lane: usize, result: Result<Variable, VMError>) {
+    #[inline(always)]
+    pub(super) fn settle(
+        &mut self,
+        reg: Reg,
+        lane: usize,
+        result: Result<impl Into<Out>, impl Into<Fault>>,
+    ) {
         match result {
-            Ok(v) => self.set(reg, lane, v),
-            Err(e) => self.fail(lane, e),
+            Ok(value) => self.write(reg, lane, value.into()),
+            Err(fault) => self.fault(lane, fault.into()),
         }
     }
 }

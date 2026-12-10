@@ -392,6 +392,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         let mut seen = Some(0);
         self.prune(rows, &mut seen);
+        self.walked(events, rows);
         let mut items: smallvec::SmallVec<[Item; 2]> = smallvec::SmallVec::new();
         self.schedule(events, rows, &mut items);
         for item in &items {
@@ -435,8 +436,8 @@ impl<'s, 'a> Pass<'s, 'a> {
             || blocks
                 .first()
                 .is_some_and(|&block| Self::several(self.plan, block));
-        let group = match (item.domain, several) {
-            (Some(domain), true) => self.regroup(item, rows).and_then(|entity| {
+        let group = match (item.domain, several && self.trace.is_none()) {
+            (Some(domain), true) => self.regroup(item).and_then(|entity| {
                 let fused = self
                     .plan
                     .fusions
@@ -472,10 +473,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         matches!(plan.flat(block).native(), Some(Native::Assertion { conditions, .. }) if conditions.len() > 1)
     }
 
-    fn regroup(&self, item: &Item, rows: &[usize]) -> Option<Option<usize>> {
+    fn regroup(&self, item: &Item) -> Option<Option<usize>> {
         let mut entity = None;
         for span in &item.units {
-            let unit = self.refused(span.block, span.len, rows).ok()?;
+            let unit = self.refused(span.block, span.len).ok()?;
             if entity.is_some_and(|e| e != unit.entity) {
                 return None;
             }
@@ -501,17 +502,18 @@ impl<'s, 'a> Pass<'s, 'a> {
                 true => None,
                 false => self.unit(block, len, rows),
             };
-            let merged = unit.as_ref().is_some_and(|unit| {
-                self.merge(
-                    items,
-                    Span {
-                        block,
-                        start: at,
-                        len,
-                    },
-                    unit,
-                )
-            });
+            let merged = self.trace.is_none()
+                && unit.as_ref().is_some_and(|unit| {
+                    self.merge(
+                        items,
+                        Span {
+                            block,
+                            start: at,
+                            len,
+                        },
+                        unit,
+                    )
+                });
             if !merged {
                 items.push(Item {
                     units: smallvec::smallvec![Span {
@@ -580,7 +582,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn unit(&self, block: usize, len: usize, rows: &[usize]) -> Option<Unit<'s>> {
-        match self.refused(block, len, rows) {
+        match self.refused(block, len) {
             Ok(unit) => Some(unit),
             Err(why) => {
                 if Census::on() {
@@ -591,7 +593,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    fn refused(&self, block: usize, len: usize, rows: &[usize]) -> Result<Unit<'s>, &'static str> {
+    fn refused(&self, block: usize, len: usize) -> Result<Unit<'s>, &'static str> {
         let plan = self.plan;
         let (entity, programs, writes) = match (&plan.flat(block).table, &plan.rule(block).kind) {
             (Some(table), BlockKind::DecisionTable(ir)) => {
@@ -621,7 +623,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 let entity = match self.owners[block] {
                     Some(_) => {
                         let at = self.entity_of(block).ok_or("member block without entity")?;
-                        self.supported(at, block, rows)
+                        (self.supported(at, block) && !self.sequential(at, block))
                             .then_some(Some(at))
                             .ok_or("member block unsupported")?
                     }

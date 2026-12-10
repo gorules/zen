@@ -232,7 +232,7 @@ impl Executor {
                 _ => None,
             };
             if let Some(hit) = hit {
-                f.write(dst, lane, Ok(Out::Bool(hit)));
+                f.write_bool(dst, lane, hit);
                 done.set(lane);
             }
         }
@@ -587,7 +587,7 @@ impl Executor {
                         _ => None,
                     });
                     if let Some(found) = found {
-                        f.write(dst, lane, Ok(Out::Bool(found)));
+                        f.write_bool(dst, lane, found);
                         done.set(lane);
                     }
                 }
@@ -600,7 +600,7 @@ impl Executor {
                         _ => None,
                     });
                     if let Some(len) = len {
-                        f.write(dst, lane, Ok(Out::Num(Decimal::from(len))));
+                        f.write_num(dst, lane, Decimal::from(len));
                         done.set(lane);
                     }
                 }
@@ -717,13 +717,13 @@ impl Executor {
                 f.boxed[d] &= !fast;
                 for lane in Lanes::of(active & f.boxed[r]) {
                     let v = Ops::not(f.take(*a, lane));
-                    f.put(*dst, lane, v);
+                    f.settle(*dst, lane, v);
                 }
             }
             Op::Not { dst, a } => {
                 for lane in Lanes::of(active) {
                     let r = Ops::not(f.take(*a, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::NullBranch { a, null, other } => {
@@ -917,7 +917,7 @@ impl Executor {
                     let x = f.take(*a, lane);
                     let r = Ops::membership(x, &f.consts[*id as usize], ctx.context)
                         .map(Variable::Bool);
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::RootEnv { dst } => {
@@ -929,7 +929,7 @@ impl Executor {
             Op::Fetch { dst, a, b } => {
                 for lane in Lanes::of(active) {
                     let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Negate { dst, a } => Self::negate(*dst, *a, active, f),
@@ -978,11 +978,7 @@ impl Executor {
                 }
                 for lane in Lanes::of(active & !done) {
                     let (x, y) = (f.take(*a, lane), f.take(*b, lane));
-                    f.put(
-                        *dst,
-                        lane,
-                        Ok(Variable::Bool(Ops::equal(&x, &y, ctx.context))),
-                    );
+                    f.write_bool(*dst, lane, Ops::equal(&x, &y, ctx.context));
                 }
             }
             Op::Binary { dst, op, a, b } => {
@@ -1007,7 +1003,7 @@ impl Executor {
                             Ops::compare(&x, &y, *c, ctx.context).map(Variable::Bool)
                         }
                     };
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Interval {
@@ -1049,20 +1045,20 @@ impl Executor {
                 }
                 for lane in Lanes::of(active & !fast) {
                     let r = Ops::interval(&f.value(*a, lane), &f.value(*b, lane), *left, *right);
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Slice { dst, a, to, from } => {
                 for lane in Lanes::of(active) {
                     let r = Ops::slice(f.take(*a, lane), f.take(*to, lane), f.take(*from, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Len { dst, a } => {
                 for lane in Lanes::of(active) {
                     let row_ctx = ctx.here();
                     let r = f.with(*a, lane, |v| Ops::len(v, &row_ctx));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Array { dst, items } => {
@@ -1129,7 +1125,7 @@ impl Executor {
                 f.boxed[*dst as usize] &= !typed;
                 for lane in Lanes::of(active & !typed) {
                     let r = Ops::add(f.take(*a, lane), f.take(*b, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Call {
@@ -1171,14 +1167,14 @@ impl Executor {
                                 Builtins::call(builtin, &kind, &[Arg::Null], &ctx.here())
                             })
                             .clone();
-                        f.write(*dst, lane, r);
+                        f.settle(*dst, lane, r);
                         continue;
                     }
                     let r = {
                         let value = f.arg_view(a, lane);
                         Builtins::call(builtin, &kind, &[value], &ctx.here())
                     };
-                    f.write(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Call {
@@ -1209,7 +1205,7 @@ impl Executor {
                             &ctx.at(f.rows[lane]).with_site(*draw),
                         )
                     };
-                    f.write_call(*dst, lane, result);
+                    f.settle(*dst, lane, result);
                 }
             }
             Op::Call {
@@ -1260,7 +1256,7 @@ impl Executor {
                             }
                             other => other.clone(),
                         };
-                        f.write_call(*dst, lane, copy);
+                        f.settle(*dst, lane, copy);
                     }
                     return;
                 }
@@ -1276,7 +1272,7 @@ impl Executor {
                             .collect();
                         Builtins::call_hinted(builtin, kind, &values, &mut hint, &ctx.here())
                     };
-                    f.write_call(*dst, lane, result);
+                    f.settle(*dst, lane, result);
                 }
             }
             Op::Method { dst, kind, args } => {
@@ -1294,7 +1290,7 @@ impl Executor {
                             .collect();
                         Builtins::call_method(builtin, kind, &values, &ctx.here())
                     };
-                    f.write(*dst, lane, result);
+                    f.settle(*dst, lane, result);
                 }
             }
             Op::AssignBegin { dst } => {

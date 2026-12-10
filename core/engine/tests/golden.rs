@@ -623,7 +623,7 @@ impl Check {
             return;
         }
         self.compared += 1;
-        if want != got {
+        if !support::agree(&want.result(), &got.result()) {
             self.failures.push(format!(
                 "{key} {path}\n  golden {}\n  got    {}",
                 want.show(),
@@ -1203,6 +1203,7 @@ impl Corpus {
                 continue;
             };
             let id = suite.id();
+            check.diverges(suite, &id, suite.cases.iter().map(|c| c.input.clone()));
             let mut failures = Vec::new();
             Guard::run(format!("{id} verify"), &mut failures, || {
                 let key = Canon::key(&format!("{id}#diagnostics"), &[], &Variable::Null);

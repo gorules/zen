@@ -1323,7 +1323,7 @@ impl InputSchema {
             resolved,
             dates: RefCell::new(HashMap::new()),
         };
-        for (path, column) in &columns.columns {
+        for (path, column) in columns.iter() {
             let before = crate::compiled::census::Census::on()
                 .then(|| sureness.sure.iter().filter(|s| !**s).count());
             if sureness.path(path, column).is_none() {

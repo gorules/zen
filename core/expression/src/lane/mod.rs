@@ -105,8 +105,8 @@ impl LaneProgram {
         Self::single(&Self::term(source, &kind), kind, hints, 0)
     }
 
-    pub fn compile_term(term: &Term) -> Result<Self, IsolateError> {
-        Self::single(term, ExpressionKind::Standard, None, 0)
+    pub fn compile_term(term: &Term, label: u64) -> Result<Self, IsolateError> {
+        Self::single(term, ExpressionKind::Standard, None, label)
     }
 
     fn term(source: &str, kind: &ExpressionKind) -> Term {
@@ -156,7 +156,9 @@ impl LaneProgram {
             Source::Many(entries, chain) => {
                 Self::compile_many_with(entries.clone(), *chain, Some(hints), &self.labels)
             }
-            Source::Cells(cells) => Self::compile_cells_with(cells.clone(), Some(hints)),
+            Source::Cells(cells) => {
+                Self::compile_cells_with(cells.clone(), Some(hints), &self.labels)
+            }
             Source::Fused(entries) => Self::compile_fused_with(entries, Some(hints)),
         }
     }
@@ -172,11 +174,15 @@ impl LaneProgram {
         }
     }
 
-    pub fn compile_cells(cells: Arc<[Term]>) -> Result<Self, IsolateError> {
-        Self::compile_cells_with(cells, None)
+    pub fn compile_cells(cells: Arc<[Term]>, labels: &[u64]) -> Result<Self, IsolateError> {
+        Self::compile_cells_with(cells, None, labels)
     }
 
-    fn compile_cells_with(cells: Arc<[Term]>, hints: Option<&Hints>) -> Result<Self, IsolateError> {
+    fn compile_cells_with(
+        cells: Arc<[Term]>,
+        hints: Option<&Hints>,
+        labels: &[u64],
+    ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
         let keys: Vec<String> = (0..cells.len()).map(|index| format!("c{index}")).collect();
         let roots = cells
@@ -184,17 +190,21 @@ impl LaneProgram {
             .zip(&keys)
             .map(|(cell, key)| Ok((key.as_str(), cell.node(&bump)?)))
             .collect::<Result<Vec<_>, IsolateError>>()?;
-        let program = LaneCompiler::compile_isolated(&roots, hints)?;
-        if program.draws {
-            return Err(Self::unsupported("a draw"));
-        }
+        let program = LaneCompiler::compile_isolated(&roots, hints, labels)?;
         Ok(Self {
             program,
             kind: ExpressionKind::Standard,
             source: Source::Cells(cells),
             constant: None,
-            labels: Arc::from([]),
+            labels: Self::kept(labels),
         })
+    }
+
+    fn kept(labels: &[u64]) -> Arc<[u64]> {
+        match labels.iter().any(|&label| label != 0) {
+            true => Arc::from(labels),
+            false => Arc::from([]),
+        }
     }
 
     fn unsupported(what: &str) -> IsolateError {
@@ -454,8 +464,11 @@ impl LaneProgram {
         Self::compile_many_with(entries, chain, None, labels)
     }
 
-    pub fn compile_terms(entries: Arc<[(String, Term)]>) -> Result<Self, IsolateError> {
-        Self::compile_many_with(entries, false, None, &[])
+    pub fn compile_terms(
+        entries: Arc<[(String, Term)]>,
+        labels: &[u64],
+    ) -> Result<Self, IsolateError> {
+        Self::compile_many_with(entries, false, None, labels)
     }
 
     fn compile_many_with(
@@ -475,10 +488,7 @@ impl LaneProgram {
             kind: ExpressionKind::Standard,
             source: Source::Many(entries, chain),
             constant: None,
-            labels: match labels.iter().any(|&label| label != 0) {
-                true => Arc::from(labels),
-                false => Arc::from([]),
-            },
+            labels: Self::kept(labels),
         })
     }
 
@@ -525,7 +535,7 @@ impl LaneProgram {
             let Some(i) = columns.find(&path) else {
                 continue;
             };
-            let column = &columns.columns[i].1;
+            let column = &columns[i].1;
             let rest = &segments[split..];
             if let (true, true, Values::List { child, .. }) = (each, rest.is_empty(), column.values)
             {
@@ -574,14 +584,13 @@ impl LaneProgram {
             let kind = match bind(key) {
                 Binding::Column(i) => {
                     columns
-                        .columns
                         .get(i)
                         .and_then(|(name, column)| match column.kind() {
                             Kind::Dyn => Self::column_hint(columns, name),
                             kind => Some(kind),
                         })
                 }
-                _ => match columns.find(key).map(|i| columns.columns[i].1.kind()) {
+                _ => match columns.find(key).map(|i| columns[i].1.kind()) {
                     Some(Kind::Dyn) | None => Self::column_hint(columns, key),
                     other => other,
                 },
@@ -596,7 +605,7 @@ impl LaneProgram {
     pub fn specialize_columns(&self, columns: &Columns) -> Result<Self, IsolateError> {
         let mut hints = Hints::default();
         for key in &self.program.keys {
-            let exact = columns.find(key).map(|i| columns.columns[i].1.kind());
+            let exact = columns.find(key).map(|i| columns[i].1.kind());
             let kind = match exact {
                 Some(Kind::Dyn) | None => Self::column_hint(columns, key),
                 other => other,
@@ -658,7 +667,7 @@ impl LaneProgram {
             let Node::String(key) = key else {
                 return None;
             };
-            if key.is_empty() || key.contains('.') || fields.iter().any(|(k, _)| k == key) {
+            if !zen_types::path::DotPath::plain(key) || fields.iter().any(|(k, _)| k == key) {
                 return None;
             }
             let (a, b) = metadata.get(&(*value as *const Node as usize))?.span;

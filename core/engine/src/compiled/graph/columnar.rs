@@ -182,6 +182,30 @@ impl ColumnarOutput<'_> {
         self
     }
 
+    pub(crate) fn rendered_policy(
+        self,
+        traces: Vec<Option<crate::compiled::trace::PolicyTrace>>,
+    ) -> Self {
+        let legacy = traces
+            .iter()
+            .map(|trace| match trace {
+                Some(crate::compiled::trace::PolicyTrace::Legacy(trace)) => {
+                    serde_json::to_string(trace).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        let documents = traces
+            .into_iter()
+            .map(|trace| trace.and_then(|trace| trace.as_v1().cloned()))
+            .collect();
+        self.rendered(Rendered {
+            documents,
+            legacy: Some(legacy)
+                .filter(|legacy: &Vec<Option<String>>| legacy.iter().any(Option::is_some)),
+        })
+    }
+
     #[doc(hidden)]
     pub fn paths(&self) -> Paths {
         self.paths
@@ -191,19 +215,15 @@ impl ColumnarOutput<'_> {
 impl CompiledGraph {
     pub(in crate::compiled::graph) fn input_data<'a>(columns: &Columns<'a>) -> Data<'a> {
         let rows = columns.rows;
-        let mut paths: Vec<Arc<str>> = Vec::with_capacity(columns.columns.len());
-        let mut leaves: Vec<Leaf<'a>> = Vec::with_capacity(columns.columns.len());
-        for (path, column) in &columns.columns {
+        let mut paths: Vec<Arc<str>> = Vec::with_capacity(columns.len());
+        let mut leaves: Vec<Leaf<'a>> = Vec::with_capacity(columns.len());
+        for (path, column) in columns.iter() {
             paths.push(Arc::from(*path));
             leaves.push(Normalizer::input(*column, rows));
         }
-        let masked = columns
-            .columns
-            .iter()
-            .any(|(_, column)| column.validity.is_some());
+        let masked = columns.iter().any(|(_, column)| column.validity.is_some());
         let present = masked.then(|| {
             columns
-                .columns
                 .iter()
                 .zip(&leaves)
                 .map(|((_, column), leaf)| match (leaf, column.validity) {
@@ -274,7 +294,6 @@ impl CompiledGraph {
             return Vec::new();
         }
         columns
-            .columns
             .iter()
             .enumerate()
             .filter_map(|(index, (path, column))| {
@@ -795,7 +814,7 @@ impl CompiledGraph {
     }
 
     fn clashing(columns: &Columns<'_>) -> bool {
-        let mut paths: Vec<&str> = columns.columns.iter().map(|(path, _)| *path).collect();
+        let mut paths: Vec<&str> = columns.iter().map(|(path, _)| *path).collect();
         if paths.len() > 1 && paths.iter().any(|path| path.is_empty()) {
             return true;
         }

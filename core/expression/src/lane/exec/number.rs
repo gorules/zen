@@ -3,7 +3,7 @@ use super::Executor;
 use crate::compiler::Compare;
 use crate::context::EvaluationContext;
 use crate::functions::{FunctionKind, InternalFunction};
-use crate::lane::builtins::{Arg, Builtins, Out, RowContext};
+use crate::lane::builtins::{Arg, Builtins, RowContext};
 use crate::lane::columns::{Column, Values};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -30,7 +30,7 @@ impl Executor {
     pub(super) fn reduce(
         function: InternalFunction,
         mut values: impl Iterator<Item = Option<(i64, u8)>>,
-    ) -> Option<Out> {
+    ) -> Option<Decimal> {
         let first = values.next()??;
         let (mut acc, mut len) = (first, 1usize);
         if matches!(function, InternalFunction::Sum | InternalFunction::Avg) {
@@ -47,10 +47,10 @@ impl Executor {
             };
         }
         let total = Scaled::decimal(acc.0, acc.1);
-        Some(Out::Num(match function {
-            InternalFunction::Avg => total.checked_div(Decimal::from(len))?,
-            _ => total,
-        }))
+        match function {
+            InternalFunction::Avg => total.checked_div(Decimal::from(len)),
+            _ => Some(total),
+        }
     }
 
     pub(super) fn reduce_items(
@@ -133,14 +133,14 @@ impl Executor {
                     Kind::Num => {
                         f.put_scaled(dst, lane, v, scale);
                     }
-                    _ => f.write(dst, lane, Ok(Out::Num(Scaled::decimal(v, scale)))),
+                    _ => f.write_num(dst, lane, Scaled::decimal(v, scale)),
                 }
                 done.set(lane);
                 continue;
             }
             let values = (x as usize..y as usize).map(|i| f.items.number(i));
-            if let Some(out) = Self::reduce(function, values) {
-                f.write(dst, lane, Ok(out));
+            if let Some(n) = Self::reduce(function, values) {
+                f.write_num(dst, lane, n);
                 done.set(lane);
             }
         }
@@ -345,7 +345,7 @@ impl Executor {
                 .collect();
             let array = Variable::from_array(values);
             let r = Builtins::call(builtin, &kind, &[Arg::of(&array)], &ctx);
-            f.write(dst, lane, r);
+            f.settle(dst, lane, r);
         }
     }
 
@@ -477,7 +477,7 @@ impl Executor {
                 NumOp::Divide => Ops::divide(x, y),
                 NumOp::Modulo => Ops::modulo(x, y),
             };
-            f.put(dst, lane, r);
+            f.settle(dst, lane, r);
         }
     }
 
@@ -524,7 +524,7 @@ impl Executor {
         f.boxed[dst as usize] &= !typed;
         for lane in Lanes::of(active & !typed) {
             let r = Ops::negate(f.take(a, lane));
-            f.put(dst, lane, r);
+            f.settle(dst, lane, r);
         }
     }
 

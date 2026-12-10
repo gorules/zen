@@ -75,8 +75,7 @@ impl<'a> Run<'_, 'a> {
             .zip(&parts)
             .map(|(r, p)| Some(r.as_ref()?.item(p.as_ref()?)))
             .collect();
-        let mut columns = Columns::new(rows);
-        columns.columns.reserve_exact(op.reads.len());
+        let mut columns = Columns::with_capacity(rows, op.reads.len());
         for (at, ((key, _), leaf)) in op.reads.iter().zip(&leaves).enumerate() {
             let view = match (
                 held.get(at).and_then(Option::as_ref),
@@ -167,6 +166,8 @@ impl<'a> Run<'_, 'a> {
                 out.detach();
             }
         }
+        let traced = matches!(op.program, Program::Expression) && self.probe().is_some();
+        let mut ran = Vec::new();
         for (slot, out) in op.outs.iter().zip(outs.iter_mut()) {
             let array = Array::from_output(out);
             let leaf = match (uniform, &keyed) {
@@ -179,8 +180,14 @@ impl<'a> Run<'_, 'a> {
                 (false, Some((_, ids))) => Leaf::typed(array.expand(ids)),
                 (false, None) => Leaf::typed(array),
             };
+            if traced {
+                ran.push(leaf.clone());
+            }
             let leaf = self.store.place(leaf, positions);
             self.store.slots[*slot as usize] = Some(leaf);
+        }
+        if traced {
+            self.entries_ran(op, ran);
         }
         let graph = self.graph;
         match (report, op.program, graph.step_at(op.node), entries) {

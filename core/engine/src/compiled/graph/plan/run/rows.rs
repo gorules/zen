@@ -250,23 +250,6 @@ impl<'a> Run<'_, 'a> {
         let Some(step) = graph.step_at(op.node) else {
             return;
         };
-        let runnable = match step.kind {
-            Kind::Input | Kind::Output => true,
-            Kind::Host(_) => CompiledGraph::external(step),
-            _ => false,
-        };
-        if !runnable {
-            let message: Rc<str> = Rc::from(format!("V2 plan cannot run node: {:?}", op.refusal));
-            let at: Vec<usize> = match positions {
-                Some(positions) => positions.to_vec(),
-                None => (0..self.store.rows).collect(),
-            };
-            for &row in &at {
-                self.store.errors.fail(row, &step.node, message.clone());
-            }
-            self.emitted(op, vec![Variable::Null; at.len()], positions);
-            return;
-        }
         let data = match step.kind {
             Kind::Output => self.columnar(seg, &op.view, positions),
             _ => None,
@@ -290,7 +273,7 @@ impl<'a> Run<'_, 'a> {
             positions,
         );
         let values: Vec<Variable> = match &step.kind {
-            Kind::Host(_) => {
+            Kind::Host(external) => {
                 Census::mark("hosted");
                 let scoped = self
                     .host
@@ -300,13 +283,18 @@ impl<'a> Run<'_, 'a> {
                 let results = match self.trace.is_some() {
                     true => {
                         let (results, facts) = Box::pin(CompiledGraph::hosted_traced(
-                            step, &inputs, &nodes, &scoped, true,
+                            step, external, &inputs, &nodes, &scoped, true,
                         ))
                         .await;
                         walked = Some(facts);
                         results
                     }
-                    false => Box::pin(CompiledGraph::hosted(step, &inputs, &nodes, &scoped)).await,
+                    false => {
+                        Box::pin(CompiledGraph::hosted(
+                            step, external, &inputs, &nodes, &scoped,
+                        ))
+                        .await
+                    }
                 };
                 let values = self.settle(results, &at);
                 if let Some(walked) = walked {
@@ -336,29 +324,6 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn emitted(&mut self, op: &RowsOp, values: Vec<Variable>, positions: Option<&Rc<[usize]>>) {
-        if !op.keys.is_empty() {
-            for (path, slot, present) in &op.keys {
-                let mut bits = vec![0u64; values.len().div_ceil(64)];
-                let picked: Vec<Variable> = values
-                    .iter()
-                    .enumerate()
-                    .map(|(row, value)| match value.dot(path) {
-                        Some(found) => {
-                            Bits::set(&mut bits, row, true);
-                            found
-                        }
-                        None => Variable::Null,
-                    })
-                    .collect();
-                let leaf = self.store.place(Leaf::Any(picked.into()), positions);
-                self.store.slots[*slot as usize] = Some(leaf);
-                if *present != M::All {
-                    let bits = self.store.spread(&bits.into(), positions);
-                    self.store.produce(*present, bits);
-                }
-            }
-            return;
-        }
         let leaf = self.store.place(Leaf::Any(values.into()), positions);
         self.store.slots[op.out as usize] = Some(leaf);
     }

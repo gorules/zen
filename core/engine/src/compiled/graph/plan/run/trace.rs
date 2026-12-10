@@ -1,7 +1,7 @@
 use super::store::{Columned, Shaped, Store};
 use super::Run;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::{Op, Program, SegPlan};
+use crate::compiled::graph::plan::{LaneOp, Op, Program, SegPlan};
 use crate::compiled::graph::schedule::End;
 use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::{Bits, Leaf};
@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use zen_expression::Variable;
+use zen_types::path::DotPath;
 
 fn hosted_partial(
     trace: &mut Option<Box<PlanTrace<'_>>>,
@@ -169,6 +170,35 @@ impl<'a> Run<'_, 'a> {
 
     pub(super) fn probe(&self) -> Option<Rc<Probe>> {
         self.trace.as_ref()?.probe.clone()
+    }
+
+    pub(super) fn entries_ran(&self, op: &LaneOp, leaves: Vec<Leaf<'a>>) {
+        let Some(probe) = self.probe() else {
+            return;
+        };
+        let Some(Kind::Node {
+            body: Body::Expression { entries, .. },
+            ..
+        }) = self.graph.step_at(op.node).map(|step| &step.kind)
+        else {
+            return;
+        };
+        let kept: &[(Arc<str>, Arc<str>)] = match &op.own {
+            Some(own) => &own.entries,
+            None => entries,
+        };
+        if kept.len() != leaves.len() {
+            return;
+        }
+        let mut kept = kept.iter().zip(leaves).peekable();
+        let aligned = entries
+            .iter()
+            .map(|entry| match kept.peek() {
+                Some((found, _)) if *found == entry => kept.next().map(|(_, leaf)| leaf),
+                _ => None,
+            })
+            .collect();
+        probe.record_entries(aligned);
     }
 
     pub(super) fn hosted_rows(
@@ -643,7 +673,32 @@ impl<'a> Run<'_, 'a> {
                 }
                 None => "evaluated outside the batch kernels",
             },
-            (false, Body::Expression { keys, .. }) if CompiledGraph::keyed_results(step) => {
+            (false, Body::Expression { entries, .. }) => {
+                let named = CompiledGraph::named_results(step);
+                let keys: Arc<[Arc<str>]> = match &named {
+                    Some(named) => named.clone(),
+                    None => entries.iter().map(|(key, _)| key.clone()).collect(),
+                };
+                let captured = match (&named, kernel) {
+                    (Some(_), _) => None,
+                    (None, Some(kernel)) => match kernel.entry_facts(count) {
+                        Ok(captured) if captured.len() == keys.len() => Some(captured),
+                        Ok(_) => return Err("expression results not captured"),
+                        Err(reason) => return Err(reason),
+                    },
+                    (None, None) => return Err("evaluated outside the batch kernels"),
+                };
+                if let Some(captured) = &captured {
+                    let hidden = captured.iter().enumerate().any(|(at, leaf)| {
+                        leaf.is_none()
+                            && keys[at + 1..].iter().any(|later| {
+                                DotPath::overlaps(&keys[at], later) || *later == keys[at]
+                            })
+                    });
+                    if hidden {
+                        return Err("expression result hidden by a later key");
+                    }
+                }
                 let prefix = match &step.kind {
                     Kind::Node { transform, .. } => transform.output_path.clone(),
                     _ => None,
@@ -714,9 +769,28 @@ impl<'a> Run<'_, 'a> {
                         }
                     }
                 };
-                return Ok(Facts::Results((keys.clone(), leaves)));
+                let leaves = match captured {
+                    None => leaves,
+                    Some(captured) => {
+                        let count = rows.len();
+                        Cols::Owned(
+                            captured
+                                .into_iter()
+                                .enumerate()
+                                .map(|(at, leaf)| match leaf {
+                                    Some(leaf) => leaf,
+                                    None => Leaf::Any(
+                                        (0..count)
+                                            .map(|position| leaves.get(at, position))
+                                            .collect(),
+                                    ),
+                                })
+                                .collect(),
+                        )
+                    }
+                };
+                return Ok(Facts::Results((keys, leaves)));
             }
-            (false, Body::Expression { .. }) => "expression without one result per key",
             (false, Body::Table(table)) => {
                 let slot = event.node.index() as Slot;
                 let (first, derived) = (table.first_hit(), CompiledGraph::derived_refs(step));

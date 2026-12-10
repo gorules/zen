@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Column, Dictionary, Scaled, Values};
 use zen_expression::Variable;
+use zen_types::path::DotPath;
 use zen_types::variable::Shape;
 
 pub(crate) struct Normalizer;
@@ -76,10 +77,8 @@ impl Shelved {
     }
 
     pub(crate) fn columns(&self) -> zen_expression::lane::Columns<'_> {
-        let mut columns = zen_expression::lane::Columns {
-            rows: self.rows,
-            columns: Vec::with_capacity(self.fields.len()),
-        };
+        let mut columns =
+            zen_expression::lane::Columns::with_capacity(self.rows, self.fields.len());
         for (path, leaf) in &self.fields {
             columns = columns.column(path, leaf.column());
         }
@@ -368,7 +367,7 @@ impl Shredder {
                 if (map.is_empty() && !root)
                     || map
                         .iter()
-                        .any(|(key, _)| key.is_empty() || key.contains('.'))
+                        .any(|(key, _)| !DotPath::plain(key))
                 {
                     out(path, value.clone());
                     return;
@@ -403,7 +402,7 @@ impl Shredder {
                 if (map.is_empty() && node != 0)
                     || map
                         .iter()
-                        .any(|(key, _)| key.is_empty() || key.contains('.'))
+                        .any(|(key, _)| !DotPath::plain(key))
                     || (!self.whole.is_empty() && self.whole.contains(&self.nodes[node].path))
                 {
                     self.put(node, row, value.clone());
@@ -1062,6 +1061,7 @@ impl FieldBuilder {
 
 struct ListBuilder {
     nulls: bool,
+    escape: bool,
     primitive: bool,
     rows: usize,
     offsets: Vec<i32>,
@@ -1082,6 +1082,7 @@ impl ListBuilder {
         offsets.push(0);
         Self {
             voids: voids.then(Vec::new),
+            escape: voids,
             nulls,
             primitive: false,
             rows,
@@ -1096,25 +1097,26 @@ impl ListBuilder {
     }
 
     fn field(&mut self, hint: usize, key: &str) -> Option<usize> {
-        if self
-            .fields
-            .get(hint)
-            .is_some_and(|field| field.name.as_ref() == key)
-        {
+        let raw = |field: &FieldBuilder| *field.name == *key && !field.name.starts_with('\\');
+        if self.fields.get(hint).is_some_and(raw) {
             return Some(hint);
         }
-        if let Some(at) = self
-            .fields
-            .iter()
-            .position(|field| field.name.as_ref() == key)
-        {
+        if let Some(at) = self.fields.iter().position(raw) {
             return Some(at);
         }
-        if key.is_empty() || key.contains('.') {
-            return None;
-        }
+        let name = match DotPath::plain(key) {
+            true => Arc::from(key),
+            false if self.escape => {
+                let name = DotPath::escape(key);
+                if let Some(at) = self.fields.iter().position(|f| *f.name == *name) {
+                    return Some(at);
+                }
+                Arc::from(name.as_ref())
+            }
+            false => return None,
+        };
         self.fields
-            .push(FieldBuilder::new(Arc::from(key), self.children, true));
+            .push(FieldBuilder::new(name, self.children, true));
         Some(self.fields.len() - 1)
     }
 
@@ -1405,7 +1407,7 @@ impl Shred {
             let (shape, values) = map.slots()?;
             for (key, value) in shape.keys().iter().zip(values) {
                 let key: &str = key;
-                if key.is_empty() || key.contains('.') {
+                if !DotPath::plain(key) {
                     return None;
                 }
                 let field = match names.iter().position(|name| name.as_ref() == key) {

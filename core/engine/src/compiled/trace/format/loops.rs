@@ -881,6 +881,37 @@ pub fn deep_or_flat(nodes: Vec<EncRec>, d: &Shapes) -> R<(Vec<Val>, Vec<Val>)> {
     }
 }
 
+pub fn enc_records(d: &mut Shapes, nodes: &[Val]) -> R<Vec<EncRec>> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for r in nodes {
+        let Val::Obj(o) = r else {
+            return Err(bad("a node record must be an object"));
+        };
+        let runs = match (o.get("sub"), o.get("loop")) {
+            (Some(t), _) => Some((NestKind::Sub, vec![t.clone()])),
+            (None, Some(l)) => Some((NestKind::Loop, loop_in(l, &[])?)),
+            (None, None) => None,
+        };
+        match runs.filter(|(_, runs)| !runs.is_empty()) {
+            Some((kind, runs)) => {
+                let subs = runs
+                    .iter()
+                    .map(|t| Ok(EncTrace::Nodes(enc_records(d, records(t))?)))
+                    .collect::<R<Vec<_>>>()?;
+                out.push(EncRec {
+                    obj: without(o, kind.field()),
+                    nest: Some(nest(d, kind, subs)?),
+                });
+            }
+            None => out.push(EncRec {
+                obj: (**o).clone(),
+                nest: None,
+            }),
+        }
+    }
+    Ok(out)
+}
+
 pub fn loop_in(x: &Val, paths: &[Val]) -> R<Vec<Val>> {
     match x {
         Val::Arr(a) => Ok(a.to_vec()),

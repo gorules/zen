@@ -7,15 +7,14 @@ pub(crate) mod record;
 mod v1;
 
 pub(crate) use format::{core, transcode, value};
-pub(crate) use v1::{native, policy_ser, rows};
+pub(crate) use v1::{native, rows};
 
 pub(crate) use api::Evaluation;
 use api::{
-    bad, malformed, ConvertArgs, ConvertOutput, Input, LegacyTrace, Need, NodeError, RestoreArgs,
-    Status, TraceError, R,
+    bad, malformed, ConvertArgs, ConvertOutput, Input, LegacyTrace, Need, NodeError, Status,
+    TraceError, R,
 };
 pub(crate) use format::graph::plain_path;
-use policy_ser::PolicyDocument;
 use transcode::JsonText;
 
 use crate::decision_graph::graph::{DecisionGraphResponse, EvaluationTrace};
@@ -61,8 +60,7 @@ impl From<bool> for TraceFormat {
 
 #[derive(Debug)]
 struct Document {
-    json: OnceLock<String>,
-    policy: Option<PolicyDocument>,
+    json: String,
     verbatim: Option<Arc<str>>,
 }
 
@@ -74,21 +72,7 @@ pub struct TraceDocument {
 impl TraceDocument {
     pub(crate) fn new(json: String, verbatim: Option<Arc<str>>) -> Self {
         Self {
-            inner: Arc::new(Document {
-                json: OnceLock::from(json),
-                policy: None,
-                verbatim,
-            }),
-        }
-    }
-
-    pub(crate) fn policy(policy: PolicyDocument) -> Self {
-        Self {
-            inner: Arc::new(Document {
-                json: OnceLock::new(),
-                policy: Some(policy),
-                verbatim: None,
-            }),
+            inner: Arc::new(Document { json, verbatim }),
         }
     }
 
@@ -105,10 +89,7 @@ impl TraceDocument {
     }
 
     pub fn json(&self) -> &str {
-        self.inner.json.get_or_init(|| match &self.inner.policy {
-            Some(policy) => policy.json(),
-            None => "null".to_string(),
-        })
+        &self.inner.json
     }
 
     pub fn raw(&self) -> Option<&RawValue> {
@@ -146,14 +127,9 @@ impl Serialize for Unchecked<'_> {
 
 impl Serialize for TraceDocument {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match (
-            json_serializer::<S>(),
-            self.inner.json.get(),
-            &self.inner.policy,
-        ) {
-            (true, None, Some(policy)) => policy.serialize(serializer),
-            (true, _, _) => Unchecked(self.json()).serialize(serializer),
-            (false, _, _) => JsonText(self.json()).serialize(serializer),
+        match json_serializer::<S>() {
+            true => Unchecked(self.json()).serialize(serializer),
+            false => JsonText(self.json()).serialize(serializer),
         }
     }
 }
@@ -219,142 +195,11 @@ pub(crate) fn graph_v1_at(
     }
 }
 
-pub(crate) fn restore(
-    doc: &TraceDocument,
-    request: &Variable,
-    documents: Option<&str>,
-) -> Option<Variable> {
-    api::restore(RestoreArgs {
-        trace: Input::Json(doc.json()),
-        request: Input::Variable(request),
-        documents: documents.map(Input::Json),
-    })
-    .ok()
-}
-
 pub(crate) fn policy_variable(trace: &Trace) -> Variable {
     Variable::from(serde_json::to_value(trace).unwrap_or_default())
 }
 
-fn plain(trace: &Trace) -> bool {
-    trace
-        .executions
-        .iter()
-        .all(|e| e.writes.is_empty() && e.reads.is_empty() && e.operand_values.is_empty())
-}
-
-fn policy_level(trace: Trace) -> collect::PolicyLevel {
-    use crate::workspace::types::BlockTrace;
-    use collect::{PolicyExecution, PolicyFact, PolicyLevel};
-    let sorted = |map: HashMap<Arc<str>, Variable>| {
-        let mut entries: Vec<(Arc<str>, Variable)> = map.into_iter().collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        entries
-    };
-    let executions = trace
-        .executions
-        .into_iter()
-        .map(|e| PolicyExecution {
-            block: e.block_id,
-            policy: e.policy_path,
-            member: e.instance_path,
-            fact: match e.trace {
-                BlockTrace::Expression { property, value } => {
-                    PolicyFact::Expression { property, value }
-                }
-                BlockTrace::Match {
-                    matched_arm,
-                    value,
-                    arms,
-                } => PolicyFact::Match {
-                    arms: arms.into_iter().map(|a| (a.id, a.result)).collect(),
-                    matched: matched_arm,
-                    value,
-                },
-                BlockTrace::Assertion { result, conditions } => PolicyFact::Assertion {
-                    conditions: conditions.into_iter().map(|c| (c.id, c.result)).collect(),
-                    result,
-                },
-                BlockTrace::DecisionTable {
-                    matched_rows,
-                    matched_ids,
-                    evaluations,
-                    extras,
-                } => PolicyFact::Table {
-                    ids: matched_ids,
-                    rows: matched_rows,
-                    evaluations: evaluations.into_iter().map(sorted).collect(),
-                    input_pass: extras.map(|x| x.input_pass),
-                },
-            },
-            operands: Vec::new(),
-            writes: Vec::new(),
-            reads: Vec::new(),
-        })
-        .collect();
-    PolicyLevel {
-        engine_version: Some(trace.engine_version),
-        executions,
-        properties: Some(sorted(trace.properties)),
-    }
-}
-
-fn policy_native(
-    trace: Trace,
-    request: &Variable,
-    evaluation: Option<&Evaluation>,
-) -> Result<TraceDocument, Trace> {
-    if !plain(&trace) {
-        return Err(trace);
-    }
-    let members = trace.executions.iter().any(|e| e.instance_path.is_some());
-    if members && !PolicyDocument::accepts(request) {
-        return Err(trace);
-    }
-    let legacy = verify().then(|| policy_variable(&trace));
-    let fallback = (legacy.is_some() || members).then(|| trace.clone());
-    let document = match PolicyDocument::new(policy_level(trace), request) {
-        Ok(document) => TraceDocument::policy(document.with_evaluation(evaluation.cloned())),
-        Err(miss) => {
-            if std::env::var("ZEN_TRACE_NATIVE_DEBUG").is_ok_and(|v| v != "0") {
-                eprintln!("native policy trace fell back: {miss}");
-            }
-            return match fallback {
-                Some(trace) => Err(trace),
-                None => Ok(TraceDocument::failed(miss.to_string())),
-            };
-        }
-    };
-    if let (Some(legacy), Some(fallback)) = (legacy, fallback) {
-        let back = api::restore(RestoreArgs {
-            trace: Input::Json(document.json()),
-            request: Input::Variable(request),
-            documents: None,
-        })
-        .ok();
-        let same = back.is_some_and(|back| {
-            serde_json::to_value(&back).ok() == serde_json::to_value(&legacy).ok()
-        });
-        if !same {
-            return Err(fallback);
-        }
-    }
-    Ok(document)
-}
-
-#[doc(hidden)]
-pub fn policy_pair(
-    trace: &Trace,
-    request: &Variable,
-    documents: &str,
-) -> (Option<TraceDocument>, TraceDocument) {
-    (
-        policy_native(trace.clone(), request, None).ok(),
-        policy_converted(trace, request, documents, None),
-    )
-}
-
-fn policy_converted(
+pub(crate) fn policy_v1(
     trace: &Trace,
     request: &Variable,
     documents: &str,
@@ -378,30 +223,11 @@ fn policy_converted(
 
 pub(crate) type GraphResult = Result<DecisionGraphResponse, Box<EvaluationError>>;
 
-#[doc(hidden)]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Counters {
-    pub misses: usize,
-    pub columnar: usize,
-    pub rowwise: usize,
-    pub planned: usize,
-    pub batched: usize,
-    pub runs: usize,
-    pub reevaluated: std::collections::BTreeMap<&'static str, usize>,
-}
-
-impl Counters {
-    pub fn add(&mut self, other: &Counters) {
-        self.misses += other.misses;
-        self.columnar += other.columnar;
-        self.rowwise += other.rowwise;
-        self.planned += other.planned;
-        self.batched += other.batched;
-        self.runs += other.runs;
-        for (reason, rows) in &other.reevaluated {
-            *self.reevaluated.entry(reason).or_default() += rows;
-        }
-    }
+#[derive(Default)]
+struct Counters {
+    planned: usize,
+    batched: usize,
+    runs: usize,
 }
 
 thread_local! {
@@ -410,11 +236,6 @@ thread_local! {
 
 fn count(update: impl FnOnce(&mut Counters)) {
     COUNTERS.with_borrow_mut(update);
-}
-
-#[doc(hidden)]
-pub fn counters() -> Counters {
-    COUNTERS.with_borrow(Clone::clone)
 }
 
 pub(crate) fn count_run() {
@@ -436,50 +257,6 @@ pub(crate) fn count_columnar(planned: bool, rows: usize) {
 #[doc(hidden)]
 pub fn columnar_traced() -> (usize, usize) {
     COUNTERS.with_borrow(|c| (c.planned, c.batched))
-}
-
-#[doc(hidden)]
-pub fn batch_writes() -> (usize, usize) {
-    COUNTERS.with_borrow(|c| (c.columnar, c.rowwise))
-}
-
-#[doc(hidden)]
-pub fn reevaluations() -> Vec<(&'static str, usize)> {
-    COUNTERS.with_borrow(|c| c.reevaluated.iter().map(|(k, v)| (*k, *v)).collect())
-}
-
-#[doc(hidden)]
-pub fn native_misses() -> usize {
-    COUNTERS.with_borrow(|c| c.misses)
-}
-
-pub(crate) fn written_at(
-    level: &collect::Level,
-    request: &Variable,
-    error: Option<(&str, &str)>,
-    evaluation: Option<&Evaluation>,
-) -> TraceDocument {
-    let args = v1::write::WriteArgs {
-        level,
-        request,
-        error: error.map(|(node, message)| NodeError {
-            node,
-            message: Some(message),
-        }),
-        engine_version: Some(crate::ENGINE_VERSION),
-        verify: verify(),
-        evaluation,
-    };
-    match v1::write::write(args) {
-        Ok(output) => TraceDocument::from_output(output),
-        Err(miss) => {
-            count(|c| c.misses += 1);
-            if std::env::var("ZEN_TRACE_NATIVE_DEBUG").is_ok_and(|v| v != "0") {
-                eprintln!("native trace fell back: {miss}");
-            }
-            graph_v1_at(&level.legacy(), request, error, evaluation)
-        }
-    }
 }
 
 pub(crate) fn failure(
@@ -506,7 +283,7 @@ pub(crate) fn pair(
     let level = batch.level(0)?;
     let error = failed.as_ref().map(|(n, m)| (&**n, m.as_str()));
     Some((
-        written_at(&level, request, error, evaluation),
+        batch.document(0)?,
         graph_v1_at(&level.legacy(), request, error, evaluation),
     ))
 }
@@ -576,53 +353,23 @@ impl<'a> TraceBatch<'a> {
         Some(crate::compiled::pinning::row_evaluation(&self.context, row))
     }
 
-    fn columnar(&self, row: usize, out: &mut String) -> bool {
-        let (true, Some(None)) = (self.requests.has(row), self.failures.get(row)) else {
+    fn write(&self, row: usize, out: &mut String) -> bool {
+        let Some(failure) = self.failures.get(row).filter(|_| self.requests.has(row)) else {
             return false;
         };
-        let traces = &self.traces;
-        let mark = out.len();
         let make = || self.requests.get(row).unwrap_or(Variable::Null);
         let asked = batch::Asked::new(&make);
-        let written = traces.write_row(
+        self.traces.write_row(
             row,
             &asked,
             self.owned.get(row),
             Some(crate::ENGINE_VERSION),
             self.evaluation(row).as_ref(),
+            failure
+                .as_ref()
+                .map(|(node, message)| (&**node, message.as_str())),
             out,
         );
-        if let Err(reason) = written {
-            if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {
-                eprintln!("columnar fallback: {reason}");
-            }
-            out.truncate(mark);
-            count(|c| c.rowwise += 1);
-            return false;
-        }
-        if verify() {
-            let request = asked.get();
-            let fresh = TraceDocument::new(out[mark..].to_string(), None);
-            let legacy = traces.level(row).legacy();
-            let back = restore(&fresh, request, None);
-            let want = graph_v1_at(&legacy, request, None, None);
-            let want = restore(&want, request, None);
-            let same = match (back, want) {
-                (Some(a), Some(b)) => {
-                    serde_json::to_value(&a).ok() == serde_json::to_value(&b).ok()
-                }
-                _ => false,
-            };
-            if !same {
-                if std::env::var("ZEN_TRACE_NATIVE_DEBUG").is_ok_and(|v| v != "0") {
-                    eprintln!("columnar trace row {row} differs: {}", &out[mark..]);
-                }
-                out.truncate(mark);
-                count(|c| c.rowwise += 1);
-                return false;
-            }
-        }
-        count(|c| c.columnar += 1);
         true
     }
 
@@ -662,23 +409,11 @@ impl<'a> TraceBatch<'a> {
 
     pub fn document(&self, row: usize) -> Option<TraceDocument> {
         let mut out = String::with_capacity(self.hint.get());
-        if self.columnar(row, &mut out) {
-            self.hint.set(out.len() + out.len() / 8);
-            return Some(TraceDocument::new(out, None));
+        if !self.write(row, &mut out) {
+            return None;
         }
-        self.written(row)
-    }
-
-    fn written(&self, row: usize) -> Option<TraceDocument> {
-        let request = &self.requests.get(row)?;
-        let failure = self.failures.get(row)?;
-        let error = failure.as_ref().map(|(n, m)| (&**n, m.as_str()));
-        Some(written_at(
-            &self.level(row)?,
-            request,
-            error,
-            self.evaluation(row).as_ref(),
-        ))
+        self.hint.set(out.len() + out.len() / 8);
+        Some(TraceDocument::new(out, None))
     }
 
     pub fn trace(&self, row: usize) -> Option<EvaluationTrace> {
@@ -707,11 +442,8 @@ impl<'a> TraceBatch<'a> {
                     Some(text) => out.push_str(&text),
                     None => out.push_str("null"),
                 }
-            } else if !self.columnar(row, out) {
-                match self.written(row) {
-                    Some(doc) => out.push_str(doc.json()),
-                    None => out.push_str("null"),
-                }
+            } else if !self.write(row, out) {
+                out.push_str("null");
             }
             if row == 0 {
                 let first = out.len() - start;

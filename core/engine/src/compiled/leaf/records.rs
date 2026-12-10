@@ -3,6 +3,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 use zen_expression::lane::{Column, Dictionary, Values};
 use zen_expression::Variable;
+use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
@@ -25,6 +26,7 @@ pub(crate) struct Records<'a> {
     lanes: OnceCell<Lanes>,
     maker: OnceCell<Option<Maker>>,
     labels: OnceCell<Option<Vec<Box<str>>>>,
+    names: OnceCell<Vec<Box<str>>>,
 }
 
 #[derive(Debug)]
@@ -114,7 +116,7 @@ impl<'a> Records<'a> {
             .iter()
             .map(|(key, leaf, present)| {
                 let key = key.as_str();
-                if key.starts_with('$') || key.contains('.') {
+                if key.starts_with('$') || !DotPath::plain(key) {
                     return None;
                 }
                 let (column, kind) = leaf.plain()?;
@@ -133,7 +135,7 @@ impl<'a> Records<'a> {
                 self.fields
                     .iter()
                     .map(|(key, _, _)| {
-                        (!key.as_str().contains('.')).then(|| {
+                        DotPath::plain(key.as_str()).then(|| {
                             let mut text = serde_json::to_string(key.as_str()).unwrap_or_default();
                             text.push(':');
                             text.into_boxed_str()
@@ -161,7 +163,17 @@ impl<'a> Records<'a> {
             lanes: OnceCell::new(),
             maker: OnceCell::new(),
             labels: OnceCell::new(),
+            names: OnceCell::new(),
         }
+    }
+
+    pub fn names(&self) -> &[Box<str>] {
+        self.names.get_or_init(|| {
+            self.fields
+                .iter()
+                .map(|(key, _, _)| DotPath::unescape(key.as_str()).into())
+                .collect()
+        })
     }
 
     fn maker(&self) -> Option<&Maker> {
@@ -172,7 +184,7 @@ impl<'a> Records<'a> {
                     || self
                         .fields
                         .iter()
-                        .any(|(key, _, _)| key.as_str().contains('.'))
+                        .any(|(key, _, _)| !DotPath::plain(key.as_str()))
                 {
                     return None;
                 }
@@ -366,11 +378,11 @@ impl<'a> Records<'a> {
     }
 
     pub fn object(fields: &[Field<'a>], item: usize) -> Variable {
-        if fields.iter().any(|(key, _, _)| key.as_str().contains('.')) {
+        if fields.iter().any(|(key, _, _)| !DotPath::plain(key.as_str())) {
             let object = Variable::empty_object();
             for (key, leaf, present) in fields {
                 if Bits::get(present, item) {
-                    object.dot_insert(key.as_str(), leaf.get(item));
+                    object.escaped_insert(key.as_str(), leaf.get(item));
                 }
             }
             return object;

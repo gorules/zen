@@ -5,6 +5,7 @@ use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use zen_expression::lane::SourceInfo;
 use zen_expression::Variable;
 
 pub(crate) type Results = (Arc<[Arc<str>]>, Vec<Leaf<'static>>);
@@ -21,6 +22,7 @@ pub(crate) struct KernelFacts {
     first: Option<Vec<Option<u32>>>,
     hits: Option<RuleHits>,
     results: Option<Results>,
+    entries: Option<Vec<Option<Leaf<'static>>>>,
     rows: Option<Vec<Fact>>,
     fields: Option<Vec<FieldColumn>>,
     spans: Option<Vec<(usize, u32, u32)>>,
@@ -81,6 +83,21 @@ impl Probe {
         facts.results = owned.map(|leaves| (keys.clone(), leaves));
     }
 
+    pub(crate) fn record_entries(&self, leaves: Vec<Option<Leaf<'_>>>) {
+        let owned: Option<Vec<Option<Leaf<'static>>>> = leaves
+            .into_iter()
+            .map(|leaf| match leaf {
+                None => Some(None),
+                Some(Leaf::Typed(array)) => Some(Some(Leaf::Typed(array))),
+                Some(Leaf::Any(values)) => Some(Some(Leaf::Any(values))),
+                Some(_) => None,
+            })
+            .collect();
+        let mut facts = self.facts.borrow_mut();
+        facts.calls += 1;
+        facts.entries = owned;
+    }
+
     pub(crate) fn record_row_results(&self, keys: &Arc<[Arc<str>]>, rows: Vec<Vec<Variable>>) {
         let facts_of = rows
             .into_iter()
@@ -122,7 +139,25 @@ impl KernelFacts {
                 leaves
                     .iter()
                     .all(|leaf| at.iter().all(|&i| i < leaf.len()))
-                    .then(|| (keys, leaves.iter().map(|leaf| leaf.pick(&positions)).collect()))
+                    .then(|| {
+                        (
+                            keys,
+                            leaves.iter().map(|leaf| leaf.pick(&positions)).collect(),
+                        )
+                    })
+            }),
+            entries: self.entries.and_then(|entries| {
+                let positions: Rc<[usize]> = at.into();
+                entries
+                    .into_iter()
+                    .map(|leaf| match leaf {
+                        None => Some(None),
+                        Some(leaf) => at
+                            .iter()
+                            .all(|&i| i < leaf.len())
+                            .then(|| Some(leaf.pick(&positions))),
+                    })
+                    .collect()
             }),
             rows: self.rows.and_then(|rows| pick(&rows, at)),
             fields: self.fields.and_then(|fields| {
@@ -256,8 +291,10 @@ impl KernelFacts {
                     if head.name != tail.name {
                         return Err(());
                     }
-                    let values = Self::concat(Some(head.values), head_len, Some(tail.values), tail_len)?;
-                    let failed = Self::concat(Some(head.failed), head_len, Some(tail.failed), tail_len)?;
+                    let values =
+                        Self::concat(Some(head.values), head_len, Some(tail.values), tail_len)?;
+                    let failed =
+                        Self::concat(Some(head.failed), head_len, Some(tail.failed), tail_len)?;
                     Ok(FieldColumn {
                         name: head.name,
                         values: values.unwrap_or_default(),
@@ -365,12 +402,26 @@ impl KernelFacts {
                     .ok_or("loop")?;
                 Facts::Results((keys, Cols::Owned(leaves)))
             }
-            LoopBody::FirstDerived => {
-                Facts::First(self.first.filter(|first| first.len() >= end).ok_or("loop")?)
-            }
+            LoopBody::FirstDerived => Facts::First(
+                self.first
+                    .filter(|first| first.len() >= end)
+                    .ok_or("loop")?,
+            ),
             LoopBody::Table { .. } | LoopBody::Other => return Err("loop"),
         };
         Ok(Facts::Loop(spans, Box::new(inner)))
+    }
+
+    pub(crate) fn entry_facts(
+        self,
+        count: usize,
+    ) -> Result<Vec<Option<Leaf<'static>>>, &'static str> {
+        if self.calls != 1 {
+            return Err("evaluated outside the batch kernels");
+        }
+        self.entries
+            .filter(|entries| entries.iter().flatten().all(|leaf| leaf.len() >= count))
+            .ok_or("expression results not captured")
     }
 
     pub(crate) fn table_facts<'x>(
@@ -414,7 +465,7 @@ impl KernelFacts {
                 && seen.iter().all(|rule| {
                     template
                         .refs_with(slot, *rule, |name| {
-                            fields.iter().find(|f| &*f.name == name).map(|_| None)
+                            Self::captured(&fields, name).map(|_| None)
                         })
                         .is_some()
                 });
@@ -438,7 +489,7 @@ impl KernelFacts {
             && seen.iter().all(|rule| {
                 template
                     .refs_with(slot, *rule, |name| {
-                        fields.iter().find(|f| &*f.name == name).map(|_| None)
+                        Self::captured(&fields, name).map(|_| None)
                     })
                     .is_some()
             });
@@ -446,6 +497,14 @@ impl KernelFacts {
             return Err("table field references");
         }
         Ok(Facts::Collected(hits, fields.into()))
+    }
+
+    fn captured<'f>(fields: &'f [FieldColumn], name: &str) -> Option<Option<&'f FieldColumn>> {
+        match fields.iter().find(|field| &*field.name == name) {
+            Some(field) => Some(Some(field)),
+            None if !SourceInfo::parses(name, false) => Some(None),
+            None => None,
+        }
     }
 
     pub(crate) fn captured_hit(
@@ -456,7 +515,9 @@ impl KernelFacts {
         position: usize,
     ) -> Option<Hit> {
         let refs = template.refs_with(slot, rule, |name| {
-            let field = fields.iter().find(|f| &*f.name == name)?;
+            let Some(field) = Self::captured(fields, name)? else {
+                return Some(None);
+            };
             Some(match field.failed.get(position).copied().unwrap_or(true) {
                 true => None,
                 false => Some(field.values.get(position)?.clone()),

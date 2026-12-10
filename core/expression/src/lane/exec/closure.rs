@@ -3,7 +3,6 @@ use super::frame::{Fallbacks, Fault};
 use super::frame::{Frame, Scratch};
 use super::Executor;
 use crate::functions::{ClosureFunction, InternalFunction};
-use crate::lane::builtins::Out;
 use crate::lane::columns::{Column, Values};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -715,7 +714,7 @@ impl Executor {
                                 ClosureFunction::Map => Ok(value),
                                 _ => Ops::flatten(value),
                             };
-                            f.put(d, lane, r);
+                            f.settle(d, lane, r);
                         }
                     }
                 }
@@ -1041,10 +1040,7 @@ impl Executor {
                 let values = (a..b)
                     .filter(|i| input.kept(*i) == Some(true))
                     .map(|i| input.number(i));
-                match Self::reduce(function, values) {
-                    Some(Out::Num(n)) => Scaled::parts(&n),
-                    _ => None,
-                }
+                Self::reduce(function, values).and_then(|n| Scaled::parts(&n))
             }),
         };
         let d = op.dst as usize;
@@ -1163,10 +1159,7 @@ impl Executor {
                     })
                 })
             }
-            function => match Self::reduce(function, values) {
-                Some(Out::Num(n)) => Scaled::parts(&n),
-                _ => None,
-            },
+            function => Self::reduce(function, values).and_then(|n| Scaled::parts(&n)),
         }
     }
 

@@ -24,8 +24,7 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let local = positions.map_or(self.store.rows, |p| p.len());
-        let context = match positions.filter(|_| table.programs().iter().any(|p| p.program().draws))
-        {
+        let context = match positions.filter(|_| table.draws) {
             Some(positions) => self.host.extensions.context.rows(positions),
             None => self.host.extensions.context.clone(),
         };
@@ -66,8 +65,7 @@ impl<'a> Run<'_, 'a> {
             }
             None => local,
         };
-        let mut columns = Columns::new(evaluated);
-        columns.columns.reserve_exact(op.reads.len());
+        let mut columns = Columns::with_capacity(evaluated, op.reads.len());
         let mut names: Vec<(Arc<str>, Bind)> = Vec::with_capacity(op.reads.len());
         let held: Vec<Option<Rc<Records<'a>>>> = match Records::LANE_VIEW {
             true => leaves
@@ -101,7 +99,7 @@ impl<'a> Run<'_, 'a> {
         for ((key, _), view) in op.reads.iter().zip(&views) {
             match view {
                 Some(view) => {
-                    names.push((key.clone(), Bind::Column(columns.columns.len())));
+                    names.push((key.clone(), Bind::Column(columns.len())));
                     columns = columns.column(key.as_ref(), *view);
                 }
                 None => names.push((key.clone(), Bind::Absent)),

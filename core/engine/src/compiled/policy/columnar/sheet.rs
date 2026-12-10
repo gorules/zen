@@ -5,7 +5,7 @@ use crate::compiled::policy::validator::{DateTexts, InputSchema};
 use crate::compiled::shred::{Normalizer, Shredder};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Columns, Dictionary, Values};
+use zen_expression::lane::{Column, Columns, Dictionary, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 
@@ -19,11 +19,9 @@ pub(super) struct Entry<'a> {
 
 impl Entry<'_> {
     pub(super) fn holds(&self, row: usize) -> bool {
-        self.input
-            || self
-                .present
-                .as_ref()
-                .is_none_or(|present| Bits::get(present, row))
+        self.present
+            .as_ref()
+            .is_none_or(|present| Bits::get(present, row))
     }
 }
 
@@ -39,6 +37,7 @@ pub(super) enum Slot {
     Composed(usize),
     Listed(usize),
     Under(usize),
+    Evaluated(usize),
 }
 
 pub(super) struct Units {
@@ -91,8 +90,8 @@ impl<'a> Sheet<'a> {
     ) -> Option<Self> {
         let rows = columns.rows;
         let spare = writes.min(Self::SPARE) + 2;
-        let mut entries = Vec::with_capacity(columns.columns.len() + spare);
-        for (at, (path, column)) in columns.columns.iter().enumerate() {
+        let mut entries = Vec::with_capacity(columns.len() + spare);
+        for (at, (path, column)) in columns.iter().enumerate() {
             if path.is_empty() || path.contains('[') {
                 return None;
             }
@@ -208,11 +207,14 @@ impl<'a> Sheet<'a> {
         else {
             return Bind::Absent;
         };
-        let covered = entry.input
-            || entry
-                .present
-                .as_ref()
-                .is_none_or(|present| positions.iter().all(|&row| Bits::get(present, row)));
+        let covered = entry
+            .present
+            .as_ref()
+            .is_none_or(|present| positions.iter().all(|&row| Bits::get(present, row)))
+            || (entry.input
+                && !self.entries.iter().enumerate().any(|(other, e)| {
+                    other != index && !e.dead && Self::related(&e.path, key).is_some()
+                }));
         match (
             Self::related(&entry.path, key),
             covered,
@@ -246,12 +248,8 @@ impl<'a> Sheet<'a> {
                 true => "",
                 false => DotPath::tail(key, &entry.path)?,
             };
-            if entry.input {
-                if !rest.is_empty() && !raw(&entry.path) {
-                    return None;
-                }
-                chain.push((index, Arc::from(rest)));
-                return Some(chain);
+            if entry.input && !rest.is_empty() && !raw(&entry.path) {
+                return None;
             }
             chain.push((index, Arc::from(rest)));
             open.retain(|&row| !entry.holds(row));
@@ -288,6 +286,95 @@ impl<'a> Sheet<'a> {
         }
     }
 
+    pub(super) fn unlisted(&mut self, path: &str) -> Vec<usize> {
+        let mut rows = Vec::new();
+        for entry in &mut self.entries {
+            if Self::related(&entry.path, path) != Some(std::cmp::Ordering::Greater) {
+                continue;
+            }
+            entry.dead = true;
+            rows.extend((0..self.rows).filter(|&row| {
+                Self::present(entry, row) || !matches!(entry.leaf.get(row), Variable::Null)
+            }));
+        }
+        rows
+    }
+
+    pub(super) fn gathered(&mut self, path: &Arc<str>) -> Option<(usize, Vec<u64>)> {
+        use std::cmp::Ordering;
+        let related: Vec<(usize, Ordering)> = self
+            .ordered()
+            .filter(|&index| !self.entries[index].dead)
+            .filter_map(|index| Some((index, Self::related(&self.entries[index].path, path)?)))
+            .collect();
+        if related.is_empty() {
+            return None;
+        }
+        let words = self.rows.div_ceil(64);
+        let (mut single, mut present) = (vec![0u64; words], vec![0u64; words]);
+        let mut values = Vec::with_capacity(self.rows);
+        for row in 0..self.rows {
+            let mut value: Option<Variable> = None;
+            for &(index, order) in &related {
+                let entry = &self.entries[index];
+                let cell = entry.leaf.get(row);
+                let keep = match entry.input {
+                    true => !matches!(cell, Variable::Null) || Self::present(entry, row),
+                    false => Self::present(entry, row),
+                };
+                if !keep {
+                    continue;
+                }
+                match order {
+                    Ordering::Less => {
+                        value = cell
+                            .dot(&path[entry.path.len() + 1..])
+                            .map(|found| found.depth_clone(usize::MAX));
+                    }
+                    Ordering::Equal => value = Some(cell.depth_clone(usize::MAX)),
+                    Ordering::Greater => {
+                        if !matches!(value, Some(Variable::Object(_))) {
+                            value = Some(Variable::empty_object());
+                        }
+                        if let Some(object) = &value {
+                            object.dot_insert(
+                                &entry.path[path.len() + 1..],
+                                cell.depth_clone(usize::MAX),
+                            );
+                        }
+                    }
+                }
+            }
+            if value.is_some() {
+                Bits::set(&mut present, row, true);
+            }
+            values.push(match value {
+                Some(object @ Variable::Object(_)) => {
+                    Bits::set(&mut single, row, true);
+                    Variable::from_array(vec![object])
+                }
+                other => other.unwrap_or(Variable::Null),
+            });
+        }
+        for &(index, order) in &related {
+            if order != Ordering::Less {
+                self.entries[index].dead = true;
+            }
+        }
+        let full = Bits::full(&present, 0, self.rows);
+        self.push(
+            Entry {
+                path: path.clone(),
+                leaf: Leaf::Any(values.into()),
+                present: (!full).then(|| present.into()),
+                input: true,
+                dead: false,
+            },
+            None,
+        );
+        Some((self.entries.len() - 1, single))
+    }
+
     pub(super) fn kill(&mut self, path: &str) {
         self.entries
             .iter_mut()
@@ -296,6 +383,76 @@ impl<'a> Sheet<'a> {
                     .is_some_and(|order| order != std::cmp::Ordering::Less)
             })
             .for_each(|entry| entry.dead = true);
+    }
+
+    pub(super) fn split(&mut self, columns: &Columns<'a>, path: &str) {
+        let found = columns.iter().enumerate().find(|(at, (name, _))| {
+            Self::related(name, path) == Some(std::cmp::Ordering::Less)
+                && self
+                    .entries
+                    .get(*at)
+                    .is_some_and(|entry| entry.input && !entry.dead && *entry.path == **name)
+        });
+        if let Some((at, (name, column))) = found {
+            self.spread(Some(at), Arc::from(*name), *column, None, path);
+        }
+    }
+
+    fn spread(
+        &mut self,
+        replaces: Option<usize>,
+        prefix: Arc<str>,
+        column: Column<'a>,
+        held: Option<&[u64]>,
+        path: &str,
+    ) {
+        let Values::Struct { fields, .. } = column.values else {
+            return;
+        };
+        let rows = self.rows;
+        let mut valid = Bits::present(column.validity, rows);
+        if let Some(held) = held {
+            Bits::and(&mut valid, held);
+        }
+        if let Some(at) = replaces {
+            self.entries[at].dead = true;
+        }
+        let shell: Rc<[Variable]> = (0..rows)
+            .map(|row| match Bits::get(&valid, row) {
+                true => Variable::empty_object(),
+                false => Variable::Null,
+            })
+            .collect();
+        self.push(
+            Entry {
+                path: prefix.clone(),
+                leaf: Leaf::Any(shell),
+                present: Some(valid.clone().into()),
+                input: true,
+                dead: false,
+            },
+            replaces,
+        );
+        for (name, child) in fields {
+            let at: Arc<str> = Arc::from(format!("{prefix}.{}", DotPath::escape(name)));
+            if DotPath::under(path, &at) && matches!(child.values, Values::Struct { .. }) {
+                self.spread(None, at, *child, Some(&valid), path);
+                continue;
+            }
+            let mut mask = Bits::present(child.validity, rows);
+            Bits::and(&mut mask, &valid);
+            let mask: Rc<[u64]> = mask.into();
+            self.push(
+                Entry {
+                    path: at,
+                    leaf: Leaf::masked(Normalizer::lean(*child, rows), &mask),
+                    present: Some(mask),
+                    input: true,
+                    dead: false,
+                },
+                None,
+            );
+        }
     }
 
     pub(super) fn linked(&mut self, path: Arc<str>, leaf: Leaf<'a>, present: Vec<u64>) {
@@ -401,6 +558,22 @@ impl<'a> Sheet<'a> {
     }
 
     fn records(&self, entity: &Entity<'a>) -> Leaf<'a> {
+        if entity.single.is_some() {
+            let mut present = vec![0u64; self.rows.div_ceil(64)];
+            let values: Rc<[Variable]> = (0..self.rows)
+                .map(|row| match entity.compose(row) {
+                    Some(value) => {
+                        Bits::set(&mut present, row, true);
+                        value
+                    }
+                    None => {
+                        Bits::set(&mut present, row, self.nulled(entity, row));
+                        Variable::Null
+                    }
+                })
+                .collect();
+            return Leaf::masked(Leaf::Any(values), &present.into());
+        }
         let records = entity.records(self.rows);
         if entity.frame.validity.is_none() {
             return records;

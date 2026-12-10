@@ -8,7 +8,7 @@ use crate::compiled::content::Content;
 use crate::compiled::core::segments::Children;
 use crate::compiled::graph::call::Call;
 use crate::compiled::graph::schedule::{End, Outcome, Segment};
-use crate::compiled::graph::{Body, CompiledGraph, Condition, Kind, Step, Transform};
+use crate::compiled::graph::{Body, CompiledGraph, Condition, External, Kind, Step, Transform};
 use crate::compiled::leaf::Literal;
 use crate::compiled::pinning::Located;
 use crate::compiled::table::Table;
@@ -22,7 +22,7 @@ use view::{Masks, Node, Ref, Resolved, Shape, SlotId, Slots, M};
 use zen_expression::lane::{
     Binding as Site, Columns, Dictionary, Kind as LaneKind, LaneProgram, Values,
 };
-use zen_types::decision::TransformExecutionMode;
+use zen_types::decision::{DecisionNodeContent, TransformExecutionMode};
 
 type Bound = Arc<Result<Arc<SegPlan>, Refusal>>;
 struct Kept {
@@ -30,9 +30,13 @@ struct Kept {
     fragment: Arc<str>,
 }
 
-struct Keyed {
-    view: Node,
-    keys: Vec<(Arc<str>, SlotId, M)>,
+struct Expression<'s> {
+    program: &'s LaneProgram,
+    keys: &'s [Arc<str>],
+    empty: &'s [bool],
+    entries: &'s [(Arc<str>, Arc<str>)],
+    fragments: &'s [Arc<str>],
+    opaque: bool,
 }
 
 pub(crate) struct Plan {
@@ -220,7 +224,6 @@ pub(crate) struct RowsOp {
     pub view: Node,
     pub nodes: Option<Vec<(Arc<str>, Ref)>>,
     pub out: SlotId,
-    pub keys: Vec<(Arc<str>, SlotId, M)>,
     pub refusal: Refusal,
 }
 
@@ -575,24 +578,22 @@ impl<'g> Builder<'g> {
         }
     }
 
-    fn coalesce(&mut self, input: &Node, source: &str) -> Result<Option<Node>, Refusal> {
-        let Some((left, right)) = source.split_once("??") else {
-            return Ok(None);
-        };
+    fn coalesce(&mut self, input: &Node, source: &str) -> Option<Node> {
+        let (left, right) = source.split_once("??")?;
         let (Some(value), true) = (Self::literal(right), Self::path(left.trim())) else {
-            return Ok(None);
+            return None;
         };
         let Ok(Resolved::Leaf(leaf)) = input.resolve(left.trim(), &self.catalog) else {
-            return Ok(None);
+            return None;
         };
         let shape = match (&value, self.catalog.shape(leaf.slot)) {
             (Literal::Num(_), Shape::Num) => Shape::Num,
             (Literal::Str(_), Shape::Text) => Shape::Text,
             (Literal::Bool(_), Shape::Bool) => Shape::Bool,
-            _ => return Ok(None),
+            _ => return None,
         };
         if !self.masks.implied(leaf) {
-            return Ok(None);
+            return None;
         }
         let out = self.slot(shape);
         self.catalog.ops.push(Op::Coalesce {
@@ -600,13 +601,9 @@ impl<'g> Builder<'g> {
             value,
             out,
         });
-        Ok(Some(Node {
-            leaf: Some(Ref {
-                slot: out,
-                present: M::All,
-            }),
-            obj: None,
-            fields: Vec::new(),
+        Some(Node::leaf(Ref {
+            slot: out,
+            present: M::All,
         }))
     }
 
@@ -623,12 +620,12 @@ impl<'g> Builder<'g> {
             })
     }
 
-    fn alias(&mut self, input: &Node, source: &str) -> Result<Option<Node>, Refusal> {
+    fn alias(&mut self, input: &Node, source: &str) -> Option<Node> {
         let path = source.trim();
         if !Self::path(path) {
             return self.coalesce(input, path);
         }
-        Ok(match input.resolve(path, &self.catalog) {
+        match input.resolve(path, &self.catalog) {
             Ok(Resolved::Leaf(leaf)) if self.masks.implied(leaf) => Some(Node {
                 leaf: Some(Ref {
                     slot: leaf.slot,
@@ -650,7 +647,7 @@ impl<'g> Builder<'g> {
                 Some(node)
             }
             _ => None,
-        })
+        }
     }
 
     fn source<'v>(
@@ -703,25 +700,19 @@ impl<'g> Builder<'g> {
         &mut self,
         node: NodeIndex,
         step: &Step,
+        body: Expression,
+        transform: &Transform,
         input: &Node,
         arrayed: bool,
-    ) -> Result<Node, Refusal> {
-        let Kind::Node {
-            body:
-                Body::Expression {
-                    program,
-                    keys,
-                    empty,
-                    entries,
-                    fragments,
-                    opaque,
-                    ..
-                },
-            transform,
-        } = &step.kind
-        else {
-            return Err(Refusal::NotExpression);
-        };
+    ) -> Node {
+        let Expression {
+            program,
+            keys,
+            empty,
+            entries,
+            fragments,
+            opaque,
+        } = body;
         if keys.is_empty()
             && transform.input_field.is_none()
             && transform.output_path.is_none()
@@ -731,17 +722,10 @@ impl<'g> Builder<'g> {
             self.results.push((node, out.clone()));
             return match transform.pass_through {
                 true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
-                false => Ok(out),
+                false => out,
             };
         }
         let p = program.program();
-        let regs: Vec<_> = match p.outputs.is_empty() {
-            true => vec![p.out],
-            false => p.outputs.clone(),
-        };
-        if regs.len() != keys.len() && !keys.is_empty() {
-            return Err(Refusal::OutputArity);
-        }
         let origin = self.source(node, transform, input, arrayed);
         let aliasable = matches!(origin, Origin::View(_, None))
             && !opaque
@@ -753,22 +737,25 @@ impl<'g> Builder<'g> {
             let root = format!("$.{}", key.split('.').next().unwrap_or_default());
             let read = entries.iter().any(|(_, v)| v.contains(root.as_str()));
             aliases.push(match aliasable && !read && fragments.len() == keys.len() {
-                true => self.alias(input, fragment)?,
+                true => self.alias(input, fragment),
                 false => None,
             });
         }
-        let reduced = match aliases.iter().any(Option::is_some) {
-            true => {
-                let kept: Vec<Kept> = entries
-                    .iter()
-                    .zip(fragments.iter())
-                    .zip(&aliases)
-                    .filter(|(_, alias)| alias.is_none())
-                    .map(|((entry, fragment), _)| Kept {
-                        entry: entry.clone(),
-                        fragment: fragment.clone(),
-                    })
-                    .collect();
+        let kept: Vec<Kept> = match aliases.iter().any(Option::is_some) {
+            true => entries
+                .iter()
+                .zip(fragments.iter())
+                .zip(&aliases)
+                .filter(|(_, alias)| alias.is_none())
+                .map(|((entry, fragment), _)| Kept {
+                    entry: entry.clone(),
+                    fragment: fragment.clone(),
+                })
+                .collect(),
+            false => Vec::new(),
+        };
+        let reduced = match kept.is_empty() {
+            false => {
                 let refs: Vec<(&str, &str)> = kept
                     .iter()
                     .map(|kept| (kept.entry.0.as_ref(), kept.fragment.as_ref()))
@@ -777,18 +764,20 @@ impl<'g> Builder<'g> {
                     .iter()
                     .map(|kept| Located::expression(&step.node.id, &kept.entry.0))
                     .collect();
-                match kept.is_empty() {
-                    true => None,
-                    false => Some(Reduced {
-                        program: LaneProgram::compile_many_located(&refs, true, &labels)
-                            .map_err(|e| Refusal::Uncompiled(Arc::from(e.to_string())))?,
+                match LaneProgram::compile_many_located(&refs, true, &labels) {
+                    Ok(program) => Some(Reduced {
+                        program,
                         entries: kept.into_iter().map(|kept| kept.entry).collect(),
                     }),
+                    Err(_) => {
+                        aliases.iter_mut().for_each(|alias| *alias = None);
+                        None
+                    }
                 }
             }
-            false => None,
+            true => None,
         };
-        let lane_program = reduced.as_ref().map_or(program.as_ref(), |r| &r.program);
+        let lane_program = reduced.as_ref().map_or(program, |r| &r.program);
         let lp = lane_program.program();
         let lane_regs: Vec<_> = match lp.outputs.is_empty() {
             true => vec![lp.out],
@@ -810,10 +799,12 @@ impl<'g> Builder<'g> {
                 None => key.to_string(),
             };
             if let Some(alias) = alias.take() {
-                out.insert_node(&path, alias, M::All)?;
+                out.put(&path, alias, M::All);
                 continue;
             }
-            let reg = lane_regs.next().ok_or(Refusal::OutputArity)?;
+            let Some(reg) = lane_regs.next() else {
+                break;
+            };
             let shape = match (lp.kinds[reg as usize], source.trim() == "null") {
                 (_, true) => Shape::Null,
                 (LaneKind::Num, _) => Shape::Num,
@@ -824,20 +815,17 @@ impl<'g> Builder<'g> {
             let slot = self.slot(shape);
             outs.push(slot);
             sources.push((key.clone(), fragment.clone()));
-            match empty {
-                true => out.insert_object(&path, M::All)?,
-                false => out.insert(
-                    &path,
-                    Ref {
-                        slot,
-                        present: M::All,
-                    },
-                    M::All,
-                )?,
-            }
+            let value = match empty {
+                true => Node::root(M::All),
+                false => Node::leaf(Ref {
+                    slot,
+                    present: M::All,
+                }),
+            };
+            out.put(&path, value, M::All);
         }
         if let (true, Some(prefix)) = (keys.is_empty(), &transform.output_path) {
-            out.insert_object(prefix, M::All)?;
+            out.put(prefix, Node::root(M::All), M::All);
         }
         if !outs.is_empty() {
             let mut op = self.lane(node, Program::Expression, lane_program, origin, outs);
@@ -848,32 +836,19 @@ impl<'g> Builder<'g> {
         self.results.push((node, out.clone()));
         match transform.pass_through {
             true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
-            false => Ok(out),
+            false => out,
         }
     }
 
     fn assembled(
         &mut self,
         node: NodeIndex,
-        step: &Step,
+        program: &LaneProgram,
+        keys: &Arc<[Arc<str>]>,
+        transform: &Transform,
         input: &Node,
         arrayed: bool,
-    ) -> Result<Node, Refusal> {
-        let Kind::Node {
-            body: Body::Expression { program, keys, .. },
-            transform,
-        } = &step.kind
-        else {
-            return Err(Refusal::NotExpression);
-        };
-        let p = program.program();
-        let regs = match p.outputs.is_empty() {
-            true => 1,
-            false => p.outputs.len(),
-        };
-        if regs != keys.len() {
-            return Err(Refusal::OutputArity);
-        }
+    ) -> Node {
         let origin = self.source(node, transform, input, arrayed);
         let from: Vec<SlotId> = keys.iter().map(|_| self.slot(Shape::Dyn)).collect();
         let op = self.lane(node, Program::Expression, program, origin, from.clone());
@@ -899,21 +874,18 @@ impl<'g> Builder<'g> {
         self.results.push((node, out.clone()));
         match transform.pass_through {
             true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
-            false => Ok(out),
+            false => out,
         }
     }
 
     fn table(
         &mut self,
         node: NodeIndex,
-        step: &Step,
         table: &Table,
+        transform: &Transform,
         input: &Node,
         arrayed: bool,
-    ) -> Result<Node, Refusal> {
-        let Kind::Node { transform, .. } = &step.kind else {
-            return Err(Refusal::NotTable);
-        };
+    ) -> Node {
         let paths = table.output_paths();
         let keys: Vec<&str> = paths.iter().map(|path| path.as_ref()).collect();
         let mode = match (
@@ -935,7 +907,10 @@ impl<'g> Builder<'g> {
                 let Some(key) = key.as_deref() else {
                     continue;
                 };
-                if key == "$" || reads.iter().any(|(k, _)| k.as_ref() == key) {
+                if key == "$"
+                    || zen_expression::lane::Term::field_at(key).is_some()
+                    || reads.iter().any(|(k, _)| k.as_ref() == key)
+                {
                     continue;
                 }
                 let read = match origin {
@@ -963,27 +938,13 @@ impl<'g> Builder<'g> {
                     mode,
                     scope,
                 }));
+                let leaf = Node::leaf(Ref {
+                    slot,
+                    present: M::All,
+                });
                 match &transform.output_path {
-                    Some(path) => {
-                        let mut out = Node::root(M::All);
-                        out.insert(
-                            path,
-                            Ref {
-                                slot,
-                                present: M::All,
-                            },
-                            M::All,
-                        )?;
-                        out
-                    }
-                    None => Node {
-                        leaf: Some(Ref {
-                            slot,
-                            present: M::All,
-                        }),
-                        obj: None,
-                        fields: Vec::new(),
-                    },
+                    Some(path) => Node::wrap(leaf, path),
+                    None => leaf,
                 }
             }
             _ => {
@@ -996,14 +957,14 @@ impl<'g> Builder<'g> {
                     let mask = self.masks.produced();
                     outs.push(slot);
                     present.push(mask);
-                    out.insert(
+                    out.put(
                         path,
-                        Ref {
+                        Node::leaf(Ref {
                             slot,
                             present: mask,
-                        },
+                        }),
                         M::None,
-                    )?;
+                    );
                 }
                 let matched = self.masks.produced();
                 out.objects_from_leaves(&mut self.masks);
@@ -1035,7 +996,7 @@ impl<'g> Builder<'g> {
         self.results.push((node, out.clone()));
         match transform.pass_through && !replaced {
             true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
-            false => Ok(out),
+            false => out,
         }
     }
 
@@ -1122,12 +1083,10 @@ impl<'g> Builder<'g> {
         &mut self,
         node: NodeIndex,
         step: &Step,
+        content: &DecisionNodeContent,
         input: &Node,
         visible: &[NodeIndex],
     ) -> Result<Node, Refusal> {
-        let DecisionNodeKind::DecisionNode { content } = &step.node.kind else {
-            return Err(Refusal::Host(Hosted::Decision));
-        };
         let subgraphs = self
             .nested
             .subgraphs
@@ -1259,7 +1218,7 @@ impl<'g> Builder<'g> {
             None => out,
         };
         match attributes.pass_through {
-            true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
+            true => Ok(Node::merge(input, &out, &mut self.masks, &mut self.catalog)),
             false => Ok(out),
         }
     }
@@ -1319,171 +1278,20 @@ impl<'g> Builder<'g> {
     ) -> Node {
         let nodes = self.nodes(step, visible);
         let out = self.slot(Shape::Dyn);
-        let pass_through = match &step.kind {
-            Kind::Node { transform, .. } => transform.pass_through,
-            Kind::Host(_) => Self::hosted_table(step).is_some_and(|t| t.pass_through),
-            _ => false,
-        };
-        let keyed = match pass_through && input.leaf.is_some() {
-            true => None,
-            false => self.attempt(|b| b.keyed(step)).ok(),
-        };
-        let Keyed { view, keys } = keyed.unwrap_or_else(|| {
-            let leaf = Node {
-                leaf: Some(Ref {
-                    slot: out,
-                    present: M::All,
-                }),
-                obj: None,
-                fields: Vec::new(),
-            };
-            Keyed {
-                view: leaf,
-                keys: Vec::new(),
-            }
-        });
-        let materialized = match step.kind {
-            Kind::Host(_) | Kind::Input => self.nested(input),
+        let view = match step.kind {
+            Kind::Host(_) => self.nested(input),
             _ => input.clone(),
         };
         self.catalog.ops.push(Op::Rows(Box::new(RowsOp {
             node,
-            view: materialized,
+            view,
             nodes,
             out,
-            keys,
             refusal,
         })));
-        let merged = match pass_through && view.leaf.is_none() {
-            true => self
-                .attempt(|b| Node::merge(input, &view, &mut b.masks, &mut b.catalog))
-                .ok(),
-            false => Some(view),
-        };
-        merged.unwrap_or_else(|| {
-            if let Some(Op::Rows(op)) = self.catalog.ops.last_mut() {
-                op.keys.clear();
-            }
-            Node {
-                leaf: Some(Ref {
-                    slot: out,
-                    present: M::All,
-                }),
-                obj: None,
-                fields: Vec::new(),
-            }
-        })
-    }
-
-    fn hosted_table(step: &Step) -> Option<&zen_types::decision::TransformAttributes> {
-        match &step.node.kind {
-            DecisionNodeKind::DecisionTableNode { content } => Some(&content.transform_attributes),
-            _ => None,
-        }
-    }
-
-    fn keyed_path(&mut self, prefix: Option<&Arc<str>>) -> Result<Keyed, Refusal> {
-        let Some(prefix) = prefix else {
-            return Err(Refusal::Opaque);
-        };
-        if prefix.is_empty() || prefix.contains('$') || prefix.split('.').any(str::is_empty) {
-            return Err(Refusal::Opaque);
-        }
-        let mut out = Node::root(M::All);
-        let slot = self.slot(Shape::Dyn);
-        let present = self.masks.produced();
-        out.insert(prefix, Ref { slot, present }, M::None)?;
-        out.objects_from_leaves(&mut self.masks);
-        out.obj = Some(M::All);
-        Ok(Keyed {
-            view: out,
-            keys: vec![(prefix.clone(), slot, present)],
-        })
-    }
-
-    fn keyed(&mut self, step: &Step) -> Result<Keyed, Refusal> {
-        let (keys, empty, transform) = match &step.kind {
-            Kind::Node {
-                body: Body::Expression { keys, empty, .. },
-                transform,
-            } => (keys, empty, transform),
-            Kind::Node {
-                body: Body::Table(table),
-                transform,
-            } if table.first_hit() && transform.output_path.is_none() && !transform.looped => {
-                let mut out = Node::root(M::All);
-                let mut slots = Vec::new();
-                for path in table.output_paths().iter() {
-                    if path.is_empty() || path.contains('$') || path.split('.').any(str::is_empty) {
-                        return Err(Refusal::Opaque);
-                    }
-                    let slot = self.slot(Shape::Dyn);
-                    let present = self.masks.produced();
-                    out.insert(path, Ref { slot, present }, M::None)?;
-                    slots.push((path.clone(), slot, present));
-                }
-                out.objects_from_leaves(&mut self.masks);
-                out.obj = Some(M::All);
-                return Ok(Keyed {
-                    view: out,
-                    keys: slots,
-                });
-            }
-            Kind::Node {
-                body: Body::Table(_),
-                transform,
-            } if !transform.looped => {
-                return self.keyed_path(transform.output_path.as_ref());
-            }
-            Kind::Host(_) => {
-                return match Self::hosted_table(step) {
-                    Some(attributes)
-                        if !matches!(attributes.execution_mode, TransformExecutionMode::Loop) =>
-                    {
-                        self.keyed_path(attributes.output_path.as_ref())
-                    }
-                    _ => Err(Refusal::Opaque),
-                };
-            }
-            _ => return Err(Refusal::Opaque),
-        };
-        if transform.looped
-            || keys.is_empty()
-            || keys
-                .iter()
-                .any(|k| k.is_empty() || k.contains('$') || k.split('.').any(str::is_empty))
-        {
-            return Err(Refusal::Opaque);
-        }
-        let mut out = Node::root(M::All);
-        let mut slots = Vec::with_capacity(keys.len());
-        for (key, empty) in keys.iter().zip(empty.iter()) {
-            if keys.iter().filter(|k| *k == key).count() > 1 {
-                return Err(Refusal::DuplicateKey);
-            }
-            let path: Arc<str> = match &transform.output_path {
-                Some(prefix) => Arc::from(format!("{prefix}.{key}")),
-                None => key.clone(),
-            };
-            match empty {
-                true => out.insert_object(&path, M::All)?,
-                false => {
-                    let slot = self.slot(Shape::Dyn);
-                    out.insert(
-                        &path,
-                        Ref {
-                            slot,
-                            present: M::All,
-                        },
-                        M::All,
-                    )?;
-                    slots.push((path, slot, M::All));
-                }
-            }
-        }
-        Ok(Keyed {
-            view: out,
-            keys: slots,
+        Node::leaf(Ref {
+            slot: out,
+            present: M::All,
         })
     }
 
@@ -1507,29 +1315,14 @@ impl<'g> Builder<'g> {
         })
     }
 
-    fn reason(step: &Step) -> Refusal {
-        if let Kind::Host(Some(why)) = &step.kind {
-            return Refusal::Uncompiled(why.clone());
-        }
-        Refusal::Host(match &step.node.kind {
-            crate::model::DecisionNodeKind::FunctionNode { .. } => Hosted::Function,
-            crate::model::DecisionNodeKind::DecisionNode { .. } => Hosted::Decision,
-            crate::model::DecisionNodeKind::CustomNode { .. } => Hosted::Custom,
-            crate::model::DecisionNodeKind::OutputNode { .. } => Hosted::OutputSchema,
-            _ => Hosted::Node,
-        })
-    }
-
     fn looped(
         &mut self,
         node: NodeIndex,
         step: &Step,
+        transform: &Transform,
         input: &Node,
         arrayed: bool,
-    ) -> Result<Node, Refusal> {
-        let Kind::Node { transform, .. } = &step.kind else {
-            return Err(Refusal::NotLoop);
-        };
+    ) -> Node {
         let whole = match arrayed {
             true => Origin::Value(self.whole(input)),
             false => Origin::View(input, None),
@@ -1557,23 +1350,19 @@ impl<'g> Builder<'g> {
             out,
             nodes,
         });
-        let leaf = Node {
-            leaf: Some(Ref {
-                slot: out,
-                present: M::All,
-            }),
-            obj: None,
-            fields: Vec::new(),
-        };
+        let leaf = Node::leaf(Ref {
+            slot: out,
+            present: M::All,
+        });
         let Some(path) = &transform.output_path else {
             self.results.push((node, leaf.clone()));
-            return Ok(leaf);
+            return leaf;
         };
         let output = Node::wrap(leaf, path);
         self.results.push((node, output.clone()));
         match transform.pass_through {
             true => Node::merge(input, &output, &mut self.masks, &mut self.catalog),
-            false => Ok(output),
+            false => output,
         }
     }
 
@@ -1679,23 +1468,18 @@ impl<'g> Builder<'g> {
 
     fn data(&mut self, parents: &[NodeIndex]) -> Node {
         let views: Vec<Node> = parents.iter().filter_map(|p| self.view(*p)).collect();
-        let merged = match views.iter().any(|view| view.leaf.is_some()) {
-            true => None,
-            false => self
-                .attempt(|b| {
-                    let mut parents = views.iter();
-                    let mut acc = match parents.next() {
-                        Some(head) => head.head(),
-                        None => Node::root(M::All),
-                    };
-                    for parent in parents {
-                        acc = Node::merge(&acc, parent, &mut b.masks, &mut b.catalog)?;
-                    }
-                    Ok(acc)
-                })
-                .ok(),
+        if views.iter().any(|view| view.leaf.is_some()) {
+            return self.join(&views, JoinMode::Merge);
+        }
+        let mut parents = views.iter();
+        let mut acc = match parents.next() {
+            Some(head) => head.head(),
+            None => Node::root(M::All),
         };
-        merged.unwrap_or_else(|| self.join(&views, JoinMode::Merge))
+        for parent in parents {
+            acc = Node::merge(&acc, parent, &mut self.masks, &mut self.catalog);
+        }
+        acc
     }
 
     fn segment(mut self, segment: Arc<Segment>, layout: &Layout) -> Result<SegPlan, Refusal> {
@@ -1716,13 +1500,11 @@ impl<'g> Builder<'g> {
             let planned = match &step.kind {
                 Kind::Input | Kind::Switch { .. } => Ok(data.clone()),
                 Kind::Output if !step.schema => Ok(data.clone()),
-                Kind::Host(_)
-                    if self.nested.subgraphs.is_some()
-                        && matches!(step.node.kind, DecisionNodeKind::DecisionNode { .. }) =>
-                {
-                    self.attempt(|b| b.child(event.node, step, &data, &event.visible))
+                Kind::Output => Err(Refusal::Host(Hosted::OutputSchema)),
+                Kind::Host(External::Decision(content)) if self.nested.subgraphs.is_some() => {
+                    self.attempt(|b| b.child(event.node, step, content, &data, &event.visible))
                 }
-                Kind::Output | Kind::Host(_) => Err(Self::reason(step)),
+                Kind::Host(external) => Err(Refusal::Host(external.hosted())),
                 Kind::Fail(message) => {
                     self.catalog.ops.push(Op::Fail {
                         node: event.node,
@@ -1731,21 +1513,44 @@ impl<'g> Builder<'g> {
                     Ok(data.clone())
                 }
                 Kind::Node { transform, .. } if transform.looped => {
-                    self.attempt(|b| b.looped(event.node, step, &data, arrayed))
+                    Ok(self.looped(event.node, step, transform, &data, arrayed))
                 }
                 Kind::Node {
                     body: Body::Table(table),
-                    ..
-                } => self.attempt(|b| b.table(event.node, step, table, &data, arrayed)),
+                    transform,
+                } => Ok(self.table(event.node, table, transform, &data, arrayed)),
                 Kind::Node {
                     body:
                         Body::Expression {
-                            overlapping: true, ..
+                            program,
+                            keys,
+                            overlapping: true,
+                            ..
                         },
-                    ..
-                } => self.attempt(|b| b.assembled(event.node, step, &data, arrayed)),
-                Kind::Node { .. } => {
-                    self.attempt(|b| b.expression(event.node, step, &data, arrayed))
+                    transform,
+                } => Ok(self.assembled(event.node, program, keys, transform, &data, arrayed)),
+                Kind::Node {
+                    body:
+                        Body::Expression {
+                            program,
+                            keys,
+                            empty,
+                            entries,
+                            fragments,
+                            opaque,
+                            ..
+                        },
+                    transform,
+                } => {
+                    let body = Expression {
+                        program,
+                        keys,
+                        empty,
+                        entries,
+                        fragments,
+                        opaque: *opaque,
+                    };
+                    Ok(self.expression(event.node, step, body, transform, &data, arrayed))
                 }
             };
             let output = match planned {
@@ -1770,19 +1575,16 @@ impl<'g> Builder<'g> {
                     .iter()
                     .filter_map(|ending| self.view(*ending))
                     .collect();
-                let merged = match views.iter().any(|view| view.leaf.is_some()) {
-                    true => None,
-                    false => self
-                        .attempt(|b| {
-                            let mut acc = Node::root(M::All);
-                            for view in &views {
-                                acc = Node::merge(&acc, view, &mut b.masks, &mut b.catalog)?;
-                            }
-                            Ok(acc)
-                        })
-                        .ok(),
+                let mut acc = match views.iter().any(|view| view.leaf.is_some()) {
+                    true => self.join(&views, JoinMode::Ending),
+                    false => {
+                        let mut acc = Node::root(M::All);
+                        for view in &views {
+                            acc = Node::merge(&acc, view, &mut self.masks, &mut self.catalog);
+                        }
+                        acc
+                    }
                 };
-                let mut acc = merged.unwrap_or_else(|| self.join(&views, JoinMode::Ending));
                 self.reserved = Self::unreserved(&mut acc);
                 let mut empty = None;
                 for (_, child) in acc.fields.iter_mut() {
@@ -1986,13 +1788,12 @@ impl Plan {
     }
 
     fn layout(columns: &Columns, dated: &[usize]) -> Option<Layout> {
-        let whole = columns.columns.iter().any(|(path, _)| path.is_empty());
-        if whole && columns.columns.len() > 1 {
+        let whole = columns.iter().any(|(path, _)| path.is_empty());
+        if whole && columns.len() > 1 {
             return None;
         }
         Some(Layout(
             columns
-                .columns
                 .iter()
                 .enumerate()
                 .map(|(index, (path, column))| {
@@ -2003,8 +1804,8 @@ impl Plan {
     }
 
     fn matches(layout: &Layout, columns: &Columns, dated: &[usize]) -> bool {
-        layout.0.len() == columns.columns.len()
-            && layout.0.iter().zip(&columns.columns).enumerate().all(
+        layout.0.len() == columns.len()
+            && layout.0.iter().zip(columns.iter()).enumerate().all(
                 |(index, ((path, tag), (name, column)))| {
                     path.as_ref() == *name && *tag == Self::shape(index, column, dated)
                 },

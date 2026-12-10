@@ -45,7 +45,6 @@ enum Native {
 #[derive(Debug, Clone)]
 enum Refused {
     Kind,
-    Iterated,
     Compile(Arc<str>),
     Unparsed(Arc<str>),
 }
@@ -54,7 +53,6 @@ impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refused::Kind => f.write_str("block kind"),
-            Refused::Iterated => f.write_str("iteration not lane safe"),
             Refused::Compile(why) => write!(f, "compile: {why}"),
             Refused::Unparsed(expression) => write!(f, "does not parse: {expression}"),
         }
@@ -236,8 +234,8 @@ impl PolicyPlan {
             .map(|rule| BlockPlan {
                 native: Native::compile(rule),
                 table: match &rule.kind {
-                    BlockKind::DecisionTable(ir) if !ir.draws() => {
-                        Table::compile(TableIr::policy(ir)).ok()
+                    BlockKind::DecisionTable(ir) => {
+                        Table::compile(TableIr::policy(ir).at(&rule.id)).ok()
                     }
                     _ => None,
                 },
@@ -274,7 +272,7 @@ impl PolicyPlan {
             std::mem::discriminant(&column.values).hash(hasher);
             column.validity.is_some().hash(hasher);
         };
-        for (name, column) in &columns.columns {
+        for (name, column) in columns.iter() {
             name.hash(&mut hasher);
             shape(column, &mut hasher);
             if let Values::List { child, .. } = column.values {

@@ -36,6 +36,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             self.fail(positions, &failed);
             truths.push(leaf.truths(positions.len()));
         }
+        self.tested(&truths, positions);
         let bits = Self::folded(ir, &truths, positions.len());
         let leaf = Leaf::typed(Array::parts(
             crate::compiled::leaf::Store::Bool(bits),
@@ -81,10 +82,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         if values.iter().all(|v| matches!(v, Variable::String(_))) {
             let mut offsets = Vec::with_capacity(values.len() + 1);
             offsets.push(0i32);
-            let size = values
-                .iter()
-                .map(|v| v.as_str().map_or(0, str::len))
-                .sum();
+            let size = values.iter().map(|v| v.as_str().map_or(0, str::len)).sum();
             let mut data = String::with_capacity(size);
             for value in values {
                 data.push_str(value.as_str().unwrap_or_default());
@@ -177,7 +175,11 @@ impl<'s, 'a> Pass<'s, 'a> {
                     .filter(|(_, &f)| f)
                     .map(|(&row, _)| row)
                     .collect();
-                self.diagnose(block, conditions, faulted.into_iter().map(|row| (row, None)).collect());
+                self.diagnose(
+                    block,
+                    conditions,
+                    faulted.into_iter().map(|row| (row, None)).collect(),
+                );
             }
             self.fail(positions, &failed);
             Self::arms_each(&leaf, positions.len(), |at, arm| {

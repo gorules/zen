@@ -693,6 +693,9 @@ fn cell_fields(rule: &Obj) -> Option<Vec<String>> {
 fn derive_refs(fields: Option<&[String]>, scope: Option<&Val>) -> Obj {
     let mut m = Obj::new();
     let Some(fields) = fields else { return m };
+    if scope.is_some_and(|scope| !matches!(scope, Val::Obj(_) | Val::Null)) {
+        return m;
+    }
     for f in fields {
         if f.is_empty() {
             continue;

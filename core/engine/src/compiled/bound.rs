@@ -6,23 +6,25 @@ use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{Binding, Columns, Fault, Kind, LaneProgram, LaneRunner, Output};
 use zen_expression::{IsolateError, Scope, Variable};
 
-pub(crate) enum Scopes {
+pub(crate) enum Scopes<'a> {
     Owned(Vec<Scope>),
     Blank(Rc<[Scope]>, usize),
+    Borrowed(&'a [Scope]),
 }
 
-impl Scopes {
+impl Scopes<'_> {
     pub fn slice(&self) -> &[Scope] {
         match self {
             Scopes::Owned(scopes) => scopes,
             Scopes::Blank(scopes, rows) => &scopes[..*rows],
+            Scopes::Borrowed(scopes) => scopes,
         }
     }
 }
 
 pub(crate) struct Bound<'a> {
     pub context: EvaluationContext,
-    pub scopes: Scopes,
+    pub scopes: Scopes<'a>,
     pub columns: Columns<'a>,
     pub bind: Box<dyn Fn(&str) -> Binding + 'a>,
     pub probe: Option<Rc<Probe>>,
@@ -77,7 +79,7 @@ impl<'a> Bound<'a> {
         static BLANK: RefCell<Rc<[Scope]>> = RefCell::new(Rc::from([]));
     }
 
-    pub fn blank(rows: usize) -> Scopes {
+    pub fn blank(rows: usize) -> Scopes<'static> {
         Self::BLANK.with_borrow_mut(|blank| {
             if blank.len() < rows {
                 *blank = (0..rows.next_power_of_two())
@@ -89,10 +91,7 @@ impl<'a> Bound<'a> {
     }
 
     pub fn scopes(&self) -> &[Scope] {
-        match &self.scopes {
-            Scopes::Owned(scopes) => scopes,
-            Scopes::Blank(scopes, rows) => &scopes[..*rows],
-        }
+        self.scopes.slice()
     }
 
     pub fn plain(scopes: Vec<Scope>, context: EvaluationContext) -> Self {
@@ -135,7 +134,7 @@ impl<'a> Bound<'a> {
             .keys
             .iter()
             .map(|key| match bind(key) {
-                Binding::Column(index) => columns.columns.get(index).map(|(_, c)| c.kind()),
+                Binding::Column(index) => columns.get(index).map(|(_, c)| c.kind()),
                 _ => None,
             })
             .collect();

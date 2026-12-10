@@ -213,6 +213,14 @@ impl Node {
         }
     }
 
+    pub fn leaf(leaf: Ref) -> Node {
+        Node {
+            leaf: Some(leaf),
+            obj: None,
+            fields: Vec::new(),
+        }
+    }
+
     pub fn empty(&self) -> bool {
         self.leaf.is_none() && self.obj.is_none_or(|o| o == M::None) && self.fields.is_empty()
     }
@@ -285,63 +293,26 @@ impl Node {
         }
     }
 
-    pub fn insert_node(&mut self, path: &str, value: Node, obj: M) -> Result<(), Refusal> {
-        let mut node = self;
-        let mut segments = path.split('.').peekable();
-        while let Some(segment) = segments.next() {
-            let at = match node.fields.iter().position(|(k, _)| k.as_ref() == segment) {
-                Some(at) => at,
-                None => {
-                    node.fields.push((Arc::from(segment), Node::default()));
-                    node.fields.len() - 1
-                }
-            };
-            node = &mut node.fields[at].1;
-            match segments.peek() {
-                Some(_) => {
-                    if node.leaf.is_some() {
-                        return Err(Refusal::Overlaps {
-                            path: Arc::from(path),
-                            with: Overlap::Leaf,
-                        });
-                    }
-                    node.obj = Some(obj);
-                }
-                None => {
-                    if !node.fields.is_empty() || node.leaf.is_some() {
-                        return Err(Refusal::Overlaps {
-                            path: Arc::from(path),
-                            with: Overlap::Value,
-                        });
-                    }
-                    *node = value;
-                    return Ok(());
-                }
+    pub fn put(&mut self, path: &str, value: Node, obj: M) {
+        let (head, rest) = match path.split_once('.') {
+            Some((head, rest)) => (head, Some(rest)),
+            None => (path, None),
+        };
+        let at = match self.fields.iter().position(|(k, _)| k.as_ref() == head) {
+            Some(at) => at,
+            None => {
+                self.fields.push((Arc::from(head), Node::default()));
+                self.fields.len() - 1
             }
-        }
-        Ok(())
-    }
-
-    pub fn insert_object(&mut self, path: &str, obj: M) -> Result<(), Refusal> {
-        let mut node = self;
-        for segment in path.split('.') {
-            let at = match node.fields.iter().position(|(k, _)| k.as_ref() == segment) {
-                Some(at) => at,
-                None => {
-                    node.fields.push((Arc::from(segment), Node::default()));
-                    node.fields.len() - 1
-                }
-            };
-            node = &mut node.fields[at].1;
-            if node.leaf.is_some() {
-                return Err(Refusal::Overlaps {
-                    path: Arc::from(path),
-                    with: Overlap::ObjectLeaf,
-                });
+        };
+        let child = &mut self.fields[at].1;
+        match rest {
+            Some(rest) => {
+                child.obj = Some(obj);
+                child.put(rest, value, obj);
             }
-            node.obj = Some(obj);
+            None => *child = value,
         }
-        Ok(())
     }
 
     pub fn objects_from_leaves(&mut self, masks: &mut Masks) -> M {
@@ -425,17 +396,12 @@ impl Node {
         head
     }
 
-    pub fn merge(
-        a: &Node,
-        b: &Node,
-        masks: &mut Masks,
-        slots: &mut dyn Slots,
-    ) -> Result<Node, Refusal> {
+    pub fn merge(a: &Node, b: &Node, masks: &mut Masks, slots: &mut dyn Slots) -> Node {
         if a.leaf.is_some() || b.leaf.is_some() {
             return Self::child(a, b, M::All, M::None, M::None, masks, slots);
         }
         if Self::same_slots(a, b) {
-            return Ok(Self::shared(a, b, [M::All, M::All], M::All, masks, slots));
+            return Self::shared(a, b, [M::All, M::All], M::All, masks, slots);
         }
         let (oa, ob) = (a.obj(), b.obj());
         let rr = masks.and(oa, ob);
@@ -445,8 +411,8 @@ impl Node {
         let left = masks.and(ra, oa);
         let both = masks.or(ob, left);
         node.obj = Some(both);
-        node.fields = Self::fields(a, b, rr, rb, ra, masks, slots)?;
-        Ok(node)
+        node.fields = Self::fields(a, b, rr, rb, ra, masks, slots);
+        node
     }
 
     fn fields(
@@ -457,7 +423,7 @@ impl Node {
         ra: M,
         masks: &mut Masks,
         slots: &mut dyn Slots,
-    ) -> Result<Vec<(Arc<str>, Node)>, Refusal> {
+    ) -> Vec<(Arc<str>, Node)> {
         let empty = Node::default();
         let mut keys: Vec<&Arc<str>> = a.fields.iter().map(|(k, _)| k).collect();
         for (k, _) in &b.fields {
@@ -477,12 +443,12 @@ impl Node {
                 .iter()
                 .find(|(k, _)| k == key)
                 .map_or(&empty, |(_, n)| n);
-            let merged = Self::child(ca, cb, rr, rb, ra, masks, slots)?;
+            let merged = Self::child(ca, cb, rr, rb, ra, masks, slots);
             if !merged.empty() {
                 out.push((key.clone(), merged));
             }
         }
-        Ok(out)
+        out
     }
 
     fn child(
@@ -493,11 +459,11 @@ impl Node {
         ra: M,
         masks: &mut Masks,
         slots: &mut dyn Slots,
-    ) -> Result<Node, Refusal> {
+    ) -> Node {
         if Self::same_slots(a, b) {
             let keep_a = masks.or(ra, rr);
             let keep_b = masks.or(rb, rr);
-            return Ok(Self::shared(a, b, [keep_a, keep_b], rr, masks, slots));
+            return Self::shared(a, b, [keep_a, keep_b], rr, masks, slots);
         }
         if a.leaf.is_none() && !a.fields.is_empty() && a.fields == b.fields && a.obj == b.obj {
             match b.leaf {
@@ -510,7 +476,7 @@ impl Node {
                             present: replaced,
                         });
                     }
-                    return Ok(same);
+                    return same;
                 }
                 _ => {}
             }
@@ -530,11 +496,11 @@ impl Node {
             {
                 let present = masks.produced();
                 let slot = slots.merge_rows(a.clone(), b.clone(), [rr, rb, ra], present);
-                return Ok(Node {
+                return Node {
                     leaf: Some(Ref { slot, present }),
                     obj: None,
                     fields: Vec::new(),
-                });
+                };
             }
         }
         let vb = match b.leaf {
@@ -597,13 +563,13 @@ impl Node {
         let ra2 = masks.and(oa, keep);
         let fields = match a.fields.is_empty() && b.fields.is_empty() {
             true => Vec::new(),
-            false => Self::fields(a, b, rr2, rb2, ra2, masks, slots)?,
+            false => Self::fields(a, b, rr2, rb2, ra2, masks, slots),
         };
-        Ok(Node {
+        Node {
             leaf,
             obj: (obj != M::None).then_some(obj),
             fields,
-        })
+        }
     }
 
     fn same_slots(a: &Node, b: &Node) -> bool {

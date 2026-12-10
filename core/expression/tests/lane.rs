@@ -1294,7 +1294,7 @@ fn lane_cell_sets_match_unary_evaluation() {
             })
             .collect();
         let refs: Vec<Option<&str>> = cells.iter().map(|c| Some(c.as_str())).collect();
-        let set = zen_expression::lane::CellSet::compile(&refs).expect("compile cells");
+        let set = zen_expression::lane::CellSet::compile(&refs, &[]);
         let values: Vec<Variable> = (0..70)
             .map(|_| match rng.below(8) {
                 0 => json!(["GB", "US", "DE", "FR", "x"][rng.below(5)]).into(),
@@ -2876,7 +2876,7 @@ fn lane_regression_cells_near_decimal_max() {
         "< 79228162514264337593543950000".to_string(),
     ];
     let refs: Vec<Option<&str>> = cells.iter().map(|c| Some(c.as_str())).collect();
-    let set = zen_expression::lane::CellSet::compile(&refs).expect("compile");
+    let set = zen_expression::lane::CellSet::compile(&refs, &[]);
     let values: Vec<Variable> = [
         json!(5),
         json!(max.parse::<f64>().unwrap_or(0.0)),
@@ -3031,7 +3031,7 @@ fn lane_regression_cells_survive_invalid_neighbours() {
         Some("!= 2"),
     ];
     let refs: Vec<Option<&str>> = cells.to_vec();
-    let set = zen_expression::lane::CellSet::compile(&refs).expect("compile");
+    let set = zen_expression::lane::CellSet::compile(&refs, &[]);
     let values: Vec<Variable> = [json!(10), json!("abc"), json!(2)]
         .into_iter()
         .map(Variable::from)
@@ -3070,7 +3070,7 @@ fn lane_regression_cells_probe_between_close_bounds() {
         "[7.9228162514264337593543950333..7.9228162514264337593543950335)",
     ];
     let refs: Vec<Option<&str>> = cells.iter().map(|c| Some(*c)).collect();
-    let set = zen_expression::lane::CellSet::compile(&refs).expect("compile");
+    let set = zen_expression::lane::CellSet::compile(&refs, &[]);
     let values: Vec<Variable> = [
         "7.9228162514264337593543950334",
         "7.9228162514264337593543950333",
@@ -3501,12 +3501,10 @@ fn lane_builtin_failures_keep_messages() {
 #[test]
 fn lane_isolated_cells_keep_evaluating_after_a_fault() {
     let at = |cell: &str| Term::bind(Term::unary(cell), Term::text("a"), Term::Bool(false));
-    let program = LaneProgram::compile_cells(Arc::from([
-        at("> 1"),
-        Term::text("x * 2 > 3"),
-        at("< 10"),
-        at("$ == b"),
-    ]))
+    let program = LaneProgram::compile_cells(
+        Arc::from([at("> 1"), Term::text("x * 2 > 3"), at("< 10"), at("$ == b")]),
+        &[],
+    )
     .expect("compile");
     let mant = [0i64, 5, 20, 7];
     let scale = [0u8; 4];

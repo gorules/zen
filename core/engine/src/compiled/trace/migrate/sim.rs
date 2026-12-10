@@ -1,3 +1,4 @@
+use super::core::canonical_index;
 use super::value::{eq, Obj, Val};
 use ahash::{HashMap, HashSet};
 use std::rc::Rc;
@@ -22,14 +23,6 @@ fn js_string(v: &Val) -> String {
 
 fn digits_only(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
-}
-
-fn canonical_index(k: &str) -> Option<usize> {
-    let b = k.as_bytes();
-    if b.is_empty() || !b.iter().all(|c| c.is_ascii_digit()) || (b[0] == b'0' && b.len() > 1) {
-        return None;
-    }
-    k.parse().ok()
 }
 
 fn own(o: &Val, s: &str) -> Option<Val> {

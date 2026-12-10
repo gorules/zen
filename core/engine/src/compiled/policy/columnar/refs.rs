@@ -186,37 +186,34 @@ impl PolicyPlan {
                 !iterated && !written
             })
         };
-        let safe =
-            |field: &ReferenceField| !field.array || self.readers_safe(artifact, &field.path);
         if Census::on() {
-            let why = match (
-                flat,
-                fields.iter().all(|field| free(field)),
-                fields.iter().all(|field| safe(field)),
-            ) {
-                (false, _, _) => "nested",
-                (_, false, _) => "blocks on the pool or the reference",
-                (_, _, false) => "readers not safe",
+            let why = match (flat, fields.iter().all(|field| free(field))) {
+                (false, _) => "nested",
+                (_, false) => "blocks on the pool or the reference",
                 _ => "",
             };
             if !why.is_empty() {
                 Census::record(format!("policy references | {why}"), 0, 0);
             }
         }
-        flat && fields.iter().all(|field| free(field) && safe(field))
+        flat && fields.iter().all(|field| free(field))
     }
 
-    fn inside(columns: &Columns, path: &str) -> bool {
-        columns.columns.iter().any(|(at, column)| {
-            Sheet::related(at, path) == Some(std::cmp::Ordering::Less)
-                && (0..columns.rows).any(|row| {
-                    column.valid(row)
-                        && column
-                            .variable(row)
-                            .dot(&path[at.len() + 1..])
-                            .is_some_and(|value| !matches!(value, Variable::Null))
-                })
-        })
+    #[inline(never)]
+    pub(super) fn spread<'a>(
+        &self,
+        artifact: &EvalArtifact,
+        sheet: &mut Sheet<'a>,
+        columns: &Columns<'a>,
+    ) {
+        if artifact.reference_fields.is_empty() || !self.referable(artifact) {
+            return;
+        }
+        for field in &artifact.reference_fields {
+            if Self::hydrated(artifact, field) {
+                sheet.split(columns, &field.path);
+            }
+        }
     }
 
     fn pool<'a>(sheet: &Sheet<'a>, columns: &Columns<'a>, target: &str) -> Option<Pool<'a>> {
@@ -230,7 +227,7 @@ impl PolicyPlan {
         let Some(entry) = columns.find(target) else {
             return Some(Pool::Absent);
         };
-        let column = columns.columns[entry].1;
+        let column = columns[entry].1;
         let (name, path) = (Arc::from(""), Arc::from(target));
         let entity = match Entity::new(name, path, None, entry, column) {
             Some(entity) => entity,
@@ -248,12 +245,11 @@ impl PolicyPlan {
     fn listed(
         field: &ReferenceField,
         entry: usize,
-        columns: &Columns,
+        key: Column,
         finder: Option<&Finder>,
         unresolved: &mut [bool],
     ) -> Option<Listed> {
-        let key = columns.columns[entry].1;
-        let rows = columns.rows;
+        let rows = unresolved.len();
         let child = match key.values {
             Values::List { child, .. } => Some(match child {
                 Dictionary::Column(child) => *child,
@@ -374,13 +370,18 @@ impl PolicyPlan {
         let mut views: Vec<Entity<'a>> = Vec::new();
         let mut pools: Vec<(Arc<str>, Pool<'a>)> = Vec::new();
         for field in fields {
-            if Self::inside(columns, &field.path) {
-                return refused("reference inside a composite column");
-            }
-            let Some(entry) = columns.find(&field.path) else {
+            let Some(entry) = sheet
+                .entries
+                .iter()
+                .position(|entry| Sheet::live(entry) && entry.input && entry.path == field.path)
+            else {
                 continue;
             };
-            let key = columns.columns[entry].1;
+            let leaf = sheet.entries[entry].leaf.clone();
+            let key = match columns.get(entry) {
+                Some((name, column)) if **name == *field.path => *column,
+                _ => leaf.column(),
+            };
             let pool = match pools.iter().find(|(target, _)| *target == field.target) {
                 Some((_, pool)) => pool.clone(),
                 None => {
@@ -391,7 +392,7 @@ impl PolicyPlan {
             };
             let finder = pool.finder(sheet);
             if field.array {
-                let listed = Self::listed(field, entry, columns, finder.as_ref(), &mut unresolved)?;
+                let listed = Self::listed(field, entry, key, finder.as_ref(), &mut unresolved)?;
                 views.push(Self::view(sheet, listed, &pool, &mut dater));
                 continue;
             }

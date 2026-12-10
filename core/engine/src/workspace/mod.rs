@@ -177,6 +177,7 @@ impl Workspace {
             goals,
             columns,
             &crate::compiled::pinning::batch(options),
+            options.trace,
         )
     }
 

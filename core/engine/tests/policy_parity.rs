@@ -3245,3 +3245,215 @@ fn rows_failing_in_a_lane_leave_the_others_on_columns() {
         assert!(paths.laned > 0 && paths.hosted == 0, "{paths:?}");
     }
 }
+
+fn everywhere_matches_version_one(policy: &str, rows: Vec<Value>, columns: bool) {
+    let old = workspace(&[(PATH, policy)], EngineVersion::V1);
+    let new = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let fresh = |row: &Value| request(Variable::from(row.clone()));
+    let early: Vec<_> = rows
+        .iter()
+        .map(|row| new.evaluate_pinned(&fresh(row), &options()))
+        .collect();
+    let requests: Vec<EvaluateRequest> = rows.iter().map(fresh).collect();
+    let batch = new.evaluate_batch_pinned(&requests, &options());
+    for ((row, batched), early) in rows.iter().zip(batch).zip(early) {
+        let single = new.evaluate_pinned(&fresh(row), &options());
+        let shown = |result: Result<_, _>| {
+            result
+                .map(|result: zen_engine::policy::EvaluationResult| {
+                    Built::normalized(result.output.to_value())
+                })
+                .map_err(|error| Outcome::debug(&error))
+        };
+        let want = shown(old.evaluate_pinned(&fresh(row), &options()));
+        let early = shown(early);
+        let single = shown(single);
+        let batched = shown(batched);
+        for (mode, got) in [("first", early), ("single", single), ("batch", batched)] {
+            match (&got, &want) {
+                (Err(got), _) if got.starts_with("Unsupported(") => {
+                    panic!("{mode} refused {row}: {got}")
+                }
+                (Err(_), Err(_)) => {}
+                _ => assert_eq!(got, want, "{mode} {row}"),
+            }
+        }
+    }
+    if columns {
+        columns_match(&old, &new, &rows);
+    }
+}
+
+#[test]
+fn list_items_with_dotted_empty_and_escaped_keys_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string", accounts: "account[]"}, account: {balance: "number?"}},
+      blocks: [
+        {expression: "account.lit", value: "account['a.b'] ?? -1"},
+        {expression: "account.nest", value: "account.a.b ?? -1"},
+        {expression: "account.empty", value: "account[''] ?? -1"},
+        {expression: "account.slash", value: "account['\\'] ?? -1"},
+        {expression: "account.n", value: "len(keys(account))"},
+        {expression: "account.w.x", value: "(account.balance ?? 0) + 1"},
+        {expression: "customer.lits", value: "map(customer.accounts, #['a.b'] ?? 0)"},
+        {expression: "customer.total", value: "sum(map(customer.accounts, #.w.x))"},
+      ],
+    }"#;
+    let rows: Vec<Value> = (0..12)
+        .map(|i| {
+            let n = i as i64;
+            let mut accounts = vec![
+                json!({"balance": n, "a.b": n * 10, "a": {"b": n * 100}, "": n, "\\": -n}),
+                json!({"balance": 1, "a": {"b": 7}}),
+            ];
+            if i % 2 == 1 {
+                accounts.push(json!({"a.b": 3}));
+            }
+            json!({"customer": {"name": format!("n{i}"), "accounts": accounts}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
+}
+
+#[test]
+fn single_objects_with_dotted_and_empty_keys_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string"}},
+      blocks: [
+        {expression: "customer.lit", value: "customer['a.b'] ?? -1"},
+        {expression: "customer.nest", value: "customer.a.b ?? -1"},
+        {expression: "customer.empty", value: "customer[''] ?? -1"},
+      ],
+    }"#;
+    let mut rows: Vec<Value> = (0..6)
+        .map(|i| json!({"customer": {"name": "x", "a.b": i, "a": {"b": i * 10}, "": -i}}))
+        .collect();
+    rows.push(json!({"customer": {"name": "y", "a": {"b": 3}}}));
+    everywhere_matches_version_one(policy, rows, false);
+}
+
+#[test]
+fn irregular_list_values_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string", accounts: "account[]"}, account: {balance: "number?"}},
+      blocks: [
+        {expression: "account.fee", value: "(account.balance ?? 0) * 2"},
+        {expression: "customer.total", value: "sum(map(customer.accounts, #.fee))"},
+      ],
+    }"#;
+    let shapes = [
+        json!("oops"),
+        json!(5),
+        json!(true),
+        json!({}),
+        json!({"balance": 1}),
+        json!([1, 2]),
+        json!(["a"]),
+        json!([[1]]),
+        json!([null]),
+        json!([{"balance": 2}, 3]),
+        json!([{"balance": 2, "a.b": 1, "": 2, "\\": 3}]),
+        Value::Null,
+    ];
+    let mut rows: Vec<Value> = shapes
+        .iter()
+        .cycle()
+        .take(shapes.len() * 2)
+        .enumerate()
+        .map(|(i, accounts)| json!({"customer": {"name": format!("c{i}"), "accounts": accounts}}))
+        .collect();
+    rows.push(json!({"customer": {"name": "none"}}));
+    rows.push(json!({"customer": {"name": "ok", "accounts": [{"balance": 3}]}}));
+    everywhere_matches_version_one(policy, rows, false);
+}
+
+#[test]
+fn member_blocks_reading_the_owner_and_the_whole_item_match_version_one() {
+    let policy = r#"{
+      models: {customer: {income: "number", age: "number?", accounts: "account[]"}, account: {balance: "number?", kind: "string?", active: "boolean?"}},
+      blocks: [
+        {expression: "account.ok", value: "account.kind in ['savings', 'checking']"},
+        {expression: "account.fee", value: "account.balance <= 50 ? 0 : (account.balance <= 200 ? 10 : null)"},
+        {expression: "account.flagged", value: "not account.ok or account.kind == 'savings'"},
+        {match: "account.weight", arms: [["not account.flagged", "account.balance - customer.age"], ["account.active == true", "account.fee + 1"], ["", "account.customer.income + 1"]]},
+        {expression: "account.size", value: "len(keys(account))"},
+        {expression: "account.seen", value: "len(account.customer.accounts)"},
+        {expression: "account.before", value: "count(account.customer.accounts, #.size != null)"},
+      ],
+    }"#;
+    let kinds = ["savings", "other", "checking"];
+    let rows: Vec<Value> = (0..24)
+        .map(|i| {
+            let accounts: Vec<Value> = (0..i % 4)
+                .map(|j| {
+                    let mut account =
+                        json!({"balance": (i * 37 + j * 53) % 400, "kind": kinds[(i + j) % 3]});
+                    if (i + j) % 3 != 0 {
+                        account["active"] = json!((i + j) % 2 == 0);
+                    }
+                    account
+                })
+                .collect();
+            json!({"customer": {"income": 1000 + i, "age": 20 + i % 50, "accounts": accounts}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
+}
+
+#[test]
+fn single_object_iterations_reading_the_owner_and_the_whole_alias_match_version_one() {
+    let policy = r#"{
+      models: {applicant: {name: "string", report: "creditReport"}, creditReport: {score: "number"}},
+      blocks: [
+        {expression: "creditReport.band", value: "creditReport.score > 600 ? 'good' : 'bad'"},
+        {expression: "creditReport.who", value: "creditReport.applicant.name"},
+        {expression: "creditReport.size", value: "len(keys(creditReport))"},
+        {expression: "applicant.seen", value: "applicant.report.band"},
+        {match: "creditReport.tier", arms: [["creditReport.applicant.name == 'a1'", "'one'"], ["len(keys(creditReport)) > 4", "'many'"], ["", "'other'"]]},
+      ],
+    }"#;
+    let rows: Vec<Value> = (0..16)
+        .map(|i| {
+            let mut report = json!({"score": 500 + i * 40});
+            match i % 3 {
+                1 => report["applicant"] = json!({"name": format!("inner{i}")}),
+                2 => report["extra"] = json!(i),
+                _ => {}
+            }
+            json!({"applicant": {"name": format!("a{i}"), "report": report}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
+}
+
+#[test]
+fn member_writes_into_existing_item_objects_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string", accounts: "account[]"}, account: {balance: "number?"}},
+      blocks: [
+        {expression: "account.w.x", value: "(account.balance ?? 0) + 1"},
+        {expression: "account.whole", value: "account.w"},
+        {expression: "account.wx", value: "account.w.x ?? -1"},
+        {expression: "account.wy", value: "account.w.y ?? -1"},
+        {expression: "account.n", value: "len(keys(account))"},
+        {expression: "customer.total", value: "sum(map(customer.accounts, #.w.x ?? 0))"},
+      ],
+    }"#;
+    let shapes = [
+        json!({"balance": 1, "w": {"x": 9, "y": 2}}),
+        json!({"balance": 2, "w": 5}),
+        json!({"balance": 3, "w": null}),
+        json!({"balance": 4}),
+        json!({"w": {"y": 7}}),
+        json!({"balance": 5, "w": "text", "wx": 3}),
+    ];
+    let rows: Vec<Value> = (0..18)
+        .map(|i| {
+            let accounts: Vec<Value> = (0..=i % 3)
+                .map(|j| shapes[(i + j) % shapes.len()].clone())
+                .collect();
+            json!({"customer": {"name": format!("c{i}"), "accounts": accounts}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
+}

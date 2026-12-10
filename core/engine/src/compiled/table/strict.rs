@@ -65,7 +65,8 @@ impl Strict {
                     Some(source) => {
                         Bits::set(&mut filled, index, true);
                         cells.push(Some(
-                            LaneProgram::compile_term(source).map_err(|e| e.to_string())?,
+                            LaneProgram::compile_term(source, ir.label(index, column.id))
+                                .map_err(|e| e.to_string())?,
                         ));
                     }
                     None => cells.push(None),
@@ -93,11 +94,8 @@ impl Table {
         self.words
     }
 
-    pub fn fields(&self) -> impl Iterator<Item = &LaneProgram> {
-        self.columns.iter().filter_map(|column| match column {
-            Column::Field { field, .. } => Some(field.as_ref()),
-            Column::Plain { .. } => None,
-        })
+    pub fn field(&self, input: usize) -> Option<&LaneProgram> {
+        self.columns.get(input)?.field()
     }
 
     pub fn inputs(&self) -> impl Iterator<Item = (usize, Option<&LaneProgram>)> {

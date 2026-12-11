@@ -4,7 +4,8 @@ use crate::lane::mask::{LaneSet, Lanes, Mask};
 use crate::lane::ops::Ops;
 use crate::lane::output::{Item, Items};
 use crate::lane::program::{Const, Input, Kind, Operand, Program, Reg};
-use crate::lane::scaled::Scaled;
+use crate::lane::scaled::{Kernel, Scaled};
+use crate::lane::ShortKey;
 use crate::variable::Variable;
 use crate::vm::VMError;
 use rust_decimal::Decimal;
@@ -56,7 +57,9 @@ pub struct Frame<M: LaneSet = Mask> {
     pub(super) soft: Vec<(usize, u32, Fault)>,
     pub(super) views: Vec<Reg>,
     pub(super) elements: Vec<u32>,
+    pub(super) origin: Option<usize>,
     pub(super) prefixes: Vec<Prefixes>,
+    pub(super) found: Prefixes,
     pub(super) picks: Vec<u8>,
     pub(super) unpacks: Unpacks<M>,
 }
@@ -72,6 +75,53 @@ pub(super) struct Prefixes {
     pub(super) id: Option<(usize, usize, usize)>,
     pub(super) words: Vec<u64>,
     pub(super) lens: Vec<u32>,
+}
+
+impl Prefixes {
+    pub(super) fn read(
+        &mut self,
+        data: &[u8],
+        spans: impl ExactSizeIterator<Item = (usize, usize)>,
+    ) {
+        self.words.resize(spans.len(), 0);
+        self.lens.resize(spans.len(), 0);
+        for (((a, b), len), word) in spans.zip(&mut self.lens).zip(&mut self.words) {
+            let size = b.wrapping_sub(a);
+            (*len, *word) = match a <= b && b <= data.len() {
+                true => (
+                    u32::try_from(size).unwrap_or(u32::MAX),
+                    ShortKey::at(data, a, size),
+                ),
+                false => (u32::MAX, 0),
+            };
+        }
+    }
+
+    pub(super) fn hits<'d, M: LaneSet>(
+        &self,
+        k: &[u8],
+        text: impl Fn(usize) -> Option<&'d [u8]>,
+    ) -> M {
+        let (n, key) = (u32::try_from(k.len()).unwrap_or(u32::MAX), ShortKey::of(k));
+        let mut hits = M::none(self.lens.len());
+        for (chunk, (lens, words)) in self.lens.chunks(64).zip(self.words.chunks(64)).enumerate() {
+            let mut bits = 0u64;
+            for (i, (len, word)) in lens.iter().zip(words).enumerate() {
+                bits |= (((*len == n) & (*word == key)) as u64) << i;
+            }
+            if k.len() > 8 {
+                let mut left = bits;
+                while left != 0 {
+                    if text(chunk * 64 + left.trailing_zeros() as usize) != Some(k) {
+                        bits &= !(left & left.wrapping_neg());
+                    }
+                    left &= left - 1;
+                }
+            }
+            hits.set_word(chunk, bits);
+        }
+        hits
+    }
 }
 
 #[derive(Debug, Default)]
@@ -585,6 +635,15 @@ impl<M: LaneSet> Frame<M> {
     }
 
     #[inline]
+    pub(super) fn null(&mut self, reg: Reg, lane: usize) {
+        let at = self.at(reg, lane);
+        self.regs[at] = Variable::Null;
+        if self.kinds[reg as usize] != Kind::Dyn {
+            self.boxed[reg as usize].set(lane);
+        }
+    }
+
+    #[inline]
     pub(super) fn set(&mut self, reg: Reg, lane: usize, value: Variable) {
         let at = self.at(reg, lane);
         let r = reg as usize;
@@ -760,7 +819,12 @@ impl<M: LaneSet> Frame<M> {
         let width = self.width;
         let all = M::all(width);
         let base = dst as usize * width;
-        match (self.kinds[dst as usize], a, b) {
+        let (x, y) = match (a, b) {
+            (Variable::Null, y) => (y, y),
+            (x, Variable::Null) => (x, x),
+            pair => pair,
+        };
+        match (self.kinds[dst as usize], x, y) {
             (Kind::Num, Variable::Number(x), Variable::Number(y)) => {
                 let (Some(x), Some(y)) = (Scaled::parts(x), Scaled::parts(y)) else {
                     return false;
@@ -793,7 +857,20 @@ impl<M: LaneSet> Frame<M> {
             _ => return false,
         }
         self.boxed[dst as usize] &= !all;
+        for (value, lanes) in [(a, pick), (b, all & !pick)] {
+            if matches!(value, Variable::Null) {
+                self.fill_null(dst, lanes);
+            }
+        }
         true
+    }
+
+    pub(super) fn fill_null(&mut self, reg: Reg, lanes: M) {
+        let base = reg as usize * self.width;
+        for lane in Lanes::of(lanes) {
+            self.regs[base + lane] = Variable::Null;
+        }
+        self.boxed[reg as usize] |= lanes;
     }
 
     #[inline]
@@ -938,10 +1015,8 @@ impl<M: LaneSet> Frame<M> {
         if lanes == M::all(s.len()) {
             return (s.iter().fold(0u8, |acc, x| acc | (x ^ first)) == 0).then_some(first);
         }
-        let mixed = s.iter().enumerate().fold(0u8, |acc, (lane, x)| {
-            acc | ((x ^ first) & (lanes.get(lane) as u8).wrapping_neg())
-        });
-        (mixed == 0).then_some(first)
+        let same = Kernel::threshold::<M, _>(s, first, |o| o.is_eq());
+        (lanes & !same).is_empty().then_some(first)
     }
 
     #[inline]

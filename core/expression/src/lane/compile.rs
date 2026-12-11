@@ -8,7 +8,7 @@ use crate::lane::effect::{Effect, Literal};
 use crate::lane::ops::Ops;
 use crate::lane::program::{
     Binary, ClosureOp, Const, FoldOp, Input, Kind, Layout, Load, LoadCall, MaskId, NumCmp, NumOp,
-    ObjectKey, Op, Operand, Program, Reg, Step, Subject, SwitchOp,
+    ObjectKey, Op, Operand, Program, Reg, Step, Subject, SwitchOp, Tally,
 };
 use crate::lane::scaled::Scaled;
 use crate::lexer::{ArithmeticOperator, ComparisonOperator, LogicalOperator, Operator};
@@ -27,6 +27,7 @@ struct Builder {
     free: [Vec<Reg>; 6],
     pinned: Vec<Reg>,
     fixed: Vec<Reg>,
+    nulls: Vec<Reg>,
     mask: MaskId,
     imports: Vec<(Reg, Reg)>,
     element_key: Option<String>,
@@ -370,18 +371,18 @@ impl<'a> LaneCompiler<'a> {
     }
 
     pub fn compile_named(
-        roots: &[(&'a str, &'a Node<'a>, bool)],
+        roots: &[(&'a str, &'a Node<'a>)],
         hints: Option<&'a Hints>,
     ) -> Result<Program> {
         let keyed: Vec<&str> = roots
             .iter()
-            .map(|(k, _, _)| *k)
+            .map(|(k, _)| *k)
             .filter(|k| !k.is_empty())
             .collect();
         let nested = keyed
             .iter()
             .any(|a| keyed.iter().any(|b| DotPath::under(b, a)));
-        if nested || roots.iter().any(|(_, n, _)| Self::assigns(n)) {
+        if nested || roots.iter().any(|(_, n)| Self::assigns(n)) {
             return Err(CompilerError::UnexpectedErrorNode);
         }
         let mut compiler = LaneCompiler {
@@ -404,12 +405,10 @@ impl<'a> LaneCompiler<'a> {
             draws: Default::default(),
         };
         let mut outputs = Vec::with_capacity(roots.len());
-        for (key, root, output) in roots.iter() {
-            if *output {
-                compiler.emit(Op::Stage {
-                    index: outputs.len() as u32,
-                });
-            }
+        for (key, root) in roots {
+            compiler.emit(Op::Stage {
+                index: outputs.len() as u32,
+            });
             compiler.number(root, 0);
             let out = compiler.node(root)?;
             if compiler.unresolved || compiler.writes_env {
@@ -428,9 +427,7 @@ impl<'a> LaneCompiler<'a> {
                 false => out,
             };
             compiler.top().pinned.push(out);
-            if *output {
-                outputs.push(out);
-            }
+            outputs.push(out);
             if let (false, Some(named)) = (key.is_empty(), compiler.named.as_mut()) {
                 match named.iter_mut().find(|(k, _)| k == key) {
                     Some(entry) => entry.1 = out,
@@ -878,18 +875,16 @@ impl<'a> LaneCompiler<'a> {
     }
 
     fn constant(&mut self, value: Const) -> Reg {
-        let kind = match value {
-            Const::Number(_) => Kind::Num,
-            Const::Bool(_) => Kind::Bool,
-            Const::String(_) => Kind::Str,
-            Const::Date(_) => Kind::Date,
-            _ => Kind::Dyn,
-        };
+        let null = value.kind().is_none();
+        let kind = value.kind().unwrap_or(Kind::Dyn);
         let id = self.const_id(value);
         let dst = match kind {
             Kind::Str | Kind::Dyn => self.top().pin(kind),
             _ => self.alloc_kind(kind),
         };
+        if null {
+            self.top().nulls.push(dst);
+        }
         self.emit(Op::Const { dst, id });
         dst
     }
@@ -1450,6 +1445,63 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
+    fn quotient(&mut self) {
+        let program = &self.top().program;
+        let [.., Step {
+            mask,
+            op:
+                Op::Num {
+                    dst: ratio,
+                    op: NumOp::Divide,
+                    a,
+                    b,
+                },
+        }, Step {
+            mask: rounded,
+            op:
+                Op::Call {
+                    dst,
+                    kind: FunctionKind::Internal(InternalFunction::Round),
+                    args,
+                    ..
+                },
+        }] = program.steps.as_slice()
+        else {
+            return;
+        };
+        let places = match args.as_ref() {
+            [Input::Reg(r)] if r == ratio => Some(0),
+            [Input::Reg(r), Input::Const(id)] if r == ratio => {
+                match &program.consts[*id as usize] {
+                    Const::Number(n) if n.is_integer() => n.to_u8(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(places) = places.filter(|places| *places <= 9 && mask == rounded) else {
+            return;
+        };
+        let (mask, dst, a, b) = (*mask, *dst, *a, *b);
+        let rest = self.top().mask();
+        let steps = &mut self.top().program.steps;
+        let at = steps.len() - 2;
+        steps[at..].iter_mut().for_each(|step| step.mask = rest);
+        steps.insert(
+            at,
+            Step {
+                mask,
+                op: Op::Quotient {
+                    dst,
+                    a,
+                    b,
+                    places,
+                    rest,
+                },
+            },
+        );
+    }
+
     fn fold_region(&mut self, start: usize, mask: MaskId, function: InternalFunction, dst: Reg) {
         if self.top().kind(dst) != Kind::Num {
             return;
@@ -1459,7 +1511,7 @@ impl<'a> LaneCompiler<'a> {
             return;
         }
         let plain = |c: &ClosureOp| c.imports.is_empty() && !c.sequential;
-        let shape = match steps {
+        let found = match steps {
             [Step {
                 op: Op::Closure(filter),
                 ..
@@ -1473,20 +1525,19 @@ impl<'a> LaneCompiler<'a> {
                 && map.kind == ClosureFunction::Map
                 && map.source.is_none()
                 && map.list == filter.dst
-                && plain(filter)
+                && !filter.sequential
                 && plain(map)
                 && *out == dst
                 && matches!(args.as_ref(), [Input::Reg(r)] if *r == map.dst) =>
             {
-                filter
+                let flag = Self::element_field(&filter.body)
+                    .filter(|(_, default)| default.is_none() && plain(filter));
+                let source = filter
                     .source
                     .as_ref()
-                    .map(|(_, site)| *site)
-                    .zip(Self::element_field(&filter.body).filter(|(_, d)| d.is_none()))
-                    .zip(Self::element_field(&map.body))
-                    .map(|((site, (key, _)), (field, default))| {
-                        (site, Some(key), field, default, filter.guarded)
-                    })
+                    .zip(flag)
+                    .map(|((_, site), (key, _))| (*site, Some(key), filter.guarded));
+                Self::element_field(&map.body).map(|number| (source, number))
             }
             [Step {
                 op: Op::Closure(map),
@@ -1501,25 +1552,20 @@ impl<'a> LaneCompiler<'a> {
             {
                 map.source
                     .as_ref()
-                    .map(|(_, site)| *site)
                     .zip(Self::element_field(&map.body))
-                    .map(|(site, (field, default))| (site, None, field, default, map.guarded))
+                    .map(|((_, site), number)| (Some((*site, None, map.guarded)), number))
             }
             _ => None,
         };
-        let Some((site, filter, field, default, guarded)) = shape else {
+        let Some((source, (field, default))) = found else {
             return;
         };
         let rest = self.top().mask();
-        let builder = self.top();
-        builder.program.steps[start..]
-            .iter_mut()
-            .for_each(|step| step.mask = rest);
-        builder.program.steps.insert(
-            start,
-            Step {
-                mask,
-                op: Op::Fold(Box::new(FoldOp {
+        let steps = &mut self.top().program.steps;
+        steps[start..].iter_mut().for_each(|step| step.mask = rest);
+        match (source, &mut steps[start].op) {
+            (Some((site, filter, guarded)), _) => {
+                let fold = FoldOp {
                     dst,
                     function,
                     site,
@@ -1528,9 +1574,22 @@ impl<'a> LaneCompiler<'a> {
                     default,
                     guarded,
                     rest,
-                })),
-            },
-        );
+                };
+                let op = Op::Fold(Box::new(fold));
+                steps.insert(start, Step { mask, op });
+            }
+            (None, Op::Closure(filter)) => {
+                filter.tally = Some(Tally {
+                    dst,
+                    function,
+                    field,
+                    default,
+                    rest,
+                });
+                steps[start].mask = mask;
+            }
+            _ => {}
+        }
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
@@ -1601,21 +1660,8 @@ impl<'a> LaneCompiler<'a> {
         let Some((subject, arms, fallback)) = self.switch_arms(node) else {
             return Err(CompilerError::UnexpectedErrorNode);
         };
-        let kinds: Vec<Kind> = arms
-            .iter()
-            .map(|(_, value)| value)
-            .chain(std::iter::once(&fallback))
-            .map(|value| match value {
-                Const::Number(_) => Kind::Num,
-                Const::Bool(_) => Kind::Bool,
-                Const::String(_) => Kind::Str,
-                _ => Kind::Dyn,
-            })
-            .collect();
-        let kind = match kinds.iter().all(|k| *k == kinds[0]) {
-            true => kinds[0],
-            false => Kind::Dyn,
-        };
+        let values = arms.iter().map(|(_, value)| value);
+        let kind = Kind::shared(values.chain(std::iter::once(&fallback)).map(Const::kind));
         let cases: Box<[Arc<str>]> = arms.iter().map(|(text, _)| Arc::from(*text)).collect();
         let values: Box<[u32]> = arms
             .into_iter()
@@ -1676,8 +1722,8 @@ impl<'a> LaneCompiler<'a> {
     fn merge(&mut self, mask: MaskId, a: Reg, b: Reg) -> Reg {
         self.release(a);
         self.release(b);
-        let (ka, kb) = (self.kind(a), self.kind(b));
-        let dst = self.alloc_kind(if ka == kb { ka } else { Kind::Dyn });
+        let kinds = [a, b].map(|r| (!self.top().nulls.contains(&r)).then(|| self.kind(r)));
+        let dst = self.alloc_kind(Kind::shared(kinds.into_iter()));
         self.emit(Op::Merge { dst, mask, a, b });
         dst
     }
@@ -2167,12 +2213,7 @@ impl<'a> LaneCompiler<'a> {
                 let cond = self.node(condition)?;
                 let (a, b) = (Self::literal(on_true), Self::literal(on_false));
                 let (a, b) = (a.unwrap_or(Const::Null), b.unwrap_or(Const::Null));
-                let kind = match (&a, &b) {
-                    (Const::Number(_), Const::Number(_)) => Kind::Num,
-                    (Const::Bool(_), Const::Bool(_)) => Kind::Bool,
-                    (Const::String(_), Const::String(_)) => Kind::Str,
-                    _ => Kind::Dyn,
-                };
+                let kind = Kind::shared([a.kind(), b.kind()].into_iter());
                 let (a, b) = (self.const_id(a), self.const_id(b));
                 self.release(cond);
                 let dst = self.alloc_kind(kind);
@@ -2285,7 +2326,9 @@ impl<'a> LaneCompiler<'a> {
                         .iter()
                         .map(|a| self.arg(a))
                         .collect::<Result<Vec<_>>>()?;
-                    self.call(kind.clone(), args)
+                    let dst = self.call(kind.clone(), args);
+                    self.quotient();
+                    dst
                 }
                 FunctionKind::Closure(closure) => {
                     let argument = |index: usize| {
@@ -2357,6 +2400,7 @@ impl<'a> LaneCompiler<'a> {
                         sequential,
                         select: false,
                         guarded,
+                        tally: None,
                     })));
                     dst
                 }

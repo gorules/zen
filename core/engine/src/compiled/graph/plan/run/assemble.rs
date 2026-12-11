@@ -374,7 +374,7 @@ impl CompiledGraph {
         traces.reserved = trace.reserved;
         let requests = match trace.source {
             super::trace::Source::Rows { requests, .. } => {
-                crate::compiled::trace::Requests::Owned(requests.to_vec())
+                crate::compiled::trace::Requests::Owned(requests)
             }
             super::trace::Source::Derived { data, reserved } => {
                 traces.derived = Some(reserved);

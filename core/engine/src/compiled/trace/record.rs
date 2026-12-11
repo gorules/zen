@@ -1,4 +1,4 @@
-use super::batch::{Cols, Facts};
+use super::batch::{Cols, Facts, ResultKeys};
 use super::collect::{Fact, Hit, Level, Slot, Template};
 use crate::compiled::leaf::Leaf;
 use smallvec::SmallVec;
@@ -35,7 +35,7 @@ pub(crate) struct Probe {
 }
 
 pub(crate) enum LoopBody {
-    Results,
+    Results(Arc<ResultKeys>),
     FirstDerived,
     Table { first: bool },
     Other,
@@ -389,14 +389,14 @@ impl KernelFacts {
                 spans
                     .iter()
                     .map(|&(start, count)| {
-                        Fact::Items(items[start as usize..(start + count) as usize].to_vec())
+                        Fact::Items(items[start as usize..(start + count) as usize].into())
                     })
                     .collect(),
             ));
         }
         let inner = match inner {
-            LoopBody::Results => {
-                let (keys, leaves) = self
+            LoopBody::Results(keys) => {
+                let (_, leaves) = self
                     .results
                     .filter(|(_, leaves)| leaves.iter().all(|leaf| leaf.len() >= end))
                     .ok_or("loop")?;
@@ -543,7 +543,7 @@ impl NodeRecorder {
     }
 
     pub(crate) fn sub_decision(&self, recording: Recording) {
-        self.set(Fact::Sub(Box::new(recording)));
+        self.set(Fact::Sub(Rc::new(recording)));
     }
 
     pub(crate) fn item(&self, data: Option<Variable>) -> Fact {
@@ -554,7 +554,7 @@ impl NodeRecorder {
     }
 
     pub(crate) fn items(&self, items: Vec<Fact>) {
-        self.set(Fact::Items(items));
+        self.set(Fact::Items(items.into()));
     }
 
     pub(crate) fn take(&self) -> Fact {

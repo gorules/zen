@@ -1,10 +1,11 @@
 use crate::compiled::graph::{Body, CompiledGraph, Kind, Step};
+use crate::compiled::trace::batch::ResultKeys;
 use crate::compiled::trace::record::LoopBody;
 use crate::model::DecisionNodeKind;
 use std::sync::Arc;
 
 impl CompiledGraph {
-    fn original(step: &Step) -> Option<(Vec<&Arc<str>>, &[Arc<str>])> {
+    fn original(step: &Step) -> Option<(Vec<&Arc<str>>, &Arc<[Arc<str>]>)> {
         let (Kind::Node { body, .. }, DecisionNodeKind::ExpressionNode { content }) =
             (&step.kind, &step.node.kind)
         else {
@@ -28,13 +29,29 @@ impl CompiledGraph {
         })
     }
 
-    pub(in crate::compiled::graph) fn named_results(step: &Step) -> Option<Arc<[Arc<str>]>> {
-        let (original, _) = Self::original(step)?;
-        let names: Vec<&str> = original.iter().map(|key| key.as_ref()).collect();
-        (!Self::overlapping(&names)).then(|| original.into_iter().cloned().collect())
+    pub(in crate::compiled::graph) fn results(step: &Step) -> Option<&Arc<ResultKeys>> {
+        let build = || {
+            let Kind::Node { transform, .. } = &step.kind else {
+                return None;
+            };
+            let (original, keys) = Self::original(step)?;
+            let names: Vec<&str> = original.iter().map(|key| key.as_ref()).collect();
+            let named = !Self::overlapping(&names);
+            let keys = match named {
+                true => original.into_iter().cloned().collect(),
+                false => keys.clone(),
+            };
+            let prefix = transform.output_path.as_deref();
+            Some(Arc::new(ResultKeys::new(keys, named, prefix)))
+        };
+        step.results.get_or_init(build).as_ref()
     }
 
     pub(in crate::compiled::graph) fn derived_refs(step: &Step) -> bool {
+        *step.derived.get_or_init(|| Self::derivable(step))
+    }
+
+    fn derivable(step: &Step) -> bool {
         let DecisionNodeKind::DecisionTableNode { content } = &step.node.kind else {
             return false;
         };
@@ -64,7 +81,10 @@ impl CompiledGraph {
             Kind::Node {
                 body: Body::Expression { .. },
                 ..
-            } if Self::entry_results(step) => LoopBody::Results,
+            } if Self::entry_results(step) => match Self::results(step) {
+                Some(keys) => LoopBody::Results(keys.clone()),
+                None => LoopBody::Other,
+            },
             Kind::Node {
                 body: Body::Table(table),
                 ..

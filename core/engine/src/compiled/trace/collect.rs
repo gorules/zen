@@ -1,9 +1,10 @@
 use super::format::graph::{cell_field, cell_parts};
 use super::value::write_str;
 use smallvec::SmallVec;
+use std::rc::Rc;
 use std::sync::Arc;
 use zen_types::decision::{DecisionNode, DecisionNodeKind};
-use zen_types::variable::{Variable, VariableMap};
+use zen_types::variable::{Shape, Variable, VariableMap};
 
 pub type Slot = u32;
 
@@ -451,8 +452,8 @@ pub enum Fact {
     Hit(Hit),
     Hits(Vec<Hit>),
     Branches(SmallVec<[u32; 4]>),
-    Sub(Box<Level>),
-    Items(Vec<Fact>),
+    Sub(Rc<Level>),
+    Items(Rc<[Fact]>),
 }
 
 #[derive(Clone)]
@@ -483,6 +484,12 @@ impl Level {
         self.records.push(record);
     }
 
+    pub(crate) fn reserved(&self) -> bool {
+        self.records.iter().any(|r| {
+            super::rows::reserved(&r.input) || super::rows::reserved(&r.output) || r.fact.reserved()
+        })
+    }
+
     pub fn strip(&mut self, key: &str) {
         for r in &mut self.records {
             r.fact.strip(key);
@@ -499,13 +506,29 @@ impl Level {
 }
 
 impl Fact {
+    fn reserved(&self) -> bool {
+        let held = |(key, value): &(Arc<str>, Variable)| {
+            super::rows::reserved_key(key) || super::rows::reserved(value)
+        };
+        let hit = |h: &Hit| h.refs.iter().flatten().any(held);
+        match self {
+            Fact::None | Fact::Branches(_) => false,
+            Fact::Data(v) => super::rows::reserved(v),
+            Fact::Results(m) => m.iter().any(held),
+            Fact::Hit(h) => hit(h),
+            Fact::Hits(hs) => hs.iter().any(hit),
+            Fact::Sub(level) => level.reserved(),
+            Fact::Items(items) => items.iter().any(Fact::reserved),
+        }
+    }
+
     fn strip(&mut self, key: &str) {
         match self {
             Fact::Results(m) => m.retain(|(k, _)| &**k != key),
             Fact::Hit(h) => h.strip(key),
             Fact::Hits(hs) => hs.iter_mut().for_each(|h| h.strip(key)),
-            Fact::Sub(level) => level.strip(key),
-            Fact::Items(items) => items.iter_mut().for_each(|f| f.strip(key)),
+            Fact::Sub(level) => Rc::make_mut(level).strip(key),
+            Fact::Items(items) => Rc::make_mut(items).iter_mut().for_each(|f| f.strip(key)),
             Fact::None | Fact::Data(_) | Fact::Branches(_) => {}
         }
     }
@@ -519,18 +542,30 @@ impl Fact {
             Fact::Hits(hs) => hs
                 .iter_mut()
                 .for_each(|h| h.refs.iter_mut().flatten().for_each(|(_, v)| visit(v))),
-            Fact::Sub(level) => level.values_mut(visit),
-            Fact::Items(items) => items.iter_mut().for_each(|f| f.values_mut(visit)),
+            Fact::Sub(level) => Rc::make_mut(level).values_mut(visit),
+            Fact::Items(items) => Rc::make_mut(items)
+                .iter_mut()
+                .for_each(|f| f.values_mut(visit)),
         }
     }
 }
 
-fn object(entries: Vec<(&str, Variable)>) -> Variable {
-    let mut map = VariableMap::with_capacity(entries.len());
-    for (k, v) in entries {
-        map.insert(k.into(), v);
+fn object<const N: usize>(keys: &'static [&'static str; N], values: [Variable; N]) -> Variable {
+    thread_local! {
+        static SHAPES: std::cell::RefCell<Vec<(usize, std::rc::Rc<Shape>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
-    Variable::from_object(map)
+    let id = keys.as_ptr() as usize;
+    let shape = SHAPES.with_borrow_mut(|shapes| {
+        if let Some((_, shape)) = shapes.iter().find(|(at, _)| *at == id) {
+            return shape.clone();
+        }
+        let symbols: Vec<zen_types::symbol::Symbol> = keys.iter().map(|&k| k.into()).collect();
+        let shape = Shape::of(&symbols);
+        shapes.push((id, shape.clone()));
+        shape
+    });
+    Variable::from_object(VariableMap::from_shape(shape, values))
 }
 
 impl Hit {
@@ -564,14 +599,14 @@ impl Hit {
                 cells.insert((&**k).into(), Variable::String((&**v).into()));
             }
         }
-        object(vec![
-            (
-                "index",
+        object(
+            &["index", "reference_map", "rule"],
+            [
                 Variable::Number(rust_decimal::Decimal::from(self.rule)),
-            ),
-            ("reference_map", Variable::from_object(refs)),
-            ("rule", Variable::from_object(cells)),
-        ])
+                Variable::from_object(refs),
+                Variable::from_object(cells),
+            ],
+        )
     }
 }
 
@@ -585,7 +620,7 @@ impl Fact {
             Fact::Results(m) => {
                 let mut map = VariableMap::with_capacity(m.len());
                 for (k, v) in m {
-                    map.insert((&**k).into(), object(vec![("result", v.clone())]));
+                    map.insert((&**k).into(), object(&["result"], [v.clone()]));
                 }
                 Variable::from_object(map)
             }
@@ -606,10 +641,10 @@ impl Fact {
                             .and_then(|n| n.statements.get(*i as usize))
                             .map(|s| Variable::String((&**s).into()))
                             .unwrap_or(Variable::Null);
-                        object(vec![("id", id)])
+                        object(&["id"], [id])
                     })
                     .collect();
-                object(vec![("statements", Variable::from_array(statements))])
+                object(&["statements"], [Variable::from_array(statements)])
             }
             Fact::Sub(level) => level.legacy(),
             Fact::Items(items) => Variable::from_array(
@@ -661,9 +696,7 @@ impl Level {
                     output: r.output.clone(),
                     name,
                     id,
-                    performance: Some(Arc::from(
-                        format!("{:.1?}", std::time::Duration::from_nanos(r.ns)).as_str(),
-                    )),
+                    performance: Some(super::core::perf_text(r.ns, |text| Arc::from(text))),
                     trace_data,
                     order: order as u32,
                 },
@@ -680,19 +713,27 @@ impl Level {
             let name = node
                 .map(|n| n.node.name.clone())
                 .unwrap_or_else(|| id.clone());
-            let performance = format!("{:.1?}", std::time::Duration::from_nanos(r.ns));
-            let entry = object(vec![
-                ("id", Variable::String((&*id).into())),
-                ("name", Variable::String((&*name).into())),
-                ("input", r.input.clone()),
-                ("output", r.output.clone()),
-                (
+            let performance = super::core::perf_text(r.ns, |text| Variable::String(text.into()));
+            let entry = object(
+                &[
+                    "id",
+                    "name",
+                    "input",
+                    "output",
                     "order",
+                    "performance",
+                    "traceData",
+                ],
+                [
+                    Variable::String((&*id).into()),
+                    Variable::String((&*name).into()),
+                    r.input.clone(),
+                    r.output.clone(),
                     Variable::Number(rust_decimal::Decimal::from(order)),
-                ),
-                ("performance", Variable::String(performance.as_str().into())),
-                ("traceData", r.fact.legacy(node, &r.input)),
-            ]);
+                    performance,
+                    r.fact.legacy(node, &r.input),
+                ],
+            );
             map.insert((&*id).into(), entry);
         }
         Variable::from_object(map)

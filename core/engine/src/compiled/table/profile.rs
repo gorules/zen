@@ -109,8 +109,6 @@ pub(crate) struct TableIr<'t> {
 }
 
 impl<'t> TableIr<'t> {
-    const FILLED: usize = 64;
-
     pub fn graph(content: &'t DecisionTableContent) -> Self {
         Self {
             profile: Profile::GRAPH,
@@ -314,34 +312,8 @@ impl<'t> TableIr<'t> {
         self
     }
 
-    fn present<'a>(&'a self, id: &'a str) -> impl Iterator<Item = bool> + 'a {
-        self.raw
-            .iter()
-            .map(move |rule| rule.get(id).is_some_and(|cell| !cell.is_empty()))
-    }
-
-    pub fn used(&self, id: &str) -> bool {
-        self.present(id).any(|present| present)
-    }
-
     pub fn written(&self) -> impl Iterator<Item = &OutputIr<'t>> {
         self.outputs.iter().filter(|o| !o.path.is_empty())
-    }
-
-    pub fn filled(&self) -> bool {
-        self.scalar()
-            && self
-                .written()
-                .all(|o| self.present(o.id).all(|present| present))
-    }
-
-    pub fn scalar(&self) -> bool {
-        self.raw.len() <= Self::FILLED
-            && self.written().next().is_some()
-            && self.written().all(|o| !o.collect)
-            && self.inputs.iter().all(|input| {
-                input.field.is_some_and(|f| !f.trim().is_empty()) || !self.used(input.id)
-            })
     }
 }
 

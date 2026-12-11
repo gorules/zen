@@ -59,24 +59,7 @@ enum Source {
     Single(Term),
     Many(Arc<[(String, Term)]>, bool),
     Cells(Arc<[Term]>),
-    Fused(Arc<[Fusion]>),
-}
-
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub enum Fusion {
-    Output {
-        key: String,
-        source: String,
-    },
-    Hidden {
-        key: String,
-        source: String,
-    },
-    Rules {
-        key: String,
-        rules: Vec<(Vec<(String, String)>, String)>,
-    },
+    Fused(Arc<[(String, String)]>),
 }
 
 #[derive(Debug, Clone)]
@@ -354,85 +337,22 @@ impl LaneProgram {
         })
     }
 
-    pub fn compile_fused(entries: &[Fusion]) -> Result<Self, IsolateError> {
+    pub fn compile_fused(entries: &[(String, String)]) -> Result<Self, IsolateError> {
         Self::compile_fused_with(entries, None)
     }
 
-    fn compile_fused_with(entries: &[Fusion], hints: Option<&Hints>) -> Result<Self, IsolateError> {
+    fn compile_fused_with(
+        entries: &[(String, String)],
+        hints: Option<&Hints>,
+    ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
         let mut lexer = Lexer::new();
-        let mut roots: Vec<(&str, &Node, bool)> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let (key, root, output) = match entry {
-                Fusion::Output { key, source } | Fusion::Hidden { key, source } => {
-                    let tokens = lexer.tokenize(&bump, source)?;
-                    let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-                    parsed.error()?;
-                    (
-                        key.as_str(),
-                        parsed.root,
-                        matches!(entry, Fusion::Output { .. }),
-                    )
-                }
-                Fusion::Rules { key, rules } => {
-                    let mut targets: Vec<(&str, &Node)> = Vec::new();
-                    for (field, _) in rules.iter().flat_map(|(cells, _)| cells.iter()) {
-                        if targets.iter().any(|(f, _)| *f == field.as_str()) {
-                            continue;
-                        }
-                        let tokens = lexer.tokenize(&bump, field)?;
-                        let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-                        parsed.error()?;
-                        targets.push((field.as_str(), parsed.root));
-                    }
-                    let mut chain: &Node = bump.alloc(Node::Null);
-                    for (cells, value) in rules.iter().rev() {
-                        let tokens = lexer.tokenize(&bump, value)?;
-                        let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-                        parsed.error()?;
-                        let on_true = parsed.root;
-                        let mut condition: Option<&Node> = None;
-                        for (field, cell) in cells {
-                            let tokens = lexer.tokenize(&bump, cell)?;
-                            let parsed = Parser::try_new(&tokens, &bump)?.unary().parse();
-                            parsed.error()?;
-                            let closure = std::cell::Cell::new(false);
-                            parsed.root.walk(|node| {
-                                if matches!(node, Node::Closure { .. }) {
-                                    closure.set(true);
-                                }
-                            });
-                            if closure.get() {
-                                return Err(Self::unsupported("closure in rule"));
-                            }
-                            let target = targets
-                                .iter()
-                                .find(|(f, _)| *f == field.as_str())
-                                .map(|(_, node)| *node)
-                                .ok_or_else(|| Self::unsupported("rule"))?;
-                            let test = Self::substituted(&bump, parsed.root, target, None)
-                                .ok_or_else(|| Self::unsupported("rule"))?;
-                            condition = Some(match condition {
-                                None => test,
-                                Some(left) => bump.alloc(Node::Binary {
-                                    left,
-                                    operator: crate::lexer::Operator::Logical(
-                                        crate::lexer::LogicalOperator::And,
-                                    ),
-                                    right: test,
-                                }),
-                            });
-                        }
-                        chain = bump.alloc(Node::Conditional {
-                            condition: condition.unwrap_or_else(|| bump.alloc(Node::Bool(true))),
-                            on_true,
-                            on_false: chain,
-                        });
-                    }
-                    (key.as_str(), chain, true)
-                }
-            };
-            roots.push((key, root, output));
+        let mut roots: Vec<(&str, &Node)> = Vec::with_capacity(entries.len());
+        for (key, source) in entries {
+            let tokens = lexer.tokenize(&bump, source)?;
+            let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
+            parsed.error()?;
+            roots.push((key, parsed.root));
         }
         let mut program = LaneCompiler::compile_named(&roots, hints)?;
         program.isolated = true;
@@ -537,15 +457,15 @@ impl LaneProgram {
             };
             let column = &columns[i].1;
             let rest = &segments[split..];
-            if let (true, true, Values::List { child, .. }) = (each, rest.is_empty(), column.values)
-            {
+            let items = column.items().filter(|_| each);
+            if let (true, Some(child)) = (rest.is_empty(), items) {
                 return match child.kind() {
                     Kind::Dyn => None,
                     kind => Some(kind),
                 };
             }
-            if let (true, Values::List { child, .. }) = (each, column.values) {
-                let mut field = Some(child.column());
+            if let Some(child) = items {
+                let mut field = Some(child);
                 for segment in rest {
                     field = field.and_then(|f| f.field(segment).copied());
                 }

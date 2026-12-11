@@ -1,10 +1,10 @@
 use crate::compiled::core::list::Frame;
-use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf};
+use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf, Records};
 use crate::compiled::policy::artifact::Artifact as EvalArtifact;
 use crate::compiled::shred::{Normalizer, Shred};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Column, Columns, Dictionary, Values};
+use zen_expression::lane::{Column, Columns, Dictionary, Program, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
@@ -251,6 +251,55 @@ impl<'a> Entity<'a> {
             single: None,
             cache: None,
         }
+    }
+
+    pub fn listed(path: Arc<str>, entry: usize, records: &Records<'a>) -> Self {
+        let children = records.count();
+        Self {
+            name: path.clone(),
+            path,
+            owner: None,
+            entry,
+            frame: Frame {
+                offsets: records.offsets().into(),
+                validity: Some(records.validity().into()),
+                children,
+            },
+            fields: records
+                .fields()
+                .iter()
+                .map(|(key, leaf, present)| Field {
+                    name: Arc::from(key.as_str()),
+                    leaf: leaf.clone(),
+                    present: Some(present.clone()),
+                    input: false,
+                })
+                .collect(),
+            active: true,
+            hosted: None,
+            link: None,
+            items: records.items(),
+            single: None,
+            cache: None,
+        }
+    }
+
+    pub fn read(&self, program: &Program) -> Vec<(Arc<str>, Leaf<'a>)> {
+        let read = program
+            .source_items(&self.path)
+            .filter(|items| !items.escapes);
+        self.fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                read.as_ref()
+                    .is_none_or(|items| items.fields.contains(&field.name))
+            })
+            .map(|(at, field)| {
+                let dated = || read.is_some() && program.dated_field(&field.name);
+                (field.name.clone(), self.view(at).instants(None, dated))
+            })
+            .collect()
     }
 
     pub fn field(&self, name: &str) -> Option<usize> {

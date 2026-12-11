@@ -12,6 +12,7 @@ pub(crate) type Masked<'a> = (crate::compiled::leaf::Leaf<'a>, Option<Rc<[u64]>>
 
 pub(crate) enum Cols<'a> {
     Owned(Vec<crate::compiled::leaf::Leaf<'static>>),
+    Rows(Rc<[Variable]>, Arc<ResultKeys>),
     Lazy(Vec<Masked<'a>>, Option<Rc<[usize]>>),
 }
 
@@ -19,6 +20,7 @@ impl<'a> Cols<'a> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Cols::Owned(leaves) => leaves.len(),
+            Cols::Rows(_, keys) => keys.paths.len(),
             Cols::Lazy(leaves, _) => leaves.len(),
         }
     }
@@ -29,7 +31,7 @@ impl<'a> Cols<'a> {
         position: usize,
     ) -> Option<(&crate::compiled::leaf::Leaf<'a>, usize)> {
         match self {
-            Cols::Owned(_) => None,
+            Cols::Owned(_) | Cols::Rows(..) => None,
             Cols::Lazy(leaves, rows) => {
                 let row = match rows {
                     Some(rows) => *rows.get(position)?,
@@ -54,13 +56,16 @@ impl<'a> Cols<'a> {
                 (leaf, None) => leaf.plain(),
                 _ => None,
             },
-            Cols::Lazy(..) => None,
+            Cols::Rows(..) | Cols::Lazy(..) => None,
         }
     }
 
     pub(crate) fn get(&self, index: usize, position: usize) -> Variable {
         match self {
             Cols::Owned(leaves) => leaves[index].get(position),
+            Cols::Rows(values, keys) => values[position]
+                .dot(&keys.paths[index])
+                .unwrap_or(Variable::Null),
             Cols::Lazy(leaves, rows) => {
                 let row = match rows {
                     Some(rows) => rows[position],
@@ -79,9 +84,54 @@ impl<'a> Cols<'a> {
     }
 }
 
+pub(crate) struct ResultKeys {
+    pub(crate) keys: Arc<[Arc<str>]>,
+    pub(crate) paths: Box<[Arc<str>]>,
+    pub(crate) named: bool,
+    sorted: Option<Box<[(u32, Box<str>)]>>,
+}
+
+impl ResultKeys {
+    pub(crate) fn new(keys: Arc<[Arc<str>]>, named: bool, prefix: Option<&str>) -> Self {
+        let paths = keys
+            .iter()
+            .map(|key| match prefix {
+                Some(prefix) => Arc::from(format!("{prefix}.{key}")),
+                None => key.clone(),
+            })
+            .collect();
+        let mut order: Vec<u32> = (0..keys.len() as u32).collect();
+        order.sort_by(|a, b| keys[*a as usize].cmp(&keys[*b as usize]));
+        let distinct = order
+            .windows(2)
+            .all(|pair| keys[pair[0] as usize] != keys[pair[1] as usize]);
+        let sorted = distinct.then(|| {
+            order
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let mut text = String::new();
+                    if i > 0 {
+                        text.push(',');
+                    }
+                    super::value::write_str(&keys[k as usize], &mut text);
+                    text.push(':');
+                    (k, text.into_boxed_str())
+                })
+                .collect()
+        });
+        Self {
+            keys,
+            paths,
+            named,
+            sorted,
+        }
+    }
+}
+
 pub(crate) enum Facts<'a> {
     None,
-    Results((Arc<[Arc<str>]>, Cols<'a>)),
+    Results((Arc<ResultKeys>, Cols<'a>)),
     First(Vec<Option<u32>>),
     Branches(Vec<SmallVec<[u32; 4]>>),
     Rows(Vec<Fact>),
@@ -95,7 +145,8 @@ impl Facts<'_> {
         match self {
             Facts::None => Fact::None,
             Facts::Results((keys, leaves)) => Fact::Results(
-                keys.iter()
+                keys.keys
+                    .iter()
                     .enumerate()
                     .map(|(index, key)| (key.clone(), leaves.get(index, position)))
                     .collect(),
@@ -173,12 +224,12 @@ pub(crate) enum Encoding<'a> {
     Passed,
     Touched(Option<Rc<Data<'a>>>),
     Checked(bool),
-    Results(Rc<[bool]>),
+    Results(Option<Rc<[bool]>>),
 }
 
 pub(crate) struct BatchEvent<'a> {
     pub(crate) slot: Slot,
-    pub(crate) parents: Box<[Slot]>,
+    pub(crate) parents: SmallVec<[Slot; 4]>,
     pub(crate) rows: Rc<[usize]>,
     pub(crate) input: bool,
     pub(crate) output: Option<Value<'a>>,
@@ -244,7 +295,7 @@ pub(crate) struct Traces<'a> {
     pub(crate) events: Vec<BatchEvent<'a>>,
     pub(crate) slots: usize,
     rows: usize,
-    plan: OnceCell<Plan<'a>>,
+    plan: OnceCell<Box<Plan<'a>>>,
 }
 
 #[derive(Default)]
@@ -285,38 +336,67 @@ struct Hitter {
     texts: std::cell::RefCell<super::value::FastMap<Vec<u64>, Box<str>>>,
 }
 
+#[derive(Default)]
+struct Cache<'a> {
+    head: usize,
+    narrow: std::cell::Cell<(u32, u32)>,
+    hitter: OnceCell<Option<Hitter>>,
+    keyer: OnceCell<Option<Keyer>>,
+    edits: OnceCell<Option<crate::compiled::graph::data::Edits<'a>>>,
+    bodies: std::cell::RefCell<Bodies>,
+}
+
 struct Plan<'a> {
-    narrow: Vec<std::cell::Cell<(u32, u32)>>,
+    caches: Vec<Cache<'a>>,
+    heads: String,
+    positions: Vec<u32>,
     hit_keys: std::cell::RefCell<Keys>,
-    hitters: Vec<OnceCell<Option<Hitter>>>,
-    heads: Vec<Box<str>>,
-    labels: Vec<Option<Box<[Box<str>]>>>,
-    keyers: Vec<OnceCell<Option<Keyer>>>,
     keys: std::cell::RefCell<Keys>,
-    bodies: Vec<std::cell::RefCell<Bodies>>,
-    positions: Vec<Box<[u32]>>,
-    order: Vec<Option<Box<[u32]>>>,
-    edits: Vec<Option<crate::compiled::graph::data::Edits<'a>>>,
     walk: std::cell::RefCell<Walk>,
 }
 
 #[derive(Default)]
 struct Walk {
     free: SmallVec<[(usize, bool); 8]>,
-    ran: SmallVec<[Option<(usize, usize)>; 16]>,
-    values: SmallVec<[Option<Variable>; 16]>,
-    inputs: SmallVec<[Option<Variable>; 16]>,
+    places: Vec<Place>,
+}
+
+#[derive(Clone, Default)]
+struct Place {
+    ran: Option<(u32, u32)>,
+    value: Option<Variable>,
+    input: Option<Variable>,
 }
 
 impl Walk {
     fn reset(&mut self, slots: usize) {
         self.free.clear();
-        self.ran.clear();
-        self.ran.resize(slots, None);
-        self.values.clear();
-        self.values.resize(slots, None);
-        self.inputs.clear();
-        self.inputs.resize(slots, None);
+        self.places.clear();
+        self.places.resize(slots, Place::default());
+    }
+
+    fn ran(&self, slot: Slot) -> Option<(usize, usize)> {
+        let (at, position) = self.places.get(slot as usize)?.ran?;
+        Some((at as usize, position as usize))
+    }
+
+    fn input(&self, slot: Slot) -> Option<&Variable> {
+        self.places.get(slot as usize)?.input.as_ref()
+    }
+
+    fn set_input(&mut self, slot: Slot, input: Variable) {
+        if let Some(place) = self.places.get_mut(slot as usize) {
+            place.input = Some(input);
+        }
+    }
+
+    fn parents(&self, event: &BatchEvent<'_>) -> SmallVec<[Slot; 4]> {
+        event
+            .parents
+            .iter()
+            .copied()
+            .filter(|parent| self.ran(*parent).is_some())
+            .collect()
     }
 }
 
@@ -390,13 +470,6 @@ impl<'a> Traces<'a> {
     }
 }
 
-fn sorted_keys(keys: &[Arc<str>]) -> Option<Box<[u32]>> {
-    let mut order: Vec<u32> = (0..keys.len() as u32).collect();
-    order.sort_by(|a, b| keys[*a as usize].cmp(&keys[*b as usize]));
-    order.dedup_by(|b, a| keys[*a as usize] == keys[*b as usize]);
-    (order.len() == keys.len()).then(|| order.into())
-}
-
 impl BatchEvent<'_> {
     fn container(&self, position: usize) -> bool {
         match &self.output {
@@ -411,91 +484,54 @@ impl<'a> Traces<'a> {
     fn plan(&self) -> &Plan<'a> {
         self.plan.get_or_init(|| {
             let rows = self.rows();
-            let positions = self
-                .events
-                .iter()
-                .map(|event| {
-                    let mut at = vec![ABSENT; rows];
-                    for (position, &row) in event.rows.iter().enumerate() {
-                        if let Some(slot) = at.get_mut(row) {
-                            *slot = position as u32;
-                        }
+            let mut positions = vec![ABSENT; rows * self.events.len()];
+            let mut heads = String::with_capacity(self.events.len() * 96);
+            let writer = RowWriter::new(&self.template);
+            let mut caches = Vec::with_capacity(self.events.len());
+            for (at, event) in self.events.iter().enumerate() {
+                let line = &mut positions[at * rows..(at + 1) * rows];
+                for (position, &row) in event.rows.iter().enumerate() {
+                    if let Some(slot) = line.get_mut(row) {
+                        *slot = position as u32;
                     }
-                    at.into_boxed_slice()
-                })
-                .collect();
-            let heads = {
-                let writer = RowWriter::new(&self.template);
-                self.events
-                    .iter()
-                    .map(|event| writer.head(event.slot, &super::rows::perf(event.ns)))
-                    .collect()
-            };
-            let labels = self
-                .events
-                .iter()
-                .map(|event| {
-                    let keys = match &event.facts {
-                        Facts::Results((keys, _)) => keys,
-                        Facts::Loop(_, inner) => match inner.as_ref() {
-                            Facts::Results((keys, _)) => keys,
-                            _ => return None,
-                        },
-                        _ => return None,
-                    };
-                    sorted_keys(keys).map(|order| {
-                        order
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &k)| {
-                                let mut text = String::new();
-                                if i > 0 {
-                                    text.push(',');
-                                }
-                                super::value::write_str(&keys[k as usize], &mut text);
-                                text.push(':');
-                                text.into_boxed_str()
-                            })
-                            .collect()
-                    })
-                })
-                .collect();
-            Plan {
-                narrow: self.events.iter().map(|_| Default::default()).collect(),
-                hit_keys: Default::default(),
-                hitters: self.events.iter().map(|_| OnceCell::new()).collect(),
-                heads,
-                labels,
-                keyers: self.events.iter().map(|_| OnceCell::new()).collect(),
-                keys: Default::default(),
-                bodies: self.events.iter().map(|_| Default::default()).collect(),
-                positions,
-                edits: self
-                    .events
-                    .iter()
-                    .map(|event| match (&event.output, &event.encoding) {
-                        (Some(Value::Data(after)), Encoding::Touched(Some(input))) => {
-                            let keys = self.template.touched(event.slot)?;
-                            after.edits(input, keys, super::core::escape_seg)
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-                order: self
-                    .events
-                    .iter()
-                    .map(|event| match &event.facts {
-                        Facts::Results((keys, _)) => sorted_keys(keys),
-                        Facts::Loop(_, inner) => match inner.as_ref() {
-                            Facts::Results((keys, _)) => sorted_keys(keys),
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .collect(),
-                walk: Default::default(),
+                }
+                caches.push(Cache {
+                    head: heads.len(),
+                    ..Cache::default()
+                });
+                writer.head(event.slot, event.ns, &mut heads);
             }
+            Box::new(Plan {
+                caches,
+                heads,
+                positions,
+                hit_keys: Default::default(),
+                keys: Default::default(),
+                walk: Default::default(),
+            })
         })
+    }
+
+    fn edited<'p>(
+        &'p self,
+        plan: &'p Plan<'a>,
+        at: usize,
+    ) -> Option<(
+        &'p Data<'a>,
+        &'p Data<'a>,
+        &'p crate::compiled::graph::data::Edits<'a>,
+    )> {
+        let event = &self.events[at];
+        let (Some(Value::Data(after)), Encoding::Touched(Some(input))) =
+            (&event.output, &event.encoding)
+        else {
+            return None;
+        };
+        let edits = plan.caches[at].edits.get_or_init(|| {
+            let keys = self.template.touched(event.slot)?;
+            after.edits(input, keys, super::core::escape_seg)
+        });
+        Some((input, after, edits.as_ref()?))
     }
 
     fn fact(&self, at: usize, position: usize) -> Option<u64> {
@@ -518,14 +554,11 @@ impl<'a> Traces<'a> {
     }
 
     fn keyer<'p>(&self, plan: &'p Plan<'a>, at: usize) -> Option<&'p Keyer> {
-        plan.keyers[at]
+        plan.caches[at]
+            .keyer
             .get_or_init(|| {
                 let event = &self.events[at];
-                let (Some(edits), Some(Value::Data(after)), Encoding::Touched(Some(input))) =
-                    (&plan.edits[at], &event.output, &event.encoding)
-                else {
-                    return None;
-                };
+                let (input, after, edits) = self.edited(plan, at)?;
                 let facts = match &event.facts {
                     Facts::None => 1,
                     Facts::First(rules) | Facts::Fields(rules, _) => rules
@@ -626,20 +659,21 @@ impl<'a> Traces<'a> {
         }
     }
 
-    fn packed(&self, plan: &Plan<'a>, at: usize, start: u32, count: u32) -> Option<bool> {
+    fn packed(&self, at: usize, start: u32, count: u32) -> Option<bool> {
         let Facts::Loop(_, inner) = &self.events[at].facts else {
             return None;
         };
         let Facts::Results((keys, leaves)) = inner.as_ref() else {
             return None;
         };
-        if count == 0 || keys.iter().any(|key| key.starts_with('$')) {
+        if count == 0 || keys.keys.iter().any(|key| key.starts_with('$')) {
             return None;
         }
-        let order = plan.order[at].as_ref()?;
-        let columns: SmallVec<[(zen_expression::lane::Column<'_>, u8); 8]> = order
+        let columns: SmallVec<[(zen_expression::lane::Column<'_>, u8); 8]> = keys
+            .sorted
+            .as_ref()?
             .iter()
-            .map(|&k| leaves.plain(k as usize))
+            .map(|(k, _)| leaves.plain(*k as usize))
             .collect::<Option<_>>()?;
         let nulls = (start as usize..(start + count) as usize).any(|item| {
             columns.iter().any(|(column, kind)| {
@@ -666,7 +700,7 @@ impl<'a> Traces<'a> {
         if end - start >= 8 {
             let mut inspected = true;
             for parent in parents {
-                let (event, position) = (*walk.ran.get(*parent as usize)?)?;
+                let (event, position) = walk.ran(*parent)?;
                 let keys = match &self.events[event].output {
                     Some(Value::Data(data)) => data.lists(position, records.id(), at),
                     _ => None,
@@ -769,7 +803,8 @@ impl<'a> Traces<'a> {
     ) -> Result<bool, &'static str> {
         let slot = self.events[at].slot;
         let scope = self.scope(walk, slot, parent, rules).ok_or("hit scope")?;
-        let hitter = plan.hitters[at]
+        let hitter = plan.caches[at]
+            .hitter
             .get_or_init(|| {
                 Some(Hitter {
                     derived: self.derived(slot)?,
@@ -858,16 +893,10 @@ impl<'a> Traces<'a> {
         columnar: bool,
     ) -> bool {
         let event = &self.events[at];
-        let (Some(edits), Some(Value::Data(after)), Encoding::Touched(Some(input))) =
-            (&plan.edits[at], &event.output, &event.encoding)
-        else {
+        let Some((input, after, edits)) = self.edited(plan, at) else {
             return false;
         };
-        if walk
-            .inputs
-            .get(event.slot as usize)
-            .is_some_and(Option::is_some)
-        {
+        if walk.input(event.slot).is_some() {
             return false;
         }
         key.words.clear();
@@ -915,23 +944,22 @@ impl<'a> Traces<'a> {
     }
 
     fn value(&self, walk: &mut Walk, slot: Slot) -> Option<Variable> {
-        let index = slot as usize;
-        if let Some(Some(value)) = walk.values.get(index) {
+        if let Some(value) = &walk.places.get(slot as usize)?.value {
             return Some(value.clone());
         }
-        let (at, position) = (*walk.ran.get(index)?)?;
+        let (at, position) = walk.ran(slot)?;
         let event = &self.events[at];
         let parent = || {
             event
                 .parents
                 .iter()
-                .find(|p| walk.ran.get(**p as usize).is_some_and(Option::is_some))
+                .find(|p| walk.ran(**p).is_some())
                 .copied()
         };
         let value = match (&event.output, &event.encoding) {
             (Some(Value::Data(data)), Encoding::Touched(input)) => {
                 let layer = input.as_ref().and_then(|input| data.extends(input));
-                let before = match (layer, walk.inputs.get(index).cloned().flatten(), parent()) {
+                let before = match (layer, walk.input(slot).cloned(), parent()) {
                     (None, _, _) => None,
                     (Some(_), Some(merged), _) => Some(merged),
                     (Some(_), None, Some(p)) => self.value(walk, p),
@@ -945,14 +973,12 @@ impl<'a> Traces<'a> {
             }
             (Some(Value::Data(data)), _) => data.materialize_row(position),
             (Some(Value::Null), _) => Variable::Null,
-            (None, _) => match walk.inputs.get(index).cloned().flatten() {
+            (None, _) => match walk.input(slot).cloned() {
                 Some(merged) => merged,
                 None => self.value(walk, parent()?)?,
             },
         };
-        if let Some(cached) = walk.values.get_mut(index) {
-            *cached = Some(value.clone());
-        }
+        walk.places[slot as usize].value = Some(value.clone());
         Some(value)
     }
 
@@ -978,7 +1004,7 @@ impl<'a> Traces<'a> {
         if !event.input {
             return Variable::Null;
         }
-        if let Some(Some(merged)) = walk.inputs.get(event.slot as usize) {
+        if let Some(merged) = walk.input(event.slot) {
             return merged.clone();
         }
         let values: SmallVec<[Variable; 4]> = parents
@@ -1019,6 +1045,7 @@ impl<'a> Traces<'a> {
         out: &mut String,
     ) {
         let plan = self.plan();
+        let rows = self.rows();
         let mut writer = RowWriter::new(&self.template);
         let mut walk = plan.walk.borrow_mut();
         walk.reset(self.slots);
@@ -1027,10 +1054,10 @@ impl<'a> Traces<'a> {
         let last = failure.and_then(|_| {
             (0..self.events.len())
                 .rev()
-                .find(|at| plan.positions[*at][row] != ABSENT)
+                .find(|at| plan.positions[*at * rows + row] != ABSENT)
         });
         for (at, event) in self.events.iter().enumerate() {
-            let position = plan.positions[at][row];
+            let position = plan.positions[at * rows + row];
             if position == ABSENT {
                 continue;
             }
@@ -1044,7 +1071,10 @@ impl<'a> Traces<'a> {
             };
             let built;
             let head: &str = match failed || node.is_some_and(|n| n.bare.is_some()) {
-                false => &plan.heads[at],
+                false => {
+                    let end = plan.caches.get(at + 1).map(|next| next.head);
+                    &plan.heads[plan.caches[at].head..end.unwrap_or(plan.heads.len())]
+                }
                 true => {
                     let error = failure
                         .filter(|(id, _)| node.is_some_and(|n| *id == &*n.id))
@@ -1052,18 +1082,13 @@ impl<'a> Traces<'a> {
                     built = writer.head_of(
                         event.slot,
                         row_fact.unwrap_or(&Fact::None),
-                        event.ns,
+                        Some(event.ns),
                         failed.then_some(error),
                     );
                     &built
                 }
             };
-            let parents: SmallVec<[Slot; 4]> = event
-                .parents
-                .iter()
-                .copied()
-                .filter(|p| walk.ran.get(*p as usize).is_some_and(Option::is_some))
-                .collect();
+            let parents = walk.parents(event);
             let mut shown: SmallVec<[Slot; 4]> = SmallVec::new();
             let mut explicit = false;
             let merged = match (writer.first(), parents.len(), event.input) {
@@ -1074,10 +1099,7 @@ impl<'a> Traces<'a> {
                 (true, [], false) => {}
                 (false, [p], true)
                     if walk
-                        .ran
-                        .get(*p as usize)
-                        .copied()
-                        .flatten()
+                        .ran(*p)
                         .is_some_and(|(pe, pp)| self.events[pe].container(pp)) => {}
                 (false, [_, _, ..], true) if merged.is_some() => {
                     let open: SmallVec<[Slot; 4]> = writer.open().iter().copied().collect();
@@ -1092,8 +1114,8 @@ impl<'a> Traces<'a> {
                     {
                         shown = open;
                     }
-                    if let Some(slot) = walk.inputs.get_mut(event.slot as usize) {
-                        *slot = merged;
+                    if let Some(merged) = merged {
+                        walk.set_input(event.slot, merged);
                     }
                 }
                 _ => explicit = true,
@@ -1114,9 +1136,7 @@ impl<'a> Traces<'a> {
                     request.get(),
                     out,
                 );
-                if let Some(slot) = walk.inputs.get_mut(event.slot as usize) {
-                    *slot = Some(input);
-                }
+                walk.set_input(event.slot, input);
             } else {
                 let shown = match shown.is_empty() {
                     true => &parents,
@@ -1129,7 +1149,7 @@ impl<'a> Traces<'a> {
                 ) {
                     (true, _) | (false, []) => None,
                     (false, [p]) => self.value(&mut walk, *p),
-                    (false, _) => walk.inputs.get(event.slot as usize).cloned().flatten(),
+                    (false, _) => walk.input(event.slot).cloned(),
                 };
                 match input {
                     None => {
@@ -1149,8 +1169,8 @@ impl<'a> Traces<'a> {
                     }
                 }
             }
-            if let Some(slot) = walk.ran.get_mut(event.slot as usize) {
-                *slot = Some((at, position));
+            if let Some(place) = walk.places.get_mut(event.slot as usize) {
+                place.ran = Some((at as u32, position as u32));
             }
             let generic = explicit
                 || self.reserved
@@ -1161,10 +1181,7 @@ impl<'a> Traces<'a> {
                 );
             let parent = parents.first().copied();
             let start = out.len();
-            let merged = walk
-                .inputs
-                .get(event.slot as usize)
-                .is_some_and(Option::is_some);
+            let merged = walk.input(event.slot).is_some();
             let columnar = match (generic, parent, merged, self.keyer(plan, at)) {
                 (false, Some(_), false, Some(keyer)) => self
                     .fact(at, position)
@@ -1197,7 +1214,7 @@ impl<'a> Traces<'a> {
                     },
                 }
             }
-            let mut bodies = plan.bodies[at].borrow_mut();
+            let mut bodies = plan.caches[at].bodies.borrow_mut();
             let mut keyed = !generic
                 && columnar.is_none()
                 && !bodies.off
@@ -1298,7 +1315,7 @@ impl<'a> Traces<'a> {
         if !writer.missed() {
             return encoded;
         }
-        let (hit, miss) = plan.narrow[at].get();
+        let (hit, miss) = plan.caches[at].narrow.get();
         if miss <= hit {
             out.truncate(start);
             writer.retry();
@@ -1308,7 +1325,7 @@ impl<'a> Traces<'a> {
                 plan, at, position, parent, walk, request, owned, writer, out,
             );
             let resolved = !super::rows::unresolved(true);
-            plan.narrow[at].set(match resolved {
+            plan.caches[at].narrow.set(match resolved {
                 true => (hit.saturating_add(1), miss),
                 false => (hit, miss.saturating_add(1)),
             });
@@ -1385,15 +1402,10 @@ impl<'a> Traces<'a> {
             _ => None,
         };
         let packed = match span {
-            Some((start, count)) => self.packed(plan, at, start, count),
+            Some((start, count)) => self.packed(at, start, count),
             None => None,
         };
-        let around: SmallVec<[Slot; 4]> = event
-            .parents
-            .iter()
-            .copied()
-            .filter(|p| walk.ran.get(*p as usize).is_some_and(Option::is_some))
-            .collect();
+        let around = walk.parents(event);
         let mut listed: SmallVec<[Option<(String, bool)>; 8]> = SmallVec::new();
         let fetched: SmallVec<[Variable; 8]> = match &event.facts {
             Facts::Results((_, leaves)) => (0..leaves.len())
@@ -1445,7 +1457,10 @@ impl<'a> Traces<'a> {
                 }
             },
             Encoding::Results(complete) => {
-                if !complete.get(position).copied().unwrap_or(false) {
+                if complete
+                    .as_ref()
+                    .is_some_and(|complete| !complete[position])
+                {
                     return Err("generic");
                 }
             }
@@ -1454,7 +1469,7 @@ impl<'a> Traces<'a> {
                 let before = match pass {
                     false => None,
                     true => {
-                        let before = match walk.inputs.get(slot as usize).cloned().flatten() {
+                        let before = match walk.input(slot).cloned() {
                             Some(merged) => Some(merged),
                             None => parent.and_then(|p| self.value(walk, p)),
                         };
@@ -1463,7 +1478,7 @@ impl<'a> Traces<'a> {
                 };
                 let entries = match (results, &rowed) {
                     (true, Some(rowed)) => vec![rowed.clone()],
-                    (true, None) => self.entries(plan, at, position),
+                    (true, None) => self.entries(at, position),
                     (false, _) => Vec::new(),
                 };
                 let fits = results
@@ -1507,9 +1522,7 @@ impl<'a> Traces<'a> {
                         rowed.iter().all(|(_, value)| super::rows::null_free(value))
                     }
                     (None, Some(nulls)) => !nulls,
-                    (None, None) => {
-                        listed_free && self.null_free(plan, at, position, &fetched, walk)
-                    }
+                    (None, None) => listed_free && self.null_free(at, position, &fetched, walk),
                 };
                 match (results, free, span) {
                     (true, true, None) => writer.output_from("input+results", out),
@@ -1522,22 +1535,10 @@ impl<'a> Traces<'a> {
                         else {
                             return Err("touched");
                         };
-                        let edited = match (&plan.edits[at], &event.output, &event.encoding) {
-                            (
-                                Some(edits),
-                                Some(Value::Data(after)),
-                                Encoding::Touched(Some(input)),
-                            ) if walk.inputs.get(slot as usize).is_none_or(Option::is_none) => {
+                        let edited = match self.edited(plan, at) {
+                            Some((input, after, edits)) if walk.input(slot).is_none() => {
                                 let texts: std::cell::RefCell<Vec<(String, String)>> =
                                     Default::default();
-                                let parents: SmallVec<[Slot; 4]> = event
-                                    .parents
-                                    .iter()
-                                    .copied()
-                                    .filter(|p| {
-                                        walk.ran.get(*p as usize).is_some_and(Option::is_some)
-                                    })
-                                    .collect();
                                 let edited = after.edit(
                                     input,
                                     edits,
@@ -1546,7 +1547,7 @@ impl<'a> Traces<'a> {
                                         writer.diff_at(pointer, before, after)
                                     },
                                     &mut |pointer, leaf, row| match self
-                                        .listed(walk, &parents, leaf, row)
+                                        .listed(walk, &around, leaf, row)
                                     {
                                         Some((text, _)) => {
                                             texts.borrow_mut().push((pointer.to_string(), text));
@@ -1563,7 +1564,7 @@ impl<'a> Traces<'a> {
                             _ => false,
                         };
                         if !edited {
-                            let before = match walk.inputs.get(slot as usize).cloned().flatten() {
+                            let before = match walk.input(slot).cloned() {
                                 Some(merged) => Some(merged),
                                 None => self.value(walk, parent),
                             };
@@ -1589,17 +1590,17 @@ impl<'a> Traces<'a> {
         }
         let ok = match &event.facts {
             Facts::None => true,
-            Facts::Results(_) => {
-                let (Some(order), Some(labels)) = (&plan.order[at], &plan.labels[at]) else {
+            Facts::Results((keys, _)) => {
+                let Some(sorted) = &keys.sorted else {
                     return Err("results keys");
                 };
                 writer.results_with(
                     slot,
-                    order.iter().zip(labels.iter()).map(|(&i, label)| {
+                    sorted.iter().map(|(i, label)| {
                         (
                             &**label,
-                            &fetched[i as usize],
-                            listed[i as usize].as_ref().map(|(text, _)| text.as_str()),
+                            &fetched[*i as usize],
+                            listed[*i as usize].as_ref().map(|(text, _)| text.as_str()),
                         )
                     }),
                     out,
@@ -1612,37 +1613,33 @@ impl<'a> Traces<'a> {
                 let range = start as usize..(start + count) as usize;
                 match inner.as_ref() {
                     Facts::Results((keys, leaves)) if count > 0 => {
-                        let Some(order) = &plan.order[at] else {
+                        let Some(sorted) = &keys.sorted else {
                             return Err("results keys");
                         };
+                        let keys = &keys.keys;
                         let aligned = count >= 2 && !keys.is_empty();
                         let ok = match keys.iter().any(|k| k.starts_with('$')) {
-                            _ if aligned => {
-                                let Some(labels) = &plan.labels[at] else {
-                                    return Err("results keys");
-                                };
-                                writer.result_columns(
-                                    slot,
-                                    order.iter().zip(labels.iter()).map(|(&k, label)| {
-                                        (
-                                            &**label,
-                                            range
-                                                .clone()
-                                                .map(|item| leaves.get(k as usize, item))
-                                                .collect(),
-                                        )
-                                    }),
-                                    out,
-                                )
-                            }
+                            _ if aligned => writer.result_columns(
+                                slot,
+                                sorted.iter().map(|(k, label)| {
+                                    (
+                                        &**label,
+                                        range
+                                            .clone()
+                                            .map(|item| leaves.get(*k as usize, item))
+                                            .collect(),
+                                    )
+                                }),
+                                out,
+                            ),
                             true => {
                                 writer.results_open(out);
                                 let mut ok = true;
                                 for (i, item) in range.enumerate() {
                                     ok &= writer.result_item(
                                         i == 0,
-                                        order.iter().map(|&k| {
-                                            (&*keys[k as usize], leaves.get(k as usize, item))
+                                        sorted.iter().map(|(k, _)| {
+                                            (&*keys[*k as usize], leaves.get(*k as usize, item))
                                         }),
                                         out,
                                     );
@@ -1655,12 +1652,12 @@ impl<'a> Traces<'a> {
                                     .map(|item| {
                                         let mut map =
                                             zen_types::variable::VariableMap::with_capacity(
-                                                order.len(),
+                                                sorted.len(),
                                             );
-                                        for &k in order.iter() {
+                                        for (k, _) in sorted.iter() {
                                             map.insert(
-                                                (&*keys[k as usize]).into(),
-                                                leaves.get(k as usize, item),
+                                                (&*keys[*k as usize]).into(),
+                                                leaves.get(*k as usize, item),
                                             );
                                         }
                                         Variable::from_object(map)
@@ -1774,10 +1771,10 @@ impl<'a> Traces<'a> {
         rules: &[u32],
     ) -> Option<Variable> {
         let sparse = || {
-            if walk.inputs.get(slot as usize)?.is_some() {
+            if walk.input(slot).is_some() {
                 return None;
             }
-            let (at, position) = (*walk.ran.get(parent? as usize)?)?;
+            let (at, position) = walk.ran(parent?)?;
             let Some(Value::Data(data)) = &self.events[at].output else {
                 return None;
             };
@@ -1797,49 +1794,40 @@ impl<'a> Traces<'a> {
     }
 
     fn input_of(&self, walk: &mut Walk, slot: Slot, parent: Option<Slot>) -> Option<Variable> {
-        match walk.inputs.get(slot as usize).cloned().flatten() {
+        match walk.input(slot).cloned() {
             Some(merged) => Some(merged),
             None => self.value(walk, parent?),
         }
     }
 
-    fn entries(&self, plan: &Plan, at: usize, position: usize) -> Vec<Vec<(&str, Variable)>> {
-        let Some(order) = &plan.order[at] else {
-            return Vec::new();
-        };
+    fn entries(&self, at: usize, position: usize) -> Vec<Vec<(&str, Variable)>> {
+        fn item<'k>(keys: &'k ResultKeys, leaves: &Cols, item: usize) -> Vec<(&'k str, Variable)> {
+            let sorted = keys.sorted.iter().flat_map(|sorted| sorted.iter());
+            sorted
+                .map(|(k, _)| (&*keys.keys[*k as usize], leaves.get(*k as usize, item)))
+                .collect()
+        }
         match &self.events[at].facts {
-            Facts::Results((keys, leaves)) => vec![order
-                .iter()
-                .map(|&k| (&*keys[k as usize], leaves.get(k as usize, position)))
-                .collect()],
+            Facts::Results((keys, leaves)) if keys.sorted.is_some() => {
+                vec![item(keys, leaves, position)]
+            }
             Facts::Loop(spans, inner) => match (spans.get(position), inner.as_ref()) {
-                (Some(&(start, count)), Facts::Results((keys, leaves))) => (start..start + count)
-                    .map(|item| {
-                        order
-                            .iter()
-                            .map(|&k| (&*keys[k as usize], leaves.get(k as usize, item as usize)))
-                            .collect()
-                    })
-                    .collect(),
+                (Some(&(start, count)), Facts::Results((keys, leaves)))
+                    if keys.sorted.is_some() =>
+                {
+                    (start..start + count)
+                        .map(|at| item(keys, leaves, at as usize))
+                        .collect()
+                }
                 _ => Vec::new(),
             },
             _ => Vec::new(),
         }
     }
 
-    fn null_free(
-        &self,
-        plan: &Plan,
-        at: usize,
-        position: usize,
-        fetched: &[Variable],
-        walk: &mut Walk,
-    ) -> bool {
-        if plan.order[at].is_none() {
-            return false;
-        }
+    fn null_free(&self, at: usize, position: usize, fetched: &[Variable], walk: &mut Walk) -> bool {
         match &self.events[at].facts {
-            Facts::Results(_) => fetched.iter().all(|value| {
+            Facts::Results((keys, _)) if keys.sorted.is_some() => fetched.iter().all(|value| {
                 let address = match value {
                     Variable::Array(items) => Rc::as_ptr(items) as usize,
                     Variable::Object(map) => Rc::as_ptr(map) as usize,
@@ -1853,15 +1841,16 @@ impl<'a> Traces<'a> {
                 free
             }),
             Facts::Loop(spans, inner) => {
-                let (Some(&(start, count)), Facts::Results((_, leaves))) =
+                let (Some(&(start, count)), Facts::Results((keys, leaves))) =
                     (spans.get(position), inner.as_ref())
                 else {
                     return false;
                 };
-                (start..start + count).all(|item| {
-                    (0..leaves.len())
-                        .all(|index| super::rows::null_free(&leaves.get(index, item as usize)))
-                })
+                keys.sorted.is_some()
+                    && (start..start + count).all(|item| {
+                        (0..leaves.len())
+                            .all(|index| super::rows::null_free(&leaves.get(index, item as usize)))
+                    })
             }
             _ => false,
         }

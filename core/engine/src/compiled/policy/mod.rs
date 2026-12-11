@@ -202,6 +202,10 @@ impl Failures {
         self.slots[row] = Some(error);
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     pub(crate) fn all(&self) -> bool {
         self.slots.len() == self.rows && self.slots.iter().all(Option::is_some)
     }
@@ -266,7 +270,7 @@ impl PolicyPlan {
 
     fn signature(columns: &zen_expression::lane::Columns) -> u64 {
         use std::hash::{Hash, Hasher};
-        use zen_expression::lane::{Column, Dictionary, Values};
+        use zen_expression::lane::{Column, Values};
         let mut hasher = ahash::AHasher::default();
         let shape = |column: &Column, hasher: &mut ahash::AHasher| {
             std::mem::discriminant(&column.values).hash(hasher);
@@ -275,11 +279,7 @@ impl PolicyPlan {
         for (name, column) in columns.iter() {
             name.hash(&mut hasher);
             shape(column, &mut hasher);
-            if let Values::List { child, .. } = column.values {
-                let child = match child {
-                    Dictionary::Column(child) => *child,
-                    other => other.column(),
-                };
+            if let Some(child) = column.items() {
                 shape(&child, &mut hasher);
                 if let Values::Struct { fields, .. } = child.values {
                     for (field, column) in fields {

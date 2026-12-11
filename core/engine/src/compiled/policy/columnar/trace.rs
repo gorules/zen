@@ -2,12 +2,14 @@ use super::by_block::{ByBlock, Chosen};
 use super::{Live, Pass, Units};
 use crate::compiled::core::list::Frame;
 use crate::compiled::leaf::{Bits, Leaf};
-use crate::compiled::policy::artifact::{Artifact, Iteration};
+use crate::compiled::policy::artifact::{Artifact, Iteration, Property};
 use crate::compiled::policy::blocks::{MatchSelection, TableSelection};
 use crate::compiled::policy::schedule::Event;
 use crate::compiled::policy::site::Pick;
 use crate::compiled::policy::{Native, PolicyPlan};
 use crate::compiled::table::Table;
+use crate::compiled::trace::PolicyDocument;
+use crate::compiled::trace::{Evaluation, PolicyTrace, TraceDocument, TraceFormat};
 use crate::compiled::ColumnarOutput;
 use crate::policy::blocks::{BlockKind, DecisionTableIr};
 use crate::workspace::types::{
@@ -15,13 +17,14 @@ use crate::workspace::types::{
 };
 use ahash::{HashMap, HashMapExt};
 use base64::Engine;
+use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
 
 pub(super) struct Recorder {
     extras: bool,
-    walked: Vec<(Vec<Event>, Live)>,
+    walked: SmallVec<[(SmallVec<[Event; 8]>, Live); 1]>,
     commits: Vec<Commit>,
     open: bool,
     arms: Vec<(usize, usize, Rc<[usize]>, Vec<bool>)>,
@@ -32,16 +35,16 @@ type Alias = (Option<usize>, Arc<str>, usize);
 
 struct Written {
     key: Arc<str>,
-    values: Vec<Variable>,
-    units: Rc<[usize]>,
+    values: SmallVec<[Variable; 1]>,
+    units: Live,
     shared: Vec<Vec<Alias>>,
 }
 
 struct Commit {
     block: usize,
     rows: Live,
-    writes: Vec<Written>,
-    truths: Vec<(Vec<Vec<u64>>, Rc<[usize]>)>,
+    writes: SmallVec<[Written; 1]>,
+    truths: Vec<(Vec<Vec<u64>>, Live)>,
 }
 
 impl Commit {
@@ -74,7 +77,7 @@ fn local(units: &[usize], unit: usize) -> Option<usize> {
 }
 
 pub(super) struct Facts {
-    recorder: Recorder,
+    recorder: Box<Recorder>,
     arms: ByBlock<Vec<Option<usize>>>,
     members: ByBlock<Vec<Option<usize>>>,
     chosen: ByBlock<Chosen>,
@@ -87,6 +90,26 @@ pub(super) struct Cx<'c> {
     pub(super) entry: &'c Arc<str>,
 }
 
+pub(crate) struct Render<'r> {
+    pub(crate) format: &'r dyn Fn(usize) -> TraceFormat,
+    pub(crate) bare: &'r dyn Fn(usize) -> bool,
+    pub(crate) request: &'r dyn Fn(usize) -> Variable,
+    pub(crate) evaluation: &'r dyn Fn(usize) -> Evaluation,
+}
+
+#[derive(Default)]
+pub(crate) struct Rendered {
+    pub(crate) stores: SmallVec<[Option<Variable>; 1]>,
+    pub(crate) traces: SmallVec<[Option<PolicyTrace>; 1]>,
+}
+
+fn engine_version() -> Arc<str> {
+    static VERSION: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| Arc::from(crate::ENGINE_VERSION))
+        .clone()
+}
+
 struct Executed {
     trace: BlockTrace,
     writes: Vec<WriteTrace>,
@@ -95,11 +118,11 @@ struct Executed {
 }
 
 impl Recorder {
-    pub(super) fn new(extras: bool) -> Self {
+    pub(super) fn new(extras: bool, blocks: usize) -> Self {
         Self {
             extras,
-            walked: Vec::new(),
-            commits: Vec::new(),
+            walked: SmallVec::new(),
+            commits: Vec::with_capacity(blocks),
             open: false,
             arms: Vec::new(),
             passes: Vec::new(),
@@ -114,7 +137,7 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     pub(super) fn walked(&mut self, events: &[Event], rows: &[usize]) {
         if let Some(recorder) = self.trace.as_mut() {
-            recorder.walked.push((events.to_vec(), rows.into()));
+            recorder.walked.push((events.into(), rows.into()));
         }
     }
 
@@ -127,7 +150,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             recorder.commits.push(Commit {
                 block,
                 rows: rows.into(),
-                writes: Vec::new(),
+                writes: SmallVec::new(),
                 truths: Vec::new(),
             });
         }
@@ -137,15 +160,23 @@ impl<'s, 'a> Pass<'s, 'a> {
         let Some(extras) = self.trace.as_ref().filter(|r| r.open).map(|r| r.extras) else {
             return;
         };
-        let values: Vec<Variable> = (0..units.len()).map(|at| leaf.get(at)).collect();
-        let shared = match extras {
-            true => self.shared(&values),
-            false => Vec::new(),
+        let (values, shared) = match extras {
+            true => {
+                let values: Vec<Variable> = (0..units.len()).map(|at| leaf.get(at)).collect();
+                let shared = self.shared(&values);
+                (values.iter().map(Variable::deep_clone).collect(), shared)
+            }
+            false => (
+                (0..units.len())
+                    .map(|at| leaf.get(at).deep_clone())
+                    .collect(),
+                Vec::new(),
+            ),
         };
         if let Some(commit) = self.trace.as_mut().and_then(|r| r.commits.last_mut()) {
             commit.writes.push(Written {
                 key: key.clone(),
-                values: values.iter().map(Variable::deep_clone).collect(),
+                values,
                 units: units.into(),
                 shared,
             });
@@ -424,8 +455,12 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn facts(&mut self) -> Option<Facts> {
-        let recorder = *self.trace.take()?;
-        let frames = (0..self.plan.blocks.rules.len())
+        let recorder = self.trace.take()?;
+        let blocks = match self.sheet.entities.is_empty() {
+            true => 0,
+            false => self.plan.blocks.rules.len(),
+        };
+        let frames = (0..blocks)
             .map(|block| {
                 let entity = &self.sheet.entities[self.entity_of(block)?];
                 Some(entity.frame.clone())
@@ -449,11 +484,12 @@ impl Facts {
     pub(super) fn traces(
         &self,
         cx: &Cx,
-        order: &[Arc<str>],
+        order: &[Property],
         output: &ColumnarOutput,
         starts: Option<Vec<Option<Variable>>>,
-    ) -> Vec<Option<Trace>> {
-        let stores: Vec<Option<Variable>> = (0..output.rows)
+        render: &Render,
+    ) -> Rendered {
+        let stores: SmallVec<[Option<Variable>; 1]> = (0..output.rows)
             .map(|row| {
                 output
                     .errors
@@ -463,24 +499,35 @@ impl Facts {
             })
             .collect();
         let mut replays = starts.unwrap_or_default();
-        let mut executions: Vec<Vec<BlockExecution>> =
+        let mut executions: SmallVec<[Vec<BlockExecution>; 1]> =
             (0..output.rows).map(|_| Vec::new()).collect();
-        let mut commits: Vec<Vec<usize>> = vec![Vec::new(); cx.plan.blocks.rules.len()];
-        for (at, commit) in self.recorder.commits.iter().enumerate() {
-            commits[commit.block].push(at);
-        }
+        let mut commits: SmallVec<[(usize, usize); 16]> = self
+            .recorder
+            .commits
+            .iter()
+            .enumerate()
+            .map(|(at, commit)| (commit.block, at))
+            .collect();
+        commits.sort_unstable();
         for (events, rows) in &self.recorder.walked {
+            let blocks = || {
+                events.iter().filter_map(|event| match event {
+                    Event::Commit(block) => Some(*block),
+                    Event::Select(_) => None,
+                })
+            };
+            let count = blocks().count();
             for &row in rows {
                 let Some(store) = &stores[row] else {
                     continue;
                 };
-                for event in events {
-                    let Event::Commit(block) = *event else {
-                        continue;
-                    };
-                    if let Some(commit) = commits[block]
+                executions[row].reserve(count);
+                for block in blocks() {
+                    let first = commits.partition_point(|&(b, _)| b < block);
+                    if let Some(commit) = commits[first..]
                         .iter()
-                        .map(|&at| &self.recorder.commits[at])
+                        .take_while(|&&(b, _)| b == block)
+                        .map(|&(_, at)| &self.recorder.commits[at])
                         .find(|commit| local(&commit.rows, row).is_some())
                     {
                         let replay = replays.get_mut(row).and_then(Option::as_mut);
@@ -489,21 +536,50 @@ impl Facts {
                 }
             }
         }
-        stores
-            .into_iter()
+        let traces = stores
+            .iter()
             .zip(executions)
-            .map(|(store, executions)| {
-                let store = store?;
-                Some(Trace {
-                    engine_version: Arc::from(crate::ENGINE_VERSION),
-                    properties: order
+            .enumerate()
+            .map(|(row, (store, executions))| {
+                let store = store.as_ref()?;
+                let bare = (render.bare)(row);
+                let properties = || {
+                    order
                         .iter()
-                        .filter_map(|path| Some((path.clone(), store.dot(path)?.deep_clone())))
-                        .collect(),
-                    executions,
-                })
+                        .filter(|_| !bare)
+                        .filter_map(|property| Some((property, store.dot(&property.path)?)))
+                };
+                match (render.format)(row) {
+                    TraceFormat::Off => None,
+                    TraceFormat::Legacy => Some(PolicyTrace::Legacy(Trace {
+                        engine_version: engine_version(),
+                        properties: properties()
+                            .map(|(property, v)| (property.path.clone(), v.deep_clone()))
+                            .collect(),
+
+                        executions,
+                    })),
+                    TraceFormat::V1 => {
+                        let request = std::cell::OnceCell::new();
+                        let collection = |path: &str| match request
+                            .get_or_init(|| (render.request)(row))
+                            .dot(path)
+                        {
+                            Some(Variable::Array(items)) => Some(items.borrow().len()),
+                            _ => None,
+                        };
+                        let document = PolicyDocument {
+                            executions: &executions,
+                            collection: &collection,
+                            evaluation: &(render.evaluation)(row),
+                        };
+                        let text = document.write(properties());
+                        Some(PolicyTrace::V1(TraceDocument::new(text, None)))
+                    }
+                }
             })
-            .collect()
+            .collect();
+        Rendered { stores, traces }
     }
 
     fn executed(
@@ -542,7 +618,7 @@ impl Facts {
         if cx.plan.rooted[block].is_some() {
             return execution(Some(path.clone()), row, false, None);
         }
-        let Some(frame) = &self.frames[block] else {
+        let Some(Some(frame)) = self.frames.get(block) else {
             return;
         };
         let Some((a, b)) = frame.range(row) else {

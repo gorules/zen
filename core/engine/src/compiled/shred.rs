@@ -482,7 +482,11 @@ impl Normalizer {
                 ..
             } => values.iter().any(dated),
             Values::List {
-                child: Dictionary::Text { .. } | Dictionary::Scaled { .. } | Dictionary::Bool { .. },
+                child:
+                    Dictionary::Text { .. }
+                    | Dictionary::Scaled { .. }
+                    | Dictionary::Dec { .. }
+                    | Dictionary::Bool { .. },
                 ..
             } => false,
             Values::List {

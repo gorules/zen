@@ -3,6 +3,7 @@ use crate::compiled::policy::validator::InputSchema;
 use crate::compiled::policy::PolicyPlan;
 use crate::compiled::shred::{Shelved, Shredder};
 use crate::policy::evaluator::EvalArtifact;
+use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 use zen_expression::context::EvaluationContext;
@@ -12,14 +13,13 @@ use zen_expression::variable::Variable;
 
 use zen_expression::lane::Bits;
 
-use crate::compiled::trace::{PolicyTrace, TraceFormat};
+use crate::compiled::trace::{PolicyTrace, TraceFormat, Tracing};
 use crate::policy::blocks::Block;
 use crate::policy::ir::PropertyPath;
 use crate::policy::queries::dependency::{DataModelPaths, WriteScope};
 use crate::policy::queries::scope::{EntityForm, ReferenceField};
 use crate::policy::refs::RefPoolIndex;
 use crate::workspace::db::Db;
-use crate::workspace::types::Trace;
 use crate::workspace::{BlockRef, EvaluateRequest, EvaluationError, EvaluationResult};
 
 pub(crate) struct Artifact {
@@ -30,8 +30,6 @@ pub(crate) struct Artifact {
     requirements: OnceLock<Requirements>,
     goal_checks: Mutex<HashMap<Vec<Arc<str>>, Arc<[Requirement]>>>,
     privacy: OnceLock<Privacy>,
-    documents: Arc<[Arc<crate::model::DecisionContent>]>,
-    documents_json: OnceLock<Arc<str>>,
 }
 
 impl Deref for Artifact {
@@ -52,62 +50,11 @@ impl Artifact {
             requirements: OnceLock::new(),
             goal_checks: Mutex::new(HashMap::new()),
             privacy: OnceLock::new(),
-            documents: Self::release_of(db, policy),
-            documents_json: OnceLock::new(),
         }
     }
 
     pub(crate) fn base(&self) -> &Arc<EvalArtifact> {
         &self.base
-    }
-
-    fn release_of(db: &Db, policy: &str) -> Arc<[Arc<crate::model::DecisionContent>]> {
-        let mut seen: Vec<Arc<str>> = vec![Arc::from(policy)];
-        let mut out: Vec<Arc<crate::model::DecisionContent>> = Vec::new();
-        let mut at = 0;
-        while at < seen.len() {
-            let path = seen[at].clone();
-            at += 1;
-            let Some(doc) = db.raw_document(&path) else {
-                continue;
-            };
-            if let crate::model::DecisionContent::Policy(policy) = doc.as_ref() {
-                for import in &policy.0.imports {
-                    if !seen.iter().any(|s| s == import) {
-                        seen.push(import.clone());
-                    }
-                }
-            }
-            out.push(doc);
-        }
-        Arc::from(out)
-    }
-
-    fn rendered(
-        &self,
-        format: TraceFormat,
-        trace: Trace,
-        request: &Variable,
-        evaluation: &crate::compiled::trace::Evaluation,
-    ) -> Option<PolicyTrace> {
-        match format {
-            TraceFormat::Off => None,
-            TraceFormat::Legacy => Some(PolicyTrace::Legacy(trace)),
-            TraceFormat::V1 => {
-                let documents = self.documents_json.get_or_init(|| {
-                    Arc::from(
-                        serde_json::to_string(&*self.documents)
-                            .unwrap_or_else(|_| "[]".to_string()),
-                    )
-                });
-                Some(PolicyTrace::V1(crate::compiled::trace::policy_v1(
-                    &trace,
-                    request,
-                    documents,
-                    Some(evaluation),
-                )))
-            }
-        }
     }
 }
 
@@ -124,9 +71,15 @@ impl FromIterator<Evaluated> for One {
 }
 
 pub(crate) struct Requirements {
-    order: Vec<PropertyPath>,
+    order: Vec<Property>,
     goals: Vec<Arc<str>>,
-    checks: Vec<Requirement>,
+    checks: Arc<[Requirement]>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Property {
+    pub(crate) path: PropertyPath,
+    pub(crate) pointer: Arc<str>,
 }
 
 struct Requirement {
@@ -135,10 +88,10 @@ struct Requirement {
     alternate: Option<Probe>,
 }
 
-struct Probe {
-    segments: Vec<Arc<str>>,
+pub(super) struct Probe {
+    pub(super) segments: Vec<Arc<str>>,
     optional: Vec<bool>,
-    prefixes: Vec<String>,
+    pub(super) prefixes: Vec<String>,
 }
 
 impl Probe {
@@ -160,7 +113,46 @@ impl Probe {
         }
     }
 
-    fn missing(&self, input: &Variable) -> bool {
+    fn coded(column: &zen_expression::lane::Column) -> Option<usize> {
+        use zen_expression::lane::{Dictionary, Values};
+        match column.values {
+            Values::Dict {
+                values:
+                    values @ (Dictionary::Text { .. }
+                    | Dictionary::Scaled { .. }
+                    | Dictionary::Bool { .. }),
+                ..
+            } => Some(values.len()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn held(column: &zen_expression::lane::Column, row: usize) -> bool {
+        use zen_expression::lane::Values;
+        match (column.values, Self::coded(column)) {
+            (Values::Dict { .. }, Some(len)) => {
+                column.valid(row) && column.code(row).is_some_and(|key| key < len)
+            }
+            (Values::Any(_) | Values::Dict { .. }, _) => {
+                column.valid(row) && !matches!(column.variable(row), Variable::Null)
+            }
+            _ => column.valid(row),
+        }
+    }
+
+    pub(super) fn absent(&self, depth: usize) -> bool {
+        !self.optional[depth..].iter().any(|optional| *optional)
+    }
+
+    pub(super) fn after(&self, depth: usize) -> Self {
+        Self {
+            segments: self.segments[depth..].to_vec(),
+            optional: self.optional[depth..].to_vec(),
+            prefixes: Vec::new(),
+        }
+    }
+
+    pub(super) fn missing(&self, input: &Variable) -> bool {
         let mut current = input.shallow_clone();
         for (i, segment) in self.segments.iter().enumerate() {
             if current.as_object().is_none() {
@@ -170,7 +162,7 @@ impl Probe {
                 .as_object()
                 .and_then(|o| o.borrow().get_str(segment).map(Variable::shallow_clone));
             match next {
-                Some(Variable::Null) | None => return !self.optional[i..].iter().any(|o| *o),
+                Some(Variable::Null) | None => return self.absent(i),
                 Some(v) => current = v,
             }
         }
@@ -210,7 +202,7 @@ impl<'c, 'r> Lookup<'c, 'r> {
 
     fn steps(&self, probe: &Probe) -> smallvec::SmallVec<[Step<'_, 'r, 'c>; 4]> {
         let columns = self.columns;
-        let absent = |i: usize| !probe.optional[i..].iter().any(|o| *o);
+        let absent = |i: usize| probe.absent(i);
         match &self.index {
             Some((exact, under)) => probe
                 .prefixes
@@ -302,39 +294,12 @@ impl<'p, 'l, 'r, 'c> Steps<'p, 'l, 'r, 'c> {
         }
     }
 
-    fn coded(column: &zen_expression::lane::Column) -> Option<usize> {
-        use zen_expression::lane::{Dictionary, Values};
-        match column.values {
-            Values::Dict {
-                values:
-                    values @ (Dictionary::Text { .. }
-                    | Dictionary::Scaled { .. }
-                    | Dictionary::Bool { .. }),
-                ..
-            } => Some(values.len()),
-            _ => None,
-        }
-    }
-
-    fn held(column: &zen_expression::lane::Column, row: usize) -> bool {
-        use zen_expression::lane::Values;
-        match (column.values, Self::coded(column)) {
-            (Values::Dict { .. }, Some(len)) => {
-                column.valid(row) && column.code(row).is_some_and(|key| key < len)
-            }
-            (Values::Any(_) | Values::Dict { .. }, _) => {
-                column.valid(row) && !matches!(column.variable(row), Variable::Null)
-            }
-            _ => column.valid(row),
-        }
-    }
-
     fn solid(column: &zen_expression::lane::Column, rows: usize) -> bool {
         use zen_expression::lane::Values;
         let full = column
             .validity
             .is_none_or(|(bits, offset)| Self::ones(bits, offset, rows));
-        match (column.values, Self::coded(column)) {
+        match (column.values, Probe::coded(column)) {
             (Values::Dict { keys, .. }, Some(len)) => {
                 full && keys.get(..rows).is_some_and(|keys| {
                     keys.iter()
@@ -375,7 +340,7 @@ impl<'p, 'l, 'r, 'c> Steps<'p, 'l, 'r, 'c> {
     fn missing(&self, row: usize) -> bool {
         let last = self.steps.len();
         for (i, step) in self.steps.iter().enumerate() {
-            if let Some(column) = step.exact.filter(|column| Self::held(column, row)) {
+            if let Some(column) = step.exact.filter(|column| Probe::held(column, row)) {
                 if i + 1 == last {
                     return false;
                 }
@@ -390,12 +355,7 @@ impl<'p, 'l, 'r, 'c> Steps<'p, 'l, 'r, 'c> {
                     Variable::Null
                 };
                 return match value {
-                    Variable::Object(_) => Probe {
-                        segments: self.probe.segments[i + 1..].to_vec(),
-                        optional: self.probe.optional[i + 1..].to_vec(),
-                        prefixes: Vec::new(),
-                    }
-                    .missing(&column.variable(row)),
+                    Variable::Object(_) => self.probe.after(i + 1).missing(&value),
                     _ => false,
                 };
             }
@@ -407,8 +367,8 @@ impl<'p, 'l, 'r, 'c> Steps<'p, 'l, 'r, 'c> {
     }
 
     fn exists(column: &zen_expression::lane::Column, row: usize) -> bool {
-        match Self::coded(column) {
-            Some(_) => Self::held(column, row),
+        match Probe::coded(column) {
+            Some(_) => Probe::held(column, row),
             None => column.valid(row),
         }
     }
@@ -541,19 +501,14 @@ impl Runtime {
             goals,
             columns,
             context,
-            format.is_on(),
+            format,
         );
         if !format.is_on() {
             return Ok(output);
         }
         let mut traces = traces.into_iter();
-        let rendered: Vec<Option<PolicyTrace>> = (0..output.rows)
-            .map(|row| {
-                let trace = traces.next().flatten()?;
-                let evaluation = crate::compiled::pinning::evaluation(&context.at(row));
-                artifact.rendered(format, trace, &columns.row(row), &evaluation)
-            })
-            .collect();
+        let rendered: Vec<Option<PolicyTrace>> =
+            (0..output.rows).map(|_| traces.next().flatten()).collect();
         Ok(output.rendered_policy(rendered))
     }
 
@@ -771,7 +726,15 @@ impl Artifact {
             return std::iter::empty().collect();
         };
         let columns = shelved.columns();
-        let (mut output, traces) = plan.evaluate_shredded(
+        let format = |row: usize| requests[row].trace;
+        let tracing = requests
+            .iter()
+            .any(|request| request.trace.is_on())
+            .then_some(Tracing {
+                extras,
+                format: &format,
+            });
+        let (mut output, rendered) = plan.evaluate_shredded(
             self,
             &first.policy_path,
             &first.goals,
@@ -780,30 +743,23 @@ impl Artifact {
             Some(shelved),
             context,
             validated,
-            requests
-                .iter()
-                .any(|request| request.trace.is_on())
-                .then_some(extras),
+            tracing,
         );
         let mut errors = std::mem::take(&mut output.errors).into_iter();
-        let mut traces = traces.into_iter();
+        let mut traces = rendered.traces.into_iter();
+        let mut stores = rendered.stores.into_iter();
         let duration = start.elapsed();
         (0..requests.len())
-            .map(
-                |row| match (errors.next().flatten(), traces.next().flatten()) {
+            .map(|row| {
+                let store = stores.next().flatten();
+                match (errors.next().flatten(), traces.next().flatten()) {
                     (None, trace) => Ok(EvaluationResult {
                         output: match inputs[row] {
                             Variable::Null => Variable::Null,
-                            _ => output.row(row),
+                            _ => store.unwrap_or_else(|| output.row(row)),
                         },
                         duration,
-                        trace: trace.and_then(|mut trace| {
-                            if let Variable::Null = inputs[row] {
-                                trace.properties.clear();
-                            }
-                            let evaluation = crate::compiled::pinning::evaluation(&context.at(row));
-                            self.rendered(requests[row].trace, trace, &inputs[row], &evaluation)
-                        }),
+                        trace,
                     }),
                     (Some(error), _) => match std::rc::Rc::try_unwrap(error) {
                         Ok(crate::EvaluationError::Policy(error)) => Err(error),
@@ -814,8 +770,8 @@ impl Artifact {
                             Err(EvaluationError::Unsupported(Arc::from(shared.to_string())))
                         }
                     },
-                },
-            )
+                }
+            })
             .collect()
     }
 
@@ -914,19 +870,12 @@ impl Artifact {
         req: &EvaluateRequest,
         input: &Variable,
     ) -> Result<(), EvaluationError> {
-        let (goals, checks) = match req.goals.is_empty() {
-            true => {
-                let requirements = self.requirements();
-                (&requirements.goals, None)
-            }
-            false => match self.goal_checks(&req.goals) {
-                Some(checks) => (&req.goals, Some(checks)),
-                None => return self.goal_inputs(req, input),
-            },
+        let Some(checks) = self.checks(&req.goals) else {
+            return self.goal_inputs(req, input);
         };
-        let checks: &[Requirement] = match &checks {
-            Some(checks) => checks,
-            None => &self.requirements().checks,
+        let goals = match req.goals.is_empty() {
+            true => &self.requirements().goals,
+            false => &req.goals,
         };
         let mut missing: Vec<PropertyPath> = checks
             .iter()
@@ -1030,16 +979,8 @@ impl Artifact {
         if !resolved && !self.reference_fields.is_empty() {
             return None;
         }
-        let checked = validated;
-        let goal_checks;
-        let checks: &[Requirement] = match goals.is_empty() {
-            true => &self.requirements().checks,
-            false => {
-                goal_checks = self.goal_checks(goals)?;
-                &goal_checks
-            }
-        };
-        let schema = match checked {
+        let checks = self.checks(goals)?;
+        let schema = match validated {
             true => Some(smallvec::smallvec![true; columns.rows]),
             false => self
                 .input_schema
@@ -1059,7 +1000,7 @@ impl Artifact {
             return None;
         };
         let lookup = Lookup::new(columns);
-        for check in checks {
+        for check in checks.iter() {
             let primary = Steps::new(&check.primary, &lookup);
             let several = columns.rows > 1;
             if several && primary.always() {
@@ -1090,13 +1031,13 @@ impl Artifact {
                 );
             }
         }
-        for check in checks {
-            self.referred(&check.primary, columns, &mut sure);
-        }
         Some(sure)
     }
 
-    fn goal_checks(&self, goals: &[Arc<str>]) -> Option<Arc<[Requirement]>> {
+    fn checks(&self, goals: &[Arc<str>]) -> Option<Arc<[Requirement]>> {
+        if goals.is_empty() {
+            return Some(self.requirements().checks.clone());
+        }
         if goals.iter().any(|goal| !self.eval_graph.contains(goal)) {
             return None;
         }
@@ -1107,6 +1048,12 @@ impl Artifact {
                 .or_insert_with(|| self.checks_for(goals).into())
                 .clone(),
         )
+    }
+
+    pub(super) fn probes(&self, goals: &[Arc<str>], mut each: impl FnMut(&Probe)) {
+        if let Some(checks) = self.checks(goals) {
+            checks.iter().for_each(|check| each(&check.primary));
+        }
     }
 
     fn checks_for(&self, goals: &[Arc<str>]) -> Vec<Requirement> {
@@ -1137,63 +1084,10 @@ impl Artifact {
             .collect()
     }
 
-    fn referred(&self, probe: &Probe, columns: &zen_expression::lane::Columns, sure: &mut [bool]) {
-        let Some((field, depth)) = self.reference_fields.iter().find_map(|field| {
-            let depth = field.path.split('.').count();
-            (!field.array
-                && depth < probe.segments.len()
-                && probe.prefixes.get(depth - 1).map(String::as_str) == Some(field.path.as_ref()))
-            .then_some((field, depth))
-        }) else {
-            return;
-        };
-        let Some(key) = columns.find(&field.path).map(|at| columns[at].1) else {
-            return;
-        };
-        let pool = columns.find(&field.target).map(|at| columns[at].1);
-        let rest = Probe {
-            segments: probe.segments[depth..].to_vec(),
-            optional: probe.optional[depth..].to_vec(),
-            prefixes: Vec::new(),
-        };
-        for (row, sure) in sure.iter_mut().enumerate() {
-            if !*sure || !key.valid(row) {
-                continue;
-            }
-            let variable;
-            let id: &str = match key.text(row) {
-                Some(id) => id,
-                None => {
-                    variable = key.variable(row);
-                    match &variable {
-                        Variable::String(id) => id,
-                        _ => continue,
-                    }
-                }
-            };
-            let items = pool.map(|pool| pool.variable(row));
-            let item = items.as_ref().and_then(Variable::as_array).and_then(|items| {
-                items
-                    .borrow()
-                    .iter()
-                    .rev()
-                    .find(|item| {
-                        item.as_object().is_some_and(|object| {
-                            matches!(object.borrow().get_str("id"), Some(Variable::String(at)) if at.as_str() == id)
-                        })
-                    })
-                    .map(Variable::shallow_clone)
-            });
-            if item.is_none_or(|item| rest.missing(&item)) {
-                *sure = false;
-            }
-        }
-    }
-
     fn requirements(&self) -> &Requirements {
         self.requirements.get_or_init(|| {
             let visible = &self.members;
-            let order: Vec<PropertyPath> = self
+            let order: Vec<Property> = self
                 .execution_order
                 .iter()
                 .filter(|path| {
@@ -1201,10 +1095,13 @@ impl Artifact {
                         .writer_for(path)
                         .is_some_and(|o| visible.contains(&o.policy_path))
                 })
-                .cloned()
+                .map(|path| Property {
+                    path: path.clone(),
+                    pointer: crate::compiled::trace::PolicyDocument::pointer(path),
+                })
                 .collect();
             let goals = self.eval_graph.terminal_sinks(visible);
-            let checks = self.checks_for(&goals);
+            let checks = self.checks_for(&goals).into();
             Requirements {
                 order,
                 goals,
@@ -1237,15 +1134,15 @@ impl Artifact {
         })
     }
 
-    pub(crate) fn trace_order(&self, goals: &[Arc<str>]) -> Vec<PropertyPath> {
+    pub(crate) fn trace_order(&self, goals: &[Arc<str>]) -> Cow<'_, [Property]> {
         let order = &self.requirements().order;
         if goals.is_empty() {
-            return order.clone();
+            return Cow::Borrowed(order);
         }
         let reachable = self.eval_graph.reachable_from(goals);
         order
             .iter()
-            .filter(|p| reachable.contains(*p))
+            .filter(|p| reachable.contains(&p.path))
             .cloned()
             .collect()
     }

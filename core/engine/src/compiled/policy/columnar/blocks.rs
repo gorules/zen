@@ -140,10 +140,9 @@ impl<'s, 'a> Pass<'s, 'a> {
         if let Values::Scaled { mant, scale } = column.values {
             if mant.len() >= count && scale.len() >= count && scale[..count].iter().all(|s| *s == 0)
             {
-                mant[..count]
-                    .iter()
-                    .enumerate()
-                    .for_each(|(at, m)| each(at, usize::try_from(*m).ok()));
+                mant[..count].iter().enumerate().for_each(|(at, m)| {
+                    each(at, usize::try_from(*m).ok().filter(|_| column.valid(at)))
+                });
                 return;
             }
         }

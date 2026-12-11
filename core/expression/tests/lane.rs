@@ -5,9 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ops::Index;
 use std::sync::Arc;
-use zen_expression::lane::{
-    Column, Columns, Fusion, LaneProgram, LaneRunner, Output, Term, Values,
-};
+use zen_expression::lane::{Column, Columns, LaneProgram, LaneRunner, Output, Term, Values};
 use zen_expression::variable::VariableType;
 use zen_expression::{ExpressionKind, Isolate, Scope, Variable};
 
@@ -4088,46 +4086,21 @@ impl Fused {
         )
     }
 
-    fn expected(env: Variable, entries: &[Fusion]) -> Option<Vec<Value>> {
+    fn expected(env: Variable, entries: &[(String, String)]) -> Option<Vec<Value>> {
         let mut outputs = Vec::new();
-        for entry in entries {
+        for (key, source) in entries {
             let mut isolate = Isolate::with_environment(env.depth_clone(usize::MAX))
                 .with_now(conformance::Spec::now());
-            let (key, value) = match entry {
-                Fusion::Output { key, source } | Fusion::Hidden { key, source } => {
-                    (key, isolate.run_standard(source).ok()?)
-                }
-                Fusion::Rules { key, rules } => {
-                    let mut chosen = Variable::Null;
-                    for (cells, value) in rules {
-                        let mut matched = true;
-                        for (field, cell) in cells {
-                            let reference = isolate.run_standard(field).ok()?;
-                            isolate.set_reference_value(reference).ok()?;
-                            if !isolate.run_unary(cell).ok()? {
-                                matched = false;
-                                break;
-                            }
-                        }
-                        if matched {
-                            chosen = isolate.run_standard(value).ok()?;
-                            break;
-                        }
-                    }
-                    (key, chosen)
-                }
-            };
+            let value = isolate.run_standard(source).ok()?;
             if !key.is_empty() {
                 env.dot_insert(key, value.clone());
             }
-            if !matches!(entry, Fusion::Hidden { .. }) {
-                outputs.push(value.to_value());
-            }
+            outputs.push(value.to_value());
         }
         Some(outputs)
     }
 
-    fn check(rows: &[Value], entries: &[Fusion]) {
+    fn check(rows: &[Value], entries: &[(String, String)]) {
         let (mut numbers, mut text) = (Vec::new(), (Vec::new(), Vec::new(), Vec::new()));
         let columns = Self::columns(rows, &mut numbers, &mut text);
         let generic = LaneProgram::compile_fused(entries).expect("fused program");
@@ -4159,11 +4132,8 @@ impl Fused {
         }
     }
 
-    fn output(key: &str, source: &str) -> Fusion {
-        Fusion::Output {
-            key: key.to_string(),
-            source: source.to_string(),
-        }
+    fn output(key: &str, source: &str) -> (String, String) {
+        (key.to_string(), source.to_string())
     }
 }
 
@@ -4208,41 +4178,10 @@ fn lane_fused_programs_match_sequential_evaluation() {
                 "a.risk",
                 "(x ?? 0) > 5 ? 'high' : ((x ?? 0) > 0 ? 'mid' : 'low')",
             ),
-            Fusion::Hidden {
-                key: "__fuse0".to_string(),
-                source: "upper(s ?? '')".to_string(),
-            },
-            Fusion::Rules {
-                key: "a.discount".to_string(),
-                rules: vec![
-                    (
-                        vec![
-                            ("s".to_string(), "'gold'".to_string()),
-                            ("a.risk".to_string(), "'low'".to_string()),
-                        ],
-                        "0.15".to_string(),
-                    ),
-                    (
-                        vec![
-                            ("s".to_string(), "'gold'".to_string()),
-                            ("a.risk".to_string(), "'mid'".to_string()),
-                        ],
-                        "0.1".to_string(),
-                    ),
-                    (
-                        vec![("__fuse0".to_string(), "'SILVER'".to_string())],
-                        "x".to_string(),
-                    ),
-                    (
-                        vec![
-                            ("a.risk".to_string(), "'low', 'mid'".to_string()),
-                            ("y".to_string(), "> 3".to_string()),
-                        ],
-                        "y * 2".to_string(),
-                    ),
-                    (vec![], "0".to_string()),
-                ],
-            },
+            Fused::output(
+                "a.discount",
+                "s == 'gold' and a.risk == 'low' ? 0.15 : (a.risk in ['low', 'mid'] and y > 3 ? y * 2 : 0)",
+            ),
             Fused::output("a.net", "(x ?? 0) - a.discount"),
             Fused::output("a.eligible", "a.risk != 'high' and a.discount > 0"),
         ],

@@ -703,13 +703,97 @@ pub(crate) struct Parser<'a> {
     keys: HashMap<Box<str>, Key>,
 }
 
+pub(crate) trait Tree: Sized {
+    type Map: Default;
+    fn null() -> Self;
+    fn bool(b: bool) -> Self;
+    fn number(n: Decimal) -> Self;
+    fn text(s: String) -> Self;
+    fn list(items: Vec<Self>) -> Self;
+    fn insert(map: &mut Self::Map, key: String, value: Self, keys: &mut HashMap<Box<str>, Key>);
+    fn object(map: Self::Map) -> Self;
+}
+
+impl Tree for Val {
+    type Map = Obj;
+
+    fn null() -> Self {
+        Val::Null
+    }
+
+    fn bool(b: bool) -> Self {
+        Val::Bool(b)
+    }
+
+    fn number(n: Decimal) -> Self {
+        Val::Num(n)
+    }
+
+    fn text(s: String) -> Self {
+        Val::Str(Rc::from(s))
+    }
+
+    fn list(items: Vec<Self>) -> Self {
+        Val::arr(items)
+    }
+
+    fn insert(map: &mut Obj, key: String, value: Self, keys: &mut HashMap<Box<str>, Key>) {
+        let key = match keys.get(key.as_str()) {
+            Some(known) => known.clone(),
+            None => {
+                let made: Key = Rc::from(key.as_str());
+                if keys.len() < 65536 {
+                    keys.insert(key.into_boxed_str(), made.clone());
+                }
+                made
+            }
+        };
+        map.insert(key, value);
+    }
+
+    fn object(map: Obj) -> Self {
+        Val::obj(map)
+    }
+}
+
+impl Tree for Variable {
+    type Map = zen_types::variable::VariableMap;
+
+    fn null() -> Self {
+        Variable::Null
+    }
+
+    fn bool(b: bool) -> Self {
+        Variable::Bool(b)
+    }
+
+    fn number(n: Decimal) -> Self {
+        Variable::Number(n)
+    }
+
+    fn text(s: String) -> Self {
+        Variable::String(s.into())
+    }
+
+    fn list(items: Vec<Self>) -> Self {
+        Variable::from_array(items)
+    }
+
+    fn insert(map: &mut Self::Map, key: String, value: Self, _: &mut HashMap<Box<str>, Key>) {
+        map.insert(key.into(), value);
+    }
+
+    fn object(map: Self::Map) -> Self {
+        Variable::from_object(map)
+    }
+}
+
 pub fn parse(s: &str) -> Result<Val, ParseError> {
-    let mut p = Parser {
-        b: s.as_bytes(),
-        s,
-        i: 0,
-        keys: HashMap::default(),
-    };
+    read(s)
+}
+
+pub(crate) fn read<T: Tree>(s: &str) -> Result<T, ParseError> {
+    let mut p = Parser::new(s);
     p.ws();
     let v = p.value(0)?;
     p.ws();
@@ -749,7 +833,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn word(&mut self, w: &str) -> Result<(), ParseError> {
-        self.lit(w, Val::Null).map(|_| ())
+        self.lit(w, ())
     }
 
     pub(crate) fn number_text(&mut self) -> Result<&'a str, ParseError> {
@@ -785,23 +869,23 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn value(&mut self, depth: usize) -> Result<Val, ParseError> {
+    fn value<T: Tree>(&mut self, depth: usize) -> Result<T, ParseError> {
         if depth > 4096 {
             return Err(self.err("nesting too deep"));
         }
         match self.b.get(self.i) {
             None => Err(self.err("unexpected end")),
-            Some(b'n') => self.lit("null", Val::Null),
-            Some(b't') => self.lit("true", Val::Bool(true)),
-            Some(b'f') => self.lit("false", Val::Bool(false)),
-            Some(b'"') => Ok(Val::Str(Rc::from(self.string()?.as_str()))),
+            Some(b'n') => self.lit("null", T::null()),
+            Some(b't') => self.lit("true", T::bool(true)),
+            Some(b'f') => self.lit("false", T::bool(false)),
+            Some(b'"') => Ok(T::text(self.string()?)),
             Some(b'[') => {
                 self.i += 1;
                 let mut out = Vec::new();
                 self.ws();
                 if self.b.get(self.i) == Some(&b']') {
                     self.i += 1;
-                    return Ok(Val::arr(out));
+                    return Ok(T::list(out));
                 }
                 loop {
                     self.ws();
@@ -811,7 +895,7 @@ impl<'a> Parser<'a> {
                         Some(b',') => self.i += 1,
                         Some(b']') => {
                             self.i += 1;
-                            return Ok(Val::arr(out));
+                            return Ok(T::list(out));
                         }
                         _ => return Err(self.err("expected , or ]")),
                     }
@@ -819,11 +903,11 @@ impl<'a> Parser<'a> {
             }
             Some(b'{') => {
                 self.i += 1;
-                let mut o = Obj::new();
+                let mut o = T::Map::default();
                 self.ws();
                 if self.b.get(self.i) == Some(&b'}') {
                     self.i += 1;
-                    return Ok(Val::obj(o));
+                    return Ok(T::object(o));
                 }
                 loop {
                     self.ws();
@@ -831,16 +915,6 @@ impl<'a> Parser<'a> {
                         return Err(self.err("expected key"));
                     }
                     let k = self.string()?;
-                    let key = match self.keys.get(k.as_str()) {
-                        Some(x) => x.clone(),
-                        None => {
-                            let x: Key = Rc::from(k.as_str());
-                            if self.keys.len() < 65536 {
-                                self.keys.insert(k.into_boxed_str(), x.clone());
-                            }
-                            x
-                        }
-                    };
                     self.ws();
                     if self.b.get(self.i) != Some(&b':') {
                         return Err(self.err("expected :"));
@@ -848,23 +922,23 @@ impl<'a> Parser<'a> {
                     self.i += 1;
                     self.ws();
                     let v = self.value(depth + 1)?;
-                    o.insert(key, v);
+                    T::insert(&mut o, k, v, &mut self.keys);
                     self.ws();
                     match self.b.get(self.i) {
                         Some(b',') => self.i += 1,
                         Some(b'}') => {
                             self.i += 1;
-                            return Ok(Val::obj(o));
+                            return Ok(T::object(o));
                         }
                         _ => return Err(self.err("expected , or }")),
                     }
                 }
             }
-            Some(_) => self.number(),
+            Some(_) => self.number().map(T::number),
         }
     }
 
-    fn lit(&mut self, w: &str, v: Val) -> Result<Val, ParseError> {
+    fn lit<T>(&mut self, w: &str, v: T) -> Result<T, ParseError> {
         if self.b[self.i..].starts_with(w.as_bytes()) {
             self.i += w.len();
             Ok(v)
@@ -873,11 +947,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn number(&mut self) -> Result<Val, ParseError> {
+    fn number(&mut self) -> Result<Decimal, ParseError> {
         let t = self.number_text()?;
-        parse_number(t)
-            .map(Val::Num)
-            .ok_or_else(|| self.err("number out of range"))
+        parse_number(t).ok_or_else(|| self.err("number out of range"))
     }
 
     fn hex4(&mut self) -> Result<u32, ParseError> {

@@ -519,6 +519,29 @@ impl<'a> Store<'a> {
         }
     }
 
+    fn held(&mut self, seg: &SegPlan, m: M, row: usize) -> bool {
+        let at = self.region(seg, m);
+        Bits::get(self.bits(at), row)
+    }
+
+    pub(super) fn built(&mut self, seg: &SegPlan, node: &Node, row: usize) -> Option<Variable> {
+        if let Some(r) = node.leaf {
+            if self.held(seg, r.present, row) {
+                return Some(self.leaf(r.slot).get(row));
+            }
+        }
+        if !self.held(seg, node.obj?, row) {
+            return None;
+        }
+        let mut map = VariableMap::with_capacity(node.fields.len());
+        for (key, child) in &node.fields {
+            if let Some(value) = self.built(seg, child, row) {
+                map.insert(Symbol::from(key.as_ref()), value);
+            }
+        }
+        Some(Variable::from_object(map))
+    }
+
     pub(super) fn object(shape: &Shaped<'a>, row: usize) -> Variable {
         if let Some((leaf, present)) = &shape.leaf {
             if Bits::get(present, row) {

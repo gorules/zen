@@ -1,5 +1,5 @@
 use super::{Chosen, Pass, Units};
-use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf, Literal};
+use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Leaf};
 use crate::compiled::policy::blocks::TableSelection;
 use crate::compiled::policy::schedule::Demand;
 use crate::compiled::policy::site::Pick;
@@ -35,10 +35,8 @@ impl<'s, 'a> Pass<'s, 'a> {
         let count = units.units.len();
         let words = table.words();
         let mut matching = table.matching(count);
-        let mut prefixes: Vec<Vec<u64>> = Vec::new();
         let mut suspects = Suspects::default();
         for (input, tested) in table.inputs() {
-            prefixes.push(matching.all.clone());
             let (leaf, faults) = match table.field(input) {
                 None => (None, Vec::new()),
                 Some(field) => match self
@@ -99,6 +97,10 @@ impl<'s, 'a> Pass<'s, 'a> {
             Self::unhost(&mut matching, input, &mut suspects, values.as_ref());
         }
         if !suspects.fields.is_empty() || !suspects.hosted.is_empty() {
+            let inputs = table.inputs();
+            let prefixes: Vec<Vec<u64>> = inputs
+                .map(|(input, _)| table.before(&matching, input))
+                .collect();
             self.table_suspects(block, table, units, &matching, &prefixes, suspects);
         }
         let Matching { all, .. } = matching;
@@ -115,12 +117,16 @@ impl<'s, 'a> Pass<'s, 'a> {
                 false => Vec::new(),
             },
         });
-        for (local, &unit) in units.units.iter().enumerate() {
-            let rules = &all[local * words..(local + 1) * words];
-            for (c, first) in table.firsts(rules).enumerate() {
-                chosen.firsts[unit * outputs + c] = first;
+        for (c, output) in table.picked().iter().enumerate() {
+            if output.collect {
+                continue;
             }
-            if collects {
+            for (&unit, rules) in units.units.iter().zip(all.chunks_exact(words)) {
+                chosen.firsts[unit * outputs + c] = output.first(rules);
+            }
+        }
+        if collects {
+            for (&unit, rules) in units.units.iter().zip(all.chunks_exact(words)) {
                 chosen.matched[unit * words..(unit + 1) * words].copy_from_slice(rules);
             }
         }
@@ -415,22 +421,16 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    fn cell_values(
+    fn cell_leaf(
         &mut self,
         units: &Units,
-        cell: (usize, usize),
+        (rule, column): (usize, usize),
         output: &Picked,
         locals: &[usize],
         faulted: &mut Vec<Faulted>,
-        mut sink: impl FnMut(usize, Variable),
-    ) {
-        let (rule, column) = cell;
-        if let Some(Some(value)) = output.constants.get(rule) {
-            let value = value.variable();
-            return locals.iter().for_each(|&local| sink(local, value.clone()));
-        }
+    ) -> Leaf<'a> {
         let Some(Some(program)) = output.cells.get(rule) else {
-            return locals.iter().for_each(|&local| sink(local, Variable::Null));
+            return Leaf::nulls(locals.len());
         };
         let subset = units.subset(locals);
         let (leaf, failed) = self.attempt(&subset, program);
@@ -442,10 +442,47 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .map(|found| faults.swap_remove(found).2);
             faulted.push((subset.owners[at], (rule, column), fault));
         }
-        locals
+        leaf
+    }
+
+    fn woven(
+        &mut self,
+        units: &Units,
+        picked: &[Picked],
+        wanted: &[(usize, u32, usize)],
+        faulted: &mut Vec<Faulted>,
+    ) -> Array {
+        let rules = picked.first().map_or(0, |output| output.cells.len());
+        let mut slots = vec![usize::MAX; rules * picked.len()];
+        let mut cells: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        let located: Vec<Option<(usize, usize)>> = wanted
             .iter()
-            .enumerate()
-            .for_each(|(at, &local)| sink(local, leaf.get(at)));
+            .map(|&(local, rule, column)| {
+                let rule = rule as usize;
+                let slot = slots.get_mut(rule * picked.len() + column)?;
+                if *slot == usize::MAX {
+                    *slot = cells.len();
+                    cells.push((rule, column, Vec::new()));
+                }
+                let locals = &mut cells[*slot].2;
+                if picked[column].constants[rule].is_none() {
+                    locals.push(local);
+                }
+                Some((*slot, locals.len().saturating_sub(1)))
+            })
+            .collect();
+        let sources: Vec<Leaf> = cells
+            .into_iter()
+            .map(
+                |(rule, column, locals)| match &picked[column].constants[rule] {
+                    Some(value) => Self::coded(&[value.variable()], vec![0]),
+                    None => {
+                        self.cell_leaf(units, (rule, column), &picked[column], &locals, faulted)
+                    }
+                },
+            )
+            .collect();
+        ColumnBuilder::woven(&sources, located.into_iter())
     }
 
     fn cells_failed(&mut self, block: usize, table: &Table, faulted: Vec<Faulted>) {
@@ -532,61 +569,17 @@ impl<'s, 'a> Pass<'s, 'a> {
                 self.put(units, &output.field, Self::coded(&values, codes));
                 continue;
             }
-            let mut groups: smallvec::SmallVec<
-                [((u32, usize), smallvec::SmallVec<[usize; 2]>); 2],
-            > = smallvec::SmallVec::new();
-            for (local, &unit) in units.units.iter().enumerate() {
-                let cell = pick(unit);
-                if cell.0 == u32::MAX {
-                    continue;
-                }
-                match groups.iter_mut().find(|(at, _)| *at == cell) {
-                    Some((_, locals)) => locals.push(local),
-                    None => groups.push((cell, smallvec::smallvec![local])),
-                }
-            }
-            let coded = groups
+            let wanted: Vec<(usize, u32, usize)> = units
+                .units
                 .iter()
-                .all(|((rule, c), _)| {
-                    picked[*c]
-                        .constants
-                        .get(*rule as usize)
-                        .is_some_and(Option::is_some)
+                .enumerate()
+                .map(|(local, &unit)| {
+                    let (rule, c) = pick(unit);
+                    (local, rule, c)
                 })
-                .then(|| {
-                    let mut codes = vec![-1i32; units.units.len()];
-                    let values = groups
-                        .iter()
-                        .enumerate()
-                        .map(|(code, ((rule, c), locals))| {
-                            locals.iter().for_each(|&local| codes[local] = code as i32);
-                            picked[*c].constants[*rule as usize]
-                                .as_ref()
-                                .map_or(Variable::Null, Literal::variable)
-                        })
-                        .collect::<Vec<_>>();
-                    (values, codes)
-                });
-            if let Some((values, codes)) = coded {
-                self.put(units, &output.field, Self::coded(&values, codes));
-                continue;
-            }
-            let mut values: Vec<Variable> = vec![Variable::Null; units.units.len()];
-            for ((rule, c), locals) in groups {
-                self.cell_values(
-                    units,
-                    (rule as usize, c),
-                    &picked[c],
-                    &locals,
-                    &mut faulted,
-                    |local, value| values[local] = value,
-                );
-            }
-            let mut builder = ColumnBuilder::with_capacity(values.len());
-            values
-                .into_iter()
-                .for_each(|value| builder.push_variable(value));
-            self.put(units, &output.field, Leaf::typed(builder.finish()));
+                .collect();
+            let array = self.woven(units, picked, &wanted, &mut faulted);
+            self.put(units, &output.field, Leaf::typed(array));
         }
         let mut fields: Vec<&Arc<str>> = Vec::new();
         for output in table.picked().iter().filter(|o| o.collect) {
@@ -606,41 +599,50 @@ impl<'s, 'a> Pass<'s, 'a> {
                     .get(unit * words..(unit + 1) * words)
                     .unwrap_or_default()
             };
-            let mut any = vec![0u64; words];
-            units
-                .units
-                .iter()
-                .for_each(|&unit| Bits::or(&mut any, rows(unit)));
-            let mut lists: Vec<Vec<Variable>> = vec![Vec::new(); units.units.len()];
-            let mut locals: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
-            for rule in Bits::rows(&any) {
-                for &(c, output) in &columns {
-                    if !output.fills(rule) {
-                        continue;
+            let mut offsets = Vec::with_capacity(units.units.len() + 1);
+            offsets.push(0i32);
+            let fixed: Option<Vec<_>> = columns.iter().map(|(_, o)| o.constants()).collect();
+            let child = match fixed {
+                Some(fixed) => {
+                    let mut cells = ColumnBuilder::default();
+                    let mut codes = Vec::new();
+                    let mut base = 0;
+                    let remaps: smallvec::SmallVec<[(usize, Vec<i32>); 1]> = fixed
+                        .into_iter()
+                        .map(|(values, remap)| {
+                            let start = base;
+                            base += values.len();
+                            values.into_iter().for_each(|v| cells.push_variable(v));
+                            (start, remap)
+                        })
+                        .collect();
+                    for &unit in units.units.iter() {
+                        for rule in Bits::rows(rows(unit)) {
+                            let filled = remaps.iter().filter(|(_, remap)| remap[rule] >= 0);
+                            codes.extend(filled.map(|(start, remap)| start + remap[rule] as usize));
+                        }
+                        offsets.push(codes.len() as i32);
                     }
-                    locals.clear();
-                    locals.extend(
-                        (0..units.units.len())
-                            .filter(|&local| Bits::get(rows(units.units[local]), rule)),
-                    );
-                    if locals.is_empty() {
-                        continue;
-                    }
-                    self.cell_values(
-                        units,
-                        (rule, c),
-                        output,
-                        &locals,
-                        &mut faulted,
-                        |local, value| lists[local].push(value),
-                    );
+                    cells.finish().pick(&codes)
                 }
-            }
-            let mut builder = ColumnBuilder::with_capacity(lists.len());
-            lists
-                .into_iter()
-                .for_each(|items| builder.push_variable(Variable::from_array(items)));
-            self.put(units, field, Leaf::typed(builder.finish()));
+                None => {
+                    let mut wanted = Vec::new();
+                    for (local, &unit) in units.units.iter().enumerate() {
+                        for rule in Bits::rows(rows(unit)) {
+                            let filled = columns.iter().filter(|(_, output)| output.fills(rule));
+                            wanted.extend(filled.map(|&(c, _)| (local, rule as u32, c)));
+                        }
+                        offsets.push(wanted.len() as i32);
+                    }
+                    self.woven(units, picked, &wanted, &mut faulted)
+                }
+            };
+            let lists = Leaf::typed(Array::lists(offsets, child));
+            let lists = match units.units.len() {
+                1 => Leaf::Any(Rc::from([lists.get(0)])),
+                _ => lists,
+            };
+            self.put(units, field, lists);
         }
         if let Some(slot) = self.chosen.get_mut(block) {
             slot.firsts = chosen;

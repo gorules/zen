@@ -525,12 +525,12 @@ impl Anchor {
                        stages: &mut [f64; 2]| {
             let start = std::time::Instant::now();
             let program = programs[index].get_or_insert_with(|| {
-                let entries: Vec<zen_expression::lane::Fusion> = range
+                let entries: Vec<(String, String)> = range
                     .clone()
-                    .map(|i| zen_expression::lane::Fusion::Output {
-                        key: Self::KEYS[i].to_string(),
-                        source: std::env::var(format!("ANCHOR_SOURCE_{i}"))
-                            .unwrap_or_else(|_| Self::PROGRAMS[i].1.to_string()),
+                    .map(|i| {
+                        let source = std::env::var(format!("ANCHOR_SOURCE_{i}"))
+                            .unwrap_or_else(|_| Self::PROGRAMS[i].1.to_string());
+                        (Self::KEYS[i].to_string(), source)
                     })
                     .collect();
                 let generic = LaneProgram::compile_fused(&entries).expect("fused program");

@@ -1,7 +1,7 @@
 use super::{Column, Table, TableIr};
 use crate::compiled::leaf::{Bits, Leaf, Literal};
 use std::sync::Arc;
-use zen_expression::lane::{Binding, CellEnv, CellSet, Columns, LaneProgram, LaneRunner};
+use zen_expression::lane::{Binding, CellEnv, CellSet, Columns, LaneProgram, LaneRunner, Values};
 use zen_expression::Variable;
 
 pub(crate) struct Picked {
@@ -16,8 +16,15 @@ pub(crate) struct Picked {
 pub(crate) struct Matching {
     pub all: Vec<u64>,
     pub host: Vec<bool>,
-    bits: Vec<u64>,
+    tested: Vec<(usize, Vec<u64>)>,
     count: usize,
+}
+
+impl Matching {
+    fn narrow(&mut self, input: usize, bits: Vec<u64>) {
+        Bits::and(&mut self.all, &bits);
+        self.tested.push((input, bits));
+    }
 }
 
 pub(super) struct Strict {
@@ -36,6 +43,18 @@ impl Strict {
 impl Picked {
     pub fn fills(&self, rule: usize) -> bool {
         Bits::get(&self.filled, rule)
+    }
+
+    pub fn first(&self, matched: &[u64]) -> u32 {
+        match (matched, self.filled.as_slice()) {
+            ([matched], [filled]) => match matched & filled {
+                0 => u32::MAX,
+                hits => hits.trailing_zeros(),
+            },
+            (matched, filled) => {
+                Table::next(matched, Some(filled), 0).map_or(u32::MAX, |rule| rule as u32)
+            }
+        }
     }
 
     pub fn constants(&self) -> Option<(Vec<Variable>, Vec<i32>)> {
@@ -145,7 +164,7 @@ impl Table {
         let words = self.words;
         let Matching {
             all, host, count, ..
-        } = matching;
+        } = &mut *matching;
         let count = *count;
         let mut bits = vec![0u64; count * words];
         bits.chunks_exact_mut(words)
@@ -176,7 +195,7 @@ impl Table {
                 }
             }
         }
-        Bits::and(all, &bits);
+        matching.narrow(input, bits);
     }
 
     pub fn picked(&self) -> &[Picked] {
@@ -187,9 +206,17 @@ impl Table {
         Matching {
             all: self.open(count),
             host: vec![false; count],
-            bits: Vec::new(),
+            tested: Vec::new(),
             count,
         }
+    }
+
+    pub fn before(&self, matching: &Matching, input: usize) -> Vec<u64> {
+        let mut all = self.open(matching.count);
+        for (_, bits) in matching.tested.iter().filter(|(at, _)| *at < input) {
+            Bits::and(&mut all, bits);
+        }
+        all
     }
 
     pub fn matched(
@@ -201,11 +228,8 @@ impl Table {
         matching: &mut Matching,
     ) {
         let Matching {
-            all,
-            host,
-            bits,
-            count,
-        } = matching;
+            all, host, count, ..
+        } = &mut *matching;
         let count = *count;
         let (Some(Column::Field { cells, .. }), Some(strict)) =
             (self.columns.get(input), &self.strict)
@@ -214,7 +238,11 @@ impl Table {
         };
         let words = self.words;
         let column = leaf.column();
-        if strict.ordered.get(input).copied().unwrap_or(false) {
+        let numeric = matches!(
+            column.values,
+            Values::Scaled { .. } | Values::I64(_) | Values::Dec(_)
+        ) && column.validity.is_none();
+        if strict.ordered.get(input).copied().unwrap_or(false) && !numeric {
             for (local, hosted) in host.iter_mut().enumerate() {
                 if !column.valid(local) || column.number(local).is_none() {
                     *hosted = true;
@@ -232,7 +260,8 @@ impl Table {
                 }
             }
         }
-        cells.indexed_column(&column, count, bits, context);
+        let mut bits = Vec::new();
+        cells.indexed_column(&column, count, &mut bits, context);
         let columns = Columns::new(count);
         let env = CellEnv {
             context,
@@ -275,17 +304,7 @@ impl Table {
                 },
             );
         }
-        Bits::and(all, bits);
-    }
-
-    pub fn firsts<'t>(&'t self, matched: &'t [u64]) -> impl Iterator<Item = u32> + 't {
-        self.picked()
-            .iter()
-            .map(move |output| match output.collect {
-                true => u32::MAX,
-                false => Self::next(matched, Some(&output.filled), 0)
-                    .map_or(u32::MAX, |rule| rule as u32),
-            })
+        matching.narrow(input, bits);
     }
 
     pub fn gathers(&self) -> bool {

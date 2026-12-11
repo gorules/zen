@@ -1,5 +1,6 @@
 use crate::variable::Variable;
 use crate::vm::date::VmDate;
+use chrono::DateTime;
 use std::rc::Rc;
 
 pub struct DateValue;
@@ -34,7 +35,17 @@ impl DateValue {
     }
 
     pub fn reads(text: &str) -> bool {
-        crate::lane::date::Date::remembered(text, crate::context::system_timezone()).is_valid()
+        let tz = crate::context::system_timezone();
+        Self::reading(tz, |read| read(text.as_bytes()).is_some())
+    }
+
+    pub fn reading<R>(
+        tz: crate::context::Timezone,
+        run: impl FnOnce(&mut dyn FnMut(&[u8]) -> Option<DateTime<crate::context::Timezone>>) -> R,
+    ) -> R {
+        crate::lane::date::Date::recalling(|recall| {
+            run(&mut |text| recall.date(text, tz).and_then(|date| date.0))
+        })
     }
 
     pub fn source_text(value: &Variable) -> Option<Variable> {

@@ -7,6 +7,7 @@ pub(crate) mod record;
 mod v1;
 
 pub(crate) use format::{core, transcode, value};
+pub(crate) use v1::policy::PolicyDocument;
 pub(crate) use v1::{native, rows};
 
 pub(crate) use api::Evaluation;
@@ -47,6 +48,11 @@ impl TraceFormat {
     pub fn is_on(self) -> bool {
         self != TraceFormat::Off
     }
+}
+
+pub(crate) struct Tracing<'t> {
+    pub(crate) extras: bool,
+    pub(crate) format: &'t dyn Fn(usize) -> TraceFormat,
 }
 
 impl From<bool> for TraceFormat {
@@ -199,28 +205,6 @@ pub(crate) fn policy_variable(trace: &Trace) -> Variable {
     Variable::from(serde_json::to_value(trace).unwrap_or_default())
 }
 
-pub(crate) fn policy_v1(
-    trace: &Trace,
-    request: &Variable,
-    documents: &str,
-    evaluation: Option<&Evaluation>,
-) -> TraceDocument {
-    let legacy = policy_variable(trace);
-    let args = ConvertArgs {
-        trace: LegacyTrace::Variable(&legacy),
-        request: Input::Variable(request),
-        error: None,
-        engine_version: None,
-        documents: Some(Input::Json(documents)),
-        verify: verify(),
-        evaluation,
-    };
-    match api::convert(args) {
-        Ok(output) => TraceDocument::from_output(output),
-        Err(error) => TraceDocument::failed(error.to_string()),
-    }
-}
-
 pub(crate) type GraphResult = Result<DecisionGraphResponse, Box<EvaluationError>>;
 
 #[derive(Default)]
@@ -289,7 +273,7 @@ pub(crate) fn pair(
 }
 
 pub(crate) enum Requests<'a> {
-    Owned(Vec<Variable>),
+    Owned(std::rc::Rc<[Variable]>),
     Derived {
         data: std::rc::Rc<crate::compiled::graph::data::Data<'a>>,
         rows: Vec<std::cell::OnceCell<Variable>>,
@@ -390,10 +374,10 @@ impl<'a> TraceBatch<'a> {
     }
 
     fn level(&self, row: usize) -> Option<collect::Level> {
-        self.cleaned_level(self.traces.level(row))
-    }
-
-    fn cleaned_level(&self, mut level: collect::Level) -> Option<collect::Level> {
+        let mut level = self.traces.level(row);
+        if !level.reserved() {
+            return Some(level);
+        }
         for key in crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES {
             level.strip(key);
         }
@@ -551,7 +535,9 @@ impl From<crate::workspace::types::EvaluationError> for crate::workspace::Evalua
 impl From<crate::workspace::EvaluationResult> for DecisionGraphResponse {
     fn from(result: crate::workspace::EvaluationResult) -> Self {
         Self {
-            performance: format!("{:.1?}", result.duration),
+            performance: core::perf_text(result.duration.as_nanos() as u64, |text| {
+                text.to_string()
+            }),
             result: result.output,
             trace: result.trace.map(|trace| match trace {
                 PolicyTrace::V1(document) => EvaluationTrace::V1(document),

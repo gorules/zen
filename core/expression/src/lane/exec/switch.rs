@@ -181,15 +181,28 @@ impl Executor {
             .iter()
             .map(|id| f.consts[*id as usize].clone())
             .collect();
-        let strings: Option<Vec<&str>> = values.iter().map(|v| v.as_str()).collect();
+        let strings: Option<Vec<&str>> = values
+            .iter()
+            .map(|v| match v {
+                Variable::Null => Some(""),
+                v => v.as_str(),
+            })
+            .collect();
         let numbers: Option<Vec<(i64, u8)>> = values
             .iter()
             .map(|v| match v {
                 Variable::Number(n) => Scaled::parts(n),
+                Variable::Null => Some((0, 0)),
                 _ => None,
             })
             .collect();
-        let bools: Option<Vec<bool>> = values.iter().map(Variable::as_bool).collect();
+        let bools: Option<Vec<bool>> = values
+            .iter()
+            .map(|v| match v {
+                Variable::Null => Some(false),
+                v => v.as_bool(),
+            })
+            .collect();
         match (f.kinds[d], strings, numbers, bools) {
             (Kind::Str, Some(texts), _, _) => {
                 let spans: Vec<(u32, u32)> = texts.iter().map(|text| f.intern(text)).collect();
@@ -230,7 +243,15 @@ impl Executor {
                 for lane in Lanes::of(lanes) {
                     f.set(op.dst, lane, values[picks[lane] as usize].clone());
                 }
+                return;
             }
+        }
+        if values.iter().any(|v| matches!(v, Variable::Null)) {
+            let mut nulls = lanes;
+            for lane in Lanes::of(lanes) {
+                nulls.put(lane, matches!(values[picks[lane] as usize], Variable::Null));
+            }
+            f.fill_null(op.dst, nulls);
         }
     }
 }

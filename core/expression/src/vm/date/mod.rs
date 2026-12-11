@@ -356,6 +356,9 @@ mod helper {
     }
 
     fn resolve_local(naive: NaiveDateTime, tz: Tz) -> Option<DateTime<Tz>> {
+        if tz == Tz::UTC {
+            return Some(tz.from_utc_datetime(&naive));
+        }
         tz.from_local_datetime(&naive).earliest().or_else(|| {
             let before = tz
                 .from_local_datetime(&naive.checked_sub_signed(TimeDelta::hours(3))?)

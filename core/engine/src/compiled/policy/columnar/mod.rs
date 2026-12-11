@@ -26,7 +26,7 @@ use sheet::{Bind, Sheet, Slot, Units};
 use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Fault, Fusion, LaneProgram, LaneRunner, Term};
+use zen_expression::lane::{Fault, LaneProgram, LaneRunner, Term};
 
 pub(super) type Failed = smallvec::SmallVec<[bool; 16]>;
 
@@ -36,7 +36,6 @@ enum Stage {
     Expression(usize),
     Match(usize),
     Condition(usize, usize),
-    Table(usize, Arc<str>),
 }
 
 pub(super) type Leaves<'a> = smallvec::SmallVec<[Leaf<'a>; 2]>;
@@ -50,8 +49,14 @@ struct Fields<'a> {
     leaves: Vec<(Arc<str>, Leaf<'a>)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Entry(usize),
+    Field(usize, usize),
+}
+
 struct Listed<'a> {
-    entry: usize,
+    origin: Origin,
     source: Leaf<'a>,
     entity: Option<crate::compiled::policy::entity::Entity<'a>>,
 }
@@ -242,16 +247,6 @@ impl<'s, 'a> Pass<'s, 'a> {
     fn stages(&self, blocks: &[usize]) -> Option<smallvec::SmallVec<[Stage; 4]>> {
         let mut stages: smallvec::SmallVec<[Stage; 4]> = smallvec::SmallVec::new();
         for &block in blocks {
-            if let BlockKind::DecisionTable(_) = &self.plan.rule(block).kind {
-                let (entries, _) = fuse::Fused::entries(self.plan, block)?;
-                stages.extend(entries.into_iter().map(|entry| match entry {
-                    Fusion::Hidden { source, .. } => Stage::Table(block, Arc::from(source)),
-                    Fusion::Rules { key, .. } | Fusion::Output { key, .. } => {
-                        Stage::Table(block, Arc::from(key))
-                    }
-                }));
-                continue;
-            }
             match Self::native(self.plan, block)? {
                 Native::Expression { .. } => stages.push(Stage::Expression(block)),
                 Native::Match { .. } => stages.push(Stage::Match(block)),
@@ -278,9 +273,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some(&Stage::Expression(block)) => self.expressed(block, row, fault),
                 Some(&Stage::Match(block)) => pending.push((block, row, fault)),
                 Some(&Stage::Condition(block, at)) => self.asserted(block, at, row, fault),
-                Some(Stage::Table(block, expression)) => {
-                    self.blame(*block, row, expression.clone(), fault)
-                }
                 None => {}
             }
         }

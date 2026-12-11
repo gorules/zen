@@ -278,6 +278,7 @@ mod helper {
     };
     use chrono_tz::Tz;
     use rust_decimal::prelude::ToPrimitive;
+    use std::cmp::Ordering;
     use std::ops::Deref;
     use std::str::FromStr;
 
@@ -690,9 +691,9 @@ mod helper {
         };
 
         let result = match unit {
-            DurationUnit::Year => month_diff(a, b) / 12.0,
-            DurationUnit::Month => month_diff(a, b),
-            DurationUnit::Quarter => month_diff(a, b) / 3.0,
+            DurationUnit::Year => return Some(month_diff(a, b) / 12),
+            DurationUnit::Month => return Some(month_diff(a, b)),
+            DurationUnit::Quarter => return Some(month_diff(a, b) / 3),
             DurationUnit::Week => {
                 (diff_ms - zone_delta) as f64 / DurationUnit::Week.as_millis().unwrap_or_default()
             }
@@ -761,11 +762,31 @@ mod helper {
         }
     }
 
-    fn month_diff(a: DateTime<Tz>, b: DateTime<Tz>) -> f64 {
+    fn month_diff(a: DateTime<Tz>, b: DateTime<Tz>) -> i64 {
         match Calendar::fixed_utc(a.timezone()) && Calendar::fixed_utc(b.timezone()) {
-            true => months_between(a.naive_utc(), b.naive_utc()),
-            false => months_between(a, b),
+            true => whole_months(a.naive_utc(), b.naive_utc()),
+            false => months_between(a, b) as i64,
         }
+    }
+
+    pub(crate) fn whole_months(a: NaiveDateTime, b: NaiveDateTime) -> i64 {
+        let (from, to) = (a.day(), b.day());
+        if from < to {
+            return -whole_months(b, a);
+        }
+        let months = (b.year() - a.year()) * 12 + b.month() as i32 - a.month() as i32;
+        let clock = |at: NaiveDateTime| {
+            at.num_seconds_from_midnight() as u64 * 1000 + at.nanosecond() as u64 / 1_000_000
+        };
+        let rest = match from == to || b.with_day(to + 1).is_none() {
+            true => clock(b).cmp(&clock(a)),
+            false => Ordering::Less,
+        };
+        -i64::from(match rest {
+            Ordering::Less if months > 0 => months - 1,
+            Ordering::Greater if months < 0 => months + 1,
+            _ => months,
+        })
     }
 
     pub(crate) fn months_between<T: Wall + Copy>(a: T, b: T) -> f64 {
@@ -838,10 +859,6 @@ impl Date {
 
     pub(crate) fn from_text(text: &str, tz: Tz) -> Date {
         Date(helper::parse_text(text, tz))
-    }
-
-    pub(crate) fn remembered(text: &str, tz: Tz) -> Date {
-        Self::recalling(|recall| recall.date(text.as_bytes(), tz)).unwrap_or(Date(None))
     }
 
     pub(crate) fn recalling<R>(run: impl FnOnce(&mut Recall) -> R) -> R {
@@ -1135,7 +1152,7 @@ mod frozen_tests {
 
 #[cfg(test)]
 mod calendar_tests {
-    use super::helper::{add_duration, end_of, months_between, start_of, Calendar};
+    use super::helper::{add_duration, end_of, months_between, start_of, whole_months, Calendar};
     use super::DurationUnit;
     use chrono::{TimeZone, Utc};
     use chrono_tz::Tz;
@@ -1168,11 +1185,15 @@ mod calendar_tests {
                 1 + day % 31
             ));
         }
+        let remembered = |text: &str, tz: Tz| {
+            super::Date::recalling(|recall| recall.date(text.as_bytes(), tz))
+                .unwrap_or(super::Date(None))
+        };
         for round in 0..2 {
             for (at, text) in texts.iter().enumerate() {
                 let tz = zones[(at + round) % zones.len()];
                 let (kept, parsed) = (
-                    super::Date::remembered(text, tz),
+                    remembered(text, tz),
                     super::Date::from_text(text, tz),
                 );
                 assert_eq!(kept.0, parsed.0, "{text} in {tz}");
@@ -1182,7 +1203,7 @@ mod calendar_tests {
                     "{text} in {tz}"
                 );
                 assert_eq!(
-                    super::Date::remembered(text, tz).0,
+                    remembered(text, tz).0,
                     parsed.0,
                     "{text} in {tz} again"
                 );
@@ -1219,8 +1240,10 @@ mod calendar_tests {
             for tz in [Tz::UTC, Tz::Etc__UTC, Tz::GMT] {
                 let (a, b) = (a.with_timezone(&tz), b.with_timezone(&tz));
                 let zoned = months_between(a, b);
-                let naive = months_between(a.naive_utc(), b.naive_utc());
-                assert_eq!(zoned.to_bits(), naive.to_bits(), "{a} {b}");
+                let naive = whole_months(a.naive_utc(), b.naive_utc());
+                assert_eq!(zoned as i64, naive, "{a} {b}");
+                assert_eq!((zoned / 3.0) as i64, naive / 3, "{a} {b}");
+                assert_eq!((zoned / 12.0) as i64, naive / 12, "{a} {b}");
             }
         }
     }

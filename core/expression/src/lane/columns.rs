@@ -68,6 +68,10 @@ pub enum Dictionary<'a> {
         scale: &'a [u8],
         valid: Option<&'a [u64]>,
     },
+    Dec {
+        values: &'a [Decimal],
+        valid: Option<&'a [u64]>,
+    },
     Bool {
         bits: &'a [u64],
         valid: Option<&'a [u64]>,
@@ -91,6 +95,7 @@ impl<'a> Dictionary<'a> {
                 valid,
             } => (Values::Text { offsets, data }, valid),
             Dictionary::Scaled { mant, scale, valid } => (Values::Scaled { mant, scale }, valid),
+            Dictionary::Dec { values, valid } => (Values::Dec(values), valid),
             Dictionary::Bool { bits, valid } => (Values::Bool { bits, offset: 0 }, valid),
             Dictionary::Any(values) => (Values::Any(values), None),
         };
@@ -232,14 +237,30 @@ impl<'a> Column<'a> {
 
     #[inline]
     pub fn range(&self, row: usize) -> Option<(usize, usize)> {
-        let Values::List { offsets, .. } = self.values else {
-            return None;
+        let offsets = match self.values {
+            Values::List { offsets, .. } => offsets,
+            Values::Dict {
+                values: Dictionary::Column(list),
+                ..
+            } => return list.range(self.code(row).filter(|_| self.valid(row))?),
+            _ => return None,
         };
         match (self.valid(row), offsets.get(row), offsets.get(row + 1)) {
             (true, Some(a), Some(b)) => {
                 let a = usize::try_from(*a).unwrap_or(0);
                 Some((a, usize::try_from(*b).unwrap_or(0).max(a)))
             }
+            _ => None,
+        }
+    }
+
+    pub fn items(&self) -> Option<Column<'a>> {
+        match self.values {
+            Values::List { child, .. } => Some(child.column()),
+            Values::Dict {
+                values: Dictionary::Column(list),
+                ..
+            } => list.items(),
             _ => None,
         }
     }

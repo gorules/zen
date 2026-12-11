@@ -256,9 +256,7 @@ impl CompiledGraph {
         let data = match given {
             Some([given]) => {
                 let values: Rc<[Variable]> = Rc::from([given.clone()]);
-                let data = Data::plain(Rc::from([0usize]), values.clone());
-                data.seed(values);
-                data
+                Data::plain(Rc::from([0usize]), values)
             }
             _ => {
                 let data = Self::input_data(columns);
@@ -504,7 +502,10 @@ impl CompiledGraph {
             })
             .collect();
         drop(output);
-        let performance = format!("{:.1?}", start.elapsed());
+        let performance =
+            crate::compiled::trace::core::perf_text(start.elapsed().as_nanos() as u64, |text| {
+                text.to_string()
+            });
         let batch = match &traces {
             Some(Traced::Columns(batch)) => Some(&**batch),
             _ => None,
@@ -668,7 +669,10 @@ impl CompiledGraph {
             .collect();
         let mut errors = std::mem::take(&mut output.errors).into_iter();
         drop(output);
-        let performance = format!("{:.1?}", start.elapsed());
+        let performance =
+            crate::compiled::trace::core::perf_text(start.elapsed().as_nanos() as u64, |text| {
+                text.to_string()
+            });
         values
             .into_iter()
             .map(|value| {

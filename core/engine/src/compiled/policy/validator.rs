@@ -373,6 +373,35 @@ impl Dating for DatingAt {
     fn convert(&self, value: &Variable) -> Option<Variable> {
         self.dates().convert_at(&self.at, value, &self.texts)
     }
+
+    fn zone(&self) -> Option<zen_expression::context::Timezone> {
+        match &self.at {
+            DatesAt::Property(property, _)
+                if !property.array && matches!(property.kind, PropertyTypeIr::Date) =>
+            {
+                Some(self.texts.tz)
+            }
+            _ => None,
+        }
+    }
+
+    fn within(&self, field: &str) -> Option<Rc<dyn Dating>> {
+        let listed = match &self.at {
+            DatesAt::Items(..) => true,
+            DatesAt::Property(property, _) => property.array,
+            DatesAt::Entity(..) => false,
+        };
+        let dates = self.dates();
+        let at = dates
+            .step(&self.at, field)
+            .filter(|at| listed && dates.holds(at))?;
+        Some(Rc::new(DatingAt {
+            entities: self.entities.clone(),
+            dated: self.dated.clone(),
+            at,
+            texts: self.texts.clone(),
+        }))
+    }
 }
 
 pub(crate) struct DateTexts {
@@ -1115,8 +1144,53 @@ impl Sureness<'_> {
                         .collect(),
                 )
             }
+            (PropertyTypeIr::Enum(values), _) if Self::string(column) => {
+                use zen_expression::lane::ShortKey;
+                let known: smallvec::SmallVec<[(u64, &[u8]); 8]> = values
+                    .iter()
+                    .map(|value| (ShortKey::of(value.as_bytes()), value.as_bytes()))
+                    .collect();
+                let odd = Self::odd(column, len, |bytes| {
+                    let key = ShortKey::of(bytes);
+                    known.iter().any(|(head, value)| {
+                        *head == key
+                            && value.len() == bytes.len()
+                            && (bytes.len() <= 8 || *value == bytes)
+                    })
+                });
+                self.refused(kind, column, odd)
+            }
+            (PropertyTypeIr::Date, _) if Self::string(column) => {
+                let tz = zen_expression::context::system_timezone();
+                let odd = zen_expression::DateValue::reading(tz, |read| {
+                    Self::odd(column, len, |bytes| bytes.is_empty() || read(bytes).is_some())
+                });
+                self.refused(kind, column, odd)
+            }
             _ => Self::kept((0..len).map(|at| !self.scalar(kind, column, at)).collect()),
         }
+    }
+
+    fn odd(
+        column: &zen_expression::lane::Column,
+        len: usize,
+        mut known: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<bool> {
+        (0..len)
+            .map(|at| column.valid(at) && !column.bytes(at).is_some_and(&mut known))
+            .collect()
+    }
+
+    fn refused(
+        &self,
+        kind: &PropertyTypeIr,
+        column: &zen_expression::lane::Column,
+        mut odd: Vec<bool>,
+    ) -> Option<Vec<bool>> {
+        for (at, odd) in odd.iter_mut().enumerate().filter(|(_, odd)| **odd) {
+            *odd = !self.scalar(kind, column, at);
+        }
+        Self::kept(odd)
     }
 
     fn doubts(

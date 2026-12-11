@@ -1,4 +1,4 @@
-use super::{Bind, Failed, Leaves, Pass, Sheet, Units};
+use super::{Bind, Failed, Leaves, Origin, Pass, Sheet, Units};
 use crate::compiled::bound::Outs;
 use crate::compiled::core::list::Kin;
 use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal};
@@ -66,11 +66,10 @@ impl<'p> Programs<'p> {
 
 type Hoist = (Rc<[usize]>, Rc<[usize]>, Vec<usize>);
 
-struct Spread<'a> {
-    offsets: Vec<i32>,
-    len: usize,
-    fields: Vec<(Arc<str>, Leaf<'a>)>,
-    items: Option<Vec<u64>>,
+enum Outer<'a> {
+    Entry(Leaf<'a>),
+    Entity(usize, Vec<(Arc<str>, Leaf<'a>)>),
+    Listed(usize, Vec<(Arc<str>, Leaf<'a>)>),
 }
 
 pub(super) enum Member {
@@ -486,41 +485,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         Leaf::Any(values.into())
     }
 
-    fn siblings_of(&self, at: usize, program: &LaneProgram, parents: &[usize]) -> Spread<'a> {
-        let entity = &self.sheet.entities[at];
-        let frame = &entity.frame;
-        let mut offsets = Vec::with_capacity(parents.len() + 1);
-        offsets.push(0i32);
-        let mut index: Vec<usize> = Vec::new();
-        for &row in parents {
-            if let Some((a, b)) = frame.range(row) {
-                index.extend(a..b);
-            }
-            offsets.push(i32::try_from(index.len()).unwrap_or(i32::MAX));
-        }
-        let read = program
-            .program()
-            .source_fields(&entity.path)
-            .unwrap_or_default();
-        let index: Rc<[usize]> = index.into();
-        let fields = read
-            .iter()
-            .filter_map(|name| {
-                let field = entity.field(name)?;
-                Some((name.clone(), entity.view(field).pick(&index)))
-            })
-            .collect();
-        Spread {
-            offsets,
-            len: index.len(),
-            fields,
-            items: entity
-                .items
-                .as_ref()
-                .map(|items| Bits::gather(items, &index)),
-        }
-    }
-
     fn member_run(
         &mut self,
         at: usize,
@@ -605,31 +569,12 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     pub(super) fn escaping(&self, at: usize, program: &LaneProgram) -> bool {
         let entity = &self.sheet.entities[at];
-        match program.program().source_items(&entity.path) {
-            None => true,
-            Some((fields, escapes)) => {
-                escapes
-                    || fields.iter().any(|name| {
-                        entity.field(name).is_some_and(|field| {
-                            !Self::inert(&entity.fields[field].leaf.column().values)
-                        })
-                    })
-            }
-        }
-    }
-
-    fn inert(values: &Values) -> bool {
-        let flat = |value: &Variable| !matches!(value, Variable::Array(_) | Variable::Object(_));
-        match values {
-            Values::List { .. } | Values::Struct { .. } => false,
-            Values::Any(values) => values.iter().all(flat),
-            Values::Dict { values, .. } => match values {
-                Dictionary::Any(values) => values.iter().all(flat),
-                Dictionary::Column(column) => Self::inert(&column.values),
-                _ => true,
-            },
-            _ => true,
-        }
+        program
+            .program()
+            .source_items(&entity.path)
+            .is_none_or(|items| {
+                items.escapes || items.fields.iter().any(|field| entity.overlaps(field))
+            })
     }
 
     pub(super) fn member_outs(
@@ -681,8 +626,21 @@ impl<'s, 'a> Pass<'s, 'a> {
             self.faults = faults;
             return (smallvec::smallvec![Leaf::Any(values.into())], failed);
         }
+        let nested: SmallVec<[(usize, usize); 1]> = p
+            .site_keys
+            .iter()
+            .filter_map(|key| {
+                let key = key.as_deref().filter(|key| p.itemized(key))?;
+                let Member::Field(field) = self.site(at, Some(key), parents) else {
+                    return None;
+                };
+                let given = self.sheet.entities[at].fields[field].present.is_none();
+                let origin = given.then_some(Origin::Field(at, field))?;
+                Some((field, self.listing(origin, &Arc::from(key))?))
+            })
+            .collect();
         let mut views: smallvec::SmallVec<[(&str, Leaf<'a>); 8]> = smallvec::SmallVec::new();
-        let mut spreads: smallvec::SmallVec<[(usize, Spread<'a>); 1]> = smallvec::SmallVec::new();
+        let mut outer: smallvec::SmallVec<[(usize, Outer<'a>); 1]> = smallvec::SmallVec::new();
         let identity = self.identity(at, kids);
         let mut scoped = false;
         let mut bound: smallvec::SmallVec<[Binding; 8]> = smallvec::SmallVec::new();
@@ -692,8 +650,22 @@ impl<'s, 'a> Pass<'s, 'a> {
                 return Binding::Column(position);
             }
             let leaf = match self.site(at, key.as_deref(), parents) {
-                Member::Field(field) if identity => self.sheet.entities[at].view(field),
-                Member::Field(field) => self.sheet.entities[at].view(field).pick(kids),
+                Member::Field(field) => match nested.iter().find(|(f, _)| *f == field) {
+                    Some(&(_, listed)) => {
+                        let entity = self.listed[listed].entity.as_ref();
+                        let fields = entity.map(|entity| entity.read(p)).unwrap_or_default();
+                        outer.push((views.len(), Outer::Listed(listed, fields)));
+                        Leaf::nulls(0)
+                    }
+                    None => {
+                        let view = self.sheet.entities[at].view(field);
+                        let view = view.instants(Some(kids), || p.dated(name));
+                        match identity {
+                            true => view,
+                            false => view.pick(kids),
+                        }
+                    }
+                },
                 Member::Evaluated(field) if identity => self.evaluated[field].1.clone(),
                 Member::Evaluated(field) => self.evaluated[field].1.pick(kids),
                 Member::Nested(field, rest) => {
@@ -707,6 +679,13 @@ impl<'s, 'a> Pass<'s, 'a> {
                             .map(|i| view.get(i).dot(&rest).unwrap_or(Variable::Null))
                             .collect(),
                     )
+                }
+                Member::Root(entry)
+                    if self.sheet.entries[entry].leaf.column().items().is_some() =>
+                {
+                    let list = self.sheet.entries[entry].leaf.clone();
+                    outer.push((views.len(), Outer::Entry(list)));
+                    Leaf::nulls(0)
                 }
                 member @ (Member::Root(_) | Member::Under(_)) => self.owned(&member, parents),
                 Member::Owned(shadow, rest, owner) => {
@@ -726,10 +705,11 @@ impl<'s, 'a> Pass<'s, 'a> {
                             .collect(),
                     )
                 }
-                Member::List(list)
-                    if self.sheet.entities[list].flat() && !self.escaping(list, program) =>
-                {
-                    spreads.push((views.len(), self.siblings_of(list, program, parents)));
+                Member::List(list) if !self.escaping(list, program) => {
+                    outer.push((
+                        views.len(),
+                        Outer::Entity(list, self.sheet.entities[list].read(p)),
+                    ));
                     Leaf::nulls(0)
                 }
                 Member::List(list) => self.composed(list, parents),
@@ -743,34 +723,79 @@ impl<'s, 'a> Pass<'s, 'a> {
             views.push((name, leaf));
             Binding::Column(views.len() - 1)
         }));
-        let parts: smallvec::SmallVec<[Vec<(&str, Column)>; 1]> = spreads
+        let parts: smallvec::SmallVec<[Vec<(&str, Column)>; 1]> = outer
             .iter()
-            .map(|(_, spread)| {
-                spread
-                    .fields
+            .map(|(_, outer)| match outer {
+                Outer::Entry(_) => Vec::new(),
+                Outer::Entity(_, fields) | Outer::Listed(_, fields) => fields
                     .iter()
                     .map(|(name, leaf)| (name.as_ref(), leaf.column()))
-                    .collect()
+                    .collect(),
             })
             .collect();
-        let items: smallvec::SmallVec<[Column; 1]> = spreads
+        let owner = |outer: &Outer<'a>| match outer {
+            Outer::Entry(_) => None,
+            Outer::Entity(list, _) => self.sheet.entities.get(*list),
+            Outer::Listed(list, _) => self.listed[*list].entity.as_ref(),
+        };
+        let items: smallvec::SmallVec<[Column; 1]> = outer
             .iter()
             .zip(&parts)
-            .map(|((_, spread), fields)| Column {
-                values: Values::Struct {
-                    fields,
-                    len: spread.len,
+            .map(|((_, outer), fields)| match (outer, owner(outer)) {
+                (Outer::Entry(leaf), _) => leaf.column(),
+                (_, entity) => Column {
+                    values: Values::Struct {
+                        fields,
+                        len: entity.map_or(0, |entity| entity.frame.children),
+                    },
+                    validity: entity.and_then(|entity| entity.items()),
                 },
-                validity: spread.items.as_deref().map(|bits| (bits, 0)),
             })
+            .collect();
+        let lists: smallvec::SmallVec<[Column; 1]> = outer
+            .iter()
+            .zip(&items)
+            .map(|((_, outer), item)| match owner(outer) {
+                None => *item,
+                Some(entity) => Column {
+                    values: Values::List {
+                        offsets: &entity.frame.offsets,
+                        child: Dictionary::Column(item),
+                    },
+                    validity: entity.frame.validity.as_deref().map(|bits| (bits, 0)),
+                },
+            })
+            .collect();
+        let rows = |outer: &Outer<'a>| match outer {
+            Outer::Listed(..) => kids,
+            Outer::Entry(_) | Outer::Entity(..) => parents,
+        };
+        let valid: smallvec::SmallVec<[Option<Vec<u64>>; 1]> = lists
+            .iter()
+            .zip(&outer)
+            .map(|(list, (_, outer))| {
+                list.validity?;
+                let mut bits = vec![0u64; count.div_ceil(64)];
+                for (at, &row) in rows(outer).iter().enumerate() {
+                    Bits::set(&mut bits, at, list.valid(row));
+                }
+                Some(bits)
+            })
+            .collect();
+        let keys: smallvec::SmallVec<[Vec<i32>; 1]> = outer
+            .iter()
+            .map(|(_, outer)| rows(outer).iter().map(|&row| row as i32).collect())
             .collect();
         let mut columns = Columns::with_capacity(count, views.len());
         for (position, (name, view)) in views.iter().enumerate() {
-            let column = match spreads.iter().position(|(at, _)| *at == position) {
-                Some(spread) => Column::new(Values::List {
-                    offsets: &spreads[spread].1.offsets,
-                    child: Dictionary::Column(&items[spread]),
-                }),
+            let column = match outer.iter().position(|(at, _)| *at == position) {
+                Some(at) => Column {
+                    values: Values::Dict {
+                        keys: &keys[at],
+                        values: Dictionary::Column(&lists[at]),
+                    },
+                    validity: valid[at].as_deref().map(|bits| (bits, 0)),
+                },
                 None => view.column(),
             };
             columns = columns.column(name, column);
@@ -869,9 +894,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                         self.asserted(block, at, row, fault)
                     }
                     Some(&super::Stage::Match(block)) => pending.push((block, at, fault)),
-                    Some(super::Stage::Table(block, expression)) => {
-                        self.blame(*block, row, expression.clone(), fault)
-                    }
                     None => {}
                 }
             }
@@ -1272,32 +1294,24 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn plain(leaf: &Leaf) -> bool {
-        let leaf = match leaf {
-            Leaf::Dated(dated) => dated.dense(),
-            other => other,
-        };
-        matches!(
-            leaf,
-            Leaf::Input(_)
-                | Leaf::Typed(_)
-                | Leaf::Masked(_)
-                | Leaf::Scattered(_)
-                | Leaf::Picked(_)
-        ) && matches!(
-            leaf.column().values,
-            Values::Scaled { .. }
-                | Values::Dec(_)
-                | Values::I64(_)
-                | Values::Bool { .. }
-                | Values::Utf8 { .. }
-                | Values::Text { .. }
-                | Values::Dict {
-                    values: Dictionary::Scaled { .. }
-                        | Dictionary::Text { .. }
-                        | Dictionary::Bool { .. },
-                    ..
-                }
-        )
+        match leaf.column().values {
+            Values::Any(values) => values.len() == 1,
+            values => matches!(
+                values,
+                Values::Scaled { .. }
+                    | Values::Dec(_)
+                    | Values::I64(_)
+                    | Values::Bool { .. }
+                    | Values::Utf8 { .. }
+                    | Values::Text { .. }
+                    | Values::Dict {
+                        values: Dictionary::Scaled { .. }
+                            | Dictionary::Text { .. }
+                            | Dictionary::Bool { .. },
+                        ..
+                    }
+            ),
+        }
     }
 
     pub(super) fn direct(&self, units: &Units, program: &LaneProgram) -> Option<Leaf<'a>> {

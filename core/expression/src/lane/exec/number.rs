@@ -53,6 +53,30 @@ impl Executor {
         }
     }
 
+    pub(super) fn reduce_exact(
+        function: InternalFunction,
+        mut values: impl Iterator<Item = Option<Decimal>>,
+    ) -> Option<Decimal> {
+        let (mut acc, mut len) = match function {
+            InternalFunction::Sum | InternalFunction::Avg => (Decimal::ZERO, 0usize),
+            _ => (values.next()??, 1),
+        };
+        for value in values {
+            let x = value?;
+            len += 1;
+            acc = match function {
+                InternalFunction::Sum | InternalFunction::Avg => acc.checked_add(x)?,
+                InternalFunction::Max if x >= acc => x,
+                InternalFunction::Min if x < acc => x,
+                _ => acc,
+            };
+        }
+        match function {
+            InternalFunction::Avg => acc.checked_div(Decimal::from(len)),
+            _ => Some(acc),
+        }
+    }
+
     pub(super) fn reduce_items(
         function: InternalFunction,
         numbers: Option<(&[i64], &[u8])>,
@@ -138,8 +162,10 @@ impl Executor {
                 done.set(lane);
                 continue;
             }
-            let values = (x as usize..y as usize).map(|i| f.items.number(i));
-            if let Some(n) = Self::reduce(function, values) {
+            let span = x as usize..y as usize;
+            let scaled = Self::reduce(function, span.clone().map(|i| f.items.number(i)));
+            let exact = || Self::reduce_exact(function, span.map(|i| f.items.decimal(i)));
+            if let Some(n) = scaled.or_else(exact) {
                 f.write_num(dst, lane, n);
                 done.set(lane);
             }
@@ -225,18 +251,17 @@ impl Executor {
         let (m, s) = (&mut m[..width], &mut s[..width]);
         let mut done = f.none();
         if let (Some((xa, ya)), Some((xb, yb))) = (f.side(a, ka, sa), f.side(b, kb, sb)) {
-            let uniform = (ok == M::all(width))
+            let dense = ok.count() * 4 >= width;
+            let uniform = dense
                 .then(|| Frame::<M>::uniform(ya, ok).zip(Frame::<M>::uniform(yb, ok)))
                 .flatten();
-            let vector = match (uniform, op, ok == M::all(width)) {
-                (Some((x, y)), NumOp::Multiply, _) => !Kernel::multiply((xa, x), (xb, y), m, s),
-                (Some((x, y)), NumOp::Subtract, _) => !Kernel::add((xa, x), (xb, y), true, m, s),
-                (Some((x, y)), _, _) => !Kernel::add((xa, x), (xb, y), false, m, s),
-                (None, NumOp::Multiply, true) => !Kernel::multiply_mixed((xa, ya), (xb, yb), m, s),
-                (None, NumOp::Add | NumOp::Subtract, true) => {
-                    !Kernel::add_mixed((xa, ya), (xb, yb), op == NumOp::Subtract, m, s)
-                }
-                _ => false,
+            let subtract = op == NumOp::Subtract;
+            let vector = match (uniform, op) {
+                _ if !dense => false,
+                (Some((x, y)), NumOp::Multiply) => !Kernel::multiply((xa, x), (xb, y), m, s),
+                (Some((x, y)), _) => !Kernel::add((xa, x), (xb, y), subtract, m, s),
+                (None, NumOp::Multiply) => !Kernel::multiply_mixed((xa, ya), (xb, yb), m, s),
+                (None, _) => !Kernel::add_mixed((xa, ya), (xb, yb), subtract, m, s),
             };
             done = match vector {
                 true => ok,
@@ -371,6 +396,29 @@ impl Executor {
         done
     }
 
+    pub(super) fn quotient<M: LaneSet>(
+        dst: Reg,
+        a: Operand,
+        b: Operand,
+        places: u8,
+        active: M,
+        f: &mut Frame<M>,
+    ) -> M {
+        let mut done = f.none();
+        for lane in Lanes::of(active & !f.operand_boxed(a) & !f.operand_boxed(b)) {
+            let (Some(x), Some(y)) = (Self::scaled_at(a, lane, f), Self::scaled_at(b, lane, f))
+            else {
+                continue;
+            };
+            if let Some((m, s)) = Scaled::quotient(x, y, places) {
+                f.put_scaled(dst, lane, m, s);
+                done.set(lane);
+            }
+        }
+        f.boxed[dst as usize] &= !done;
+        done
+    }
+
     pub(super) fn divide_const<M: LaneSet>(
         dst: Reg,
         a: Operand,
@@ -495,12 +543,17 @@ impl Executor {
         };
         let base = reg as usize * f.width;
         let values = f.mant.get(base..base + f.width)?;
-        let scale = Frame::<M>::uniform(f.scales.get(base..base + f.width)?, ok)?;
+        let scales = f.scales.get(base..base + f.width)?;
         let (k, s) = Scaled::parts(&n)?;
-        match Threshold::of(op, scale, k, s)? {
-            Threshold::RowContext(op, k) => Some(Kernel::threshold::<M>(values, k, |o| op.test(o))),
-            Threshold::Never => Some(f.none()),
+        let (mut word, mut rest) = (f.none(), ok);
+        while let Some(scale) = rest.first().map(|lane| scales[lane]) {
+            let lanes = rest & Kernel::threshold::<M, _>(scales, scale, |o| o.is_eq());
+            if let Threshold::RowContext(op, k) = Threshold::of(op, scale, k, s)? {
+                word |= lanes & Kernel::threshold::<M, _>(values, k, |o| op.test(o));
+            }
+            rest &= !lanes;
         }
+        Some(word)
     }
 
     pub(super) fn negate<M: LaneSet>(dst: Reg, a: Reg, active: M, f: &mut Frame<M>) {
@@ -574,18 +627,12 @@ impl Executor {
             _ => return (f.none(), f.none()),
         };
         if f.kind(a) == Kind::Str {
-            let Variable::Array(list) = &f.consts[id as usize] else {
+            let Variable::Array(list) = f.consts[id as usize].clone() else {
                 return (f.none(), f.none());
             };
             let list = list.borrow();
-            let texts: smallvec::SmallVec<[&str; 8]> =
-                list.iter().filter_map(Variable::as_str).collect();
-            let mut word = f.none();
-            for lane in Lanes::of(lanes) {
-                let x = f.text_at(a, lane);
-                word.put(lane, texts.contains(&x));
-            }
-            return (lanes, word);
+            let keys = list.iter().filter_map(Variable::as_str).map(str::as_bytes);
+            return (lanes, Self::any_text(f, a, keys, lanes));
         }
         let numbers: smallvec::SmallVec<[Decimal; 8]> = match &f.consts[id as usize] {
             Variable::Array(list) => list

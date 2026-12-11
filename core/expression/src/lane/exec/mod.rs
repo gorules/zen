@@ -1,4 +1,3 @@
-use crate::lane::ShortKey;
 mod closure;
 mod context;
 mod date;
@@ -239,41 +238,24 @@ impl Executor {
         done
     }
 
-    fn eq_text<M: LaneSet>(f: &Frame<M>, reg: Reg, k: &[u8], lanes: M) -> M {
+    pub(super) fn any_text<'k, M: LaneSet>(
+        f: &mut Frame<M>,
+        reg: Reg,
+        keys: impl Iterator<Item = &'k [u8]>,
+        lanes: M,
+    ) -> M {
+        let mut found = std::mem::take(&mut f.found);
         let base = reg as usize * f.width;
+        let spans = &f.spans[base..base + f.width];
         let arena = f.arena.as_bytes();
-        let n = k.len();
-        let key = (n <= 8).then(|| (ShortKey::of(k), ShortKey::mask(n)));
-        let mut memo = [((u32::MAX, u32::MAX), false); 4];
-        let mut word = f.none();
-        for lane in Lanes::of(lanes) {
-            let span = f.spans[base + lane];
-            let slot = (span.0 as usize ^ (span.1 as usize).rotate_left(2)) & 3;
-            let hit = match memo[slot].0 == span {
-                true => memo[slot].1,
-                false => {
-                    let (a, b) = (span.0 as usize, span.1 as usize);
-                    let hit = match (
-                        arena.get(a..b),
-                        key,
-                        arena
-                            .get(a..a + 8)
-                            .and_then(|x| <[u8; 8]>::try_from(x).ok()),
-                    ) {
-                        (None, _, _) => f.text_at(reg, lane).as_bytes() == k,
-                        (Some(x), _, _) if x.len() != n => false,
-                        (Some(_), Some((key, keep)), Some(bytes)) => {
-                            u64::from_le_bytes(bytes) & keep == key
-                        }
-                        (Some(x), _, _) => x == k,
-                    };
-                    memo[slot] = (span, hit);
-                    hit
-                }
-            };
-            word.put(lane, hit);
-        }
-        word
+        found.read(arena, spans.iter().map(|(a, b)| (*a as usize, *b as usize)));
+        let hits = keys.fold(f.none(), |hits, key| {
+            hits | found.hits::<M>(key, |lane| {
+                arena.get(spans[lane].0 as usize..spans[lane].1 as usize)
+            })
+        });
+        f.found = found;
+        hits & lanes
     }
 
     pub fn blocks(
@@ -437,6 +419,16 @@ impl Executor {
             }
             Op::Stage { index } => f.stage = *index,
             Op::Num { dst, op, a, b } => Self::num(*op, *dst, *a, *b, active, f),
+            Op::Quotient {
+                dst,
+                a,
+                b,
+                places,
+                rest,
+            } => {
+                let done = Self::quotient(*dst, *a, *b, *places, active, f);
+                f.masks[*rest as usize] = active & !done;
+            }
             Op::Cmp { dst, op, a, b } => Self::cmp(*op, *dst, *a, *b, active, f, ctx.context),
             Op::Env { site, dst, .. } | Op::Path { site, dst, .. }
                 if ctx.column(*site).is_some() =>
@@ -449,9 +441,11 @@ impl Executor {
                 dst,
                 src,
                 key,
+                site,
                 nested,
-                ..
-            } if f.views.contains(src) => Self::view_field(dst, src, key, *nested, active, f, ctx),
+            } if f.views.contains(src) => {
+                Self::view_field(dst, src, key, (*site, *nested), active, f, ctx)
+            }
             Op::Field {
                 dst,
                 src,
@@ -805,7 +799,7 @@ impl Executor {
                 }
                 if let (Kind::Str, Const::String(k)) = (f.kind(*a), value) {
                     let fast = active & !f.boxed[*a as usize];
-                    word = Self::eq_text(f, *a, k.as_bytes(), fast);
+                    word = Self::any_text(f, *a, std::iter::once(k.as_bytes()), fast);
                     slow = active & f.boxed[*a as usize];
                 }
                 if let (Kind::Num, Const::Number(k)) = (f.kind(*a), value) {

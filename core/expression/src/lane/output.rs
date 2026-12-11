@@ -1,5 +1,6 @@
 use crate::lane::date::Date;
 use crate::lane::program::{Kind, Layout};
+use crate::lane::scaled::Scaled;
 use crate::lane::Bits;
 use crate::variable::{Variable, VariableMap};
 use crate::vm::VMError;
@@ -140,6 +141,14 @@ impl Items {
     pub(crate) fn number(&self, index: usize) -> Option<(i64, u8)> {
         match self.tags.get(index) {
             Some(&Self::NUM) => Some((*self.payload.get(index)?, *self.scales.get(index)?)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn decimal(&self, index: usize) -> Option<Decimal> {
+        match self.get(index) {
+            Item::Num(m, s) => Some(Scaled::decimal(m, s)),
+            Item::Value(Variable::Number(n)) => Some(n),
             _ => None,
         }
     }

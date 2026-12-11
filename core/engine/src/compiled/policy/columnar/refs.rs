@@ -3,7 +3,7 @@ use super::Sheet;
 use crate::compiled::census::Census;
 use crate::compiled::core::list::Frame;
 use crate::compiled::leaf::{Bits, Dated, Leaf};
-use crate::compiled::policy::artifact::Artifact as EvalArtifact;
+use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Probe};
 use crate::compiled::policy::entity::{Entity, Field};
 use crate::compiled::policy::validator::{DateTexts, InputSchema};
 use crate::compiled::policy::PolicyPlan;
@@ -128,6 +128,37 @@ fn refused<T>(why: &str) -> Option<T> {
         Census::record(format!("policy references | {why}"), 0, 0);
     }
     None
+}
+
+impl Sheet<'_> {
+    pub(super) fn reached(&self, probe: &Probe, sure: &mut [bool]) {
+        let found = self.links.iter().find_map(|link| {
+            let at = probe.prefixes.iter().position(|p| **p == *link.path)?;
+            Some((link, at + 1, probe.prefixes.get(at + 1)?))
+        });
+        let Some((link, depth, path)) = found else {
+            return;
+        };
+        let nested = depth + 1 < probe.segments.len();
+        let absent = probe.absent(depth);
+        if !nested && !absent {
+            return;
+        }
+        let rest = probe.after(depth + 1);
+        let column = self
+            .entries
+            .iter()
+            .rfind(|entry| Self::live(entry) && *entry.path == **path)
+            .map(|entry| entry.leaf.column());
+        for (row, sure) in sure.iter_mut().enumerate() {
+            if *sure && Bits::get(&link.found, row) {
+                *sure = !match column.filter(|column| Probe::held(column, row)) {
+                    None => absent,
+                    Some(column) => nested && rest.missing(&column.variable(row)),
+                };
+            }
+        }
+    }
 }
 
 impl PolicyPlan {

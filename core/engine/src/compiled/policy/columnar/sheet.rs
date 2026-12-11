@@ -788,7 +788,7 @@ impl<'a> Sheet<'a> {
 
     pub(super) fn output(
         &self,
-        finished: &[usize],
+        finished: impl Fn(usize) -> bool,
         rooted: bool,
     ) -> Vec<(Arc<str>, OutputColumn<'a>)> {
         let mut paths: smallvec::SmallVec<[&str; 32]> = smallvec::SmallVec::new();
@@ -832,19 +832,19 @@ impl<'a> Sheet<'a> {
                 if crate::compiled::census::Census::on() {
                     crate::compiled::census::Census::record(
                         "policy rows | output assembled per row".into(),
-                        finished.len(),
+                        self.rows,
                         0,
                     );
                 }
                 if rooted {
                     let mut values = vec![Variable::Null; self.rows];
-                    for &row in finished {
+                    for row in (0..self.rows).filter(|row| finished(*row)) {
                         values[row] = self.object(row);
                     }
                     return Self::rooted(values);
                 }
                 let mut shredder = Shredder::new(self.rows);
-                for &row in finished {
+                for row in (0..self.rows).filter(|row| finished(*row)) {
                     shredder.kept(&self.object(row), 0, row);
                 }
                 shredder.exact()

@@ -377,6 +377,11 @@ impl<'a> Records<'a> {
         &self.valid
     }
 
+    pub fn items(&self) -> Option<Rc<[u64]>> {
+        let (_, alive) = self.lanes();
+        alive.as_deref().map(Rc::from)
+    }
+
     pub fn object(fields: &[Field<'a>], item: usize) -> Variable {
         if fields.iter().any(|(key, _, _)| !DotPath::plain(key.as_str())) {
             let object = Variable::empty_object();

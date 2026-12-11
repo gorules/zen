@@ -7,11 +7,12 @@ use crate::lane::columns::{Column, Values};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
 use crate::lane::output::{Item, Items};
-use crate::lane::program::{ClosureOp, FoldOp, Kind, Op, Reg, Step};
+use crate::lane::program::{ClosureOp, FoldOp, Kind, Op, Reg, Step, Tally};
 use crate::lane::scaled::Scaled;
 use crate::lane::Bits;
 use crate::variable::Variable;
 use crate::vm::VMError;
+use rust_decimal::Decimal;
 use zen_types::variable::ShapeHint;
 
 #[derive(Clone, Copy)]
@@ -68,13 +69,15 @@ impl Executor {
         let mut ranges = std::mem::take(&mut f.ranges);
         ranges.clear();
         ranges.resize(f.width, (0, 0));
-        let g = Self::gather(c, active, f, ctx, &mut scratch.picks, &mut ranges);
+        let mut g = Self::gather(c, active, f, ctx, &mut scratch.picks, &mut ranges);
         scratch.parents.clear();
-        for lane in Lanes::of(g.live) {
-            let (a, b) = ranges[lane];
-            scratch
-                .parents
-                .extend(std::iter::repeat_n(lane as u32, b - a));
+        if !Self::pure(c) {
+            for lane in Lanes::of(g.live) {
+                let (a, b) = ranges[lane];
+                scratch
+                    .parents
+                    .extend(std::iter::repeat_n(lane as u32, b - a));
+            }
         }
         let words = g.total.div_ceil(64);
         for bits in [&mut scratch.truths, &mut scratch.settled] {
@@ -93,11 +96,71 @@ impl Executor {
                 if !Self::projection(c, &g, &mut scratch, f) {
                     Self::sweep(c, &g, (0, g.total), &mut scratch, f, rest, ctx);
                 }
+                if let Some(tally) = &c.tally {
+                    let done = Self::tally(tally, &g, &ranges, &scratch, f);
+                    f.masks[tally.rest as usize] = active & !done;
+                    g.live &= !done;
+                }
                 Self::settle(c, &g, out, &ranges, &mut scratch, f, ctx);
             }
         }
         f.scratch = scratch;
         f.ranges = ranges;
+    }
+
+    fn tally<M: LaneSet>(
+        tally: &Tally,
+        g: &Gather<'_, M>,
+        ranges: &[(usize, usize)],
+        scratch: &Scratch,
+        f: &mut Frame<M>,
+    ) -> M {
+        let mut done = f.none();
+        let Feed::Column(child) = g.feed else {
+            return done;
+        };
+        let clean = scratch.pending.is_empty() && child.validity.is_none();
+        let input = match (clean, f.kind(tally.dst)) {
+            (true, Kind::Num) => FoldInput::of(&child, &tally.field, None, tally.default),
+            _ => None,
+        };
+        let Some(input) = input else {
+            return done;
+        };
+        let base = f.at(tally.dst, 0);
+        f.wide[tally.dst as usize] &= !g.live;
+        f.boxed[tally.dst as usize] &= !g.live;
+        for lane in Lanes::of(g.live) {
+            let (a, b) = ranges[lane];
+            let kept = || {
+                (a..b)
+                    .filter(|i| Bits::get(&scratch.truths, *i))
+                    .map(|i| g.index(&scratch.picks, i))
+            };
+            let mut numbers = kept().map(|i| input.number(i));
+            let total = match tally.function {
+                InternalFunction::Sum => {
+                    numbers.try_fold((0i64, 0u8), |acc, x| FoldInput::accumulate(acc, x?))
+                }
+                function => Self::reduce(function, numbers).and_then(|n| Scaled::parts(&n)),
+            };
+            if let Some((m, s)) = total {
+                f.mant[base + lane] = m;
+                f.scales[base + lane] = s;
+                done.set(lane);
+                continue;
+            }
+            let exact = Self::reduce_exact(tally.function, kept().map(|i| input.decimal(i)));
+            if let Some(n) = exact {
+                f.put_number(tally.dst, lane, n);
+                done.set(lane);
+            }
+        }
+        done
+    }
+
+    fn pure(c: &ClosureOp) -> bool {
+        c.imports.is_empty() && c.body.pure()
     }
 
     fn gather<'c, M: LaneSet>(
@@ -129,6 +192,20 @@ impl Executor {
         picks: &mut Vec<u32>,
         ranges: &mut [(usize, usize)],
     ) -> Gather<'c, M> {
+        let whole = f.dense && active == M::all(f.width);
+        if let Some((lo, total)) = whole
+            .then(|| Self::spread(&column, ctx.base, ranges))
+            .flatten()
+        {
+            return Gather {
+                feed: Feed::Column(child),
+                picked: false,
+                owned: false,
+                lo,
+                total,
+                live: active,
+            };
+        }
         let mut live = f.none();
         let (mut first, mut next, mut contiguous) = (None, 0usize, true);
         for lane in Lanes::of(active) {
@@ -170,6 +247,26 @@ impl Executor {
             total: at,
             live,
         }
+    }
+
+    fn spread(
+        column: &Column,
+        base: usize,
+        ranges: &mut [(usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let (Values::List { offsets, .. }, None) = (column.values, column.validity) else {
+            return None;
+        };
+        let window = offsets.get(base..=base + ranges.len())?;
+        let lo = usize::try_from(*window.first()?).ok()?;
+        let (mut at, mut sorted) = (0usize, true);
+        for (range, end) in ranges.iter_mut().zip(&window[1..]) {
+            let end = (*end as usize).wrapping_sub(lo);
+            sorted &= at <= end && end <= i32::MAX as usize;
+            *range = (at, end);
+            at = end;
+        }
+        sorted.then_some((lo, at))
     }
 
     fn chosen<'c, M: LaneSet>(
@@ -410,7 +507,7 @@ impl Executor {
             true => 1,
             false => M::LANES,
         };
-        let pure = c.imports.is_empty() && c.body.pure();
+        let pure = Self::pure(c);
         let blocks = {
             let (parents, rows) = (&scratch.parents, &f.rows);
             Executor::blocks(to - from, chunk, c.body.draws, ctx.context, |j| {
@@ -461,9 +558,11 @@ impl Executor {
         match g.feed {
             Feed::Column(column) => {
                 let index = |lane: usize| g.index(picks, start + lane);
+                let origin = (!g.picked).then_some(g.lo + start);
+                child.origin = origin;
                 let viewed = Self::elements(c, child, &column, ctx, width, index);
-                if !viewed && (g.picked || !Self::fill_dense(child, element, &column, g.lo + start))
-                {
+                let dense = |at| Self::fill_dense(child, element, &column, at);
+                if !viewed && !origin.is_some_and(dense) {
                     Self::fill_with(child, element, &column, M::all(width), |_, lane| {
                         index(lane)
                     });
@@ -682,7 +781,12 @@ impl Executor {
         let d = c.dst;
         let list = f.kind(d) == Kind::List;
         let mut cursor = 0usize;
-        for lane in Lanes::of(g.live) {
+        let counted = scratch.pending.is_empty() && matches!(f.kind(d), Kind::Num | Kind::Bool);
+        let lanes = match counted {
+            true => Self::counted(c, g.live, ranges, &scratch.truths, f),
+            false => g.live,
+        };
+        for lane in Lanes::of(lanes) {
             let (a, b) = ranges[lane];
             let from = cursor;
             while scratch
@@ -768,6 +872,36 @@ impl Executor {
                 ctx.register(f.program, d, child);
             }
         }
+    }
+
+    fn counted<M: LaneSet>(
+        c: &ClosureOp,
+        live: M,
+        ranges: &[(usize, usize)],
+        truths: &[u64],
+        f: &mut Frame<M>,
+    ) -> M {
+        let (d, base) = (c.dst as usize, f.at(c.dst, 0));
+        let mut word = f.none();
+        match f.kinds[d] == Kind::Num {
+            true => {
+                for lane in Lanes::of(live) {
+                    let (a, b) = ranges[lane];
+                    f.mant[base + lane] = Self::ones(truths, a, b) as i64;
+                    f.scales[base + lane] = 0;
+                }
+                f.wide[d] &= !live;
+                f.boxed[d] &= !live;
+            }
+            false => {
+                for lane in Lanes::of(live) {
+                    let (a, b) = ranges[lane];
+                    word.put(lane, c.kind.holds(Self::ones(truths, a, b), b - a));
+                }
+                f.put_mask(c.dst, live, word);
+            }
+        }
+        f.none()
     }
 
     fn kept<'c, M: LaneSet>(
@@ -1002,9 +1136,9 @@ impl Executor {
         if f.kind(op.dst) != Kind::Num {
             return none;
         }
-        let child = match column.values {
-            Values::List { child, .. } => child.column(),
-            Values::Any(_) => return Self::fold_values(op, column, active, f, ctx),
+        let child = match (column.items(), column.values) {
+            (Some(child), _) => child,
+            (None, Values::Any(_)) => return Self::fold_values(op, column, active, f, ctx),
             _ => return none,
         };
         if !matches!(child.values, Values::Struct { .. }) || child.validity.is_some() {
@@ -1014,26 +1148,26 @@ impl Executor {
             return none;
         };
         let function = op.function;
-        let done = match (function, input.valid, input.filter, input.numbers) {
+        match (function, input.valid, input.filter, input.numbers) {
             (crate::functions::InternalFunction::Sum, None, None, Numbers::Scaled(mant, scale)) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     FoldInput::sum_scaled(mant.get(a..b)?, scale.get(a..b)?)
                 })
             }
             (crate::functions::InternalFunction::Sum, _, _, Numbers::Decs(values)) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     input.walk(a, b, |i| Scaled::parts(values.get(i)?))
                 })
             }
             (crate::functions::InternalFunction::Sum, _, _, Numbers::Scaled(mant, scale)) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     input.walk(a, b, |i| Some((*mant.get(i)?, *scale.get(i)?)))
                 })
             }
             (crate::functions::InternalFunction::Sum, _, _, _) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| input.sum(a, b))
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| input.sum(a, b))
             }
-            _ => Self::fold_rows(op, column, active, f, ctx, |a, b| {
+            _ => Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                 if !(a..b).all(|i| input.kept(i).is_some()) {
                     return None;
                 }
@@ -1042,11 +1176,7 @@ impl Executor {
                     .map(|i| input.number(i));
                 Self::reduce(function, values).and_then(|n| Scaled::parts(&n))
             }),
-        };
-        let d = op.dst as usize;
-        f.wide[d] &= !done;
-        f.boxed[d] &= !done;
-        done
+        }
     }
 
     #[inline(always)]
@@ -1056,10 +1186,13 @@ impl Executor {
         active: M,
         f: &mut Frame<M>,
         ctx: &Context,
+        input: &FoldInput,
         total: impl Fn(usize, usize) -> Option<(i64, u8)>,
     ) -> M {
         let mut done = f.none();
         let base = op.dst as usize * f.width;
+        f.wide[op.dst as usize] &= !active;
+        f.boxed[op.dst as usize] &= !active;
         let offsets = match (column.values, column.validity) {
             (Values::List { offsets, .. }, None) => Some(offsets),
             _ => None,
@@ -1077,9 +1210,15 @@ impl Executor {
                 (None, true) => Some((0, 0)),
                 (range, _) => range,
             };
-            if let Some((m, s)) = range.and_then(|(a, b)| total(a, b)) {
+            let Some((a, b)) = range else {
+                continue;
+            };
+            if let Some((m, s)) = total(a, b) {
                 f.mant[base + lane] = m;
                 f.scales[base + lane] = s;
+                done.set(lane);
+            } else if let Some(n) = input.exact(op.function, a, b) {
+                f.put_number(op.dst, lane, n);
                 done.set(lane);
             }
         }
@@ -1169,10 +1308,7 @@ impl Executor {
     ) -> Option<(Column<'c>, Column<'c>)> {
         let (_, site) = c.source.as_ref()?;
         match ctx.column(*site) {
-            Some(Some(column)) => match column.values {
-                Values::List { child, .. } => Some((child.column(), *column)),
-                _ => None,
-            },
+            Some(Some(column)) => Some((column.items()?, *column)),
             _ => None,
         }
     }
@@ -1206,7 +1342,7 @@ impl ClosureFunction {
 enum Numbers<'c> {
     Scaled(&'c [i64], &'c [u8]),
     Ints(&'c [i64]),
-    Decs(&'c [rust_decimal::Decimal]),
+    Decs(&'c [Decimal]),
     Other(Column<'c>),
 }
 
@@ -1264,6 +1400,23 @@ impl<'c> FoldInput<'c> {
             Numbers::Decs(values) => Scaled::parts(values.get(i)?),
             Numbers::Other(column) => Executor::child_number(&column, i),
         }
+    }
+
+    fn decimal(&self, i: usize) -> Option<Decimal> {
+        let valid = self
+            .valid
+            .is_none_or(|(bits, offset)| Bits::get(bits, offset + i));
+        match (valid, self.numbers) {
+            (true, Numbers::Decs(values)) => values.get(i).copied(),
+            (true, Numbers::Other(column)) => column.number(i),
+            _ => self.number(i).map(|(m, s)| Scaled::decimal(m, s)),
+        }
+    }
+
+    fn exact(&self, function: InternalFunction, a: usize, b: usize) -> Option<Decimal> {
+        (a..b).all(|i| self.kept(i).is_some()).then_some(())?;
+        let kept = (a..b).filter(|i| self.kept(*i) == Some(true));
+        Executor::reduce_exact(function, kept.map(|i| self.decimal(i)))
     }
 
     #[inline(always)]

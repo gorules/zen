@@ -67,6 +67,26 @@ impl Scaled {
         Self::terminating(m1, s1, m2, s2)
     }
 
+    pub(crate) fn quotient(a: (i64, u8), b: (i64, u8), places: u8) -> Option<(i64, u8)> {
+        let shift = places as i32 + b.1 as i32 - a.1 as i32;
+        let power = *Self::POW10.get(shift.unsigned_abs() as usize)?;
+        let (n, d) = match shift >= 0 {
+            true => (a.0.checked_mul(power)?, b.0),
+            false => (a.0, b.0.checked_mul(power)?),
+        };
+        let (q, r) = (n.checked_div(d)?, n.checked_rem(d)?);
+        if r == 0 {
+            let (m, s) = Self::divide(a, b)?;
+            return Self::round(m, s, places);
+        }
+        if d.unsigned_abs() > u32::MAX as u64 || q.unsigned_abs() >= 1 << 53 {
+            return None;
+        }
+        let up = r.unsigned_abs() * 2 >= d.unsigned_abs();
+        let sign = (n ^ d).signum() | 1;
+        Self::signed(sign, (q + sign * up as i64, places))
+    }
+
     fn terminating(m1: i64, s1: u8, m2: i64, s2: u8) -> Option<(i64, u8)> {
         const LOW64: u128 = 1 << 64;
         const LIMIT: u128 = 1 << 96;
@@ -314,7 +334,7 @@ impl Scaled {
         }
         let s = a.1.max(b.1);
         let up = |m: i64, from: u8| -> Option<i128> {
-            (m as i128).checked_mul(10i128.checked_pow((s - from) as u32)?)
+            Some(m as i128 * *Self::POW10.get((s - from) as usize)? as i128)
         };
         Some(up(a.0, a.1)?.cmp(&up(b.0, b.1)?))
     }
@@ -436,27 +456,19 @@ impl Kernel {
             .zip(sa)
             .zip(sb)
         {
-            let top = (*p).max(*q);
+            let p = if *x == 0 { *q } else { *p };
+            let q = if *y == 0 { p } else { *q };
+            let top = p.max(q);
             let (ka, kb) = ((top - p) as usize, (top - q) as usize);
-            let fa = Scaled::POW10[ka.min(18)] as i128;
-            let fb = Scaled::POW10[kb.min(18)] as i128;
-            let (wx, wy) = (*x as i128 * fa, *y as i128 * fb);
-            let r = match subtract {
-                true => wx - wy,
-                false => wx + wy,
+            let (wx, over) = x.overflowing_mul(Scaled::POW10[ka.min(18)]);
+            let (wy, under) = y.overflowing_mul(Scaled::POW10[kb.min(18)]);
+            let (r, out) = match subtract {
+                true => wx.overflowing_sub(wy),
+                false => wx.overflowing_add(wy),
             };
-            let both = *x != 0 && *y != 0;
-            let outside = |v: i128| v < i64::MIN as i128 || v > i64::MAX as i128;
-            let general = outside(r) || outside(wx) || outside(wy) || ka > 18 || kb > 18;
-            let negate = *x == 0 && subtract && *y == i64::MIN;
-            flag |= (both && general) | negate;
-            let (rm, rs) = match (*x == 0, *y == 0) {
-                (true, _) => (if subtract { y.wrapping_neg() } else { *y }, *q),
-                (false, true) => (*x, *p),
-                (false, false) => (r as i64, top),
-            };
-            *o = rm;
-            *sc = rs;
+            flag |= over | under | out | (ka.max(kb) > 18);
+            *o = r;
+            *sc = top;
         }
         flag
     }
@@ -487,9 +499,9 @@ impl Kernel {
     }
 
     #[inline]
-    pub(crate) fn threshold<M: LaneSet>(
-        values: &[i64],
-        k: i64,
+    pub(crate) fn threshold<M: LaneSet, T: Ord>(
+        values: &[T],
+        k: T,
         hit: impl Fn(std::cmp::Ordering) -> bool,
     ) -> M {
         let mut mask = M::none(values.len());
@@ -640,6 +652,35 @@ mod tests {
                     expected.to_string(),
                     "{x} / {y}"
                 );
+                checked += 1;
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
+
+    #[test]
+    fn quotient_matches_rust_decimal() {
+        use rust_decimal::RoundingStrategy;
+        let mut rng = Rng(0x2545F4914F6CDD1D);
+        let mut checked = 0usize;
+        for _ in 0..500_000 {
+            let (m1, s1) = (rng.mantissa() / (1 + rng.next(100_000) as i64), rng.scale());
+            let (m2, s2) = (
+                match rng.next(3) {
+                    0 => rng.next(400) as i64 - 200,
+                    1 => [2, 4, 6, 8, 10, 12, 25, 40, 100, 365][rng.next(10) as usize],
+                    _ => rng.mantissa() / (1 + rng.next(10_000_000_000) as i64),
+                },
+                rng.scale(),
+            );
+            let (x, y) = (Decimal::new(m1, s1 as u32), Decimal::new(m2, s2 as u32));
+            let places = rng.next(10) as u8;
+            if let Some((m, s)) = Scaled::quotient((m1, s1), (m2, s2), places) {
+                let expected = x
+                    .checked_div(y)
+                    .unwrap_or_default()
+                    .round_dp_with_strategy(places as u32, RoundingStrategy::MidpointAwayFromZero);
+                assert!(exact(m, s, expected), "{x} / {y} to {places}: {expected}");
                 checked += 1;
             }
         }

@@ -11,6 +11,7 @@ use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
 pub(crate) type Col = Rc<[Variable]>;
+type Segments = SmallVec<[Symbol; 1]>;
 type Parts<'a> = (Option<Col>, Vec<Layer<'a>>, Vec<(Arc<str>, Leaf<'a>)>);
 
 enum Nest {
@@ -19,19 +20,18 @@ enum Nest {
 }
 
 impl Nest {
-    fn of(segments: &[Box<[Symbol]>], items: &[usize], depth: usize) -> Option<Vec<Nest>> {
+    fn of(segments: &[Segments], items: &[usize], depth: usize) -> Option<Vec<Nest>> {
         let mut nodes: Vec<Nest> = Vec::new();
-        let mut seen: Vec<&Symbol> = Vec::new();
+        let mut seen: ahash::HashSet<&Symbol> = ahash::HashSet::default();
         let mut start = 0;
         while start < items.len() {
             let key = segments[items[start]].get(depth)?;
             let end = (start..items.len())
                 .find(|&at| segments[items[at]].get(depth) != Some(key))
                 .unwrap_or(items.len());
-            if seen.contains(&key) {
+            if (start > 0 || end < items.len()) && !seen.insert(key) {
                 return None;
             }
-            seen.push(key);
             let group = &items[start..end];
             let leaf = group
                 .iter()
@@ -54,8 +54,7 @@ impl Nest {
 pub(crate) struct Layer<'a> {
     nest: Option<Rc<[Nest]>>,
     pub paths: Arc<[Arc<str>]>,
-    keys: Rc<[Symbol]>,
-    segments: Rc<[Box<[Symbol]>]>,
+    segments: Rc<[Segments]>,
     pub columns: Rc<[Leaf<'a>]>,
     pub present: Option<Rc<[Mask<'a>]>>,
     pub flat: bool,
@@ -69,22 +68,17 @@ impl<'a> Layer<'a> {
         present: Option<Vec<Mask<'a>>>,
     ) -> Layer<'a> {
         let flat = paths.iter().all(|p| !p.contains('.'));
-        let keys = paths.iter().map(|p| Symbol::from(p.as_ref())).collect();
-        let segments: Rc<[Box<[Symbol]>]> = paths
+        let segments: Rc<[Segments]> = paths
             .iter()
             .map(|p| p.split('.').map(Symbol::from).collect())
             .collect();
         let nest = match flat {
             true => None,
-            false => {
-                let segments: &[Box<[Symbol]>] = &segments;
-                Nest::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0).map(Rc::from)
-            }
+            false => Nest::of(&segments, &(0..segments.len()).collect::<Vec<_>>(), 0).map(Rc::from),
         };
         Layer {
             nest,
             paths,
-            keys,
             segments,
             columns: columns.into(),
             present: present.map(Rc::from),
@@ -100,10 +94,11 @@ impl<'a> Layer<'a> {
     fn object(&self, row: usize) -> Variable {
         match self.flat {
             true => {
-                let mut map = VariableMap::with_capacity(self.keys.len());
-                for (i, (key, column)) in self.keys.iter().zip(self.columns.iter()).enumerate() {
+                let mut map = VariableMap::with_capacity(self.segments.len());
+                for (i, (key, column)) in self.segments.iter().zip(self.columns.iter()).enumerate()
+                {
                     if self.has(i, row) {
-                        map.insert(key.clone(), column.shared(row));
+                        map.insert(key[0].clone(), column.shared(row));
                     }
                 }
                 Variable::from_object(map)
@@ -235,9 +230,10 @@ impl<'a> Layer<'a> {
     fn apply(&self, row: usize, current: &mut VariableMap) {
         match self.flat {
             true => {
-                for (i, (key, column)) in self.keys.iter().zip(self.columns.iter()).enumerate() {
+                for (i, (key, column)) in self.segments.iter().zip(self.columns.iter()).enumerate()
+                {
                     if self.has(i, row) {
-                        Self::put(current, key, &column.shared(row));
+                        Self::put(current, &key[0], &column.shared(row));
                     }
                 }
             }
@@ -255,7 +251,6 @@ impl<'a> Layer<'a> {
         Layer {
             paths: self.paths.clone(),
             nest: self.nest.clone(),
-            keys: self.keys.clone(),
             segments: self.segments.clone(),
             columns: self.columns.iter().map(|c| c.pick(positions)).collect(),
             present: self
@@ -321,34 +316,37 @@ pub(crate) enum Read {
 pub(crate) struct Data<'a> {
     pub rows: Rc<[usize]>,
     pub shape: Shape<'a>,
-    whole: Rc<OnceCell<Col>>,
+    whole: Option<Rc<OnceCell<Col>>>,
     origin: Option<Rc<Data<'a>>>,
     tops: RefCell<Vec<(Arc<str>, Col)>>,
 }
 
 impl<'a> Data<'a> {
     pub fn plain(rows: Rc<[usize]>, values: Col) -> Data<'a> {
-        Data {
-            rows,
-            shape: Shape::Plain(values),
-            whole: Rc::default(),
-            origin: None,
-            tops: RefCell::new(Vec::new()),
-        }
+        Data::with_shape(rows, Shape::Plain(values))
     }
 
     fn with_shape(rows: Rc<[usize]>, shape: Shape<'a>) -> Data<'a> {
         Data {
             rows,
+            whole: matches!(shape, Shape::Patched { .. }).then(Rc::default),
             shape,
-            whole: Rc::default(),
             origin: None,
             tops: RefCell::new(Vec::new()),
         }
     }
 
     pub fn seed(&self, values: Col) {
-        let _ = self.whole.set(values);
+        if let Some(whole) = &self.whole {
+            let _ = whole.set(values);
+        }
+    }
+
+    fn whole(&self) -> Option<&Col> {
+        match (&self.shape, &self.whole) {
+            (Shape::Plain(values), _) => Some(values),
+            (_, whole) => whole.as_ref()?.get(),
+        }
     }
 
     pub fn copied(&self) -> Data<'a> {
@@ -516,7 +514,7 @@ impl<'a> Data<'a> {
     }
 
     pub fn materialize_row(&self, row: usize) -> Variable {
-        if let Some(whole) = self.whole.get() {
+        if let Some(whole) = self.whole() {
             return whole[row].clone();
         }
         if self.nulled(row) {
@@ -536,7 +534,7 @@ impl<'a> Data<'a> {
                         None => VariableMap::default(),
                     },
                 };
-                current.reserve(layers.as_slice().iter().map(|l| l.keys.len()).sum());
+                current.reserve(layers.as_slice().iter().map(|l| l.segments.len()).sum());
                 for layer in layers {
                     layer.apply(row, &mut current);
                 }
@@ -546,7 +544,7 @@ impl<'a> Data<'a> {
     }
 
     pub fn object(&self, row: usize) -> bool {
-        match (self.whole.get(), &self.shape) {
+        match (self.whole(), &self.shape) {
             (Some(whole), _) => matches!(whole[row], Variable::Object(_)),
             (None, Shape::Plain(values)) => matches!(values[row], Variable::Object(_)),
             (None, Shape::Patched { .. }) => !self.nulled(row),
@@ -555,7 +553,7 @@ impl<'a> Data<'a> {
 
     pub fn container(&self, row: usize) -> bool {
         match &self.shape {
-            _ if self.whole.get().is_some() => self.whole.get().is_some_and(|whole| {
+            _ if self.whole().is_some() => self.whole().is_some_and(|whole| {
                 matches!(whole[row], Variable::Object(_) | Variable::Array(_))
             }),
             Shape::Plain(values) => matches!(values[row], Variable::Object(_) | Variable::Array(_)),
@@ -633,7 +631,7 @@ impl<'a> Data<'a> {
         {
             return column.clone();
         }
-        let column: Col = match (self.whole.get(), &self.shape) {
+        let column: Col = match (self.whole(), &self.shape) {
             (Some(whole), _) => whole
                 .iter()
                 .map(|v| Self::lookup(v, top).unwrap_or(Variable::Null))
@@ -696,20 +694,23 @@ impl<'a> Data<'a> {
     }
 
     pub fn materialized(&self) -> Col {
-        self.whole
-            .get_or_init(|| match &self.origin {
-                Some(origin) => {
-                    let before = origin.materialized();
-                    (0..self.len())
-                        .map(|row| match origin.nulled(row) {
-                            true => self.materialize_row(row),
-                            false => before[row].clone(),
-                        })
-                        .collect()
-                }
-                None => (0..self.len()).map(|r| self.materialize_row(r)).collect(),
-            })
-            .clone()
+        let build = || match &self.origin {
+            Some(origin) => {
+                let before = origin.materialized();
+                (0..self.len())
+                    .map(|row| match origin.nulled(row) {
+                        true => self.materialize_row(row),
+                        false => before[row].clone(),
+                    })
+                    .collect()
+            }
+            None => (0..self.len()).map(|r| self.materialize_row(r)).collect(),
+        };
+        match (self.whole(), &self.whole) {
+            (Some(whole), _) => whole.clone(),
+            (None, Some(whole)) => whole.get_or_init(build).clone(),
+            (None, None) => build(),
+        }
     }
 
     fn read(leaves: &[(Arc<str>, Leaf)], path: &str) -> Read {

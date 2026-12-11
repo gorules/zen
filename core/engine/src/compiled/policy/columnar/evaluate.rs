@@ -1,5 +1,5 @@
 use super::output::output;
-use super::trace::{Cx, Recorder};
+use super::trace::{Cx, Recorder, Render, Rendered};
 use super::{ByBlock, Fallback, Pass, Sheet};
 use crate::compiled::census::Census;
 use crate::compiled::diagnostics::Paths;
@@ -7,8 +7,8 @@ use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
 use crate::compiled::policy::entity::Entity;
 use crate::compiled::policy::{Failures, PolicyPlan, Rows};
 use crate::compiled::shred::Shred;
+use crate::compiled::trace::{PolicyTrace, TraceFormat, Tracing};
 use crate::compiled::ColumnarOutput;
-use crate::workspace::types::Trace;
 use crate::workspace::{EvaluateRequest, EvaluationError};
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -268,10 +268,14 @@ impl PolicyPlan {
         goals: &[Arc<str>],
         columns: &'a Columns<'a>,
         context: &EvaluationContext,
-        traced: bool,
-    ) -> (ColumnarOutput<'a>, Vec<Option<Trace>>) {
-        let tracing = traced.then_some(false);
-        let (mut output, traces) = self.evaluate_shredded(
+        format: TraceFormat,
+    ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
+        let uniform = |_| format;
+        let tracing = format.is_on().then_some(Tracing {
+            extras: false,
+            format: &uniform,
+        });
+        let (mut output, rendered) = self.evaluate_shredded(
             artifact,
             policy_path,
             goals,
@@ -283,7 +287,7 @@ impl PolicyPlan {
             tracing,
         );
         output.errors.resize_with(output.rows, || None);
-        (output, traces)
+        (output, rendered.traces.into_vec())
     }
 
     pub(crate) fn evaluate_shredded<'a>(
@@ -296,8 +300,8 @@ impl PolicyPlan {
         shelved: Option<&crate::compiled::shred::Shelved>,
         context: &EvaluationContext,
         validated: bool,
-        tracing: Option<bool>,
-    ) -> (ColumnarOutput<'a>, Vec<Option<Trace>>) {
+        tracing: Option<Tracing>,
+    ) -> (ColumnarOutput<'a>, Rendered) {
         let resolved = columns.resolved();
         let columns = resolved.as_ref().unwrap_or(columns);
         let rows = columns.rows;
@@ -324,8 +328,11 @@ impl PolicyPlan {
         };
         let Some(mut sheet) = Sheet::new(columns, self.blocks.refs.len(), shelved) else {
             return match columns.iter().any(|(path, _)| path.is_empty()) {
-                true => (unsupported("input is not an object"), Vec::new()),
-                false => (unsupported("input has nested list columns"), Vec::new()),
+                true => (unsupported("input is not an object"), Rendered::default()),
+                false => (
+                    unsupported("input has nested list columns"),
+                    Rendered::default(),
+                ),
             };
         };
         let mut errors = Failures::new(rows);
@@ -350,7 +357,7 @@ impl PolicyPlan {
                     .collect(),
                 Paths::default(),
             );
-            return (output, Vec::new());
+            return (output, Rendered::default());
         }
         if Census::on() {
             self.unentitied(artifact, &sheet);
@@ -359,7 +366,6 @@ impl PolicyPlan {
         let absent = self.absent(&sheet);
         sheet.dates(&artifact.input_schema, context.timezone());
         let mut dated: Option<Vec<bool>> = None;
-        let mut erred = false;
         let sure = match PolicyPlan::unhydrated(artifact) {
             true => None,
             false => Entity::sure(
@@ -378,6 +384,9 @@ impl PolicyPlan {
                     .zip(unresolved)
                     .for_each(|(sure, missing)| *sure &= !missing);
             }
+            if !sheet.links.is_empty() {
+                artifact.probes(goals, |probe| sheet.reached(probe, &mut sure));
+            }
             for entity in &sheet.entities {
                 for &row in entity.hosted.as_deref().unwrap_or_default() {
                     sure[row] = false;
@@ -385,59 +394,43 @@ impl PolicyPlan {
             }
             sure
         });
-        let refuse = |errors: &mut Failures, row: usize, why: &str| {
-            errors.set(row, EvaluationError::Unsupported(Arc::from(why)));
-        };
-        let odd: Vec<Option<&str>> = match &unresolved {
-            Some(unresolved) => unresolved
-                .iter()
-                .map(|&missing| missing.then_some("unresolved reference"))
-                .collect(),
-            None => vec![None; rows],
-        };
-        for row in 0..rows {
-            let sure = sure.as_ref().is_some_and(|sure| sure[row]);
-            if !errors.is_none(row) || (sure && odd[row].is_none()) {
-                continue;
-            }
+        let suspects = (0..rows).filter(|&row| !sure.as_ref().is_some_and(|sure| sure[row]));
+        for row in suspects {
             let req = request(row);
-            if let Some(why) = odd[row] {
-                match artifact.stored(&req, context.timezone(), false, validated) {
-                    Err(error) => errors.set(row, error),
-                    Ok(_) => refuse(&mut errors, row, why),
-                }
-                erred = true;
-                continue;
-            }
-            let dated = dated.get_or_insert_with(|| sheet.dated());
-            if !dated[row]
+            let missing = unresolved.as_ref().is_some_and(|missing| missing[row]);
+            let unlaid = !missing
+                && !dated.get_or_insert_with(|| sheet.dated())[row]
                 && artifact
                     .input_schema
                     .convert_dates(&req.input, context.timezone())
-                    .is_some()
-            {
-                refuse(&mut errors, row, "date input not laid out in columns");
-                erred = true;
-                continue;
-            }
-            if let Err(error) = artifact.stored(&req, context.timezone(), false, validated) {
-                errors.set(row, error);
-                erred = true;
+                    .is_some();
+            let why = match unlaid {
+                true => Some("date input not laid out in columns"),
+                false => match artifact.stored(&req, context.timezone(), false, validated) {
+                    Err(error) => {
+                        errors.set(row, error);
+                        None
+                    }
+                    Ok(_) => missing.then_some("unresolved reference"),
+                },
+            };
+            if let Some(why) = why {
+                errors.set(row, EvaluationError::Unsupported(Arc::from(why)));
             }
         }
         let base = sheet.entries.len();
-        if erred && errors.all() {
+        if rows > 0 && errors.all() {
             let output = output(
                 rows,
-                sheet.output(&[], rooted),
+                sheet.output(|_| false, rooted),
                 errors.into_vec(),
                 Paths::default(),
             );
-            return (output, Vec::new());
+            return (output, Rendered::default());
         }
-        let live: super::Live = match erred {
-            true => (0..rows).filter(|&row| errors.is_none(row)).collect(),
-            false => (0..rows).collect(),
+        let live: super::Live = match errors.is_empty() {
+            true => (0..rows).collect(),
+            false => (0..rows).filter(|&row| errors.is_none(row)).collect(),
         };
         let mut runner = Self::RUNNER.with_borrow_mut(std::mem::take);
         let (sheet, errors, counts, facts) = {
@@ -463,7 +456,10 @@ impl PolicyPlan {
                 absent,
                 listed: Vec::new(),
                 evaluated: Vec::new(),
-                trace: tracing.map(|extras| Box::new(Recorder::new(extras))),
+                trace: tracing
+                    .as_ref()
+                    .map(|tracing| Recorder::new(tracing.extras, self.blocks.rules.len()))
+                    .map(Box::new),
                 owners: self.owners.get_or_init(|| {
                     self.flats()
                         .map(|plan| plan.iteration.as_ref().map(|(_, path, _)| path.clone()))
@@ -482,27 +478,38 @@ impl PolicyPlan {
             (pass.sheet, pass.state.failures, pass.counts, facts)
         };
         Self::RUNNER.with_borrow_mut(|slot| *slot = runner);
-        let finished: smallvec::SmallVec<[usize; 4]> =
-            (0..rows).filter(|&row| errors.is_none(row)).collect();
-        let columns = sheet.output(&finished, rooted);
+        let columns = sheet.output(|row| errors.is_none(row), rooted);
         let output = output(rows, columns, errors.into_vec(), counts);
-        let traces = facts.map_or_else(Vec::new, |facts| {
-            let starts = facts.extras().then(|| {
-                (0..rows)
-                    .map(|row| {
-                        artifact
-                            .stored(&request(row), context.timezone(), true, true)
-                            .ok()
-                    })
-                    .collect()
+        let rendered = facts
+            .zip(tracing)
+            .map_or_else(Rendered::default, |(facts, tracing)| {
+                let starts = facts.extras().then(|| {
+                    (0..rows)
+                        .map(|row| {
+                            artifact
+                                .stored(&request(row), context.timezone(), true, true)
+                                .ok()
+                        })
+                        .collect()
+                });
+                let cx = Cx {
+                    plan: self,
+                    artifact,
+                    entry: policy_path,
+                };
+                let bare =
+                    |row: usize| inputs.is_some_and(|inputs| matches!(inputs[row], Variable::Null));
+                let input = |row: usize| request(row).input;
+                let evaluation =
+                    |row: usize| crate::compiled::pinning::evaluation(&context.at(row));
+                let render = Render {
+                    format: tracing.format,
+                    bare: &bare,
+                    request: &input,
+                    evaluation: &evaluation,
+                };
+                facts.traces(&cx, &artifact.trace_order(goals), &output, starts, &render)
             });
-            let cx = Cx {
-                plan: self,
-                artifact,
-                entry: policy_path,
-            };
-            facts.traces(&cx, &artifact.trace_order(goals), &output, starts)
-        });
-        (output, traces)
+        (output, rendered)
     }
 }

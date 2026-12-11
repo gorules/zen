@@ -164,16 +164,12 @@ pub struct ConvertOutput {
 
 impl ConvertOutput {
     pub fn document(&self) -> Variable {
-        value::parse(&self.json)
-            .map(|v| value::to_variable(&v))
-            .unwrap_or(Variable::Null)
+        value::read(&self.json).unwrap_or(Variable::Null)
     }
 }
 
 pub fn parse_document(json: &str) -> Result<Variable, TraceError> {
-    value::parse(json)
-        .map(|v| value::to_variable(&v))
-        .map_err(|e| TraceError::Json(e.to_string()))
+    value::read(json).map_err(|e| TraceError::Json(e.to_string()))
 }
 
 pub struct RestoreArgs<'a> {

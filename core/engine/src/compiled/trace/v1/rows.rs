@@ -21,8 +21,8 @@ pub struct RowWriter<'t> {
     partial: bool,
     missed: std::cell::Cell<bool>,
     rows: std::cell::Cell<bool>,
-    start: usize,
-    tree: bool,
+    hoist: bool,
+    timings: Vec<u64>,
     packed: std::cell::RefCell<super::value::FastMap<usize, (Variable, Option<Box<str>>)>>,
 }
 
@@ -40,8 +40,8 @@ impl<'t> RowWriter<'t> {
             partial: false,
             missed: std::cell::Cell::new(false),
             rows: std::cell::Cell::new(false),
-            start: 0,
-            tree: false,
+            hoist: false,
+            timings: Vec::new(),
             packed: Default::default(),
         }
     }
@@ -93,8 +93,6 @@ impl<'t> RowWriter<'t> {
         self.open.clear();
         self.count = 0;
         self.used.clear();
-        self.start = out.len();
-        self.tree = false;
         out.push_str("{\"version\":1,\"kind\":\"graph\"");
         if let Some(engine) = engine {
             out.push_str(",\"engine\":");
@@ -112,12 +110,6 @@ impl<'t> RowWriter<'t> {
             out.push_str(",\"requires\":[\"result-rows\"]");
         }
         out.push('}');
-        if self.tree {
-            if let Some(doc) = tree(&out[self.start..]) {
-                out.truncate(self.start);
-                super::value::write_json(&doc, out);
-            }
-        }
     }
 
     pub fn open(&self) -> &[Slot] {
@@ -128,9 +120,9 @@ impl<'t> RowWriter<'t> {
         self.count == 0
     }
 
-    pub fn head(&self, slot: Slot, perf: &str) -> Box<str> {
-        let head = self.template.node(slot).map_or("", |n| n.head.as_str());
-        format!("{head}{perf}").into()
+    pub fn head(&self, slot: Slot, ns: u64, out: &mut String) {
+        out.push_str(self.template.node(slot).map_or("", |n| n.head.as_str()));
+        perf(ns, out);
     }
 
     pub fn node(&mut self, head: &str, parents: &[Slot], out: &mut String) -> bool {
@@ -164,10 +156,6 @@ impl<'t> RowWriter<'t> {
 
     pub fn end(&mut self, slot: Slot, out: &mut String) {
         out.push('}');
-        self.tree |= self
-            .template
-            .node(slot)
-            .is_some_and(|n| Kind::of(&n.node).0 == Kind::Decision);
         if !self.used.is_empty() {
             match self.open == self.used {
                 true => self.open.clear(),
@@ -748,14 +736,10 @@ pub fn list_texts(text: &str, ends: &[u32], marks: &[u64], out: &mut String) {
     }
 }
 
-pub fn perf(ns: u64) -> String {
+pub fn perf(ns: u64, out: &mut String) {
     match super::core::duration_perf(std::time::Duration::from_nanos(ns)) {
-        Ok(n) => n.to_string(),
-        Err(text) => {
-            let mut out = String::with_capacity(text.len() + 2);
-            write_str(&text, &mut out);
-            out
-        }
+        Ok(n) => out.push_str(itoa::Buffer::new().format(n)),
+        Err(text) => write_str(&text, out),
     }
 }
 
@@ -1042,7 +1026,7 @@ fn clean_val(v: &Variable) -> super::value::Val {
     }
 }
 
-fn emit_packed<'t>(
+pub(super) fn emit_packed<'t>(
     at: &[u32],
     distinct: usize,
     text: impl Fn(usize) -> &'t str,
@@ -1110,32 +1094,81 @@ fn emit_packed<'t>(
     false
 }
 
-fn tree(text: &str) -> Option<super::value::Val> {
-    use super::value::{Obj, Val};
-    let parsed = super::core::unpack_doc(&super::value::parse(text).ok()?).ok()?;
-    let doc = parsed.as_obj()?;
-    let mut shapes = super::loops::Shapes::default();
-    let records = super::loops::enc_records(&mut shapes, doc.get("nodes")?.as_arr()?).ok()?;
-    let (nodes, shared) = super::loops::deep_or_flat(records, &shapes).ok()?;
-    let mut out = Obj::with_capacity(doc.len() + 1);
-    let late = ["nodes", "requires"];
-    for (k, v) in doc.iter().filter(|(k, _)| !late.contains(&&***k)) {
-        out.insert(k.clone(), v.clone());
+fn comma<T>(
+    out: &mut String,
+    items: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(T, &mut String),
+) {
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write(item, out);
     }
-    if let Some(requires) = doc.get("requires") {
-        out.insert(std::rc::Rc::from("requires"), requires.clone());
+}
+
+fn digits(out: &mut String, items: impl IntoIterator<Item = u64>) {
+    out.push('[');
+    comma(out, items, |n, out| {
+        out.push_str(itoa::Buffer::new().format(n))
+    });
+    out.push(']');
+}
+
+#[derive(Default)]
+struct Runs {
+    texts: Vec<std::ops::Range<usize>>,
+    ids: Vec<u32>,
+    found: super::value::FastMap<Box<str>, u32>,
+    timings: Vec<Vec<u64>>,
+}
+
+impl Runs {
+    fn push(&mut self, start: usize, timings: Vec<u64>, out: &mut String) {
+        let (seen, text) = out.split_at(start);
+        let known = match self.texts.first() {
+            Some(first) if seen[first.clone()] == *text => Some(0),
+            _ => self.found.get(text).copied(),
+        };
+        let id = known.unwrap_or(self.texts.len() as u32);
+        match known {
+            Some(_) => out.truncate(start),
+            None => {
+                self.found.insert(text.into(), id);
+                self.texts.push(start..out.len());
+            }
+        }
+        self.ids.push(id);
+        self.timings.push(timings);
     }
-    out.insert(
-        std::rc::Rc::from("nodes"),
-        Val::arr(nodes.iter().map(super::loops::tidy_record).collect()),
-    );
-    if !shared.is_empty() {
-        out.insert(
-            std::rc::Rc::from("paths"),
-            super::loops::tidy_trace(&Val::arr(shared)),
-        );
+
+    fn paths(&self, base: usize, out: &mut String) {
+        let body = out.split_off(base);
+        let text = |id: usize| &body[self.texts[id].start - base..self.texts[id].end - base];
+        out.truncate(base - "\"path\":".len());
+        out.push_str("\"iterationPaths\":");
+        let long = self.ids.len() >= super::loops::COLUMNS_FROM;
+        if long && self.texts.len() * 2 > self.ids.len() {
+            let packed = (0..self.texts.len())
+                .map(|id| super::core::unpack(&super::value::parse(text(id)).ok()?).ok())
+                .collect::<Option<Vec<_>>>()
+                .map(|runs| {
+                    self.ids
+                        .iter()
+                        .map(|id| runs[*id as usize].clone())
+                        .collect()
+                })
+                .map(|runs| super::core::pack(&super::value::Val::arr(runs)));
+            if let Some(packed) = packed.filter(|packed| !packed.is_arr()) {
+                return super::value::write_json(&packed, out);
+            }
+        } else if emit_packed(&self.ids, self.texts.len(), text, out) {
+            return;
+        }
+        out.push('[');
+        comma(out, &self.ids, |&id, out| out.push_str(text(id as usize)));
+        out.push(']');
     }
-    Some(super::core::pack(&Val::obj(out)))
 }
 
 fn measured(v: &Variable, lens: &[Option<usize>], walk: bool) -> Option<usize> {
@@ -1200,7 +1233,7 @@ fn lower_len(v: &Variable, budget: &mut isize) -> bool {
     *budget > 0
 }
 
-fn reserved_key(key: &str) -> bool {
+pub(crate) fn reserved_key(key: &str) -> bool {
     key == "$nodes" || key.starts_with("$nodes.")
 }
 
@@ -1265,7 +1298,7 @@ impl<'t> RowWriter<'t> {
         &self,
         slot: Slot,
         fact: &Fact,
-        ns: u64,
+        ns: Option<u64>,
         failed: Option<Option<&str>>,
     ) -> String {
         let mut head = String::new();
@@ -1275,7 +1308,10 @@ impl<'t> RowWriter<'t> {
                 _ => node.head.as_str(),
             });
         }
-        head.push_str(&perf(ns));
+        match ns {
+            Some(ns) => perf(ns, &mut head),
+            None => head.truncate(head.len().saturating_sub(",\"perf\":".len())),
+        }
         if let Some(error) = failed {
             head.push_str(",\"failed\":true");
             if let Some(error) = error {
@@ -1859,10 +1895,14 @@ impl<'t> RowWriter<'t> {
         }
         let count = subs.len();
         let mut ok = true;
-        out.push_str(match is_loop {
-            true => ",\"loop\":[",
-            false => ",\"sub\":",
+        let hoist = self.hoist || is_loop && count > 1;
+        out.push_str(match (is_loop, hoist) {
+            (true, true) => ",\"loop\":{\"path\":",
+            (true, false) => ",\"loop\":[",
+            (false, true) => ",\"sub\":{\"path\":",
+            (false, false) => ",\"sub\":",
         });
+        let mut runs = Runs::default();
         for (i, level) in subs.into_iter().enumerate() {
             let request = match is_loop {
                 true => items
@@ -1872,19 +1912,56 @@ impl<'t> RowWriter<'t> {
                     .unwrap_or(Variable::Null),
                 false => scoped.clone(),
             };
-            if i > 0 {
-                out.push(',');
-            }
+            let start = out.len();
             let mut nested = RowWriter::new(&level.template);
+            nested.hoist = hoist;
             ok &= nested.level(level, &request, shown.failed && i + 1 == count, out);
             if nested.rows_used() {
                 self.rows.set(true);
             }
+            if hoist {
+                runs.push(start, nested.timings, out);
+            }
         }
-        if is_loop {
-            out.push(']');
+        match (is_loop, hoist) {
+            (true, true) => self.iterations(runs, out),
+            (true, false) => out.push(']'),
+            (false, true) => {
+                self.timings.extend(runs.timings.into_iter().flatten());
+                out.push('}');
+            }
+            (false, false) => {}
         }
         ok
+    }
+
+    fn iterations(&mut self, runs: Runs, out: &mut String) {
+        let rows = &runs.timings;
+        let uniform = runs.texts.len() == 1;
+        match runs.texts.as_slice() {
+            [first, _, ..] => runs.paths(first.start, out),
+            _ => {
+                out.push_str(",\"iterations\":");
+                push_digits(runs.ids.len(), out);
+            }
+        }
+        let width = rows.first().map_or(0, Vec::len);
+        let column = |j: usize| rows.iter().map(move |row| row[j]);
+        if self.hoist {
+            match rows.len() > 1 && rows.iter().all(|row| row.len() == width) {
+                true => (0..width).for_each(|j| self.timings.extend(column(j))),
+                false => self.timings.extend(rows.iter().flatten()),
+            }
+        } else if uniform && rows.len() >= super::loops::COLUMNS_FROM {
+            out.push_str(",\"timingColumns\":[[");
+            comma(out, 0..width, |j, out| digits(out, column(j)));
+            out.push_str("]]");
+        } else {
+            out.push_str(",\"timings\":[");
+            comma(out, rows, |row, out| digits(out, row.iter().copied()));
+            out.push(']');
+        }
+        out.push('}');
     }
 
     fn level(
@@ -1911,7 +1988,13 @@ impl<'t> RowWriter<'t> {
         let mut ok = true;
         for (at, record) in level.records.iter().enumerate() {
             let failed = failing && at + 1 == total && matches!(record.output, Variable::Null);
-            let head = self.head_of(record.slot, &record.fact, record.ns, failed.then_some(None));
+            let timing = self
+                .hoist
+                .then(|| super::core::duration_perf(std::time::Duration::from_nanos(record.ns)))
+                .and_then(Result::ok);
+            self.timings.extend(timing);
+            let ns = timing.is_none().then_some(record.ns);
+            let head = self.head_of(record.slot, &record.fact, ns, failed.then_some(None));
             let open = merge(&outputs, &self.open);
             let merged = merge(&outputs, &record.parents);
             self.sources(

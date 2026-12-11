@@ -2,6 +2,7 @@ use super::{
     Array, Bits, ColumnBuilder, Dated, Dict, Input, Items, Literal, Masked, Picked, Records,
     Scattered, Stitched, Store, Templated,
 };
+use rust_decimal::Decimal;
 use std::cell::OnceCell;
 use std::rc::Rc;
 use zen_expression::lane::{Column, Dictionary, Values};
@@ -235,6 +236,13 @@ impl<'a> Leaf<'a> {
                 }
                 Store::Scaled { mant: m, scale: s }
             }
+            Values::Dec(values) => {
+                let mut out = vec![Decimal::ZERO; rows];
+                for (i, &row) in positions.iter().enumerate() {
+                    out[row] = values.get(i).copied().unwrap_or_default();
+                }
+                Store::Dec(out)
+            }
             Values::Bool { bits, offset } => {
                 let mut out = vec![0u64; rows.div_ceil(64)];
                 for (i, &row) in positions.iter().enumerate() {
@@ -443,7 +451,7 @@ impl<'a> Leaf<'a> {
         }
         match self {
             Leaf::Typed(typed) => match &typed.values {
-                Store::Scaled { .. } | Store::Bool(_) | Store::Text { .. } => true,
+                Store::Scaled { .. } | Store::Dec(_) | Store::Bool(_) | Store::Text { .. } => true,
                 Store::Coded { dict, .. } => !matches!(**dict, Dict::Any(_)),
                 Store::Any(_) | Store::List { .. } | Store::Date(_) => false,
             },
@@ -480,19 +488,10 @@ impl<'a> Leaf<'a> {
                 picked.source.dense(&composed)
             }
             Leaf::Stitched(stitched) => {
-                let views: Vec<Column> = stitched.sources.iter().map(Leaf::column).collect();
-                let mut builder = ColumnBuilder::with_capacity(positions.len());
-                for &row in positions {
-                    match stitched
-                        .located
-                        .get(row)
-                        .and_then(|&(piece, at)| Some((views.get(piece)?, at)))
-                    {
-                        Some((view, at)) => builder.push_cell(view, at),
-                        None => builder.push_null(),
-                    }
-                }
-                Leaf::typed(builder.finish())
+                let located = positions
+                    .iter()
+                    .map(|&row| stitched.located.get(row).copied());
+                Leaf::typed(ColumnBuilder::woven(&stitched.sources, located))
             }
         }
     }
@@ -746,6 +745,13 @@ impl<'a> Leaf<'a> {
                 Column::with_validity(Values::Any(templated.dense()), &templated.valid, 0)
             }
             Leaf::Dated(dated) => dated.dense().column(),
+        }
+    }
+
+    pub fn instants(&self, rows: Option<&[usize]>, dated: impl FnOnce() -> bool) -> Leaf<'a> {
+        match self {
+            Leaf::Dated(leaf) if dated() => leaf.instants(rows).unwrap_or(self).clone(),
+            leaf => leaf.clone(),
         }
     }
 

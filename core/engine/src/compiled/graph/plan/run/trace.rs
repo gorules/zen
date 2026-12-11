@@ -1,11 +1,12 @@
-use super::store::{Columned, Shaped, Store};
+use super::store::{Columned, Store};
 use super::Run;
 use crate::compiled::graph::data::Data;
+use crate::compiled::graph::plan::view::Node;
 use crate::compiled::graph::plan::{LaneOp, Op, Program, SegPlan};
 use crate::compiled::graph::schedule::End;
 use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::{Bits, Leaf};
-use crate::compiled::trace::batch::{BatchEvent, Cols, Encoding, Facts, Value};
+use crate::compiled::trace::batch::{BatchEvent, Cols, Encoding, Facts, ResultKeys, Value};
 use crate::compiled::trace::collect::{Fact, Slot};
 use crate::compiled::trace::record::{KernelFacts, Probe};
 use petgraph::prelude::NodeIndex;
@@ -53,7 +54,10 @@ pub(super) type Groups = [(Vec<u64>, Option<Rc<[usize]>>)];
 
 enum Own<'o, 'a> {
     Values(&'o Rc<[Variable]>),
-    Columns(&'o Columned<'a>),
+    Columns(
+        &'o Columned<'a>,
+        &'o crate::compiled::graph::data::Layer<'a>,
+    ),
 }
 
 pub(crate) enum Source<'a> {
@@ -84,7 +88,7 @@ pub(crate) struct PlanTrace<'a> {
 impl<'a> PlanTrace<'a> {
     pub(crate) fn new(slots: usize, source: Source<'a>, lazy: bool) -> Self {
         Self {
-            events: Vec::new(),
+            events: Vec::with_capacity(slots),
             kernels: Vec::new(),
             probe: None,
             hosted: Vec::new(),
@@ -117,19 +121,19 @@ impl<'a> PlanTrace<'a> {
     }
 
     fn input(&self, parents: &[NodeIndex], rows: &Rc<[usize]>) -> Rc<Data<'a>> {
-        let mut held: Vec<Slot> = parents
+        let mut held: SmallVec<[Slot; 4]> = parents
             .iter()
             .map(|parent| parent.index() as Slot)
             .filter(|slot| matches!(self.values.get(*slot as usize), Some(Some(_))))
             .collect();
         held.dedup();
-        let mut gathered: Vec<Rc<Data<'a>>> = held
+        let gathered: SmallVec<[Rc<Data<'a>>; 4]> = held
             .into_iter()
             .filter_map(|slot| self.piece(slot, rows))
             .collect();
         if let [single] = gathered.as_slice() {
             if single.single() {
-                return gathered.swap_remove(0);
+                return single.clone();
             }
         }
         Rc::new(Data::merged(
@@ -242,13 +246,19 @@ impl<'a> Run<'_, 'a> {
             }
         };
         let start = Instant::now();
-        let probe = Probe::new(
-            self.graph
-                .step_at(node)
-                .is_some_and(CompiledGraph::wants_fields),
-        );
+        let step = self.graph.step_at(node);
+        let unprobed = match op {
+            Op::Lane(lane) => {
+                !matches!(lane.program, Program::Expression)
+                    || step
+                        .and_then(CompiledGraph::results)
+                        .is_some_and(|results| results.named)
+            }
+            _ => false,
+        };
+        let probe = (!unprobed).then(|| Probe::new(step.is_some_and(CompiledGraph::wants_fields)));
         if let Some(trace) = self.trace.as_mut() {
-            trace.probe = Some(probe.clone());
+            trace.probe = probe.clone();
         }
         match op {
             Op::Lane(lane) => self.lane(seg, lane, positions, true),
@@ -262,11 +272,10 @@ impl<'a> Run<'_, 'a> {
             _ => {}
         }
         let ns = start.elapsed().as_nanos() as u64;
-        let field = matches!(op, Op::Lane(lane) if matches!(lane.program, Program::Field));
         if let Some(trace) = self.trace.as_mut() {
             trace.probe = None;
             trace.times.push((node, ns));
-            if !field {
+            if let Some(probe) = probe {
                 trace
                     .kernels
                     .push((node, positions.cloned(), probe.finish()));
@@ -274,10 +283,19 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn captured(&self, shape: &Shaped<'a>, rows: &[usize]) -> Rc<[Variable]> {
+    fn complete(rows: impl Iterator<Item = bool> + Clone) -> Option<Rc<[bool]>> {
+        (!rows.clone().all(|complete| complete)).then(|| rows.collect())
+    }
+
+    fn captured(&mut self, seg: &SegPlan, node: &Node, rows: &[usize]) -> Rc<[Variable]> {
+        if let [row] = rows {
+            let value = self.store.built(seg, node, *row);
+            return Rc::from([value.unwrap_or(Variable::Null)]);
+        }
+        let shape = self.store.shape(seg, node);
         match rows.len() == self.store.rows {
-            true => Store::objects(shape, self.store.rows).into(),
-            false => rows.iter().map(|&row| Store::object(shape, row)).collect(),
+            true => Store::objects(&shape, self.store.rows).into(),
+            false => rows.iter().map(|&row| Store::object(&shape, row)).collect(),
         }
     }
 
@@ -419,7 +437,8 @@ impl<'a> Run<'_, 'a> {
                         false => kernel.picked(&at),
                     })
                 });
-            let parents: Box<[Slot]> = event.parents.iter().map(|p| p.index() as Slot).collect();
+            let parents: SmallVec<[Slot; 4]> =
+                event.parents.iter().map(|p| p.index() as Slot).collect();
             if let Some((failing, facts)) = failing {
                 trace.events.push(BatchEvent {
                     slot,
@@ -447,9 +466,10 @@ impl<'a> Run<'_, 'a> {
                             shared: true,
                         } => Rc::new(Data::plain(
                             rows.clone(),
-                            rows.iter()
-                                .map(|&row| requests.get(row).cloned().unwrap_or(Variable::Null))
-                                .collect(),
+                            match rows.len() == total {
+                                true => requests.clone(),
+                                false => Data::pick(requests, &rows),
+                            },
                         )),
                         Source::Rows { shared: false, .. } => {
                             let Some(view) = seg
@@ -457,13 +477,12 @@ impl<'a> Run<'_, 'a> {
                                 .iter()
                                 .rev()
                                 .find(|(n, _)| *n == event.node)
-                                .map(|(_, v)| v.clone())
+                                .map(|(_, v)| v)
                             else {
                                 self.refuse("node without a view");
                                 return;
                             };
-                            let shape = self.store.shape(seg, &view);
-                            Rc::new(Data::plain(rows.clone(), self.captured(&shape, &rows)))
+                            Rc::new(Data::plain(rows.clone(), self.captured(seg, view, &rows)))
                         }
                     };
                     (
@@ -488,37 +507,36 @@ impl<'a> Run<'_, 'a> {
                         .iter()
                         .rev()
                         .find(|(n, _)| *n == event.node)
-                        .map(|(_, v)| v.clone())
+                        .map(|(_, v)| v)
                     else {
                         self.refuse("node without its own view");
                         return;
                     };
-                    let shape = self.store.shape(seg, &own);
                     let Some(trace) = self.trace.as_ref() else {
                         return;
                     };
-                    let input = trace.input(&event.parents, &rows);
-                    let columned = match trace.lazy {
-                        true => Store::columned(&shape, &rows, total)
+                    let input = transform
+                        .pass_through
+                        .then(|| trace.input(&event.parents, &rows));
+                    let columned = match trace.lazy && rows.len() > 1 {
+                        true => Store::columned(&self.store.shape(seg, own), &rows, total)
                             .filter(|columned| !(transform.pass_through && columned.nulls)),
                         false => None,
                     };
                     let touched = graph.template().touched(slot).is_some();
-                    let keys =
-                        |facts: &Facts| match (facts, transform.pass_through, transform.looped) {
-                            (Facts::Results((keys, _)), false, false) => {
-                                let prefix = transform.output_path.as_deref();
-                                Some(
-                                    keys.iter()
-                                        .map(|key| match prefix {
-                                            Some(prefix) => format!("{prefix}.{key}"),
-                                            None => key.to_string(),
-                                        })
-                                        .collect::<Vec<String>>(),
-                                )
-                            }
+                    let keys = |facts: &Facts| -> Option<Arc<ResultKeys>> {
+                        match (facts, transform.pass_through, transform.looped) {
+                            (Facts::Results((keys, _)), false, false) => Some(keys.clone()),
                             _ => None,
-                        };
+                        }
+                    };
+                    let keyed = |values: &[Variable], paths: &[Arc<str>]| {
+                        Self::complete(
+                            values
+                                .iter()
+                                .map(|value| paths.iter().all(|path| value.dot(path).is_some())),
+                        )
+                    };
                     match columned {
                         Some(columned) => {
                             let layer = columned.layer(&rows, total);
@@ -529,7 +547,7 @@ impl<'a> Run<'_, 'a> {
                                 transform.looped,
                                 kernel,
                                 &rows,
-                                Own::Columns(&columned),
+                                Own::Columns(&columned, &layer),
                             ) {
                                 Ok(facts) => facts,
                                 Err(reason) => {
@@ -537,42 +555,37 @@ impl<'a> Run<'_, 'a> {
                                     return;
                                 }
                             };
-                            let values = Rc::new(match transform.pass_through {
-                                false => Data::record(&rows, layer, None),
-                                true => input.layered(layer),
+                            let values = Rc::new(match &input {
+                                None => Data::record(&rows, layer, None),
+                                Some(input) => input.layered(layer),
                             });
-                            let complete = keys(&facts).map(|paths| {
+                            let complete = keys(&facts).map(|keys| {
+                                let paths = &keys.paths;
                                 let exact: Vec<Option<usize>> =
                                     paths.iter().map(|path| columned.at(path)).collect();
                                 match exact.iter().all(Option::is_some) {
-                                    true => rows
-                                        .iter()
-                                        .map(|&row| {
-                                            exact.iter().flatten().all(|&index| {
-                                                Bits::get(&columned.present[index], row)
-                                            })
-                                        })
-                                        .collect::<Rc<[bool]>>(),
-                                    false => self
-                                        .captured(&shape, &rows)
-                                        .iter()
-                                        .map(|o| paths.iter().all(|p| o.dot(p).is_some()))
-                                        .collect(),
+                                    true => Self::complete(rows.iter().map(|&row| {
+                                        exact
+                                            .iter()
+                                            .flatten()
+                                            .all(|&index| Bits::get(&columned.present[index], row))
+                                    })),
+                                    false => keyed(&self.captured(seg, own, &rows), paths),
                                 }
                             });
                             let encoding = match (transform.pass_through, touched, complete) {
                                 (false, _, Some(complete)) => Encoding::Results(complete),
                                 (false, _, None) => Encoding::Checked(false),
-                                (true, true, _) => Encoding::Touched(Some(input.clone())),
+                                (true, true, _) => Encoding::Touched(input.clone()),
                                 (true, false, _) => Encoding::Checked(true),
                             };
                             (true, values.clone(), Value::Data(values), facts, encoding)
                         }
                         None => {
-                            let own = self.captured(&shape, &rows);
-                            let values: Rc<[Variable]> = match transform.pass_through {
-                                false => own.clone(),
-                                true => input
+                            let own = self.captured(seg, own, &rows);
+                            let values: Rc<[Variable]> = match &input {
+                                None => own.clone(),
+                                Some(input) => input
                                     .materialized()
                                     .iter()
                                     .zip(own.iter())
@@ -594,11 +607,7 @@ impl<'a> Run<'_, 'a> {
                                     return;
                                 }
                             };
-                            let complete = keys(&facts).map(|paths| {
-                                own.iter()
-                                    .map(|o| paths.iter().all(|p| o.dot(p).is_some()))
-                                    .collect::<Rc<[bool]>>()
-                            });
+                            let complete = keys(&facts).map(|keys| keyed(&own, &keys.paths));
                             let encoding = match (transform.pass_through, touched, complete) {
                                 (false, _, Some(complete)) => Encoding::Results(complete),
                                 (false, _, None) => Encoding::Checked(false),
@@ -673,22 +682,21 @@ impl<'a> Run<'_, 'a> {
                 }
                 None => "evaluated outside the batch kernels",
             },
-            (false, Body::Expression { entries, .. }) => {
-                let named = CompiledGraph::named_results(step);
-                let keys: Arc<[Arc<str>]> = match &named {
-                    Some(named) => named.clone(),
-                    None => entries.iter().map(|(key, _)| key.clone()).collect(),
+            (false, Body::Expression { .. }) => {
+                let Some(results) = CompiledGraph::results(step) else {
+                    return Err("expression without results");
                 };
-                let captured = match (&named, kernel) {
-                    (Some(_), _) => None,
-                    (None, Some(kernel)) => match kernel.entry_facts(count) {
-                        Ok(captured) if captured.len() == keys.len() => Some(captured),
+                let captured = match (results.named, kernel) {
+                    (true, _) => None,
+                    (false, Some(kernel)) => match kernel.entry_facts(count) {
+                        Ok(captured) if captured.len() == results.keys.len() => Some(captured),
                         Ok(_) => return Err("expression results not captured"),
                         Err(reason) => return Err(reason),
                     },
-                    (None, None) => return Err("evaluated outside the batch kernels"),
+                    (false, None) => return Err("evaluated outside the batch kernels"),
                 };
                 if let Some(captured) = &captured {
+                    let keys = &results.keys;
                     let hidden = captured.iter().enumerate().any(|(at, leaf)| {
                         leaf.is_none()
                             && keys[at + 1..].iter().any(|later| {
@@ -699,14 +707,6 @@ impl<'a> Run<'_, 'a> {
                         return Err("expression result hidden by a later key");
                     }
                 }
-                let prefix = match &step.kind {
-                    Kind::Node { transform, .. } => transform.output_path.clone(),
-                    _ => None,
-                };
-                let path = |key: &Arc<str>| match &prefix {
-                    Some(prefix) => format!("{prefix}.{key}"),
-                    None => key.to_string(),
-                };
                 fn dotted<'x>(values: &Rc<[Variable]>, path: &str) -> Leaf<'x> {
                     Leaf::Any(
                         values
@@ -716,14 +716,12 @@ impl<'a> Run<'_, 'a> {
                     )
                 }
                 let leaves = match &own {
-                    Own::Values(values) => {
-                        Cols::Owned(keys.iter().map(|key| dotted(values, &path(key))).collect())
-                    }
-                    Own::Columns(columned) => {
+                    Own::Values(values) => Cols::Rows((*values).clone(), results.clone()),
+                    Own::Columns(columned, layer) => {
                         let total = self.store.rows;
                         let mut whole: Option<Rc<[Variable]>> = None;
                         let exact: Vec<Option<usize>> =
-                            keys.iter().map(|key| columned.at(&path(key))).collect();
+                            results.paths.iter().map(|path| columned.at(path)).collect();
                         match exact.iter().all(Option::is_some) {
                             true => Cols::Lazy(
                                 exact
@@ -734,9 +732,11 @@ impl<'a> Run<'_, 'a> {
                                 (rows.len() != total).then(|| rows.clone()),
                             ),
                             false => Cols::Lazy(
-                                keys.iter()
+                                results
+                                    .paths
+                                    .iter()
                                     .zip(&exact)
-                                    .map(|(key, exact)| match exact {
+                                    .map(|(path, exact)| match exact {
                                         Some(index) => {
                                             let (leaf, present) = columned.leaf(*index);
                                             let leaf = match rows.len() == total {
@@ -751,14 +751,10 @@ impl<'a> Run<'_, 'a> {
                                         None => (
                                             dotted(
                                                 whole.get_or_insert_with(|| {
-                                                    Data::record(
-                                                        rows,
-                                                        columned.layer(rows, total),
-                                                        None,
-                                                    )
-                                                    .materialized()
+                                                    Data::record(rows, (*layer).clone(), None)
+                                                        .materialized()
                                                 }),
-                                                &path(key),
+                                                path,
                                             ),
                                             None,
                                         ),
@@ -789,7 +785,7 @@ impl<'a> Run<'_, 'a> {
                         )
                     }
                 };
-                return Ok(Facts::Results((keys, leaves)));
+                return Ok(Facts::Results((results.clone(), leaves)));
             }
             (false, Body::Table(table)) => {
                 let slot = event.node.index() as Slot;

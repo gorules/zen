@@ -2469,7 +2469,6 @@ fn parse_perf(s: &str) -> Option<(&str, f64)> {
     None
 }
 
-#[cfg(test)]
 fn ns_text(n: u64, out: &mut [u8; 40]) -> usize {
     let (unit, suffix): (u64, &[u8]) = match n {
         0..1_000 => (1, b"ns"),
@@ -2539,6 +2538,12 @@ pub fn duration_perf(d: std::time::Duration) -> Result<u64, String> {
         return Err(format!("{d:.1?}"));
     }
     Ok(whole * unit + digit * (unit / 10))
+}
+
+pub fn perf_text<T>(n: u64, make: impl FnOnce(&str) -> T) -> T {
+    let mut buf = [0u8; 40];
+    let len = ns_text(n, &mut buf);
+    make(std::str::from_utf8(&buf[..len]).unwrap_or_default())
 }
 
 #[cfg(test)]

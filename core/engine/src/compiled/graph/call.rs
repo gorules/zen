@@ -1,23 +1,136 @@
-use super::traced::{Run, Traced};
-use super::{CompiledGraph, Host, Nesting};
+use super::CompiledGraph;
 use crate::compiled::content::Content;
-use crate::compiled::exact::graph::Row;
 use crate::compiled::host::{NodeError, NodeHandlerExtensions, NodeResponse, NodeResult};
 use crate::compiled::pinning::Located;
+use crate::compiled::trace::collect::{Fact, Level};
+use crate::compiled::trace::record::NodeRecorder;
 
 use crate::loader::LoaderError;
 use crate::EvaluationError;
 use std::cell::{OnceCell, RefCell};
 use std::error::Error;
+use std::future::Future;
+use std::ops::Deref;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
+use zen_expression::lane::{Programs, Session};
 use zen_expression::Variable;
-use zen_types::decision::TransformAttributes;
+use zen_types::decision::{TransformAttributes, TransformExecutionMode};
+
+#[derive(Clone)]
+pub(crate) struct Row<'a> {
+    pub(crate) id: &'a Arc<str>,
+    pub(crate) input: Variable,
+    pub(crate) nodes: Option<Variable>,
+    pub(crate) programs: Option<&'a Arc<Programs>>,
+    pub(crate) recorder: Option<&'a NodeRecorder>,
+    pub(crate) context: EvaluationContext,
+}
+
+impl Row<'_> {
+    pub(crate) fn session(&self) -> Session {
+        let mut session = Session::with_environment(self.input.clone())
+            .with_programs(self.programs.cloned())
+            .with_context(self.context.clone());
+        if let Some(nodes) = &self.nodes {
+            session.set_local(Variable::nodes_key(), nodes.clone());
+        }
+        session
+    }
+
+    pub(crate) fn traced(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    pub(crate) fn record(&self, record: impl FnOnce(&NodeRecorder)) {
+        if let Some(recorder) = self.recorder {
+            record(recorder);
+        }
+    }
+
+    pub(crate) fn error(&self, source: impl Into<Box<dyn Error>>) -> NodeError {
+        NodeError::new(self.id.clone(), source)
+    }
+
+    pub(crate) fn source(&self, attributes: &TransformAttributes) -> Result<Variable, NodeError> {
+        match &attributes.input_field {
+            None => Ok(self.input.clone()),
+            Some(input_field) => {
+                let mut session = self.session();
+                session.locate(Located::input(self.id));
+                session
+                    .run_standard(input_field.deref())
+                    .map_err(|err| self.error(crate::compiled::exact::Failure::input(err)))
+            }
+        }
+    }
+
+    pub(crate) async fn transform<F, Fut>(
+        &self,
+        attributes: &TransformAttributes,
+        evaluate: F,
+    ) -> NodeResult
+    where
+        F: Fn(Variable, EvaluationContext) -> Fut,
+        Fut: Future<Output = NodeResult>,
+    {
+        let input = self.source(attributes)?;
+        let output = match attributes.execution_mode {
+            TransformExecutionMode::Single => {
+                let response = evaluate(input, self.context.clone()).await?;
+                if let Some(td) = response.trace_data {
+                    self.record(|recorder| recorder.data(td));
+                }
+                response.output
+            }
+            TransformExecutionMode::Loop => {
+                let input_array_ref = input
+                    .as_array()
+                    .ok_or_else(|| self.error("Expected an array".to_string()))?;
+                let input_array = input_array_ref.borrow().clone();
+                let mut items: Option<Vec<Fact>> =
+                    self.traced().then(|| Vec::with_capacity(input_array.len()));
+                let mut output_array = Vec::with_capacity(input_array.len());
+                for (index, input) in input_array.iter().enumerate() {
+                    let response =
+                        Box::pin(evaluate(input.clone(), self.context.item(index))).await?;
+                    if let (Some(items), Some(recorder)) = (items.as_mut(), self.recorder) {
+                        items.push(recorder.item(response.trace_data));
+                    }
+                    output_array.push(crate::compiled::exact::Attributes::item(
+                        attributes.pass_through,
+                        input,
+                        response.output,
+                    ));
+                }
+                if let Some(items) = items {
+                    self.record(|recorder| recorder.items(items));
+                }
+                Variable::from_array(output_array)
+            }
+        };
+        let output = crate::compiled::exact::Attributes::finish(
+            attributes.output_path.as_deref(),
+            attributes.pass_through,
+            &self.input,
+            output,
+        );
+        Ok(NodeResponse {
+            output,
+            trace_data: None,
+        })
+    }
+}
 
 pub(crate) struct Call<'a> {
     pub(crate) node: &'a str,
     pub(crate) key: &'a str,
     pub(crate) extensions: &'a NodeHandlerExtensions,
+}
+
+pub(crate) struct Run {
+    pub(crate) result: Result<Variable, Box<EvaluationError>>,
+    pub(crate) recording: Level,
 }
 
 pub(crate) enum Load {
@@ -66,7 +179,6 @@ impl Call<'_> {
         NodeHandlerExtensions {
             context: context.nested(Located::decision(self.node, self.key)),
             depth: self.extensions.depth + 1,
-            dt_indexes: content.dt_indexes.clone(),
             stripped_functions: content.stripped_functions.clone(),
             validator_cache: Arc::new(OnceCell::from(content.validator_cache.clone())),
             ..self.extensions.clone()
@@ -83,27 +195,17 @@ impl Call<'_> {
         let compiled = Self::compiled(graph)?;
         let content = compiled.schemas(graph, self.extensions.loader()).await;
         let extensions = self.sub_extensions(&content, context);
-        let parents = [parent];
-        let inputs = [input];
-        let nesting = Nesting {
-            parents: Some(&parents),
-            completed: None,
-            traced: false,
-        };
-        let state = Box::pin(compiled.run(
-            Host {
-                content: &content,
-                extensions: &extensions,
-            },
-            &inputs,
-            nesting,
+        let results = Box::pin(compiled.nested_rows(
+            &content,
+            &extensions,
+            std::slice::from_ref(&input),
+            &[parent],
         ))
         .await;
-        let error = state.errors.into_vec().into_iter().next().flatten();
-        let result = state.results.into_iter().next().flatten();
-        match error {
-            Some(error) => Err(error.to_string().into()),
-            None => Ok(result.unwrap_or_else(Variable::empty_object)),
+        match results.into_iter().next() {
+            Some(Ok(result)) => Ok(result),
+            Some(Err(error)) => Err(error.to_string().into()),
+            None => Ok(Variable::empty_object()),
         }
     }
 
@@ -117,13 +219,7 @@ impl Call<'_> {
         let compiled = Self::compiled(graph)?;
         let content = compiled.schemas(graph, self.extensions.loader()).await;
         let extensions = self.sub_extensions(&content, context);
-        let traced = Traced {
-            graph: compiled,
-            content: &content,
-            extensions: &extensions,
-            parent,
-        };
-        Ok(Box::pin(traced.run(input)).await)
+        Ok(Box::pin(compiled.traced_child(&content, &extensions, input, parent)).await)
     }
 
     pub(crate) async fn node(&self, row: Row<'_>, attributes: &TransformAttributes) -> NodeResult {
@@ -133,7 +229,7 @@ impl Call<'_> {
         let nodes = &row.nodes;
         let traced = row.traced();
         let sink = &row;
-        row.transform(attributes, |input, _, context| async move {
+        row.transform(attributes, |input, context| async move {
             let fault = |source: Box<dyn Error>| NodeError::new(id.clone(), source);
             let cached = loaded.borrow().clone();
             let graph = match cached {

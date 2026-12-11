@@ -6,23 +6,25 @@ use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{Binding, Columns, Fault, Kind, LaneProgram, LaneRunner, Output};
 use zen_expression::{IsolateError, Scope, Variable};
 
-pub(crate) enum Scopes {
+pub(crate) enum Scopes<'a> {
     Owned(Vec<Scope>),
     Blank(Rc<[Scope]>, usize),
+    Borrowed(&'a [Scope]),
 }
 
-impl Scopes {
+impl Scopes<'_> {
     pub fn slice(&self) -> &[Scope] {
         match self {
             Scopes::Owned(scopes) => scopes,
             Scopes::Blank(scopes, rows) => &scopes[..*rows],
+            Scopes::Borrowed(scopes) => scopes,
         }
     }
 }
 
 pub(crate) struct Bound<'a> {
     pub context: EvaluationContext,
-    pub scopes: Scopes,
+    pub scopes: Scopes<'a>,
     pub columns: Columns<'a>,
     pub bind: Box<dyn Fn(&str) -> Binding + 'a>,
     pub probe: Option<Rc<Probe>>,
@@ -77,7 +79,7 @@ impl<'a> Bound<'a> {
         static BLANK: RefCell<Rc<[Scope]>> = RefCell::new(Rc::from([]));
     }
 
-    pub fn blank(rows: usize) -> Scopes {
+    pub fn blank(rows: usize) -> Scopes<'static> {
         Self::BLANK.with_borrow_mut(|blank| {
             if blank.len() < rows {
                 *blank = (0..rows.next_power_of_two())
@@ -89,10 +91,7 @@ impl<'a> Bound<'a> {
     }
 
     pub fn scopes(&self) -> &[Scope] {
-        match &self.scopes {
-            Scopes::Owned(scopes) => scopes,
-            Scopes::Blank(scopes, rows) => &scopes[..*rows],
-        }
+        self.scopes.slice()
     }
 
     pub fn plain(scopes: Vec<Scope>, context: EvaluationContext) -> Self {
@@ -122,12 +121,20 @@ impl<'a> Bound<'a> {
         program: &LaneProgram,
         bind: &dyn Fn(&str) -> Binding,
     ) -> Option<Rc<LaneProgram>> {
+        Self::specialized_over(&self.columns, program, bind)
+    }
+
+    fn specialized_over(
+        columns: &Columns,
+        program: &LaneProgram,
+        bind: &dyn Fn(&str) -> Binding,
+    ) -> Option<Rc<LaneProgram>> {
         let p = program.program();
         let signature: Vec<Option<Kind>> = p
             .keys
             .iter()
             .map(|key| match bind(key) {
-                Binding::Column(index) => self.columns.columns.get(index).map(|(_, c)| c.kind()),
+                Binding::Column(index) => columns.get(index).map(|(_, c)| c.kind()),
                 _ => None,
             })
             .collect();
@@ -139,10 +146,7 @@ impl<'a> Bound<'a> {
         }
         Self::SPECIALIZED.with_borrow_mut(|cache| {
             cache.get_or_insert_with((p.id, signature), || {
-                program
-                    .specialize_bound(&self.columns, bind)
-                    .ok()
-                    .map(Rc::new)
+                program.specialize_bound(columns, bind).ok().map(Rc::new)
             })
         })
     }
@@ -198,6 +202,29 @@ impl<'a> Bound<'a> {
             subset,
             outs,
             failure,
+        );
+    }
+
+    pub fn export_over(
+        &self,
+        columns: &Columns,
+        runner: &mut LaneRunner,
+        program: &LaneProgram,
+        subset: Option<&[usize]>,
+        bind: &dyn Fn(&str) -> Binding,
+        outs: &mut Vec<Output>,
+    ) {
+        let specialized = Self::specialized_over(columns, program, bind);
+        let program = specialized.as_deref().unwrap_or(program);
+        runner.evaluate_bound_into(
+            program,
+            &self.context,
+            self.scopes(),
+            columns,
+            bind,
+            subset,
+            outs,
+            |_, _, _| {},
         );
     }
 }

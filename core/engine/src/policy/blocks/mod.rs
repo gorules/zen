@@ -24,6 +24,7 @@ pub struct WriteSite {
     pub contributing_expr_ids: HashSet<Arc<str>>,
 }
 
+pub(crate) use assertion::ConditionOperator;
 pub use assertion::{AssertionDoc, AssertionIr};
 pub(crate) use context::IntelliSenseSource;
 pub use context::{

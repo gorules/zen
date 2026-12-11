@@ -1,7 +1,7 @@
+use super::dedup::Dedup;
 use super::store::{Spread, Store};
 use super::Run;
-use crate::compiled::bound::Bound;
-use crate::compiled::core::exec::Dedup;
+use crate::compiled::bound::{Bound, Scopes};
 use crate::compiled::graph::plan::{SegPlan, TableMode, TableOp};
 use crate::compiled::graph::{Body, Kind};
 use crate::compiled::leaf::Mask;
@@ -24,8 +24,7 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let local = positions.map_or(self.store.rows, |p| p.len());
-        let context = match positions.filter(|_| table.programs().iter().any(|p| p.program().draws))
-        {
+        let context = match positions.filter(|_| table.draws) {
             Some(positions) => self.host.extensions.context.rows(positions),
             None => self.host.extensions.context.clone(),
         };
@@ -42,7 +41,10 @@ impl<'a> Run<'_, 'a> {
                 })
             })
             .collect();
-        let keyed = match (op.mode, table.stable && self.trace.is_none()) {
+        let keyed = match (
+            op.mode,
+            table.stable && self.trace.is_none() && op.scope.is_none(),
+        ) {
             (TableMode::First, true) => {
                 let present: Vec<Leaf<'a>> = leaves.iter().flatten().cloned().collect();
                 match present.len() > 1 {
@@ -63,8 +65,7 @@ impl<'a> Run<'_, 'a> {
             }
             None => local,
         };
-        let mut columns = Columns::new(evaluated);
-        columns.columns.reserve_exact(op.reads.len());
+        let mut columns = Columns::with_capacity(evaluated, op.reads.len());
         let mut names: Vec<(Arc<str>, Bind)> = Vec::with_capacity(op.reads.len());
         let held: Vec<Option<Rc<Records<'a>>>> = match Records::LANE_VIEW {
             true => leaves
@@ -98,24 +99,37 @@ impl<'a> Run<'_, 'a> {
         for ((key, _), view) in op.reads.iter().zip(&views) {
             match view {
                 Some(view) => {
-                    names.push((key.clone(), Bind::Column(columns.columns.len())));
+                    names.push((key.clone(), Bind::Column(columns.len())));
                     columns = columns.column(key.as_ref(), *view);
                 }
                 None => names.push((key.clone(), Bind::Absent)),
             }
         }
+        let scopes = match &op.scope {
+            None => Bound::blank(evaluated),
+            Some(scope) => Scopes::Owned(
+                self.scoped(seg, scope, positions)
+                    .into_iter()
+                    .map(|(_, scope)| scope)
+                    .collect(),
+            ),
+        };
+        let missing = match op.scope.is_some() {
+            true => Bind::Row,
+            false => Bind::Absent,
+        };
         let bound = Bound {
             context,
-            scopes: Bound::blank(evaluated),
+            scopes,
             columns,
             probe: self.probe(),
-            bind: Box::new(move |key: &str| match key.starts_with('$') {
-                true => Bind::Row,
-                false => names
-                    .iter()
-                    .find(|(k, _)| k.as_ref() == key)
-                    .map_or(Bind::Absent, |(_, b)| *b),
-            }),
+            bind: Box::new(
+                move |key: &str| match names.iter().find(|(k, _)| k.as_ref() == key) {
+                    Some((_, bind)) => *bind,
+                    None if key.starts_with('$') => Bind::Row,
+                    None => missing,
+                },
+            ),
         };
         let (columns, present, unmatched) = match op.mode {
             TableMode::First => table.columns(table.first(&mut self.runner, &bound)),

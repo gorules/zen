@@ -1,10 +1,9 @@
-use super::frame::Fault;
 use super::frame::{Buffers, Frame};
 use super::Executor;
 use crate::compiler::Compare;
 use crate::context::EvaluationContext;
 use crate::functions::{FunctionKind, InternalFunction};
-use crate::lane::builtins::{Arg, Builtins, Out, RowContext};
+use crate::lane::builtins::{Arg, Builtins, RowContext};
 use crate::lane::columns::{Column, Values};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -31,7 +30,7 @@ impl Executor {
     pub(super) fn reduce(
         function: InternalFunction,
         mut values: impl Iterator<Item = Option<(i64, u8)>>,
-    ) -> Option<Out> {
+    ) -> Option<Decimal> {
         let first = values.next()??;
         let (mut acc, mut len) = (first, 1usize);
         if matches!(function, InternalFunction::Sum | InternalFunction::Avg) {
@@ -48,10 +47,34 @@ impl Executor {
             };
         }
         let total = Scaled::decimal(acc.0, acc.1);
-        Some(Out::Num(match function {
-            InternalFunction::Avg => total.checked_div(Decimal::from(len))?,
-            _ => total,
-        }))
+        match function {
+            InternalFunction::Avg => total.checked_div(Decimal::from(len)),
+            _ => Some(total),
+        }
+    }
+
+    pub(super) fn reduce_exact(
+        function: InternalFunction,
+        mut values: impl Iterator<Item = Option<Decimal>>,
+    ) -> Option<Decimal> {
+        let (mut acc, mut len) = match function {
+            InternalFunction::Sum | InternalFunction::Avg => (Decimal::ZERO, 0usize),
+            _ => (values.next()??, 1),
+        };
+        for value in values {
+            let x = value?;
+            len += 1;
+            acc = match function {
+                InternalFunction::Sum | InternalFunction::Avg => acc.checked_add(x)?,
+                InternalFunction::Max if x >= acc => x,
+                InternalFunction::Min if x < acc => x,
+                _ => acc,
+            };
+        }
+        match function {
+            InternalFunction::Avg => acc.checked_div(Decimal::from(len)),
+            _ => Some(acc),
+        }
     }
 
     pub(super) fn reduce_items(
@@ -59,7 +82,9 @@ impl Executor {
         numbers: Option<(&[i64], &[u8])>,
     ) -> Option<(i64, u8)> {
         let (mant, scales) = numbers?;
-        let scale = *scales.first()?;
+        let Some(&scale) = scales.first() else {
+            return matches!(function, InternalFunction::Sum).then_some((0, 0));
+        };
         let uniform = scales.iter().all(|s| *s == scale);
         match function {
             InternalFunction::Sum if uniform => match Self::reduce_ints(function, mant)? {
@@ -132,14 +157,16 @@ impl Executor {
                     Kind::Num => {
                         f.put_scaled(dst, lane, v, scale);
                     }
-                    _ => f.write(dst, lane, Ok(Out::Num(Scaled::decimal(v, scale)))),
+                    _ => f.write_num(dst, lane, Scaled::decimal(v, scale)),
                 }
                 done.set(lane);
                 continue;
             }
-            let values = (x as usize..y as usize).map(|i| f.items.number(i));
-            if let Some(out) = Self::reduce(function, values) {
-                f.write(dst, lane, Ok(out));
+            let span = x as usize..y as usize;
+            let scaled = Self::reduce(function, span.clone().map(|i| f.items.number(i)));
+            let exact = || Self::reduce_exact(function, span.map(|i| f.items.decimal(i)));
+            if let Some(n) = scaled.or_else(exact) {
+                f.write_num(dst, lane, n);
                 done.set(lane);
             }
         }
@@ -224,18 +251,17 @@ impl Executor {
         let (m, s) = (&mut m[..width], &mut s[..width]);
         let mut done = f.none();
         if let (Some((xa, ya)), Some((xb, yb))) = (f.side(a, ka, sa), f.side(b, kb, sb)) {
-            let uniform = (ok == M::all(width))
+            let dense = ok.count() * 4 >= width;
+            let uniform = dense
                 .then(|| Frame::<M>::uniform(ya, ok).zip(Frame::<M>::uniform(yb, ok)))
                 .flatten();
-            let vector = match (uniform, op, ok == M::all(width)) {
-                (Some((x, y)), NumOp::Multiply, _) => !Kernel::multiply((xa, x), (xb, y), m, s),
-                (Some((x, y)), NumOp::Subtract, _) => !Kernel::add((xa, x), (xb, y), true, m, s),
-                (Some((x, y)), _, _) => !Kernel::add((xa, x), (xb, y), false, m, s),
-                (None, NumOp::Multiply, true) => !Kernel::multiply_mixed((xa, ya), (xb, yb), m, s),
-                (None, NumOp::Add | NumOp::Subtract, true) => {
-                    !Kernel::add_mixed((xa, ya), (xb, yb), op == NumOp::Subtract, m, s)
-                }
-                _ => false,
+            let subtract = op == NumOp::Subtract;
+            let vector = match (uniform, op) {
+                _ if !dense => false,
+                (Some((x, y)), NumOp::Multiply) => !Kernel::multiply((xa, x), (xb, y), m, s),
+                (Some((x, y)), _) => !Kernel::add((xa, x), (xb, y), subtract, m, s),
+                (None, NumOp::Multiply) => !Kernel::multiply_mixed((xa, ya), (xb, yb), m, s),
+                (None, _) => !Kernel::add_mixed((xa, ya), (xb, yb), subtract, m, s),
             };
             done = match vector {
                 true => ok,
@@ -270,8 +296,6 @@ impl Executor {
         f.buffers = buffers;
         done
     }
-
-    const NARROW: usize = 8;
 
     #[inline]
     pub(super) fn scaled_at<M: LaneSet>(
@@ -346,7 +370,7 @@ impl Executor {
                 .collect();
             let array = Variable::from_array(values);
             let r = Builtins::call(builtin, &kind, &[Arg::of(&array)], &ctx);
-            f.write(dst, lane, r);
+            f.settle(dst, lane, r);
         }
     }
 
@@ -369,6 +393,29 @@ impl Executor {
                 done.set(lane);
             }
         }
+        done
+    }
+
+    pub(super) fn quotient<M: LaneSet>(
+        dst: Reg,
+        a: Operand,
+        b: Operand,
+        places: u8,
+        active: M,
+        f: &mut Frame<M>,
+    ) -> M {
+        let mut done = f.none();
+        for lane in Lanes::of(active & !f.operand_boxed(a) & !f.operand_boxed(b)) {
+            let (Some(x), Some(y)) = (Self::scaled_at(a, lane, f), Self::scaled_at(b, lane, f))
+            else {
+                continue;
+            };
+            if let Some((m, s)) = Scaled::quotient(x, y, places) {
+                f.put_scaled(dst, lane, m, s);
+                done.set(lane);
+            }
+        }
+        f.boxed[dst as usize] &= !done;
         done
     }
 
@@ -435,27 +482,6 @@ impl Executor {
         done
     }
 
-    pub(super) fn lane_cmp<M: LaneSet>(
-        op: NumCmp,
-        a: Operand,
-        b: Operand,
-        lanes: M,
-        f: &Frame<M>,
-    ) -> (M, M) {
-        let (mut done, mut word) = (f.none(), f.none());
-        for lane in Lanes::of(lanes) {
-            let (Some(x), Some(y)) = (Self::scaled_at(a, lane, f), Self::scaled_at(b, lane, f))
-            else {
-                continue;
-            };
-            if let Some(o) = Scaled::compare(x, y) {
-                word.put(lane, op.test(o));
-                done.set(lane);
-            }
-        }
-        (done, word)
-    }
-
     pub(super) fn num<M: LaneSet>(
         op: NumOp,
         dst: Reg,
@@ -468,11 +494,11 @@ impl Executor {
         let fast = active & !slow;
         let d = dst as usize;
         f.boxed[d] &= !fast;
-        let done = match (op, f.width < Self::NARROW, b) {
-            (NumOp::Add | NumOp::Subtract | NumOp::Multiply, false, _) => {
+        let done = match (op, b) {
+            (NumOp::Add | NumOp::Subtract | NumOp::Multiply, _) => {
                 Self::scaled_num(op, dst, a, b, fast, f)
             }
-            (NumOp::Divide, _, Operand::Num(n)) => Self::divide_const(dst, a, n, fast, f),
+            (NumOp::Divide, Operand::Num(n)) => Self::divide_const(dst, a, n, fast, f),
             _ => Self::lane_num(op, dst, a, b, fast, f),
         };
         for lane in Lanes::of(fast & !done) {
@@ -492,18 +518,6 @@ impl Executor {
         }
         for lane in Lanes::of(slow) {
             let (x, y) = (f.operand_value(a, lane), f.operand_value(b, lane));
-            let numeric = matches!((&x, &y), (Variable::Number(_), Variable::Number(_)));
-            let unsupported = match op {
-                NumOp::Add => None,
-                NumOp::Subtract => Some("Subtract"),
-                NumOp::Multiply => Some("Multiply"),
-                NumOp::Divide => Some("Divide"),
-                NumOp::Modulo => Some("Modulo"),
-            };
-            if let (false, Some(opcode)) = (numeric, unsupported) {
-                f.fault(lane, Fault::Unsupported(opcode));
-                continue;
-            }
             let r = match op {
                 NumOp::Add => Ops::add(x, y),
                 NumOp::Subtract => Ops::subtract(x, y),
@@ -511,7 +525,7 @@ impl Executor {
                 NumOp::Divide => Ops::divide(x, y),
                 NumOp::Modulo => Ops::modulo(x, y),
             };
-            f.put(dst, lane, r);
+            f.settle(dst, lane, r);
         }
     }
 
@@ -529,12 +543,17 @@ impl Executor {
         };
         let base = reg as usize * f.width;
         let values = f.mant.get(base..base + f.width)?;
-        let scale = Frame::<M>::uniform(f.scales.get(base..base + f.width)?, ok)?;
+        let scales = f.scales.get(base..base + f.width)?;
         let (k, s) = Scaled::parts(&n)?;
-        match Threshold::of(op, scale, k, s)? {
-            Threshold::RowContext(op, k) => Some(Kernel::threshold::<M>(values, k, |o| op.test(o))),
-            Threshold::Never => Some(f.none()),
+        let (mut word, mut rest) = (f.none(), ok);
+        while let Some(scale) = rest.first().map(|lane| scales[lane]) {
+            let lanes = rest & Kernel::threshold::<M, _>(scales, scale, |o| o.is_eq());
+            if let Threshold::RowContext(op, k) = Threshold::of(op, scale, k, s)? {
+                word |= lanes & Kernel::threshold::<M, _>(values, k, |o| op.test(o));
+            }
+            rest &= !lanes;
         }
+        Some(word)
     }
 
     pub(super) fn negate<M: LaneSet>(dst: Reg, a: Reg, active: M, f: &mut Frame<M>) {
@@ -558,7 +577,7 @@ impl Executor {
         f.boxed[dst as usize] &= !typed;
         for lane in Lanes::of(active & !typed) {
             let r = Ops::negate(f.take(a, lane));
-            f.put(dst, lane, r);
+            f.settle(dst, lane, r);
         }
     }
 
@@ -608,18 +627,12 @@ impl Executor {
             _ => return (f.none(), f.none()),
         };
         if f.kind(a) == Kind::Str {
-            let Variable::Array(list) = &f.consts[id as usize] else {
+            let Variable::Array(list) = f.consts[id as usize].clone() else {
                 return (f.none(), f.none());
             };
             let list = list.borrow();
-            let texts: smallvec::SmallVec<[&str; 8]> =
-                list.iter().filter_map(Variable::as_str).collect();
-            let mut word = f.none();
-            for lane in Lanes::of(lanes) {
-                let x = f.text_at(a, lane);
-                word.put(lane, texts.contains(&x));
-            }
-            return (lanes, word);
+            let keys = list.iter().filter_map(Variable::as_str).map(str::as_bytes);
+            return (lanes, Self::any_text(f, a, keys, lanes));
         }
         let numbers: smallvec::SmallVec<[Decimal; 8]> = match &f.consts[id as usize] {
             Variable::Array(list) => list
@@ -698,10 +711,7 @@ impl Executor {
         let slow = active & (f.operand_boxed(a) | f.operand_boxed(b));
         let fast = active & !slow;
         let d = dst as usize;
-        let (done, mut word) = match f.width < Self::NARROW {
-            true => Self::lane_cmp(op, a, b, fast, f),
-            false => Self::scaled_cmp(op, a, b, fast, f),
-        };
+        let (done, mut word) = Self::scaled_cmp(op, a, b, fast, f);
         for lane in Lanes::of(fast & !done) {
             let (x, y) = (f.num(a, lane), f.num(b, lane));
             let hit = match op {
@@ -716,7 +726,7 @@ impl Executor {
             match op {
                 NumCmp::Order(c) => match Ops::compared(&x, &y, c, context) {
                     Some(hit) => f.set(dst, lane, Variable::Bool(hit)),
-                    None => f.fault(lane, Fault::Unsupported("Compare")),
+                    None => f.fault(lane, Ops::compare_fault(&x, &y)),
                 },
                 NumCmp::Equal => f.set(dst, lane, Variable::Bool(Ops::equal(&x, &y, context))),
             }

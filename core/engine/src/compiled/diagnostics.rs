@@ -4,7 +4,6 @@ use zen_expression::lane::Columns;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Paths {
-    pub typed: usize,
     pub laned: usize,
     pub hosted: usize,
 }
@@ -38,8 +37,8 @@ pub fn set_census(on: bool) {
     crate::compiled::switches::SWITCHES.set_census(on);
 }
 
-pub fn set_typed(on: bool) {
-    crate::compiled::switches::SWITCHES.set_typed(on);
+pub fn plans() -> usize {
+    crate::compiled::switches::SWITCHES.plans()
 }
 
 pub fn compilations() -> usize {

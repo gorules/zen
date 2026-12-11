@@ -140,7 +140,7 @@ impl Session {
             }
         };
 
-        let _ = dollar.dot_insert(path, value);
+        let _ = dollar.dot_insert_owned(path, value);
     }
 
     pub fn set_reference(&mut self, reference: &str) -> Result<(), IsolateError> {

@@ -14,6 +14,8 @@ mod duration;
 mod duration_parser;
 mod duration_unit;
 pub(crate) mod helpers;
+pub(crate) mod pattern;
+mod zoned;
 
 #[derive(Debug, Clone, Copy, PartialOrd, PartialEq, Ord, Eq)]
 pub(crate) struct Date(pub Option<DateTime<Tz>>);
@@ -50,29 +52,28 @@ impl From<Option<DateTime<Tz>>> for Date {
     }
 }
 
-struct Formats;
+pub(crate) struct Formats;
 
 impl Formats {
     const CAPACITY: usize = 256;
 
     thread_local! {
-        static CACHE: std::cell::RefCell<
-            ahash::HashMap<String, Option<Vec<chrono::format::Item<'static>>>>,
-        > = Default::default();
+        static CACHE: std::cell::RefCell<ahash::HashMap<String, pattern::Pattern>> =
+            Default::default();
     }
 
-    fn with<T>(format: &str, f: impl FnOnce(Option<&[chrono::format::Item<'static>]>) -> T) -> T {
+    pub(crate) fn with<T>(format: &str, f: impl FnOnce(&pattern::Pattern) -> T) -> T {
         Self::CACHE.with_borrow_mut(|cache| {
             if !cache.contains_key(format) {
                 if cache.len() >= Self::CAPACITY {
                     cache.clear();
                 }
-                let items = chrono::format::StrftimeItems::new(format)
-                    .parse_to_owned()
-                    .ok();
-                cache.insert(format.to_string(), items);
+                cache.insert(format.to_string(), pattern::Pattern::new(format));
             }
-            f(cache.get(format).and_then(|items| items.as_deref()))
+            match cache.get(format) {
+                Some(pattern) => f(pattern),
+                None => f(&pattern::Pattern::new(format)),
+            }
         })
     }
 }
@@ -121,19 +122,7 @@ impl Date {
 
         match format {
             None => date_time.to_string(),
-            Some(fmt) => Formats::with(fmt, |items| {
-                let mut out = String::with_capacity(32);
-                let written = items.map(|items| {
-                    std::fmt::Write::write_fmt(
-                        &mut out,
-                        format_args!("{}", date_time.format_with_items(items.iter())),
-                    )
-                });
-                match written {
-                    Some(Ok(())) => out,
-                    _ => date_time.format(fmt).to_string(),
-                }
-            }),
+            Some(fmt) => Formats::with(fmt, |pattern| pattern.render(date_time, fmt)),
         }
     }
 
@@ -280,6 +269,7 @@ impl Recall<'_> {
 
 mod helper {
     use crate::context::EvaluationContext;
+    use crate::lane::date::zoned::Zoned;
     use crate::lane::date::{Duration, DurationUnit, DynamicVariableExt};
     use crate::Variable;
     use chrono::{
@@ -288,6 +278,7 @@ mod helper {
     };
     use chrono_tz::Tz;
     use rust_decimal::prelude::ToPrimitive;
+    use std::cmp::Ordering;
     use std::ops::Deref;
     use std::str::FromStr;
 
@@ -349,14 +340,12 @@ mod helper {
 
     #[inline]
     pub(crate) fn parse_text(str: &str, tz: Tz) -> Option<DateTime<Tz>> {
-        use crate::lane::date::helpers::IsoDate;
-        match IsoDate::parse(str) {
-            Some(naive) if IsoDate::utc(str) => Some(tz.from_utc_datetime(&naive)),
-            Some(naive) => resolve_local(naive, tz),
-            None => match IsoDate::zoneless(str) {
-                Some(naive) => resolve_local(naive, tz),
-                None => parse_slow(str, tz),
-            },
+        use crate::lane::date::helpers::{IsoDate, Stamp};
+        match IsoDate::scan(str) {
+            Some(Stamp::Instant(utc)) => Some(tz.from_utc_datetime(&utc)),
+            Some(Stamp::Local(naive)) => resolve_local(naive, tz),
+            None if str.as_bytes().first().is_none_or(u8::is_ascii_alphabetic) => None,
+            None => parse_slow(str, tz),
         }
     }
 
@@ -481,7 +470,7 @@ mod helper {
         let tz = date_time.timezone();
         match Calendar::fixed_utc(tz) {
             true => Some(tz.from_utc_datetime(&Calendar::shift(date_time.naive_utc(), duration)?)),
-            false => Calendar::shift(date_time, duration),
+            false => Zoned::shift(date_time, duration),
         }
     }
 
@@ -489,7 +478,7 @@ mod helper {
         let tz = date_time.timezone();
         match Calendar::fixed_utc(tz) {
             true => Some(tz.from_utc_datetime(&Calendar::start_of(date_time.naive_utc(), unit)?)),
-            false => Calendar::start_of(date_time, unit),
+            false => Zoned::start_of(date_time, unit),
         }
     }
 
@@ -497,7 +486,7 @@ mod helper {
         let tz = date_time.timezone();
         match Calendar::fixed_utc(tz) {
             true => Some(tz.from_utc_datetime(&Calendar::end_of(date_time.naive_utc(), unit)?)),
-            false => Calendar::end_of(date_time, unit),
+            false => Zoned::end_of(date_time, unit),
         }
     }
 
@@ -702,9 +691,9 @@ mod helper {
         };
 
         let result = match unit {
-            DurationUnit::Year => month_diff(a, b) / 12.0,
-            DurationUnit::Month => month_diff(a, b),
-            DurationUnit::Quarter => month_diff(a, b) / 3.0,
+            DurationUnit::Year => return Some(month_diff(a, b) / 12),
+            DurationUnit::Month => return Some(month_diff(a, b)),
+            DurationUnit::Quarter => return Some(month_diff(a, b) / 3),
             DurationUnit::Week => {
                 (diff_ms - zone_delta) as f64 / DurationUnit::Week.as_millis().unwrap_or_default()
             }
@@ -773,11 +762,31 @@ mod helper {
         }
     }
 
-    fn month_diff(a: DateTime<Tz>, b: DateTime<Tz>) -> f64 {
+    fn month_diff(a: DateTime<Tz>, b: DateTime<Tz>) -> i64 {
         match Calendar::fixed_utc(a.timezone()) && Calendar::fixed_utc(b.timezone()) {
-            true => months_between(a.naive_utc(), b.naive_utc()),
-            false => months_between(a, b),
+            true => whole_months(a.naive_utc(), b.naive_utc()),
+            false => months_between(a, b) as i64,
         }
+    }
+
+    pub(crate) fn whole_months(a: NaiveDateTime, b: NaiveDateTime) -> i64 {
+        let (from, to) = (a.day(), b.day());
+        if from < to {
+            return -whole_months(b, a);
+        }
+        let months = (b.year() - a.year()) * 12 + b.month() as i32 - a.month() as i32;
+        let clock = |at: NaiveDateTime| {
+            at.num_seconds_from_midnight() as u64 * 1000 + at.nanosecond() as u64 / 1_000_000
+        };
+        let rest = match from == to || b.with_day(to + 1).is_none() {
+            true => clock(b).cmp(&clock(a)),
+            false => Ordering::Less,
+        };
+        -i64::from(match rest {
+            Ordering::Less if months > 0 => months - 1,
+            Ordering::Greater if months < 0 => months + 1,
+            _ => months,
+        })
     }
 
     pub(crate) fn months_between<T: Wall + Copy>(a: T, b: T) -> f64 {
@@ -852,10 +861,6 @@ impl Date {
         Date(helper::parse_text(text, tz))
     }
 
-    pub(crate) fn remembered(text: &str, tz: Tz) -> Date {
-        Self::recalling(|recall| recall.date(text.as_bytes(), tz)).unwrap_or(Date(None))
-    }
-
     pub(crate) fn recalling<R>(run: impl FnOnce(&mut Recall) -> R) -> R {
         Remembered::SEEN.with_borrow_mut(|seen| {
             if seen.is_empty() {
@@ -868,12 +873,6 @@ impl Date {
     pub(crate) fn never(text: &str) -> bool {
         !Self::from_text(text, Tz::UTC).is_valid()
             && !Self::from_text(text, Tz::Etc__GMTMinus14).is_valid()
-    }
-
-    pub(crate) fn fixed(text: &str) -> Option<Date> {
-        let utc = Self::from_text(text, Tz::UTC);
-        let east = Self::from_text(text, Tz::Etc__GMTMinus14);
-        (utc.is_valid() && utc == east).then_some(utc)
     }
 
     pub(crate) fn matches(&self, other: &Variable, context: &EvaluationContext) -> bool {
@@ -976,8 +975,10 @@ mod parse_tests {
             Tz::Europe__Berlin,
             Tz::America__New_York,
             Tz::Asia__Kolkata,
+            Tz::Australia__Lord_Howe,
+            Tz::America__Sao_Paulo,
         ];
-        for _ in 0..200_000 {
+        for _ in 0..400_000 {
             let year = 1900 + next(250);
             let (month, day) = (next(14), next(33));
             let (h, m, sec) = (next(26), next(62), next(62));
@@ -1023,13 +1024,16 @@ mod parse_tests {
                 1 => " ",
                 _ => "T",
             };
-            let text = format!(
-                "{year:04}-{month:02}-{day:02}{separator}{h:02}:{m:02}:{sec:02}{fraction}{zone}"
-            );
+            let text = match next(4) {
+                0 => format!("{year:04}-{month:02}-{day:02}{separator}{h:02}:{m:02}{zone}"),
+                _ => format!(
+                    "{year:04}-{month:02}-{day:02}{separator}{h:02}:{m:02}:{sec:02}{fraction}{zone}"
+                ),
+            };
             assert_eq!(parse_text(&text, tz), parse_slow(&text, tz), "{text} {tz}");
-            stamped += usize::from(IsoDate::zoneless(&text).is_some());
+            stamped += usize::from(IsoDate::scan(&text).is_some());
         }
-        assert!(stamped > 2_000, "{stamped}");
+        assert!(stamped > 10_000, "{stamped}");
     }
 }
 
@@ -1148,7 +1152,7 @@ mod frozen_tests {
 
 #[cfg(test)]
 mod calendar_tests {
-    use super::helper::{add_duration, end_of, months_between, start_of, Calendar};
+    use super::helper::{add_duration, end_of, months_between, start_of, whole_months, Calendar};
     use super::DurationUnit;
     use chrono::{TimeZone, Utc};
     use chrono_tz::Tz;
@@ -1181,24 +1185,21 @@ mod calendar_tests {
                 1 + day % 31
             ));
         }
+        let remembered = |text: &str, tz: Tz| {
+            super::Date::recalling(|recall| recall.date(text.as_bytes(), tz))
+                .unwrap_or(super::Date(None))
+        };
         for round in 0..2 {
             for (at, text) in texts.iter().enumerate() {
                 let tz = zones[(at + round) % zones.len()];
-                let (kept, parsed) = (
-                    super::Date::remembered(text, tz),
-                    super::Date::from_text(text, tz),
-                );
+                let (kept, parsed) = (remembered(text, tz), super::Date::from_text(text, tz));
                 assert_eq!(kept.0, parsed.0, "{text} in {tz}");
                 assert_eq!(
                     kept.0.map(|at| at.timezone()),
                     parsed.0.map(|at| at.timezone()),
                     "{text} in {tz}"
                 );
-                assert_eq!(
-                    super::Date::remembered(text, tz).0,
-                    parsed.0,
-                    "{text} in {tz} again"
-                );
+                assert_eq!(remembered(text, tz).0, parsed.0, "{text} in {tz} again");
             }
         }
     }
@@ -1232,8 +1233,10 @@ mod calendar_tests {
             for tz in [Tz::UTC, Tz::Etc__UTC, Tz::GMT] {
                 let (a, b) = (a.with_timezone(&tz), b.with_timezone(&tz));
                 let zoned = months_between(a, b);
-                let naive = months_between(a.naive_utc(), b.naive_utc());
-                assert_eq!(zoned.to_bits(), naive.to_bits(), "{a} {b}");
+                let naive = whole_months(a.naive_utc(), b.naive_utc());
+                assert_eq!(zoned as i64, naive, "{a} {b}");
+                assert_eq!((zoned / 3.0) as i64, naive / 3, "{a} {b}");
+                assert_eq!((zoned / 12.0) as i64, naive / 12, "{a} {b}");
             }
         }
     }

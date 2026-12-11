@@ -219,17 +219,13 @@ fn columns<'a>(
             }),
         ),
     ];
-    match builder {
-        true => list
-            .into_iter()
-            .fold(Columns::new(ROWS), |columns, (path, column)| {
-                columns.column(path, column)
-            }),
-        false => Columns {
-            rows: ROWS,
-            columns: list,
+    list.into_iter().fold(
+        Columns::new(ROWS),
+        |columns, (path, column)| match builder {
+            true => columns.column(path, column),
+            false => columns.deferred(path, column),
         },
-    }
+    )
 }
 
 const PLAIN: [&str; 6] = ["price", "qty", "rate", "odd", "masked", "items"];
@@ -397,15 +393,12 @@ fn float64_columns_evaluate_like_version_one() {
 }
 
 fn pick<'a>(columns: &Columns<'a>) -> Columns<'a> {
-    Columns {
-        rows: ROWS,
-        columns: columns
-            .columns
-            .iter()
-            .filter(|(path, _)| !matches!(*path, "order.odd" | "order.items"))
-            .cloned()
-            .collect(),
-    }
+    columns
+        .iter()
+        .filter(|(path, _)| !matches!(*path, "order.odd" | "order.items"))
+        .fold(Columns::new(ROWS), |picked, (path, column)| {
+            picked.deferred(path, *column)
+        })
 }
 
 fn policy() -> Workspace {

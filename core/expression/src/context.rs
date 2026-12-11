@@ -175,7 +175,12 @@ pub fn instant_from_millis(ms: i64) -> Option<Instant> {
 }
 
 pub fn format_instant(at: &Instant) -> String {
+    instant_text(at, str::to_string)
+}
+
+fn instant_text<R>(at: &Instant, take: impl FnOnce(&str) -> R) -> R {
     use chrono::Datelike;
+    let at = at.naive_utc();
     let year = at.year();
     if !(0..=9999).contains(&year) {
         let nanos = at.nanosecond() % 1_000_000_000;
@@ -184,39 +189,32 @@ pub fn format_instant(at: &Instant) -> String {
             (_, 0) => "%Y-%m-%dT%H:%M:%S%.6fZ",
             _ => "%Y-%m-%dT%H:%M:%S%.9fZ",
         };
-        return at.format(format).to_string();
+        return take(&at.format(format).to_string());
     }
-    let mut out = String::with_capacity(30);
-    fn put(out: &mut String, n: u32, width: usize) {
-        let mut buf = [b'0'; 9];
+    let mut text = *b"0000-00-00T00:00:00.000000000Z";
+    fn put(text: &mut [u8], n: u32) {
         let mut n = n;
-        for d in buf[..width].iter_mut().rev() {
+        for d in text.iter_mut().rev() {
             *d = b'0' + (n % 10) as u8;
             n /= 10;
         }
-        out.extend(buf[..width].iter().map(|&b| b as char));
     }
-    put(&mut out, year as u32, 4);
-    out.push('-');
-    put(&mut out, at.month(), 2);
-    out.push('-');
-    put(&mut out, at.day(), 2);
-    out.push('T');
-    put(&mut out, at.hour(), 2);
-    out.push(':');
-    put(&mut out, at.minute(), 2);
-    out.push(':');
     let nanos = at.nanosecond();
-    put(&mut out, at.second() + nanos / 1_000_000_000, 2);
-    out.push('.');
+    put(&mut text[0..4], year as u32);
+    put(&mut text[5..7], at.month());
+    put(&mut text[8..10], at.day());
+    put(&mut text[11..13], at.hour());
+    put(&mut text[14..16], at.minute());
+    put(&mut text[17..19], at.second() + nanos / 1_000_000_000);
     let nanos = nanos % 1_000_000_000;
-    match (nanos % 1_000_000, nanos % 1_000) {
-        (0, _) => put(&mut out, nanos / 1_000_000, 3),
-        (_, 0) => put(&mut out, nanos / 1_000, 6),
-        _ => put(&mut out, nanos, 9),
-    }
-    out.push('Z');
-    out
+    put(&mut text[20..29], nanos);
+    let end = match (nanos % 1_000_000, nanos % 1_000) {
+        (0, _) => 23,
+        (_, 0) => 26,
+        _ => 29,
+    };
+    text[end] = b'Z';
+    take(&String::from_utf8_lossy(&text[..=end]))
 }
 
 pub fn clock_reads() -> u64 {
@@ -254,6 +252,13 @@ impl Node {
         self.draws > 0 || self.touched
     }
 
+    fn rewound(&self) -> Self {
+        Self {
+            seed: self.seed,
+            ..Self::default()
+        }
+    }
+
     fn count(&mut self, key: u64) -> u64 {
         self.draws += 1;
         match self.counts.binary_search_by_key(&key, |&(k, _)| k) {
@@ -270,14 +275,14 @@ impl Node {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Item {
     parent: Stream,
     index: usize,
     node: Node,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Streams {
     root: Node,
     rows: Vec<Node>,
@@ -369,6 +374,29 @@ impl Streams {
         Stream::Item(item)
     }
 
+    fn drew(&self) -> bool {
+        self.root.drew()
+            || self.rows.iter().any(Node::drew)
+            || self.items.iter().any(|item| item.node.drew())
+    }
+
+    fn rewound(&self) -> Self {
+        Self {
+            root: self.root.rewound(),
+            rows: self.rows.iter().map(Node::rewound).collect(),
+            items: self
+                .items
+                .iter()
+                .map(|item| Item {
+                    parent: item.parent,
+                    index: item.index,
+                    node: item.node.rewound(),
+                })
+                .collect(),
+            children: self.children.clone(),
+        }
+    }
+
     fn reset(&mut self) {
         self.rows.clear();
         self.items.clear();
@@ -396,7 +424,6 @@ struct Shared {
     now: OnceCell<Instant>,
     stamp: OnceCell<Arc<str>>,
     timezone: Tz,
-    zone: OnceCell<Arc<str>>,
     batch: bool,
     streams: RefCell<Streams>,
 }
@@ -414,7 +441,6 @@ impl Shared {
             now: pinned.now.map_or_else(OnceCell::new, OnceCell::from),
             stamp: OnceCell::new(),
             timezone: pinned.timezone.unwrap_or_else(system_timezone),
-            zone: OnceCell::new(),
             batch,
             streams: RefCell::new(streams),
         }
@@ -429,14 +455,21 @@ impl Shared {
 
     fn evaluated_at(&self) -> Arc<str> {
         self.stamp
-            .get_or_init(|| Arc::from(format_instant(&self.now())))
+            .get_or_init(|| instant_text(&self.now(), |text| Arc::from(text)))
             .clone()
     }
 
     fn zone(&self) -> Arc<str> {
-        self.zone
-            .get_or_init(|| Arc::from(self.timezone.name()))
-            .clone()
+        thread_local! {
+            static LAST: RefCell<(Tz, Arc<str>)> =
+                RefCell::new((Tz::UTC, Arc::from(Tz::UTC.name())));
+        }
+        LAST.with_borrow_mut(|(zone, name)| {
+            if *zone != self.timezone {
+                (*zone, *name) = (self.timezone, Arc::from(self.timezone.name()));
+            }
+            name.clone()
+        })
     }
 
     fn row_stream(&self, row: usize) -> Stream {
@@ -689,6 +722,26 @@ impl EvaluationContext {
             return self.clone();
         }
         self.narrowed(Rows::One(self.rows.pick(&self.shared, row)))
+    }
+
+    pub fn replay(&self) -> Self {
+        let streams = self.shared.streams.borrow();
+        if !streams.drew() {
+            return self.clone();
+        }
+        let shared = Shared {
+            now: self.shared.now.clone(),
+            stamp: self.shared.stamp.clone(),
+            timezone: self.shared.timezone,
+            batch: self.shared.batch,
+            streams: RefCell::new(streams.rewound()),
+        };
+        Self {
+            shared: Rc::new(shared),
+            rows: self.rows.clone(),
+            scope: self.scope,
+            field: self.field,
+        }
     }
 
     pub fn reset(&self) {

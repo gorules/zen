@@ -1,0 +1,36 @@
+{
+  "id": "known-k2",
+  "known_as": "K2",
+  "area": "policies",
+  "cluster": "policy-columns-struct-any-shared",
+  "title": "Policy columns write per-member computed values into the caller's input columns",
+  "severity": "high",
+  "severity_rationale": "Caller input mutated on columns.typed and columns.lane (Rust API, opt-in), structs layout; seen across about 88 policy spec suites.",
+  "modes": [
+    "columns.typed",
+    "columns.lane"
+  ],
+  "input": {
+    "customer": {
+      "companies": [
+        {
+          "extra": "x",
+          "nested": {
+            "a": 1
+          },
+          "revenue": 1
+        }
+      ]
+    }
+  },
+  "v1": "input unchanged",
+  "v2": "input-mutated $.customer.companies[0].double: before <missing>, after 2",
+  "repro": "zen-diff check cases/known-k2.json --modes columns --format text",
+  "root_cause": "Columns::row deep-clones only top-level Values::Any; an Any nested in a Values::Struct is handed out Rc-shared (shallow clone in the column variable accessor, core/expression/src/lane/columns.rs), so per-member writes and resolved references land in the caller's storage.",
+  "verdict": "known",
+  "v1_bug": false,
+  "hunt": "seed",
+  "found": "2026-12-03",
+  "reason": "Found by zen-diff on the spec chapters before the first hunt; reproduced and trimmed by hand.",
+  "case_file": "cases/known-k2.json"
+}

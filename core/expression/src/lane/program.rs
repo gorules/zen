@@ -23,6 +23,16 @@ pub enum Kind {
     List,
 }
 
+impl Kind {
+    pub fn shared(kinds: impl Iterator<Item = Option<Kind>>) -> Kind {
+        let mut kinds = kinds.flatten();
+        match kinds.next() {
+            Some(first) if kinds.all(|kind| kind == first) => first,
+            _ => Kind::Dyn,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binding {
     Column(usize),
@@ -79,6 +89,17 @@ impl Drop for Const {
 }
 
 impl Const {
+    pub fn kind(&self) -> Option<Kind> {
+        match self {
+            Const::Null => None,
+            Const::Number(_) => Some(Kind::Num),
+            Const::Bool(_) => Some(Kind::Bool),
+            Const::String(_) => Some(Kind::Str),
+            Const::Date(_) => Some(Kind::Date),
+            Const::Array(_) => Some(Kind::Dyn),
+        }
+    }
+
     pub fn same(&self, other: &Const) -> bool {
         match (self, other) {
             (Const::Number(a), Const::Number(b)) => a.serialize() == b.serialize(),
@@ -371,6 +392,13 @@ pub enum Op {
         copy: bool,
     },
     Fold(Box<FoldOp>),
+    Quotient {
+        dst: Reg,
+        a: Operand,
+        b: Operand,
+        places: u8,
+        rest: MaskId,
+    },
     Switch(Box<SwitchOp>),
 }
 
@@ -396,6 +424,8 @@ pub struct FoldOp {
     pub site: u32,
     pub filter: Option<Arc<str>>,
     pub field: Arc<str>,
+    pub default: Option<(i64, u8)>,
+    pub guarded: bool,
     pub rest: MaskId,
 }
 
@@ -406,6 +436,7 @@ pub struct LoadCall {
     pub site: u32,
     pub kind: FunctionKind,
     pub args: Box<[u32]>,
+    pub guarded: bool,
     pub memo: u32,
     pub scratch: Reg,
     pub call: Op,
@@ -439,6 +470,17 @@ pub struct ClosureOp {
     pub imports: Box<[(Reg, Reg)]>,
     pub sequential: bool,
     pub select: bool,
+    pub guarded: bool,
+    pub tally: Option<Tally>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Tally {
+    pub dst: Reg,
+    pub function: crate::functions::InternalFunction,
+    pub field: Arc<str>,
+    pub default: Option<(i64, u8)>,
+    pub rest: MaskId,
 }
 
 impl Clone for ClosureOp {
@@ -453,6 +495,8 @@ impl Clone for ClosureOp {
             imports: self.imports.clone(),
             sequential: self.sequential,
             select: self.select,
+            guarded: self.guarded,
+            tally: self.tally.clone(),
         }
     }
 }
@@ -514,6 +558,25 @@ pub struct Program {
     pub layout: Option<Layout>,
     pub isolated: bool,
     pub draws: bool,
+    pub sealed: bool,
+    pub items: Memo<Arc<[Option<Arc<SourceItems>>]>>,
+    pub dates: Memo<Arc<[bool]>>,
+}
+
+#[derive(Debug)]
+pub struct SourceItems {
+    pub fields: Vec<Arc<str>>,
+    pub escapes: bool,
+    pub loaded: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Memo<T>(std::sync::OnceLock<T>);
+
+impl<T> Clone for Memo<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +612,7 @@ impl Op {
             | Op::Move { dst, .. }
             | Op::AssignBegin { dst }
             | Op::Num { dst, .. }
+            | Op::Quotient { dst, .. }
             | Op::Cmp { dst, .. }
             | Op::EqConst { dst, .. }
             | Op::Field { dst, .. }
@@ -615,10 +679,10 @@ impl Op {
             Op::AssignStep { object, key, value } => *object == reg || *key == reg || *value == reg,
             Op::Closure(c) => c.list == reg || c.imports.iter().any(|(from, _)| *from == reg),
             Op::Switch(switch) => switch.subject == Subject::Reg(reg),
-            Op::Num { a, b, .. } | Op::Cmp { a, b, .. } => operand(a) || operand(b),
-            Op::LoadCall(call) => {
-                call.args.contains(&reg) || call.scratch == reg || call.call.reads(reg)
+            Op::Num { a, b, .. } | Op::Cmp { a, b, .. } | Op::Quotient { a, b, .. } => {
+                operand(a) || operand(b)
             }
+            Op::LoadCall(_) => false,
             Op::DollarInsert { value, .. } => *value == reg,
         }
     }
@@ -662,6 +726,7 @@ impl Program {
         }
         self.frames = self.depth() + 1;
         self.draws = !self.stable();
+        self.sealed = self.opaque_with(&self.site_keys);
     }
 
     fn fields_only(&self, at: usize, reg: Reg) -> bool {
@@ -725,7 +790,7 @@ impl Program {
     }
 
     pub fn opaque(&self) -> bool {
-        self.opaque_with(&self.site_keys)
+        self.sealed
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
@@ -874,10 +939,176 @@ impl Program {
         }
     }
 
-    pub fn source_fields(&self, key: &str) -> Option<Vec<Arc<str>>> {
-        let mut fields = Vec::new();
-        self.collect_fields(key, &self.site_keys, &mut fields)
-            .then_some(fields)
+    pub fn dated(&self, key: &str) -> bool {
+        let dates = self.dates.0.get_or_init(|| {
+            self.site_keys
+                .iter()
+                .map(|site| {
+                    site.as_deref()
+                        .is_some_and(|site| self.dated_at(site, &self.site_keys))
+                })
+                .collect()
+        });
+        self.site_keys
+            .iter()
+            .zip(dates.iter())
+            .any(|(site, dated)| *dated && site.as_deref() == Some(key))
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn dated_at(&self, key: &str, keys: &[Option<String>]) -> bool {
+        self.steps.iter().enumerate().all(|(at, step)| {
+            let source = Self::site_of(&step.op)
+                .and_then(|site| keys.get(site as usize)?.as_deref())
+                .filter(|source| {
+                    *source == key || DotPath::under(source, key) || DotPath::under(key, source)
+                });
+            let nested = match &step.op {
+                Op::Closure(c) => c.body.dated_at(key, keys),
+                _ => true,
+            };
+            nested
+                && match (&step.op, source) {
+                    (_, None) => true,
+                    (Op::Env { dst, .. } | Op::Path { dst, .. }, Some(source)) => {
+                        source == key && self.read_as_date(at, *dst)
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    pub fn dated_field(&self, field: &str) -> bool {
+        self.steps
+            .iter()
+            .enumerate()
+            .all(|(at, step)| match &step.op {
+                Op::Field { dst, key, .. } if key.as_ref() == field => self.read_as_date(at, *dst),
+                Op::Closure(c) => c.body.dated_field(field),
+                Op::Fold(fold) => {
+                    fold.field.as_ref() != field && fold.filter.as_deref() != Some(field)
+                }
+                _ => true,
+            })
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn read_as_date(&self, at: usize, reg: Reg) -> bool {
+        let rest = &self.steps[at + 1..];
+        let until = rest.iter().position(|step| step.op.dst() == Some(reg));
+        let rest = &rest[..until.map_or(rest.len(), |end| end + 1)];
+        let returned = match self.outputs.is_empty() {
+            true => self.out == reg || self.layout.is_some(),
+            false => self.outputs.contains(&reg),
+        };
+        !returned
+            && rest.iter().enumerate().all(|(after, step)| {
+                !step.op.reads(reg)
+                    || match &step.op {
+                        Op::Method { .. } | Op::NullBranch { .. } => true,
+                        Op::Binary { op, .. } => matches!(op, Binary::Compare(_)),
+                        Op::Merge { dst, .. } => self.read_as_date(at + 1 + after, *dst),
+                        Op::Call { kind, args, .. } => {
+                            args.len() == 1
+                                && matches!(
+                                    kind,
+                                    FunctionKind::Internal(
+                                        crate::functions::InternalFunction::Date
+                                    )
+                                )
+                        }
+                        Op::EqConst { id, .. } => {
+                            matches!(self.consts.get(*id as usize), Some(Const::Null))
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
+    pub fn source_items(&self, key: &str) -> Option<Arc<SourceItems>> {
+        let collect = |key: &str| {
+            let mut fields = Vec::new();
+            let escapes = self.collect_fields(key, &self.site_keys, &mut fields, false)?;
+            let loaded = self.steps.iter().any(|step| {
+                matches!(step.op, Op::Env { .. } | Op::Path { .. })
+                    && Self::site_of(&step.op)
+                        .and_then(|site| self.site_keys.get(site as usize)?.as_deref())
+                        == Some(key)
+            });
+            Some(Arc::new(SourceItems {
+                fields,
+                escapes,
+                loaded,
+            }))
+        };
+        let sites = self.items.0.get_or_init(|| {
+            let sites = self.site_keys.iter();
+            sites.map(|site| collect(site.as_deref()?)).collect()
+        });
+        match self
+            .site_keys
+            .iter()
+            .position(|s| s.as_deref() == Some(key))
+        {
+            Some(site) => sites[site].clone(),
+            None => collect(key),
+        }
+    }
+
+    pub fn itemized(&self, key: &str) -> bool {
+        self.source_items(key)
+            .is_some_and(|items| !items.escapes && !items.loaded && !items.fields.is_empty())
+    }
+
+    pub fn source_paths(&self, key: &str) -> Option<Vec<Arc<str>>> {
+        let mut paths = Vec::new();
+        self.collect_fields(key, &self.site_keys, &mut paths, true)?;
+        Some(paths)
+    }
+
+    fn item_paths(body: &Program, element: Reg, deep: bool, paths: &mut Vec<Arc<str>>) -> bool {
+        let mut chain: Vec<(Reg, Arc<str>)> = Vec::new();
+        let mut add = |path: &Arc<str>| {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        };
+        for inner in &body.steps {
+            match &inner.op {
+                Op::Field { src, key, dst, .. } if *src == element => {
+                    chain.retain(|(reg, _)| reg != dst);
+                    match deep {
+                        true => chain.push((*dst, key.clone())),
+                        false => add(key),
+                    }
+                }
+                Op::Field { src, key, dst, .. } if chain.iter().any(|(reg, _)| reg == src) => {
+                    let path = chain
+                        .iter()
+                        .find(|(reg, _)| reg == src)
+                        .map(|(_, path)| Arc::from(format!("{path}.{key}")))
+                        .unwrap_or_else(|| key.clone());
+                    chain.retain(|(reg, _)| reg != dst);
+                    chain.push((*dst, path));
+                }
+                op if op.reads(element) => return false,
+                op => {
+                    chain
+                        .iter()
+                        .filter(|(reg, _)| op.reads(*reg))
+                        .for_each(|(_, path)| add(path));
+                    if let Some(dst) = op.dst() {
+                        chain.retain(|(reg, _)| *reg != dst);
+                    }
+                }
+            }
+        }
+        chain
+            .iter()
+            .filter(|(reg, _)| *reg == body.out || body.outputs.contains(reg))
+            .for_each(|(_, path)| add(path));
+        true
     }
 
     fn collect_fields(
@@ -885,34 +1116,33 @@ impl Program {
         key: &str,
         keys: &[Option<String>],
         fields: &mut Vec<Arc<str>>,
-    ) -> bool {
+        deep: bool,
+    ) -> Option<bool> {
         let related = |other: &str| {
             other == key || DotPath::indexed(other, key) || DotPath::indexed(key, other)
         };
         let site_key = |site: u32| keys.get(site as usize).and_then(|k| k.as_deref());
         let mut lists: Vec<Reg> = Vec::new();
+        let mut loaded: Vec<Reg> = Vec::new();
         for step in &self.steps {
             let op = &step.op;
             let source = Self::site_of(op).and_then(site_key);
+            let raw = match op {
+                Op::Env { .. } | Op::Path { .. } => source == Some(key),
+                Op::Coalesce { a, .. } => loaded.contains(a),
+                _ => false,
+            };
             let derived = match op {
+                _ if raw => true,
                 Op::Closure(c)
                     if source == Some(key) || (c.source.is_none() && lists.contains(&c.list)) =>
                 {
                     let element = c.body.element;
                     let clean = c.imports.iter().all(|(from, _)| !lists.contains(from))
                         && element != Some(c.body.out)
-                        && c.body.steps.iter().all(|inner| match (&inner.op, element) {
-                            (Op::Field { src, key, .. }, Some(el)) if *src == el => {
-                                if !fields.contains(key) {
-                                    fields.push(key.clone());
-                                }
-                                true
-                            }
-                            (op, Some(el)) => !op.reads(el),
-                            (_, None) => true,
-                        });
+                        && element.is_none_or(|el| Self::item_paths(&c.body, el, deep, fields));
                     if !clean {
-                        return false;
+                        return None;
                     }
                     matches!(c.kind, ClosureFunction::Filter)
                 }
@@ -924,28 +1154,52 @@ impl Program {
                     }
                     false
                 }
-                _ if source.is_some_and(related) => return false,
+                Op::LoadCall(call)
+                    if source == Some(key)
+                        && matches!(
+                            call.kind,
+                            FunctionKind::Internal(crate::functions::InternalFunction::Len)
+                        ) =>
+                {
+                    false
+                }
+                Op::LoadEq { id, .. }
+                    if source == Some(key)
+                        && matches!(self.consts.get(*id as usize), Some(Const::Null)) =>
+                {
+                    false
+                }
+                _ if source.is_some_and(related) => return None,
                 Op::Len { .. } => false,
                 Op::Call {
                     kind: FunctionKind::Internal(crate::functions::InternalFunction::Len),
                     ..
                 } => false,
-                op if lists.iter().any(|r| op.reads(*r)) => return false,
+                op if lists.iter().any(|r| op.reads(*r)) => return None,
                 _ => false,
             };
             if let Op::Closure(c) = op {
                 if !c.body.collect_nested(key, keys) {
-                    return false;
+                    return None;
                 }
             }
             if let Some(dst) = op.dst() {
                 lists.retain(|r| *r != dst);
+                loaded.retain(|r| *r != dst);
                 if derived {
                     lists.push(dst);
                 }
+                if raw {
+                    loaded.push(dst);
+                }
             }
         }
-        true
+        let held = |reg: &Reg| loaded.contains(reg);
+        if held(&self.out) || self.outputs.iter().any(held) {
+            return None;
+        }
+        let escaped = |reg: &Reg| lists.contains(reg);
+        Some(escaped(&self.out) || self.outputs.iter().any(escaped))
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]

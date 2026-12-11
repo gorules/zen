@@ -1,4 +1,5 @@
 use crate::compiled::content::Content;
+use crate::compiled::graph::plan::refusal::Hosted;
 use crate::compiled::graph::schedule::Replay;
 use crate::compiled::graph::{CompiledGraph, Invalid};
 use crate::compiled::host::graph::graph::DecisionGraph;
@@ -7,11 +8,12 @@ use crate::compiled::table::{Table, TableIr};
 use crate::decision_graph::schema_dict;
 use crate::model::DecisionNodeKind;
 use std::sync::{Arc, OnceLock};
-use zen_expression::lane::{LaneProgram, Programs, SourceInfo};
+use zen_expression::lane::{LaneProgram, Programs, Reads, SourceInfo};
 use zen_expression::ExpressionKind;
 use zen_types::decision::{
-    DecisionNode, DecisionTableContent, ExpressionNodeContent, SwitchStatementHitPolicy,
-    TransformAttributes, TransformExecutionMode,
+    CustomNodeContent, DecisionNode, DecisionNodeContent, DecisionTableContent,
+    ExpressionNodeContent, FunctionNodeContent, SwitchStatementHitPolicy, TransformAttributes,
+    TransformExecutionMode,
 };
 use zen_types::path::DotPath;
 
@@ -22,15 +24,10 @@ pub(super) enum Body {
         entries: Box<[(Arc<str>, Arc<str>)]>,
         fragments: Box<[Arc<str>]>,
         overlapping: bool,
-        walked: bool,
+        opaque: bool,
         keys: Arc<[Arc<str>]>,
     },
     Table(Box<Table>),
-}
-
-pub(super) enum Hit {
-    Uniform(bool),
-    Rows(Vec<u64>),
 }
 
 pub(super) struct Transform {
@@ -52,7 +49,24 @@ pub(super) enum Kind {
         body: Body,
         transform: Box<Transform>,
     },
-    Host(Option<Arc<str>>),
+    Host(External),
+    Fail(Arc<str>),
+}
+
+pub(super) enum External {
+    Function(FunctionNodeContent),
+    Decision(DecisionNodeContent),
+    Custom(CustomNodeContent),
+}
+
+impl External {
+    pub(super) fn hosted(&self) -> Hosted {
+        match self {
+            External::Function(_) => Hosted::Function,
+            External::Decision(_) => Hosted::Decision,
+            External::Custom(_) => Hosted::Custom,
+        }
+    }
 }
 
 pub(super) enum Condition {
@@ -61,59 +75,32 @@ pub(super) enum Condition {
     Program(Box<LaneProgram>),
 }
 
+pub(super) struct Slot {
+    pub(super) node: Arc<DecisionNode>,
+    step: OnceLock<Step>,
+}
+
+impl Slot {
+    pub(super) fn step(&self) -> &Step {
+        self.step.get_or_init(|| CompiledGraph::step(&self.node))
+    }
+}
+
 pub(super) struct Step {
     pub(super) node: Arc<DecisionNode>,
     pub(super) kind: Kind,
     pub(super) nodes: bool,
-    pub(super) statics: Option<Vec<StaticRead>>,
     pub(super) root: bool,
     pub(super) schema: bool,
     pub(super) sites: Vec<Option<Arc<str>>>,
     pub(super) dynamic: bool,
-    eager: bool,
     programs: OnceLock<Arc<Programs>>,
-}
-
-pub(super) struct StaticRead {
-    pub(super) key: Arc<str>,
-    pub(super) name: Arc<str>,
-    pub(super) path: Arc<str>,
+    pub(super) item_keys: OnceLock<Option<Arc<[Arc<str>]>>>,
+    pub(super) derived: OnceLock<bool>,
+    pub(super) results: OnceLock<Option<Arc<crate::compiled::trace::batch::ResultKeys>>>,
 }
 
 impl Step {
-    pub(super) fn draws(&self) -> bool {
-        match &self.kind {
-            Kind::Node { body, transform } => {
-                super::CompiledGraph::draws(body)
-                    || transform
-                        .input_field
-                        .as_ref()
-                        .is_some_and(|(program, _)| program.program().draws)
-            }
-            Kind::Switch { conditions, .. } => conditions.iter().any(|(_, condition)| {
-                matches!(condition, Condition::Program(program) if program.program().draws)
-            }),
-            _ => false,
-        }
-    }
-
-    pub(super) fn column_path(&self, rows: usize) -> bool {
-        match &self.kind {
-            Kind::Node { body, transform } => {
-                (transform.input_field.is_none() || transform.base.is_some())
-                    && !transform.looped
-                    && rows > 1
-                    && !(transform.output_path.is_some()
-                        && matches!(body, Body::Expression { keys, .. } if keys.is_empty()))
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn shared_programs(&self) -> Option<&Arc<Programs>> {
-        self.eager.then(|| self.programs())
-    }
-
     pub(super) fn programs(&self) -> &Arc<Programs> {
         self.programs.get_or_init(|| {
             let mut sources: Vec<(&str, ExpressionKind)> = Vec::new();
@@ -166,6 +153,15 @@ impl Step {
                             .map(|f| (f.as_ref(), ExpressionKind::Standard)),
                     );
                 }
+                DecisionNodeKind::DecisionNode { content } => {
+                    sources.extend(
+                        content
+                            .transform_attributes
+                            .input_field
+                            .iter()
+                            .map(|f| (f.as_ref(), ExpressionKind::Standard)),
+                    );
+                }
                 DecisionNodeKind::SwitchNode { content } => {
                     sources.extend(
                         content
@@ -198,21 +194,24 @@ impl Step {
 }
 
 impl CompiledGraph {
-    pub(super) fn compile(content: &Content, eager: bool) -> Result<Self, Invalid> {
+    pub(super) fn compile(content: &Content) -> Result<Self, Invalid> {
         crate::compiled::switches::SWITCHES.compiled();
         let graph = DecisionGraph::build_graph(content).map_err(Invalid::Build)?;
         DecisionGraph::validate_graph(&graph).map_err(Invalid::Validation)?;
 
         let mut dictionaries = false;
-        let mut steps: Vec<Option<Step>> = Vec::new();
+        let mut steps: Vec<Option<Slot>> = Vec::new();
         for nid in graph.node_indices() {
             let node = graph[nid].clone();
-            let step = Self::step(&node, &mut dictionaries, eager);
+            dictionaries |= Self::dictionary(&node);
             let index = nid.index();
             if steps.len() <= index {
                 steps.resize_with(index + 1, || None);
             }
-            steps[index] = Some(step);
+            steps[index] = Some(Slot {
+                node,
+                step: OnceLock::new(),
+            });
         }
 
         let root = Arc::new(Replay::new(&graph).segment(&[]));
@@ -223,7 +222,7 @@ impl CompiledGraph {
             dictionaries,
             plan: OnceLock::new(),
             template: OnceLock::new(),
-            census: crate::compiled::census::Census::id(),
+            seen: Default::default(),
         })
     }
 
@@ -275,16 +274,8 @@ impl CompiledGraph {
                 !rest.starts_with("nodes") && !rest.starts_with('.') && !rest.starts_with('{')
             })
         });
-        let overlapping = entries
-            .iter()
-            .any(|(key, _)| key.split('.').any(str::is_empty))
-            || entries.iter().enumerate().any(|(i, (a, _))| {
-                entries
-                    .iter()
-                    .skip(i + 1)
-                    .any(|(b, _)| DotPath::overlaps(a, b))
-            });
-        let dollar = overlapping && entries.iter().any(|(_, source)| source.contains('$'));
+        let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_ref()).collect();
+        let overlapping = Self::overlapping(&keys);
         let mut expanded: Vec<(Arc<str>, Arc<str>, Arc<str>)> = Vec::with_capacity(entries.len());
         for (key, source) in entries.iter() {
             let read = format!("$.{}", key.split('.').next().unwrap_or_default());
@@ -307,7 +298,8 @@ impl CompiledGraph {
             .collect();
         let program =
             LaneProgram::compile_many_located(&refs, true, &labels).map_err(|e| e.to_string())?;
-        let walked = dollar || (overlapping && Self::writes_through_alias(&entries, &program));
+        let keys: Vec<&str> = expanded.iter().map(|(key, _, _)| key.as_ref()).collect();
+        let overlapping = Self::overlapping(&keys);
         let empty: Box<[bool]> = expanded
             .iter()
             .map(|(_, _, fragment)| fragment.trim() == "{}")
@@ -331,36 +323,32 @@ impl CompiledGraph {
                 fragments,
                 empty,
                 overlapping,
-                walked,
+                opaque,
             },
         })
     }
 
-    fn writes_through_alias(entries: &[(Arc<str>, Arc<str>)], program: &LaneProgram) -> bool {
-        let p = program.program();
-        let regs: &[_] = match p.outputs.is_empty() {
-            true => std::slice::from_ref(&p.out),
-            false => &p.outputs,
-        };
-        entries.iter().enumerate().any(|(i, (key, source))| {
-            let under = entries
-                .iter()
-                .take(i)
-                .any(|(earlier, _)| DotPath::under(key, earlier));
-            let typed = regs
-                .get(i)
-                .and_then(|reg| p.kinds.get(*reg as usize))
-                .is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        zen_expression::lane::Kind::Num
-                            | zen_expression::lane::Kind::Bool
-                            | zen_expression::lane::Kind::Str
-                            | zen_expression::lane::Kind::Date
-                    )
-                });
-            under && !typed && !SourceInfo::scalar(source)
+    pub(super) fn overlapping(keys: &[&str]) -> bool {
+        keys.iter().enumerate().any(|(at, a)| {
+            a.split('.').any(str::is_empty)
+                || keys[at + 1..].iter().any(|b| DotPath::overlaps(a, b))
         })
+    }
+
+    fn reads(sources: &[Arc<str>], unary: bool) -> Reads {
+        let mut seen: ahash::HashSet<&str> = ahash::HashSet::default();
+        let mut reads = Reads::default();
+        for source in sources {
+            if reads.root {
+                break;
+            }
+            if seen.insert(source) {
+                let found = SourceInfo::reads(source, unary);
+                reads.root |= found.root;
+                reads.nodes |= found.nodes;
+            }
+        }
+        reads
     }
 
     fn table_kind(
@@ -384,15 +372,11 @@ impl CompiledGraph {
             }
         }
         sources.extend(content.inputs.iter().filter_map(|i| i.field.clone()));
-        if sources
-            .iter()
-            .chain(cells.iter())
-            .any(|s| SourceInfo::draws(s))
-        {
-            return Err("table draws".into());
-        }
-        let table = Table::compile(TableIr::graph(content))?;
-        let (transform, extra) = Self::transform(node, &content.transform_attributes)?;
+        let (transform, extra) = match Self::transform(node, &content.transform_attributes) {
+            Ok(transform) => transform,
+            Err(why) => return Ok(Kind::Fail(Arc::from(why))),
+        };
+        let table = Table::compile(TableIr::graph(content).at(node))?;
         sources.extend(extra);
         Ok(Kind::Node {
             body: Body::Table(Box::new(table)),
@@ -400,24 +384,21 @@ impl CompiledGraph {
         })
     }
 
-    fn step(node: &Arc<DecisionNode>, dictionaries: &mut bool, eager: bool) -> Step {
+    fn dictionary(node: &DecisionNode) -> bool {
+        let schema = match &node.kind {
+            DecisionNodeKind::InputNode { content } => content.schema.as_deref(),
+            DecisionNodeKind::OutputNode { content } => content.schema.as_deref(),
+            _ => None,
+        };
+        schema.is_some_and(schema_dict::schema_references_dictionary)
+    }
+
+    fn step(node: &Arc<DecisionNode>) -> Step {
         let mut sources: Vec<Arc<str>> = Vec::new();
         let mut cells: Vec<Arc<str>> = Vec::new();
         let kind = match &node.kind {
-            DecisionNodeKind::InputNode { content } => {
-                *dictionaries |= content
-                    .schema
-                    .as_deref()
-                    .is_some_and(schema_dict::schema_references_dictionary);
-                Kind::Input
-            }
-            DecisionNodeKind::OutputNode { content } => {
-                *dictionaries |= content
-                    .schema
-                    .as_deref()
-                    .is_some_and(schema_dict::schema_references_dictionary);
-                Kind::Output
-            }
+            DecisionNodeKind::InputNode { .. } => Kind::Input,
+            DecisionNodeKind::OutputNode { .. } => Kind::Output,
             DecisionNodeKind::SwitchNode { content } => {
                 let conditions = content
                     .statements
@@ -442,23 +423,23 @@ impl CompiledGraph {
                     conditions,
                 }
             }
-            DecisionNodeKind::ExpressionNode { .. }
-            | DecisionNodeKind::DecisionTableNode { .. }
-                if !eager =>
-            {
-                Kind::Host(None)
-            }
             DecisionNodeKind::ExpressionNode { content } => {
                 Self::expression_kind(&node.id, content, &mut sources)
-                    .unwrap_or_else(|why| Kind::Host(Some(Arc::from(why))))
+                    .unwrap_or_else(|why| Kind::Fail(Arc::from(why)))
             }
             DecisionNodeKind::DecisionTableNode { content } => {
                 Self::table_kind(&node.id, content, &mut sources, &mut cells)
-                    .unwrap_or_else(|why| Kind::Host(Some(Arc::from(why))))
+                    .unwrap_or_else(|why| Kind::Fail(Arc::from(why)))
             }
-            DecisionNodeKind::FunctionNode { .. }
-            | DecisionNodeKind::DecisionNode { .. }
-            | DecisionNodeKind::CustomNode { .. } => Kind::Host(None),
+            DecisionNodeKind::FunctionNode { content } => {
+                Kind::Host(External::Function(content.clone()))
+            }
+            DecisionNodeKind::DecisionNode { content } => {
+                Kind::Host(External::Decision(content.clone()))
+            }
+            DecisionNodeKind::CustomNode { content } => {
+                Kind::Host(External::Custom(content.clone()))
+            }
         };
         let mut kind = kind;
         if let Kind::Node { body, transform } = &mut kind {
@@ -492,7 +473,7 @@ impl CompiledGraph {
                 }
                 programs.extend(transform.input_field.iter().map(|(p, _)| p));
             }
-            Kind::Input | Kind::Output | Kind::Host(_) => {}
+            Kind::Input | Kind::Output | Kind::Host(_) | Kind::Fail(_) => {}
         }
         let base = match &kind {
             Kind::Node { transform, .. } => transform.base.clone(),
@@ -528,22 +509,23 @@ impl CompiledGraph {
             DecisionNodeKind::OutputNode { content } => content.schema.is_some(),
             _ => false,
         };
+        let reads = match Self::reads(&sources, false) {
+            reads if reads.root => reads,
+            reads => {
+                let cells = Self::reads(&cells, true);
+                Reads {
+                    root: cells.root,
+                    nodes: reads.nodes || cells.nodes,
+                }
+            }
+        };
         Step {
             node: node.clone(),
-            eager,
             programs: OnceLock::new(),
-            statics: match &kind {
-                Kind::Host(_) => None,
-                Kind::Node {
-                    body: Body::Table(_),
-                    ..
-                } => None,
-                _ if sources.iter().any(|s| SourceInfo::reads_root(s)) => None,
-                _ => Self::statics(&sites),
-            },
-            nodes: matches!(kind, Kind::Host(_))
-                || sources.iter().any(|s| SourceInfo::reads_nodes(s))
-                || cells.iter().any(|s| SourceInfo::reads_nodes_unary(s)),
+            item_keys: OnceLock::new(),
+            derived: OnceLock::new(),
+            results: OnceLock::new(),
+            nodes: matches!(kind, Kind::Host(_)) || reads.nodes,
             root: match &kind {
                 Kind::Node {
                     body: Body::Expression { program, .. },
@@ -559,10 +541,7 @@ impl CompiledGraph {
                             .as_ref()
                             .is_some_and(|(_, source)| SourceInfo::reads_root(source))
                 }
-                _ => {
-                    sources.iter().any(|s| SourceInfo::reads_root(s))
-                        || cells.iter().any(|s| SourceInfo::reads_root_unary(s))
-                }
+                _ => reads.root,
             },
             schema,
             sites,
@@ -597,29 +576,5 @@ impl CompiledGraph {
             Some(_) => None,
             None => Some(Arc::from(format!("{base}.{key}"))),
         }
-    }
-
-    fn statics(sites: &[Option<Arc<str>>]) -> Option<Vec<StaticRead>> {
-        if sites.iter().any(Option::is_none) {
-            return None;
-        }
-        let mut out: Vec<StaticRead> = Vec::new();
-        for key in sites.iter().flatten() {
-            if key.as_ref() == "$nodes" {
-                return None;
-            }
-            let Some(rest) = key.strip_prefix("$nodes.") else {
-                continue;
-            };
-            let (name, path) = rest.split_once('.').unwrap_or((rest, ""));
-            if !out.iter().any(|read| read.key == *key) {
-                out.push(StaticRead {
-                    key: key.clone(),
-                    name: Arc::from(name),
-                    path: Arc::from(path),
-                });
-            }
-        }
-        Some(out)
     }
 }

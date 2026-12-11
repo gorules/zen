@@ -294,7 +294,7 @@ impl Check {
     }
 
     fn dated(dated: bool, text: &str) -> bool {
-        !dated || zen_expression::DateValue::is_text(text)
+        !dated || zen_expression::DateValue::valid(text)
     }
 
     fn counted(min: Option<usize>, max: Option<usize>, count: usize) -> bool {
@@ -710,7 +710,8 @@ impl ObjectSchema {
             | Values::Utf8 { .. }
             | Values::Text { .. }
             | Values::LargeUtf8 { .. }
-            | Values::Strs(_) => true,
+            | Values::Strs(_)
+            | Values::Date(_) => true,
             Values::Dict { .. } => column.text(row).is_some() || column.number(row).is_some(),
             Values::List { offsets, child } => {
                 let child = child.column();

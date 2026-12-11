@@ -1223,8 +1223,8 @@ export const handler = async (input) => ({ ...input, b: ++n });"""},
     ],
   },
   cases: [
-    {input: {v: 1}, output: {wrote: true, read: 1}, note: "question: nodes of one evaluation share a JS global object, so one node can pass data to another outside the graph edges", engines: {modes: ["batch", "columnar"], intended: false, why: "batched rows run each stateful function node in its own runtime, so globals do not travel between nodes of a row; walker shares one runtime per evaluation"}},
-    {input: {v: "x"}, output: {wrote: true, read: "x"}, note: "question: nodes of one evaluation share a JS global object, so one node can pass data to another outside the graph edges", engines: {modes: ["batch", "columnar"], intended: false, why: "batched rows run each stateful function node in its own runtime, so globals do not travel between nodes of a row; walker shares one runtime per evaluation"}},
+    {input: {v: 1}, output: {wrote: true, read: "none"}, note: "bug: nodes of one evaluation share a JS global object, so one node can pass data to another outside the graph edges", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "V2 runs each stateful function node in its own runtime for every row, so globals do not travel between nodes; the walker shares one runtime per evaluation"}},
+    {input: {v: "x"}, output: {wrote: true, read: "none"}, note: "bug: nodes of one evaluation share a JS global object, so one node can pass data to another outside the graph edges", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "V2 runs each stateful function node in its own runtime for every row, so globals do not travel between nodes; the walker shares one runtime per evaluation"}},
     [{}, {wrote: true, read: "none"}, "question: nodes of one evaluation share a JS global object, so one node can pass data to another outside the graph edges"],
   ],
 }
@@ -1241,9 +1241,9 @@ export const handler = async (input) => ({ ...input, b: ++n });"""},
     edges: ["input -> route", "route:0 -> writer -> reader", "route:1 -> skip -> reader", "reader -> output"],
   },
   cases: [
-    {input: {write: true}, output: {branch: "writer", seen: "written"}, engines: {modes: ["batch", "columnar"], intended: false, why: "batched rows run each stateful function node in its own runtime, so globals do not travel between nodes of a row; walker shares one runtime per evaluation"}},
+    {input: {write: true}, output: {branch: "writer", seen: "none"}, note: "bug: a global written by one function node is visible to a later node of the same evaluation", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "V2 runs each stateful function node in its own runtime for every row, so globals do not travel between nodes; the walker shares one runtime per evaluation"}},
     [{write: false}, {branch: "skip", seen: "none"}],
-    {input: {write: true}, output: {branch: "writer", seen: "written"}, engines: {modes: ["batch", "columnar"], intended: false, why: "batched rows run each stateful function node in its own runtime, so globals do not travel between nodes of a row; walker shares one runtime per evaluation"}},
+    {input: {write: true}, output: {branch: "writer", seen: "none"}, note: "bug: a global written by one function node is visible to a later node of the same evaluation", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "V2 runs each stateful function node in its own runtime for every row, so globals do not travel between nodes; the walker shares one runtime per evaluation"}},
     [{}, {branch: "skip", seen: "none"}],
   ],
 }
@@ -1258,7 +1258,7 @@ export const handler = async (input) => ({ seq: ++n, v: input.v });"""}]},
     nodes: [{decision: "each", key: "item", inputField: "items", outputPath: "out", executionMode: "loop"}],
   },
   cases: [
-    [{items: [{v: "a"}, {v: "b"}, {v: "c"}]}, {out: [{seq: 1, v: "a"}, {seq: 1, v: "b"}, {seq: 2, v: "c"}]}, "question: a node called several times in one evaluation gets a fresh module on its first two calls (node:id, then node:id.hash) and reuses the second instance afterwards, so module state is fresh, fresh, then shared"],
+    {input: {items: [{v: "a"}, {v: "b"}, {v: "c"}]}, output: {out: [{seq: 1, v: "a"}, {seq: 1, v: "b"}, {seq: 1, v: "c"}]}, note: "bug: a node called several times in one evaluation gets a fresh module on its first two calls (node:id, then node:id.hash) and reuses the second instance afterwards, so module state is fresh, fresh, then shared", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "V2 runs every item of a looped sub-decision isolated, so a stateful function starts fresh for each item; the walker shares and reuses runtimes within one evaluation"}},
     [{items: [{v: "x"}]}, {out: [{seq: 1, v: "x"}]}],
     [{items: []}, {out: []}],
   ],
@@ -1293,9 +1293,9 @@ export const handler = async (input) => ({ v: input.v * FACTOR });"""}]},
     nodes: [{decision: "each", key: "item", inputField: "items", outputPath: "out", executionMode: "loop"}],
   },
   cases: [
-    [{items: [{}, {}, {}]}, {out: [{before: 0}, {before: 1}, {before: 2}]}, "question: loop items of one evaluation share the JS global object"],
+    {input: {items: [{}, {}, {}]}, output: {out: [{before: 0}, {before: 0}, {before: 0}]}, note: "bug: loop items of one evaluation share the JS global object", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "V2 runs every item of a looped sub-decision isolated, so a stateful function starts fresh for each item; the walker shares and reuses runtimes within one evaluation"}},
     [{items: [{}]}, {out: [{before: 0}]}],
-    [{items: [{}, {}]}, {out: [{before: 0}, {before: 1}]}, "question: loop items of one evaluation share the JS global object"],
+    {input: {items: [{}, {}]}, output: {out: [{before: 0}, {before: 0}]}, note: "bug: loop items of one evaluation share the JS global object", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "V2 runs every item of a looped sub-decision isolated, so a stateful function starts fresh for each item; the walker shares and reuses runtimes within one evaluation"}},
   ],
 }
 

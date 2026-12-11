@@ -563,30 +563,6 @@ fn columnar_json(output: &zen_engine::ColumnarOutput, _mode: Mode) -> usize {
         .sum()
 }
 
-#[cfg(feature = "base")]
-fn reevaluations() -> Vec<(&'static str, usize)> {
-    Vec::new()
-}
-
-#[cfg(not(feature = "base"))]
-fn reevaluations() -> Vec<(&'static str, usize)> {
-    zen_engine::trace::testing::reevaluations()
-}
-
-fn report_reevaluated(label: &str, before: &[(&'static str, usize)], runs: usize) {
-    let after = reevaluations();
-    let moved: Vec<String> = after
-        .iter()
-        .filter_map(|(k, v)| {
-            let was = before.iter().find(|(b, _)| b == k).map_or(0, |(_, n)| *n);
-            (*v > was).then(|| format!("{k}: {} rows", (v - was) / runs.max(1)))
-        })
-        .collect();
-    if !moved.is_empty() {
-        eprintln!("{label}: re-evaluated {}", moved.join(", "));
-    }
-}
-
 async fn batches(scenarios: &[Scenario], filter: Option<&str>, rows: usize) {
     println!("| scenario | rows | path | mode | batch | rows/s | + JSON per row | peak memory | JSON bytes per row |");
     println!("|---|---:|---|---|---:|---:|---:|---:|---:|");
@@ -613,13 +589,7 @@ async fn batches(scenarios: &[Scenario], filter: Option<&str>, rows: usize) {
             if !wanted(mode) || paths == "columnar" {
                 continue;
             }
-            let before = reevaluations();
             let r = batch(s, mode, rows, reps).await;
-            report_reevaluated(
-                &format!("{} batch {}", s.name, mode.name()),
-                &before,
-                reps + 1,
-            );
             println!(
                 "| {} | {rows} | batch | {} | {} | {:.0} | {} | {} | {} |",
                 s.name,
@@ -639,15 +609,9 @@ async fn batches(scenarios: &[Scenario], filter: Option<&str>, rows: usize) {
             if !wanted(mode) || paths == "batch" {
                 continue;
             }
-            let before = reevaluations();
             let Some(r) = columnar(s, mode, rows, reps).await else {
                 continue;
             };
-            report_reevaluated(
-                &format!("{} columnar {}", s.name, mode.name()),
-                &before,
-                reps + 1,
-            );
             println!(
                 "| {} | {rows} | columnar | {} | {} | {:.0} | {} | {} | {} |",
                 s.name,

@@ -1,4 +1,3 @@
-use crate::lane::ShortKey;
 mod closure;
 mod context;
 mod date;
@@ -12,6 +11,7 @@ mod text;
 use crate::context::EvaluationContext;
 use crate::functions::{FunctionKind, InternalFunction};
 use crate::lane::builtins::{Arg, Builtins, Out};
+use crate::lane::date::{Date, DynamicVariableExt};
 use crate::lane::interval::{Interval, IntervalData};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -172,6 +172,13 @@ impl Executor {
             (Kind::Num, _) => Some(false),
             (Kind::Bool, Variable::Bool(x)) => Some(f.bits[reg as usize].get(lane) == *x),
             (Kind::Bool, _) => Some(false),
+            (Kind::Date, Variable::Dynamic(d)) => {
+                Some(d.as_date() == Some(f.dates[f.at(reg, lane)]))
+            }
+            (Kind::Date, value @ Variable::String(_)) => {
+                Some(f.dates[f.at(reg, lane)].matches(value, context))
+            }
+            (Kind::Date, _) => Some(false),
             _ => None,
         };
         match (f.generic(a, lane), f.generic(b, lane)) {
@@ -191,46 +198,64 @@ impl Executor {
                 (Kind::Bool, Kind::Bool) => {
                     Some(f.bits[a as usize].get(lane) == f.bits[b as usize].get(lane))
                 }
+                (Kind::Date, Kind::Date) => Some(f.dates[f.at(a, lane)] == f.dates[f.at(b, lane)]),
                 _ => None,
             },
         }
     }
 
-    fn eq_text<M: LaneSet>(f: &Frame<M>, reg: Reg, k: &[u8], lanes: M) -> M {
-        let base = reg as usize * f.width;
-        let arena = f.arena.as_bytes();
-        let n = k.len();
-        let key = (n <= 8).then(|| (ShortKey::of(k), ShortKey::mask(n)));
-        let mut memo = [((u32::MAX, u32::MAX), false); 4];
-        let mut word = f.none();
-        for lane in Lanes::of(lanes) {
-            let span = f.spans[base + lane];
-            let slot = (span.0 as usize ^ (span.1 as usize).rotate_left(2)) & 3;
-            let hit = match memo[slot].0 == span {
-                true => memo[slot].1,
-                false => {
-                    let (a, b) = (span.0 as usize, span.1 as usize);
-                    let hit = match (
-                        arena.get(a..b),
-                        key,
-                        arena
-                            .get(a..a + 8)
-                            .and_then(|x| <[u8; 8]>::try_from(x).ok()),
-                    ) {
-                        (None, _, _) => f.text_at(reg, lane).as_bytes() == k,
-                        (Some(x), _, _) if x.len() != n => false,
-                        (Some(_), Some((key, keep)), Some(bytes)) => {
-                            u64::from_le_bytes(bytes) & keep == key
-                        }
-                        (Some(x), _, _) => x == k,
-                    };
-                    memo[slot] = (span, hit);
-                    hit
-                }
+    fn date_in<M: LaneSet>(
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        active: M,
+        f: &mut Frame<M>,
+        context: &EvaluationContext,
+    ) -> M {
+        let mut done = f.none();
+        for lane in Lanes::of(active) {
+            if !f.generic(b, lane) {
+                continue;
+            }
+            let Some(date) = Self::date_at(f, a, lane) else {
+                continue;
             };
-            word.put(lane, hit);
+            let hit = match &f.regs[f.at(b, lane)] {
+                Variable::Dynamic(d) => match d.as_any().downcast_ref::<Interval>() {
+                    Some(interval) => interval.includes(IntervalData::Date(date)).ok(),
+                    None => None,
+                },
+                Variable::Array(items) => {
+                    Some(items.borrow().iter().any(|b| date.matches(b, context)))
+                }
+                _ => None,
+            };
+            if let Some(hit) = hit {
+                f.write_bool(dst, lane, hit);
+                done.set(lane);
+            }
         }
-        word
+        done
+    }
+
+    pub(super) fn any_text<'k, M: LaneSet>(
+        f: &mut Frame<M>,
+        reg: Reg,
+        keys: impl Iterator<Item = &'k [u8]>,
+        lanes: M,
+    ) -> M {
+        let mut found = std::mem::take(&mut f.found);
+        let base = reg as usize * f.width;
+        let spans = &f.spans[base..base + f.width];
+        let arena = f.arena.as_bytes();
+        found.read(arena, spans.iter().map(|(a, b)| (*a as usize, *b as usize)));
+        let hits = keys.fold(f.none(), |hits, key| {
+            hits | found.hits::<M>(key, |lane| {
+                arena.get(spans[lane].0 as usize..spans[lane].1 as usize)
+            })
+        });
+        f.found = found;
+        hits & lanes
     }
 
     pub fn blocks(
@@ -316,8 +341,7 @@ impl Executor {
             frame.parents.extend_from_slice(parents);
             for (from, to) in imports {
                 for (lane, p) in parents.iter().enumerate() {
-                    let value = parent.value(*from, *p as usize);
-                    frame.set(*to, lane, value);
+                    frame.import(*to, lane, parent, *from, *p as usize);
                 }
             }
         }
@@ -395,6 +419,16 @@ impl Executor {
             }
             Op::Stage { index } => f.stage = *index,
             Op::Num { dst, op, a, b } => Self::num(*op, *dst, *a, *b, active, f),
+            Op::Quotient {
+                dst,
+                a,
+                b,
+                places,
+                rest,
+            } => {
+                let done = Self::quotient(*dst, *a, *b, *places, active, f);
+                f.masks[*rest as usize] = active & !done;
+            }
             Op::Cmp { dst, op, a, b } => Self::cmp(*op, *dst, *a, *b, active, f, ctx.context),
             Op::Env { site, dst, .. } | Op::Path { site, dst, .. }
                 if ctx.column(*site).is_some() =>
@@ -407,9 +441,11 @@ impl Executor {
                 dst,
                 src,
                 key,
+                site,
                 nested,
-                ..
-            } if f.views.contains(src) => Self::view_field(dst, src, key, *nested, active, f, ctx),
+            } if f.views.contains(src) => {
+                Self::view_field(dst, src, key, (*site, *nested), active, f, ctx)
+            }
             Op::Field {
                 dst,
                 src,
@@ -431,6 +467,49 @@ impl Executor {
             Op::Switch(switch) => Self::switch(switch, active, f, ctx),
             _ => Self::cold(op, active, f, rest, ctx),
         }
+    }
+
+    fn date_compare<M: LaneSet>(
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: crate::compiler::Compare,
+        active: M,
+        f: &mut Frame<M>,
+    ) -> M {
+        let (mut word, mut fast) = (f.none(), f.none());
+        let typed = match (f.kind(a), f.kind(b)) {
+            (Kind::Date, Kind::Date) => active & !f.boxed[a as usize] & !f.boxed[b as usize],
+            _ => f.none(),
+        };
+        let (base_a, base_b) = (f.at(a, 0), f.at(b, 0));
+        for lane in Lanes::of(typed) {
+            word.put(
+                lane,
+                Ops::ordered(&f.dates[base_a + lane], &f.dates[base_b + lane], c),
+            );
+        }
+        fast |= typed;
+        for lane in Lanes::of(active & !typed) {
+            let (Some(x), Some(y)) = (Self::date_at(f, a, lane), Self::date_at(f, b, lane)) else {
+                continue;
+            };
+            word.put(lane, Ops::ordered(&x, &y, c));
+            fast.set(lane);
+        }
+        match f.kind(dst) {
+            Kind::Bool => {
+                let d = dst as usize;
+                f.bits[d] = (f.bits[d] & !fast) | (word & fast);
+                f.boxed[d] &= !fast;
+            }
+            _ => {
+                for lane in Lanes::of(fast) {
+                    f.set(dst, lane, Variable::Bool(word.get(lane)));
+                }
+            }
+        }
+        fast
     }
 
     #[inline(never)]
@@ -502,7 +581,7 @@ impl Executor {
                         _ => None,
                     });
                     if let Some(found) = found {
-                        f.write(dst, lane, Ok(Out::Bool(found)));
+                        f.write_bool(dst, lane, found);
                         done.set(lane);
                     }
                 }
@@ -515,7 +594,7 @@ impl Executor {
                         _ => None,
                     });
                     if let Some(len) = len {
-                        f.write(dst, lane, Ok(Out::Num(Decimal::from(len))));
+                        f.write_num(dst, lane, Decimal::from(len));
                         done.set(lane);
                     }
                 }
@@ -632,13 +711,13 @@ impl Executor {
                 f.boxed[d] &= !fast;
                 for lane in Lanes::of(active & f.boxed[r]) {
                     let v = Ops::not(f.take(*a, lane));
-                    f.put(*dst, lane, v);
+                    f.settle(*dst, lane, v);
                 }
             }
             Op::Not { dst, a } => {
                 for lane in Lanes::of(active) {
                     let r = Ops::not(f.take(*a, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::NullBranch { a, null, other } => {
@@ -720,7 +799,7 @@ impl Executor {
                 }
                 if let (Kind::Str, Const::String(k)) = (f.kind(*a), value) {
                     let fast = active & !f.boxed[*a as usize];
-                    word = Self::eq_text(f, *a, k.as_bytes(), fast);
+                    word = Self::any_text(f, *a, std::iter::once(k.as_bytes()), fast);
                     slow = active & f.boxed[*a as usize];
                 }
                 if let (Kind::Num, Const::Number(k)) = (f.kind(*a), value) {
@@ -832,7 +911,7 @@ impl Executor {
                     let x = f.take(*a, lane);
                     let r = Ops::membership(x, &f.consts[*id as usize], ctx.context)
                         .map(Variable::Bool);
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::RootEnv { dst } => {
@@ -844,7 +923,7 @@ impl Executor {
             Op::Fetch { dst, a, b } => {
                 for lane in Lanes::of(active) {
                     let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Negate { dst, a } => Self::negate(*dst, *a, active, f),
@@ -854,11 +933,15 @@ impl Executor {
                 a,
                 b,
             } => {
-                for lane in Lanes::of(active) {
+                let fast = match Self::dated(f, *a) && Self::dated(f, *b) {
+                    true => Self::date_compare(*dst, *a, *b, *c, active, f),
+                    false => f.none(),
+                };
+                for lane in Lanes::of(active & !fast) {
                     let (x, y) = (f.take(*a, lane), f.take(*b, lane));
                     match Ops::compared(&x, &y, *c, ctx.context) {
                         Some(hit) => f.set(*dst, lane, Variable::Bool(hit)),
-                        None => f.fault(lane, Fault::Unsupported("Compare")),
+                        None => f.fault(lane, Ops::compare_fault(&x, &y)),
                     }
                 }
             }
@@ -889,30 +972,18 @@ impl Executor {
                 }
                 for lane in Lanes::of(active & !done) {
                     let (x, y) = (f.take(*a, lane), f.take(*b, lane));
-                    f.put(
-                        *dst,
-                        lane,
-                        Ok(Variable::Bool(Ops::equal(&x, &y, ctx.context))),
-                    );
+                    f.write_bool(*dst, lane, Ops::equal(&x, &y, ctx.context));
                 }
             }
             Op::Binary { dst, op, a, b } => {
-                let unsupported = match op {
-                    Binary::Subtract => Some("Subtract"),
-                    Binary::Multiply => Some("Multiply"),
-                    Binary::Divide => Some("Divide"),
-                    Binary::Modulo => Some("Modulo"),
-                    _ => None,
-                };
-                for lane in Lanes::of(active) {
-                    let (x, y) = (f.take(*a, lane), f.take(*b, lane));
-                    if let (false, Some(opcode)) = (
-                        matches!((&x, &y), (Variable::Number(_), Variable::Number(_))),
-                        unsupported,
-                    ) {
-                        f.fault(lane, Fault::Unsupported(opcode));
-                        continue;
+                let done = match op {
+                    Binary::In if Self::dated(f, *a) => {
+                        Self::date_in(*dst, *a, *b, active, f, ctx.context)
                     }
+                    _ => f.none(),
+                };
+                for lane in Lanes::of(active & !done) {
+                    let (x, y) = (f.take(*a, lane), f.take(*b, lane));
                     let r = match op {
                         Binary::Add => Ops::add(x, y),
                         Binary::Subtract => Ops::subtract(x, y),
@@ -926,7 +997,7 @@ impl Executor {
                             Ops::compare(&x, &y, *c, ctx.context).map(Variable::Bool)
                         }
                     };
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Interval {
@@ -936,22 +1007,52 @@ impl Executor {
                 left,
                 right,
             } => {
-                for lane in Lanes::of(active) {
+                let mut fast = f.none();
+                if Self::dated(f, *a) && Self::dated(f, *b) {
+                    let mut last: Option<(Date, Date, Variable)> = None;
+                    for lane in Lanes::of(active) {
+                        let (Some(x), Some(y)) =
+                            (Self::date_at(f, *a, lane), Self::date_at(f, *b, lane))
+                        else {
+                            continue;
+                        };
+                        let value = match &last {
+                            Some((lo, hi, value))
+                                if Self::same_date(lo, &x) && Self::same_date(hi, &y) =>
+                            {
+                                value.clone()
+                            }
+                            _ => {
+                                let value = Variable::Dynamic(std::rc::Rc::new(Interval {
+                                    left_bracket: *left,
+                                    right_bracket: *right,
+                                    left: IntervalData::Date(x),
+                                    right: IntervalData::Date(y),
+                                }));
+                                last = Some((x, y, value.clone()));
+                                value
+                            }
+                        };
+                        f.set(*dst, lane, value);
+                        fast.set(lane);
+                    }
+                }
+                for lane in Lanes::of(active & !fast) {
                     let r = Ops::interval(&f.value(*a, lane), &f.value(*b, lane), *left, *right);
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Slice { dst, a, to, from } => {
                 for lane in Lanes::of(active) {
                     let r = Ops::slice(f.take(*a, lane), f.take(*to, lane), f.take(*from, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Len { dst, a } => {
                 for lane in Lanes::of(active) {
                     let row_ctx = ctx.here();
                     let r = f.with(*a, lane, |v| Ops::len(v, &row_ctx));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Array { dst, items } => {
@@ -1018,7 +1119,7 @@ impl Executor {
                 f.boxed[*dst as usize] &= !typed;
                 for lane in Lanes::of(active & !typed) {
                     let r = Ops::add(f.take(*a, lane), f.take(*b, lane));
-                    f.put(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Call {
@@ -1060,14 +1161,14 @@ impl Executor {
                                 Builtins::call(builtin, &kind, &[Arg::Null], &ctx.here())
                             })
                             .clone();
-                        f.write(*dst, lane, r);
+                        f.settle(*dst, lane, r);
                         continue;
                     }
                     let r = {
                         let value = f.arg_view(a, lane);
                         Builtins::call(builtin, &kind, &[value], &ctx.here())
                     };
-                    f.write(*dst, lane, r);
+                    f.settle(*dst, lane, r);
                 }
             }
             Op::Call {
@@ -1098,7 +1199,7 @@ impl Executor {
                             &ctx.at(f.rows[lane]).with_site(*draw),
                         )
                     };
-                    f.write_call(*dst, lane, result);
+                    f.settle(*dst, lane, result);
                 }
             }
             Op::Call {
@@ -1134,6 +1235,14 @@ impl Executor {
                             .collect();
                         Builtins::call_hinted(builtin, kind, &values, &mut hint, &ctx.here())
                     };
+                    if let (Kind::Date, Ok(Out::Date(date))) = (f.kind(*dst), &result) {
+                        let base = f.at(*dst, 0);
+                        for lane in Lanes::of(rest) {
+                            f.dates[base + lane] = *date;
+                        }
+                        f.boxed[*dst as usize] &= !rest;
+                        return;
+                    }
                     for lane in Lanes::of(rest) {
                         let copy = match &result {
                             Ok(Out::Var(value @ (Variable::Array(_) | Variable::Object(_)))) => {
@@ -1141,7 +1250,7 @@ impl Executor {
                             }
                             other => other.clone(),
                         };
-                        f.write_call(*dst, lane, copy);
+                        f.settle(*dst, lane, copy);
                     }
                     return;
                 }
@@ -1157,13 +1266,13 @@ impl Executor {
                             .collect();
                         Builtins::call_hinted(builtin, kind, &values, &mut hint, &ctx.here())
                     };
-                    f.write_call(*dst, lane, result);
+                    f.settle(*dst, lane, result);
                 }
             }
             Op::Method { dst, kind, args } => {
                 let builtin = Builtins::method(kind);
                 f.box_lists(args, active);
-                let done = Self::date_method(*dst, kind, args, active, f);
+                let done = Self::date_method(*dst, kind, args, active, f, ctx.context);
                 for lane in Lanes::of(active & !done) {
                     let result = {
                         let values: smallvec::SmallVec<[Arg; 4]> = args
@@ -1175,7 +1284,7 @@ impl Executor {
                             .collect();
                         Builtins::call_method(builtin, kind, &values, &ctx.here())
                     };
-                    f.write(*dst, lane, result);
+                    f.settle(*dst, lane, result);
                 }
             }
             Op::AssignBegin { dst } => {
@@ -1238,7 +1347,7 @@ impl Executor {
                             created
                         }
                     };
-                    let _ = dollar.dot_insert(key, v);
+                    let _ = dollar.dot_insert_owned(key, v);
                     if let Some(env) = ctx.envs.get_mut(row) {
                         env.set_local(Variable::dollar_key(), dollar);
                     }

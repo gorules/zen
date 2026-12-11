@@ -1,8 +1,7 @@
 use crate::compiled::diagnostics::Paths;
 use crate::compiled::output::OutputColumn;
-use crate::compiled::shred::Shredder;
 use crate::compiled::ColumnarOutput;
-use crate::workspace::{EvaluationError, EvaluationResult};
+use crate::workspace::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,20 +21,4 @@ pub(super) fn output<'a>(
         paths,
         traces: None,
     }
-}
-
-pub(super) fn from_results<'a>(
-    rows: usize,
-    results: Vec<Result<EvaluationResult, EvaluationError>>,
-) -> ColumnarOutput<'a> {
-    let (columns, errors) = Shredder::results(results, |result: &EvaluationResult| &result.output);
-    output(
-        rows,
-        columns,
-        errors,
-        Paths {
-            hosted: rows,
-            ..Paths::default()
-        },
-    )
 }

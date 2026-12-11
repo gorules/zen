@@ -63,7 +63,7 @@ impl DeclaredDates {
     ) -> Option<Variable> {
         if schema.is_some_and(Self::declared) {
             return match value {
-                Variable::String(text) => DateValue::from_text_in(text, tz),
+                Variable::String(text) => DateValue::read_in(text, tz),
                 _ => None,
             };
         }

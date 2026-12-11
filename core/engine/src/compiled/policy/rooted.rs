@@ -1,5 +1,5 @@
 use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
-use crate::compiled::policy::{BlockPlan, Native, PolicyPlan, Refused};
+use crate::compiled::policy::{BlockPlan, Native, PolicyPlan};
 use crate::compiled::table::{Table, TableIr};
 use crate::policy::blocks::{Block, BlockKind, DecisionTableIr, ExpressionIr};
 use std::sync::Arc;
@@ -53,33 +53,6 @@ impl Alias<'_> {
             }
         }
         Some(renamed)
-    }
-
-    fn keys(&self, kind: &BlockKind) -> Option<BlockKind> {
-        Some(match kind {
-            BlockKind::Expression(ir) => BlockKind::Expression(Arc::new(ExpressionIr {
-                id: ir.id.clone(),
-                key: self.key(&ir.key)?,
-                value: ir.value.clone(),
-            })),
-            BlockKind::Assertion(ir) => {
-                let mut renamed = ir.as_ref().clone();
-                renamed.output = self.key(&ir.output)?;
-                BlockKind::Assertion(Arc::new(renamed))
-            }
-            BlockKind::Match(ir) => {
-                let mut renamed = ir.as_ref().clone();
-                renamed.key = self.key(&ir.key)?;
-                BlockKind::Match(Arc::new(renamed))
-            }
-            BlockKind::DecisionTable(ir) => {
-                let mut renamed = ir.as_ref().clone();
-                for output in renamed.outputs.iter_mut() {
-                    output.field = self.key(&output.field)?;
-                }
-                BlockKind::DecisionTable(Arc::new(renamed))
-            }
-        })
     }
 
     fn kind(&self, kind: &BlockKind) -> Option<BlockKind> {
@@ -143,14 +116,12 @@ impl Rooted {
     fn native(rule: &Arc<Block>) -> BlockPlan {
         BlockPlan {
             native: Native::compile(rule),
-            iterated: false,
             table: match &rule.kind {
-                BlockKind::DecisionTable(ir) if !ir.draws() => {
-                    Table::compile(TableIr::policy(ir)).ok()
+                BlockKind::DecisionTable(ir) => {
+                    Table::compile(TableIr::policy(ir).at(&rule.id)).ok()
                 }
                 _ => None,
             },
-            member: None,
             iteration: None,
         }
     }
@@ -166,28 +137,14 @@ impl Rooted {
             let plan = Self::native(&rule);
             (rule, plan)
         });
-        if let Some((rule, plan)) = renamed {
-            let plain = Self::programs(&plan).is_none_or(|programs| {
+        let (rule, plan) = renamed?;
+        Self::programs(&plan)
+            .is_none_or(|programs| {
                 programs
                     .iter()
                     .all(|program| Self::plain(program, path, owner.as_deref()))
-            });
-            if plain {
-                return Some((rule, plan));
-            }
-        }
-        let rule = Arc::new(Block {
-            id: rule.id.clone(),
-            kind: alias.keys(&rule.kind)?,
-        });
-        let plan = BlockPlan {
-            native: Err(Refused::Iterated),
-            iterated: false,
-            table: None,
-            member: None,
-            iteration: None,
-        };
-        Some((rule, plan))
+            })
+            .then_some((rule, plan))
     }
 
     pub(super) fn compile(
@@ -204,6 +161,7 @@ impl Rooted {
                     .any(|field| related(&field.path, path) || related(&field.target, path))
         };
         let mut gates: Vec<Arc<str>> = Vec::new();
+        let mut unplain: Vec<Arc<str>> = Vec::new();
         let mut rooted: Vec<Option<Rooted>> = rules
             .iter()
             .zip(plans)
@@ -212,7 +170,10 @@ impl Rooted {
                     .iteration
                     .as_ref()
                     .filter(|(_, path, _)| single(path))?;
-                let (rule, plan) = Self::block(rule, iteration)?;
+                let Some((rule, plan)) = Self::block(rule, iteration) else {
+                    unplain.push(iteration.1.clone());
+                    return None;
+                };
                 let gate = match gates.iter().position(|gate| *gate == iteration.1) {
                     Some(gate) => gate,
                     None => {
@@ -247,7 +208,7 @@ impl Rooted {
         let clashing: Vec<bool> = gates
             .iter()
             .enumerate()
-            .map(|(gate, path)| foreign(gate, path))
+            .map(|(gate, path)| foreign(gate, path) || unplain.contains(path))
             .collect();
         for slot in rooted.iter_mut() {
             if slot.as_ref().is_some_and(|r| clashing[r.gate]) {

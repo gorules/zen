@@ -56,7 +56,7 @@ pub fn js_number_index(k: &str) -> Option<usize> {
     None
 }
 
-fn canonical_index(k: &str) -> Option<usize> {
+pub fn canonical_index(k: &str) -> Option<usize> {
     let b = k.as_bytes();
     if b.is_empty() || !b.iter().all(|c| c.is_ascii_digit()) || (b[0] == b'0' && b.len() > 1) {
         return None;
@@ -331,7 +331,7 @@ pub fn edit_cost(e: &Edit) -> usize {
     n
 }
 
-fn same_prim(a: &Val, b: &Val) -> bool {
+pub fn same_prim(a: &Val, b: &Val) -> bool {
     match (a, b) {
         (Val::Arr(x), Val::Arr(y)) => Rc::ptr_eq(x, y),
         (Val::Obj(x), Val::Obj(y)) => Rc::ptr_eq(x, y),
@@ -784,6 +784,16 @@ fn f64_of(d: &Decimal) -> f64 {
     d.to_string().parse().unwrap_or(f64::NAN)
 }
 
+fn fixed(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Num(_), Val::Num(_)) | (Val::Arr(_), Val::Arr(_)) | (Val::Obj(_), Val::Obj(_)) => {
+            false
+        }
+        (Val::Arr(_) | Val::Obj(_), _) | (_, Val::Arr(_) | Val::Obj(_)) => true,
+        _ => !same_prim(a, b),
+    }
+}
+
 fn inc_of(a: &Val, b: &Val) -> Option<Step> {
     match (a, b) {
         (Val::Num(x), Val::Num(y)) => {
@@ -806,7 +816,7 @@ fn inc_of(a: &Val, b: &Val) -> Option<Step> {
             Some(Step::Num(d, fd))
         }
         (Val::Arr(x), Val::Arr(y)) => {
-            if x.len() != y.len() {
+            if x.len() != y.len() || x.iter().zip(y.iter()).any(|(p, q)| fixed(p, q)) {
                 return None;
             }
             let mut d = Vec::new();
@@ -823,7 +833,10 @@ fn inc_of(a: &Val, b: &Val) -> Option<Step> {
             })
         }
         (Val::Obj(x), Val::Obj(y)) => {
-            if x.len() != y.len() || !x.keys().zip(y.keys()).all(|(p, q)| p == q) {
+            if x.len() != y.len()
+                || !x.keys().zip(y.keys()).all(|(p, q)| p == q)
+                || x.values().zip(y.values()).any(|(p, q)| fixed(p, q))
+            {
                 return None;
             }
             let mut d = Vec::new();
@@ -1104,8 +1117,8 @@ pub(crate) enum Packing<T, D> {
 }
 
 pub(crate) type PackedInts = Packing<i64, i64>;
-pub(crate) type PackedNums = Packing<Decimal, Decimal>;
 
+#[cfg(test)]
 struct Scalars<T, Value, Same, Stepper, Follows, Len, StepLen, KeyOf, Dense, Offset> {
     count: usize,
     value: Value,
@@ -1120,6 +1133,7 @@ struct Scalars<T, Value, Same, Stepper, Follows, Len, StepLen, KeyOf, Dense, Off
     offset: Offset,
 }
 
+#[cfg(test)]
 impl<T, D, K, Value, Same, Stepper, Follows, Len, StepLen, KeyOf, Dense, Offset>
     Scalars<T, Value, Same, Stepper, Follows, Len, StepLen, KeyOf, Dense, Offset>
 where
@@ -1359,152 +1373,6 @@ fn pack_ints_general(ints: &[i64]) -> Option<PackedInts> {
             (span <= 4 * ints.len().max(1024)).then_some((low, span))
         },
         offset: |i: usize, low: i64| (ints[i] - low) as usize,
-    }
-    .pack()
-}
-
-struct Scaled {
-    ints: Vec<i64>,
-    scales: Vec<u32>,
-    scale: u32,
-}
-
-fn scaled_ints(count: usize, num: &impl Fn(usize) -> Decimal) -> Option<Scaled> {
-    let scales: Vec<u32> = (0..count).map(|i| num(i).scale()).collect();
-    let scale = *scales.iter().max()?;
-    if scale > 18 {
-        return None;
-    }
-    let mut ints = Vec::with_capacity(count);
-    for (i, s) in scales.iter().enumerate() {
-        let d = num(i);
-        let m = d.mantissa();
-        if m == 0 && d.is_sign_negative() {
-            return None;
-        }
-        let wide = i64::try_from(m).ok()?.checked_mul(10i64.pow(scale - s))?;
-        if wide.unsigned_abs() >= 1 << 53 {
-            return None;
-        }
-        ints.push(wide);
-    }
-    Some(Scaled {
-        ints,
-        scales,
-        scale,
-    })
-}
-
-fn pack_scaled(scaled: &Scaled, floats: &[f64], lens: &[usize]) -> Option<PackedNums> {
-    let Scaled {
-        ints,
-        scales,
-        scale,
-    } = scaled;
-    let dec = |m: i64| Decimal::new(m, *scale);
-    let packed = Scalars {
-        count: ints.len(),
-        value: |i: usize| ints[i],
-        marker: std::marker::PhantomData,
-        same: |i: usize, j: usize| ints[i] == ints[j] && scales[i] == scales[j],
-        step: |i: usize| {
-            let (fx, fy) = (floats[i], floats[i + 1]);
-            if ints[i] == ints[i + 1] || fx == fy {
-                return None;
-            }
-            let fd = fy - fx;
-            if !fd.is_finite() || fx + fd != fy {
-                return None;
-            }
-            let d = ints[i + 1].checked_sub(ints[i])?;
-            (f64_of(&dec(d)) == fd).then_some(d)
-        },
-        follows: |i: usize, d: &i64, m: usize| {
-            let t = m - i;
-            let fd = f64_of(&dec(*d));
-            floats[i] + (t as f64) * fd == floats[m]
-                && (t as i64)
-                    .checked_mul(*d)
-                    .and_then(|x| x.checked_add(ints[i]))
-                    == Some(ints[m])
-        },
-        len: |i: usize| lens[i],
-        step_len: |d: &i64| js_num_len(&dec(*d)),
-        key: |i: usize| (ints[i], scales[i]),
-        dense: || None,
-        offset: |_: usize, _: i64| 0,
-    }
-    .pack()?;
-    Some(match packed {
-        Packing::Runs(runs) => Packing::Runs(
-            runs.into_iter()
-                .map(|(v, n, d)| (dec(v), n, d.map(dec)))
-                .collect(),
-        ),
-        Packing::Pick(values, at) => Packing::Pick(values.into_iter().map(dec).collect(), at),
-    })
-}
-
-pub(crate) fn pack_decimals(count: usize, num: impl Fn(usize) -> Decimal) -> Option<PackedNums> {
-    if count < PACK_MIN {
-        return None;
-    }
-    if let Some(scaled) = scaled_ints(count, &num) {
-        let floats: Vec<f64> = (0..count).map(|i| f64_of(&num(i))).collect();
-        let lens: Vec<usize> = (0..count).map(|i| js_num_len(&num(i))).collect();
-        return pack_scaled(&scaled, &floats, &lens);
-    }
-    pack_decimals_general(count, num)
-}
-
-fn pack_decimals_general(count: usize, num: impl Fn(usize) -> Decimal) -> Option<PackedNums> {
-    let floats: Vec<f64> = (0..count).map(|i| f64_of(&num(i))).collect();
-    let lens: Vec<usize> = (0..count).map(|i| js_num_len(&num(i))).collect();
-    let walk = std::cell::Cell::new((usize::MAX, 0usize, 0f64, Decimal::ZERO));
-    let same = |a: &Decimal, b: &Decimal| a.mantissa() == b.mantissa() && a.scale() == b.scale();
-    Scalars {
-        count,
-        value: &num,
-        marker: std::marker::PhantomData,
-        same: |i: usize, j: usize| same(&num(i), &num(j)),
-        step: |i: usize| {
-            let (x, y): (Decimal, Decimal) = (num(i), num(i + 1));
-            let (fx, fy) = (floats[i], floats[i + 1]);
-            if x == y || fx == fy {
-                return None;
-            }
-            let fd = fy - fx;
-            if !fd.is_finite() || fx + fd != fy {
-                return None;
-            }
-            let d = y.checked_sub(x)?;
-            (f64_of(&d) == fd).then_some(d)
-        },
-        follows: |i: usize, d: &Decimal, m: usize| {
-            let t = m - i;
-            let (start, at, fd, last) = walk.get();
-            let (fd, last) = match start == i && at + 1 == m {
-                true => (fd, last.checked_add(*d)),
-                false => (
-                    f64_of(d),
-                    d.checked_mul(Decimal::from(t))
-                        .and_then(|step: Decimal| num(i).checked_add(step)),
-                ),
-            };
-            let Some(v) = last else {
-                return false;
-            };
-            walk.set((i, m, fd, v));
-            floats[i] + (t as f64) * fd == floats[m] && v == num(m)
-        },
-        len: |i: usize| lens[i],
-        step_len: |d: &Decimal| js_num_len(d),
-        key: |i: usize| {
-            let v = num(i);
-            (v.mantissa(), v.scale())
-        },
-        dense: || None,
-        offset: |_: usize, _: i64| 0,
     }
     .pack()
 }
@@ -2601,7 +2469,6 @@ fn parse_perf(s: &str) -> Option<(&str, f64)> {
     None
 }
 
-#[cfg(test)]
 fn ns_text(n: u64, out: &mut [u8; 40]) -> usize {
     let (unit, suffix): (u64, &[u8]) = match n {
         0..1_000 => (1, b"ns"),
@@ -2671,6 +2538,12 @@ pub fn duration_perf(d: std::time::Duration) -> Result<u64, String> {
         return Err(format!("{d:.1?}"));
     }
     Ok(whole * unit + digit * (unit / 10))
+}
+
+pub fn perf_text<T>(n: u64, make: impl FnOnce(&str) -> T) -> T {
+    let mut buf = [0u8; 40];
+    let len = ns_text(n, &mut buf);
+    make(std::str::from_utf8(&buf[..len]).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -3095,69 +2968,6 @@ mod tests {
                 format!("{:.1?}", std::time::Duration::from_nanos(n)),
                 "{n}"
             );
-        }
-    }
-}
-
-#[cfg(test)]
-mod packing_tests {
-    use super::*;
-
-    fn num(d: &Decimal) -> String {
-        let mut out = String::new();
-        crate::compiled::trace::value::write_num(d, &mut out);
-        out
-    }
-
-    fn text(p: Option<PackedNums>) -> String {
-        match p {
-            None => "none".to_string(),
-            Some(Packing::Runs(runs)) => runs
-                .iter()
-                .map(|(v, n, d)| {
-                    format!("{}x{n}+{}", num(v), d.as_ref().map(num).unwrap_or_default())
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-            Some(Packing::Pick(values, at)) => {
-                format!("{:?}@{at:?}", values.iter().map(num).collect::<Vec<_>>())
-            }
-        }
-    }
-
-    #[test]
-    fn scaled_decimals_pack_like_the_general_path() {
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut next = |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % n
-        };
-        for case in 0..400 {
-            let scale = (case % 4) as u32;
-            let mixed = case % 3 == 0;
-            let len = 4 + next(60) as usize;
-            let style = next(4);
-            let base = next(2000) as i64 - 1000;
-            let step = next(7) as i64 - 3;
-            let values: Vec<Decimal> = (0..len)
-                .map(|i| {
-                    let m = match style {
-                        0 => base + step * i as i64,
-                        1 => base + next(5) as i64,
-                        2 => [base, base * 3, -base][next(3) as usize],
-                        _ => base + step * (i as i64 % 7),
-                    };
-                    match mixed && m % 10 == 0 && i % 2 == 0 {
-                        true => Decimal::new(m / 10, scale.saturating_sub(1)),
-                        false => Decimal::new(m, scale),
-                    }
-                })
-                .collect();
-            let fast = pack_decimals(len, |i| values[i]);
-            let general = pack_decimals_general(len, |i| values[i]);
-            assert_eq!(text(fast), text(general), "{values:?}");
         }
     }
 }

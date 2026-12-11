@@ -2,142 +2,40 @@ use super::context::Context;
 use super::frame::{Fallbacks, Fault};
 use super::frame::{Frame, Scratch};
 use super::Executor;
-use crate::functions::ClosureFunction;
-use crate::lane::builtins::Out;
+use crate::functions::{ClosureFunction, InternalFunction};
 use crate::lane::columns::{Column, Values};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
-use crate::lane::output::Item;
-use crate::lane::program::{ClosureOp, FoldOp, Kind, Op, Reg, Step};
+use crate::lane::output::{Item, Items};
+use crate::lane::program::{ClosureOp, FoldOp, Kind, Op, Reg, Step, Tally};
 use crate::lane::scaled::Scaled;
 use crate::lane::Bits;
 use crate::variable::Variable;
 use crate::vm::VMError;
+use rust_decimal::Decimal;
+use zen_types::variable::ShapeHint;
 
-#[derive(Debug)]
-pub(super) enum Pending {
-    Array(Variable),
-    Child { start: usize, end: usize },
+#[derive(Clone, Copy)]
+enum Feed<'c> {
+    Column(Column<'c>),
+    Items,
 }
 
-impl Pending {
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Pending::Array(Variable::Array(arr)) => arr.borrow().len(),
-            Pending::Array(_) => 0,
-            Pending::Child { start, end } => end - start,
-        }
-    }
+struct Gather<'c, M> {
+    feed: Feed<'c>,
+    picked: bool,
+    owned: bool,
+    lo: usize,
+    total: usize,
+    live: M,
 }
 
-pub(super) type Results<'a> = (
-    &'a mut [Variable],
-    &'a [(u32, VMError)],
-    &'a [u64],
-    &'a [u64],
-);
-
-pub(super) struct Outcomes<'a> {
-    pub(super) values: &'a mut [Variable],
-    pub(super) failures: &'a [(u32, VMError)],
-    pub(super) truths: &'a [u64],
-    pub(super) settled: &'a [u64],
-    pub(super) offset: usize,
-    pub(super) next: usize,
-}
-
-impl<'a> Outcomes<'a> {
-    pub(super) fn new(scratch: Results<'a>, start: usize, end: usize) -> Self {
-        let (results, failures, truths, settled) = scratch;
-        let lo = failures.partition_point(|(i, _)| (*i as usize) < start);
-        let hi = failures.partition_point(|(i, _)| (*i as usize) < end);
-        Self {
-            values: &mut results[start..end],
-            failures: &failures[lo..hi],
-            truths,
-            settled,
-            offset: start,
-            next: 0,
-        }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    pub(super) fn take(&mut self, i: usize) -> Result<Variable, VMError> {
-        match self.failures.get(self.next) {
-            Some((at, e)) if *at as usize == self.offset + i => {
-                self.next += 1;
-                Err(e.clone())
-            }
-            _ => Ok(std::mem::replace(&mut self.values[i], Variable::Null)),
-        }
-    }
-
-    pub(super) fn tally(&self) -> Option<(usize, usize)> {
-        let (start, end) = (self.offset, self.offset + self.values.len());
-        let mut trues = 0usize;
-        let mut at = start;
-        while at < end {
-            let (word, shift) = (at / 64, at % 64);
-            let take = (64 - shift).min(end - at);
-            let mask = match take {
-                64 => u64::MAX,
-                n => ((1u64 << n) - 1) << shift,
-            };
-            if self.settled.get(word).copied().unwrap_or(0) & mask != mask {
-                return None;
-            }
-            trues += (self.truths.get(word).copied().unwrap_or(0) & mask).count_ones() as usize;
-            at += take;
-        }
-        Some((trues, end - start))
-    }
-
-    pub(super) fn decide(&self, kind: ClosureFunction) -> Option<Option<bool>> {
-        let (trues, len) = self.tally()?;
-        Some(match kind {
-            ClosureFunction::Some => (trues > 0).then_some(true),
-            ClosureFunction::All => (trues < len).then_some(false),
-            _ => (trues > 0).then_some(false),
-        })
-    }
-
-    pub(super) fn peek(&mut self, i: usize) -> Result<Option<bool>, VMError> {
-        let at = self.offset + i;
-        if Bits::get(self.settled, at) {
-            return Ok(Some(Bits::get(self.truths, at)));
-        }
-        match self.failures.get(self.next) {
-            Some((at, e)) if *at as usize == self.offset + i => {
-                self.next += 1;
-                Err(e.clone())
-            }
-            _ => Ok(match self.values[i] {
-                Variable::Bool(b) => Some(b),
-                _ => None,
-            }),
-        }
-    }
-
-    pub(super) fn truth(&mut self, i: usize) -> Result<bool, VMError> {
-        match self.peek(i)? {
-            Some(b) => Ok(b),
-            None => Ops::truthy(&self.take(i)?, "JumpIfFalse"),
-        }
-    }
-
-    pub(super) fn verdict(
-        &mut self,
-        kind: ClosureFunction,
-        i: usize,
-    ) -> Result<Option<bool>, VMError> {
-        match (self.peek(i)?, kind) {
-            (Some(b), ClosureFunction::Some) => Ok(b.then_some(true)),
-            (Some(b), ClosureFunction::All) => Ok((!b).then_some(false)),
-            (Some(b), _) => Ok(b.then_some(false)),
-            (None, _) => Executor::verdict(kind, self.take(i)),
+impl<M> Gather<'_, M> {
+    #[inline]
+    fn index(&self, picks: &[u32], i: usize) -> usize {
+        match self.picked {
+            true => picks.get(i).copied().unwrap_or_default() as usize,
+            false => self.lo + i,
         }
     }
 }
@@ -159,296 +57,891 @@ impl Executor {
         count
     }
 
-    pub(super) fn sweep<M: LaneSet>(
+    #[inline(never)]
+    pub(super) fn closure<'c, M: LaneSet>(
         c: &ClosureOp,
         active: M,
         f: &mut Frame<M>,
         rest: &mut [Frame<M>],
-        ctx: &mut Context,
-    ) -> bool {
-        if c.sequential
-            || c.body.draws
-            || matches!(c.kind, ClosureFunction::FlatMap)
-            || active.is_empty()
-        {
-            return false;
-        }
-        let source = match Self::selection(c, f, ctx) {
-            Some(child) => Some((child, None)),
-            None => Self::list_children(c, ctx).map(|(child, column)| (child, Some(column))),
-        };
-        let Some((child, column)) = source else {
-            return false;
-        };
-        let child = &child;
-        let mut picks: Vec<u32> = Vec::new();
+        ctx: &mut Context<'c>,
+    ) {
+        let mut scratch = std::mem::take(&mut f.scratch);
         let mut ranges = std::mem::take(&mut f.ranges);
         ranges.clear();
         ranges.resize(f.width, (0, 0));
-        let (mut lo, mut hi) = (None, 0usize);
-        for lane in Lanes::of(active) {
-            let range = match &column {
-                Some(column) => column.range(ctx.base + f.rows[lane] as usize),
-                None => match f.generic(c.list, lane) {
-                    true => None,
-                    false => {
-                        let (x, y) = f.lists[f.at(c.list, lane)];
-                        let a = picks.len();
-                        f.items.rows(x as usize, y as usize).map(|rows| {
-                            picks.extend(rows.iter().map(|r| *r as u32));
-                            (a, picks.len())
-                        })
-                    }
-                },
-            };
-            let Some((a, b)) = range else {
-                f.ranges = ranges;
-                return false;
-            };
-            match lo {
-                None => lo = Some(a),
-                Some(_) if a != hi => return false,
-                Some(_) => {}
+        let mut g = Self::gather(c, active, f, ctx, &mut scratch.picks, &mut ranges);
+        scratch.parents.clear();
+        if !Self::pure(c) {
+            for lane in Lanes::of(g.live) {
+                let (a, b) = ranges[lane];
+                scratch
+                    .parents
+                    .extend(std::iter::repeat_n(lane as u32, b - a));
             }
-            ranges[lane] = (a, b);
-            hi = b;
         }
-        let Some(lo) = lo else {
-            return false;
-        };
-        let total = hi - lo;
-        let selected = column.is_none();
-        let index = |v: usize| match selected {
-            true => picks.get(v).copied().unwrap_or_default() as usize,
-            false => v,
-        };
-        let (element, out) = (c.body.element.unwrap_or_default(), c.body.out as usize);
-        let predicate = !matches!(c.kind, ClosureFunction::Map);
-        if !predicate && f.kinds[c.dst as usize] != Kind::List {
-            return false;
+        let words = g.total.div_ceil(64);
+        for bits in [&mut scratch.truths, &mut scratch.settled] {
+            bits.clear();
+            bits.resize(words, 0);
         }
-        let items = f.items.len();
-        if !predicate && Self::project(c, child, f, lo..lo + total, selected.then_some(&picks)) {
-            let base = c.dst as usize * f.width;
-            for lane in Lanes::of(active) {
-                let (a, b) = (ranges[lane].0 - lo, ranges[lane].1 - lo);
-                f.lists[base + lane] = ((items + a) as u32, (items + b) as u32);
-            }
-            f.boxed[c.dst as usize] &= !active;
-            f.ranges = ranges;
-            return true;
-        }
-        let mut scratch = std::mem::take(&mut f.scratch);
-        let Scratch {
-            truths,
-            results,
-            rows,
-            parents,
-            ..
-        } = &mut scratch;
-        truths.clear();
-        truths.resize(total.div_ceil(64), 0);
-        results.clear();
-        parents.clear();
-        rows.clear();
-        let pure = c.imports.is_empty() && c.body.pure();
-        match pure {
-            true => rows.extend(0..total.min(M::LANES) as u32),
+        scratch.pending.clear();
+        let out = f.items.len();
+        let decisive = matches!(
+            c.kind,
+            ClosureFunction::Some | ClosureFunction::All | ClosureFunction::None
+        );
+        match decisive && (c.body.draws || c.sequential) {
+            true => Self::stepwise(c, &g, &ranges, &mut scratch, f, rest, ctx),
             false => {
-                for lane in Lanes::of(active) {
-                    let (a, b) = ranges[lane];
-                    parents.extend(std::iter::repeat_n(lane as u32, b - a));
-                    rows.extend(std::iter::repeat_n(f.rows[lane], b - a));
+                if !Self::projection(c, &g, &mut scratch, f) {
+                    Self::sweep(c, &g, (0, g.total), &mut scratch, f, rest, ctx);
                 }
-            }
-        }
-        let projected = predicate
-            && Self::project_truths(c, child, truths, lo..lo + total, selected.then_some(&picks));
-        if predicate && !projected {
-            truths.fill(0);
-        }
-        let mut ok = true;
-        let mut start = match projected {
-            true => total,
-            false => 0,
-        };
-        while start < total {
-            let end = (start + M::LANES).min(total);
-            let width = end - start;
-            let Some(frame) = rest.first_mut() else {
-                ok = false;
-                break;
-            };
-            match pure {
-                true => Self::enter(&c.body, frame, &rows[..end - start], None),
-                false => Self::enter(
-                    &c.body,
-                    frame,
-                    &rows[start..end],
-                    Some((f, &parents[start..end], &c.imports)),
-                ),
-            }
-            let viewed =
-                Self::elements(c, frame, child, ctx, width, |lane| index(lo + start + lane));
-            if !viewed && (selected || !Self::fill_dense(frame, element, child, lo + start)) {
-                Self::fill_with(frame, element, child, M::all(width), |_, lane| {
-                    index(lo + start + lane)
-                });
-            }
-            Self::execute(&c.body, rest, ctx);
-            let frame = &mut rest[0];
-            let all = M::all(width);
-            if frame.alive & !frame.boxed[out] & all != all {
-                ok = false;
-                break;
-            }
-            match (predicate, frame.kinds[out]) {
-                (true, Kind::Bool) => Self::put_bits(truths, start, width, frame.bits[out] & all),
-                (true, _) => {
-                    ok = false;
-                    break;
+                if let Some(tally) = &c.tally {
+                    let done = Self::tally(tally, &g, &ranges, &scratch, f);
+                    f.masks[tally.rest as usize] = active & !done;
+                    g.live &= !done;
                 }
-                (false, _) => {
-                    let (kind, base) = (frame.kinds[out], out * frame.width);
-                    let clean = !frame.boxed[out] & !frame.wide[out];
-                    if kind == Kind::Num && clean == M::all(width) {
-                        f.items.extend_nums(
-                            &frame.mant[base..base + width],
-                            &frame.scales[base..base + width],
-                        );
-                        start = end;
-                        continue;
-                    }
-                    for lane in 0..width {
-                        let item = match (kind, clean.get(lane)) {
-                            (Kind::Num, true) => {
-                                Item::Num(frame.mant[base + lane], frame.scales[base + lane])
-                            }
-                            (Kind::Bool, true) => Item::Bool(frame.bits[out].get(lane)),
-                            (Kind::Str, true) => {
-                                let (x, y) = frame.spans[base + lane];
-                                let text =
-                                    frame.arena.get(x as usize..y as usize).unwrap_or_default();
-                                let (origin, end) = f.intern(text);
-                                Item::Text(origin, end)
-                            }
-                            _ => Item::Value(frame.take(out as Reg, lane)),
-                        };
-                        f.items.push(item);
-                    }
-                }
+                Self::settle(c, &g, out, &ranges, &mut scratch, f, ctx);
             }
-            start = end;
-        }
-        if ok && predicate && !matches!(c.kind, ClosureFunction::Filter) {
-            let d = c.dst as usize;
-            let (base, kind) = (d * f.width, f.kinds[d]);
-            let mut word = f.none();
-            for lane in Lanes::of(active) {
-                let (a, b) = (ranges[lane].0 - lo, ranges[lane].1 - lo);
-                let n = Self::ones(truths, a, b);
-                match (c.kind, kind) {
-                    (ClosureFunction::Count, Kind::Num) => {
-                        f.mant[base + lane] = n as i64;
-                        f.scales[base + lane] = 0;
-                    }
-                    (
-                        ClosureFunction::One
-                        | ClosureFunction::Some
-                        | ClosureFunction::All
-                        | ClosureFunction::None,
-                        Kind::Bool,
-                    ) => word.put(lane, c.kind.holds(n, b - a)),
-                    _ => {}
-                }
-            }
-            match kind {
-                Kind::Num => f.wide[d] &= !active,
-                _ => f.bits[d] = (f.bits[d] & !active) | word,
-            }
-            f.boxed[d] &= !active;
-            ok = matches!(kind, Kind::Num | Kind::Bool);
-        } else if ok && !predicate {
-            let base = c.dst as usize * f.width;
-            for lane in Lanes::of(active) {
-                let (a, b) = (ranges[lane].0 - lo, ranges[lane].1 - lo);
-                f.lists[base + lane] = ((items + a) as u32, (items + b) as u32);
-            }
-            f.boxed[c.dst as usize] &= !active;
-        } else if ok
-            && f.kinds[c.dst as usize] == Kind::List
-            && c.select
-            && !selected
-            && matches!(child.values, Values::Struct { .. })
-        {
-            let base = c.dst as usize * f.width;
-            let mut at = f.items.len();
-            f.items.extend_rows(truths, 0, total, lo);
-            for lane in Lanes::of(active) {
-                let (a, b) = (ranges[lane].0 - lo, ranges[lane].1 - lo);
-                let end = at + Self::ones(truths, a, b);
-                f.lists[base + lane] = (at as u32, end as u32);
-                at = end;
-            }
-            ctx.register(f.program, c.dst, *child);
-            f.boxed[c.dst as usize] &= !active;
-        } else if ok && f.kinds[c.dst as usize] == Kind::List {
-            let base = c.dst as usize * f.width;
-            for lane in Lanes::of(active) {
-                let (a, b) = (ranges[lane].0 - lo, ranges[lane].1 - lo);
-                let start = f.items.len() as u32;
-                match (child.values, child.validity.is_some()) {
-                    (Values::Struct { .. }, _) if c.select => {
-                        for i in (a..b).filter(|i| Bits::get(truths, *i)) {
-                            f.items.push(Item::Row(index(lo + i) as u32));
-                        }
-                    }
-                    (Values::I64(v), false) if !selected && lo + b <= v.len() => f
-                        .items
-                        .extend_selected(v.get(lo..).unwrap_or_default(), truths, a, b),
-                    _ => {
-                        for i in (a..b).filter(|i| Bits::get(truths, *i)) {
-                            let item = Self::child_item(child, index(lo + i), f);
-                            f.items.push(item);
-                        }
-                    }
-                }
-                f.lists[base + lane] = (start, f.items.len() as u32);
-            }
-            if c.select && matches!(child.values, Values::Struct { .. }) {
-                ctx.register(f.program, c.dst, *child);
-            }
-            f.boxed[c.dst as usize] &= !active;
-        } else if ok {
-            for lane in Lanes::of(active) {
-                let (a, b) = (ranges[lane].0 - lo, ranges[lane].1 - lo);
-                let value = match c.kind {
-                    ClosureFunction::Filter => Variable::from_array(
-                        (a..b)
-                            .filter(|i| Bits::get(truths, *i))
-                            .map(|i| child.variable(index(lo + i)))
-                            .collect(),
-                    ),
-                    kind => {
-                        let n = Self::ones(truths, a, b);
-                        match kind {
-                            ClosureFunction::Count => Variable::Number(n.into()),
-                            kind => Variable::Bool(kind.holds(n, b - a)),
-                        }
-                    }
-                };
-                f.set(c.dst, lane, value);
-            }
-        }
-        if !ok {
-            f.items.truncate(items);
         }
         f.scratch = scratch;
         f.ranges = ranges;
-        ok
     }
 
-    fn projected<'c>(c: &ClosureOp, child: &Column<'c>, kind: Kind) -> Option<Column<'c>> {
+    fn tally<M: LaneSet>(
+        tally: &Tally,
+        g: &Gather<'_, M>,
+        ranges: &[(usize, usize)],
+        scratch: &Scratch,
+        f: &mut Frame<M>,
+    ) -> M {
+        let mut done = f.none();
+        let Feed::Column(child) = g.feed else {
+            return done;
+        };
+        let clean = scratch.pending.is_empty() && child.validity.is_none();
+        let input = match (clean, f.kind(tally.dst)) {
+            (true, Kind::Num) => FoldInput::of(&child, &tally.field, None, tally.default),
+            _ => None,
+        };
+        let Some(input) = input else {
+            return done;
+        };
+        let base = f.at(tally.dst, 0);
+        f.wide[tally.dst as usize] &= !g.live;
+        f.boxed[tally.dst as usize] &= !g.live;
+        for lane in Lanes::of(g.live) {
+            let (a, b) = ranges[lane];
+            let kept = || {
+                (a..b)
+                    .filter(|i| Bits::get(&scratch.truths, *i))
+                    .map(|i| g.index(&scratch.picks, i))
+            };
+            let mut numbers = kept().map(|i| input.number(i));
+            let total = match tally.function {
+                InternalFunction::Sum => {
+                    numbers.try_fold((0i64, 0u8), |acc, x| FoldInput::accumulate(acc, x?))
+                }
+                function => Self::reduce(function, numbers).and_then(|n| Scaled::parts(&n)),
+            };
+            if let Some((m, s)) = total {
+                f.mant[base + lane] = m;
+                f.scales[base + lane] = s;
+                done.set(lane);
+                continue;
+            }
+            let exact = Self::reduce_exact(tally.function, kept().map(|i| input.decimal(i)));
+            if let Some(n) = exact {
+                f.put_number(tally.dst, lane, n);
+                done.set(lane);
+            }
+        }
+        done
+    }
+
+    fn pure(c: &ClosureOp) -> bool {
+        c.imports.is_empty() && c.body.pure()
+    }
+
+    fn gather<'c, M: LaneSet>(
+        c: &ClosureOp,
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context<'c>,
+        picks: &mut Vec<u32>,
+        ranges: &mut [(usize, usize)],
+    ) -> Gather<'c, M> {
+        picks.clear();
+        if let Some(children) = Self::list_children(c, ctx) {
+            return Self::listed(c, children, active, f, ctx, picks, ranges);
+        }
+        let chosen = Self::selection(c, f, ctx)
+            .and_then(|view| Self::chosen(c, view, active, f, picks, ranges));
+        match chosen {
+            Some(g) => g,
+            None => Self::unpacked(c, active, f, ctx, ranges),
+        }
+    }
+
+    fn listed<'c, M: LaneSet>(
+        c: &ClosureOp,
+        (child, column): (Column<'c>, Column<'c>),
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context<'c>,
+        picks: &mut Vec<u32>,
+        ranges: &mut [(usize, usize)],
+    ) -> Gather<'c, M> {
+        let whole = f.dense && active == M::all(f.width);
+        if let Some((lo, total)) = whole
+            .then(|| Self::spread(&column, ctx.base, ranges))
+            .flatten()
+        {
+            return Gather {
+                feed: Feed::Column(child),
+                picked: false,
+                owned: false,
+                lo,
+                total,
+                live: active,
+            };
+        }
+        let mut live = f.none();
+        let (mut first, mut next, mut contiguous) = (None, 0usize, true);
+        for lane in Lanes::of(active) {
+            let row = ctx.base + f.rows[lane] as usize;
+            if !column.valid(row) {
+                match c.guarded {
+                    true => live.set(lane),
+                    false => f.fail(lane, Ops::unsupported("Begin")),
+                }
+                continue;
+            }
+            let (a, b) = column.range(row).unwrap_or_default();
+            live.set(lane);
+            ranges[lane] = (a, b);
+            if a == b {
+                continue;
+            }
+            match first {
+                None => first = Some(a),
+                Some(_) if a != next => contiguous = false,
+                Some(_) => {}
+            }
+            next = b;
+        }
+        let mut at = 0usize;
+        for lane in Lanes::of(live) {
+            let (a, b) = ranges[lane];
+            if !contiguous {
+                picks.extend((a..b).map(|i| i as u32));
+            }
+            ranges[lane] = (at, at + b - a);
+            at += b - a;
+        }
+        Gather {
+            feed: Feed::Column(child),
+            picked: !contiguous,
+            owned: false,
+            lo: first.filter(|_| contiguous).unwrap_or_default(),
+            total: at,
+            live,
+        }
+    }
+
+    fn spread(
+        column: &Column,
+        base: usize,
+        ranges: &mut [(usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let (Values::List { offsets, .. }, None) = (column.values, column.validity) else {
+            return None;
+        };
+        let window = offsets.get(base..=base + ranges.len())?;
+        let lo = usize::try_from(*window.first()?).ok()?;
+        let (mut at, mut sorted) = (0usize, true);
+        for (range, end) in ranges.iter_mut().zip(&window[1..]) {
+            let end = (*end as usize).wrapping_sub(lo);
+            sorted &= at <= end && end <= i32::MAX as usize;
+            *range = (at, end);
+            at = end;
+        }
+        sorted.then_some((lo, at))
+    }
+
+    fn chosen<'c, M: LaneSet>(
+        c: &ClosureOp,
+        view: Column<'c>,
+        active: M,
+        f: &Frame<M>,
+        picks: &mut Vec<u32>,
+        ranges: &mut [(usize, usize)],
+    ) -> Option<Gather<'c, M>> {
+        for lane in Lanes::of(active) {
+            let (x, y) = f.lists[f.at(c.list, lane)];
+            let rows = match f.generic(c.list, lane) {
+                true => None,
+                false => f.items.rows(x as usize, y as usize),
+            };
+            let Some(rows) = rows else {
+                picks.clear();
+                return None;
+            };
+            let a = picks.len();
+            picks.extend(rows.iter().map(|r| *r as u32));
+            ranges[lane] = (a, picks.len());
+        }
+        Some(Gather {
+            feed: Feed::Column(view),
+            picked: true,
+            owned: false,
+            lo: 0,
+            total: picks.len(),
+            live: active,
+        })
+    }
+
+    fn inplace<'c, M: LaneSet>(
+        c: &ClosureOp,
+        active: M,
+        f: &Frame<M>,
+        ranges: &mut [(usize, usize)],
+    ) -> Option<Gather<'c, M>> {
+        let (mut first, mut next) = (None, 0usize);
+        for lane in Lanes::of(active) {
+            if f.generic(c.list, lane) {
+                return None;
+            }
+            let (x, y) = f.lists[f.at(c.list, lane)];
+            if x == y {
+                continue;
+            }
+            match first {
+                None => first = Some(x as usize),
+                Some(_) if x as usize != next => return None,
+                Some(_) => {}
+            }
+            next = y as usize;
+        }
+        let lo = first.unwrap_or_default();
+        if f.items.has_rows(lo, next) {
+            return None;
+        }
+        let mut at = 0usize;
+        for lane in Lanes::of(active) {
+            let (x, y) = f.lists[f.at(c.list, lane)];
+            ranges[lane] = (at, at + (y - x) as usize);
+            at += (y - x) as usize;
+        }
+        Some(Gather {
+            feed: Feed::Items,
+            picked: false,
+            owned: false,
+            lo,
+            total: at,
+            live: active,
+        })
+    }
+
+    fn unpacked<'c, M: LaneSet>(
+        c: &ClosureOp,
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context<'c>,
+        ranges: &mut [(usize, usize)],
+    ) -> Gather<'c, M> {
+        let typed = c.source.is_none() && f.kind(c.list) == Kind::List;
+        if let Some(g) = typed.then(|| Self::inplace(c, active, f, ranges)).flatten() {
+            return g;
+        }
+        let key = c.source.as_ref().map(|(_, site)| (*site, c.guarded));
+        if let Some(g) = key.and_then(|key| Self::reuse(key, active, f, ranges)) {
+            return g;
+        }
+        let view = typed.then(|| ctx.view(f.program, c.list)).flatten();
+        let lo = f.items.len();
+        let mut live = f.none();
+        for lane in Lanes::of(active) {
+            let a = f.items.len() - lo;
+            let r = match &c.source {
+                Some((load, site)) => match ctx.column(*site) {
+                    Some(Some(column)) => {
+                        let row = ctx.base + f.rows[lane] as usize;
+                        match column.borrowed(row) {
+                            Some(value) => Self::unpack(c, f, value),
+                            None => Self::unpack(c, f, &column.variable(row)),
+                        }
+                    }
+                    Some(None) => Self::unpack(c, f, &Variable::Null),
+                    None => Self::row_value(load, *site, lane, f, ctx)
+                        .and_then(|value| Self::unpack(c, f, &value)),
+                },
+                None if typed && !f.generic(c.list, lane) => {
+                    let (x, y) = f.lists[f.at(c.list, lane)];
+                    for i in x as usize..y as usize {
+                        let item = match (f.items.row(i), view) {
+                            (Some(row), Some(view)) => Item::Value(view.variable(row as usize)),
+                            _ => f.items.get(i),
+                        };
+                        f.items.push(item);
+                    }
+                    Ok(())
+                }
+                None => {
+                    let value = f.value(c.list, lane);
+                    Self::unpack(c, f, &value)
+                }
+            };
+            match r {
+                Ok(()) => {
+                    live.set(lane);
+                    ranges[lane] = (a, f.items.len() - lo);
+                }
+                Err(e) => f.fail(lane, e),
+            }
+        }
+        let total = f.items.len() - lo;
+        if let Some((site, guarded)) = key {
+            let from = f.unpacks.ranges.len();
+            f.unpacks.ranges.extend_from_slice(ranges);
+            f.unpacks.keys.push((site, guarded, lo, total, live, from));
+        }
+        Gather {
+            feed: Feed::Items,
+            picked: false,
+            owned: key.is_none(),
+            lo,
+            total,
+            live,
+        }
+    }
+
+    fn reuse<'c, M: LaneSet>(
+        key: (u32, bool),
+        active: M,
+        f: &Frame<M>,
+        ranges: &mut [(usize, usize)],
+    ) -> Option<Gather<'c, M>> {
+        let &(_, _, lo, total, live, from) = f
+            .unpacks
+            .keys
+            .iter()
+            .find(|(site, guarded, _, _, live, _)| (*site, *guarded) == key && *live == active)?;
+        ranges.copy_from_slice(f.unpacks.ranges.get(from..from + ranges.len())?);
+        Some(Gather {
+            feed: Feed::Items,
+            picked: false,
+            owned: false,
+            lo,
+            total,
+            live,
+        })
+    }
+
+    fn unpack<M: LaneSet>(c: &ClosureOp, f: &mut Frame<M>, list: &Variable) -> Result<(), VMError> {
+        let Variable::Array(values) = list else {
+            return match (list, c.guarded) {
+                (Variable::Null, true) => Ok(()),
+                _ => match Ops::elements(list)? {
+                    list @ Variable::Array(_) => Self::unpack(c, f, &list),
+                    _ => Err(Ops::unsupported("Begin")),
+                },
+            };
+        };
+        for value in values.borrow().iter() {
+            let item = f.item(value.clone());
+            f.items.push(item);
+        }
+        Ok(())
+    }
+
+    fn projection<'c, M: LaneSet>(
+        c: &ClosureOp,
+        g: &Gather<'c, M>,
+        scratch: &mut Scratch,
+        f: &mut Frame<M>,
+    ) -> bool {
+        let child = match g.feed {
+            Feed::Column(child) => child,
+            Feed::Items => return c.kind == ClosureFunction::Map && Self::project_items(c, g, f),
+        };
+        let Scratch {
+            picks,
+            truths,
+            settled,
+            ..
+        } = scratch;
+        let picks = g.picked.then_some(picks.as_slice());
+        let span = match g.picked {
+            true => 0..g.total,
+            false => g.lo..g.lo + g.total,
+        };
+        match c.kind {
+            ClosureFunction::Map => Self::project(c, &child, f, span, picks),
+            ClosureFunction::FlatMap => false,
+            _ => match Self::project_truths(c, &child, truths, span, picks) {
+                true => {
+                    settled.fill(u64::MAX);
+                    true
+                }
+                false => {
+                    truths.fill(0);
+                    false
+                }
+            },
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn sweep<'c, M: LaneSet>(
+        c: &ClosureOp,
+        g: &Gather<'c, M>,
+        span: (usize, usize),
+        scratch: &mut Scratch,
+        f: &mut Frame<M>,
+        rest: &mut [Frame<M>],
+        ctx: &mut Context<'c>,
+    ) {
+        let (from, to) = span;
+        let chunk = match c.sequential {
+            true => 1,
+            false => M::LANES,
+        };
+        let pure = Self::pure(c);
+        let blocks = {
+            let (parents, rows) = (&scratch.parents, &f.rows);
+            Executor::blocks(to - from, chunk, c.body.draws, ctx.context, |j| {
+                ctx.drawn_row(rows[parents[from + j] as usize])
+            })
+        };
+        for (start, width) in blocks {
+            let (start, end) = (from + start, from + start + width);
+            let Some(child) = rest.first_mut() else {
+                return;
+            };
+            let Scratch {
+                rows,
+                parents,
+                picks,
+                ..
+            } = &mut *scratch;
+            rows.clear();
+            match pure {
+                true => {
+                    rows.extend(0..width as u32);
+                    Self::enter(&c.body, child, rows, None);
+                }
+                false => {
+                    let parents = &parents[start..end];
+                    rows.extend(parents.iter().map(|p| f.rows[*p as usize]));
+                    Self::enter(&c.body, child, rows, Some((f, parents, &c.imports)));
+                }
+            }
+            Self::feed(c, g, picks, (start, width), child, f, ctx);
+            Self::execute(&c.body, rest, ctx);
+            Self::collect(c, (start, width), &mut rest[0], f, scratch);
+        }
+    }
+
+    fn feed<'c, M: LaneSet>(
+        c: &ClosureOp,
+        g: &Gather<'c, M>,
+        picks: &[u32],
+        (start, width): (usize, usize),
+        child: &mut Frame<M>,
+        f: &Frame<M>,
+        ctx: &mut Context<'c>,
+    ) {
+        let Some(element) = c.body.element else {
+            return;
+        };
+        match g.feed {
+            Feed::Column(column) => {
+                let index = |lane: usize| g.index(picks, start + lane);
+                let origin = (!g.picked).then_some(g.lo + start);
+                child.origin = origin;
+                let viewed = Self::elements(c, child, &column, ctx, width, index);
+                let dense = |at| Self::fill_dense(child, element, &column, at);
+                if !viewed && !origin.is_some_and(dense) {
+                    Self::fill_with(child, element, &column, M::all(width), |_, lane| {
+                        index(lane)
+                    });
+                }
+            }
+            Feed::Items => {
+                Self::fill_items(child, element, &f.items, &f.arena, g.lo + start, width)
+            }
+        }
+    }
+
+    fn fill_items<M: LaneSet>(
+        child: &mut Frame<M>,
+        element: Reg,
+        items: &Items,
+        arena: &str,
+        start: usize,
+        width: usize,
+    ) {
+        let e = element as usize;
+        let kind = child.kinds[e];
+        if kind == Kind::Num {
+            if let Some((mant, scales)) = items.numbers(start, start + width) {
+                let (base, all) = (e * child.width, M::all(width));
+                child.mant[base..base + width].copy_from_slice(mant);
+                child.scales[base..base + width].copy_from_slice(scales);
+                child.wide[e] &= !all;
+                child.boxed[e] &= !all;
+                return;
+            }
+        }
+        for lane in 0..width {
+            match (kind, items.get(start + lane)) {
+                (Kind::Num, Item::Num(m, s)) => child.put_scaled(element, lane, m, s),
+                (Kind::Bool, Item::Bool(b)) => {
+                    child.bits[e].put(lane, b);
+                    child.boxed[e].unset(lane);
+                }
+                (Kind::Str, Item::Text(x, y)) => {
+                    let text = arena.get(x as usize..y as usize).unwrap_or_default();
+                    child.put_text(element, lane, text);
+                    child.boxed[e].unset(lane);
+                }
+                (_, Item::Value(value)) => child.set(element, lane, value),
+                (_, item) => child.set(element, lane, item.variable(arena)),
+            }
+        }
+    }
+
+    fn failure<M: LaneSet>(child: &mut Frame<M>, lane: usize) -> VMError {
+        child.errors[lane]
+            .take()
+            .map(Fault::vm)
+            .unwrap_or_else(Fallbacks::error)
+    }
+
+    fn collect<M: LaneSet>(
+        c: &ClosureOp,
+        (start, width): (usize, usize),
+        child: &mut Frame<M>,
+        f: &mut Frame<M>,
+        scratch: &mut Scratch,
+    ) {
+        let out = c.body.out;
+        let o = out as usize;
+        let all = M::all(width);
+        let (kind, boxed, base) = (child.kinds[o], child.boxed[o], o * child.width);
+        if matches!(c.kind, ClosureFunction::Map | ClosureFunction::FlatMap) {
+            let clean = child.alive & !boxed & !child.wide[o] & all;
+            if kind == Kind::Num && clean == all {
+                f.items.extend_nums(
+                    &child.mant[base..base + width],
+                    &child.scales[base..base + width],
+                );
+                return;
+            }
+            for lane in 0..width {
+                if !child.alive.get(lane) {
+                    let e = Self::failure(child, lane);
+                    scratch.pending.push(((start + lane) as u32, Err(e)));
+                    f.items.push(Item::Value(Variable::Null));
+                    continue;
+                }
+                let item = match (kind, boxed.get(lane)) {
+                    (Kind::Num, false) if clean.get(lane) => {
+                        Item::Num(child.mant[base + lane], child.scales[base + lane])
+                    }
+                    (Kind::Bool, false) => Item::Bool(child.bits[o].get(lane)),
+                    (Kind::Str, false) => {
+                        let (x, y) = child.spans[base + lane];
+                        let text = child.arena.get(x as usize..y as usize).unwrap_or_default();
+                        let (a, b) = f.intern(text);
+                        Item::Text(a, b)
+                    }
+                    _ => f.item(child.take(out, lane)),
+                };
+                f.items.push(item);
+            }
+            return;
+        }
+        let ok = match kind {
+            Kind::Bool => child.alive & !boxed & all,
+            _ => M::none(width),
+        };
+        Self::put_bits(&mut scratch.settled, start, width, ok);
+        Self::put_bits(&mut scratch.truths, start, width, child.bits[o] & ok);
+        for lane in Lanes::of(all & !ok) {
+            let r = match child.alive.get(lane) {
+                true => Ok(match (kind, boxed.get(lane)) {
+                    (Kind::Num, false) => Variable::Number(child.number(out, lane)),
+                    _ => child.take(out, lane),
+                }),
+                false => Err(Self::failure(child, lane)),
+            };
+            scratch.pending.push(((start + lane) as u32, r));
+        }
+    }
+
+    #[inline]
+    pub(super) fn put_bits<M: LaneSet>(words: &mut [u64], start: usize, width: usize, value: M) {
+        for i in 0..width.div_ceil(64) {
+            let chunk = (width - i * 64).min(64);
+            let bits = value.word(i);
+            let at = start + i * 64;
+            let (word, shift) = (at / 64, at % 64);
+            if let Some(w) = words.get_mut(word) {
+                *w |= bits << shift;
+            }
+            if shift > 0 && shift + chunk > 64 {
+                if let Some(w) = words.get_mut(word + 1) {
+                    *w |= bits >> (64 - shift);
+                }
+            }
+        }
+    }
+
+    fn outcome(
+        kind: ClosureFunction,
+        i: usize,
+        scratch: &Scratch,
+    ) -> Result<Option<bool>, VMError> {
+        if Bits::get(&scratch.settled, i) {
+            let b = Bits::get(&scratch.truths, i);
+            return Ok(match kind {
+                ClosureFunction::Some => b.then_some(true),
+                ClosureFunction::All => (!b).then_some(false),
+                _ => b.then_some(false),
+            });
+        }
+        let at = scratch
+            .pending
+            .binary_search_by_key(&(i as u32), |(at, _)| *at);
+        match at.ok().and_then(|at| scratch.pending.get(at)) {
+            Some((_, r)) => Self::verdict(kind, r.clone()),
+            None => Ok(None),
+        }
+    }
+
+    fn first(
+        kind: ClosureFunction,
+        (a, b): (usize, usize),
+        scratch: &Scratch,
+    ) -> Result<bool, VMError> {
+        for i in a..b {
+            if let Some(v) = Self::outcome(kind, i, scratch)? {
+                return Ok(v);
+            }
+        }
+        Ok(!matches!(kind, ClosureFunction::Some))
+    }
+
+    fn decided<M: LaneSet>(c: &ClosureOp, lane: usize, r: Result<bool, VMError>, f: &mut Frame<M>) {
+        match (r, f.kind(c.dst)) {
+            (Ok(b), Kind::Bool) => {
+                f.bits[c.dst as usize].put(lane, b);
+                f.boxed[c.dst as usize].unset(lane);
+            }
+            (Ok(b), _) => f.set(c.dst, lane, Variable::Bool(b)),
+            (Err(e), _) => f.fail(lane, e),
+        }
+    }
+
+    fn stepwise<'c, M: LaneSet>(
+        c: &ClosureOp,
+        g: &Gather<'c, M>,
+        ranges: &[(usize, usize)],
+        scratch: &mut Scratch,
+        f: &mut Frame<M>,
+        rest: &mut [Frame<M>],
+        ctx: &mut Context<'c>,
+    ) {
+        for lane in Lanes::of(g.live) {
+            let (a, b) = ranges[lane];
+            let mut end = a;
+            while end < b {
+                Self::sweep(c, g, (end, end + 1), scratch, f, rest, ctx);
+                end += 1;
+                if !matches!(Self::outcome(c.kind, end - 1, scratch), Ok(None)) {
+                    break;
+                }
+            }
+            let r = Self::first(c.kind, (a, end), scratch);
+            Self::decided(c, lane, r, f);
+        }
+    }
+
+    fn settle<'c, M: LaneSet>(
+        c: &ClosureOp,
+        g: &Gather<'c, M>,
+        out: usize,
+        ranges: &[(usize, usize)],
+        scratch: &mut Scratch,
+        f: &mut Frame<M>,
+        ctx: &mut Context<'c>,
+    ) {
+        let d = c.dst;
+        let list = f.kind(d) == Kind::List;
+        let mut cursor = 0usize;
+        let counted = scratch.pending.is_empty() && matches!(f.kind(d), Kind::Num | Kind::Bool);
+        let lanes = match counted {
+            true => Self::counted(c, g.live, ranges, &scratch.truths, f),
+            false => g.live,
+        };
+        for lane in Lanes::of(lanes) {
+            let (a, b) = ranges[lane];
+            let from = cursor;
+            while scratch
+                .pending
+                .get(cursor)
+                .is_some_and(|(at, _)| (*at as usize) < b)
+            {
+                cursor += 1;
+            }
+            let pending = from < cursor;
+            match c.kind {
+                ClosureFunction::Map | ClosureFunction::FlatMap => {
+                    if let Some((_, Err(e))) = scratch.pending.get(from).filter(|_| pending) {
+                        f.fail(lane, e.clone());
+                        continue;
+                    }
+                    match (c.kind, list) {
+                        (ClosureFunction::Map, true) => {
+                            let at = f.at(d, lane);
+                            f.lists[at] = ((out + a) as u32, (out + b) as u32);
+                            f.boxed[d as usize].unset(lane);
+                        }
+                        (kind, _) => {
+                            let values = (out + a..out + b)
+                                .map(|i| f.items.variable(i, &f.arena))
+                                .collect();
+                            let value = Variable::from_array(values);
+                            let r = match kind {
+                                ClosureFunction::Map => Ok(value),
+                                _ => Ops::flatten(value),
+                            };
+                            f.settle(d, lane, r);
+                        }
+                    }
+                }
+                ClosureFunction::Some | ClosureFunction::All | ClosureFunction::None if pending => {
+                    let r = Self::first(c.kind, (a, b), scratch);
+                    Self::decided(c, lane, r, f);
+                }
+                kind => {
+                    let Scratch {
+                        pending: results,
+                        truths,
+                        ..
+                    } = &mut *scratch;
+                    let mut failed = None;
+                    for (at, r) in &results[from..cursor] {
+                        let truth = match r {
+                            Ok(Variable::Bool(b)) => Ok(*b),
+                            Ok(v) => Ops::truthy(v, "JumpIfFalse"),
+                            Err(e) => Err(e.clone()),
+                        };
+                        match truth {
+                            Ok(true) => Bits::on(truths, *at as usize),
+                            Ok(false) => {}
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = failed {
+                        f.fail(lane, e);
+                        continue;
+                    }
+                    let n = Self::ones(truths, a, b);
+                    match (kind, f.kind(d)) {
+                        (ClosureFunction::Filter, _) => Self::kept(c, g, lane, (a, b), scratch, f),
+                        (ClosureFunction::Count, Kind::Num) => f.put_scaled(d, lane, n as i64, 0),
+                        (ClosureFunction::Count, _) => f.set(d, lane, Variable::Number(n.into())),
+                        (kind, _) => Self::decided(c, lane, Ok(kind.holds(n, b - a)), f),
+                    }
+                }
+            }
+        }
+        if !list || !matches!(c.kind, ClosureFunction::Map | ClosureFunction::Filter) {
+            f.items.truncate(if g.owned { g.lo } else { out });
+        }
+        if let (ClosureFunction::Filter, true, true, Feed::Column(child)) =
+            (c.kind, list, c.select, g.feed)
+        {
+            if matches!(child.values, Values::Struct { .. }) {
+                ctx.register(f.program, d, child);
+            }
+        }
+    }
+
+    fn counted<M: LaneSet>(
+        c: &ClosureOp,
+        live: M,
+        ranges: &[(usize, usize)],
+        truths: &[u64],
+        f: &mut Frame<M>,
+    ) -> M {
+        let (d, base) = (c.dst as usize, f.at(c.dst, 0));
+        let mut word = f.none();
+        match f.kinds[d] == Kind::Num {
+            true => {
+                for lane in Lanes::of(live) {
+                    let (a, b) = ranges[lane];
+                    f.mant[base + lane] = Self::ones(truths, a, b) as i64;
+                    f.scales[base + lane] = 0;
+                }
+                f.wide[d] &= !live;
+                f.boxed[d] &= !live;
+            }
+            false => {
+                for lane in Lanes::of(live) {
+                    let (a, b) = ranges[lane];
+                    word.put(lane, c.kind.holds(Self::ones(truths, a, b), b - a));
+                }
+                f.put_mask(c.dst, live, word);
+            }
+        }
+        f.none()
+    }
+
+    fn kept<'c, M: LaneSet>(
+        c: &ClosureOp,
+        g: &Gather<'c, M>,
+        lane: usize,
+        (a, b): (usize, usize),
+        scratch: &Scratch,
+        f: &mut Frame<M>,
+    ) {
+        let list = f.kind(c.dst) == Kind::List;
+        let start = f.items.len();
+        let mut values = Vec::new();
+        for i in (a..b).filter(|i| Bits::get(&scratch.truths, *i)) {
+            let item = match g.feed {
+                Feed::Column(child) => {
+                    let index = g.index(&scratch.picks, i);
+                    match (child.values, c.select && list) {
+                        (Values::Struct { .. }, true) => Item::Row(index as u32),
+                        _ => Self::child_item(&child, index, f),
+                    }
+                }
+                Feed::Items => f.items.get(g.lo + i),
+            };
+            match list {
+                true => f.items.push(item),
+                false => values.push(item.variable(&f.arena)),
+            }
+        }
+        match list {
+            true => {
+                let at = f.at(c.dst, lane);
+                f.lists[at] = (start as u32, f.items.len() as u32);
+                f.boxed[c.dst as usize].unset(lane);
+            }
+            false => f.set(c.dst, lane, Variable::from_array(values)),
+        }
+    }
+
+    fn plain_field(c: &ClosureOp) -> Option<(&str, Kind)> {
         let (
             Some(element),
             [Step {
@@ -459,12 +952,32 @@ impl Executor {
         else {
             return None;
         };
-        let plain = *src == element
-            && *dst == c.body.out
-            && c.body.kinds.get(*dst as usize) == Some(&kind)
-            && c.imports.is_empty()
-            && child.validity.is_none();
+        let kind = *c.body.kinds.get(*dst as usize)?;
+        let plain = *src == element && *dst == c.body.out && c.imports.is_empty();
+        plain.then_some((key, kind))
+    }
+
+    fn projected<'c>(c: &ClosureOp, child: &Column<'c>, kind: Kind) -> Option<Column<'c>> {
+        let (key, found) = Self::plain_field(c)?;
+        let plain = found == kind && child.validity.is_none();
         child.field(key).filter(|_| plain).copied()
+    }
+
+    fn project_items<M: LaneSet>(c: &ClosureOp, g: &Gather<'_, M>, f: &mut Frame<M>) -> bool {
+        let Some((key, Kind::Dyn | Kind::Num | Kind::Str | Kind::Bool)) = Self::plain_field(c)
+        else {
+            return false;
+        };
+        let mut hint = ShapeHint::default();
+        for i in g.lo..g.lo + g.total {
+            let value = match f.items.value(i) {
+                Some(Variable::Object(o)) => o.borrow().get_hinted(&mut hint, key).cloned(),
+                _ => None,
+            };
+            let item = f.item(value.unwrap_or(Variable::Null));
+            f.items.push(item);
+        }
+        true
     }
 
     fn project_truths(
@@ -562,139 +1075,16 @@ impl Executor {
     }
 
     pub(super) fn child_item<M: LaneSet>(child: &Column, index: usize, f: &mut Frame<M>) -> Item {
-        match (child.values, child.valid(index)) {
-            (Values::I64(v), true) => v
-                .get(index)
-                .map_or(Item::Value(Variable::Null), |n| Item::Num(*n, 0)),
-            (Values::Dec(v), true) => match v.get(index).and_then(Scaled::parts) {
-                Some((m, s)) => Item::Num(m, s),
-                None => Item::Value(child.variable(index)),
-            },
-            (
-                Values::Utf8 { .. }
-                | Values::Text { .. }
-                | Values::LargeUtf8 { .. }
-                | Values::Strs(_),
-                true,
-            ) => match child.text(index) {
-                Some(text) => {
-                    let (origin, end) = f.intern(text);
-                    Item::Text(origin, end)
-                }
-                None => Item::Value(child.variable(index)),
-            },
-            _ => Item::Value(child.variable(index)),
-        }
-    }
-
-    pub(super) fn closure<M: LaneSet>(
-        c: &ClosureOp,
-        active: M,
-        f: &mut Frame<M>,
-        rest: &mut [Frame<M>],
-        ctx: &mut Context,
-    ) {
-        if Self::sweep(c, active, f, rest, ctx) {
-            return;
-        }
-        if let Some(column) = Self::selection(c, f, ctx) {
-            return Self::selected(c, &column, active, f, rest, ctx);
-        }
-        let decisive = matches!(
-            c.kind,
-            ClosureFunction::Some | ClosureFunction::All | ClosureFunction::None
-        );
-        if decisive {
-            return Self::decisive(c, active, f, rest, ctx);
-        }
-
-        let mut scratch = std::mem::take(&mut f.scratch);
-        scratch.items.clear();
-        scratch.slots.clear();
-        scratch.spans.clear();
-        let children = Self::list_children(c, ctx);
-        if let Some((child, column)) = children {
-            let child = &child;
-            let lanes = Lanes::of(active).filter(|lane| {
-                let row = ctx.base + f.rows[*lane] as usize;
-                column.range(row).is_some()
-            });
-            let covered = lanes.fold(f.none(), |mut acc, lane| {
-                acc.set(lane);
-                acc
-            });
-            if covered == active {
-                for lane in Lanes::of(active) {
-                    let row = ctx.base + f.rows[lane] as usize;
-                    let (a, b) = column
-                        .range(row)
-                        .map_or((0, 0), |(a, b)| (a as u32, b as u32));
-                    let start = scratch.slots.len();
-                    scratch.slots.extend((a..b).map(|i| (lane as u32, i)));
-                    scratch.spans.push((lane, start, scratch.slots.len()));
-                }
-                Self::body(c, &mut scratch, Some(child), f, rest, ctx);
-                let Scratch {
-                    slots,
-                    spans,
-                    results,
-                    failures,
-                    truths,
-                    settled,
-                    ..
-                } = &mut scratch;
-                for (lane, start, end) in spans.iter().copied() {
-                    let out = Outcomes::new((results, failures, truths, settled), start, end);
-                    let r =
-                        Self::finish(c.kind, out, |i| child.variable(slots[start + i].1 as usize));
-                    f.put(c.dst, lane, r);
-                }
-                f.scratch = scratch;
-                return;
+        if child.valid(index) {
+            if let Some((m, s)) = child.parts(index) {
+                return Item::Num(m, s);
+            }
+            if let Some(text) = child.text(index) {
+                let (origin, end) = f.intern(text);
+                return Item::Text(origin, end);
             }
         }
-        for lane in Lanes::of(active) {
-            if let Some((child, column)) = children {
-                let child = &child;
-                let row = ctx.base + f.rows[lane] as usize;
-                if let Some((a, b)) = column.range(row) {
-                    let start = scratch.items.len();
-                    scratch
-                        .items
-                        .extend((a..b).map(|i| (lane as u32, child.variable(i))));
-                    scratch.spans.push((lane, start, scratch.items.len()));
-                    continue;
-                }
-            }
-            match Self::list_of(c, lane, f, ctx) {
-                Ok(Variable::Array(arr)) => {
-                    let start = scratch.items.len();
-                    scratch
-                        .items
-                        .extend(arr.borrow().iter().map(|v| (lane as u32, v.clone())));
-                    scratch.spans.push((lane, start, scratch.items.len()));
-                }
-                Ok(_) => f.fail(lane, Ops::error("Begin", "Unsupported type")),
-                Err(e) => f.fail(lane, e),
-            }
-        }
-
-        Self::body(c, &mut scratch, None, f, rest, ctx);
-        let Scratch {
-            items,
-            spans,
-            results,
-            failures,
-            truths,
-            settled,
-            ..
-        } = &mut scratch;
-        for (lane, start, end) in spans.iter().copied() {
-            let out = Outcomes::new((results, failures, truths, settled), start, end);
-            let r = Self::finish(c.kind, out, |i| items[start + i].1.clone());
-            f.put(c.dst, lane, r);
-        }
-        f.scratch = scratch;
+        f.item(child.variable(index))
     }
 
     pub(super) fn elements<'c, M: LaneSet>(
@@ -722,282 +1112,6 @@ impl Executor {
         true
     }
 
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-
-    pub(super) fn body<'c, M: LaneSet>(
-        c: &ClosureOp,
-        scratch: &mut Scratch,
-        column: Option<&Column<'c>>,
-        f: &mut Frame<M>,
-        rest: &mut [Frame<M>],
-        ctx: &mut Context<'c>,
-    ) {
-        let element = c.body.element.unwrap_or_default();
-        let out = c.body.out;
-        let chunk = if c.sequential { 1 } else { M::LANES };
-        let keep = matches!(c.kind, ClosureFunction::Filter);
-        let Scratch {
-            items,
-            slots,
-            results,
-            failures,
-            rows,
-            parents,
-            truths,
-            settled,
-            ..
-        } = scratch;
-        results.clear();
-        failures.clear();
-        let total = match column {
-            Some(_) => slots.len(),
-            None => items.len(),
-        };
-        let predicate = !matches!(c.kind, ClosureFunction::Map | ClosureFunction::FlatMap);
-        let words = total.div_ceil(64);
-        for bits in [&mut *truths, &mut *settled] {
-            bits.clear();
-            bits.resize(words, 0);
-        }
-        let parent_of = |j: usize| match column {
-            Some(_) => slots[j].0,
-            None => items[j].0,
-        };
-        let blocks = Executor::blocks(total, chunk, c.body.draws, ctx.context, |j| {
-            ctx.drawn_row(f.rows[parent_of(j) as usize])
-        });
-        for (start, width) in blocks {
-            let end = start + width;
-            rows.clear();
-            parents.clear();
-            for j in start..end {
-                let parent = match column {
-                    Some(_) => slots[j].0,
-                    None => items[j].0,
-                };
-                parents.push(parent);
-                rows.push(f.rows[parent as usize]);
-            }
-            let Some(child) = rest.first_mut() else {
-                break;
-            };
-            Self::enter(&c.body, child, rows, Some((f, parents, &c.imports)));
-            match column {
-                Some(column) => {
-                    let slots = &slots[start..end];
-                    if !Self::elements(c, child, column, ctx, width, |lane| slots[lane].1 as usize)
-                    {
-                        Self::fill_with(child, element, column, M::all(width), |_, lane| {
-                            slots[lane].1 as usize
-                        });
-                    }
-                }
-                None => {
-                    for (lane, (_, value)) in items[start..end].iter_mut().enumerate() {
-                        let value = match keep {
-                            true => value.clone(),
-                            false => std::mem::replace(value, Variable::Null),
-                        };
-                        child.set(element, lane, value);
-                    }
-                }
-            }
-            Self::execute(&c.body, rest, ctx);
-            let child = &mut rest[0];
-            let o = out as usize;
-            let (kind, boxed, bits) = (child.kinds[o], child.boxed[o], child.bits[o]);
-            let ok = match (predicate, kind) {
-                (true, Kind::Bool) => child.alive & !boxed & M::all(width),
-                _ => f.none(),
-            };
-            Self::put_bits(settled, start, width, ok);
-            Self::put_bits(truths, start, width, bits & ok);
-            for lane in 0..width {
-                if ok.get(lane) {
-                    results.push(Variable::Null);
-                    continue;
-                }
-                if !child.alive.get(lane) {
-                    results.push(Variable::Null);
-                    let e = child.errors[lane]
-                        .take()
-                        .map(Fault::vm)
-                        .unwrap_or_else(Fallbacks::error);
-                    failures.push(((start + lane) as u32, e));
-                    continue;
-                }
-                results.push(match (kind, boxed.get(lane)) {
-                    (Kind::Bool, false) => Variable::Bool(bits.get(lane)),
-                    (Kind::Num, false) => Variable::Number(child.number(out, lane)),
-                    _ => child.take(out, lane),
-                });
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn put_bits<M: LaneSet>(words: &mut [u64], start: usize, width: usize, value: M) {
-        for i in 0..width.div_ceil(64) {
-            let chunk = (width - i * 64).min(64);
-            let bits = value.word(i);
-            let at = start + i * 64;
-            let (word, shift) = (at / 64, at % 64);
-            if let Some(w) = words.get_mut(word) {
-                *w |= bits << shift;
-            }
-            if shift > 0 && shift + chunk > 64 {
-                if let Some(w) = words.get_mut(word + 1) {
-                    *w |= bits >> (64 - shift);
-                }
-            }
-        }
-    }
-
-    pub(super) fn decisive<M: LaneSet>(
-        c: &ClosureOp,
-        active: M,
-        f: &mut Frame<M>,
-        rest: &mut [Frame<M>],
-        ctx: &mut Context,
-    ) {
-        if active.count() == 1 || c.body.draws {
-            for lane in Lanes::of(active) {
-                let r = match Self::list_of(c, lane, f, ctx) {
-                    Ok(list @ Variable::Array(_)) => Self::single(c, lane, &list, f, rest, ctx),
-                    Ok(_) => Err(Ops::error("Begin", "Unsupported type")),
-                    Err(e) => Err(e),
-                };
-                f.put(c.dst, lane, r);
-            }
-            return;
-        }
-        let mut scratch = std::mem::take(&mut f.scratch);
-        let mut lists = std::mem::take(&mut scratch.lists);
-        let mut done = std::mem::take(&mut scratch.done);
-        lists.clear();
-        let children = Self::list_children(c, ctx);
-        for lane in Lanes::of(active) {
-            if let Some((_, column)) = children {
-                let row = ctx.base + f.rows[lane] as usize;
-                if let Some((a, b)) = column.range(row) {
-                    lists.push((lane, Pending::Child { start: a, end: b }, 0));
-                    continue;
-                }
-            }
-            match Self::list_of(c, lane, f, ctx) {
-                Ok(list @ Variable::Array(_)) => lists.push((lane, Pending::Array(list), 0)),
-                Ok(_) => f.fail(lane, Ops::error("Begin", "Unsupported type")),
-                Err(e) => f.fail(lane, e),
-            }
-        }
-
-        if lists.len() == 1 && matches!(lists.first(), Some((_, Pending::Array(_), _))) {
-            if let Some((lane, Pending::Array(list), _)) = lists.pop() {
-                let r = Self::single(c, lane, &list, f, rest, ctx);
-                f.put(c.dst, lane, r);
-            }
-            scratch.lists = lists;
-            scratch.done = done;
-            f.scratch = scratch;
-            return;
-        }
-
-        let typed = match children {
-            Some(_) => lists
-                .iter()
-                .all(|(_, list, _)| matches!(list, Pending::Child { .. })),
-            None => false,
-        };
-        let column = children.filter(|_| typed).map(|(child, _)| child);
-        let mut step = 1usize;
-        while !lists.is_empty() {
-            scratch.items.clear();
-            scratch.slots.clear();
-            scratch.spans.clear();
-            for (index, (lane, list, next)) in lists.iter().enumerate() {
-                let end = (*next + step).min(list.len());
-                let (start, stop) = match (list, children) {
-                    (Pending::Array(Variable::Array(arr)), _) => {
-                        let arr = arr.borrow();
-                        let start = scratch.items.len();
-                        scratch
-                            .items
-                            .extend(arr[*next..end].iter().map(|v| (*lane as u32, v.clone())));
-                        (start, scratch.items.len())
-                    }
-                    (Pending::Child { start: base, .. }, Some(_)) if typed => {
-                        let start = scratch.slots.len();
-                        let (a, b) = ((base + *next) as u32, (base + end) as u32);
-                        scratch.slots.extend((a..b).map(|i| (*lane as u32, i)));
-                        (start, scratch.slots.len())
-                    }
-                    (Pending::Child { start: base, .. }, Some((child, _))) => {
-                        let start = scratch.items.len();
-                        scratch.items.extend(
-                            (base + *next..base + end).map(|i| (*lane as u32, child.variable(i))),
-                        );
-                        (start, scratch.items.len())
-                    }
-                    _ => continue,
-                };
-                scratch.spans.push((index, start, stop));
-            }
-            Self::body(c, &mut scratch, column.as_ref(), f, rest, ctx);
-
-            done.clear();
-            for (index, start, end) in scratch.spans.iter().copied() {
-                let (lane, list, next) = &mut lists[index];
-                let mut decided = None;
-                let results = (
-                    scratch.results.as_mut_slice(),
-                    scratch.failures.as_slice(),
-                    scratch.truths.as_slice(),
-                    scratch.settled.as_slice(),
-                );
-                let mut out = Outcomes::new(results, start, end);
-                let settled = out.decide(c.kind);
-                if let Some(verdict) = settled {
-                    decided = verdict.map(|b| Ok(Variable::Bool(b)));
-                }
-                for i in (0..out.len()).filter(|_| settled.is_none()) {
-                    match out.verdict(c.kind, i) {
-                        Ok(Some(b)) => {
-                            decided = Some(Ok(Variable::Bool(b)));
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            decided = Some(Err(e));
-                            break;
-                        }
-                    }
-                }
-                let len = list.len();
-                *next += end - start;
-                let decided = decided.or_else(|| {
-                    (*next >= len)
-                        .then(|| Ok(Variable::Bool(!matches!(c.kind, ClosureFunction::Some))))
-                });
-                if let Some(r) = decided {
-                    f.put(c.dst, *lane, r);
-                    done.push(index);
-                }
-            }
-            done.iter().rev().for_each(|i| {
-                lists.swap_remove(*i);
-            });
-            if !c.sequential {
-                step = match column {
-                    Some(_) => M::LANES,
-                    None => (step * 8).min(M::LANES),
-                };
-            }
-        }
-        scratch.lists = lists;
-        scratch.done = done;
-        f.scratch = scratch;
-    }
-
     fn selection<'c, M: LaneSet>(
         c: &ClosureOp,
         f: &Frame<M>,
@@ -1007,81 +1121,6 @@ impl Executor {
             (None, Some(Kind::List)) => ctx.view(f.program, c.list),
             _ => None,
         }
-    }
-
-    fn selected<'c, M: LaneSet>(
-        c: &ClosureOp,
-        column: &Column<'c>,
-        active: M,
-        f: &mut Frame<M>,
-        rest: &mut [Frame<M>],
-        ctx: &mut Context<'c>,
-    ) {
-        let base = c.list as usize * f.width;
-        let rows = Lanes::of(active).all(|lane| {
-            let (a, b) = f.lists[base + lane];
-            !f.generic(c.list, lane) && (a..b).all(|i| f.items.row(i as usize).is_some())
-        });
-        let mut scratch = std::mem::take(&mut f.scratch);
-        scratch.items.clear();
-        scratch.slots.clear();
-        scratch.spans.clear();
-        for lane in Lanes::of(active) {
-            let (a, b) = f.lists[base + lane];
-            match (rows, f.generic(c.list, lane)) {
-                (true, _) => {
-                    let start = scratch.slots.len();
-                    scratch.slots.extend(
-                        (a..b)
-                            .filter_map(|i| f.items.row(i as usize))
-                            .map(|row| (lane as u32, row)),
-                    );
-                    scratch.spans.push((lane, start, scratch.slots.len()));
-                }
-                (false, true) => {
-                    let start = scratch.items.len();
-                    if let Variable::Array(items) = f.value(c.list, lane) {
-                        scratch
-                            .items
-                            .extend(items.borrow().iter().map(|v| (lane as u32, v.clone())));
-                    }
-                    scratch.spans.push((lane, start, scratch.items.len()));
-                }
-                (false, false) => {
-                    let start = scratch.items.len();
-                    for i in a..b {
-                        let value = match f.items.row(i as usize) {
-                            Some(row) => column.variable(row as usize),
-                            None => f.items.get(i as usize).variable(&f.arena),
-                        };
-                        scratch.items.push((lane as u32, value));
-                    }
-                    scratch.spans.push((lane, start, scratch.items.len()));
-                }
-            }
-        }
-        Self::body(c, &mut scratch, rows.then_some(column), f, rest, ctx);
-        let Scratch {
-            items,
-            slots,
-            spans,
-            results,
-            failures,
-            truths,
-            settled,
-            ..
-        } = &mut scratch;
-        for (lane, start, end) in spans.iter().copied() {
-            let out = Outcomes::new((results, failures, truths, settled), start, end);
-            let r = match rows {
-                true => Self::finish(c.kind, out, |i| {
-                    column.variable(slots[start + i].1 as usize)
-                }),
-                false => Self::finish(c.kind, out, |i| items[start + i].1.clone()),
-            };
-            f.put(c.dst, lane, r);
-        }
-        f.scratch = scratch;
     }
 
     pub(super) fn fold<M: LaneSet>(op: &FoldOp, active: M, f: &mut Frame<M>, ctx: &Context) {
@@ -1094,56 +1133,50 @@ impl Executor {
         let Some(Some(column)) = ctx.column(op.site) else {
             return none;
         };
-        let Values::List { child, .. } = column.values else {
-            return none;
-        };
-        let child = child.column();
-        if !matches!(child.values, Values::Struct { .. })
-            || child.validity.is_some()
-            || f.kind(op.dst) != Kind::Num
-        {
+        if f.kind(op.dst) != Kind::Num {
             return none;
         }
-        let Some(input) = FoldInput::of(&child, &op.field, op.filter.as_deref()) else {
+        let child = match (column.items(), column.values) {
+            (Some(child), _) => child,
+            (None, Values::Any(_)) => return Self::fold_values(op, column, active, f, ctx),
+            _ => return none,
+        };
+        if !matches!(child.values, Values::Struct { .. }) || child.validity.is_some() {
+            return none;
+        }
+        let Some(input) = FoldInput::of(&child, &op.field, op.filter.as_deref(), op.default) else {
             return none;
         };
         let function = op.function;
-        let done = match (function, input.valid, input.filter, input.numbers) {
+        match (function, input.valid, input.filter, input.numbers) {
             (crate::functions::InternalFunction::Sum, None, None, Numbers::Scaled(mant, scale)) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     FoldInput::sum_scaled(mant.get(a..b)?, scale.get(a..b)?)
                 })
             }
             (crate::functions::InternalFunction::Sum, _, _, Numbers::Decs(values)) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     input.walk(a, b, |i| Scaled::parts(values.get(i)?))
                 })
             }
             (crate::functions::InternalFunction::Sum, _, _, Numbers::Scaled(mant, scale)) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     input.walk(a, b, |i| Some((*mant.get(i)?, *scale.get(i)?)))
                 })
             }
             (crate::functions::InternalFunction::Sum, _, _, _) => {
-                Self::fold_rows(op, column, active, f, ctx, |a, b| input.sum(a, b))
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| input.sum(a, b))
             }
-            _ => Self::fold_rows(op, column, active, f, ctx, |a, b| {
+            _ => Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                 if !(a..b).all(|i| input.kept(i).is_some()) {
                     return None;
                 }
                 let values = (a..b)
                     .filter(|i| input.kept(*i) == Some(true))
                     .map(|i| input.number(i));
-                match Self::reduce(function, values) {
-                    Some(Out::Num(n)) => Scaled::parts(&n),
-                    _ => None,
-                }
+                Self::reduce(function, values).and_then(|n| Scaled::parts(&n))
             }),
-        };
-        let d = op.dst as usize;
-        f.wide[d] &= !done;
-        f.boxed[d] &= !done;
-        done
+        }
     }
 
     #[inline(always)]
@@ -1153,10 +1186,13 @@ impl Executor {
         active: M,
         f: &mut Frame<M>,
         ctx: &Context,
+        input: &FoldInput,
         total: impl Fn(usize, usize) -> Option<(i64, u8)>,
     ) -> M {
         let mut done = f.none();
         let base = op.dst as usize * f.width;
+        f.wide[op.dst as usize] &= !active;
+        f.boxed[op.dst as usize] &= !active;
         let offsets = match (column.values, column.validity) {
             (Values::List { offsets, .. }, None) => Some(offsets),
             _ => None,
@@ -1170,13 +1206,100 @@ impl Executor {
                 },
                 None => column.range(row),
             };
-            if let Some((m, s)) = range.and_then(|(a, b)| total(a, b)) {
+            let range = match (range, op.guarded && !column.valid(row)) {
+                (None, true) => Some((0, 0)),
+                (range, _) => range,
+            };
+            let Some((a, b)) = range else {
+                continue;
+            };
+            if let Some((m, s)) = total(a, b) {
+                f.mant[base + lane] = m;
+                f.scales[base + lane] = s;
+                done.set(lane);
+            } else if let Some(n) = input.exact(op.function, a, b) {
+                f.put_number(op.dst, lane, n);
+                done.set(lane);
+            }
+        }
+        done
+    }
+
+    fn fold_values<M: LaneSet>(
+        op: &FoldOp,
+        column: &Column,
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context,
+    ) -> M {
+        let mut done = f.none();
+        let base = op.dst as usize * f.width;
+        let mut hints = (ShapeHint::default(), ShapeHint::default());
+        for lane in Lanes::of(active) {
+            let row = ctx.base + f.rows[lane] as usize;
+            let total = match column.borrowed(row) {
+                Some(Variable::Array(items)) => Self::fold_items(op, &items.borrow(), &mut hints),
+                None | Some(Variable::Null) if op.guarded => Self::fold_items(op, &[], &mut hints),
+                _ => None,
+            };
+            if let Some((m, s)) = total {
                 f.mant[base + lane] = m;
                 f.scales[base + lane] = s;
                 done.set(lane);
             }
         }
+        let d = op.dst as usize;
+        f.wide[d] &= !done;
+        f.boxed[d] &= !done;
         done
+    }
+
+    fn fold_items(
+        op: &FoldOp,
+        items: &[Variable],
+        (field, filter): &mut (ShapeHint, ShapeHint),
+    ) -> Option<(i64, u8)> {
+        let mut number = |item: &Variable| -> Option<Option<(i64, u8)>> {
+            let Variable::Object(map) = item else {
+                return None;
+            };
+            let map = map.borrow();
+            if let Some(key) = &op.filter {
+                match map.get_hinted(filter, key)? {
+                    Variable::Bool(true) => {}
+                    Variable::Bool(false) => return Some(None),
+                    _ => return None,
+                }
+            }
+            match map.get_hinted(field, &op.field) {
+                Some(Variable::Number(n)) => Scaled::parts(n).map(Some),
+                None | Some(Variable::Null) => op.default.map(Some),
+                Some(_) => None,
+            }
+        };
+        let mut values = items.iter().filter_map(|item| match number(item) {
+            None => Some(None),
+            Some(x) => x.map(Some),
+        });
+        match op.function {
+            InternalFunction::Sum => {
+                values.try_fold((0i64, 0u8), |acc, x| FoldInput::accumulate(acc, x?))
+            }
+            InternalFunction::Min | InternalFunction::Max => {
+                let max = op.function == InternalFunction::Max;
+                let first = values.next()??;
+                values.try_fold(first, |acc, x| {
+                    let x = x?;
+                    let order = Scaled::compare(x, acc)?;
+                    Some(match max {
+                        true if order.is_ge() => x,
+                        false if order.is_lt() => x,
+                        _ => acc,
+                    })
+                })
+            }
+            function => Self::reduce(function, values).and_then(|n| Scaled::parts(&n)),
+        }
     }
 
     pub(super) fn list_children<'c>(
@@ -1185,139 +1308,8 @@ impl Executor {
     ) -> Option<(Column<'c>, Column<'c>)> {
         let (_, site) = c.source.as_ref()?;
         match ctx.column(*site) {
-            Some(Some(column)) => match column.values {
-                Values::List { child, .. } => Some((child.column(), *column)),
-                _ => None,
-            },
+            Some(Some(column)) => Some((column.items()?, *column)),
             _ => None,
-        }
-    }
-
-    pub(super) fn list_of<M: LaneSet>(
-        c: &ClosureOp,
-        lane: usize,
-        f: &mut Frame<M>,
-        ctx: &Context,
-    ) -> Result<Variable, VMError> {
-        let Some((load, site)) = &c.source else {
-            return f.with(c.list, lane, Ops::elements);
-        };
-        let value = match ctx.column(*site) {
-            Some(Some(column)) => column.variable(ctx.base + f.rows[lane] as usize),
-            Some(None) => Variable::Null,
-            None => Self::row_value(load, *site, lane, f, ctx)?,
-        };
-        Ops::elements(&value)
-    }
-
-    pub(super) fn single<M: LaneSet>(
-        c: &ClosureOp,
-        lane: usize,
-        list: &Variable,
-        f: &mut Frame<M>,
-        rest: &mut [Frame<M>],
-        ctx: &mut Context,
-    ) -> Result<Variable, VMError> {
-        let fallback = Ok(Variable::Bool(!matches!(c.kind, ClosureFunction::Some)));
-        let Variable::Array(arr) = list else {
-            return fallback;
-        };
-        let len = arr.borrow().len();
-        if len == 0 {
-            return fallback;
-        }
-        let element = c.body.element.unwrap_or_default();
-        let (rows, parents) = ([f.rows[lane]], [lane as u32]);
-        let Some(child) = rest.first_mut() else {
-            return fallback;
-        };
-        Self::enter(&c.body, child, &rows, Some((f, &parents, &c.imports)));
-        for i in 0..len {
-            let Some(item) = arr.borrow().get(i).cloned() else {
-                break;
-            };
-            let child = &mut rest[0];
-            child.restart();
-            child.set(element, 0, item);
-            Self::execute(&c.body, rest, ctx);
-            let child = &mut rest[0];
-            let r = match child.alive.get(0) {
-                true => Ok(child.take(c.body.out, 0)),
-                _ => Err(child.errors[0]
-                    .take()
-                    .map(Fault::vm)
-                    .unwrap_or_else(Fallbacks::error)),
-            };
-            if let Some(b) = Self::verdict(c.kind, r)? {
-                return Ok(Variable::Bool(b));
-            }
-        }
-        fallback
-    }
-
-    pub(super) fn finish(
-        kind: ClosureFunction,
-        mut out: Outcomes,
-        item: impl Fn(usize) -> Variable,
-    ) -> Result<Variable, VMError> {
-        match kind {
-            ClosureFunction::Map | ClosureFunction::FlatMap => {
-                if let Some((_, e)) = out.failures.first() {
-                    return Err(e.clone());
-                }
-                let values: Vec<Variable> = out
-                    .values
-                    .iter_mut()
-                    .map(|v| std::mem::replace(v, Variable::Null))
-                    .collect();
-                match kind {
-                    ClosureFunction::Map => Ok(Variable::from_array(values)),
-                    _ => Ops::flatten(Variable::from_array(values)),
-                }
-            }
-            ClosureFunction::Filter => {
-                let mut kept = Vec::new();
-                for i in 0..out.len() {
-                    if out.truth(i)? {
-                        kept.push(item(i));
-                    }
-                }
-                Ok(Variable::from_array(kept))
-            }
-            ClosureFunction::Count | ClosureFunction::One => {
-                let count = match out.tally() {
-                    Some((trues, _)) => trues,
-                    None => {
-                        let mut count = 0usize;
-                        for i in 0..out.len() {
-                            if out.truth(i)? {
-                                count += 1;
-                            }
-                        }
-                        count
-                    }
-                };
-                Ok(match kind {
-                    ClosureFunction::One => Variable::Bool(count == 1),
-                    _ => Variable::Number(count.into()),
-                })
-            }
-            ClosureFunction::All | ClosureFunction::Some | ClosureFunction::None
-                if out.tally().is_some() =>
-            {
-                let decided = out.decide(kind).flatten();
-                Ok(Variable::Bool(
-                    decided.unwrap_or(!matches!(kind, ClosureFunction::Some)),
-                ))
-            }
-            ClosureFunction::All | ClosureFunction::Some | ClosureFunction::None => {
-                for i in 0..out.len() {
-                    if let Some(b) = out.verdict(kind, i)? {
-                        return Ok(Variable::Bool(b));
-                    }
-                }
-                Ok(Variable::Bool(!matches!(kind, ClosureFunction::Some)))
-            }
         }
     }
 
@@ -1350,7 +1342,7 @@ impl ClosureFunction {
 enum Numbers<'c> {
     Scaled(&'c [i64], &'c [u8]),
     Ints(&'c [i64]),
-    Decs(&'c [rust_decimal::Decimal]),
+    Decs(&'c [Decimal]),
     Other(Column<'c>),
 }
 
@@ -1360,10 +1352,16 @@ struct FoldInput<'c> {
     numbers: Numbers<'c>,
     valid: Bitmap<'c>,
     filter: Option<(&'c [u64], usize, Bitmap<'c>)>,
+    default: Option<(i64, u8)>,
 }
 
 impl<'c> FoldInput<'c> {
-    fn of(child: &Column<'c>, field: &str, filter: Option<&str>) -> Option<Self> {
+    fn of(
+        child: &Column<'c>,
+        field: &str,
+        filter: Option<&str>,
+        default: Option<(i64, u8)>,
+    ) -> Option<Self> {
         let column = *child.field(field)?;
         let numbers = match column.values {
             Values::Scaled { mant, scale } => Numbers::Scaled(mant, scale),
@@ -1385,6 +1383,7 @@ impl<'c> FoldInput<'c> {
             numbers,
             valid: column.validity,
             filter,
+            default,
         })
     }
 
@@ -1392,7 +1391,7 @@ impl<'c> FoldInput<'c> {
     fn number(&self, i: usize) -> Option<(i64, u8)> {
         if let Some((bits, offset)) = self.valid {
             if !Bits::get(bits, offset + i) {
-                return None;
+                return self.default;
             }
         }
         match self.numbers {
@@ -1401,6 +1400,23 @@ impl<'c> FoldInput<'c> {
             Numbers::Decs(values) => Scaled::parts(values.get(i)?),
             Numbers::Other(column) => Executor::child_number(&column, i),
         }
+    }
+
+    fn decimal(&self, i: usize) -> Option<Decimal> {
+        let valid = self
+            .valid
+            .is_none_or(|(bits, offset)| Bits::get(bits, offset + i));
+        match (valid, self.numbers) {
+            (true, Numbers::Decs(values)) => values.get(i).copied(),
+            (true, Numbers::Other(column)) => column.number(i),
+            _ => self.number(i).map(|(m, s)| Scaled::decimal(m, s)),
+        }
+    }
+
+    fn exact(&self, function: InternalFunction, a: usize, b: usize) -> Option<Decimal> {
+        (a..b).all(|i| self.kept(i).is_some()).then_some(())?;
+        let kept = (a..b).filter(|i| self.kept(*i) == Some(true));
+        Executor::reduce_exact(function, kept.map(|i| self.decimal(i)))
     }
 
     #[inline(always)]
@@ -1471,7 +1487,8 @@ impl<'c> FoldInput<'c> {
             let x = match (kept, valid, number(i)) {
                 (false, _, _) => (0, acc.1),
                 (true, true, Some(x)) => x,
-                (true, _, _) => return None,
+                (true, false, _) => self.default?,
+                (true, true, None) => return None,
             };
             acc = match x.1 == acc.1 {
                 true => (acc.0.checked_add(x.0)?, acc.1),

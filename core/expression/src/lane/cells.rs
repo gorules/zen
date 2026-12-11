@@ -1,12 +1,12 @@
 use crate::context::EvaluationContext;
-use crate::lane::date::DynamicVariableExt;
-use crate::lane::{Binding, Column, Columns, Kind, LaneProgram, LaneRunner, Values};
+use crate::lane::date::Date;
+use crate::lane::{Binding, Column, Columns, LaneProgram, LaneRunner, Values};
 use crate::lane::{Bits, ShortKey};
 use crate::lexer::{ComparisonOperator, Lexer, LogicalOperator, Operator};
 use crate::parser::{Node, Parser};
 use crate::scope::Scope;
 use crate::variable::Variable;
-use crate::IsolateError;
+use crate::ExpressionKind;
 use ahash::HashMap;
 use bumpalo::Bump;
 use chrono_tz::Tz;
@@ -114,8 +114,6 @@ struct Other {
     rules: Vec<u64>,
 }
 
-type Keyed = (u64, Box<[u8]>, Vec<u64>);
-
 pub struct CellEnv<'a> {
     pub context: &'a EvaluationContext,
     pub scopes: &'a [Scope],
@@ -128,18 +126,21 @@ struct Scaling {
     bounds: Vec<i64>,
 }
 
+#[derive(Clone)]
 pub struct Pieces {
     pub bits: Vec<Vec<u64>>,
     null: u32,
     truth: [u32; 2],
-    keys: Vec<(u64, usize, Box<[u8]>, u32)>,
-    text: u32,
+    keys: Vec<(u64, Box<[u8]>, u32)>,
+    many: HashMap<Box<[u8]>, u32>,
     regions: Vec<u32>,
     other: u32,
     pub failed: u32,
 }
 
 impl Pieces {
+    const FEW: usize = 16;
+
     fn intern(bits: &mut Vec<Vec<u64>>, piece: Vec<u64>) -> u32 {
         match bits.iter().position(|b| *b == piece) {
             Some(at) => at as u32,
@@ -151,12 +152,23 @@ impl Pieces {
     }
 
     #[inline]
-    fn text(&self, text: &[u8]) -> u32 {
-        let (word, len) = (ShortKey::of(text), text.len());
-        self.keys
-            .iter()
-            .find(|(w, l, key, _)| *w == word && *l == len && (len <= 8 || key.as_ref() == text))
-            .map_or(self.text, |(_, _, _, piece)| *piece)
+    fn text(&self, data: &[u8], lo: usize, hi: usize) -> u32 {
+        let len = hi.wrapping_sub(lo);
+        let found = match self.many.is_empty() {
+            true => {
+                let word = ShortKey::at(data, lo, len);
+                self.keys
+                    .iter()
+                    .find(|(w, key, _)| {
+                        *w == word
+                            && key.len() == len
+                            && (len <= 8 || data.get(lo..hi) == Some(key))
+                    })
+                    .map(|(_, _, piece)| *piece)
+            }
+            false => data.get(lo..hi).and_then(|key| self.many.get(key)).copied(),
+        };
+        found.unwrap_or(self.other)
     }
 
     pub fn len(&self) -> usize {
@@ -171,43 +183,18 @@ impl Pieces {
 pub struct CellSet {
     rules: usize,
     words: usize,
-    always: Vec<u64>,
-    strs: HashMap<Box<[u8]>, Vec<u64>>,
-    few: Option<Vec<Keyed>>,
+    pieces: Pieces,
+    overlapping: bool,
     scaled: Option<(u32, Vec<i128>)>,
-    bools: [Option<Vec<u64>>; 2],
-    null: Option<Vec<u64>>,
     bounds: Vec<Decimal>,
-    regions: Vec<Vec<u64>>,
     others: Vec<Other>,
     owners: Vec<Option<usize>>,
     optimistic: Vec<u64>,
+    broken: Vec<u64>,
+    ranged: bool,
 }
 
 impl CellSet {
-    const FEW: usize = 8;
-
-    fn prefix(text: &[u8]) -> u64 {
-        text.iter()
-            .take(7)
-            .enumerate()
-            .fold((text.len().min(255) as u64) << 56, |word, (at, byte)| {
-                word | u64::from(*byte) << (at * 8)
-            })
-    }
-
-    fn text(&self, text: &[u8]) -> Option<&Vec<u64>> {
-        match &self.few {
-            Some(few) => {
-                let prefix = Self::prefix(text);
-                few.iter()
-                    .find(|(p, k, _)| *p == prefix && (text.len() < 8 || k.as_ref() == text))
-                    .map(|(_, _, v)| v)
-            }
-            None => self.strs.get(text),
-        }
-    }
-
     fn scaled_bounds(bounds: &[Decimal]) -> Option<(u32, Vec<i128>)> {
         let scale = bounds.iter().map(Decimal::scale).max().unwrap_or(0);
         if scale > 18 {
@@ -239,7 +226,7 @@ impl CellSet {
     #[inline]
     fn scaled_region(
         &self,
-        cached: &mut Vec<Option<Option<Scaling>>>,
+        cached: &mut smallvec::SmallVec<[Option<Option<Scaling>>; 20]>,
         (mant, scale): (i64, u8),
     ) -> Option<usize> {
         let at = scale as usize;
@@ -273,81 +260,17 @@ impl CellSet {
         }
     }
 
-    fn numbers(
-        &self,
-        column: &Column,
-        rows: usize,
-        out: &mut [u64],
-        context: &EvaluationContext,
-    ) -> bool {
-        let words = self.words;
-        let parts = |row: usize| -> Option<(i64, u8)> {
-            match column.values {
-                Values::Scaled { mant, scale } => Some((*mant.get(row)?, *scale.get(row)?)),
-                Values::I64(values) => Some((*values.get(row)?, 0)),
-                Values::Dec(values) => {
-                    let d = values.get(row)?;
-                    Some((
-                        i64::try_from(d.mantissa()).ok()?,
-                        u8::try_from(d.scale()).ok()?,
-                    ))
-                }
-                _ => None,
-            }
-        };
-        if !matches!(
-            column.values,
-            Values::Scaled { .. } | Values::I64(_) | Values::Dec(_)
-        ) || column.len() < rows
-        {
-            return false;
-        }
-        if self.regions.is_empty() {
-            for (row, bits) in out.chunks_exact_mut(words).enumerate().take(rows) {
-                bits.copy_from_slice(&self.always);
-                if !column.valid(row) {
-                    if let Some(matched) = &self.null {
-                        Bits::or(bits, matched);
-                    }
-                }
-            }
-            return true;
-        }
-        if self.scaled.is_none() {
-            return false;
-        }
-        let mut cached: Vec<Option<Option<Scaling>>> = Vec::new();
-        for (row, bits) in out.chunks_exact_mut(words).enumerate().take(rows) {
-            if !column.valid(row) {
-                bits.copy_from_slice(&self.always);
-                if let Some(matched) = &self.null {
-                    Bits::or(bits, matched);
-                }
-                continue;
-            }
-            let fast = parts(row).and_then(|part| self.scaled_region(&mut cached, part));
-            match fast.and_then(|region| self.regions.get(region)) {
-                Some(region) => bits
-                    .iter_mut()
-                    .zip(self.always.iter().zip(region))
-                    .for_each(|(b, (a, r))| *b = a | r),
-                None => self.row_bits(column, row, (true, false, false), bits, context),
-            }
-        }
-        true
-    }
-
     fn set(bits: &mut [u64], rule: usize) {
         bits[rule / 64] |= 1 << (rule % 64);
     }
 
-    pub fn compile(cells: &[Option<&str>]) -> Result<Self, IsolateError> {
+    pub fn compile(cells: &[Option<&str>], labels: &[u64]) -> Self {
         let rules = cells.len();
         let words = rules.div_ceil(64).max(1);
         let mut always = vec![0u64; words];
         let mut equal: HashMap<Key, Vec<u64>> = HashMap::default();
         let mut ranges: Vec<(Arc<str>, Vec<usize>)> = Vec::new();
-        let mut others: Vec<(Arc<str>, Vec<usize>)> = Vec::new();
+        let mut others: Vec<(Arc<str>, u64, Vec<usize>)> = Vec::new();
         let mut bounds: Vec<Decimal> = Vec::new();
 
         for (rule, cell) in cells.iter().enumerate() {
@@ -382,30 +305,44 @@ impl CellSet {
                         None => ranges.push((Arc::from(source), vec![rule])),
                     }
                 }
-                Shape::Other => match others.iter_mut().find(|(s, _)| s.as_ref() == source) {
-                    Some((_, r)) => r.push(rule),
-                    None => others.push((Arc::from(source), vec![rule])),
-                },
+                Shape::Other => {
+                    let label = labels.get(rule).copied().unwrap_or(0);
+                    match others
+                        .iter_mut()
+                        .find(|(s, l, _)| label == 0 && *l == 0 && s.as_ref() == source)
+                    {
+                        Some((_, _, r)) => r.push(rule),
+                        None => others.push((Arc::from(source), label, vec![rule])),
+                    }
+                }
             }
         }
 
         let mut nums: Vec<(Decimal, Vec<u64>)> = Vec::new();
-        let mut strs: HashMap<Box<[u8]>, Vec<u64>> = HashMap::default();
-        let mut bools: [Option<Vec<u64>>; 2] = [None, None];
-        let mut null: Option<Vec<u64>> = None;
-        for (key, bits) in equal {
+        let mut bits: Vec<Vec<u64>> = Vec::new();
+        let mut piece = |extra: &[u64]| {
+            let mut piece = always.clone();
+            Bits::or(&mut piece, extra);
+            Pieces::intern(&mut bits, piece)
+        };
+        let other = piece(&[]);
+        let (mut null, mut truth) = (other, [other; 2]);
+        let mut keys: Vec<(u64, Box<[u8]>, u32)> = Vec::new();
+        for (key, rules) in &equal {
             match key {
                 Key::Num(n) => {
-                    bounds.push(n);
-                    nums.push((n, bits));
+                    bounds.push(*n);
+                    nums.push((*n, rules.clone()));
                 }
                 Key::Str(s) => {
-                    strs.insert(Box::from(s.as_bytes()), bits);
+                    let text = s.as_bytes();
+                    keys.push((ShortKey::of(text), Box::from(text), piece(rules)));
                 }
-                Key::Bool(b) => bools[usize::from(b)] = Some(bits),
-                Key::Null => null = Some(bits),
+                Key::Bool(b) => truth[usize::from(*b)] = piece(rules),
+                Key::Null => null = piece(rules),
             }
         }
+        keys.sort();
 
         bounds.sort();
         bounds.dedup_by(|a, b| a == b);
@@ -433,21 +370,35 @@ impl CellSet {
                                 }
                             }
                         }
-                        bits
+                        piece(&bits)
                     })
                     .collect()
             }
         };
+        let many = match keys.len() > Pieces::FEW {
+            true => keys
+                .iter()
+                .map(|(_, key, piece)| (key.clone(), *piece))
+                .collect(),
+            false => HashMap::default(),
+        };
 
+        let mut broken = vec![0u64; words];
         let others: Vec<Other> = others
             .into_iter()
-            .filter_map(|(source, rules)| {
+            .filter_map(|(source, label, rules)| {
                 let mut bits = vec![0u64; words];
                 rules.iter().for_each(|r| Self::set(&mut bits, *r));
-                LaneProgram::unary(&source).ok().map(|program| Other {
-                    program,
-                    rules: bits,
-                })
+                match LaneProgram::located(&source, ExpressionKind::Unary, label) {
+                    Ok(program) => Some(Other {
+                        program,
+                        rules: bits,
+                    }),
+                    Err(_) => {
+                        Bits::or(&mut broken, &bits);
+                        None
+                    }
+                }
             })
             .collect();
         let mut owners = vec![None; rules];
@@ -461,25 +412,29 @@ impl CellSet {
             }
         }
 
-        Ok(Self {
+        let ranged = !ranges.is_empty();
+        Self {
             rules,
             words,
-            always,
-            few: (strs.len() <= Self::FEW).then(|| {
-                strs.iter()
-                    .map(|(k, v)| (Self::prefix(k), k.clone(), v.clone()))
-                    .collect()
-            }),
+            ranged,
             scaled: Self::scaled_bounds(&bounds),
-            strs,
-            bools,
-            null,
+            overlapping: Self::dates_overlap(&keys),
+            pieces: Pieces {
+                bits,
+                null,
+                truth,
+                keys,
+                many,
+                regions,
+                other,
+                failed: other,
+            },
             bounds,
-            regions,
             others,
             owners,
             optimistic,
-        })
+            broken,
+        }
     }
 
     fn probe(bounds: &[Decimal], region: usize) -> Decimal {
@@ -616,32 +571,17 @@ impl CellSet {
         Self::run(&other.program, runner, scopes, env, rows, sink);
     }
 
-    fn matched(&self, value: &Variable) -> Option<&Vec<u64>> {
-        match value {
-            Variable::String(s) => self.text(s.as_bytes()),
-            Variable::Bool(b) => self.bools[usize::from(*b)].as_ref(),
-            Variable::Null => self.null.as_ref(),
-            _ => None,
-        }
+    fn key_date(key: &[u8], context: &EvaluationContext) -> Option<Date> {
+        let date = Date::from_text(&String::from_utf8_lossy(key), context.timezone());
+        date.is_valid().then_some(date)
     }
 
-    fn dated(&self, value: &Variable, bits: &mut [u64], context: &EvaluationContext) {
-        let Variable::Dynamic(dynamic) = value else {
-            return;
-        };
-        let Some(date) = dynamic.as_date() else {
-            return;
-        };
-        let keys: Box<dyn Iterator<Item = (&[u8], &Vec<u64>)>> = match &self.few {
-            Some(few) => Box::new(few.iter().map(|(_, k, v)| (k.as_ref(), v))),
-            None => Box::new(self.strs.iter().map(|(k, v)| (k.as_ref(), v))),
-        };
-        for (key, matched) in keys {
-            let text = Variable::String(String::from_utf8_lossy(key).as_ref().into());
-            if date.matches(&text, context) {
-                Bits::or(bits, matched);
-            }
-        }
+    fn key_dates(pieces: &Pieces, context: &EvaluationContext) -> Vec<(Date, u32)> {
+        pieces
+            .keys
+            .iter()
+            .filter_map(|(_, key, piece)| Some((Self::key_date(key, context)?, *piece)))
+            .collect()
     }
 
     fn region_at(&self, n: &Decimal) -> usize {
@@ -651,8 +591,8 @@ impl CellSet {
         }
     }
 
-    fn region(&self, n: &Decimal) -> Option<&Vec<u64>> {
-        self.regions.get(self.region_at(n))
+    pub fn ranged(&self) -> bool {
+        self.ranged
     }
 
     pub fn indexed_column(
@@ -662,163 +602,38 @@ impl CellSet {
         out: &mut Vec<u64>,
         context: &EvaluationContext,
     ) {
-        let words = self.words;
+        let mut pieces: smallvec::SmallVec<[u32; 8]> = smallvec::smallvec![0; rows];
+        self.classify(&self.pieces, column, rows, &mut pieces, context);
         out.clear();
-        out.resize(rows * words, 0);
-        let numeric = matches!(column.kind(), Kind::Num);
-        let text = matches!(column.kind(), Kind::Str);
-        let boolean = matches!(column.values, Values::Bool { .. });
-        if column.is_empty() && rows > 0 {
-            let (first, rest) = out.split_at_mut(words);
-            self.row_bits(column, 0, (numeric, text, boolean), first, context);
-            rest.chunks_exact_mut(words)
-                .for_each(|chunk| chunk.copy_from_slice(first));
+        let bits = &self.pieces.bits;
+        match self.words {
+            1 => {
+                let words: smallvec::SmallVec<[u64; 16]> =
+                    bits.iter().map(|bits| bits[0]).collect();
+                out.extend(pieces.iter().map(|piece| words[*piece as usize]));
+            }
+            _ => pieces
+                .iter()
+                .for_each(|piece| out.extend_from_slice(&bits[*piece as usize])),
+        }
+        if !self.overlapping {
             return;
         }
-        if let Values::Dict { keys, values } = column.values {
-            let dictionary = values.column();
-            let size = dictionary.len();
-            if keys.len() >= rows && size <= rows.saturating_mul(2) + 64 {
-                let mut table = Vec::new();
-                self.indexed_column(&dictionary, size, &mut table, context);
-                for (row, bits) in out.chunks_exact_mut(words).enumerate() {
-                    let code = usize::try_from(keys[row]).ok().filter(|&c| c < size);
-                    match (column.valid(row), code) {
-                        (true, Some(code)) => {
-                            bits.copy_from_slice(&table[code * words..(code + 1) * words])
-                        }
-                        _ => self.row_bits(column, row, (numeric, text, boolean), bits, context),
-                    }
-                }
-                return;
-            }
-        }
-        if numeric && self.numbers(column, rows, out, context) {
-            return;
-        }
-        if words == 1 && self.indexed_word(column, rows, out) {
-            return;
-        }
-        for row in 0..rows {
-            self.row_bits(
-                column,
-                row,
-                (numeric, text, boolean),
-                &mut out[row * words..(row + 1) * words],
-                context,
-            );
-        }
-    }
-
-    fn indexed_word(&self, column: &Column, rows: usize, out: &mut [u64]) -> bool {
-        let always = self.always[0];
-        let null = self.null.as_ref().map_or(0, |m| m[0]);
-        let word = |matched: Option<&Vec<u64>>| matched.map_or(0, |m| m[0]);
-        let texts = |offsets: &[i32], data: &[u8], out: &mut [u64]| {
-            for (row, bits) in out.iter_mut().enumerate().take(rows) {
-                *bits = always
-                    | match column.valid(row) {
-                        false => null,
-                        true => {
-                            let (a, b) = (offsets[row] as usize, offsets[row + 1] as usize);
-                            word(data.get(a..b).and_then(|t| self.text(t)))
-                        }
-                    };
-            }
-        };
-        match column.values {
-            Values::Bool { bits, offset } => {
-                let on = word(self.bools[1].as_ref());
-                let off = word(self.bools[0].as_ref());
-                for (row, out) in out.iter_mut().enumerate().take(rows) {
-                    *out = always
-                        | match column.valid(row) {
-                            false => null,
-                            true => match bits
-                                .get((offset + row) / 64)
-                                .map(|w| w >> ((offset + row) % 64) & 1 == 1)
-                            {
-                                Some(true) => on,
-                                Some(false) => off,
-                                None => 0,
-                            },
-                        };
-                }
-            }
-            Values::Text { offsets, data } if offsets.len() > rows => {
-                texts(offsets, data.as_bytes(), out)
-            }
-            Values::Utf8 { offsets, data } if offsets.len() > rows => texts(offsets, data, out),
-            _ => return false,
-        }
-        true
-    }
-
-    fn row_bits(
-        &self,
-        column: &Column,
-        row: usize,
-        (numeric, text, boolean): (bool, bool, bool),
-        bits: &mut [u64],
-        context: &EvaluationContext,
-    ) {
-        bits.copy_from_slice(&self.always);
-        if !column.valid(row) {
-            if let Some(matched) = &self.null {
-                Bits::or(bits, matched);
-            }
-            return;
-        }
-        match (numeric, text, boolean) {
-            (true, _, _) => {
-                let Some(n) = column.number(row) else {
-                    if let Some(matched) = &self.null {
-                        Bits::or(bits, matched);
-                    }
-                    return;
-                };
-                if let Some(region) = self.region(&n) {
-                    Bits::or(bits, region);
-                }
-            }
-            (_, true, _) => {
-                let matched = match column.bytes(row) {
-                    Some(text) => self.text(text),
-                    None => self.null.as_ref(),
-                };
-                if let Some(matched) = matched {
-                    Bits::or(bits, matched);
-                }
-            }
-            (_, _, true) => {
-                if let Some(matched) = column
-                    .boolean(row)
-                    .and_then(|b| self.bools[usize::from(b)].as_ref())
-                {
-                    Bits::or(bits, matched);
-                }
-            }
-            _ => {
-                let value = column.variable(row);
-                if let Some(matched) = self.matched(&value) {
-                    Bits::or(bits, matched);
-                }
-                self.dated(&value, bits, context);
-                if let Variable::Number(n) = &value {
-                    if let Some(region) = self.region(n) {
-                        Bits::or(bits, region);
-                    }
-                }
+        let dates = Self::key_dates(&self.pieces, context);
+        for (row, out) in out.chunks_exact_mut(self.words).enumerate() {
+            let Some(date) = column.date(row).filter(Date::is_valid) else {
+                continue;
+            };
+            for (_, piece) in dates.iter().filter(|(key, _)| *key == date) {
+                Bits::or(out, &bits[*piece as usize]);
             }
         }
     }
 
-    fn dates_overlap(&self) -> bool {
-        use crate::lane::date::Date;
-        let readings: Vec<(Date, Date)> = self
-            .strs
+    fn dates_overlap(keys: &[(u64, Box<[u8]>, u32)]) -> bool {
+        let readings: Vec<(Date, Date)> = keys
             .iter()
-            .filter_map(|(key, _)| {
+            .filter_map(|(_, key, _)| {
                 let text = String::from_utf8_lossy(key);
                 let here = Date::from_text(&text, Tz::UTC);
                 let there = Date::from_text(&text, Tz::Etc__GMTMinus14);
@@ -836,71 +651,38 @@ impl CellSet {
     }
 
     pub fn pieces(&self, empty: &[u64]) -> Option<Pieces> {
-        if !self.others.is_empty() || self.strs.len() > 64 || self.dates_overlap() {
+        if !self.others.is_empty() || self.pieces.keys.len() > 64 || self.overlapping {
             return None;
         }
-        let mut bits: Vec<Vec<u64>> = Vec::new();
-        let with = |extra: Option<&Vec<u64>>| {
-            let mut piece = self.always.clone();
-            if let Some(extra) = extra {
-                Bits::or(&mut piece, extra);
-            }
-            piece
-        };
-        let null = Pieces::intern(&mut bits, with(self.null.as_ref()));
-        let truth = [
-            Pieces::intern(&mut bits, with(self.bools[0].as_ref())),
-            Pieces::intern(&mut bits, with(self.bools[1].as_ref())),
-        ];
-        let keys = self
-            .strs
-            .iter()
-            .map(|(key, matched)| {
-                let piece = Pieces::intern(&mut bits, with(Some(matched)));
-                (ShortKey::of(key), key.len(), key.clone(), piece)
-            })
-            .collect();
-        let text = Pieces::intern(&mut bits, with(None));
-        let regions = self
-            .regions
-            .iter()
-            .map(|r| Pieces::intern(&mut bits, with(Some(r))))
-            .collect();
-        let other = text;
-        let failed = Pieces::intern(&mut bits, empty.to_vec());
-        Some(Pieces {
-            bits,
-            null,
-            truth,
-            keys,
-            text,
-            regions,
-            other,
-            failed,
-        })
+        let mut pieces = self.pieces.clone();
+        pieces.failed = Pieces::intern(&mut pieces.bits, empty.to_vec());
+        Some(pieces)
     }
 
-    fn piece_of(&self, pieces: &Pieces, value: &Variable, context: &EvaluationContext) -> u32 {
+    fn piece_of(&self, pieces: &Pieces, value: &Variable) -> u32 {
         match value {
             Variable::Null => pieces.null,
             Variable::Bool(b) => pieces.truth[usize::from(*b)],
-            Variable::String(s) => pieces.text(s.as_bytes()),
+            Variable::String(s) => pieces.text(s.as_bytes(), 0, s.len()),
             Variable::Number(n) => self.number_piece(pieces, n),
-            Variable::Dynamic(dynamic) => match dynamic.as_date() {
-                Some(date) => pieces
-                    .keys
-                    .iter()
-                    .find(|(_, _, key, _)| {
-                        date.matches(
-                            &Variable::String(String::from_utf8_lossy(key).as_ref().into()),
-                            context,
-                        )
-                    })
-                    .map_or(pieces.other, |(_, _, _, piece)| *piece),
-                None => pieces.other,
-            },
             _ => pieces.other,
         }
+    }
+
+    fn date_piece(
+        pieces: &Pieces,
+        date: Date,
+        dates: &std::cell::OnceCell<Vec<(Date, u32)>>,
+        context: &EvaluationContext,
+    ) -> u32 {
+        if !date.is_valid() {
+            return pieces.other;
+        }
+        dates
+            .get_or_init(|| Self::key_dates(pieces, context))
+            .iter()
+            .find(|(key, _)| *key == date)
+            .map_or(pieces.other, |(_, piece)| *piece)
     }
 
     fn number_piece(&self, pieces: &Pieces, n: &Decimal) -> u32 {
@@ -927,7 +709,8 @@ impl CellSet {
             }
             return;
         }
-        let mut cached: Vec<Option<Option<Scaling>>> = Vec::new();
+        let mut cached: smallvec::SmallVec<[Option<Option<Scaling>>; 20]> =
+            smallvec::SmallVec::new();
         for ((row, piece), part) in out.iter_mut().enumerate().zip(parts) {
             if !column.valid(row) {
                 *piece = pieces.null;
@@ -942,6 +725,51 @@ impl CellSet {
                 },
             };
         }
+    }
+
+    fn regions_into(
+        &self,
+        pieces: &Pieces,
+        column: &Column,
+        values: &[i64],
+        scale: u8,
+        out: &mut [u32],
+    ) -> bool {
+        const CHUNK: usize = 256;
+        let Some(Scaling { mult, bounds }) = self
+            .scaling(scale)
+            .filter(|scaling| !scaling.bounds.is_empty() && scaling.bounds.len() <= 16)
+        else {
+            return false;
+        };
+        let limit = (i64::MAX / mult) as u64;
+        if mult != 1 && values.iter().any(|value| value.unsigned_abs() > limit) {
+            return false;
+        }
+        for (values, out) in values.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
+            let mut regions = [0i64; CHUNK];
+            for bound in &bounds {
+                for (region, value) in regions.iter_mut().zip(values) {
+                    let value = value.wrapping_mul(mult);
+                    *region += 2 * i64::from(*bound < value) + i64::from(*bound == value);
+                }
+            }
+            for (piece, region) in out.iter_mut().zip(regions) {
+                *piece = pieces
+                    .regions
+                    .get(region as usize)
+                    .copied()
+                    .unwrap_or(pieces.other);
+            }
+        }
+        if column.validity.is_some() {
+            for (row, piece) in out.iter_mut().enumerate() {
+                if !column.valid(row) {
+                    *piece = pieces.null;
+                }
+            }
+        }
+        true
     }
 
     pub fn classify(
@@ -963,10 +791,7 @@ impl CellSet {
                 for (row, (piece, pair)) in out.iter_mut().zip(offsets.windows(2)).enumerate() {
                     *piece = match column.valid(row) {
                         false => pieces.null,
-                        true => match data.get(pair[0] as usize..pair[1] as usize) {
-                            Some(text) => pieces.text(text),
-                            None => pieces.text,
-                        },
+                        true => pieces.text(data, pair[0] as usize, pair[1] as usize),
                     };
                 }
             }
@@ -976,8 +801,8 @@ impl CellSet {
             | Values::Strs(_) => {
                 for (row, piece) in out.iter_mut().enumerate() {
                     *piece = match (column.valid(row), column.bytes(row)) {
-                        (true, Some(text)) => pieces.text(text),
-                        (true, None) => pieces.text,
+                        (true, Some(text)) => pieces.text(text, 0, text.len()),
+                        (true, None) => pieces.other,
                         (false, _) => pieces.null,
                     };
                 }
@@ -995,6 +820,12 @@ impl CellSet {
                     };
                 }
             }
+            Values::Scaled { mant, scale }
+                if mant.len() >= rows
+                    && scale.len() >= rows
+                    && rows > 0
+                    && scale[..rows].iter().fold(0, |odd, s| odd | (s ^ scale[0])) == 0
+                    && self.regions_into(pieces, column, &mant[..rows], scale[0], out) => {}
             Values::Scaled { mant, scale } if mant.len() >= rows && scale.len() >= rows => self
                 .numbers_into(
                     pieces,
@@ -1016,7 +847,7 @@ impl CellSet {
                 }),
                 out,
             ),
-            Values::Dict { keys, values } => {
+            Values::Dict { keys, values } if values.len() <= rows.saturating_mul(2) + 64 => {
                 let dictionary = values.column();
                 let size = dictionary.len();
                 let mut coded = vec![0u32; size];
@@ -1033,8 +864,13 @@ impl CellSet {
                 }
             }
             _ => {
+                let dates = std::cell::OnceCell::new();
                 for (row, piece) in out.iter_mut().enumerate() {
-                    *piece = self.piece_of(pieces, &column.variable(row), context);
+                    *piece = match (column.date(row), column.borrowed(row)) {
+                        (Some(date), _) => Self::date_piece(pieces, date, &dates, context),
+                        (None, Some(value)) => self.piece_of(pieces, value),
+                        (None, None) => self.piece_of(pieces, &column.variable(row)),
+                    };
                 }
             }
         }
@@ -1061,12 +897,17 @@ impl CellSet {
             let p = other.program.program();
             !p.opaque()
                 && !p.writes_env
+                && !p.draws
                 && p.site_keys.iter().all(|key| key.as_deref() == Some("$"))
         })
     }
 
     pub fn others(&self) -> usize {
         self.others.len()
+    }
+
+    pub fn broken(&self) -> &[u64] {
+        &self.broken
     }
 
     pub fn other(&self, index: usize) -> Option<(&LaneProgram, &[u64])> {

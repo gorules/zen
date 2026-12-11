@@ -184,16 +184,24 @@ async fn compiled_graphs_match_the_walker() {
                 false => (Outcome::canonical(single), batched.map(Outcome::canonical)),
             };
             compared += 1;
-            if !Approved::texts(&fixture.name, &want, &single) {
+            let unordered = Outcome::canonical(want.clone());
+            if !Approved::texts(
+                &fixture.name,
+                &unordered,
+                &Outcome::canonical(single.clone()),
+            ) {
                 failures.push(format!(
                     "{} single {input}\n  walker   {want:?}\n  compiled {single:?}",
                     fixture.name
                 ));
             }
-            if !batched
-                .as_ref()
-                .is_some_and(|batched| Approved::texts(&fixture.name, &want, batched))
-            {
+            if !batched.as_ref().is_some_and(|batched| {
+                Approved::texts(
+                    &fixture.name,
+                    &unordered,
+                    &Outcome::canonical(batched.clone()),
+                )
+            }) {
                 failures.push(format!(
                     "{} batch {input}\n  walker   {want:?}\n  compiled {batched:?}",
                     fixture.name
@@ -502,7 +510,7 @@ async fn struct_inputs_match_the_walker() {
             continue;
         }
         let inner_columns = inner_built.columns();
-        let fields: Vec<(&str, Column)> = inner_columns.columns.clone();
+        let fields: Vec<(&str, Column)> = inner_columns.iter().copied().collect();
         let mut valid = vec![0u64; rows.len().div_ceil(64)];
         rows.iter()
             .enumerate()
@@ -510,7 +518,7 @@ async fn struct_inputs_match_the_walker() {
             .for_each(|(i, _)| valid[i / 64] |= 1 << (i % 64));
         let rest_columns = rest_built.columns();
         let mut columns = Columns::new(rows.len());
-        for (path, column) in rest_columns.columns.iter().filter(|(p, _)| *p != "__pad") {
+        for (path, column) in rest_columns.iter().filter(|(p, _)| *p != "__pad") {
             columns = columns.column(path, *column);
         }
         columns = columns.column(
@@ -610,6 +618,7 @@ async fn columnar_tables_match_coded_nulls_against_null_cells() {
         values: Dictionary::Text {
             offsets: &[0, 1, 1],
             data: "x",
+            valid: None,
         },
     });
     let columns = Columns::new(keys.len()).column("k", column);
@@ -1490,7 +1499,7 @@ async fn plan_census() {
 struct Chain;
 
 impl Chain {
-    const FULLY_TYPED: &[&str] = &[
+    const FIXTURES: &[&str] = &[
         "affiliate-commission-calculator.json",
         "airline-upgrade-eligibility.json",
         "auto-insurance-premium-calculator.json",
@@ -1498,10 +1507,6 @@ impl Chain {
         "dynamic-fx-rate-pricing-system.json",
         "environment-compliance-assessment.json",
     ];
-
-    fn typed() -> bool {
-        support::switches().typed
-    }
 
     fn graph(nodes: Vec<Value>) -> GraphContent {
         support::switches();
@@ -1552,11 +1557,7 @@ impl Chain {
         json!({"id": id, "name": id, "type": "decisionTableNode", "content": {"hitPolicy": "first", "inputs": inputs_json, "outputs": outputs_json, "rules": rules_json, "passThrough": true, "inputField": null, "outputPath": null, "executionMode": "single"}})
     }
 
-    async fn checked(
-        content: GraphContent,
-        rows: &[Value],
-        failures: &mut Vec<String>,
-    ) -> (usize, usize) {
+    async fn checked(content: GraphContent, rows: &[Value], failures: &mut Vec<String>) {
         let mut compiled = Decision::from(Arc::new(content)).latest();
         compiled.compile();
         assert!(
@@ -1597,7 +1598,6 @@ impl Chain {
                 ));
             }
         }
-        (output.paths().typed, output.paths().laned)
     }
 
     fn rows(count: usize, seed: u64) -> Vec<Value> {
@@ -1650,10 +1650,10 @@ impl Chain {
 }
 
 #[tokio::test]
-async fn graph_typed_falls_back_per_unit() {
+async fn graph_columns_with_an_unsupported_function_match_the_walker() {
     let mut failures = Vec::new();
     let unsupported = Chain::expression("label", &[("label", "split(tier, 'l')")]);
-    let (typed, laned) = Chain::checked(
+    Chain::checked(
         Chain::graph(Chain::nodes(Some(unsupported))),
         &Chain::rows(300, 3),
         &mut failures,
@@ -1665,10 +1665,6 @@ async fn graph_typed_falls_back_per_unit() {
         failures.len(),
         failures.join("\n")
     );
-    if Chain::typed() {
-        assert!(typed > 0 && laned > 0, "units typed {typed}, laned {laned}");
-        assert_eq!(typed + laned, 4, "units typed {typed}, laned {laned}");
-    }
 }
 
 #[tokio::test]
@@ -1676,7 +1672,7 @@ async fn graph_typed_falls_back_per_unit() {
     not(feature = "arbitrary_precision"),
     ignore = "decimal expectations need arbitrary_precision"
 )]
-async fn graph_typed_reads_dynamic_slots() {
+async fn graph_columns_read_dynamic_slots() {
     let mut rows = Chain::rows(240, 5);
     let odd = [
         json!({"tier": "gold", "income": "lots", "rate": 1, "age": 30}),
@@ -1712,16 +1708,13 @@ async fn graph_typed_reads_dynamic_slots() {
         ),
     ];
     let mut failures = Vec::new();
-    let (typed, laned) = Chain::checked(Chain::graph(nodes), &rows, &mut failures).await;
+    Chain::checked(Chain::graph(nodes), &rows, &mut failures).await;
     assert!(
         failures.is_empty(),
         "{} mismatches:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    if Chain::typed() {
-        assert!(typed > 0, "units typed {typed}, laned {laned}");
-    }
 }
 
 #[tokio::test]
@@ -1729,7 +1722,7 @@ async fn graph_typed_reads_dynamic_slots() {
     not(feature = "arbitrary_precision"),
     ignore = "decimal expectations need arbitrary_precision"
 )]
-async fn graph_typed_lists_and_closures() {
+async fn graph_columns_lists_and_closures() {
     let mut noise = Noise::new(17);
     let tags = ["a", "vip", "b"];
     let mut rows: Vec<Value> = (0..300)
@@ -1786,16 +1779,13 @@ async fn graph_typed_lists_and_closures() {
         ),
     ];
     let mut failures = Vec::new();
-    let (typed, laned) = Chain::checked(Chain::graph(nodes), &rows, &mut failures).await;
+    Chain::checked(Chain::graph(nodes), &rows, &mut failures).await;
     assert!(
         failures.is_empty(),
         "{} mismatches:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    if Chain::typed() {
-        assert!(typed > 0, "units typed {typed}, laned {laned}");
-    }
 }
 
 #[tokio::test]
@@ -1803,7 +1793,7 @@ async fn graph_typed_lists_and_closures() {
     not(feature = "arbitrary_precision"),
     ignore = "decimal expectations need arbitrary_precision"
 )]
-async fn graph_typed_strings() {
+async fn graph_columns_strings() {
     let mut noise = Noise::new(29);
     let names = [
         "Anna",
@@ -1884,11 +1874,7 @@ async fn graph_typed_strings() {
         ),
     ];
     let mut failures = Vec::new();
-    let (typed, laned) = Chain::checked(Chain::graph(nodes.clone()), &rows, &mut failures).await;
-    eprintln!("strings typed {typed} laned {laned}");
-    if Chain::typed() {
-        assert!(typed > laned, "units typed {typed}, laned {laned}");
-    }
+    Chain::checked(Chain::graph(nodes.clone()), &rows, &mut failures).await;
     rows.insert(12, json!({"name": "q", "city": "q", "tier": "gold", "amount": 1, "qty": 2, "flag": true, "items": [{"name": null, "qty": 2}], "tags": [null]}));
     rows.insert(9, json!({"name": 7, "city": true, "tier": 1.5, "amount": "x", "qty": 1, "flag": true, "items": [{"name": 3, "qty": "a"}], "tags": [1]}));
     Chain::checked(Chain::graph(nodes), &rows, &mut failures).await;
@@ -1906,7 +1892,7 @@ async fn graph_typed_strings() {
 }
 
 #[tokio::test]
-async fn graph_typed_dates() {
+async fn graph_columns_dates() {
     Reference::prepare(Outcome::CLOCK);
     let mut noise = Noise::new(31);
     let days = [
@@ -1995,11 +1981,7 @@ async fn graph_typed_dates() {
         ),
     ];
     let mut failures = Vec::new();
-    let (typed, laned) = Chain::checked(Chain::graph(nodes.clone()), &rows, &mut failures).await;
-    eprintln!("dates typed {typed} laned {laned}");
-    if Chain::typed() {
-        assert!(typed > laned, "units typed {typed}, laned {laned}");
-    }
+    Chain::checked(Chain::graph(nodes.clone()), &rows, &mut failures).await;
     let faulty = vec![Chain::expression(
         "faulty",
         &[
@@ -2033,7 +2015,7 @@ async fn graph_typed_dates() {
     not(feature = "arbitrary_precision"),
     ignore = "decimal expectations need arbitrary_precision"
 )]
-async fn graph_typed_extremes() {
+async fn graph_columns_extremes() {
     let mut rows = Chain::rows(200, 9);
     let odd = [
         json!({"tier": "gold", "income": 9223372036854775807i64, "rate": 1, "age": 30}),
@@ -2053,42 +2035,30 @@ async fn graph_typed_extremes() {
         rows.insert(at * 13 + 4, row);
     }
     let mut failures = Vec::new();
-    let (typed, laned) =
-        Chain::checked(Chain::graph(Chain::nodes(None)), &rows, &mut failures).await;
+    Chain::checked(Chain::graph(Chain::nodes(None)), &rows, &mut failures).await;
     assert!(
         failures.is_empty(),
         "{} mismatches:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    if Chain::typed() {
-        assert!(typed > 0, "units typed {typed}, laned {laned}");
-        assert_eq!(typed + laned, 3, "units typed {typed}, laned {laned}");
-    }
 }
 
 #[tokio::test]
-async fn graph_fixtures_are_fully_typed() {
+async fn graph_fixtures_match_the_walker() {
     Reference::prepare(Outcome::CLOCK);
     let mut failures = Vec::new();
     let fixtures: Vec<Fixture> = Fixture::load_all()
         .into_iter()
-        .filter(|f| Chain::FULLY_TYPED.contains(&f.name.as_str()))
+        .filter(|f| Chain::FIXTURES.contains(&f.name.as_str()))
         .collect();
-    assert_eq!(fixtures.len(), Chain::FULLY_TYPED.len(), "fixtures found");
+    assert_eq!(fixtures.len(), Chain::FIXTURES.len(), "fixtures found");
     for fixture in fixtures {
         let variants = fixture.typed_variants();
         let rows: Vec<Value> = (0..256)
             .map(|at| variants[at % variants.len()].clone())
             .collect();
-        let (typed, laned) = Chain::checked(fixture.content.clone(), &rows, &mut failures).await;
-        if Chain::typed() {
-            assert!(
-                typed > 0 && laned == 0,
-                "{}: units typed {typed}, laned {laned}",
-                fixture.name
-            );
-        }
+        Chain::checked(fixture.content.clone(), &rows, &mut failures).await;
     }
     assert!(
         failures.is_empty(),

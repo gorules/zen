@@ -5,27 +5,53 @@ use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal, Sto
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Binding, CellSet, LaneProgram, LaneRunner, Values};
+use zen_expression::lane::{
+    Binding, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Term, Values,
+};
 use zen_expression::Variable;
 
 pub(super) type OutputCell = (Option<Literal>, Option<OutSource>);
+
+#[derive(Clone, Copy)]
+pub(super) enum Dollar<'r> {
+    Path(&'r str),
+    Column(LaneColumn<'r>),
+}
+
+pub(super) enum Held<'v> {
+    Path(String),
+    Column(LaneColumn<'v>),
+}
+
+impl Held<'_> {
+    pub(super) fn dollar(&self) -> Dollar<'_> {
+        match self {
+            Held::Path(path) => Dollar::Path(path),
+            Held::Column(column) => Dollar::Column(*column),
+        }
+    }
+}
 type BuiltCache = ahash::HashMap<(u64, usize, u8), Option<Rc<Built>>>;
 
 #[derive(Default)]
 pub(super) struct OutputCells<'c> {
-    cells: ahash::HashMap<&'c str, OutputCell>,
-    many: ahash::HashMap<Vec<(String, &'c str)>, Option<LaneProgram>>,
+    cells: ahash::HashMap<&'c Term, OutputCell>,
+    many: ahash::HashMap<Vec<(String, &'c Term, u64)>, Option<LaneProgram>>,
 }
 
 impl<'c> OutputCells<'c> {
-    pub(super) fn cell(&mut self, cell: &'c str) -> &OutputCell {
+    pub(super) fn cell(&mut self, cell: &'c Term) -> &OutputCell {
         self.cells
             .entry(cell)
             .or_insert_with(|| Self::summary(cell))
     }
 
-    fn summary(cell: &str) -> OutputCell {
-        let Ok(program) = LaneProgram::standard(cell) else {
+    fn summary(cell: &Term) -> OutputCell {
+        if let Some(value) = cell.source().and_then(SourceInfo::constant) {
+            let literal = Literal::of(&value);
+            return (literal.clone(), literal.map(OutSource::Literal));
+        }
+        let Ok(program) = LaneProgram::compile_term(cell, 0) else {
             return (None, None);
         };
         let literal = program.literal();
@@ -56,13 +82,13 @@ impl<'c> OutputCells<'c> {
         (constant, source)
     }
 
-    pub(super) fn many(&mut self, entries: &[(String, &'c str)]) -> Option<LaneProgram> {
+    pub(super) fn many(&mut self, entries: &[(String, &'c Term, u64)]) -> Option<LaneProgram> {
         self.many
             .entry(entries.to_vec())
             .or_insert_with(|| {
-                let refs: Vec<(&str, &str)> =
-                    entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-                LaneProgram::compile_many(&refs, false).ok()
+                let owned = entries.iter().map(|(k, v, _)| (k.clone(), (*v).clone()));
+                let labels: Vec<u64> = entries.iter().map(|(_, _, label)| *label).collect();
+                LaneProgram::compile_terms(owned.collect(), &labels).ok()
             })
             .clone()
     }
@@ -127,16 +153,24 @@ impl Table {
         bound: &Bound,
         cells: &CellSet,
         other: usize,
-        reference: &str,
+        dollar: Dollar,
         rows: &[usize],
         mut sink: impl FnMut(usize, bool),
     ) {
         let Some((program, _)) = cells.other(other).filter(|_| !rows.is_empty()) else {
             return;
         };
-        let bind = |key: &str| Self::rebound(bound, reference, key).unwrap_or(Binding::Row);
+        let bind = |key: &str| Self::rebound(bound, dollar, key).unwrap_or(Binding::Row);
         let mut outs = Outs::take();
-        bound.export_with(runner, program, Some(rows), &bind, &mut outs, |_, _, _| {});
+        match dollar {
+            Dollar::Path(_) => {
+                bound.export_with(runner, program, Some(rows), &bind, &mut outs, |_, _, _| {})
+            }
+            Dollar::Column(column) => {
+                let columns = bound.columns.over().column("$", column);
+                bound.export_over(&columns, runner, program, Some(rows), &bind, &mut outs);
+            }
+        }
         let truths = outs
             .first_mut()
             .map(|out| Leaf::typed(Array::from_output(out)).truths(rows.len()));
@@ -145,26 +179,31 @@ impl Table {
         }
     }
 
-    fn rebound(bound: &Bound, reference: &str, key: &str) -> Option<Binding> {
+    fn rebound(bound: &Bound, dollar: Dollar, key: &str) -> Option<Binding> {
         let rest = match key.strip_prefix('$') {
             Some(rest) if rest.is_empty() || rest.starts_with('.') => rest,
             Some(_) if !key.starts_with("$nodes") => return None,
             _ => return Some((bound.bind)(key)),
         };
-        match (bound.bind)(&format!("{reference}{rest}")) {
-            Binding::Row => None,
-            binding => Some(binding),
+        match dollar {
+            Dollar::Path(reference) => match (bound.bind)(&format!("{reference}{rest}")) {
+                Binding::Row => None,
+                binding => Some(binding),
+            },
+            Dollar::Column(_) => rest
+                .is_empty()
+                .then_some(Binding::Column(bound.columns.len())),
         }
     }
 
-    pub(super) fn referenced(bound: &Bound, cells: &CellSet, reference: &str) -> bool {
+    pub(super) fn referenced(bound: &Bound, cells: &CellSet, dollar: Dollar) -> bool {
         (0..cells.others()).all(|other| {
             cells.other(other).is_some_and(|(program, _)| {
                 let p = program.program();
                 !p.opaque()
                     && p.site_keys.iter().all(|key| {
                         key.as_deref()
-                            .is_some_and(|key| Self::rebound(bound, reference, key).is_some())
+                            .is_some_and(|key| Self::rebound(bound, dollar, key).is_some())
                     })
             })
         })
@@ -308,7 +347,7 @@ impl Table {
                 }
                 OutSource::Path(path) => match (bound.bind)(path) {
                     Binding::Column(index) => {
-                        let (_, column) = bound.columns.columns.get(index)?;
+                        let (_, column) = bound.columns.get(index)?;
                         match column.values {
                             Values::Any(_) | Values::List { .. } | Values::Dict { .. } => None,
                             _ => Some(Array::gather(column, lanes)),
@@ -562,9 +601,47 @@ impl Table {
         Leaf::typed(builder.finish())
     }
 
+    fn single<'a>(&self, first: &First, slots: usize) -> (Vec<Leaf<'a>>, Vec<Mask<'a>>, Vec<u64>) {
+        let positions = &self.positions;
+        let code = first.codes[0];
+        let rule = first.rule(code);
+        let computed = first.computed(code).is_some();
+        let on: Rc<[u64]> = Rc::from([1u64]);
+        let off: Rc<[u64]> = Rc::from([0u64]);
+        let mut columns = Vec::with_capacity(slots);
+        let mut present = Vec::with_capacity(slots);
+        for slot in 0..slots {
+            let index = rule.and_then(|rule| positions[rule * slots + slot]);
+            let value = match (rule, index, computed) {
+                (Some(_), Some(index), true) => first.value(0, index as usize),
+                (Some(rule), Some(_), false) => self
+                    .literal_at(rule, slot, slots, positions)
+                    .flatten()
+                    .map_or(Variable::Null, Literal::variable),
+                _ => Variable::Null,
+            };
+            present.push(Mask::Bits(match index {
+                Some(_) => on.clone(),
+                None => off.clone(),
+            }));
+            columns.push(match value {
+                Variable::Null => Leaf::typed(Array::parts(
+                    Store::Any(vec![Variable::Null]),
+                    Some(vec![0]),
+                    1,
+                )),
+                value => Leaf::Any(Rc::from([value])),
+            });
+        }
+        (columns, present, vec![u64::from(code < 0)])
+    }
+
     pub fn columns<'a>(&self, first: First) -> (Vec<Leaf<'a>>, Vec<Mask<'a>>, Vec<u64>) {
         let rows = first.codes.len();
         let slots = self.all_paths.len();
+        if rows == 1 {
+            return self.single(&first, slots);
+        }
         let positions = &self.positions;
         let entries = first.entries();
         let mut flags = vec![0u8; entries + 1];

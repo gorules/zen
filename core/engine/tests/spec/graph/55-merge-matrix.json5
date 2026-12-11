@@ -677,3 +677,75 @@
   ],
 }
 
+
+{
+  name: "an equal nested null from two parents survives the join at the output",
+  graph: {
+    nodes: [
+      {expression: "e1", passThrough: true, fields: {k: "n"}},
+      {table: "t", hit: "collect", inputs: ["k", "n", null], outputs: ["hit"], passThrough: true, outputPath: "res", rules: [
+        ["[0..50]", "!= 5", "", "1"],
+        ["", "", "", "10"],
+      ]},
+    ],
+    edges: ["input -> e1", "e1 -> t", "e1 -> output", "t -> output"],
+  },
+  cases: [
+    [{cust: {tier: null}}, {cust: {tier: null}, res: [{hit: 10}]}],
+    [{cust: {tier: null, age: 2}, n: 7}, {cust: {age: 2, tier: null}, k: 7, n: 7, res: [{hit: 1}, {hit: 10}]}],
+    [{cust: {tier: "x"}}, {cust: {tier: "x"}, res: [{hit: 10}]}],
+  ],
+}
+
+{
+  name: "a hosted collect table with passThrough keeps an equal nested null",
+  graph: {
+    nodes: [
+      {expression: "e1", passThrough: true, fields: {k: "n"}},
+      {table: "t", hit: "collect", inputs: ["k", null], outputs: ["hit"], passThrough: true, outputPath: "res", rules: [
+        ["[0..50]", "$ != null", "1"],
+        ["", "", "10"],
+      ]},
+    ],
+    edges: ["input -> e1", "e1 -> t", "e1 -> output", "t -> output"],
+  },
+  cases: [
+    [{cust: {tier: null}, n: 7}, {cust: {tier: null}, k: 7, n: 7, res: [{hit: 1}, {hit: 10}]}],
+    [{cust: {tier: null}}, {cust: {tier: null}, res: [{hit: 10}]}],
+    [{cust: {tier: "x", age: null}, n: 60}, {cust: {age: null, tier: "x"}, k: 60, n: 60, res: [{hit: 10}]}],
+  ],
+}
+
+// --- An array from a function at the next node ----------------------------------------------------
+// A function can return an array, so the next node's input may be one. An expression node fails
+// on a bare identifier read from an array input, while a table reads the same field as null.
+{
+  name: "an expression after a function returning an array fails on a bare read",
+  graph: {
+    nodes: [
+      {function: "f", source: """export const handler = async (input) => input.a;"""},
+      {expression: "e", fields: {y: "x"}},
+    ],
+  },
+  cases: [
+    [{a: [{x: 1}]}, "!error"],
+    [{a: [1]}, "!error"],
+    [{a: {x: 1}}, {y: 1}],
+    [{a: 5}, {}],
+  ],
+}
+
+{
+  name: "a table after a function returning an array reads the field as null",
+  graph: {
+    nodes: [
+      {function: "f", source: """export const handler = async (input) => input.a;"""},
+      {table: "t", inputs: ["x"], outputs: ["r"], rules: [["1", "'one'"], ["", "'other'"]]},
+    ],
+  },
+  cases: [
+    [{a: [{x: 1}]}, {r: "other"}],
+    [{a: 5}, {r: "other"}],
+    [{a: {x: 1}}, {r: "one"}],
+  ],
+}

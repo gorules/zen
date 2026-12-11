@@ -1,4 +1,5 @@
-use super::{Array, Bits, Literal, Store};
+use super::{Array, Bits, Leaf, Literal, Store};
+use rust_decimal::Decimal;
 use zen_expression::lane::{Column, Dictionary, Scaled, Values};
 use zen_expression::Variable;
 
@@ -7,6 +8,7 @@ pub(crate) struct ColumnBuilder {
     kind: Option<u8>,
     mant: Vec<i64>,
     scale: Vec<u8>,
+    wide: Vec<(u32, Decimal)>,
     bits: Vec<u64>,
     offsets: Vec<i32>,
     data: String,
@@ -29,6 +31,21 @@ impl ColumnBuilder {
             capacity: rows,
             ..Default::default()
         }
+    }
+
+    pub fn woven(
+        sources: &[Leaf],
+        located: impl ExactSizeIterator<Item = Option<(usize, usize)>>,
+    ) -> Array {
+        let views: Vec<Column> = sources.iter().map(Leaf::column).collect();
+        let mut builder = Self::with_capacity(located.len());
+        for at in located {
+            match at.and_then(|(piece, at)| Some((views.get(piece)?, at))) {
+                Some((view, at)) => builder.push_cell(view, at),
+                None => builder.push_null(),
+            }
+        }
+        builder.finish()
     }
 
     pub fn null_at(column: &Column, row: usize) -> bool {
@@ -91,10 +108,11 @@ impl ColumnBuilder {
     fn degrade(&mut self) {
         let typed = Array {
             values: match self.kind {
-                Some(Self::NUM) => Store::Scaled {
-                    mant: std::mem::take(&mut self.mant),
-                    scale: std::mem::take(&mut self.scale),
-                },
+                Some(Self::NUM) => Store::numbers(
+                    std::mem::take(&mut self.mant),
+                    std::mem::take(&mut self.scale),
+                    &self.wide,
+                ),
                 Some(Self::BOOL) => Store::Bool(std::mem::take(&mut self.bits)),
                 Some(Self::TEXT) => Store::Text {
                     offsets: std::mem::take(&mut self.offsets),
@@ -124,10 +142,7 @@ impl ColumnBuilder {
                 None => self.push_null(),
             },
             Values::Dec(values) => match values.get(row) {
-                Some(d) => match Scaled::parts(d) {
-                    Some((m, s)) => self.push_scaled(m, s),
-                    None => self.push_variable(Variable::Number(*d)),
-                },
+                Some(d) => self.push_number(*d),
                 None => self.push_null(),
             },
             Values::Bool { .. } => match column.boolean(row) {
@@ -138,33 +153,39 @@ impl ColumnBuilder {
                 Some(text) => self.push_text(text),
                 None => self.push_null(),
             },
-            Values::Dict { keys, values } => match keys
-                .get(row)
-                .and_then(|k| usize::try_from(*k).ok())
-            {
-                None => self.push_null(),
-                Some(code) => match values {
-                    Dictionary::Scaled { mant, scale } => match (mant.get(code), scale.get(code)) {
-                        (Some(m), Some(s)) => self.push_scaled(*m, *s),
-                        _ => self.push_null(),
-                    },
-                    Dictionary::Text { offsets, data } => {
-                        let text = offsets
-                            .get(code)
-                            .zip(offsets.get(code + 1))
-                            .and_then(|(a, b)| data.get(*a as usize..*b as usize));
-                        match text {
-                            Some(text) => self.push_text(text),
-                            None => self.push_null(),
+            Values::Dict { keys, values } => {
+                match keys.get(row).and_then(|k| usize::try_from(*k).ok()) {
+                    None => self.push_null(),
+                    Some(code) if !values.valid(code) => self.push_null(),
+                    Some(code) => match values {
+                        Dictionary::Scaled { mant, scale, .. } => {
+                            match (mant.get(code), scale.get(code)) {
+                                (Some(m), Some(s)) => self.push_scaled(*m, *s),
+                                _ => self.push_null(),
+                            }
                         }
-                    }
-                    Dictionary::Bool { bits } => self.push_bool(Bits::get(bits, code)),
-                    Dictionary::Any(values) => {
-                        self.push_variable(values.get(code).cloned().unwrap_or(Variable::Null))
-                    }
-                    Dictionary::Column(inner) => self.push_cell(inner, code),
-                },
-            },
+                        Dictionary::Dec { values, .. } => match values.get(code) {
+                            Some(value) => self.push_number(*value),
+                            None => self.push_null(),
+                        },
+                        Dictionary::Text { offsets, data, .. } => {
+                            let text = offsets
+                                .get(code)
+                                .zip(offsets.get(code + 1))
+                                .and_then(|(a, b)| data.get(*a as usize..*b as usize));
+                            match text {
+                                Some(text) => self.push_text(text),
+                                None => self.push_null(),
+                            }
+                        }
+                        Dictionary::Bool { bits, .. } => self.push_bool(Bits::get(bits, code)),
+                        Dictionary::Any(values) => {
+                            self.push_variable(values.get(code).cloned().unwrap_or(Variable::Null))
+                        }
+                        Dictionary::Column(inner) => self.push_cell(inner, code),
+                    },
+                }
+            }
             Values::Any(values) => {
                 self.push_variable(values.get(row).cloned().unwrap_or(Variable::Null))
             }
@@ -177,15 +198,24 @@ impl ColumnBuilder {
             self.start(Self::NUM);
         }
         if self.kind != Some(Self::NUM) {
-            return self.push_variable(Variable::Number(rust_decimal::Decimal::new(
-                mant,
-                scale as u32,
-            )));
+            return self.push_any(Variable::Number(Decimal::new(mant, u32::from(scale))));
         }
         let row = self.open();
         self.mark(row);
         self.mant.push(mant);
         self.scale.push(scale);
+    }
+
+    fn push_number(&mut self, value: Decimal) {
+        let parts = Scaled::parts(&value);
+        let (mant, scale) = parts.unwrap_or_default();
+        if parts.is_none() {
+            if !matches!(self.kind, None | Some(Self::NUM)) {
+                return self.push_any(Variable::Number(value));
+            }
+            self.wide.push((self.rows as u32, value));
+        }
+        self.push_scaled(mant, scale)
     }
 
     pub fn push_text(&mut self, text: &str) {
@@ -217,10 +247,7 @@ impl ColumnBuilder {
         match literal {
             Literal::Null => self.push_null(),
             Literal::Array(_) | Literal::Object(_) => self.push_any(literal.variable()),
-            Literal::Num(n) => match Scaled::parts(n) {
-                Some((m, s)) => self.push_scaled(m, s),
-                None => self.push_any(Variable::Number(*n)),
-            },
+            Literal::Num(n) => self.push_number(*n),
             Literal::Str(text) => self.push_text(text),
             Literal::Bool(b) => self.push_bool(*b),
         }
@@ -241,11 +268,7 @@ impl ColumnBuilder {
         let typed = |kind: u8| self.kind.is_none_or(|k| k == kind);
         match &value {
             Variable::Null => return self.push_null(),
-            Variable::Number(n) if typed(Self::NUM) => {
-                if let Some((m, s)) = Scaled::parts(n) {
-                    return self.push_scaled(m, s);
-                }
-            }
+            Variable::Number(n) if typed(Self::NUM) => return self.push_number(*n),
             Variable::String(text) if typed(Self::TEXT) => return self.push_text(text),
             Variable::Bool(b) if typed(Self::BOOL) => return self.push_bool(*b),
             _ => {}
@@ -271,10 +294,7 @@ impl ColumnBuilder {
 
     pub fn finish(mut self) -> Array {
         let values = match self.kind {
-            Some(Self::NUM) => Store::Scaled {
-                mant: self.mant,
-                scale: self.scale,
-            },
+            Some(Self::NUM) => Store::numbers(self.mant, self.scale, &self.wide),
             Some(Self::BOOL) => Store::Bool(self.bits),
             Some(Self::TEXT) => Store::Text {
                 offsets: self.offsets,

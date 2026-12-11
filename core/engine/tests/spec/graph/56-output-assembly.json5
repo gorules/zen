@@ -180,9 +180,9 @@
     edges: ["request -> a", "request -> b"],
   },
   cases: [
-    [{v: 2}, {k: 2, nested: {x: 2, y: 1}}],
-    [{v: null}, {nested: {y: 1}}],
-    [{}, {nested: {y: 1}}],
+    {input: {v: 2}, output: {k: 2, nested: {x: 2, y: 1}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
+    {input: {v: null}, output: {nested: {y: 1}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
+    {input: {}, output: {nested: {y: 1}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
   ],
 }
 
@@ -197,8 +197,8 @@
     edges: ["request -> a", "request -> b"],
   },
   cases: [
-    [{v: 2}, {k: "a", nested: {x: 1, y: 1}}],
-    [{v: null}, {k: "a", nested: {x: 1, y: 1}}],
+    {input: {v: 2}, output: {k: "a", nested: {x: 1, y: 1}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
+    {input: {v: null}, output: {k: "a", nested: {x: 1, y: 1}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
   ],
 }
 
@@ -268,9 +268,9 @@
     edges: ["request -> a", "request -> b", "request -> c"],
   },
   cases: [
-    [{v: "c"}, {r: {shared: "c", x: {a: 1, b: 2}, y: [3]}}],
-    [{v: null}, {r: {x: {a: 1, b: 2}, y: [3]}}],
-    [{}, {r: {x: {a: 1, b: 2}, y: [3]}}],
+    {input: {v: "c"}, output: {r: {shared: "c", x: {a: 1, b: 2}, y: [3]}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
+    {input: {v: null}, output: {r: {x: {a: 1, b: 2}, y: [3]}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
+    {input: {}, output: {r: {x: {a: 1, b: 2}, y: [3]}}, engines: {modes: ["traced"], intended: true, why: "the release walker merges the graph result in place into the first merged leaf's nested objects, so its trace shows the other leaves' keys; compiled traces show each node's own output"}},
   ],
 }
 

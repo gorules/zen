@@ -6,10 +6,10 @@ mod fused;
 mod profile;
 mod strict;
 
-use crate::compiled::bound::{Bound, Outs};
+use crate::compiled::bound::{Bound, Outs, Scopes};
 use crate::compiled::leaf::{Array, Bits, Dict, Literal, Store};
 use crate::compiled::trace::record::FieldColumn;
-use cells::{Built, OutputCells};
+use cells::{Built, Dollar, Held, OutputCells};
 pub(crate) use dispatch::Dispatch;
 pub(crate) use first::First;
 use fused::FusedCells;
@@ -22,10 +22,9 @@ use std::sync::Arc;
 use strict::Strict;
 pub(crate) use strict::{Matching, Picked};
 use zen_expression::lane::{
-    Binding, CellEnv, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, SourceInfo, Values,
+    Binding, CellEnv, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, Term, Values,
 };
-use zen_expression::typed::TableSpec;
-use zen_expression::Variable;
+use zen_expression::{ExpressionKind, Variable};
 
 pub(crate) enum Column {
     Field {
@@ -38,13 +37,36 @@ pub(crate) enum Column {
         empty: Vec<u64>,
         owners: Vec<Option<usize>>,
         optimistic: Vec<u64>,
+        field: Option<Box<LaneProgram>>,
     },
 }
 
-enum Deferred {
+impl Column {
+    fn field(&self) -> Option<&LaneProgram> {
+        match self {
+            Column::Field { field, .. } => Some(field),
+            Column::Plain { field, .. } => field.as_deref(),
+        }
+    }
+}
+
+pub(super) struct Evaluated<'b> {
+    direct: Option<LaneColumn<'b>>,
+    typed: Option<Array>,
+    failed: Vec<bool>,
+}
+
+impl Evaluated<'_> {
+    fn column(&self) -> Option<LaneColumn<'_>> {
+        self.direct
+            .or_else(|| self.typed.as_ref().map(Array::column))
+    }
+}
+
+enum Deferred<'v> {
     Field {
         column: usize,
-        reference: Option<String>,
+        reference: Option<Held<'v>>,
         values: Vec<Variable>,
         scopes: Option<Vec<zen_expression::Scope>>,
         memo: Vec<Option<bool>>,
@@ -94,7 +116,9 @@ impl Kind {
             Store::Scaled { .. } => Some(Kind::Num),
             Store::Text { .. } => Some(Kind::Text),
             Store::Bool(_) => Some(Kind::Bool),
-            Store::Coded { .. } | Store::List { .. } | Store::Dec(_) => Some(Kind::Any),
+            Store::Dec(_) | Store::Coded { .. } | Store::List { .. } | Store::Date(_) => {
+                Some(Kind::Any)
+            }
             Store::Any(values) => values
                 .iter()
                 .any(|v| !matches!(v, Variable::Null))
@@ -156,8 +180,9 @@ pub(crate) struct Table {
     split: Option<Arc<[Arc<str>]>>,
     literal: bool,
     pub stable: bool,
-    pub spec: Option<TableSpec>,
+    pub draws: bool,
     strict: Option<Box<Strict>>,
+    keys: Vec<Option<Box<str>>>,
 }
 
 enum Part {
@@ -178,17 +203,14 @@ impl Table {
             .map(|i| i.id)
             .chain(ir.outputs.iter().map(|o| o.id))
             .collect();
-        let mut seen: std::collections::HashSet<Vec<&str>> =
+        let mut seen: std::collections::HashSet<Vec<Option<&Term>>> =
             std::collections::HashSet::with_capacity(ir.rules.len());
         let keep: Vec<bool> = ir
             .rules
             .iter()
-            .map(|rule| {
-                seen.insert(
-                    ids.iter()
-                        .map(|id| ir.cell(rule, id).unwrap_or(""))
-                        .collect(),
-                )
+            .enumerate()
+            .map(|(at, rule)| {
+                ir.draws(at) || seen.insert(ids.iter().map(|id| ir.cell(rule, id)).collect())
             })
             .collect();
         let origins = all
@@ -197,8 +219,10 @@ impl Table {
             .filter(|(_, kept)| **kept)
             .map(|(at, _)| at)
             .collect();
-        let mut keep = keep.into_iter();
-        ir.rules.retain(|_| keep.next().unwrap_or(true));
+        let mut kept = keep.iter();
+        ir.rules.retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = keep.iter();
+        ir.ids.retain(|_| kept.next().copied().unwrap_or(true));
         (ir, origins)
     }
 
@@ -207,7 +231,7 @@ impl Table {
     }
 
     pub fn compile(ir: TableIr) -> Result<Self, String> {
-        let (ir, origins) = Self::reachable(ir);
+        let (ir, origins) = Self::reachable(ir.resolved());
         let rules = ir.rules.len();
         let words = rules.div_ceil(64).max(1);
         let strict = ir.profile.strict();
@@ -215,66 +239,38 @@ impl Table {
         let mut columns = Vec::with_capacity(ir.inputs.len());
         let mut fields: Vec<Option<Arc<str>>> = Vec::with_capacity(ir.inputs.len());
         let mut ordered = Vec::new();
-        let mut plain_sources: Vec<(usize, usize, Arc<str>)> = Vec::new();
+        let mut plain_sources: Vec<(usize, usize, Term, u64)> = Vec::new();
         for input in ir.inputs.iter() {
             let cells = ir.cells(input.id);
-            if strict && cells.iter().all(Option::is_none) {
-                continue;
-            }
             let empty = Self::empty(&cells, words);
             let field = match strict {
-                true => Some(
-                    input
-                        .field
-                        .filter(|f| !f.trim().is_empty())
-                        .ok_or("table cell without a field")?,
-                ),
+                true => input.field.filter(|f| !f.trim().is_empty()),
                 false => input.field,
             };
-            match field {
-                Some(field) => {
-                    if !strict && SourceInfo::reads_dollar(field) {
-                        return Err("table field reads `$`".into());
-                    }
-                    if !strict
-                        && (SourceInfo::reads_whole_root(field, false)
-                            || cells
-                                .iter()
-                                .flatten()
-                                .any(|cell| SourceInfo::reads_whole_root(cell, true)))
-                    {
-                        return Err("table reads the whole root".into());
-                    }
-                    if strict
-                        && cells
-                            .iter()
-                            .flatten()
-                            .any(|cell| LaneProgram::unary(cell).is_err())
-                    {
-                        return Err("table cell does not parse".into());
-                    }
-                    let program = LaneProgram::standard(field).map_err(|e| e.to_string())?;
-                    let set = CellSet::compile(&cells).map_err(|e| e.to_string())?;
+            let compiled = field.filter(|_| !input.broken()).and_then(|field| {
+                let label = ir.field_label(input, field);
+                match &input.value {
+                    Some(value) => LaneProgram::compile_term(value, label),
+                    None => LaneProgram::located(field, ExpressionKind::Standard, label),
+                }
+                .ok()
+                .map(|program| (field, program))
+            });
+            let broken = field.is_some() && compiled.is_none();
+            let labels = ir.labels(input.id);
+            let (compiled, rowed) = match input.rowed {
+                true => (None, compiled.map(|(_, program)| Box::new(program))),
+                false => (compiled, None),
+            };
+            match compiled {
+                Some((field, program)) => {
+                    let texts: Vec<Option<&str>> = cells
+                        .iter()
+                        .map(|cell| cell.and_then(Term::source))
+                        .collect();
+                    let set = CellSet::compile(&texts, &labels);
                     if strict {
-                        let dollar = (0..set.others()).all(|other| {
-                            set.other(other).is_some_and(|(program, _)| {
-                                program
-                                    .program()
-                                    .site_keys
-                                    .iter()
-                                    .flatten()
-                                    .all(|key| key.starts_with('$'))
-                            })
-                        });
-                        if !dollar {
-                            return Err("table cell reads beyond `$`".into());
-                        }
-                        ordered.push(
-                            cells
-                                .iter()
-                                .flatten()
-                                .any(|cell| cell.contains(['<', '>']) || cell.contains("..")),
-                        );
+                        ordered.push(set.ranged());
                     }
                     columns.push(Column::Field {
                         field: Box::new(program),
@@ -284,26 +280,29 @@ impl Table {
                     fields.push(Some(Arc::from(field)));
                 }
                 None => {
-                    let mut distinct: Vec<(Arc<str>, Option<LaneProgram>, Vec<u64>)> = Vec::new();
+                    if strict {
+                        ordered.push(false);
+                    }
+                    let mut distinct: Vec<(&Term, u64, Option<LaneProgram>, Vec<u64>)> = Vec::new();
                     for (rule, cell) in cells.iter().enumerate() {
-                        let Some(cell) = cell else {
+                        let Some(cell) = *cell else {
                             continue;
                         };
-                        let parses = SourceInfo::parses(cell, false);
-                        if SourceInfo::reads_dollar(cell) && parses {
-                            return Err("table cell without a field reads `$`".into());
-                        }
-                        if SourceInfo::reads_whole_root(cell, false) && parses {
-                            return Err("table reads the whole root".into());
-                        }
-                        match distinct.iter_mut().find(|(s, _, _)| s.as_ref() == *cell) {
-                            Some((_, _, bits)) => bit(bits, rule),
+                        let label = labels[rule];
+                        match distinct
+                            .iter_mut()
+                            .find(|(s, l, _, _)| label == 0 && *l == 0 && *s == cell)
+                        {
+                            Some((_, _, _, bits)) => bit(bits, rule),
                             None => {
                                 let mut bits = vec![0u64; words];
                                 bit(&mut bits, rule);
                                 distinct.push((
-                                    Arc::from(*cell),
-                                    LaneProgram::standard(cell).ok(),
+                                    cell,
+                                    label,
+                                    LaneProgram::compile_term(cell, label)
+                                        .ok()
+                                        .filter(|_| !broken),
                                     bits,
                                 ));
                             }
@@ -311,7 +310,7 @@ impl Table {
                     }
                     let mut owners = vec![None; rules];
                     let mut optimistic = vec![0u64; words];
-                    for (index, (_, program, bits)) in distinct.iter().enumerate() {
+                    for (index, (_, _, program, bits)) in distinct.iter().enumerate() {
                         if program.is_none() {
                             continue;
                         }
@@ -322,16 +321,17 @@ impl Table {
                             }
                         }
                     }
-                    for (cell, (source, program, _)) in distinct.iter().enumerate() {
+                    for (cell, (source, label, program, _)) in distinct.iter().enumerate() {
                         if program.is_some() {
-                            plain_sources.push((columns.len(), cell, source.clone()));
+                            plain_sources.push((columns.len(), cell, (*source).clone(), *label));
                         }
                     }
                     columns.push(Column::Plain {
-                        cells: distinct.into_iter().map(|(_, p, b)| (p, b)).collect(),
+                        cells: distinct.into_iter().map(|(_, _, p, b)| (p, b)).collect(),
                         empty,
                         owners,
                         optimistic,
+                        field: rowed,
                     });
                     fields.push(None);
                 }
@@ -355,20 +355,23 @@ impl Table {
             split: None,
             literal: false,
             stable: false,
-            spec: None,
+            draws: false,
             strict: None,
+            keys: Vec::new(),
         };
         match ir.profile.resolve {
             Resolve::Column => table.strict = Some(Box::new(Strict::compile(&ir, ordered)?)),
             Resolve::Row => table.rows(&ir, &plain_sources)?,
         }
+        table.draws = table.programs().iter().any(|p| p.program().draws);
+        table.keys = table.referenced_keys();
         Ok(table)
     }
 
     fn rows(
         &mut self,
         ir: &TableIr,
-        plain_sources: &[(usize, usize, Arc<str>)],
+        plain_sources: &[(usize, usize, Term, u64)],
     ) -> Result<(), String> {
         let rules = self.rules;
         let mut all_paths: Vec<Arc<str>> = Vec::new();
@@ -378,69 +381,12 @@ impl Table {
             }
         }
         let mut outputs = Vec::with_capacity(rules);
-        let usable = |field: &str| {
-            !field.trim().is_empty()
-                && !SourceInfo::draws(field)
-                && !SourceInfo::reads_dollar(field)
-        };
-        let plain = |field: &str| {
-            crate::compiled::trace::plain_path(field)
-                && LaneProgram::standard(field).is_ok_and(|program| program.path() == Some(field))
-        };
-        let probed: Vec<(Vec<&str>, bool)> = ir
-            .rules
-            .iter()
-            .map(|rule| {
-                let filled = ir
-                    .inputs
-                    .iter()
-                    .filter(|input| ir.cell(rule, input.id).is_some());
-                let fields: Vec<&str> = filled.clone().filter_map(|input| input.field).collect();
-                let bare = filled.clone().any(|input| input.field.is_none());
-                (fields, bare)
-            })
-            .collect();
-        let tested: Vec<Vec<Option<String>>> = ir
-            .rules
-            .iter()
-            .enumerate()
-            .map(|(at, rule)| {
-                let value: Option<&str> = match ir.profile.strict() {
-                    true => None,
-                    false => match probed[at].0.last() {
-                        Some(field) => Some(*field).filter(|field| usable(field)),
-                        None => match probed[..at]
-                            .iter()
-                            .rev()
-                            .find(|(fields, _)| !fields.is_empty())
-                        {
-                            Some((fields, false)) if fields.len() == 1 => {
-                                Some(fields[0]).filter(|field| usable(field) && plain(field))
-                            }
-                            Some(_) => None,
-                            None => Some("null"),
-                        },
-                    },
-                };
-                ir.outputs
-                    .iter()
-                    .map(|output| {
-                        let cell = ir.cell(rule, output.id)?;
-                        match SourceInfo::reads_dollar(cell) {
-                            true => SourceInfo::with_dollar(cell, value?),
-                            false => None,
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
         let mut memo = OutputCells::default();
-        let mut texts: Vec<Vec<String>> = Vec::with_capacity(ir.rules.len());
-        for (rule, tested) in ir.rules.iter().zip(tested.iter()) {
+        for (index, rule) in ir.rules.iter().enumerate() {
             let mut paths = Vec::new();
-            let mut full: Vec<(String, &str)> = Vec::new();
-            let mut collect: Vec<(String, &str)> = Vec::new();
-            let written: Vec<(usize, &profile::OutputIr, &str)> = ir
+            let mut full: Vec<(String, &Term, u64)> = Vec::new();
+            let mut collect: Vec<(String, &Term, u64)> = Vec::new();
+            let written: Vec<(usize, &profile::OutputIr, &Term)> = ir
                 .outputs
                 .iter()
                 .enumerate()
@@ -450,13 +396,6 @@ impl Table {
                 })
                 .collect();
             for (at, &(column, output, cell)) in written.iter().enumerate() {
-                let cell = tested[column].as_deref().unwrap_or(cell);
-                if SourceInfo::reads_dollar(cell) {
-                    return Err("table output cell reads `$`".into());
-                }
-                if SourceInfo::reads_whole_root(cell, false) {
-                    return Err("table reads the whole root".into());
-                }
                 let shadowed = !output.collect
                     && written[at + 1..].iter().any(|(_, later, _)| {
                         !later.collect && zen_types::path::DotPath::within(output.path, later.path)
@@ -465,29 +404,33 @@ impl Table {
                     continue;
                 }
                 let key = format!("o{}", full.len());
-                full.push((key, cell));
+                let label = ir.label(index, output.id);
+                full.push((key, cell, label));
                 if output.collect {
-                    collect.push((format!("o{}", collect.len()), cell));
+                    collect.push((format!("o{}", collect.len()), cell, label));
                 }
                 paths.push((Arc::from(output.path), output.collect, column));
             }
-            texts.push(full.iter().map(|(_, cell)| cell.to_string()).collect());
             let literals = full
                 .iter()
-                .map(|(_, cell)| memo.cell(cell).0.clone())
+                .map(|(_, cell, _)| memo.cell(cell).0.clone())
                 .collect::<Option<Vec<_>>>();
             let sources = match literals {
                 Some(_) => None,
                 None => full
                     .iter()
-                    .map(|(_, cell)| memo.cell(cell).1.clone())
+                    .map(|(_, cell, _)| memo.cell(cell).1.clone())
                     .collect::<Option<Vec<_>>>(),
+            };
+            let (full, collect) = match literals {
+                Some(_) => (None, None),
+                None => (memo.many(&full), memo.many(&collect)),
             };
             outputs.push(RuleOutputs {
                 literals,
                 sources,
-                full: memo.many(&full),
-                collect: memo.many(&collect),
+                full,
+                collect,
                 slots: paths
                     .iter()
                     .map(|(p, _, _): &(Arc<str>, bool, usize)| {
@@ -556,13 +499,7 @@ impl Table {
         self.stable = ir
             .rules
             .iter()
-            .all(|rule| rule.values().all(|cell| !clocked(cell.as_ref())));
-        self.spec = ir.spec().or_else(|| ir.collected());
-        if let (Some(spec), Hit::Collect, false) = (&mut self.spec, hit, literal) {
-            for (rule, cells) in spec.rules.iter_mut().zip(texts) {
-                rule.values = cells.into_iter().map(Some).collect();
-            }
-        }
+            .all(|rule| rule.values().all(|cell| !cell.any(&clocked)));
         self.positions = positions;
         self.dispatch = Dispatch::build(&self.columns, rules, self.words);
         self.literal = literal;
@@ -574,7 +511,7 @@ impl Table {
         Ok(())
     }
 
-    fn empty(cells: &[Option<&str>], words: usize) -> Vec<u64> {
+    fn empty<T>(cells: &[Option<T>], words: usize) -> Vec<u64> {
         let mut empty = vec![0u64; words];
         for (rule, cell) in cells.iter().enumerate() {
             if cell.is_none() {
@@ -620,17 +557,30 @@ impl Table {
     }
 
     pub fn programs(&self) -> Vec<&LaneProgram> {
+        let mut programs = Vec::new();
+        self.programs_into(&mut programs);
+        programs
+    }
+
+    pub fn programs_into<'t>(&'t self, programs: &mut impl Extend<&'t LaneProgram>) {
         if let Some(strict) = &self.strict {
-            return self.fields().chain(strict.cells()).collect();
+            programs.extend(self.columns.iter().filter_map(Column::field));
+            for column in &self.columns {
+                if let Column::Plain { cells, .. } = column {
+                    programs.extend(cells.iter().filter_map(|(p, _)| p.as_ref()));
+                }
+            }
+            programs.extend(strict.cells());
+            return;
         }
-        let mut programs: Vec<&LaneProgram> = Vec::new();
         for column in &self.columns {
             match column {
                 Column::Field { field, cells, .. } => {
-                    programs.push(field);
+                    programs.extend(std::iter::once(field.as_ref()));
                     programs.extend(cells.programs());
                 }
-                Column::Plain { cells, .. } => {
+                Column::Plain { cells, field, .. } => {
+                    programs.extend(field.as_deref());
                     programs.extend(cells.iter().filter_map(|(p, _)| p.as_ref()))
                 }
             }
@@ -639,25 +589,10 @@ impl Table {
             programs.extend(outputs.full.iter());
             programs.extend(outputs.collect.iter());
         }
-        programs
     }
 
     pub fn fills(&self) -> bool {
         self.profile.empty == Empty::Fill
-    }
-
-    pub fn literal(&self) -> bool {
-        self.literal
-    }
-
-    pub fn rules(&self) -> usize {
-        self.outputs.len()
-    }
-
-    pub fn writes(&self, rule: usize, slot: usize) -> bool {
-        self.positions
-            .get(rule * self.all_paths.len() + slot)
-            .is_some_and(Option::is_some)
     }
 
     pub fn paths(&self) -> &Arc<[Arc<str>]> {
@@ -719,7 +654,7 @@ impl Table {
         failed: &mut [bool],
     ) -> (Option<LaneColumn<'b>>, Option<Array>) {
         let direct = field.path().and_then(|path| match (bound.bind)(path) {
-            Binding::Column(index) => bound.columns.columns.get(index).map(|(_, c)| *c),
+            Binding::Column(index) => bound.columns.get(index).map(|(_, c)| *c),
             Binding::Absent => Some(LaneColumn::new(Values::Any(&[]))),
             Binding::Row => None,
         });
@@ -737,40 +672,157 @@ impl Table {
         }
     }
 
-    fn record_fields(&self, runner: &mut LaneRunner, bound: &Bound) {
-        let Some(probe) = bound.probe.as_ref().filter(|probe| probe.wants_fields()) else {
-            return;
-        };
+    fn evaluated<'b>(
+        &self,
+        runner: &mut LaneRunner,
+        bound: &'b Bound,
+    ) -> Vec<Option<Evaluated<'b>>> {
         let rows = bound.rows();
-        let mut fields = Vec::new();
+        let mut evaluated: Vec<Option<Evaluated<'b>>> = self.columns.iter().map(|_| None).collect();
+        let mut chained = Vec::new();
         for (index, column) in self.columns.iter().enumerate() {
-            let (Column::Field { field, .. }, Some(Some(name))) = (column, self.fields.get(index))
-            else {
+            let Some(field) = column.field() else {
                 continue;
             };
+            if Self::chained(field) {
+                chained.push(index);
+                continue;
+            }
             let mut failed = vec![false; rows];
             let (direct, typed) = Self::field_column(runner, bound, field, &mut failed);
-            let column = direct.or_else(|| typed.as_ref().map(Array::column));
-            fields.push(FieldColumn {
-                name: name.clone(),
-                values: (0..rows)
-                    .map(|row| column.map_or(Variable::Null, |c| c.variable(row)))
-                    .collect(),
+            evaluated[index] = Some(Evaluated {
+                direct,
+                typed,
                 failed,
             });
         }
-        probe.record_fields(fields);
+        for index in chained {
+            let Some(field) = self.columns[index].field() else {
+                continue;
+            };
+            let mut failed = vec![false; rows];
+            let typed = {
+                let over = self.over(bound, &evaluated);
+                let mut outs = Outs::take();
+                over.export(runner, field, None, &mut outs, |row, _, _| {
+                    if let Some(f) = failed.get_mut(row) {
+                        *f = true;
+                    }
+                });
+                outs.first_mut().map(Array::from_output)
+            };
+            evaluated[index] = Some(Evaluated {
+                direct: None,
+                typed,
+                failed,
+            });
+        }
+        evaluated
     }
 
-    fn candidates(
+    fn chained(field: &LaneProgram) -> bool {
+        field
+            .program()
+            .site_keys
+            .iter()
+            .flatten()
+            .any(|key| Term::field_at(key).is_some())
+    }
+
+    fn referenced_keys(&self) -> Vec<Option<Box<str>>> {
+        let mut keys: Vec<Option<Box<str>>> = vec![None; self.columns.len()];
+        for program in self.programs() {
+            for key in program.program().site_keys.iter().flatten() {
+                if let Some(slot) = Term::field_at(key).and_then(|at| keys.get_mut(at)) {
+                    *slot = Some(key.as_str().into());
+                }
+            }
+        }
+        match keys.iter().any(Option::is_some) {
+            true => keys,
+            false => Vec::new(),
+        }
+    }
+
+    fn over<'x>(&'x self, bound: &'x Bound, evaluated: &'x [Option<Evaluated>]) -> Bound<'x> {
+        let mut columns = bound.columns.over();
+        let mut slots: Vec<Option<usize>> = vec![None; evaluated.len()];
+        for ((slot, value), key) in slots.iter_mut().zip(evaluated).zip(&self.keys) {
+            if let (Some(key), Some(column)) = (key, value.as_ref().and_then(Evaluated::column)) {
+                *slot = Some(columns.len());
+                columns = columns.column(key, column);
+            }
+        }
+        Bound {
+            context: bound.context.clone(),
+            scopes: Scopes::Borrowed(bound.scopes()),
+            columns,
+            probe: bound.probe.clone(),
+            bind: Box::new(move |key: &str| match Term::field_at(key) {
+                Some(at) => slots
+                    .get(at)
+                    .copied()
+                    .flatten()
+                    .map_or(Binding::Absent, Binding::Column),
+                None => (bound.bind)(key),
+            }),
+        }
+    }
+
+    fn evaluating<R>(
+        &self,
+        runner: &mut LaneRunner,
+        bound: &Bound,
+        run: impl FnOnce(&mut LaneRunner, &Bound, &[Option<Evaluated>]) -> R,
+    ) -> R {
+        let evaluated = self.evaluated(runner, bound);
+        match self.keys.is_empty() {
+            true => run(runner, bound, &evaluated),
+            false => run(runner, &self.over(bound, &evaluated), &evaluated),
+        }
+    }
+
+    fn tapping(bound: &Bound) -> Option<Vec<FieldColumn>> {
+        bound
+            .probe
+            .as_ref()
+            .filter(|probe| probe.wants_fields())
+            .map(|_| Vec::new())
+    }
+
+    fn tap(
+        &self,
+        tapped: &mut Option<Vec<FieldColumn>>,
+        index: usize,
+        column: Option<LaneColumn>,
+        failed: &[bool],
+    ) {
+        if let (Some(tapped), Some(Some(name))) = (tapped.as_mut(), self.fields.get(index)) {
+            tapped.push(FieldColumn {
+                name: name.clone(),
+                values: (0..failed.len())
+                    .map(|row| column.map_or(Variable::Null, |c| c.variable(row)))
+                    .collect(),
+                failed: failed.to_vec(),
+            });
+        }
+    }
+
+    fn tapped(bound: &Bound, tapped: Option<Vec<FieldColumn>>) {
+        if let (Some(tapped), Some(probe)) = (tapped, &bound.probe) {
+            probe.record_fields(tapped);
+        }
+    }
+
+    fn candidates<'v>(
         &self,
         runner: &mut LaneRunner,
         bound: &Bound,
         lazy: bool,
-    ) -> (Vec<u64>, Vec<Deferred>) {
+        evaluated: &'v [Option<Evaluated>],
+    ) -> (Vec<u64>, Vec<Deferred<'v>>) {
         if let Some(dispatch) = &self.dispatch {
-            self.record_fields(runner, bound);
-            return (self.dispatched(dispatch, runner, bound), Vec::new());
+            return (self.dispatched(dispatch, bound, evaluated), Vec::new());
         }
         let (rows, words) = (bound.rows(), self.words);
         let scopes = bound.scopes();
@@ -778,11 +830,7 @@ impl Table {
         let mut bits = Vec::new();
         let mut deferred = Vec::new();
         let fused = self.fused_truths(runner, bound);
-        let mut tapped: Option<Vec<FieldColumn>> = bound
-            .probe
-            .as_ref()
-            .filter(|probe| probe.wants_fields())
-            .map(|_| Vec::new());
+        let mut tapped = Self::tapping(bound);
         for (index, column) in self.columns.iter().enumerate() {
             match column {
                 Column::Field {
@@ -790,20 +838,12 @@ impl Table {
                     cells,
                     empty,
                 } => {
-                    let mut failed = vec![false; rows];
-                    let (direct, typed) = Self::field_column(runner, bound, field, &mut failed);
-                    let column = direct.or_else(|| typed.as_ref().map(Array::column));
-                    if let (Some(tapped), Some(Some(name))) =
-                        (tapped.as_mut(), self.fields.get(index))
-                    {
-                        tapped.push(FieldColumn {
-                            name: name.clone(),
-                            values: (0..rows)
-                                .map(|row| column.map_or(Variable::Null, |c| c.variable(row)))
-                                .collect(),
-                            failed: failed.clone(),
-                        });
-                    }
+                    let Some(value) = evaluated[index].as_ref() else {
+                        continue;
+                    };
+                    let (direct, typed, failed) = (value.direct, &value.typed, &value.failed);
+                    let column = value.column();
+                    self.tap(&mut tapped, index, column, failed);
                     if let (Some(truths), Some(view), true) = (&fused, direct, self.fuses(index)) {
                         cells.indexed_column(&view, rows, &mut bits, &bound.context);
                         for other in 0..cells.others() {
@@ -823,9 +863,13 @@ impl Table {
                             .map(|row| column.map_or(Variable::Null, |c| c.variable(row)))
                             .collect()
                     };
-                    let referenced = direct
-                        .and(field.path())
-                        .filter(|reference| Self::referenced(bound, cells, reference));
+                    let path = direct.and(field.path());
+                    let referenced = match (path, typed) {
+                        (Some(path), _) => Some(Dollar::Path(path)),
+                        (None, Some(array)) => Some(Dollar::Column(array.column())),
+                        (None, None) => None,
+                    }
+                    .filter(|dollar| Self::referenced(bound, cells, *dollar));
                     let peeled = cells.others() > 0
                         && cells.peelable()
                         && column.is_some_and(|column| {
@@ -885,7 +929,7 @@ impl Table {
                             };
                             cells.evaluate_within(
                                 runner,
-                                &values(&typed),
+                                &values(typed),
                                 &env,
                                 Some(&all),
                                 &mut bits,
@@ -897,13 +941,21 @@ impl Table {
                         Bits::and(&mut all[row * words..(row + 1) * words], empty);
                     }
                     if lazy && cells.others() > 0 && !peeled {
+                        let values = match referenced {
+                            Some(_) => Vec::new(),
+                            None => values(typed),
+                        };
+                        let reference = match (referenced.is_some(), path) {
+                            (false, _) => None,
+                            (true, Some(path)) => Some(Held::Path(path.to_string())),
+                            (true, None) => {
+                                typed.as_ref().map(|array| Held::Column(array.column()))
+                            }
+                        };
                         deferred.push(Deferred::Field {
                             column: index,
-                            reference: referenced.map(str::to_string),
-                            values: match referenced {
-                                Some(_) => Vec::new(),
-                                None => values(&typed),
-                            },
+                            reference,
+                            values,
                             scopes: None,
                             memo: vec![None; rows * cells.others()],
                         });
@@ -979,17 +1031,14 @@ impl Table {
                     Bits::and(&mut all, &passing);
                 }
             }
+            if let (Column::Plain { empty, .. }, Some(value)) = (column, &evaluated[index]) {
+                for row in (0..rows).filter(|&row| value.failed[row]) {
+                    Bits::and(&mut all[row * words..(row + 1) * words], empty);
+                }
+            }
         }
-        if let (Some(tapped), Some(probe)) = (tapped, &bound.probe) {
-            probe.record_fields(tapped);
-        }
+        Self::tapped(bound, tapped);
         (all, deferred)
-    }
-
-    fn literal_outputs(&self) -> bool {
-        self.outputs
-            .iter()
-            .all(|o| o.paths.is_empty() || o.literals.is_some())
     }
 
     pub(crate) fn record_hits(
@@ -998,11 +1047,12 @@ impl Table {
         candidates: &[u64],
         first: Option<&First>,
         exact: bool,
+        dropped: &[(usize, usize)],
     ) {
         let Some(probe) = &bound.probe else {
             return;
         };
-        if !exact || !self.literal_outputs() {
+        if !exact {
             probe.record_hits(None);
             return;
         }
@@ -1028,6 +1078,7 @@ impl Table {
                             None => true,
                             Some(_) => rule > from,
                         })
+                        .filter(|&rule| !dropped.contains(&(row, rule)))
                         .map(|rule| self.origin(rule)),
                 );
                 out
@@ -1146,7 +1197,7 @@ impl Table {
         &self,
         runner: &mut LaneRunner,
         bound: &Bound,
-        deferred: &mut [Deferred],
+        deferred: &mut [Deferred<'_>],
         rule: usize,
         lanes: &mut Vec<usize>,
     ) {
@@ -1181,7 +1232,7 @@ impl Table {
                             bound,
                             cells,
                             other,
-                            reference,
+                            reference.dollar(),
                             &unknown,
                             |row, pass| memo[row * stride + other] = Some(pass),
                         ),
@@ -1259,9 +1310,9 @@ impl Table {
                     })
                     .collect()
             }
-            Hit::Collect => {
+            Hit::Collect => self.evaluating(runner, bound, |runner, bound, evaluated| {
                 let words = self.words;
-                let (candidates, _) = self.candidates(runner, bound, false);
+                let (candidates, _) = self.candidates(runner, bound, false, evaluated);
                 let mut hits: Option<Vec<SmallVec<[u32; 4]>>> =
                     bound.probe.as_ref().map(|_| vec![SmallVec::new(); rows]);
                 let mut hit = |lane: usize, rule: usize| {
@@ -1326,14 +1377,14 @@ impl Table {
                     .into_iter()
                     .map(|items| TableOut::Value(Variable::from_array(items)))
                     .collect()
-            }
-            Hit::FirstCollect => {
-                let (candidates, deferred) = self.candidates(runner, bound, false);
+            }),
+            Hit::FirstCollect => self.evaluating(runner, bound, |runner, bound, evaluated| {
+                let (candidates, deferred) = self.candidates(runner, bound, false, evaluated);
                 let exact = deferred.is_empty();
                 let first = self.choose(runner, bound, &candidates, deferred);
-                self.record_hits(bound, &candidates, Some(&first), exact);
-                let mut collected =
+                let (mut collected, dropped) =
                     self.gather(runner, bound, &first, &candidates, &self.targets());
+                self.record_hits(bound, &candidates, Some(&first), exact, &dropped);
                 (0..rows)
                     .map(|row| {
                         let output = match first.chosen(row) {
@@ -1358,7 +1409,7 @@ impl Table {
                         TableOut::Value(output)
                     })
                     .collect()
-            }
+            }),
         }
     }
 }

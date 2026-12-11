@@ -71,8 +71,6 @@ pub mod lexer;
 pub mod parser;
 pub mod scope;
 pub mod slot;
-#[doc(hidden)]
-pub mod typed;
 pub mod validate;
 pub mod variable;
 pub mod vm;

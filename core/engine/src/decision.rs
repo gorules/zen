@@ -102,7 +102,7 @@ impl Decision {
             },
         })?;
 
-        let response = decision_graph.evaluate(context).await?;
+        let response = Box::pin(decision_graph.evaluate(context)).await?;
 
         Ok(response)
     }

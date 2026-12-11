@@ -8,7 +8,6 @@ pub(crate) mod effect;
 mod exec;
 mod foreign;
 mod interval;
-mod kernel;
 mod key;
 mod mask;
 mod ops;
@@ -17,6 +16,7 @@ mod program;
 pub(crate) mod scaled;
 mod session;
 mod source;
+mod term;
 
 #[doc(hidden)]
 pub use bits::Bits;
@@ -42,7 +42,8 @@ pub use program::{
 pub use scaled::Scaled;
 pub use session::{Programs, Session};
 #[doc(hidden)]
-pub use source::SourceInfo;
+pub use source::{Reads, SourceInfo};
+pub use term::Term;
 
 use crate::context::EvaluationContext;
 use crate::lexer::Lexer;
@@ -51,32 +52,14 @@ use crate::scope::Scope;
 use crate::variable::Variable;
 use crate::{ExpressionKind, IsolateError};
 use bumpalo::Bump;
-use kernel::Kernel;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 enum Source {
-    Single(std::sync::Arc<str>),
-    Many(std::sync::Arc<[(String, String)]>, bool),
-    Cells(std::sync::Arc<[(String, Option<String>)]>),
-    Fused(std::sync::Arc<[Fusion]>),
-}
-
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub enum Fusion {
-    Output {
-        key: String,
-        source: String,
-    },
-    Hidden {
-        key: String,
-        source: String,
-    },
-    Rules {
-        key: String,
-        rules: Vec<(Vec<(String, String)>, String)>,
-    },
+    Single(Term),
+    Many(Arc<[(String, Term)]>, bool),
+    Cells(Arc<[Term]>),
+    Fused(Arc<[(String, String)]>),
 }
 
 #[derive(Debug, Clone)]
@@ -85,8 +68,6 @@ pub struct LaneProgram {
     kind: ExpressionKind,
     source: Source,
     constant: Option<Const>,
-    hints: Option<Arc<Hints>>,
-    kernel: OnceLock<Option<Arc<Kernel>>>,
     labels: Arc<[u64]>,
 }
 
@@ -96,7 +77,7 @@ impl LaneProgram {
     }
 
     pub fn located(source: &str, kind: ExpressionKind, label: u64) -> Result<Self, IsolateError> {
-        Self::single(source, kind, None, label)
+        Self::single(&Self::term(source, &kind), kind, None, label)
     }
 
     pub fn compile_with(
@@ -104,7 +85,18 @@ impl LaneProgram {
         kind: ExpressionKind,
         hints: Option<&Hints>,
     ) -> Result<Self, IsolateError> {
-        Self::single(source, kind, hints, 0)
+        Self::single(&Self::term(source, &kind), kind, hints, 0)
+    }
+
+    pub fn compile_term(term: &Term, label: u64) -> Result<Self, IsolateError> {
+        Self::single(term, ExpressionKind::Standard, None, label)
+    }
+
+    fn term(source: &str, kind: &ExpressionKind) -> Term {
+        match kind {
+            ExpressionKind::Standard => Term::text(source),
+            ExpressionKind::Unary => Term::unary(source),
+        }
     }
 
     pub fn labels(&self) -> &[u64] {
@@ -112,32 +104,23 @@ impl LaneProgram {
     }
 
     fn single(
-        source: &str,
+        term: &Term,
         kind: ExpressionKind,
         hints: Option<&Hints>,
         label: u64,
     ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        let tokens = lexer.tokenize(&bump, source)?;
-        let parser = Parser::try_new(&tokens, &bump)?;
-        let parsed = match kind {
-            ExpressionKind::Standard => parser.standard().parse(),
-            ExpressionKind::Unary => parser.unary().parse(),
-        };
-        parsed.error()?;
-        let program = LaneCompiler::compile_located(parsed.root, hints, label)?;
+        let root = term.node(&bump)?;
+        let program = LaneCompiler::compile_located(root, hints, label)?;
         let constant = match kind {
-            ExpressionKind::Standard => Const::of(parsed.root),
+            ExpressionKind::Standard => Const::of(root),
             ExpressionKind::Unary => None,
         };
         Ok(Self {
             program,
             kind,
-            source: Source::Single(source.into()),
+            source: Source::Single(term.clone()),
             constant,
-            hints: hints.map(|h| Arc::new(h.clone())),
-            kernel: OnceLock::new(),
             labels: match label {
                 0 => Arc::from([]),
                 label => Arc::from([label]),
@@ -147,87 +130,64 @@ impl LaneProgram {
 
     fn recompile(&self, hints: &Hints) -> Result<Self, IsolateError> {
         match &self.source {
-            Source::Single(source) => Self::single(
-                source,
+            Source::Single(term) => Self::single(
+                term,
                 self.kind.clone(),
                 Some(hints),
                 self.labels.first().copied().unwrap_or(0),
             ),
             Source::Many(entries, chain) => {
-                let refs: Vec<(&str, &str)> = entries
-                    .iter()
-                    .map(|(k, s)| (k.as_str(), s.as_str()))
-                    .collect();
-                Self::compile_many_with(&refs, *chain, Some(hints), &self.labels)
+                Self::compile_many_with(entries.clone(), *chain, Some(hints), &self.labels)
             }
             Source::Cells(cells) => {
-                let refs: Vec<(&str, Option<&str>)> = cells
-                    .iter()
-                    .map(|(s, f)| (s.as_str(), f.as_deref()))
-                    .collect();
-                Self::compile_cells_with(&refs, Some(hints))
+                Self::compile_cells_with(cells.clone(), Some(hints), &self.labels)
             }
             Source::Fused(entries) => Self::compile_fused_with(entries, Some(hints)),
         }
     }
 
     pub fn source(&self) -> Option<&str> {
+        self.single_term()?.source()
+    }
+
+    pub fn single_term(&self) -> Option<&Term> {
         match &self.source {
-            Source::Single(source) => Some(source),
+            Source::Single(term) => Some(term),
             _ => None,
         }
     }
 
-    pub fn compile_cells(cells: &[(&str, Option<&str>)]) -> Result<Self, IsolateError> {
-        Self::compile_cells_with(cells, None)
+    pub fn compile_cells(cells: Arc<[Term]>, labels: &[u64]) -> Result<Self, IsolateError> {
+        Self::compile_cells_with(cells, None, labels)
     }
 
     fn compile_cells_with(
-        cells: &[(&str, Option<&str>)],
+        cells: Arc<[Term]>,
         hints: Option<&Hints>,
+        labels: &[u64],
     ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        let mut roots = Vec::with_capacity(cells.len());
-        for (index, (source, field)) in cells.iter().enumerate() {
-            let tokens = lexer.tokenize(&bump, source)?;
-            let parser = Parser::try_new(&tokens, &bump)?;
-            let root = match field {
-                Some(field) => {
-                    let parsed = parser.unary().parse();
-                    parsed.error()?;
-                    let tokens = lexer.tokenize(&bump, field)?;
-                    let target = Parser::try_new(&tokens, &bump)?.standard().parse();
-                    target.error()?;
-                    Self::rooted(&bump, parsed.root, target.root)
-                        .ok_or_else(|| Self::unsupported("cell"))?
-                }
-                None => {
-                    let parsed = parser.standard().parse();
-                    parsed.error()?;
-                    parsed.root
-                }
-            };
-            let key: &str = bump.alloc_str(&format!("c{index}"));
-            roots.push((key, root));
-        }
-        let program = LaneCompiler::compile_isolated(&roots, hints)?;
-        if program.draws {
-            return Err(Self::unsupported("a draw"));
-        }
-        let owned: Vec<(String, Option<String>)> = cells
+        let keys: Vec<String> = (0..cells.len()).map(|index| format!("c{index}")).collect();
+        let roots = cells
             .iter()
-            .map(|(s, f)| (s.to_string(), f.map(str::to_string)))
-            .collect();
+            .zip(&keys)
+            .map(|(cell, key)| Ok((key.as_str(), cell.node(&bump)?)))
+            .collect::<Result<Vec<_>, IsolateError>>()?;
+        let program = LaneCompiler::compile_isolated(&roots, hints, labels)?;
         Ok(Self {
             program,
             kind: ExpressionKind::Standard,
-            source: Source::Cells(owned.into()),
+            source: Source::Cells(cells),
             constant: None,
-            hints: None,
-            kernel: OnceLock::from(None),
-            labels: Arc::from([]),
+            labels: Self::kept(labels),
         })
+    }
+
+    fn kept(labels: &[u64]) -> Arc<[u64]> {
+        match labels.iter().any(|&label| label != 0) {
+            true => Arc::from(labels),
+            false => Arc::from([]),
+        }
     }
 
     fn unsupported(what: &str) -> IsolateError {
@@ -240,21 +200,30 @@ impl LaneProgram {
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn rooted<'b>(bump: &'b Bump, node: &'b Node<'b>, root: &'b Node<'b>) -> Option<&'b Node<'b>> {
-        let map = |n: &'b Node<'b>| Self::rooted(bump, n, root);
+    fn substituted<'b>(
+        bump: &'b Bump,
+        node: &'b Node<'b>,
+        dollar: &'b Node<'b>,
+        root: Option<&'b Node<'b>>,
+    ) -> Option<&'b Node<'b>> {
+        let map = |n: &'b Node<'b>| Self::substituted(bump, n, dollar, root);
         let list = |items: &'b [&'b Node<'b>]| -> Option<&'b [&'b Node<'b>]> {
             let mapped: Vec<&'b Node<'b>> = items.iter().map(|n| map(n)).collect::<Option<_>>()?;
             Some(bump.alloc_slice_copy(&mapped))
         };
         let rebuilt = match node {
-            Node::Identifier("$") => return Some(root),
+            Node::Identifier("$") => return Some(dollar),
+            Node::Root => return Some(root.unwrap_or(node)),
+            Node::Member {
+                node: Node::Root,
+                property: Node::String(key),
+            } if *key != "$" => return Some(node),
             Node::Null
             | Node::Bool(_)
             | Node::Number(_)
             | Node::String(_)
             | Node::Pointer
-            | Node::Identifier(_)
-            | Node::Root => return Some(node),
+            | Node::Identifier(_) => return Some(node),
             Node::TemplateString(parts) => Node::TemplateString(list(parts)?),
             Node::Array(items) => Node::Array(list(items)?),
             Node::Object(pairs) => {
@@ -360,97 +329,33 @@ impl LaneProgram {
         let types = TypesProvider::generate(parsed.root, scope, false);
         let program = LaneCompiler::compile_typed(parsed.root, None, Some(&types))?;
         Ok(Self {
+            source: Source::Single(Self::term(source, &kind)),
             program,
             kind,
-            source: Source::Single(source.into()),
             constant: None,
-            hints: None,
-            kernel: OnceLock::new(),
             labels: Arc::from([]),
         })
     }
 
-    pub fn compile_fused(entries: &[Fusion]) -> Result<Self, IsolateError> {
+    pub fn compile_fused(entries: &[(String, String)]) -> Result<Self, IsolateError> {
         Self::compile_fused_with(entries, None)
     }
 
-    fn compile_fused_with(entries: &[Fusion], hints: Option<&Hints>) -> Result<Self, IsolateError> {
+    fn compile_fused_with(
+        entries: &[(String, String)],
+        hints: Option<&Hints>,
+    ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
         let mut lexer = Lexer::new();
-        let mut roots: Vec<(&str, &Node, bool)> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let (key, root, output) = match entry {
-                Fusion::Output { key, source } | Fusion::Hidden { key, source } => {
-                    let tokens = lexer.tokenize(&bump, source)?;
-                    let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-                    parsed.error()?;
-                    (
-                        key.as_str(),
-                        parsed.root,
-                        matches!(entry, Fusion::Output { .. }),
-                    )
-                }
-                Fusion::Rules { key, rules } => {
-                    let mut targets: Vec<(&str, &Node)> = Vec::new();
-                    for (field, _) in rules.iter().flat_map(|(cells, _)| cells.iter()) {
-                        if targets.iter().any(|(f, _)| *f == field.as_str()) {
-                            continue;
-                        }
-                        let tokens = lexer.tokenize(&bump, field)?;
-                        let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-                        parsed.error()?;
-                        targets.push((field.as_str(), parsed.root));
-                    }
-                    let mut chain: &Node = bump.alloc(Node::Null);
-                    for (cells, value) in rules.iter().rev() {
-                        let tokens = lexer.tokenize(&bump, value)?;
-                        let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-                        parsed.error()?;
-                        let on_true = parsed.root;
-                        let mut condition: Option<&Node> = None;
-                        for (field, cell) in cells {
-                            let tokens = lexer.tokenize(&bump, cell)?;
-                            let parsed = Parser::try_new(&tokens, &bump)?.unary().parse();
-                            parsed.error()?;
-                            let closure = std::cell::Cell::new(false);
-                            parsed.root.walk(|node| {
-                                if matches!(node, Node::Closure { .. }) {
-                                    closure.set(true);
-                                }
-                            });
-                            if closure.get() {
-                                return Err(Self::unsupported("closure in rule"));
-                            }
-                            let target = targets
-                                .iter()
-                                .find(|(f, _)| *f == field.as_str())
-                                .map(|(_, node)| *node)
-                                .ok_or_else(|| Self::unsupported("rule"))?;
-                            let test = Self::rooted(&bump, parsed.root, target)
-                                .ok_or_else(|| Self::unsupported("rule"))?;
-                            condition = Some(match condition {
-                                None => test,
-                                Some(left) => bump.alloc(Node::Binary {
-                                    left,
-                                    operator: crate::lexer::Operator::Logical(
-                                        crate::lexer::LogicalOperator::And,
-                                    ),
-                                    right: test,
-                                }),
-                            });
-                        }
-                        chain = bump.alloc(Node::Conditional {
-                            condition: condition.unwrap_or_else(|| bump.alloc(Node::Bool(true))),
-                            on_true,
-                            on_false: chain,
-                        });
-                    }
-                    (key.as_str(), chain, true)
-                }
-            };
-            roots.push((key, root, output));
+        let mut roots: Vec<(&str, &Node)> = Vec::with_capacity(entries.len());
+        for (key, source) in entries {
+            let tokens = lexer.tokenize(&bump, source)?;
+            let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
+            parsed.error()?;
+            roots.push((key, parsed.root));
         }
-        let program = LaneCompiler::compile_named(&roots, hints)?;
+        let mut program = LaneCompiler::compile_named(&roots, hints)?;
+        program.isolated = true;
         if program.draws {
             return Err(Self::unsupported("a draw"));
         }
@@ -459,14 +364,12 @@ impl LaneProgram {
             kind: ExpressionKind::Standard,
             source: Source::Fused(entries.to_vec().into()),
             constant: None,
-            hints: hints.map(|h| Arc::new(h.clone())),
-            kernel: OnceLock::from(None),
             labels: Arc::from([]),
         })
     }
 
     pub fn compile_many(entries: &[(&str, &str)], chain: bool) -> Result<Self, IsolateError> {
-        Self::compile_many_with(entries, chain, None, &[])
+        Self::compile_many_located(entries, chain, &[])
     }
 
     pub fn compile_many_located(
@@ -474,40 +377,38 @@ impl LaneProgram {
         chain: bool,
         labels: &[u64],
     ) -> Result<Self, IsolateError> {
+        let entries = entries
+            .iter()
+            .map(|(key, source)| (key.to_string(), Term::text(source)))
+            .collect();
         Self::compile_many_with(entries, chain, None, labels)
     }
 
+    pub fn compile_terms(
+        entries: Arc<[(String, Term)]>,
+        labels: &[u64],
+    ) -> Result<Self, IsolateError> {
+        Self::compile_many_with(entries, false, None, labels)
+    }
+
     fn compile_many_with(
-        entries: &[(&str, &str)],
+        entries: Arc<[(String, Term)]>,
         chain: bool,
         hints: Option<&Hints>,
         labels: &[u64],
     ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        let mut roots = Vec::with_capacity(entries.len());
-        for (key, source) in entries {
-            let tokens = lexer.tokenize(&bump, source)?;
-            let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-            parsed.error()?;
-            roots.push((*key, parsed.root));
-        }
-        let program = LaneCompiler::compile_many_located(&roots, chain, hints, labels)?;
-        let owned: Vec<(String, String)> = entries
+        let roots = entries
             .iter()
-            .map(|(k, s)| (k.to_string(), s.to_string()))
-            .collect();
+            .map(|(key, term)| Ok((key.as_str(), term.node(&bump)?)))
+            .collect::<Result<Vec<_>, IsolateError>>()?;
+        let program = LaneCompiler::compile_many_located(&roots, chain, hints, labels)?;
         Ok(Self {
             program,
             kind: ExpressionKind::Standard,
-            source: Source::Many(owned.into(), chain),
+            source: Source::Many(entries, chain),
             constant: None,
-            hints: hints.map(|h| Arc::new(h.clone())),
-            kernel: OnceLock::new(),
-            labels: match labels.iter().any(|&label| label != 0) {
-                true => Arc::from(labels),
-                false => Arc::from([]),
-            },
+            labels: Self::kept(labels),
         })
     }
 
@@ -554,17 +455,17 @@ impl LaneProgram {
             let Some(i) = columns.find(&path) else {
                 continue;
             };
-            let column = &columns.columns[i].1;
+            let column = &columns[i].1;
             let rest = &segments[split..];
-            if let (true, true, Values::List { child, .. }) = (each, rest.is_empty(), column.values)
-            {
+            let items = column.items().filter(|_| each);
+            if let (true, Some(child)) = (rest.is_empty(), items) {
                 return match child.kind() {
                     Kind::Dyn => None,
                     kind => Some(kind),
                 };
             }
-            if let (true, Values::List { child, .. }) = (each, column.values) {
-                let mut field = Some(child.column());
+            if let Some(child) = items {
+                let mut field = Some(child);
                 for segment in rest {
                     field = field.and_then(|f| f.field(segment).copied());
                 }
@@ -603,14 +504,13 @@ impl LaneProgram {
             let kind = match bind(key) {
                 Binding::Column(i) => {
                     columns
-                        .columns
                         .get(i)
                         .and_then(|(name, column)| match column.kind() {
                             Kind::Dyn => Self::column_hint(columns, name),
                             kind => Some(kind),
                         })
                 }
-                _ => match columns.find(key).map(|i| columns.columns[i].1.kind()) {
+                _ => match columns.find(key).map(|i| columns[i].1.kind()) {
                     Some(Kind::Dyn) | None => Self::column_hint(columns, key),
                     other => other,
                 },
@@ -625,7 +525,7 @@ impl LaneProgram {
     pub fn specialize_columns(&self, columns: &Columns) -> Result<Self, IsolateError> {
         let mut hints = Hints::default();
         for key in &self.program.keys {
-            let exact = columns.find(key).map(|i| columns.columns[i].1.kind());
+            let exact = columns.find(key).map(|i| columns[i].1.kind());
             let kind = match exact {
                 Some(Kind::Dyn) | None => Self::column_hint(columns, key),
                 other => other,
@@ -687,7 +587,7 @@ impl LaneProgram {
             let Node::String(key) = key else {
                 return None;
             };
-            if key.is_empty() || key.contains('.') || fields.iter().any(|(k, _)| k == key) {
+            if !zen_types::path::DotPath::plain(key) || fields.iter().any(|(k, _)| k == key) {
                 return None;
             }
             let (a, b) = metadata.get(&(*value as *const Node as usize))?.span;
@@ -748,56 +648,6 @@ impl LaneProgram {
     pub fn program(&self) -> &Program {
         &self.program
     }
-
-    pub fn without_kernel(&self) -> Self {
-        let mut program = self.clone();
-        program.kernel = OnceLock::from(None);
-        program
-    }
-
-    pub fn try_kernel(&self, scope: &Scope, context: &EvaluationContext) -> Option<Variable> {
-        self.kernel()?.run(scope, context)
-    }
-
-    pub fn has_kernel(&self) -> bool {
-        self.kernel().is_some()
-    }
-
-    fn kernel(&self) -> Option<&Kernel> {
-        self.kernel.get_or_init(|| self.build_kernel()).as_deref()
-    }
-
-    fn build_kernel(&self) -> Option<Arc<Kernel>> {
-        if self.program.isolated {
-            return None;
-        }
-        let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        match &self.source {
-            Source::Single(source) => {
-                let tokens = lexer.tokenize(&bump, source).ok()?;
-                let parser = Parser::try_new(&tokens, &bump).ok()?;
-                let parsed = match self.kind {
-                    ExpressionKind::Standard => parser.standard().parse(),
-                    ExpressionKind::Unary => parser.unary().parse(),
-                };
-                parsed.error().ok()?;
-                Kernel::compile(parsed.root, self.hints.as_deref(), &self.program).map(Arc::new)
-            }
-            Source::Many(entries, chain) => {
-                let mut roots = Vec::with_capacity(entries.len());
-                for (key, source) in entries.iter() {
-                    let tokens = lexer.tokenize(&bump, source).ok()?;
-                    let parsed = Parser::try_new(&tokens, &bump).ok()?.standard().parse();
-                    parsed.error().ok()?;
-                    roots.push((key.as_str(), parsed.root));
-                }
-                Kernel::compile_many(&roots, *chain, self.hints.as_deref(), &self.program)
-                    .map(Arc::new)
-            }
-            Source::Cells(_) | Source::Fused(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -848,9 +698,6 @@ impl LaneRunner {
         context: &EvaluationContext,
         scope: &Scope,
     ) -> Result<Variable, IsolateError> {
-        if let Some(value) = program.kernel().and_then(|k| k.run(scope, context)) {
-            return Ok(value);
-        }
         let p = &program.program;
         self.frames(p);
         let roots = std::slice::from_ref(scope);
@@ -879,9 +726,6 @@ impl LaneRunner {
         scopes: &[Scope],
         mut sink: impl FnMut(usize, Result<Variable, IsolateError>),
     ) {
-        if let Some(kernel) = program.kernel() {
-            return self.evaluate_kernel(program, context, kernel, scopes, sink);
-        }
         let p = &program.program;
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
@@ -901,136 +745,7 @@ impl LaneRunner {
         }
     }
 
-    fn evaluate_kernel(
-        &mut self,
-        program: &LaneProgram,
-        context: &EvaluationContext,
-        kernel: &Kernel,
-        scopes: &[Scope],
-        mut sink: impl FnMut(usize, Result<Variable, IsolateError>),
-    ) {
-        let p = &program.program;
-        let mut values: Vec<Option<Variable>> = Vec::with_capacity(Word::LANES);
-        let mut misses = 0usize;
-        for (chunk, roots) in scopes.chunks(Word::LANES).enumerate() {
-            let start = chunk * Word::LANES;
-            values.clear();
-            self.rows.clear();
-            match misses * 4 > start.max(Word::LANES) {
-                true => self.rows.extend(0..roots.len() as u32),
-                false => {
-                    for (lane, scope) in roots.iter().enumerate() {
-                        let value = kernel.run(scope, context);
-                        if value.is_none() {
-                            self.rows.push(lane as u32);
-                        }
-                        values.push(value);
-                    }
-                    misses += self.rows.len();
-                }
-            }
-            if self.rows.is_empty() {
-                for (lane, value) in values.drain(..).enumerate() {
-                    sink(start + lane, Ok(value.unwrap_or_default()));
-                }
-                continue;
-            }
-            values.resize(roots.len(), None);
-            self.frames(p);
-            let mut ctx = Context::new(p, roots, context);
-            ctx.first = start;
-            Executor::run(p, &mut self.frames, &mut ctx, &self.rows);
-            let frame = &mut self.frames[0];
-            let mut slow = 0usize;
-            for (lane, value) in values.drain(..).enumerate() {
-                let result = match value {
-                    Some(value) => Ok(value),
-                    None => {
-                        slow += 1;
-                        frame
-                            .take_result(p, slow - 1)
-                            .map_err(|source| IsolateError::VMError { source })
-                    }
-                };
-                sink(start + lane, result);
-            }
-        }
-    }
-
-    const SMALL: usize = 4;
-
     pub fn evaluate_many(
-        &mut self,
-        program: &LaneProgram,
-        context: &EvaluationContext,
-        scopes: &[Scope],
-        mask: Option<&[bool]>,
-        mut sink: impl FnMut(usize, Option<Result<Vec<Variable>, (usize, IsolateError)>>),
-    ) {
-        let Some(kernel) = program.kernel() else {
-            return self.evaluate_many_lane(program, context, scopes, mask, sink);
-        };
-        let wanted = |row: usize| mask.is_none_or(|m| m.get(row).copied().unwrap_or(false));
-        let mut values: Vec<Option<kernel::Values>> = Vec::with_capacity(scopes.len());
-        let mut slow = vec![false; scopes.len()];
-        let (mut tried, mut misses) = (0usize, 0usize);
-        for (row, scope) in scopes.iter().enumerate() {
-            if !wanted(row) {
-                values.push(None);
-                continue;
-            }
-            let value = match tried >= Word::LANES && misses * 4 > tried {
-                true => None,
-                false => {
-                    tried += 1;
-                    kernel.run_all(scope, row, None, &[], context)
-                }
-            };
-            if value.is_none() {
-                misses += 1;
-                slow[row] = true;
-            }
-            values.push(value);
-        }
-        let mut lane: Vec<Option<Result<Vec<Variable>, (usize, IsolateError)>>> = Vec::new();
-        if slow.iter().any(|s| *s) {
-            lane.resize_with(scopes.len(), || None);
-            self.evaluate_many_lane(program, context, scopes, Some(&slow), |row, result| {
-                if let Some(slot) = lane.get_mut(row) {
-                    *slot = result;
-                }
-            });
-        }
-        for (row, value) in values.into_iter().enumerate() {
-            match (value, wanted(row)) {
-                (_, false) => sink(row, None),
-                (Some(value), true) => sink(row, Some(Ok(value.into_vec()))),
-                (None, true) => sink(row, lane.get_mut(row).and_then(Option::take)),
-            }
-        }
-    }
-
-    fn kernel_rows(
-        kernel: &Kernel,
-        context: &EvaluationContext,
-        scopes: &[Scope],
-        columns: &Columns,
-        bound: &[Binding],
-        subset: Option<&[usize]>,
-    ) -> Option<Vec<(usize, kernel::Values)>> {
-        let total = subset.map_or(scopes.len(), <[usize]>::len);
-        (0..total)
-            .map(|at| {
-                let row = subset.map_or(at, |list| list[at]);
-                let scope = scopes.get(row)?;
-                kernel
-                    .run_all(scope, row, Some(columns), bound, context)
-                    .map(|values| (row, values))
-            })
-            .collect()
-    }
-
-    fn evaluate_many_lane(
         &mut self,
         program: &LaneProgram,
         context: &EvaluationContext,
@@ -1089,22 +804,6 @@ impl LaneRunner {
         mut sink: impl FnMut(usize, Result<Vec<Variable>, (usize, IsolateError)>),
     ) {
         let p = &program.program;
-        let total = subset.map_or(scopes.len(), <[usize]>::len);
-        if let (true, Some(kernel)) = (total <= Self::SMALL, program.kernel()) {
-            let bound = kernel.bind(bind);
-            if let Some(rows) = Self::kernel_rows(kernel, context, scopes, columns, &bound, subset)
-            {
-                let many = !p.outputs.is_empty();
-                for (row, mut values) in rows {
-                    let values = match many {
-                        true => values.into_vec(),
-                        false => values.pop().into_iter().collect(),
-                    };
-                    sink(row, Ok(values));
-                }
-                return;
-            }
-        }
         let bound: Vec<Binding> = p
             .site_keys
             .iter()
@@ -1183,28 +882,10 @@ impl LaneRunner {
     ) {
         let p = &program.program;
         let total = subset.map_or(scopes.len(), <[usize]>::len);
-        let regs: Vec<Reg> = match p.outputs.is_empty() {
-            true => vec![p.out],
-            false => p.outputs.clone(),
+        let regs: smallvec::SmallVec<[Reg; 4]> = match p.outputs.is_empty() {
+            true => smallvec::smallvec![p.out],
+            false => p.outputs.iter().copied().collect(),
         };
-        let listed = p.layout.is_some() || regs.iter().any(|r| p.kinds[*r as usize] == Kind::List);
-        if let (true, false, Some(kernel)) = (total <= Self::SMALL, listed, program.kernel()) {
-            let kbound = kernel.bind_sites(bound);
-            if let Some(rows) = Self::kernel_rows(kernel, context, scopes, columns, &kbound, subset)
-            {
-                outs.resize_with(regs.len(), Output::new);
-                for (reg, out) in regs.iter().zip(outs.iter_mut()) {
-                    out.reset(p.kinds[*reg as usize], total);
-                }
-                for (at, (_, values)) in rows.into_iter().enumerate() {
-                    let skip = values.len().saturating_sub(regs.len());
-                    for (out, value) in outs.iter_mut().zip(values.into_iter().skip(skip)) {
-                        out.put(at, value);
-                    }
-                }
-                return;
-            }
-        }
         outs.resize_with(regs.len(), Output::new);
         for (reg, out) in regs.iter().zip(outs.iter_mut()) {
             match (&p.layout, p.outputs.is_empty()) {

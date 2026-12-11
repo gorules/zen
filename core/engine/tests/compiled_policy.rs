@@ -108,10 +108,18 @@ impl Differential {
         for (i, (input, batched)) in inputs.iter().zip(&batch).enumerate() {
             let goals = PolicyCase::goals(&computed, i);
             let want = self.driver(label, ws, path, input, &goals);
-            let single = Self::shape(&ws.evaluate_pinned(
-                &Self::with_goals(path, input, &goals),
-                &crate::support::Clock::options(),
-            ));
+            let request = Self::with_goals(path, input, &goals);
+            let single =
+                Self::shape(&ws.evaluate_pinned(&request, &crate::support::Clock::options()));
+            let before = Variable::from(input.clone()).to_value();
+            for (mode, after) in [("single", &request.input), ("batch", &requests[i].input)] {
+                if after.to_value() != before {
+                    self.failures.push(format!(
+                        "{label} {mode} mutated its input {input}\n  after    {}",
+                        after.to_value()
+                    ));
+                }
+            }
             let batched = Self::shape(batched);
             self.compared += 1;
             self.succeeded += usize::from(want.is_ok());
@@ -125,12 +133,12 @@ impl Differential {
             {
                 continue;
             }
-            if single != want {
+            if !support::agree(&want, &single) {
                 self.failures.push(format!(
                     "{label} single {input}\n  driver   {want:?}\n  compiled {single:?}"
                 ));
             }
-            if batched != want {
+            if !support::agree(&want, &batched) {
                 self.failures.push(format!(
                     "{label} batch {input}\n  driver   {want:?}\n  compiled {batched:?}"
                 ));
@@ -261,7 +269,8 @@ impl Columnar {
                 Some(error) => Err(Reference::debug(error)),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want && !reference.ordered(|| Canon::key(label, &[], &input)) {
+            if !support::agree(&want, &got) && !reference.ordered(|| Canon::key(label, &[], &input))
+            {
                 failures.push(format!(
                     "{label} columnar row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     input.to_value()
@@ -483,7 +492,7 @@ impl Anchor {
     ) -> Option<Vec<Value>> {
         use zen_expression::lane::{Column, Columns, Dictionary, LaneProgram, Output, Values};
         let rows = columns.rows;
-        let find = |path: &str| columns.find(path).map(|i| columns.columns[i].1);
+        let find = |path: &str| columns.find(path).map(|i| columns[i].1);
         let (accounts, rate) = (find("customer.accounts")?, find("customer.rate")?);
         let Values::List {
             offsets,
@@ -516,12 +525,12 @@ impl Anchor {
                        stages: &mut [f64; 2]| {
             let start = std::time::Instant::now();
             let program = programs[index].get_or_insert_with(|| {
-                let entries: Vec<zen_expression::lane::Fusion> = range
+                let entries: Vec<(String, String)> = range
                     .clone()
-                    .map(|i| zen_expression::lane::Fusion::Output {
-                        key: Self::KEYS[i].to_string(),
-                        source: std::env::var(format!("ANCHOR_SOURCE_{i}"))
-                            .unwrap_or_else(|_| Self::PROGRAMS[i].1.to_string()),
+                    .map(|i| {
+                        let source = std::env::var(format!("ANCHOR_SOURCE_{i}"))
+                            .unwrap_or_else(|_| Self::PROGRAMS[i].1.to_string());
+                        (Self::KEYS[i].to_string(), source)
                     })
                     .collect();
                 let generic = LaneProgram::compile_fused(&entries).expect("fused program");
@@ -550,7 +559,11 @@ impl Anchor {
         let label_column = match label.codes() {
             Some((keys, offsets, data)) => Column::new(Values::Dict {
                 keys,
-                values: Dictionary::Text { offsets, data },
+                values: Dictionary::Text {
+                    offsets,
+                    data,
+                    valid: None,
+                },
             }),
             None => Column::new(Values::Utf8 {
                 offsets: &label_offsets,
@@ -611,7 +624,7 @@ impl Anchor {
         ws: &PolicyWorkspace,
         columns: &zen_expression::lane::Columns,
         failures: &mut Vec<String>,
-    ) -> (usize, usize, usize) {
+    ) -> (usize, usize) {
         let output = ws
             .evaluate_columns_pinned(
                 &Arc::from(Anchor::PATH),
@@ -644,18 +657,15 @@ impl Anchor {
                 Some(error) => Err(Reference::debug(error)),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want && !reference.ordered(|| Canon::key(suite, &[], &input)) {
+            if !support::agree(&want, &got) && !reference.ordered(|| Canon::key(suite, &[], &input))
+            {
                 failures.push(format!(
                     "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     input.to_value()
                 ));
             }
         }
-        (
-            output.paths().typed,
-            output.paths().laned,
-            output.paths().hosted,
-        )
+        (output.paths().laned, output.paths().hosted)
     }
 
     fn time(rows: usize, mut f: impl FnMut() -> f64) -> f64 {
@@ -687,7 +697,7 @@ impl Anchor {
     ) {
         use zen_expression::lane::{Column, Columns, Dictionary, LaneProgram, Output, Values};
         let rows = columns.rows;
-        let find = |path: &str| columns.find(path).map(|i| columns.columns[i].1);
+        let find = |path: &str| columns.find(path).map(|i| columns[i].1);
         let (Some(accounts), Some(rate)) = (find("customer.accounts"), find("customer.rate"))
         else {
             return;
@@ -766,7 +776,11 @@ impl Anchor {
         let label_column = match label.codes() {
             Some((keys, offsets, data)) => Column::new(Values::Dict {
                 keys,
-                values: Dictionary::Text { offsets, data },
+                values: Dictionary::Text {
+                    offsets,
+                    data,
+                    valid: None,
+                },
             }),
             None => Column::new(Values::Utf8 {
                 offsets: &label_offsets,
@@ -822,7 +836,11 @@ impl Anchor {
         let risk_column = match risk.codes() {
             Some((keys, offsets, data)) => Column::new(Values::Dict {
                 keys,
-                values: Dictionary::Text { offsets, data },
+                values: Dictionary::Text {
+                    offsets,
+                    data,
+                    valid: None,
+                },
             }),
             None => Column::new(Values::Utf8 {
                 offsets: &risk_offsets,
@@ -849,7 +867,7 @@ impl Batch {
         reference: &Reference,
         ws: &PolicyWorkspace,
         failures: &mut Vec<String>,
-    ) -> Vec<(usize, usize, usize)> {
+    ) -> Vec<(usize, usize)> {
         let mut counts = Vec::new();
         let built = Built::new(&self.values).expect("flat columns");
         counts.push(Anchor::check(
@@ -903,18 +921,18 @@ fn policy_columnar_shredded_irregular_lists() {
     let columns = built.columns();
     let at = columns.find("customer.accounts").expect("accounts column");
     let mut cells: Vec<Variable> = (0..columns.rows)
-        .map(|row| columns.columns[at].1.variable(row))
+        .map(|row| columns[at].1.variable(row))
         .collect();
     let mut valid = vec![0u64; columns.rows.div_ceil(64)];
     (0..columns.rows)
-        .filter(|&row| columns.columns[at].1.valid(row))
+        .filter(|&row| columns[at].1.valid(row))
         .for_each(|row| valid[row / 64] |= 1 << (row % 64));
     for row in [3usize, 40] {
         cells[row] = Variable::Null;
         valid[row / 64] |= 1 << (row % 64);
     }
     let mut nulled = zen_expression::lane::Columns::new(columns.rows);
-    for (index, (path, column)) in columns.columns.iter().enumerate() {
+    for (index, (path, column)) in columns.iter().enumerate() {
         nulled = match index == at {
             true => nulled.column(
                 path,
@@ -955,7 +973,7 @@ fn policy_columnar_shredded_irregular_lists() {
                 }),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want {
+            if !support::agree(&want, &got) {
                 failures.push(format!(
                     "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     columns.row(row).to_value()
@@ -1039,7 +1057,7 @@ fn policy_columnar_converts_declared_dates_without_hosting() {
                 }),
                 None => Ok(Built::normalized(output.row(row).to_value())),
             };
-            if got != want {
+            if !support::agree(&want, &got) {
                 failures.push(format!(
                     "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                     columns.row(row).to_value()
@@ -1164,7 +1182,7 @@ fn policy_member_blocks_reading_their_own_list_match_the_driver() {
                     }),
                     None => Ok(Built::normalized(output.row(row).to_value())),
                 };
-                if got != want {
+                if !support::agree(&want, &got) {
                     failures.push(format!(
                         "row {row} input {}\n  driver   {want:?}\n  columnar {got:?}",
                         columns.row(row).to_value()
@@ -1220,13 +1238,7 @@ fn policy_column_order_is_path_independent() {
                 .iter()
                 .map(|(path, _)| path.as_ref())
                 .collect();
-            assert_eq!(
-                got,
-                order,
-                "call {call}: typed {}, laned {}",
-                output.paths().typed,
-                output.paths().laned
-            );
+            assert_eq!(got, order, "call {call}: laned {}", output.paths().laned);
             assert!(
                 (0..output.rows).all(|row| output.errors[row].is_some() == (row % 2 == 1)),
                 "call {call}: errors"
@@ -1247,6 +1259,7 @@ fn policy_tables_match_coded_nulls_against_null_cells() {
         values: Dictionary::Text {
             offsets: &[0, 1, 1],
             data: "x",
+            valid: None,
         },
     });
     let columns = Columns::new(keys.len()).column("a.k", column);
@@ -1273,7 +1286,7 @@ fn policy_tables_match_coded_nulls_against_null_cells() {
 }
 
 #[test]
-fn policy_anchor_is_fully_typed() {
+fn policy_anchor_runs_in_lanes() {
     let reference = Reference::open("anchor");
     let batch = Anchor::base();
     let mut failures = Vec::new();
@@ -1285,16 +1298,14 @@ fn policy_anchor_is_fully_typed() {
         failures.len(),
         failures.join("\n")
     );
-    for (typed, laned, hosted) in counts {
+    for (laned, hosted) in counts {
         assert_eq!(hosted, 0, "anchor rows hosted");
-        if Anchor::typed() {
-            assert_eq!((typed, laned), (8, 0), "anchor units typed / laned");
-        }
+        assert_eq!(laned, 8, "anchor units laned");
     }
 }
 
 #[test]
-fn policy_typed_falls_back_per_unit() {
+fn policy_columns_with_split_run_in_lanes() {
     let reference = Reference::open("anchor");
     let batch = Anchor::fallback();
     assert_ne!(batch.policy, Anchor::POLICY);
@@ -1307,40 +1318,25 @@ fn policy_typed_falls_back_per_unit() {
         failures.len(),
         failures.join("\n")
     );
-    for (typed, laned, hosted) in counts {
+    for (laned, hosted) in counts {
         assert_eq!(hosted, 0, "rows hosted");
-        if Anchor::typed() {
-            assert!(typed > 0 && laned > 0, "units typed {typed}, laned {laned}");
-            assert_eq!(typed + laned, 9, "units typed {typed}, laned {laned}");
-        }
+        assert_eq!(laned, 9, "units laned");
     }
 }
 
 #[test]
-fn policy_typed_fuses_lane_runs() {
+fn policy_columns_fuse_lane_runs() {
     let reference = Reference::open("anchor");
     assert_ne!(Anchor::fused_policy(), Anchor::POLICY);
     let ws = Anchor::workspace_with(&Anchor::fused_policy());
     let mut failures = Vec::new();
-    let counts: Vec<(usize, usize, usize)> = [5, 6, 7]
+    let counts: Vec<(usize, usize)> = [5, 6, 7]
         .into_iter()
         .flat_map(|seed| Anchor::fusion(seed).checked(&reference, &ws, &mut failures))
         .collect();
-    for (call, (typed, laned, hosted)) in counts.into_iter().enumerate() {
+    for (call, (laned, hosted)) in counts.into_iter().enumerate() {
         assert_eq!(hosted, 0, "rows hosted");
-        if Anchor::typed() {
-            assert_eq!(
-                typed + laned,
-                10,
-                "call {call}: units typed {typed}, laned {laned}"
-            );
-            if call < 2 {
-                assert!(
-                    typed > 0 && laned >= 2,
-                    "call {call}: units typed {typed}, laned {laned}"
-                );
-            }
-        }
+        assert_eq!(laned, 10, "call {call}: units laned");
     }
     failures.extend(reference.missing());
     assert!(
@@ -1352,32 +1348,19 @@ fn policy_typed_fuses_lane_runs() {
 }
 
 #[test]
-fn policy_typed_member_tables_and_math() {
+fn policy_columns_member_tables_and_math() {
     let reference = Reference::open("anchor");
     let policy = Anchor::members_policy();
     assert!(policy.contains("account.band") && policy.contains("customer.square"));
     let ws = Anchor::workspace_with(&policy);
     let mut failures = Vec::new();
-    let counts: Vec<(usize, usize, usize)> = [5, 9]
+    let counts: Vec<(usize, usize)> = [5, 9]
         .into_iter()
         .flat_map(|seed| Anchor::members(seed).checked(&reference, &ws, &mut failures))
         .collect();
-    for (call, (typed, laned, hosted)) in counts.into_iter().enumerate() {
+    for (call, (laned, hosted)) in counts.into_iter().enumerate() {
         assert_eq!(hosted, 0, "rows hosted");
-        if Anchor::typed() {
-            assert_eq!(
-                typed + laned,
-                15,
-                "call {call}: units typed {typed}, laned {laned}"
-            );
-            if call < 2 {
-                assert_eq!(
-                    (typed, laned),
-                    (15, 0),
-                    "call {call}: units typed {typed}, laned {laned}"
-                );
-            }
-        }
+        assert_eq!(laned, 15, "call {call}: units laned");
     }
     failures.extend(reference.missing());
     assert!(
@@ -1389,16 +1372,11 @@ fn policy_typed_member_tables_and_math() {
 }
 
 #[test]
-fn policy_typed_lists_and_closures() {
+fn policy_columns_lists_and_closures() {
     let reference = Reference::open("anchor");
     let batch = Anchor::lists();
     let mut failures = Vec::new();
-    for (typed, laned, hosted) in batch.checked(&reference, &batch.workspace(), &mut failures) {
-        eprintln!("lists typed {typed} laned {laned} hosted {hosted}");
-        if Anchor::typed() {
-            assert!(typed > 0, "units typed {typed}, laned {laned}");
-        }
-    }
+    batch.checked(&reference, &batch.workspace(), &mut failures);
     failures.extend(reference.missing());
     assert!(
         failures.is_empty(),
@@ -1409,17 +1387,12 @@ fn policy_typed_lists_and_closures() {
 }
 
 #[test]
-fn policy_typed_strings() {
+fn policy_columns_strings() {
     let reference = Reference::open("anchor");
     let [first, second] = Anchor::strings();
     let ws = first.workspace();
     let mut failures = Vec::new();
-    for (typed, laned, hosted) in first.checked(&reference, &ws, &mut failures) {
-        eprintln!("strings typed {typed} laned {laned} hosted {hosted}");
-        if Anchor::typed() {
-            assert!(typed > laned, "units typed {typed}, laned {laned}");
-        }
-    }
+    first.checked(&reference, &ws, &mut failures);
     second.checked(&reference, &ws, &mut failures);
     failures.extend(reference.missing());
     assert!(
@@ -1436,17 +1409,12 @@ fn policy_typed_strings() {
 }
 
 #[test]
-fn policy_typed_dates() {
+fn policy_columns_dates() {
     let reference = Reference::open("anchor");
     let [first, second] = Anchor::dates();
     let ws = first.workspace();
     let mut failures = Vec::new();
-    for (typed, laned, hosted) in first.checked(&reference, &ws, &mut failures) {
-        eprintln!("dates typed {typed} laned {laned} hosted {hosted}");
-        if Anchor::typed() {
-            assert!(typed > laned, "units typed {typed}, laned {laned}");
-        }
-    }
+    first.checked(&reference, &ws, &mut failures);
     second.checked(&reference, &ws, &mut failures);
     failures.extend(reference.missing());
     assert!(
@@ -1463,24 +1431,16 @@ fn policy_typed_dates() {
 }
 
 #[test]
-fn policy_typed_extremes() {
+fn policy_columns_extremes() {
     let reference = Reference::open("anchor");
     let [first, second] = Anchor::extremes();
     let ws = Anchor::workspace();
     let mut failures = Vec::new();
     let counts = first.checked(&reference, &ws, &mut failures);
     assert_eq!(counts.len(), 2, "flat and struct-list columns");
-    for (typed, laned, hosted) in counts {
-        eprintln!("extremes typed {typed} laned {laned} hosted {hosted}");
+    for (laned, hosted) in counts {
         assert_eq!(hosted, 0, "hosted rows");
-        if Anchor::typed() {
-            assert!(typed > 0, "anchor units typed {typed}");
-            assert_eq!(
-                typed + laned,
-                8,
-                "anchor units typed {typed} / laned {laned}"
-            );
-        }
+        assert_eq!(laned, 8, "anchor units laned");
     }
     second.checked(&reference, &ws, &mut failures);
     failures.extend(reference.missing());
@@ -1841,9 +1801,7 @@ fn policy_columns_take_the_same_paths_on_every_call() {
         };
         let ws = Anchor::workspace_with(policy);
         let first = paths(&ws);
-        if Anchor::typed() {
-            assert!(first.typed > 0, "case {at}: {first:?}");
-        }
+        assert!(first.laned > 0, "case {at}: {first:?}");
         for call in 1..24 {
             assert_eq!(paths(&ws), first, "case {at}: call {call}");
         }
@@ -1856,6 +1814,103 @@ fn policy_columns_take_the_same_paths_on_every_call() {
                     "case {at}: fresh workspace {round}, call {call}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn policy_evaluation_leaves_the_request_input_untouched() {
+    let ws = Anchor::workspace_with(
+        r#"{models: {customer: {companies: "&company[]", main: "&company?"}, company: {id: "string", revenue: "number"}}, blocks: [{expression: "customer.total", value: "sum(map(customer.companies, #.revenue)) + (customer.main.revenue ?? 0)"}]}"#,
+    );
+    let input: Variable = json!({
+        "customer": {"companies": ["c1", "c2"], "main": "c2"},
+        "company": [{"id": "c1", "revenue": 50}, {"id": "c2", "revenue": 200}]
+    })
+    .into();
+    let before = input.to_value();
+    let request = EvaluateRequest {
+        policy_path: Arc::from("anchor"),
+        input: input.clone(),
+        goals: Vec::new(),
+        trace: zen_engine::trace::TraceFormat::Off,
+    };
+    let traced = EvaluateRequest {
+        trace: zen_engine::trace::TraceFormat::V1,
+        ..request.clone()
+    };
+    let total = |result: Result<EvaluationResult, EvaluationError>| {
+        result
+            .expect("evaluates")
+            .output
+            .dot("customer.total")
+            .map(|v| v.to_value())
+    };
+    for round in 0..3 {
+        assert_eq!(
+            total(ws.evaluate(&request)),
+            Some(json!(450)),
+            "single {round}"
+        );
+        assert_eq!(
+            total(ws.evaluate(&traced)),
+            Some(json!(450)),
+            "traced {round}"
+        );
+        for result in ws.evaluate_batch(&[request.clone(), request.clone()]) {
+            assert_eq!(total(result), Some(json!(450)), "batch {round}");
+        }
+        assert_eq!(input.to_value(), before, "input after round {round}");
+    }
+}
+
+#[test]
+fn policy_batches_with_null_and_object_entities_match_single_rows() {
+    let policies = [
+        r#"{models: {customer: {tier: "string", address: "address?"}, address: {city: "string"}}, blocks: [{expression: "address.label", value: "upper(address.city)"}, {expression: "customer.where", value: "customer.address.city ?? 'none'"}]}"#,
+        r#"{models: {customer: {tier: "string", address: "address"}, address: {city: "string", zip: "string?"}}, blocks: [{expression: "customer.code", value: "customer.tier + '-' + (customer.address.zip ?? '0')"}, {match: "address.band", arms: [["address.city == 'Rome'", "'south'"], ["", "'north'"]]}]}"#,
+    ];
+    let inputs: Vec<Variable> = (0..48)
+        .map(|i| {
+            let tier = ["gold", "silver"][i % 2];
+            let city = ["Rome", "Oslo", "Lyon"][i % 3];
+            match i % 4 {
+                0 => json!({"customer": {"tier": tier, "address": null}}),
+                1 => json!({"customer": {"tier": tier}}),
+                2 => json!({"customer": {"tier": tier, "address": {"city": city}}}),
+                _ => json!({"customer": {"tier": tier, "address": {"city": city, "zip": format!("{i}")}}}),
+            }
+            .into()
+        })
+        .collect();
+    let befores: Vec<serde_json::Value> = inputs.iter().map(Variable::to_value).collect();
+    for policy in policies {
+        let ws = Anchor::workspace_with(policy);
+        let requests: Vec<EvaluateRequest> = inputs
+            .iter()
+            .map(|input| EvaluateRequest {
+                policy_path: Arc::from("anchor"),
+                input: input.clone(),
+                goals: Vec::new(),
+                trace: zen_engine::trace::TraceFormat::Off,
+            })
+            .collect();
+        let value = |result: Result<EvaluationResult, EvaluationError>| match result {
+            Ok(result) => Ok(result.output.to_value()),
+            Err(error) => Err(error.to_string()),
+        };
+        for count in [inputs.len(), 20, 5] {
+            let batch = ws.evaluate_batch(&requests[..count]);
+            for (row, result) in batch.into_iter().enumerate() {
+                assert_eq!(
+                    value(result),
+                    value(ws.evaluate(&requests[row])),
+                    "{policy} rows {count} row {row}"
+                );
+            }
+        }
+        for (row, (input, before)) in inputs.iter().zip(&befores).enumerate() {
+            assert_eq!(&input.to_value(), before, "{policy} input {row}");
         }
     }
 }

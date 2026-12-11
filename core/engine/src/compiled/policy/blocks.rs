@@ -1,31 +1,21 @@
-use crate::compiled::host::decision_table::index::TableIndex;
-use crate::policy::blocks::{AssertionIr, DecisionTableIr};
-use crate::workspace::types::ConditionTrace;
-use ahash::HashMap;
-use std::fmt::{Debug, Write};
-use std::sync::{Arc, Mutex};
+use crate::policy::blocks::{AssertionIr, ConditionOperator};
+use std::fmt::Debug;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TableSelection {
-    pub(crate) matched_rows: Vec<u32>,
     pub(crate) used_cells: Vec<(u32, Arc<str>)>,
-    pub(crate) input_bits: Option<Vec<u8>>,
 }
 
 impl TableSelection {
     pub(crate) fn used(used_cells: Vec<(u32, Arc<str>)>) -> Self {
-        Self {
-            matched_rows: Vec::new(),
-            used_cells,
-            input_bits: None,
-        }
+        Self { used_cells }
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct MatchSelection {
     pub(crate) matched_arm: Option<Arc<str>>,
-    pub(crate) arms: Vec<ConditionTrace>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,29 +25,10 @@ pub(crate) enum Operator {
 }
 
 impl Operator {
-    pub(crate) fn of(operator: &impl Debug) -> Self {
-        struct Named {
-            text: &'static str,
-            at: usize,
-            same: bool,
-        }
-        impl Write for Named {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                let end = self.at + s.len();
-                self.same = self.same && self.text.get(self.at..end) == Some(s);
-                self.at = end;
-                Ok(())
-            }
-        }
-        let mut named = Named {
-            text: "And",
-            at: 0,
-            same: true,
-        };
-        let _ = write!(named, "{operator:?}");
-        match named.same && named.at == named.text.len() {
-            true => Operator::And,
-            false => Operator::Or,
+    pub(crate) fn of(operator: &ConditionOperator) -> Self {
+        match operator {
+            ConditionOperator::And => Operator::And,
+            ConditionOperator::Or => Operator::Or,
         }
     }
 
@@ -129,29 +100,5 @@ impl AssertionIr {
         }
 
         acc
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct TableIndexes {
-    kept: Mutex<HashMap<usize, Arc<Option<TableIndex>>>>,
-}
-
-impl TableIndexes {
-    pub(crate) fn of(&self, ir: &DecisionTableIr) -> Arc<Option<TableIndex>> {
-        let key = ir as *const DecisionTableIr as usize;
-        if let Some(kept) = self
-            .kept
-            .lock()
-            .ok()
-            .and_then(|kept| kept.get(&key).cloned())
-        {
-            return kept;
-        }
-        let index = Arc::new(TableIndex::build(&ir.inputs, &ir.rules));
-        if let Ok(mut kept) = self.kept.lock() {
-            kept.insert(key, index.clone());
-        }
-        index
     }
 }

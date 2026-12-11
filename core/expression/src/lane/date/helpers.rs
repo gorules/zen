@@ -44,15 +44,16 @@ impl Formats {
 
 pub(crate) struct IsoDate;
 
+pub(crate) enum Stamp {
+    Local(NaiveDateTime),
+    Instant(NaiveDateTime),
+}
+
 impl IsoDate {
     fn digits(bytes: &[u8]) -> Option<u32> {
         bytes.iter().try_fold(0u32, |acc, c| {
             c.is_ascii_digit().then(|| acc * 10 + (c - b'0') as u32)
         })
-    }
-
-    pub(crate) fn utc(s: &str) -> bool {
-        s.as_bytes().get(10) == Some(&b'T')
     }
 
     pub(crate) fn parse(s: &str) -> Option<NaiveDateTime> {
@@ -65,51 +66,101 @@ impl IsoDate {
             Self::digits(&b[5..7])?,
             Self::digits(&b[8..10])?,
         )?;
-        let time = match &b[10..] {
-            [] => (0, 0, 0),
-            [sep, h1, h2, b':', m1, m2, b':', s1, s2, rest @ ..]
-                if (*sep == b' ' && rest.is_empty()) || (*sep == b'T' && rest == b"Z") =>
-            {
-                (
+        let (time, offset) = match &b[10..] {
+            [] => ((0, 0, 0), 0),
+            [sep, h1, h2, b':', m1, m2, b':', s1, s2, rest @ ..] => {
+                let time = (
                     Self::digits(&[*h1, *h2])?,
                     Self::digits(&[*m1, *m2])?,
                     Self::digits(&[*s1, *s2])?,
-                )
+                );
+                let offset = match (*sep, rest) {
+                    (b' ', []) | (b'T', b"Z") => 0,
+                    (b'T', [sign @ (b'+' | b'-'), oh1, oh2, b':', om1, om2]) => {
+                        let (hours, minutes) = (Self::pair(*oh1, *oh2)?, Self::pair(*om1, *om2)?);
+                        if hours > 23 || minutes > 59 || time.0 > 23 || time.1 > 59 || time.2 > 59 {
+                            return None;
+                        }
+                        let seconds = i64::from(hours * 3600 + minutes * 60);
+                        match sign {
+                            b'+' => seconds,
+                            _ => -seconds,
+                        }
+                    }
+                    _ => return None,
+                };
+                (time, offset)
             }
             _ => return None,
         };
-        date.and_hms_opt(time.0, time.1, time.2)
+        date.and_hms_opt(time.0, time.1, time.2)?
+            .checked_sub_signed(chrono::TimeDelta::seconds(offset))
     }
 
-    pub(crate) fn zoneless(s: &str) -> Option<NaiveDateTime> {
+    #[inline]
+    fn pair(a: u8, b: u8) -> Option<u32> {
+        let (a, b) = (a.wrapping_sub(b'0'), b.wrapping_sub(b'0'));
+        (a < 10 && b < 10).then(|| (a * 10 + b) as u32)
+    }
+
+    #[inline]
+    pub(crate) fn scan(s: &str) -> Option<Stamp> {
         let b = s.as_bytes();
-        if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
+        if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
             return None;
         }
-        if b[13] != b':' || b[16] != b':' {
-            return None;
-        }
+        let year = Self::pair(b[0], b[1])? * 100 + Self::pair(b[2], b[3])?;
         let date = NaiveDate::from_ymd_opt(
-            Self::digits(&b[0..4])? as i32,
-            Self::digits(&b[5..7])?,
-            Self::digits(&b[8..10])?,
+            year as i32,
+            Self::pair(b[5], b[6])?,
+            Self::pair(b[8], b[9])?,
         )?;
-        let (h, m, sec) = (
-            Self::digits(&b[11..13])?,
-            Self::digits(&b[14..16])?,
-            Self::digits(&b[17..19])?,
-        );
-        if h > 23 || m > 59 || sec > 59 {
-            return None;
-        }
-        let nanos = match &b[19..] {
-            [] => 0,
-            [b'.', tail @ ..] if (1..=9).contains(&tail.len()) => {
-                Self::digits(tail)? * 10u32.pow(9 - tail.len() as u32)
+        let (sep, h, m, rest) = match &b[10..] {
+            [] => return Some(Stamp::Local(date.and_time(NaiveTime::MIN))),
+            [sep @ (b'T' | b' '), h1, h2, b':', m1, m2, rest @ ..] => {
+                (*sep, Self::pair(*h1, *h2)?, Self::pair(*m1, *m2)?, rest)
             }
             _ => return None,
         };
-        date.and_hms_nano_opt(h, m, sec, nanos)
+        if h > 23 || m > 59 {
+            return None;
+        }
+        let (sec, rest) = match rest {
+            [] => return Some(Stamp::Local(date.and_hms_opt(h, m, 0)?)),
+            [b':', s1, s2, rest @ ..] => (Self::pair(*s1, *s2)?, rest),
+            _ => return None,
+        };
+        if sec > 59 || (sep == b' ' && !rest.is_empty()) {
+            return None;
+        }
+        let (nanos, zone) = match rest {
+            [b'.', tail @ ..] => {
+                let digits = tail.iter().take_while(|c| c.is_ascii_digit()).count();
+                if !(1..=9).contains(&digits) {
+                    return None;
+                }
+                let nanos = Self::digits(&tail[..digits])? * 10u32.pow(9 - digits as u32);
+                (nanos, &tail[digits..])
+            }
+            zone => (0, zone),
+        };
+        let naive = date.and_hms_nano_opt(h, m, sec, nanos)?;
+        match zone {
+            [] => Some(Stamp::Local(naive)),
+            [b'Z'] => Some(Stamp::Instant(naive)),
+            [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+                let (oh, om) = (Self::pair(*h1, *h2)?, Self::pair(*m1, *m2)?);
+                if oh > 23 || om > 59 {
+                    return None;
+                }
+                let east = (oh * 3600 + om * 60) as i64;
+                let east = if *sign == b'-' { -east } else { east };
+                naive
+                    .checked_sub_signed(chrono::TimeDelta::seconds(east))
+                    .map(Stamp::Instant)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -275,7 +326,13 @@ mod iso_tests {
                 1 => format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{sec:02}"),
                 2 => format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}Z"),
                 3 => format!("{year:04}-{month}-{day}"),
-                4 => format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}+02:00"),
+                4 => {
+                    let sign = if next(2) == 0 { '+' } else { '-' };
+                    let (oh, om) = (next(26), next(62));
+                    format!(
+                        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}{sign}{oh:02}:{om:02}"
+                    )
+                }
                 5 => format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}"),
                 6 => format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}.5Z"),
                 _ => format!("{year:04}-{month:02}-{day:02}x"),

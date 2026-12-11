@@ -4,7 +4,8 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ops::Index;
-use zen_expression::lane::{Column, Columns, Fusion, LaneProgram, LaneRunner, Output, Values};
+use std::sync::Arc;
+use zen_expression::lane::{Column, Columns, LaneProgram, LaneRunner, Output, Term, Values};
 use zen_expression::variable::VariableType;
 use zen_expression::{ExpressionKind, Isolate, Scope, Variable};
 
@@ -1291,7 +1292,7 @@ fn lane_cell_sets_match_unary_evaluation() {
             })
             .collect();
         let refs: Vec<Option<&str>> = cells.iter().map(|c| Some(c.as_str())).collect();
-        let set = zen_expression::lane::CellSet::compile(&refs).expect("compile cells");
+        let set = zen_expression::lane::CellSet::compile(&refs, &[]);
         let values: Vec<Variable> = (0..70)
             .map(|_| match rng.below(8) {
                 0 => json!(["GB", "US", "DE", "FR", "x"][rng.below(5)]).into(),
@@ -2389,10 +2390,6 @@ struct SpecLane {
     failures: Vec<String>,
     compared: usize,
     unstable: usize,
-    kernels: usize,
-    compiled: usize,
-    rows: usize,
-    hits: usize,
 }
 
 impl SpecLane {
@@ -2482,44 +2479,6 @@ impl SpecLane {
             }
         };
         let scopes = || cases.iter().map(|c| Self::scope(c)).collect::<Vec<_>>();
-        let plain = program.without_kernel();
-        self.compiled += 1;
-        match (program.has_kernel(), program.program().draws) {
-            (true, _) => self.kernels += 1,
-            (false, true) => {}
-            (false, false) => self
-                .failures
-                .push(format!("{expression} | compiled without a kernel")),
-        }
-        for case in cases.iter() {
-            self.rows += 1;
-            if self
-                .guarded(|_| program.try_kernel(&Self::scope(case), &conformance::Spec::context()))
-                .flatten()
-                .is_some()
-            {
-                self.hits += 1;
-            }
-        }
-        for (case, want) in cases.iter().zip(&want) {
-            let got = match self.guarded(|r| {
-                r.evaluate_one(&plain, &conformance::Spec::context(), &Self::scope(case))
-                    .map(conformance::Spec::settle)
-            }) {
-                Some(got) => Self::normalize(&kind, got),
-                None => Err(format!("{}: lane", conformance::Spec::PANIC)),
-            };
-            let got = match (want, got) {
-                (Err(w), Err(g))
-                    if w.starts_with(conformance::Spec::PANIC)
-                        && g.starts_with(conformance::Spec::PANIC) =>
-                {
-                    Err(w.clone())
-                }
-                (_, got) => got,
-            };
-            self.compare("width 1 without kernel", case, want, got);
-        }
         for (case, want) in cases.iter().zip(&want) {
             let got = match self.guarded(|r| {
                 r.evaluate_one(&program, &conformance::Spec::context(), &Self::scope(case))
@@ -2551,17 +2510,6 @@ impl SpecLane {
             .unwrap_or_else(|| Self::panicked(n));
         for ((case, want), got) in cases.iter().zip(&want).zip(batch) {
             self.compare("batch", case, want, Self::normalize(&kind, got));
-        }
-        let batch = self
-            .guarded(|r| r.evaluate(&plain, &conformance::Spec::context(), &scopes()))
-            .unwrap_or_else(|| Self::panicked(n));
-        for ((case, want), got) in cases.iter().zip(&want).zip(batch) {
-            self.compare(
-                "batch without kernel",
-                case,
-                want,
-                Self::normalize(&kind, got),
-            );
         }
         if let Ok(specialized) = program.specialize(&scopes()) {
             for (case, want) in cases.iter().zip(&want) {
@@ -2622,10 +2570,6 @@ fn lane_matches_spec() {
         failures: Vec::new(),
         compared: 0,
         unstable: 0,
-        kernels: 0,
-        compiled: 0,
-        rows: 0,
-        hits: 0,
     };
     let mut standard = Differential::new(ExpressionKind::Standard);
     let mut unary = Differential::new(ExpressionKind::Unary);
@@ -2644,14 +2588,10 @@ fn lane_matches_spec() {
         }
     }
     eprintln!(
-        "spec cases {} | lane row comparisons {} | skipped {} cases whose stack result is nondeterministic | kernels for {} of {} compiled groups, {}/{} rows settled in the kernel",
+        "spec cases {} | lane row comparisons {} | skipped {} cases whose stack result is nondeterministic",
         cases.len(),
         lane.compared,
-        lane.unstable,
-        lane.kernels,
-        lane.compiled,
-        lane.hits,
-        lane.rows
+        lane.unstable
     );
     let shown: Vec<String> = lane.failures.iter().take(60).cloned().collect();
     assert!(
@@ -2934,7 +2874,7 @@ fn lane_regression_cells_near_decimal_max() {
         "< 79228162514264337593543950000".to_string(),
     ];
     let refs: Vec<Option<&str>> = cells.iter().map(|c| Some(c.as_str())).collect();
-    let set = zen_expression::lane::CellSet::compile(&refs).expect("compile");
+    let set = zen_expression::lane::CellSet::compile(&refs, &[]);
     let values: Vec<Variable> = [
         json!(5),
         json!(max.parse::<f64>().unwrap_or(0.0)),
@@ -3089,7 +3029,7 @@ fn lane_regression_cells_survive_invalid_neighbours() {
         Some("!= 2"),
     ];
     let refs: Vec<Option<&str>> = cells.to_vec();
-    let set = zen_expression::lane::CellSet::compile(&refs).expect("compile");
+    let set = zen_expression::lane::CellSet::compile(&refs, &[]);
     let values: Vec<Variable> = [json!(10), json!("abc"), json!(2)]
         .into_iter()
         .map(Variable::from)
@@ -3128,7 +3068,7 @@ fn lane_regression_cells_probe_between_close_bounds() {
         "[7.9228162514264337593543950333..7.9228162514264337593543950335)",
     ];
     let refs: Vec<Option<&str>> = cells.iter().map(|c| Some(*c)).collect();
-    let set = zen_expression::lane::CellSet::compile(&refs).expect("compile");
+    let set = zen_expression::lane::CellSet::compile(&refs, &[]);
     let values: Vec<Variable> = [
         "7.9228162514264337593543950334",
         "7.9228162514264337593543950333",
@@ -3558,12 +3498,11 @@ fn lane_builtin_failures_keep_messages() {
 
 #[test]
 fn lane_isolated_cells_keep_evaluating_after_a_fault() {
-    let program = LaneProgram::compile_cells(&[
-        ("> 1", Some("a")),
-        ("x * 2 > 3", None),
-        ("< 10", Some("a")),
-        ("$ == b", Some("a")),
-    ])
+    let at = |cell: &str| Term::bind(Term::unary(cell), Term::text("a"), Term::Bool(false));
+    let program = LaneProgram::compile_cells(
+        Arc::from([at("> 1"), Term::text("x * 2 > 3"), at("< 10"), at("$ == b")]),
+        &[],
+    )
     .expect("compile");
     let mant = [0i64, 5, 20, 7];
     let scale = [0u8; 4];
@@ -4147,46 +4086,21 @@ impl Fused {
         )
     }
 
-    fn expected(env: Variable, entries: &[Fusion]) -> Option<Vec<Value>> {
+    fn expected(env: Variable, entries: &[(String, String)]) -> Option<Vec<Value>> {
         let mut outputs = Vec::new();
-        for entry in entries {
+        for (key, source) in entries {
             let mut isolate = Isolate::with_environment(env.depth_clone(usize::MAX))
                 .with_now(conformance::Spec::now());
-            let (key, value) = match entry {
-                Fusion::Output { key, source } | Fusion::Hidden { key, source } => {
-                    (key, isolate.run_standard(source).ok()?)
-                }
-                Fusion::Rules { key, rules } => {
-                    let mut chosen = Variable::Null;
-                    for (cells, value) in rules {
-                        let mut matched = true;
-                        for (field, cell) in cells {
-                            let reference = isolate.run_standard(field).ok()?;
-                            isolate.set_reference_value(reference).ok()?;
-                            if !isolate.run_unary(cell).ok()? {
-                                matched = false;
-                                break;
-                            }
-                        }
-                        if matched {
-                            chosen = isolate.run_standard(value).ok()?;
-                            break;
-                        }
-                    }
-                    (key, chosen)
-                }
-            };
+            let value = isolate.run_standard(source).ok()?;
             if !key.is_empty() {
                 env.dot_insert(key, value.clone());
             }
-            if !matches!(entry, Fusion::Hidden { .. }) {
-                outputs.push(value.to_value());
-            }
+            outputs.push(value.to_value());
         }
         Some(outputs)
     }
 
-    fn check(rows: &[Value], entries: &[Fusion]) {
+    fn check(rows: &[Value], entries: &[(String, String)]) {
         let (mut numbers, mut text) = (Vec::new(), (Vec::new(), Vec::new(), Vec::new()));
         let columns = Self::columns(rows, &mut numbers, &mut text);
         let generic = LaneProgram::compile_fused(entries).expect("fused program");
@@ -4218,11 +4132,8 @@ impl Fused {
         }
     }
 
-    fn output(key: &str, source: &str) -> Fusion {
-        Fusion::Output {
-            key: key.to_string(),
-            source: source.to_string(),
-        }
+    fn output(key: &str, source: &str) -> (String, String) {
+        (key.to_string(), source.to_string())
     }
 }
 
@@ -4267,41 +4178,10 @@ fn lane_fused_programs_match_sequential_evaluation() {
                 "a.risk",
                 "(x ?? 0) > 5 ? 'high' : ((x ?? 0) > 0 ? 'mid' : 'low')",
             ),
-            Fusion::Hidden {
-                key: "__fuse0".to_string(),
-                source: "upper(s ?? '')".to_string(),
-            },
-            Fusion::Rules {
-                key: "a.discount".to_string(),
-                rules: vec![
-                    (
-                        vec![
-                            ("s".to_string(), "'gold'".to_string()),
-                            ("a.risk".to_string(), "'low'".to_string()),
-                        ],
-                        "0.15".to_string(),
-                    ),
-                    (
-                        vec![
-                            ("s".to_string(), "'gold'".to_string()),
-                            ("a.risk".to_string(), "'mid'".to_string()),
-                        ],
-                        "0.1".to_string(),
-                    ),
-                    (
-                        vec![("__fuse0".to_string(), "'SILVER'".to_string())],
-                        "x".to_string(),
-                    ),
-                    (
-                        vec![
-                            ("a.risk".to_string(), "'low', 'mid'".to_string()),
-                            ("y".to_string(), "> 3".to_string()),
-                        ],
-                        "y * 2".to_string(),
-                    ),
-                    (vec![], "0".to_string()),
-                ],
-            },
+            Fused::output(
+                "a.discount",
+                "s == 'gold' and a.risk == 'low' ? 0.15 : (a.risk in ['low', 'mid'] and y > 3 ? y * 2 : 0)",
+            ),
             Fused::output("a.net", "(x ?? 0) - a.discount"),
             Fused::output("a.eligible", "a.risk != 'high' and a.discount > 0"),
         ],

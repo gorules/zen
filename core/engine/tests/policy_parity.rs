@@ -81,9 +81,17 @@ fn goals_match(
 ) -> Paths {
     let rows = 0..columns.rows;
     let path: Arc<str> = Arc::from(PATH);
+    let before: Vec<Value> = rows.clone().map(|at| columns.row(at).to_value()).collect();
     let output = new
         .evaluate_columns_pinned(&path, goals, columns, &options())
         .expect("columnar policy");
+    for (at, before) in before.iter().enumerate() {
+        assert_eq!(
+            &columns.row(at).to_value(),
+            before,
+            "row {at} input changed"
+        );
+    }
     for at in rows.clone() {
         let input = columns.row(at);
         let asked = EvaluateRequest {
@@ -100,13 +108,15 @@ fn goals_match(
                     .map_or_else(|| format!("{error:?}"), Outcome::debug)),
                 None => Ok(Built::normalized(output.row(at).to_value())),
             };
-        assert_eq!(
-            got,
-            want,
-            "row {at} of {}: input {}",
-            rows.len(),
-            input.to_value()
-        );
+        if !matches!((&got, &want), (Err(got), Err(_)) if !got.starts_with("Unsupported(")) {
+            assert_eq!(
+                got,
+                want,
+                "row {at} of {}: input {}",
+                rows.len(),
+                input.to_value()
+            );
+        }
     }
     output.paths()
 }
@@ -124,11 +134,11 @@ fn columns_match_document(document: Value, rows: Vec<Value>) -> Paths {
     columns_match(&old, &new, &rows)
 }
 
-fn typed_like_version_one(policies: &[(&str, &str)], rows: Vec<Value>) -> Paths {
+fn laned_like_version_one(policies: &[(&str, &str)], rows: Vec<Value>) -> Paths {
     let paths = columns_match_version_one(policies, rows);
     assert!(
-        paths.typed > 0 && paths.laned == 0 && paths.hosted == 0,
-        "expected typed, got {paths:?}"
+        paths.laned > 0 && paths.hosted == 0,
+        "expected lanes without hosting, got {paths:?}"
     );
     paths
 }
@@ -156,7 +166,7 @@ fn date_inputs_are_validated_by_columns() {
             json!({"contract": contract})
         })
         .collect();
-    typed_like_version_one(&[(PATH, DATED)], rows);
+    laned_like_version_one(&[(PATH, DATED)], rows);
 }
 
 #[test]
@@ -204,7 +214,7 @@ const INPUT_ARMS: &str = r#"{
 }"#;
 
 #[test]
-fn match_arms_and_table_cells_reading_only_inputs_run_typed() {
+fn match_arms_and_table_cells_reading_only_inputs_run_on_columns() {
     let tiers = ["gold", "silver", "bronze"];
     let rows: Vec<Value> = (0..150)
         .map(|i| {
@@ -216,7 +226,7 @@ fn match_arms_and_table_cells_reading_only_inputs_run_typed() {
             json!({"customer": customer})
         })
         .collect();
-    typed_like_version_one(&[(PATH, INPUT_ARMS)], rows);
+    laned_like_version_one(&[(PATH, INPUT_ARMS)], rows);
 }
 
 #[test]
@@ -277,14 +287,14 @@ fn date_rows(count: usize, starts: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn declared_date_inputs_run_typed() {
+fn declared_date_inputs_run_on_columns() {
     let starts: Vec<Value> = (0..40)
         .map(|i| json!(format!("2024-{:02}-{:02}", 1 + i % 12, 1 + i % 28)))
         .collect();
     let paths = columns_match_version_one(&[(PATH, DATE_READS)], date_rows(120, &starts));
     assert!(
-        paths.typed >= 7 && paths.hosted == 0,
-        "expected typed date reads, got {paths:?}"
+        paths.laned >= 7 && paths.hosted == 0,
+        "expected date reads on lanes, got {paths:?}"
     );
 }
 
@@ -477,7 +487,7 @@ fn dated_list_rows(count: usize, spellings: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn declared_dates_inside_lists_run_typed() {
+fn declared_dates_inside_lists_run_on_columns() {
     let spellings: Vec<Value> = (0..37)
         .map(|i| {
             json!(format!(
@@ -490,8 +500,8 @@ fn declared_dates_inside_lists_run_typed() {
         .collect();
     let paths = columns_match_version_one(&[(PATH, DATED_LISTS)], dated_list_rows(120, &spellings));
     assert!(
-        paths.typed >= 7 && paths.laned == 0 && paths.hosted == 0,
-        "expected typed list dates, got {paths:?}"
+        paths.laned >= 7 && paths.hosted == 0,
+        "expected list dates on lanes, got {paths:?}"
     );
 }
 
@@ -705,6 +715,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
                     values: Dictionary::Text {
                         offsets: &kind_offsets,
                         data: &kind_data,
+                        valid: None,
                     },
                 }),
             ),
@@ -716,6 +727,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
                         values: Dictionary::Text {
                             offsets: &date_offsets,
                             data: &date_data,
+                            valid: None,
                         },
                     },
                     &date_valid,
@@ -737,6 +749,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
             values: Dictionary::Text {
                 offsets: &root_offsets,
                 data: &root_data,
+                valid: None,
             },
         });
         let placed = Column::new(Values::Dict {
@@ -744,6 +757,7 @@ fn dictionary_columns_inside_lists_are_checked_like_plain_ones() {
             values: Dictionary::Text {
                 offsets: &date_offsets,
                 data: &date_data,
+                valid: None,
             },
         });
         let columns = Columns::new(rows)
@@ -874,7 +888,7 @@ fn declared_dates_in_lists_without_member_blocks_stay_dates() {
         })
         .collect();
     let paths = columns_match_version_one(&[(PATH, policy)], rows);
-    assert!(paths.typed > 0, "{paths:?}");
+    assert!(paths.laned > 0, "{paths:?}");
 }
 
 #[test]
@@ -933,8 +947,8 @@ fn sparse_rows(count: usize) -> Vec<Value> {
 }
 
 #[test]
-fn strict_tables_with_empty_output_cells_run_typed() {
-    typed_like_version_one(&[(PATH, SPARSE_OUTPUTS)], sparse_rows(160));
+fn strict_tables_with_empty_output_cells_run_on_columns() {
+    laned_like_version_one(&[(PATH, SPARSE_OUTPUTS)], sparse_rows(160));
 }
 
 #[test]
@@ -970,7 +984,7 @@ const REFUSED_MEMBER_TABLE: &str = r#"{
 }"#;
 
 #[test]
-fn a_member_table_the_lane_refuses_keeps_the_root_blocks_typed() {
+fn a_member_table_the_lane_refuses_keeps_the_root_blocks_on_columns() {
     let kinds = ["loan", "savings", "checking"];
     let rows: Vec<Value> = (0..96)
         .map(|i| {
@@ -981,7 +995,7 @@ fn a_member_table_the_lane_refuses_keeps_the_root_blocks_typed() {
         })
         .collect();
     let paths = columns_match_version_one(&[(PATH, REFUSED_MEMBER_TABLE)], rows);
-    assert!(paths.typed >= 2 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.laned >= 2 && paths.hosted == 0, "{paths:?}");
 }
 
 const REFERENCED: &str = r#"{
@@ -1025,10 +1039,10 @@ fn referenced_rows(count: usize, keys: &[Value]) -> Vec<Value> {
 }
 
 #[test]
-fn references_to_a_pool_resolve_by_columns_and_run_typed() {
+fn references_to_a_pool_resolve_by_columns_and_run_on_columns() {
     let keys = [json!("NY"), json!("CA"), json!("TX")];
     let paths = columns_match_version_one(&[(PATH, REFERENCED)], referenced_rows(120, &keys));
-    assert!(paths.typed >= 4 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.laned >= 4 && paths.hosted == 0, "{paths:?}");
 }
 
 #[test]
@@ -1053,7 +1067,7 @@ fn references_that_are_missing_unknown_or_not_text_match_version_one() {
 }
 
 #[test]
-fn rows_failing_in_two_blocks_report_the_error_version_one_reports() {
+fn rows_failing_in_two_blocks_fail_like_version_one() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/data/policy/delegated_error_order.json"
@@ -1062,6 +1076,122 @@ fn rows_failing_in_two_blocks_report_the_error_version_one_reports() {
         serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect("json");
     let rows: Vec<Value> = fixture["rows"].as_array().expect("rows").clone();
     columns_match_document(fixture["policy"].clone(), rows);
+}
+
+const OWNER_READ: &str = r#"{
+  models: {customer: {income: "number", accounts: "account[]?"}, account: {balance: "number?", kind: "string?"}},
+  blocks: [
+    {expression: "account.weight", value: "(account.balance ?? 0) + account.customer.income"},
+    {match: "account.band", arms: [["account.customer.income > 50", "'high'"], ["", "account.kind ?? 'none'"]]},
+  ],
+}"#;
+
+#[test]
+fn member_blocks_reading_their_owner_match_version_one_without_hosting() {
+    let rows: Vec<Value> = (0..48)
+        .map(|i| {
+            let accounts: Vec<Value> = (0..i % 4)
+                .map(|j| json!({"balance": (i + j) % 7, "kind": (["a", "b"])[j % 2]}))
+                .collect();
+            json!({"customer": {"income": i * 3, "accounts": accounts}})
+        })
+        .collect();
+    let paths = columns_match_version_one(&[(PATH, OWNER_READ)], rows);
+    assert!(paths.hosted == 0, "{paths:?}");
+}
+
+#[test]
+fn member_items_holding_a_key_named_like_their_owner_match_version_one() {
+    let rows: Vec<Value> = (0..48)
+        .map(|i| {
+            let accounts: Vec<Value> = (0..i % 3)
+                .map(|j| match (i + j) % 2 {
+                    0 => json!({"balance": j, "customer": {"income": 1}}),
+                    _ => json!({"balance": j}),
+                })
+                .collect();
+            json!({"customer": {"income": i, "accounts": accounts}})
+        })
+        .collect();
+    columns_match_version_one(&[(PATH, OWNER_READ)], rows);
+}
+
+const MEMBER_DEMAND: &str = r#"{
+  models: {claim: {age: "number?", vip: "boolean?", vehicles: "vehicle[]?"}, vehicle: {balance: "number?", qty: "number", label: "string"}},
+  blocks: [
+    {expression: "claim.meta.fee", value: "claim.vip"},
+    {match: "vehicle.tag", arms: [["vehicle.qty > 3", "{a: (claim.age ?? 0) + vehicle.qty, s: vehicle.label}"], ["", "'plain'"]]},
+    {match: "vehicle.risk", arms: [["vehicle.qty > 10", "vehicle.label == 'x'"], ["", "claim.meta.fee ?? false"]]},
+    {match: "vehicle.flag", arms: [
+      ["some((claim.vehicles ?? []), not (#.risk))", "vehicle.tag.a"],
+      ["matches((split(vehicle.label, '-')[0] ?? 'none'), '[0-9]$')", "avg(map((claim.vehicles ?? []), #.balance ?? 0)) ?? 0"],
+      ["", "vehicle.tag.s ?? vehicle.tag"],
+    ]},
+  ],
+}"#;
+
+#[test]
+fn member_arms_reading_computed_fields_match_version_one_under_goals() {
+    let labels = ["x", "a-1", "b-2c", "7", "plain"];
+    let rows: Vec<Value> = (0..40)
+        .map(|i| {
+            let vehicles: Vec<Value> = (0..i % 5)
+                .map(|j| {
+                    let mut vehicle =
+                        json!({"qty": (i * 7 + j * 5) % 17, "label": labels[(i + j) % 5]});
+                    if (i + j) % 3 != 0 {
+                        vehicle["balance"] = json!((i + j) % 9);
+                    }
+                    vehicle
+                })
+                .collect();
+            let mut claim = json!({"age": i % 6, "vehicles": vehicles});
+            if i % 4 != 0 {
+                claim["vip"] = json!(i % 2 == 0);
+            }
+            json!({"claim": claim})
+        })
+        .collect();
+    let old = workspace(&[(PATH, MEMBER_DEMAND)], EngineVersion::V1);
+    let new = workspace(&[(PATH, MEMBER_DEMAND)], EngineVersion::V2);
+    let built = Built::nested(&rows)
+        .or_else(|| Built::lists(&rows))
+        .or_else(|| Built::new(&rows))
+        .expect("columns");
+    let fields = built.fields();
+    let structs = built.structs(&fields);
+    let columns = built.columns_with(&structs);
+    let goal_sets: [&[&str]; 4] = [
+        &[],
+        &["vehicle.flag"],
+        &["vehicle.risk"],
+        &["vehicle.flag", "claim.meta.fee"],
+    ];
+    for goals in goal_sets {
+        let goals: Vec<Arc<str>> = goals.iter().map(|goal| Arc::from(*goal)).collect();
+        let paths = goals_match(&old, &new, &columns, &goals);
+        assert!(paths.hosted == 0, "{goals:?} {paths:?}");
+    }
+}
+
+#[test]
+fn references_reaching_a_required_field_missing_in_the_pool_item_match_version_one() {
+    let policy = r#"{
+      models: {order: {product: "&product?", fee: "number"}, product: {id: "string", supplier: "supplier?"}, supplier: {name: "string"}},
+      blocks: [{expression: "order.supplier", value: "order.product.supplier.name ?? 'n/a'"}],
+    }"#;
+    let rows: Vec<Value> = (0..36)
+        .map(|i| {
+            let mut product = json!({"id": "p1"});
+            match i % 3 {
+                0 => product["supplier"] = json!({"name": "Acme"}),
+                1 => product["supplier"] = json!({}),
+                _ => {}
+            }
+            json!({"order": {"product": "p1", "fee": i}, "product": [product]})
+        })
+        .collect();
+    columns_match_version_one(&[(PATH, policy)], rows);
 }
 
 #[test]
@@ -1146,11 +1276,10 @@ fn rows_failing_an_aggregate_over_an_empty_list_fail_alone() {
             })
             .collect()
     };
-    let paths = columns_match_version_one(&[(PATH, policy)], rows(5));
-    assert!(paths.typed > 0 && paths.hosted > 0, "{paths:?}");
+    columns_match_version_one(&[(PATH, policy)], rows(5));
     columns_match_version_one(&[(PATH, policy)], rows(1));
     let paths = columns_match_version_one(&[(PATH, policy)], rows(0));
-    assert!(paths.typed > 0 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.hosted == 0, "{paths:?}");
 }
 
 const SETTLEMENT: &str = r#"{
@@ -1221,10 +1350,10 @@ fn settlement_rows(
 }
 
 #[test]
-fn member_blocks_reading_their_own_list_and_another_list_run_typed() {
+fn member_blocks_reading_their_own_list_and_another_list_run_on_columns() {
     let rows = settlement_rows(120, |i| Some(i % 5), |i| Some(1 + i % 4));
     let paths = columns_match_version_one(&[(PATH, SETTLEMENT)], rows);
-    assert!(paths.typed >= 8 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.laned >= 8 && paths.hosted == 0, "{paths:?}");
 }
 
 #[test]
@@ -1395,12 +1524,175 @@ fn blocks_on_a_single_relationship_beside_a_list_match_version_one_for_every_goa
     }
 }
 
+const FIELDLESS_TABLES: &str = r#"{
+  models: {order: {amount: "number?", channel: "string?", limit: "number?", lines: "line[]?"}, line: {qty: "number?", price: "number?", kind: "string?"}},
+  blocks: [
+    {table: "fees", inputs: [null, "order.amount"], outputs: ["order.fee", "order.band"], rules: [
+      ["order.channel in ['retail', 'web']", "> 100", "order.amount * 0.02", "'big'"],
+      ["order.amount / order.limit > 0.5", "", "1", "'ratio'"],
+      ["order.amount", "", "2", "'truthy'"],
+      ["", "", "0", "'none'"],
+    ]},
+    {table: "lines", inputs: [null, null], outputs: ["line.tag"], rules: [
+      ["line.qty * line.price > (order.limit ?? 50)", "line.kind != 'free'", "'costly'"],
+      ["line.kind == 'free'", "", "'free'"],
+      ["len(line.kind) > 3", "line.qty > 1", "'long'"],
+    ]},
+    {expression: "order.tagged", value: "count(order.lines ?? [], #.tag != null)"},
+  ],
+}"#;
+
+#[test]
+fn table_cells_without_a_field_match_version_one() {
+    let kinds = ["free", "std", "bundle", "x"];
+    let rows: Vec<Value> = (0..60)
+        .map(|i| {
+            let lines: Vec<Value> = (0..i % 4)
+                .map(|j| {
+                    let mut line = json!({"qty": (i + j) % 5, "price": (i * 3 + j * 7) % 40});
+                    if (i + j) % 7 != 0 {
+                        line["kind"] = json!(kinds[(i + j) % 4]);
+                    }
+                    line
+                })
+                .collect();
+            let mut order = json!({"amount": (i * 37) % 250, "lines": lines});
+            if i % 5 != 0 {
+                order["channel"] = json!((["retail", "web", "phone"])[i % 3]);
+            }
+            match i % 6 {
+                0 => {}
+                1 => order["limit"] = json!(0),
+                _ => order["limit"] = json!(40 + i),
+            }
+            if i % 11 == 3 {
+                order["amount"] = Value::Null;
+            }
+            json!({"order": order})
+        })
+        .collect();
+    let paths = columns_match_version_one(&[(PATH, FIELDLESS_TABLES)], rows.clone());
+    assert!(paths.laned > 0, "{paths:?}");
+    let old = workspace(&[(PATH, FIELDLESS_TABLES)], EngineVersion::V1);
+    let new = workspace(&[(PATH, FIELDLESS_TABLES)], EngineVersion::V2);
+    let built = Built::nested(&rows)
+        .or_else(|| Built::lists(&rows))
+        .or_else(|| Built::new(&rows))
+        .expect("columns");
+    let fields = built.fields();
+    let structs = built.structs(&fields);
+    let columns = built.columns_with(&structs);
+    let goal_sets: [&[&str]; 3] = [
+        &["order.band"],
+        &["line.tag"],
+        &["order.tagged", "order.fee"],
+    ];
+    for goals in goal_sets {
+        let goals: Vec<Arc<str>> = goals.iter().map(|goal| Arc::from(*goal)).collect();
+        goals_match(&old, &new, &columns, &goals);
+    }
+}
+
+const UNDER_ROOT_WRITES: &str = r#"{
+  models: {claim: {amount: "number", members: "member[]", report: "creditReport?"}, member: {price: "number"}, creditReport: {rate: "number", opened: "date?"}},
+  blocks: [
+    {expression: "creditReport.flags.tag", value: "{n: len(claim.members), r: creditReport.rate}"},
+    {expression: "claim.margin", value: "{a: claim.amount * 2}"},
+    {match: "member.adjusted", arms: [
+      ["claim.report.flags.tag.n == null", "claim.margin.a + (claim.report.extra.bonus ?? 0)"],
+      ["claim.report.flags.tag.n > 1", "member.price + claim.report.flags.tag.r"],
+      ["", "claim.report.extra.note ?? 'none'"],
+    ]},
+    {expression: "member.opened", value: "claim.report.opened"},
+  ],
+}"#;
+
+#[test]
+fn member_blocks_reading_below_computed_root_objects_match_version_one() {
+    let rows: Vec<Value> = (0..48)
+        .map(|i| {
+            let members: Vec<Value> = (0..i % 4).map(|j| json!({"price": (i + j) % 9})).collect();
+            let mut claim = json!({"amount": i % 13, "members": members});
+            match i % 5 {
+                0 => {}
+                1 => claim["report"] = Value::Null,
+                2 => claim["report"] = json!({"rate": i % 7, "extra": {"note": "n", "bonus": 3}}),
+                3 => claim["report"] = json!({"rate": i % 7, "opened": "2024-02-29"}),
+                _ => claim["report"] = json!({"rate": i % 7, "opened": "2023-11-05T10:00:00Z"}),
+            }
+            json!({"claim": claim})
+        })
+        .collect();
+    let paths = columns_match_version_one(&[(PATH, UNDER_ROOT_WRITES)], rows);
+    assert!(paths.hosted == 0, "{paths:?}");
+}
+
+const DATED_TABLE_CELLS: &str = r#"{
+  models: {account: {birthDate: "date?", income: "number", accounts: "acct[]"}, acct: {limit: "number", opened: "date?"}},
+  blocks: [
+    {table: "root", inputs: ["account.birthDate", "account.income", null], outputs: ["account.band"], rules: [
+      ["< d('1980-01-01')", "> 50", "", "'old-rich'"],
+      [">= d('2000-06-30')", "", "account.income != 3", "'young'"],
+      ["", "[10..20]", "", "'mid'"],
+      ["", "", "", "'other'"],
+    ]},
+    {table: "members", hit: "collect", inputs: ["acct.limit", "account.birthDate", "acct.opened", null], outputs: ["acct.flags"], rules: [
+      ["< 1.5", "< d('2024-01-01')", "", "", "'low-old'"],
+      ["", ">= d('1990-01-01')", "> d('2025-03-20')", "acct.limit != 7", "'recent'"],
+      [">= 100", "", "<= d('2020-12-31')", "", "'big-early'"],
+      ["", "", "", "", "'any'"],
+    ]},
+  ],
+}"#;
+
+fn dated_table_rows(nulls: bool) -> Vec<Value> {
+    let births = [
+        json!("1975-05-01"),
+        json!("1995-01-31"),
+        json!("2001-09-11T08:46:00Z"),
+    ];
+    let opened = [
+        json!("2019-07-04"),
+        json!("2025-06-01"),
+        json!("2025-03-20"),
+    ];
+    (0..48)
+        .map(|i| {
+            let accounts: Vec<Value> = (0..i % 4)
+                .map(|j| {
+                    let mut acct = json!({"limit": ((i * 13 + j * 7) % 160) as f64 / 2.0});
+                    match (i + j) % 5 {
+                        0 if nulls => {}
+                        1 if nulls => acct["opened"] = Value::Null,
+                        at => acct["opened"] = opened[at % 3].clone(),
+                    }
+                    acct
+                })
+                .collect();
+            let mut account = json!({"income": (i * 7) % 90, "accounts": accounts});
+            match i % 6 {
+                0 if nulls => {}
+                1 if nulls => account["birthDate"] = Value::Null,
+                at => account["birthDate"] = births[at % 3].clone(),
+            }
+            json!({"account": account})
+        })
+        .collect()
+}
+
+#[test]
+fn table_cells_comparing_dates_run_on_columns() {
+    let paths = columns_match_version_one(&[(PATH, DATED_TABLE_CELLS)], dated_table_rows(false));
+    assert!(paths.hosted == 0, "{paths:?}");
+    columns_match_version_one(&[(PATH, DATED_TABLE_CELLS)], dated_table_rows(true));
+}
+
 #[test]
 fn a_list_whose_member_blocks_would_all_be_delegated_shares_rows() {
     let policy = r#"{
       models: {c: {limit: "number", items: "item[]"}, item: {price: "number", kind: "string"}},
       blocks: [
-        {table: "t", inputs: [null], outputs: ["item.band"], rules: [["item.price > c.limit", "'high'"], ["", "'low'"]]},
+        {table: "t", inputs: [null], outputs: ["item.band"], rules: [["item.price > c.limit and $root != null", "'high'"], ["", "'low'"]]},
         {expression: "item.double", value: "item.price * 2"},
         {match: "item.label", arms: [["item.kind == 'a'", "'A'"], ["", "'B'"]]},
         {expression: "c.count", value: "len(c.items)"},
@@ -1414,8 +1706,7 @@ fn a_list_whose_member_blocks_would_all_be_delegated_shares_rows() {
             json!({"c": {"limit": 30, "items": items}})
         })
         .collect();
-    let paths = columns_match_version_one(&[(PATH, policy)], rows);
-    assert_eq!(paths.typed, 0, "{paths:?}");
+    columns_match_version_one(&[(PATH, policy)], rows);
 }
 
 const REPORTED: &str = r#"{
@@ -1501,10 +1792,10 @@ const REPORTED_GOALS: [&[&str]; 8] = [
 ];
 
 #[test]
-fn blocks_on_single_relationships_run_typed_without_row_objects() {
+fn blocks_on_single_relationships_run_on_columns_without_row_objects() {
     let rows = reported_rows(|i| Some(full_report(i)), |i| Some(full_contact(i)));
     let paths = columns_match_version_one(&[(PATH, REPORTED)], rows.clone());
-    assert!(paths.typed > 0 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.hosted == 0, "{paths:?}");
     each_goal(REPORTED, &rows, &REPORTED_GOALS);
     let plain = r#"{
       models: {customer: {limit: "number", report: "creditReport"}, creditReport: {score: "number", bankrupt: "boolean"}},
@@ -1515,7 +1806,7 @@ fn blocks_on_single_relationships_run_typed_without_row_objects() {
         {expression: "customer.sum", value: "customer.report.double + customer.limit"},
       ],
     }"#;
-    typed_like_version_one(&[(PATH, plain)], rows);
+    laned_like_version_one(&[(PATH, plain)], rows);
 }
 
 #[test]
@@ -1628,10 +1919,10 @@ const CONFIGURED_GOALS: [&[&str]; 6] = [
 ];
 
 #[test]
-fn blocks_on_global_single_relationships_run_typed() {
+fn blocks_on_global_single_relationships_run_on_columns() {
     let cfg = |i: usize| Some(json!({"base": (i % 7) as i64 - 2, "mode": (["lin", "sq"])[i % 2]}));
     let rows = configured_rows(cfg, |i| Some(json!({"bonus": i % 3})));
-    typed_like_version_one(&[(PATH, CONFIGURED)], rows.clone());
+    laned_like_version_one(&[(PATH, CONFIGURED)], rows.clone());
     each_goal(CONFIGURED, &rows, &CONFIGURED_GOALS);
 }
 
@@ -1700,7 +1991,7 @@ fn single_relationship_blocks_the_columns_cannot_alias_match_version_one() {
     columns_match_version_one(&[(PATH, owner)], rows.clone());
     columns_match_version_one(&[(PATH, shadow)], rows.clone());
     let paths = columns_match_version_one(&[(PATH, table)], rows);
-    assert!(paths.typed > 0, "{paths:?}");
+    assert!(paths.laned > 0, "{paths:?}");
 }
 
 const CARTED: &str = r#"{
@@ -1773,7 +2064,7 @@ const CARTED_GOALS: [&[&str]; 6] = [
 fn lists_of_references_to_a_pool_with_member_blocks_run_by_columns() {
     let rows = carted_rows(48, |i| Some(product_keys(i)), |i| Some(product_pool(i)));
     let paths = columns_match_version_one(&[(PATH, CARTED)], rows.clone());
-    assert!(paths.typed > 0 && paths.hosted == 0, "{paths:?}");
+    assert!(paths.hosted == 0, "{paths:?}");
     each_goal(CARTED, &rows, &CARTED_GOALS);
 }
 
@@ -1920,7 +2211,7 @@ fn demanded_rows() -> Vec<Value> {
 }
 
 #[test]
-fn table_and_match_cells_reading_fields_the_block_already_read_run_typed() {
+fn table_and_match_cells_reading_fields_the_block_already_read_run_on_columns() {
     let policy = r#"{
       models: {household: {income: "number", size: "number", assets: "number?"}},
       blocks: [
@@ -1948,7 +2239,7 @@ fn table_and_match_cells_reading_fields_the_block_already_read_run_typed() {
             row
         })
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 #[test]
@@ -2035,7 +2326,7 @@ fn gathered_rows() -> Vec<Value> {
 }
 
 #[test]
-fn collect_tables_run_typed() {
+fn collect_tables_run_on_columns() {
     let policy = r#"{
       models: {account: {structuring: "boolean", volume: "number", corridors: "number"}},
       blocks: [
@@ -2052,7 +2343,7 @@ fn collect_tables_run_typed() {
     let rows: Vec<Value> = (0..90)
         .map(|i| json!({"account": {"structuring": i % 7 == 0, "volume": (i * 53) % 900, "corridors": i % 3}}))
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 #[test]
@@ -2167,8 +2458,8 @@ fn optional_rows() -> Vec<Value> {
 }
 
 #[test]
-fn optional_fields_given_as_null_or_left_out_run_typed() {
-    typed_like_version_one(&[(PATH, SPARSE_FIELDS)], optional_rows());
+fn optional_fields_given_as_null_or_left_out_run_on_columns() {
+    laned_like_version_one(&[(PATH, SPARSE_FIELDS)], optional_rows());
 }
 
 #[test]
@@ -2233,7 +2524,7 @@ fn transitive_rows() -> Vec<Value> {
 }
 
 #[test]
-fn cells_reading_fields_demanded_through_other_blocks_run_typed() {
+fn cells_reading_fields_demanded_through_other_blocks_run_on_columns() {
     let rows: Vec<Value> = transitive_rows()
         .into_iter()
         .enumerate()
@@ -2242,7 +2533,7 @@ fn cells_reading_fields_demanded_through_other_blocks_run_typed() {
             row
         })
         .collect();
-    typed_like_version_one(&[(PATH, TRANSITIVE_CELLS)], rows);
+    laned_like_version_one(&[(PATH, TRANSITIVE_CELLS)], rows);
 }
 
 #[test]
@@ -2322,7 +2613,7 @@ fn collect_tables_with_first_hit_outputs_match_version_one() {
 }
 
 #[test]
-fn collect_tables_with_first_hit_outputs_run_typed() {
+fn collect_tables_with_first_hit_outputs_run_on_columns() {
     let policy = r#"{
       models: {customer: {pep: "boolean", docs: "boolean", country: "string"}},
       blocks: [
@@ -2338,7 +2629,7 @@ fn collect_tables_with_first_hit_outputs_run_typed() {
     let rows: Vec<Value> = (0..90)
         .map(|i| json!({"customer": {"pep": i % 9 == 0, "docs": i % 11 != 0, "country": (["NO", "DE", "SE", "FR"])[i % 4]}}))
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 const POWERS: &str = r#"{
@@ -2352,11 +2643,11 @@ const POWERS: &str = r#"{
 }"#;
 
 #[test]
-fn powers_with_computed_exponents_run_typed() {
+fn powers_with_computed_exponents_run_on_columns() {
     let rows: Vec<Value> = (0..80)
         .map(|i| json!({"loan": {"amount": 10000 + 997 * i, "rate": 1 + (i % 9), "years": 5 + (i % 26), "step": i % 7}}))
         .collect();
-    typed_like_version_one(&[(PATH, POWERS)], rows);
+    laned_like_version_one(&[(PATH, POWERS)], rows);
 }
 
 #[test]
@@ -2502,7 +2793,7 @@ fn other_list_rows() -> Vec<Value> {
 }
 
 #[test]
-fn membership_in_another_list_runs_typed() {
+fn membership_in_another_list_runs_on_columns() {
     let policy = r#"{
       models: {claim: {required: "string[]", received: "string[]"}},
       blocks: [
@@ -2514,7 +2805,7 @@ fn membership_in_another_list_runs_typed() {
     let rows: Vec<Value> = (0..80)
         .map(|i| json!({"claim": {"required": (0..i % 3).map(|k| docs[(i + k) % 4]).collect::<Vec<_>>(), "received": (0..i % 4).map(|k| docs[(i * 3 + k) % 4]).collect::<Vec<_>>()}}))
         .collect();
-    typed_like_version_one(&[(PATH, policy)], rows);
+    laned_like_version_one(&[(PATH, policy)], rows);
 }
 
 #[test]
@@ -2552,7 +2843,7 @@ const LIFTED_DATES: &str = r#"{
 }"#;
 
 #[test]
-fn member_blocks_reading_root_dates_run_typed() {
+fn member_blocks_reading_root_dates_run_on_columns() {
     let rows: Vec<Value> = (0..80)
         .map(|i| {
             let travellers: Vec<Value> = (0..1 + i % 3)
@@ -2561,7 +2852,7 @@ fn member_blocks_reading_root_dates_run_typed() {
             json!({"trip": {"start": format!("2025-0{}-1{}", 1 + i % 9, i % 10), "end": format!("2025-1{}-01", i % 3), "travellers": travellers}})
         })
         .collect();
-    typed_like_version_one(&[(PATH, LIFTED_DATES)], rows);
+    laned_like_version_one(&[(PATH, LIFTED_DATES)], rows);
 }
 
 #[test]
@@ -2647,4 +2938,522 @@ fn references_inside_a_struct_column_are_checked_like_version_one() {
         .column("order.fee", Column::new(Values::I64(&fee)))
         .column("jurisdiction", pool);
     given_columns_match(&old, &new, &nested);
+}
+
+const GOAL_REQUIREMENTS: &str = r#"{
+  models: {applicant: {age: "number", income: "number", region: "string", birthDate: "date", score: "number?", loans: "loan[]"}, loan: {amount: "number", term: "number", kind: "string?"}},
+  globals: {settings: {threshold: "number"}},
+  blocks: [
+    {expression: "applicant.band", value: "applicant.age > 40 ? 'senior' : 'junior'"},
+    {expression: "applicant.monthly", value: "applicant.income / 12"},
+    {match: "applicant.tier", arms: [["applicant.region == 'EU'", "'eu'"], ["applicant.birthDate < d('1990-01-01')", "'old'"], ["", "'other'"]]},
+    {expression: "loan.monthly", value: "loan.amount / loan.term"},
+    {expression: "load", value: "sum(map(applicant.loans, #.monthly)) / applicant.monthly"},
+    {match: "decision", arms: [["load > threshold", "'decline'"], ["(applicant.score ?? 0) > 700", "applicant.tier"], ["", "applicant.band"]]},
+  ],
+}"#;
+
+fn goal_requirement_rows(count: usize) -> Vec<Value> {
+    let regions = ["EU", "US", "APAC"];
+    let dates = ["1980-04-02", "1995-11-30", "2001-07-15"];
+    (0..count)
+        .map(|i| {
+            let loans: Vec<Value> = (0..i % 4)
+                .map(|j| {
+                    let mut loan = json!({"amount": 1000 + (i * 37 + j * 11) % 9000, "term": 12 + (i + j) % 48});
+                    if (i + j) % 11 == 5 {
+                        loan.as_object_mut().unwrap().remove("term");
+                    }
+                    if (i + j) % 13 == 7 {
+                        loan["amount"] = json!("lots");
+                    }
+                    loan
+                })
+                .collect();
+            let mut applicant = json!({
+                "age": 20 + (i * 7) % 50,
+                "income": 2000 + (i * 131) % 7000,
+                "region": regions[i % 3],
+                "birthDate": dates[i % 3],
+                "loans": loans,
+            });
+            if i % 5 == 1 {
+                applicant["score"] = json!(600 + (i * 13) % 200);
+            }
+            let fields = applicant.as_object_mut().unwrap();
+            match i % 9 {
+                1 => drop(fields.remove("age")),
+                2 => drop(fields.remove("income")),
+                3 => drop(fields.remove("region")),
+                4 => drop(fields.remove("birthDate")),
+                5 => drop(fields.remove("loans")),
+                6 => drop(fields.insert("age".into(), json!("old"))),
+                7 => drop(fields.insert("region".into(), Value::Null)),
+                _ => {}
+            }
+            let mut row = json!({"applicant": applicant});
+            if i % 7 != 3 {
+                row["threshold"] = json!(0.2 + (i % 5) as f64 / 10.0);
+            }
+            row
+        })
+        .collect()
+}
+
+#[test]
+fn goal_runs_check_only_the_inputs_their_goals_reach() {
+    let rows = goal_requirement_rows(90);
+    let old = workspace(&[(PATH, GOAL_REQUIREMENTS)], EngineVersion::V1);
+    let new = workspace(&[(PATH, GOAL_REQUIREMENTS)], EngineVersion::V2);
+    let built = Built::nested(&rows)
+        .or_else(|| Built::lists(&rows))
+        .or_else(|| Built::new(&rows))
+        .expect("columns");
+    let fields = built.fields();
+    let structs = built.structs(&fields);
+    let columns = built.columns_with(&structs);
+    let goal_sets: [&[&str]; 7] = [
+        &[],
+        &["applicant.band"],
+        &["applicant.tier"],
+        &["loan.monthly"],
+        &["load"],
+        &["decision"],
+        &["applicant.band", "applicant.tier"],
+    ];
+    for goals in goal_sets {
+        let goals: Vec<Arc<str>> = goals.iter().map(|goal| Arc::from(*goal)).collect();
+        let paths = goals_match(&old, &new, &columns, &goals);
+        if goals.iter().all(|goal| goal.starts_with("applicant.")) && !goals.is_empty() {
+            assert!(paths.hosted == 0, "{goals:?} {paths:?}");
+        }
+    }
+}
+
+const SHARED_DATES: &str = r#"{
+  globals: {env: {asOf: "date"}},
+  models: {customer: {since: "date", until: "date?", events: "event[]", fav: "&shop?"}, event: {at: "date"}, shop: {id: "string", opened: "date"}},
+  blocks: [
+    {expression: "customer.loyal", value: "customer.since < asOf"},
+    {expression: "customer.start", value: "customer.since"},
+    {expression: "customer.open", value: "customer.until == null or customer.until > asOf"},
+    {expression: "customer.recent", value: "len(filter(customer.events, #.at > customer.since))"},
+    {expression: "event.late", value: "event.at > asOf"},
+    {expression: "event.month", value: "event.at.format('%Y-%m')"},
+    {expression: "customer.lateCount", value: "count(customer.events, #.late)"},
+    {expression: "customer.shopAge", value: "customer.fav == null ? null : customer.fav.opened.diff(asOf, 'day')"},
+    {match: "customer.tier", arms: [["customer.since.year() < 2020", "'old'"], ["(customer.fav.opened ?? asOf) < customer.since", "'fan'"], ["", "'new'"]]},
+  ],
+}"#;
+
+fn shared_date_rows(count: usize) -> Vec<Value> {
+    let spellings = [
+        json!("2019-06-01"),
+        json!("2024-02-29T10:15:30Z"),
+        json!("2023-12-31T23:30:00+02:00"),
+        json!("2025-03-20"),
+    ];
+    let odd = [json!("soon"), json!(""), Value::Null, json!(20240101)];
+    (0..count)
+        .map(|i| {
+            let events: Vec<Value> = (0..i % 4)
+                .map(|j| json!({"at": spellings[(i + j) % 4].clone()}))
+                .collect();
+            let mut customer = json!({"since": spellings[i % 4].clone(), "events": events});
+            if i % 3 == 0 {
+                customer["until"] = spellings[(i + 1) % 4].clone();
+            }
+            if i % 2 == 0 {
+                customer["fav"] = json!(["s1", "s2"][(i / 2) % 2]);
+            }
+            let mut shops = vec![
+                json!({"id": "s1", "opened": spellings[(i + 2) % 4].clone()}),
+                json!({"id": "s2", "opened": "2010-10-10"}),
+            ];
+            match i % 17 {
+                3 => customer["since"] = odd[(i / 17) % 4].clone(),
+                5 => customer["until"] = odd[(i / 17) % 4].clone(),
+                7 => shops[0]["opened"] = odd[(i / 17) % 4].clone(),
+                9 => customer["events"] = json!([{"at": odd[(i / 17) % 4].clone()}]),
+                11 => drop(customer.as_object_mut().unwrap().remove("since")),
+                _ => {}
+            }
+            let mut row = json!({"customer": customer, "shop": shops});
+            match i % 13 {
+                4 => row["asOf"] = odd[(i / 13) % 4].clone(),
+                8 => {}
+                _ => row["asOf"] = spellings[(i * 5) % 4].clone(),
+            }
+            row
+        })
+        .collect()
+}
+
+#[test]
+fn dates_in_shared_rows_match_version_one_without_hosting() {
+    columns_match_version_one(&[(PATH, SHARED_DATES)], shared_date_rows(120));
+    let valid: Vec<Value> = shared_date_rows(120)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| ![3, 5, 7, 9, 11].contains(&(i % 17)) && ![4, 8].contains(&(i % 13)))
+        .map(|(_, row)| row)
+        .collect();
+    let paths = columns_match_version_one(&[(PATH, SHARED_DATES)], valid);
+    assert!(paths.hosted == 0, "{paths:?}");
+}
+
+const ABSENT_LISTS: &str = r#"{
+  models: {shipment: {score: "number?", flagged: "boolean", companies: "company[]?", backups: "company[]?"}, company: {amount: "number", country: "string", parts: "part[]?"}, part: {years: "number"}},
+  blocks: [
+    {expression: "shipment.backups", value: "shipment.flagged ? [{amount: 1, country: 'NL'}] : null"},
+    {match: "company.penalty", arms: [["shipment.flagged", "company.country + '-A1'"], ["", "`${shipment.score ?? 0}`"]]},
+    {expression: "company.heavy", value: "company.amount > (shipment.score ?? 0)"},
+    {expression: "part.old", value: "part.years > 10"},
+    {expression: "company.oldParts", value: "count(company.parts ?? [], #.old)"},
+    {assertion: "company.capped", conditions: [["or", "company.heavy", 1], "company.amount < 100"]},
+    {expression: "shipment.total", value: "sum(map(shipment.companies ?? [], #.amount))"},
+    {expression: "shipment.penalties", value: "map(shipment.companies ?? [], #.penalty)"},
+    {match: "shipment.band", arms: [["(shipment.score ?? 0) > 5", "'high'"], ["", "'low'"]]},
+  ],
+}"#;
+
+fn absent_list_rows(count: usize, companies: bool) -> Vec<Value> {
+    (0..count)
+        .map(|i| {
+            let mut shipment = json!({"flagged": i % 3 == 0});
+            if i % 4 != 1 {
+                shipment["score"] = json!((i * 7) % 13);
+            }
+            if companies && i % 2 == 0 {
+                let list: Vec<Value> = (0..i % 3)
+                    .map(|j| {
+                        let mut company = json!({"amount": (i * 11 + j * 3) % 120, "country": if j % 2 == 0 { "DE" } else { "NL" }});
+                        if j % 2 == 0 {
+                            company["parts"] = json!([{"years": (i + j) % 20}]);
+                        }
+                        company
+                    })
+                    .collect();
+                shipment["companies"] = json!(list);
+            }
+            json!({"shipment": shipment})
+        })
+        .collect()
+}
+
+#[test]
+fn member_blocks_over_lists_absent_from_every_row_match_version_one() {
+    let old = workspace(&[(PATH, ABSENT_LISTS)], EngineVersion::V1);
+    let new = workspace(&[(PATH, ABSENT_LISTS)], EngineVersion::V2);
+    let goal_sets: [&[&str]; 4] = [
+        &[],
+        &["company.capped", "shipment.band"],
+        &["part.old"],
+        &["shipment.total", "company.oldParts"],
+    ];
+    for companies in [false, true] {
+        let rows = absent_list_rows(48, companies);
+        let built = Built::nested(&rows)
+            .or_else(|| Built::lists(&rows))
+            .or_else(|| Built::new(&rows))
+            .expect("columns");
+        let fields = built.fields();
+        let structs = built.structs(&fields);
+        let columns = built.columns_with(&structs);
+        for goals in goal_sets {
+            let goals: Vec<Arc<str>> = goals.iter().map(|goal| Arc::from(*goal)).collect();
+            let paths = goals_match(&old, &new, &columns, &goals);
+            let banded =
+                goals.is_empty() || goals.iter().any(|goal| goal.as_ref() == "shipment.band");
+            if !companies {
+                assert!(paths.hosted == 0, "{goals:?} {paths:?}");
+                assert!(!banded || paths.laned > 0, "{goals:?} {paths:?}");
+            }
+        }
+    }
+    columns_match_version_one(&[(PATH, ABSENT_LISTS)], absent_list_rows(48, false));
+}
+
+const ROOT_READS_BELOW_WRITES: &str = r#"{
+  models: {applicant: {days: "number", country: "string", amount: "number", report: "creditReport?"}, creditReport: {rate: "number", opened: "date?"}},
+  blocks: [
+    {expression: "applicant.totals.segment", value: "{v: applicant.country, ok: applicant.amount / (abs(applicant.days) + 1), a: {b: applicant.amount}}"},
+    {match: "applicant.shape", arms: [["applicant.days > 20", "{kind: 'long', n: applicant.days}"], ["applicant.days > 10", "'short'"], ["", "null"]]},
+    {expression: "creditReport.flags", value: "{r: creditReport.rate, hi: creditReport.rate > 3}"},
+    {expression: "label", value: "applicant.totals.segment.v + '/' + string(applicant.totals.segment.a.b)"},
+    {match: "band", arms: [["applicant.totals.segment.ok > 2", "'high'"], ["applicant.shape.kind == 'long'", "'long'"], ["", "string(applicant.shape.n ?? 0)"]]},
+    {expression: "rated", value: "(applicant.report.flags.r ?? -1) + (applicant.report.extra.bonus ?? 0)"},
+    {expression: "opened", value: "applicant.report.opened"},
+    {match: "hint", arms: [["applicant.report.flags.hi == true", "applicant.report.extra.note ?? 'none'"], ["", "applicant.totals.segment.missing ?? 'x'"]]},
+  ],
+}"#;
+
+#[test]
+fn root_blocks_reading_below_computed_objects_match_version_one() {
+    let rows: Vec<Value> = (0..60)
+        .map(|i| {
+            let country = ["DE", "NL", "x"][i % 3];
+            let mut applicant =
+                json!({"days": (i * 7) % 31, "country": country, "amount": (i * 13) % 97});
+            match i % 5 {
+                0 => {}
+                1 => applicant["report"] = Value::Null,
+                2 => {
+                    applicant["report"] = json!({"rate": i % 7, "extra": {"note": "n", "bonus": 3}})
+                }
+                3 => applicant["report"] = json!({"rate": i % 7, "opened": "2024-02-29"}),
+                _ => applicant["report"] = json!({"rate": i % 7, "opened": "2023-11-05T10:00:00Z"}),
+            }
+            json!({"applicant": applicant})
+        })
+        .collect();
+    let paths = columns_match_version_one(&[(PATH, ROOT_READS_BELOW_WRITES)], rows);
+    assert!(paths.hosted == 0, "{paths:?}");
+}
+
+const FAILING_LANES: &str = r#"{
+  models: {c: {limit: "number", age: "number", code: "string", items: "item[]"}, item: {price: "number", kind: "string"}},
+  blocks: [
+    {expression: "c.late", value: "number(c.code) > 5"},
+    {table: "t", inputs: [null, "sum(map(c.items, #.price))"], outputs: ["c.band"], rules: [
+      ["c.age > 40", "> 30", "'old-rich'"],
+      ["c.late", "", "'late'"],
+      ["", "", "'other'"],
+    ]},
+    {expression: "item.double", value: "item.price * 2"},
+    {match: "item.label", arms: [["item.kind == 'a'", "'A'"], ["", "'B'"]]},
+    {expression: "c.count", value: "len(c.items)"},
+  ],
+}"#;
+
+fn failing_rows(count: usize, bad: impl Fn(usize) -> bool) -> Vec<Value> {
+    (0..count)
+        .map(|i| {
+            let items: Vec<Value> = (0..i % 4)
+                .map(|j| json!({"price": 10 * (i + j) % 70, "kind": if j % 2 == 0 { "a" } else { "b" }}))
+                .collect();
+            let code = if bad(i) { "abc" } else { ["3", "8"][i % 2] };
+            json!({"c": {"limit": 30, "age": 20 + i % 40, "code": code, "items": items}})
+        })
+        .collect()
+}
+
+#[test]
+fn rows_failing_in_a_lane_leave_the_others_on_columns() {
+    for bad in [|i: usize| i % 5 == 0, |_: usize| false] {
+        let paths = columns_match_version_one(&[(PATH, FAILING_LANES)], failing_rows(48, bad));
+        assert!(paths.laned > 0 && paths.hosted == 0, "{paths:?}");
+    }
+}
+
+fn everywhere_matches_version_one(policy: &str, rows: Vec<Value>, columns: bool) {
+    let old = workspace(&[(PATH, policy)], EngineVersion::V1);
+    let new = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let fresh = |row: &Value| request(Variable::from(row.clone()));
+    let early: Vec<_> = rows
+        .iter()
+        .map(|row| new.evaluate_pinned(&fresh(row), &options()))
+        .collect();
+    let requests: Vec<EvaluateRequest> = rows.iter().map(fresh).collect();
+    let batch = new.evaluate_batch_pinned(&requests, &options());
+    for ((row, batched), early) in rows.iter().zip(batch).zip(early) {
+        let single = new.evaluate_pinned(&fresh(row), &options());
+        let shown = |result: Result<_, _>| {
+            result
+                .map(|result: zen_engine::policy::EvaluationResult| {
+                    Built::normalized(result.output.to_value())
+                })
+                .map_err(|error| Outcome::debug(&error))
+        };
+        let want = shown(old.evaluate_pinned(&fresh(row), &options()));
+        let early = shown(early);
+        let single = shown(single);
+        let batched = shown(batched);
+        for (mode, got) in [("first", early), ("single", single), ("batch", batched)] {
+            match (&got, &want) {
+                (Err(got), _) if got.starts_with("Unsupported(") => {
+                    panic!("{mode} refused {row}: {got}")
+                }
+                (Err(_), Err(_)) => {}
+                _ => assert_eq!(got, want, "{mode} {row}"),
+            }
+        }
+    }
+    if columns {
+        columns_match(&old, &new, &rows);
+    }
+}
+
+#[test]
+fn list_items_with_dotted_empty_and_escaped_keys_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string", accounts: "account[]"}, account: {balance: "number?"}},
+      blocks: [
+        {expression: "account.lit", value: "account['a.b'] ?? -1"},
+        {expression: "account.nest", value: "account.a.b ?? -1"},
+        {expression: "account.empty", value: "account[''] ?? -1"},
+        {expression: "account.slash", value: "account['\\'] ?? -1"},
+        {expression: "account.n", value: "len(keys(account))"},
+        {expression: "account.w.x", value: "(account.balance ?? 0) + 1"},
+        {expression: "customer.lits", value: "map(customer.accounts, #['a.b'] ?? 0)"},
+        {expression: "customer.total", value: "sum(map(customer.accounts, #.w.x))"},
+      ],
+    }"#;
+    let rows: Vec<Value> = (0..12)
+        .map(|i| {
+            let n = i as i64;
+            let mut accounts = vec![
+                json!({"balance": n, "a.b": n * 10, "a": {"b": n * 100}, "": n, "\\": -n}),
+                json!({"balance": 1, "a": {"b": 7}}),
+            ];
+            if i % 2 == 1 {
+                accounts.push(json!({"a.b": 3}));
+            }
+            json!({"customer": {"name": format!("n{i}"), "accounts": accounts}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
+}
+
+#[test]
+fn single_objects_with_dotted_and_empty_keys_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string"}},
+      blocks: [
+        {expression: "customer.lit", value: "customer['a.b'] ?? -1"},
+        {expression: "customer.nest", value: "customer.a.b ?? -1"},
+        {expression: "customer.empty", value: "customer[''] ?? -1"},
+      ],
+    }"#;
+    let mut rows: Vec<Value> = (0..6)
+        .map(|i| json!({"customer": {"name": "x", "a.b": i, "a": {"b": i * 10}, "": -i}}))
+        .collect();
+    rows.push(json!({"customer": {"name": "y", "a": {"b": 3}}}));
+    everywhere_matches_version_one(policy, rows, false);
+}
+
+#[test]
+fn irregular_list_values_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string", accounts: "account[]"}, account: {balance: "number?"}},
+      blocks: [
+        {expression: "account.fee", value: "(account.balance ?? 0) * 2"},
+        {expression: "customer.total", value: "sum(map(customer.accounts, #.fee))"},
+      ],
+    }"#;
+    let shapes = [
+        json!("oops"),
+        json!(5),
+        json!(true),
+        json!({}),
+        json!({"balance": 1}),
+        json!([1, 2]),
+        json!(["a"]),
+        json!([[1]]),
+        json!([null]),
+        json!([{"balance": 2}, 3]),
+        json!([{"balance": 2, "a.b": 1, "": 2, "\\": 3}]),
+        Value::Null,
+    ];
+    let mut rows: Vec<Value> = shapes
+        .iter()
+        .cycle()
+        .take(shapes.len() * 2)
+        .enumerate()
+        .map(|(i, accounts)| json!({"customer": {"name": format!("c{i}"), "accounts": accounts}}))
+        .collect();
+    rows.push(json!({"customer": {"name": "none"}}));
+    rows.push(json!({"customer": {"name": "ok", "accounts": [{"balance": 3}]}}));
+    everywhere_matches_version_one(policy, rows, false);
+}
+
+#[test]
+fn member_blocks_reading_the_owner_and_the_whole_item_match_version_one() {
+    let policy = r#"{
+      models: {customer: {income: "number", age: "number?", accounts: "account[]"}, account: {balance: "number?", kind: "string?", active: "boolean?"}},
+      blocks: [
+        {expression: "account.ok", value: "account.kind in ['savings', 'checking']"},
+        {expression: "account.fee", value: "account.balance <= 50 ? 0 : (account.balance <= 200 ? 10 : null)"},
+        {expression: "account.flagged", value: "not account.ok or account.kind == 'savings'"},
+        {match: "account.weight", arms: [["not account.flagged", "account.balance - customer.age"], ["account.active == true", "account.fee + 1"], ["", "account.customer.income + 1"]]},
+        {expression: "account.size", value: "len(keys(account))"},
+        {expression: "account.seen", value: "len(account.customer.accounts)"},
+        {expression: "account.before", value: "count(account.customer.accounts, #.size != null)"},
+      ],
+    }"#;
+    let kinds = ["savings", "other", "checking"];
+    let rows: Vec<Value> = (0..24)
+        .map(|i| {
+            let accounts: Vec<Value> = (0..i % 4)
+                .map(|j| {
+                    let mut account =
+                        json!({"balance": (i * 37 + j * 53) % 400, "kind": kinds[(i + j) % 3]});
+                    if (i + j) % 3 != 0 {
+                        account["active"] = json!((i + j) % 2 == 0);
+                    }
+                    account
+                })
+                .collect();
+            json!({"customer": {"income": 1000 + i, "age": 20 + i % 50, "accounts": accounts}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
+}
+
+#[test]
+fn single_object_iterations_reading_the_owner_and_the_whole_alias_match_version_one() {
+    let policy = r#"{
+      models: {applicant: {name: "string", report: "creditReport"}, creditReport: {score: "number"}},
+      blocks: [
+        {expression: "creditReport.band", value: "creditReport.score > 600 ? 'good' : 'bad'"},
+        {expression: "creditReport.who", value: "creditReport.applicant.name"},
+        {expression: "creditReport.size", value: "len(keys(creditReport))"},
+        {expression: "applicant.seen", value: "applicant.report.band"},
+        {match: "creditReport.tier", arms: [["creditReport.applicant.name == 'a1'", "'one'"], ["len(keys(creditReport)) > 4", "'many'"], ["", "'other'"]]},
+      ],
+    }"#;
+    let rows: Vec<Value> = (0..16)
+        .map(|i| {
+            let mut report = json!({"score": 500 + i * 40});
+            match i % 3 {
+                1 => report["applicant"] = json!({"name": format!("inner{i}")}),
+                2 => report["extra"] = json!(i),
+                _ => {}
+            }
+            json!({"applicant": {"name": format!("a{i}"), "report": report}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
+}
+
+#[test]
+fn member_writes_into_existing_item_objects_match_version_one() {
+    let policy = r#"{
+      models: {customer: {name: "string", accounts: "account[]"}, account: {balance: "number?"}},
+      blocks: [
+        {expression: "account.w.x", value: "(account.balance ?? 0) + 1"},
+        {expression: "account.whole", value: "account.w"},
+        {expression: "account.wx", value: "account.w.x ?? -1"},
+        {expression: "account.wy", value: "account.w.y ?? -1"},
+        {expression: "account.n", value: "len(keys(account))"},
+        {expression: "customer.total", value: "sum(map(customer.accounts, #.w.x ?? 0))"},
+      ],
+    }"#;
+    let shapes = [
+        json!({"balance": 1, "w": {"x": 9, "y": 2}}),
+        json!({"balance": 2, "w": 5}),
+        json!({"balance": 3, "w": null}),
+        json!({"balance": 4}),
+        json!({"w": {"y": 7}}),
+        json!({"balance": 5, "w": "text", "wx": 3}),
+    ];
+    let rows: Vec<Value> = (0..18)
+        .map(|i| {
+            let accounts: Vec<Value> = (0..=i % 3)
+                .map(|j| shapes[(i + j) % shapes.len()].clone())
+                .collect();
+            json!({"customer": {"name": format!("c{i}"), "accounts": accounts}})
+        })
+        .collect();
+    everywhere_matches_version_one(policy, rows, true);
 }

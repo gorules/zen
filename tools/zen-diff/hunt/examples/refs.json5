@@ -1,0 +1,16 @@
+{
+  name: "references inside a struct column",
+  policy: {
+    models: {order: {shipTo: "&jurisdiction?", fee: "number"}, jurisdiction: {id: "string", stateRate: "number"}},
+    blocks: [
+      {expression: "order.shipped", value: "order.shipTo != null"},
+      {expression: "order.tax", value: "order.fee * (order.shipTo.stateRate ?? 0)"},
+    ],
+  },
+  rows: [
+    {order: {shipTo: "unknown", fee: 1}, jurisdiction: [{id: "NY", stateRate: 4}, {id: "CA", stateRate: 7}]},
+    {order: {shipTo: "NY", fee: 2}, jurisdiction: [{id: "NY", stateRate: 4}, {id: "CA", stateRate: 7}]},
+    {order: {fee: 3}, jurisdiction: [{id: "NY", stateRate: 4}, {id: "CA", stateRate: 7}]},
+    {order: {shipTo: "CA", fee: 4}, jurisdiction: [{id: "NY", stateRate: 4}, {id: "CA", stateRate: 7}]},
+  ],
+}

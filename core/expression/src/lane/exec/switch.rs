@@ -69,25 +69,24 @@ impl Executor {
                 let valid: M = column.valid_mask(ctx.base, width);
                 let entry = &f.prefixes[at];
                 let long = keys.iter().any(|(_, _, text)| text.len() > 8);
-                for (lane, ((pick, len), word)) in picks
-                    .iter_mut()
-                    .zip(&entry.lens)
-                    .zip(&entry.words)
-                    .enumerate()
-                {
+                for ((pick, len), word) in picks.iter_mut().zip(&entry.lens).zip(&entry.words) {
                     let mut chosen = fallback;
                     for (case, (n, key, _)) in keys.iter().enumerate().rev() {
                         let hit = (*n == *len) & (*key == *word);
                         chosen = [chosen, case as u8][hit as usize];
                     }
-                    if long && chosen != fallback && keys[chosen as usize].2.len() > 8 {
-                        let text = data.get(window[lane] as usize..window[lane + 1] as usize);
-                        chosen = keys
-                            .iter()
-                            .position(|(_, _, case)| text == Some(*case))
-                            .map_or(fallback, |at| at as u8);
-                    }
                     *pick = chosen;
+                }
+                if long {
+                    for (lane, (pick, _)) in picks.iter_mut().zip(&entry.lens).enumerate() {
+                        if *pick != fallback && keys[*pick as usize].2.len() > 8 {
+                            let text = data.get(window[lane] as usize..window[lane + 1] as usize);
+                            *pick = keys
+                                .iter()
+                                .position(|(_, _, case)| text == Some(*case))
+                                .map_or(fallback, |at| at as u8);
+                        }
+                    }
                 }
                 for lane in Lanes::of(active & !valid) {
                     picks[lane] = fallback;
@@ -182,15 +181,28 @@ impl Executor {
             .iter()
             .map(|id| f.consts[*id as usize].clone())
             .collect();
-        let strings: Option<Vec<&str>> = values.iter().map(|v| v.as_str()).collect();
+        let strings: Option<Vec<&str>> = values
+            .iter()
+            .map(|v| match v {
+                Variable::Null => Some(""),
+                v => v.as_str(),
+            })
+            .collect();
         let numbers: Option<Vec<(i64, u8)>> = values
             .iter()
             .map(|v| match v {
                 Variable::Number(n) => Scaled::parts(n),
+                Variable::Null => Some((0, 0)),
                 _ => None,
             })
             .collect();
-        let bools: Option<Vec<bool>> = values.iter().map(Variable::as_bool).collect();
+        let bools: Option<Vec<bool>> = values
+            .iter()
+            .map(|v| match v {
+                Variable::Null => Some(false),
+                v => v.as_bool(),
+            })
+            .collect();
         match (f.kinds[d], strings, numbers, bools) {
             (Kind::Str, Some(texts), _, _) => {
                 let spans: Vec<(u32, u32)> = texts.iter().map(|text| f.intern(text)).collect();
@@ -231,7 +243,15 @@ impl Executor {
                 for lane in Lanes::of(lanes) {
                     f.set(op.dst, lane, values[picks[lane] as usize].clone());
                 }
+                return;
             }
+        }
+        if values.iter().any(|v| matches!(v, Variable::Null)) {
+            let mut nulls = lanes;
+            for lane in Lanes::of(lanes) {
+                nulls.put(lane, matches!(values[picks[lane] as usize], Variable::Null));
+            }
+            f.fill_null(op.dst, nulls);
         }
     }
 }

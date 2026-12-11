@@ -7,12 +7,6 @@ impl<'s, 'a> Pass<'s, 'a> {
     fn held(&self, path: &str) -> Option<Rc<[bool]>> {
         let rows = self.sheet.rows;
         let object = |value: Option<Variable>| matches!(value, Some(Variable::Object(_)));
-        if self.shared {
-            let held: Vec<bool> = (0..rows)
-                .map(|row| object(self.stores[row].get().and_then(|store| store.dot(path))))
-                .collect();
-            return (!held.iter().all(|&h| h)).then(|| held.into());
-        }
         let inputs = || {
             self.sheet.entries[..self.base]
                 .iter()
@@ -21,7 +15,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         if inputs().any(|(_, order)| order != Ordering::Greater) {
             let held: Vec<bool> = (0..rows)
-                .map(|row| object(self.sheet.object(row).dot(path)))
+                .map(|row| object(self.sheet.view(row).dot(path)))
                 .collect();
             return (!held.iter().all(|&h| h)).then(|| held.into());
         }
@@ -45,7 +39,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             .as_ref()
     }
 
-    pub(super) fn gated(&self, gate: usize, rows: &[usize]) -> Option<Vec<usize>> {
+    pub(super) fn gated(&self, gate: usize, rows: &[usize]) -> Option<super::Live> {
         let held = self.presence(gate)?;
         Some(rows.iter().copied().filter(|&row| held[row]).collect())
     }

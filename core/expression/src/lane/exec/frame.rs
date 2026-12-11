@@ -1,11 +1,11 @@
-use super::closure::Pending;
 use crate::lane::builtins::{Arg, Out};
 use crate::lane::date::Date;
 use crate::lane::mask::{LaneSet, Lanes, Mask};
 use crate::lane::ops::Ops;
-use crate::lane::output::Items;
+use crate::lane::output::{Item, Items};
 use crate::lane::program::{Const, Input, Kind, Operand, Program, Reg};
-use crate::lane::scaled::Scaled;
+use crate::lane::scaled::{Kernel, Scaled};
+use crate::lane::ShortKey;
 use crate::variable::Variable;
 use crate::vm::VMError;
 use rust_decimal::Decimal;
@@ -57,8 +57,17 @@ pub struct Frame<M: LaneSet = Mask> {
     pub(super) soft: Vec<(usize, u32, Fault)>,
     pub(super) views: Vec<Reg>,
     pub(super) elements: Vec<u32>,
+    pub(super) origin: Option<usize>,
     pub(super) prefixes: Vec<Prefixes>,
+    pub(super) found: Prefixes,
     pub(super) picks: Vec<u8>,
+    pub(super) unpacks: Unpacks<M>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Unpacks<M> {
+    pub(super) keys: Vec<(u32, bool, usize, usize, M, usize)>,
+    pub(super) ranges: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +75,53 @@ pub(super) struct Prefixes {
     pub(super) id: Option<(usize, usize, usize)>,
     pub(super) words: Vec<u64>,
     pub(super) lens: Vec<u32>,
+}
+
+impl Prefixes {
+    pub(super) fn read(
+        &mut self,
+        data: &[u8],
+        spans: impl ExactSizeIterator<Item = (usize, usize)>,
+    ) {
+        self.words.resize(spans.len(), 0);
+        self.lens.resize(spans.len(), 0);
+        for (((a, b), len), word) in spans.zip(&mut self.lens).zip(&mut self.words) {
+            let size = b.wrapping_sub(a);
+            (*len, *word) = match a <= b && b <= data.len() {
+                true => (
+                    u32::try_from(size).unwrap_or(u32::MAX),
+                    ShortKey::at(data, a, size),
+                ),
+                false => (u32::MAX, 0),
+            };
+        }
+    }
+
+    pub(super) fn hits<'d, M: LaneSet>(
+        &self,
+        k: &[u8],
+        text: impl Fn(usize) -> Option<&'d [u8]>,
+    ) -> M {
+        let (n, key) = (u32::try_from(k.len()).unwrap_or(u32::MAX), ShortKey::of(k));
+        let mut hits = M::none(self.lens.len());
+        for (chunk, (lens, words)) in self.lens.chunks(64).zip(self.words.chunks(64)).enumerate() {
+            let mut bits = 0u64;
+            for (i, (len, word)) in lens.iter().zip(words).enumerate() {
+                bits |= (((*len == n) & (*word == key)) as u64) << i;
+            }
+            if k.len() > 8 {
+                let mut left = bits;
+                while left != 0 {
+                    if text(chunk * 64 + left.trailing_zeros() as usize) != Some(k) {
+                        bits &= !(left & left.wrapping_neg());
+                    }
+                    left &= left - 1;
+                }
+            }
+            hits.set_word(chunk, bits);
+        }
+        hits
+    }
 }
 
 #[derive(Debug, Default)]
@@ -96,17 +152,12 @@ pub(super) struct Buffers {
 
 #[derive(Debug, Default)]
 pub(super) struct Scratch {
-    pub(super) items: Vec<(u32, Variable)>,
-    pub(super) slots: Vec<(u32, u32)>,
+    pub(super) picks: Vec<u32>,
     pub(super) truths: Vec<u64>,
     pub(super) settled: Vec<u64>,
-    pub(super) spans: Vec<(usize, usize, usize)>,
-    pub(super) results: Vec<Variable>,
-    pub(super) failures: Vec<(u32, VMError)>,
+    pub(super) pending: Vec<(u32, Result<Variable, VMError>)>,
     pub(super) rows: Vec<u32>,
     pub(super) parents: Vec<u32>,
-    pub(super) lists: Vec<(usize, Pending, usize)>,
-    pub(super) done: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +223,12 @@ impl CallFault {
     }
 }
 
+impl From<VMError> for Fault {
+    fn from(error: VMError) -> Self {
+        Fault::Vm(error)
+    }
+}
+
 impl Fault {
     pub fn vm(self) -> VMError {
         match self {
@@ -206,13 +263,70 @@ impl Fallbacks {
 impl<M: LaneSet> Frame<M> {
     pub(super) const ARENA: usize = 1 << 20;
 
+    pub(super) fn import(&mut self, to: Reg, lane: usize, parent: &Frame<M>, from: Reg, p: usize) {
+        let (t, s) = (to as usize, from as usize);
+        let (at, src) = (self.at(to, lane), parent.at(from, p));
+        let same = self.kinds[t] == parent.kinds[s] && !parent.generic(from, p);
+        match (same, self.kinds[t]) {
+            (true, Kind::Num) => {
+                self.mant[at] = parent.mant[src];
+                self.scales[at] = parent.scales[src];
+                self.nums[at] = parent.nums[src];
+                self.wide[t].put(lane, parent.wide[s].get(p));
+            }
+            (true, Kind::Bool) => self.bits[t].put(lane, parent.bits[s].get(p)),
+            (true, Kind::Str) => self.put_text(to, lane, parent.text_at(from, p)),
+            (true, Kind::Date) => self.dates[at] = parent.dates[src],
+            (true, Kind::List) => {
+                let (a, b) = parent.lists[src];
+                let start = self.items.len() as u32;
+                for i in a as usize..b as usize {
+                    let item = match parent.items.get(i) {
+                        Item::Text(x, y) => {
+                            let text = parent.arena.get(x as usize..y as usize).unwrap_or_default();
+                            let (x, y) = self.intern(text);
+                            Item::Text(x, y)
+                        }
+                        Item::Row(_) => Item::Value(Variable::Null),
+                        item => item,
+                    };
+                    self.items.push(item);
+                }
+                self.lists[at] = (start, self.items.len() as u32);
+            }
+            _ => return self.set(to, lane, parent.value(from, p)),
+        }
+        self.boxed[t].unset(lane);
+    }
+
     #[inline]
     pub(super) fn text_at(&self, reg: Reg, lane: usize) -> &str {
         let (a, b) = self.spans[self.at(reg, lane)];
         self.arena.get(a as usize..b as usize).unwrap_or_default()
     }
 
+    pub(super) fn item(&mut self, value: Variable) -> Item {
+        match value {
+            Variable::Number(n) => match Scaled::parts(&n) {
+                Some((m, s)) => Item::Num(m, s),
+                None => Item::Value(value),
+            },
+            Variable::Bool(b) => Item::Bool(b),
+            Variable::String(text) if text.len() <= Self::INLINE_TEXT => {
+                let (a, b) = self.intern(&text);
+                Item::Text(a, b)
+            }
+            value => Item::Value(value),
+        }
+    }
+
     #[inline]
+    pub(super) fn text(&self, span: (u32, u32)) -> &str {
+        self.arena
+            .get(span.0 as usize..span.1 as usize)
+            .unwrap_or_default()
+    }
+
     pub(super) fn intern(&mut self, text: &str) -> (u32, u32) {
         let start = self.arena.len() as u32;
         self.arena.push_str(text);
@@ -343,6 +457,8 @@ impl<M: LaneSet> Frame<M> {
 
     pub(super) fn prepare(&mut self, program: &Program, width: usize) {
         self.park(program.id);
+        self.unpacks.keys.clear();
+        self.unpacks.ranges.clear();
         if self.program != program.id || self.capacity < width {
             let size = program.regs as usize * width.max(self.capacity);
             if self.regs.len() < size {
@@ -414,15 +530,6 @@ impl<M: LaneSet> Frame<M> {
         self.masks[0] = self.alive;
     }
 
-    pub(super) fn restart(&mut self) {
-        self.stage = 0;
-        self.soft.clear();
-        let width = self.width;
-        self.masks.iter_mut().for_each(|m| *m = M::none(width));
-        self.alive = M::all(self.width);
-        self.masks[0] = self.alive;
-    }
-
     pub fn forget(&mut self) {
         self.memo.iter_mut().for_each(Vec::clear);
         self.dicts.iter_mut().for_each(Vec::clear);
@@ -431,7 +538,7 @@ impl<M: LaneSet> Frame<M> {
     }
 
     const PARKED: usize = 8;
-    const INLINE_TEXT: usize = 256;
+    pub(super) const INLINE_TEXT: usize = 256;
 
     pub(super) const UNSET: (u32, u32) = (u32::MAX, u32::MAX);
 
@@ -524,6 +631,15 @@ impl<M: LaneSet> Frame<M> {
                 std::mem::replace(&mut self.regs[at], Variable::Null)
             }
             false => self.value(reg, lane),
+        }
+    }
+
+    #[inline]
+    pub(super) fn null(&mut self, reg: Reg, lane: usize) {
+        let at = self.at(reg, lane);
+        self.regs[at] = Variable::Null;
+        if self.kinds[reg as usize] != Kind::Dyn {
+            self.boxed[reg as usize].set(lane);
         }
     }
 
@@ -703,7 +819,12 @@ impl<M: LaneSet> Frame<M> {
         let width = self.width;
         let all = M::all(width);
         let base = dst as usize * width;
-        match (self.kinds[dst as usize], a, b) {
+        let (x, y) = match (a, b) {
+            (Variable::Null, y) => (y, y),
+            (x, Variable::Null) => (x, x),
+            pair => pair,
+        };
+        match (self.kinds[dst as usize], x, y) {
             (Kind::Num, Variable::Number(x), Variable::Number(y)) => {
                 let (Some(x), Some(y)) = (Scaled::parts(x), Scaled::parts(y)) else {
                     return false;
@@ -736,7 +857,20 @@ impl<M: LaneSet> Frame<M> {
             _ => return false,
         }
         self.boxed[dst as usize] &= !all;
+        for (value, lanes) in [(a, pick), (b, all & !pick)] {
+            if matches!(value, Variable::Null) {
+                self.fill_null(dst, lanes);
+            }
+        }
         true
+    }
+
+    pub(super) fn fill_null(&mut self, reg: Reg, lanes: M) {
+        let base = reg as usize * self.width;
+        for lane in Lanes::of(lanes) {
+            self.regs[base + lane] = Variable::Null;
+        }
+        self.boxed[reg as usize] |= lanes;
     }
 
     #[inline]
@@ -881,10 +1015,8 @@ impl<M: LaneSet> Frame<M> {
         if lanes == M::all(s.len()) {
             return (s.iter().fold(0u8, |acc, x| acc | (x ^ first)) == 0).then_some(first);
         }
-        let mixed = s.iter().enumerate().fold(0u8, |acc, (lane, x)| {
-            acc | ((x ^ first) & (lanes.get(lane) as u8).wrapping_neg())
-        });
-        (mixed == 0).then_some(first)
+        let same = Kernel::threshold::<M, _>(s, first, |o| o.is_eq());
+        (lanes & !same).is_empty().then_some(first)
     }
 
     #[inline]
@@ -918,41 +1050,61 @@ impl<M: LaneSet> Frame<M> {
         }
     }
 
-    #[inline]
-    pub(super) fn write(&mut self, reg: Reg, lane: usize, result: Result<Out, VMError>) {
+    pub(super) fn write_num(&mut self, reg: Reg, lane: usize, n: Decimal) {
         let r = reg as usize;
-        match (self.kinds[r], result) {
-            (Kind::Num, Ok(Out::Num(n))) => {
+        match self.kinds[r] {
+            Kind::Num => {
                 self.put_number(reg, lane, n);
                 self.boxed[r].unset(lane);
             }
-            (Kind::Bool, Ok(Out::Bool(b))) => {
+            _ => self.set(reg, lane, Variable::Number(n)),
+        }
+    }
+
+    pub(super) fn write_bool(&mut self, reg: Reg, lane: usize, b: bool) {
+        let r = reg as usize;
+        match self.kinds[r] {
+            Kind::Bool => {
                 self.bits[r].put(lane, b);
                 self.boxed[r].unset(lane);
             }
-            (Kind::Date, Ok(Out::Date(d))) => {
+            _ => self.set(reg, lane, Variable::Bool(b)),
+        }
+    }
+
+    pub(super) fn write_date(&mut self, reg: Reg, lane: usize, d: Date) {
+        let r = reg as usize;
+        match self.kinds[r] {
+            Kind::Date => {
                 let at = self.at(reg, lane);
                 self.dates[at] = d;
                 self.boxed[r].unset(lane);
             }
-            (_, Ok(out)) => self.set(reg, lane, out.variable()),
-            (_, Err(e)) => self.fail(lane, e),
+            _ => self.set(reg, lane, d.variable()),
         }
     }
 
-    #[inline]
-    pub(super) fn write_call(&mut self, reg: Reg, lane: usize, result: Result<Out, Fault>) {
-        match result {
-            Ok(out) => self.write(reg, lane, Ok(out)),
-            Err(fault) => self.fault(lane, fault),
+    #[inline(always)]
+    pub(super) fn write(&mut self, reg: Reg, lane: usize, out: Out) {
+        match out {
+            Out::Num(n) => self.write_num(reg, lane, n),
+            Out::Bool(b) => self.write_bool(reg, lane, b),
+            Out::Date(d) => self.write_date(reg, lane, d),
+            Out::Str(s) => self.set(reg, lane, Variable::String(s)),
+            Out::Var(v) => self.set(reg, lane, v),
         }
     }
 
-    #[inline]
-    pub(super) fn put(&mut self, reg: Reg, lane: usize, result: Result<Variable, VMError>) {
+    #[inline(always)]
+    pub(super) fn settle(
+        &mut self,
+        reg: Reg,
+        lane: usize,
+        result: Result<impl Into<Out>, impl Into<Fault>>,
+    ) {
         match result {
-            Ok(v) => self.set(reg, lane, v),
-            Err(e) => self.fail(lane, e),
+            Ok(value) => self.write(reg, lane, value.into()),
+            Err(fault) => self.fault(lane, fault.into()),
         }
     }
 }

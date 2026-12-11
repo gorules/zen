@@ -282,17 +282,13 @@ fn columns<'a>(
         };
         list.push((path, column));
     }
-    match builder {
-        true => list
-            .into_iter()
-            .fold(Columns::new(ROWS), |columns, (path, column)| {
-                columns.column(path, column)
-            }),
-        false => Columns {
-            rows: ROWS,
-            columns: list,
+    list.into_iter().fold(
+        Columns::new(ROWS),
+        |columns, (path, column)| match builder {
+            true => columns.column(path, column),
+            false => columns.deferred(path, column),
         },
-    }
+    )
 }
 
 fn graph() -> Decision {
@@ -790,17 +786,14 @@ fn unresolved_foreign_columns_evaluate_policies_like_resolved_ones() {
             ),
             ("order.day", Column::new(Values::Temporal(&day))),
         ];
-        let columns = match builder {
-            true => list
-                .into_iter()
-                .fold(Columns::new(ROWS), |columns, (path, column)| {
-                    columns.column(path, column)
-                }),
-            false => Columns {
-                rows: ROWS,
-                columns: list.to_vec(),
-            },
-        };
+        let columns =
+            list.into_iter().fold(
+                Columns::new(ROWS),
+                |columns, (path, column)| match builder {
+                    true => columns.column(path, column),
+                    false => columns.deferred(path, column),
+                },
+            );
         let path: Arc<str> = Arc::from("policy");
         let output = policy()
             .evaluate_columns_pinned(&path, &[], &columns, &options())

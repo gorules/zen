@@ -98,9 +98,10 @@
       [" ", "'any'"],
     ]}],
   },
+  diagnostics: ["PARSE_ERROR"],
   cases: [
-    [{order: {amount: 20}}, {order: {amount: 20, label: "big"}}, "bug: whitespace-only cells fail to parse; treating them as wildcards needs the policy analysis change (#14)"],
-    [{order: {amount: 1}}, {order: {amount: 1, label: "any"}}, "bug: whitespace-only cells fail to parse; treating them as wildcards needs the policy analysis change (#14)"],
+    {input: {order: {amount: 20}}, output: {order: {amount: 20, label: "big"}}, engines: {modes: ["traced"], intended: true, why: "the release engine reports the whitespace-only cell as failing in the input pass; V2 treats it as a wildcard"}},
+    {input: {order: {amount: 1}}, output: {order: {amount: 1, label: "any"}}, note: "bug: whitespace-only cells fail to parse; treating them as wildcards needs the policy analysis change (#14)", engines: {modes: ["single", "batch", "columnar", "traced"], intended: true, why: "the release engine fails to parse whitespace-only cells; V2 treats them as wildcards"}},
   ],
 }
 

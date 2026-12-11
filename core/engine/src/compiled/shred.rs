@@ -1,13 +1,13 @@
 use crate::compiled::core::list::Frame;
 use crate::compiled::host::input::dates::DeclaredDates;
-use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dated, Dict, Leaf, Records, Store};
+use crate::compiled::leaf::{Array, Bits, Dict, Leaf, Store};
 use crate::compiled::output::OutputColumn;
 use std::cell::Ref;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Column, Dictionary, Scaled, ShortKey, Values};
-use zen_expression::typed::{Class, ColumnDef};
+use zen_expression::lane::{Column, Dictionary, Scaled, Values};
 use zen_expression::Variable;
+use zen_types::path::DotPath;
 use zen_types::variable::Shape;
 
 pub(crate) struct Normalizer;
@@ -15,24 +15,8 @@ pub(crate) struct Normalizer;
 pub(crate) type Shredded<'a> = (Arc<str>, Leaf<'a>, Option<Rc<[u64]>>);
 type Outputs<'a> = Vec<(Arc<str>, OutputColumn<'a>)>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Seen {
-    Num,
-    Bool,
-    Text,
-    Null,
-    List,
-    Mixed,
-}
-
-pub(crate) struct Coder<'d> {
-    data: &'d [u8],
-    slots: [u8; Coder::SLOTS],
-    entries: Vec<((u64, u64, usize), usize)>,
-}
-
 struct Interner {
-    slots: [u8; Coder::SLOTS],
+    slots: [u8; Interner::SLOTS],
     keys: Vec<(u64, u64, usize)>,
     offsets: Vec<i32>,
     data: String,
@@ -48,19 +32,65 @@ pub(crate) struct Shredder {
     rows: usize,
     nodes: Vec<Trie>,
     columns: Vec<(Arc<str>, Vec<Variable>, Vec<u64>)>,
+    whole: Vec<Arc<str>>,
 }
 
-pub(crate) struct Listing<'a> {
-    pub frame: Frame,
-    pub hosted: Option<Rc<[u64]>>,
-    pub fields: Vec<(Arc<str>, Leaf<'a>)>,
-    pub dated: Vec<(Arc<str>, Leaf<'a>)>,
+pub(crate) struct Shelved {
+    rows: usize,
+    fields: Vec<(Arc<str>, Leaf<'static>)>,
+}
+
+type Fields = Vec<(Arc<str>, Leaf<'static>)>;
+
+thread_local! {
+    static SPARE: std::cell::RefCell<(Fields, String)> =
+        const { std::cell::RefCell::new((Vec::new(), String::new())) };
+}
+
+impl Drop for Shelved {
+    fn drop(&mut self) {
+        let mut fields = std::mem::take(&mut self.fields);
+        if fields.capacity() > Shredder::ROW_SPARE {
+            return;
+        }
+        fields.clear();
+        let _ = SPARE.try_with(|spare| {
+            if let Ok(mut spare) = spare.try_borrow_mut() {
+                if spare.0.capacity() < fields.capacity() {
+                    spare.0 = fields;
+                }
+            }
+        });
+    }
+}
+
+impl Shelved {
+    pub(crate) fn whole(values: &[Variable]) -> Self {
+        Self {
+            rows: values.len(),
+            fields: vec![(Arc::from(""), Leaf::Any(values.iter().cloned().collect()))],
+        }
+    }
+
+    pub(crate) fn field(&self, at: usize) -> Option<&(Arc<str>, Leaf<'static>)> {
+        self.fields.get(at)
+    }
+
+    pub(crate) fn columns(&self) -> zen_expression::lane::Columns<'_> {
+        let mut columns =
+            zen_expression::lane::Columns::with_capacity(self.rows, self.fields.len());
+        for (path, leaf) in &self.fields {
+            columns = columns.column(path, leaf.column());
+        }
+        columns
+    }
 }
 
 pub(crate) struct Shred {
     pub frame: Frame,
     pub fields: Vec<(Arc<str>, Array)>,
     pub hosted: Rc<[usize]>,
+    pub items: Option<Rc<[u64]>>,
 }
 
 impl Shredder {
@@ -73,6 +103,7 @@ impl Shredder {
                 column: None,
             }],
             columns: Vec::new(),
+            whole: Vec::new(),
         }
     }
 
@@ -116,32 +147,64 @@ impl Shredder {
         Bits::set(present, row, true);
     }
 
-    pub(crate) fn visit(&mut self, value: &Variable, node: usize, row: usize) {
-        match value {
-            Variable::Object(map) => {
-                let map = map.borrow();
-                if map
-                    .iter()
-                    .any(|(key, _)| key.is_empty() || key.contains('.'))
-                {
-                    self.put(node, row, value.clone());
-                    return;
-                }
-                for (key, child) in map.iter() {
-                    let at = self.child(node, key);
-                    self.visit(child, at, row);
-                }
-            }
-            Variable::Null => {}
-            other => self.put(node, row, other.clone()),
-        }
+    pub(crate) fn rows(inputs: &[Variable]) -> Shelved {
+        let (shredder, clashing) = Self::scanned(inputs);
+        let clashing = shredder.paths(&clashing);
+        Self::shelved(inputs, shredder, clashing)
     }
 
-    pub(crate) fn finish<'a>(self) -> Vec<Shredded<'a>> {
-        let rows = self.rows;
-        self.columns
-            .into_iter()
+    fn paths(&self, nodes: &[usize]) -> Vec<Arc<str>> {
+        nodes
+            .iter()
+            .map(|&node| self.nodes[node].path.clone())
+            .collect()
+    }
+
+    pub(crate) fn layered(inputs: &[Variable]) -> Shelved {
+        let rows = inputs.len();
+        let mut shredder = Self::new(rows);
+        for (row, input) in inputs.iter().enumerate() {
+            shredder.kept(input, 0, row);
+        }
+        let mut columns: Vec<Option<_>> = shredder.columns.into_iter().map(Some).collect();
+        let fields = shredder
+            .nodes
+            .iter()
+            .filter_map(|node| columns[node.column?].take())
             .map(|(path, values, present)| {
+                let leaf = Self::field(&path, values, present, rows);
+                (path, leaf)
+            })
+            .collect();
+        Shelved { rows, fields }
+    }
+
+    fn scanned(inputs: &[Variable]) -> (Self, Vec<usize>) {
+        let mut shredder = Self::new(inputs.len());
+        for (row, input) in inputs.iter().enumerate() {
+            shredder.kept(input, 0, row);
+        }
+        let clashing: Vec<usize> = (0..shredder.nodes.len())
+            .filter(|&node| {
+                shredder.nodes[node].column.is_some() && !shredder.nodes[node].children.is_empty()
+            })
+            .collect();
+        (shredder, clashing)
+    }
+
+    fn field(
+        path: &Arc<str>,
+        values: Vec<Variable>,
+        present: Vec<u64>,
+        rows: usize,
+    ) -> Leaf<'static> {
+        let vacant = values
+            .iter()
+            .enumerate()
+            .any(|(row, value)| Bits::get(&present, row) && Self::vacant(value));
+        match vacant {
+            true => Leaf::masked(Leaf::Any(values.into()), &present.into()),
+            false => {
                 let mut field = FieldBuilder::new(path.clone(), 0, false);
                 for (row, value) in values.iter().enumerate() {
                     match Bits::get(&present, row) {
@@ -149,20 +212,204 @@ impl Shredder {
                         false => field.missing(),
                     }
                 }
-                let (_, array) = field.array();
-                (path, Leaf::typed(array), Some(present.into()))
-            })
-            .collect()
+                Leaf::typed(field.array().1)
+            }
+        }
     }
 
-    pub(crate) fn output<'a>(self) -> Outputs<'a> {
-        self.finish()
+    fn shelved(inputs: &[Variable], mut shredder: Self, clashing: Vec<Arc<str>>) -> Shelved {
+        let rows = inputs.len();
+        if !clashing.is_empty() {
+            shredder = Self::new(rows);
+            shredder.whole = clashing;
+            for (row, input) in inputs.iter().enumerate() {
+                shredder.kept(input, 0, row);
+            }
+        }
+        let fields = shredder
+            .columns
             .into_iter()
-            .map(|(path, leaf, present)| match present {
-                Some(present) => (path, OutputColumn(Leaf::masked(leaf, &present))),
-                None => (path, OutputColumn(leaf)),
+            .map(|(path, values, present)| {
+                let leaf = Self::field(&path, values, present, rows);
+                (path, leaf)
             })
-            .collect()
+            .collect();
+        Shelved { rows, fields }
+    }
+
+    pub(crate) fn single(input: &Variable, seen: &[Arc<str>]) -> (Shelved, Vec<Arc<str>>) {
+        Self::one(input, seen, true)
+    }
+
+    pub(crate) fn row(input: &Variable) -> Shelved {
+        let mut present: Option<Rc<[u64]>> = None;
+        let (mut fields, mut path) = SPARE
+            .try_with(|spare| {
+                spare
+                    .try_borrow_mut()
+                    .map(|mut spare| (std::mem::take(&mut spare.0), std::mem::take(&mut spare.1)))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if fields.capacity() == 0 {
+            fields.reserve(Self::ROW_FIELDS);
+        }
+        path.clear();
+        if path.capacity() == 0 {
+            path.reserve(Self::ROW_PATH);
+        }
+        Self::flat(
+            input,
+            &mut path,
+            true,
+            &mut |path: &str, value: Variable| {
+                fields.push((Arc::from(path), Self::lone(value, &mut present)));
+            },
+        );
+        let _ = SPARE.try_with(|spare| {
+            if let Ok(mut spare) = spare.try_borrow_mut() {
+                if path.capacity() <= Self::ROW_SPARE * 8 {
+                    spare.1 = path;
+                }
+            }
+        });
+        Shelved { rows: 1, fields }
+    }
+
+    const ROW_FIELDS: usize = 16;
+    const ROW_PATH: usize = 64;
+    const ROW_SPARE: usize = 256;
+
+    fn lone(value: Variable, present: &mut Option<Rc<[u64]>>) -> Leaf<'static> {
+        match Self::vacant(&value) {
+            true => Leaf::masked(
+                Leaf::Any(Rc::from([value])),
+                present.get_or_insert_with(|| Rc::from([1u64])),
+            ),
+            false => Leaf::Any(Rc::from([value])),
+        }
+    }
+
+    fn one(input: &Variable, seen: &[Arc<str>], learn: bool) -> (Shelved, Vec<Arc<str>>) {
+        let mut found: Vec<Option<Variable>> = vec![None; seen.len()];
+        let mut added: Vec<(Arc<str>, Variable)> = Vec::new();
+        let mut index: Option<ahash::HashMap<&str, usize>> = None;
+        let mut cursor = 0;
+        let mut path = String::new();
+        Self::flat(
+            input,
+            &mut path,
+            true,
+            &mut |path: &str, value: Variable| {
+                let at = match seen.get(cursor).is_some_and(|known| known.as_ref() == path) {
+                    true => Some(cursor),
+                    false => index
+                        .get_or_insert_with(|| {
+                            seen.iter()
+                                .enumerate()
+                                .map(|(at, known)| (known.as_ref(), at))
+                                .collect()
+                        })
+                        .get(path)
+                        .copied(),
+                };
+                match at {
+                    Some(at) => {
+                        found[at] = Some(value);
+                        cursor = at + 1;
+                    }
+                    None => added.push((Arc::from(path), value)),
+                }
+            },
+        );
+        let mut present: Option<Rc<[u64]>> = None;
+        let clashes = |known: &str| added.iter().any(|(path, _)| Self::overlap(known, path));
+        let mut leaf = |value: Variable| Self::lone(value, &mut present);
+        let mut fields = Vec::with_capacity(seen.len() + added.len());
+        let mut vacant: Option<Leaf<'static>> = None;
+        for (known, value) in seen.iter().zip(found) {
+            let leaf = match value {
+                Some(value) => leaf(value),
+                None if !added.is_empty() && clashes(known) => continue,
+                None => vacant
+                    .get_or_insert_with(|| {
+                        Leaf::masked(Leaf::Any(Rc::from([Variable::Null])), &Rc::from([0u64]))
+                    })
+                    .clone(),
+            };
+            fields.push((known.clone(), leaf));
+        }
+        let mut fresh = Vec::with_capacity(if learn { added.len() } else { 0 });
+        for (path, value) in added {
+            if learn && !path.is_empty() && !seen.iter().any(|known| Self::overlap(known, &path)) {
+                fresh.push(path.clone());
+            }
+            fields.push((path, leaf(value)));
+        }
+        (Shelved { rows: 1, fields }, fresh)
+    }
+
+    fn overlap(a: &str, b: &str) -> bool {
+        if a.is_empty() || b.is_empty() {
+            return true;
+        }
+        let (short, long) = match a.len() < b.len() {
+            true => (a, b),
+            false => (b, a),
+        };
+        long.len() > short.len() && long.starts_with(short) && long.as_bytes()[short.len()] == b'.'
+    }
+
+    fn flat(value: &Variable, path: &mut String, root: bool, out: &mut impl FnMut(&str, Variable)) {
+        match value {
+            Variable::Object(map) => {
+                let map = map.borrow();
+                if (map.is_empty() && !root) || map.iter().any(|(key, _)| !DotPath::plain(key)) {
+                    out(path, value.clone());
+                    return;
+                }
+                let base = path.len();
+                for (key, child) in map.iter() {
+                    if base > 0 {
+                        path.push('.');
+                    }
+                    path.push_str(key);
+                    Self::flat(child, path, false, out);
+                    path.truncate(base);
+                }
+            }
+            Variable::Null if root => {}
+            other => out(path, other.clone()),
+        }
+    }
+
+    fn vacant(value: &Variable) -> bool {
+        match value {
+            Variable::Null => true,
+            Variable::Object(map) => map.borrow().is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn kept(&mut self, value: &Variable, node: usize, row: usize) {
+        match value {
+            Variable::Object(map) => {
+                let map = map.borrow();
+                if (map.is_empty() && node != 0)
+                    || map.iter().any(|(key, _)| !DotPath::plain(key))
+                    || (!self.whole.is_empty() && self.whole.contains(&self.nodes[node].path))
+                {
+                    self.put(node, row, value.clone());
+                    return;
+                }
+                for (key, child) in map.iter() {
+                    let at = self.child(node, key);
+                    self.kept(child, at, row);
+                }
+            }
+            Variable::Null if node == 0 => {}
+            other => self.put(node, row, other.clone()),
+        }
     }
 
     pub(crate) fn results<'a, T, E>(
@@ -175,19 +422,47 @@ impl Shredder {
             .enumerate()
             .map(|(row, result)| match result {
                 Ok(value) => {
-                    shredder.visit(output(&value), 0, row);
+                    shredder.kept(output(&value), 0, row);
                     None
                 }
                 Err(error) => Some(error),
             })
             .collect();
-        (shredder.output(), errors)
+        (shredder.exact(), errors)
+    }
+
+    pub(crate) fn exact_leaves<'a>(self) -> Vec<Shredded<'a>> {
+        let rows = self.rows;
+        self.columns
+            .into_iter()
+            .map(|(path, values, present)| {
+                let mut field = FieldBuilder::new(path.clone(), 0, false);
+                for (row, value) in values.iter().enumerate() {
+                    match Bits::get(&present, row) && !matches!(value, Variable::Null) {
+                        true => field.push(value, rows),
+                        false => field.missing(),
+                    }
+                }
+                (path, Leaf::typed(field.array().1), Some(present.into()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn exact<'a>(self) -> Outputs<'a> {
+        self.exact_leaves()
+            .into_iter()
+            .map(|(path, leaf, present)| {
+                let leaf = match present {
+                    Some(present) => Leaf::masked(leaf, &present),
+                    None => leaf,
+                };
+                (path, OutputColumn::exact(leaf))
+            })
+            .collect()
     }
 }
 
 impl Normalizer {
-    const SAMPLE: usize = 64;
-
     pub(crate) fn input<'a>(column: Column<'a>, rows: usize) -> Leaf<'a> {
         let dated = DeclaredDates::dated;
         let nested = match column.values {
@@ -201,7 +476,11 @@ impl Normalizer {
                 ..
             } => values.iter().any(dated),
             Values::List {
-                child: Dictionary::Text { .. } | Dictionary::Scaled { .. } | Dictionary::Bool { .. },
+                child:
+                    Dictionary::Text { .. }
+                    | Dictionary::Scaled { .. }
+                    | Dictionary::Dec { .. }
+                    | Dictionary::Bool { .. },
                 ..
             } => false,
             Values::List {
@@ -283,266 +562,13 @@ impl Normalizer {
             None => Leaf::input(column, rows),
         }
     }
-
-    pub(crate) fn seen(leaf: &Leaf, rows: usize) -> Seen {
-        if let Some(records) = leaf.records() {
-            return match records.alive(rows) {
-                true => Seen::List,
-                false => Seen::Null,
-            };
-        }
-        let column = leaf.column();
-        let dict;
-        let values = match column.values {
-            Values::Dict { values, .. } => {
-                dict = values.column();
-                dict.values
-            }
-            values => values,
-        };
-        match values {
-            Values::Scaled { .. } | Values::I64(_) | Values::Dec(_) => Seen::Num,
-            Values::Bool { .. } => Seen::Bool,
-            Values::Text { .. } | Values::Utf8 { .. } => Seen::Text,
-            Values::Any(values) if !matches!(column.values, Values::Dict { .. }) => {
-                let mut counts = [0usize; 5];
-                let live =
-                    values.iter().take(rows).enumerate().filter(|(row, value)| {
-                        column.valid(*row) && !matches!(value, Variable::Null)
-                    });
-                for (_, value) in live.take(Self::SAMPLE) {
-                    let kind = match value {
-                        Variable::Number(_) => 0,
-                        Variable::Bool(_) => 1,
-                        Variable::String(_) => 2,
-                        Variable::Array(_) => 3,
-                        _ => 4,
-                    };
-                    counts[kind] += 1;
-                }
-                let total: usize = counts.iter().sum();
-                let (kind, most) = counts[..3]
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, count)| **count)
-                    .map_or((3, 0), |(kind, count)| (kind, *count));
-                match (total, most * 2 >= total, kind) {
-                    (0, ..) => Seen::Null,
-                    (_, false, _) if counts[3] * 2 > total => Seen::List,
-                    (_, true, 0) => Seen::Num,
-                    (_, true, 1) => Seen::Bool,
-                    (_, true, 2) => Seen::Text,
-                    _ => Seen::Mixed,
-                }
-            }
-            Values::List { .. } => Seen::List,
-            Values::Any(values) => Self::coded_lists(&column, values, rows),
-            _ => Seen::Mixed,
-        }
-    }
-
-    fn coded_lists(
-        column: &zen_expression::lane::Column,
-        values: &[Variable],
-        rows: usize,
-    ) -> Seen {
-        let Values::Dict { keys, .. } = column.values else {
-            return Seen::Mixed;
-        };
-        let (mut arrays, mut other) = (0usize, 0usize);
-        for row in (0..rows).filter(|row| column.valid(*row)) {
-            let value = keys
-                .get(row)
-                .and_then(|key| usize::try_from(*key).ok())
-                .and_then(|key| values.get(key));
-            match value {
-                Some(Variable::Array(_)) => arrays += 1,
-                Some(Variable::Null) | None => {}
-                Some(_) => other += 1,
-            }
-        }
-        match (arrays, other) {
-            (0, 0) => Seen::Null,
-            (_, 0) => Seen::List,
-            _ => Seen::Mixed,
-        }
-    }
-
-    pub(crate) fn typed<'a>(
-        leaf: &Leaf<'a>,
-        rows: usize,
-        code: bool,
-    ) -> Option<(Leaf<'a>, Option<Vec<u64>>)> {
-        if leaf.records().is_some() {
-            return None;
-        }
-        let column = leaf.column();
-        if let Values::Any(values) = column.values {
-            return Self::shredded(values.get(..rows)?, &column, Self::seen(leaf, rows), rows);
-        }
-        let Leaf::Input(input) = leaf else {
-            return None;
-        };
-        let column = input.column.resolved();
-        let valid = || Bits::validity(column.validity, rows);
-        match column.values {
-            Values::Dec(values) => Some((
-                Leaf::typed(Array::parts(
-                    Store::unpacked(values.get(..rows)?)?,
-                    valid(),
-                    rows,
-                )),
-                None,
-            )),
-            Values::Text { offsets, data } if code => {
-                let (codes, dict) = Coder::new(data.as_bytes()).codes(offsets.get(..=rows)?)?;
-                let array = match valid() {
-                    Some(bits) => Array::coded_with(codes.into(), Rc::new(dict), bits),
-                    None => Array::coded(codes.into(), Rc::new(dict)),
-                };
-                Some((Leaf::typed(array), None))
-            }
-            _ => None,
-        }
-    }
-
-    fn shredded<'a>(
-        values: &[Variable],
-        column: &zen_expression::lane::Column,
-        seen: Seen,
-        rows: usize,
-    ) -> Option<(Leaf<'a>, Option<Vec<u64>>)> {
-        let mut valid = vec![0u64; rows.div_ceil(64)];
-        let mut faults: Option<Vec<u64>> = None;
-        let mut fault = |row: usize| {
-            Bits::set(
-                faults.get_or_insert_with(|| vec![0u64; rows.div_ceil(64)]),
-                row,
-                true,
-            )
-        };
-        let live = values
-            .iter()
-            .enumerate()
-            .filter(|(row, value)| column.valid(*row) && !matches!(value, Variable::Null));
-        let store = match seen {
-            Seen::Num => {
-                let (mut mant, mut scale) = (vec![0i64; rows], vec![0u8; rows]);
-                let mut wide = false;
-                for (row, value) in live.clone() {
-                    match value {
-                        Variable::Number(n) => match Scaled::parts(n) {
-                            Some((m, s)) => {
-                                mant[row] = m;
-                                scale[row] = s;
-                                Bits::set(&mut valid, row, true);
-                            }
-                            None => {
-                                wide = true;
-                                Bits::set(&mut valid, row, true);
-                            }
-                        },
-                        _ => fault(row),
-                    }
-                }
-                match wide {
-                    false => Store::Scaled { mant, scale },
-                    true => {
-                        let mut decimals = vec![rust_decimal::Decimal::ZERO; rows];
-                        for (row, value) in live {
-                            if let Variable::Number(n) = value {
-                                decimals[row] = *n;
-                            }
-                        }
-                        Store::Dec(decimals)
-                    }
-                }
-            }
-            Seen::Bool => {
-                let mut bits = vec![0u64; rows.div_ceil(64)];
-                for (row, value) in live {
-                    match value {
-                        Variable::Bool(b) => {
-                            Bits::set(&mut bits, row, *b);
-                            Bits::set(&mut valid, row, true);
-                        }
-                        _ => fault(row),
-                    }
-                }
-                Store::Bool(bits)
-            }
-            Seen::Text => {
-                let mut offsets = vec![0i32; rows + 1];
-                let mut data = String::new();
-                let mut next = 0;
-                for (row, value) in live {
-                    offsets[next..=row].fill(i32::try_from(data.len()).ok()?);
-                    match value {
-                        Variable::String(text) => {
-                            data.push_str(text);
-                            Bits::set(&mut valid, row, true);
-                        }
-                        _ => fault(row),
-                    }
-                    next = row + 1;
-                }
-                offsets[next..].fill(i32::try_from(data.len()).ok()?);
-                Store::Text { offsets, data }
-            }
-            Seen::Null | Seen::List | Seen::Mixed => return None,
-        };
-        let full = Bits::full(&valid, 0, rows);
-        Some((
-            Leaf::typed(Array::parts(store, (!full).then_some(valid), rows)),
-            faults,
-        ))
-    }
 }
 
-impl<'d> Coder<'d> {
+impl Interner {
     const SLOTS: usize = 128;
     const LIMIT: usize = 64;
     const SAMPLE: usize = 64;
     const SAMPLED: usize = 16;
-
-    fn new(data: &'d [u8]) -> Self {
-        Self {
-            data,
-            slots: [u8::MAX; Self::SLOTS],
-            entries: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn code(&mut self, lo: usize, hi: usize) -> Option<i32> {
-        let len = hi.checked_sub(lo)?;
-        let key = (
-            ShortKey::at(self.data, lo, len),
-            ShortKey::at(self.data, lo + 8, len.saturating_sub(8)),
-            len,
-        );
-        let mut slot = Self::slot(key);
-        loop {
-            match self.slots[slot] {
-                u8::MAX => {
-                    if self.entries.len() >= Self::LIMIT || hi > self.data.len() {
-                        return None;
-                    }
-                    self.slots[slot] = self.entries.len() as u8;
-                    self.entries.push((key, lo));
-                    return i32::try_from(self.entries.len() - 1).ok();
-                }
-                at => {
-                    let (k, a) = self.entries[at as usize];
-                    if k == key && (len <= 16 || self.data.get(a..a + len) == self.data.get(lo..hi))
-                    {
-                        return Some(i32::from(at));
-                    }
-                    slot = (slot + 1) % Self::SLOTS;
-                }
-            }
-        }
-    }
 
     #[inline]
     fn slot((low, high, len): (u64, u64, usize)) -> usize {
@@ -551,46 +577,9 @@ impl<'d> Coder<'d> {
         (hash >> 57) as usize
     }
 
-    fn scan(&mut self, offsets: &[i32]) -> Option<Vec<i32>> {
-        let mut codes = Vec::with_capacity(offsets.len().saturating_sub(1));
-        for (at, w) in offsets.windows(2).enumerate() {
-            if at == Self::SAMPLE && self.entries.len() > Self::SAMPLED {
-                return None;
-            }
-            codes.push(self.code(usize::try_from(w[0]).ok()?, usize::try_from(w[1]).ok()?)?);
-        }
-        Some(codes)
-    }
-
-    pub(crate) fn keys(data: &'d [u8], offsets: &[i32]) -> Option<(Rc<[i32]>, usize)> {
-        let mut coder = Self::new(data);
-        let codes = coder.scan(offsets)?;
-        Some((codes.into(), coder.entries.len()))
-    }
-
-    fn codes(mut self, offsets: &[i32]) -> Option<(Vec<i32>, Dict)> {
-        let codes = self.scan(offsets)?;
-        let mut dict_offsets = Vec::with_capacity(self.entries.len() + 1);
-        let mut text = String::new();
-        dict_offsets.push(0);
-        for &((_, _, len), lo) in &self.entries {
-            text.push_str(std::str::from_utf8(self.data.get(lo..lo + len)?).ok()?);
-            dict_offsets.push(i32::try_from(text.len()).ok()?);
-        }
-        Some((
-            codes,
-            Dict::Text {
-                offsets: dict_offsets,
-                data: text,
-            },
-        ))
-    }
-}
-
-impl Interner {
     fn new() -> Self {
         Self {
-            slots: [u8::MAX; Coder::SLOTS],
+            slots: [u8::MAX; Interner::SLOTS],
             keys: Vec::new(),
             offsets: vec![0],
             data: String::new(),
@@ -640,7 +629,7 @@ impl Interner {
     #[inline(always)]
     fn found(&self, text: &str) -> Option<i32> {
         let key = Self::key(text.as_bytes());
-        let mut slot = Coder::slot(key);
+        let mut slot = Interner::slot(key);
         loop {
             let at = self.slots[slot];
             let code = i32::from(at);
@@ -649,7 +638,7 @@ impl Interner {
                 Some(known) if *known == key && (key.2 <= 16 || self.text(code) == text) => {
                     return Some(code)
                 }
-                Some(_) => slot = (slot + 1) % Coder::SLOTS,
+                Some(_) => slot = (slot + 1) % Interner::SLOTS,
             }
         }
     }
@@ -658,11 +647,11 @@ impl Interner {
         let bytes = text.as_bytes();
         let len = bytes.len();
         let key = Self::key(bytes);
-        let mut slot = Coder::slot(key);
+        let mut slot = Interner::slot(key);
         loop {
             match self.slots[slot] {
                 u8::MAX => {
-                    if self.keys.len() >= Coder::LIMIT {
+                    if self.keys.len() >= Interner::LIMIT {
                         return None;
                     }
                     let code = i32::try_from(self.keys.len()).ok()?;
@@ -678,7 +667,7 @@ impl Interner {
                     if self.keys[usize::from(at)] == key && (len <= 16 || self.text(code) == text) {
                         return Some(code);
                     }
-                    slot = (slot + 1) % Coder::SLOTS;
+                    slot = (slot + 1) % Interner::SLOTS;
                 }
             }
         }
@@ -782,7 +771,7 @@ impl FieldBuilder {
                     .filter(|&end| i32::try_from(end).is_ok());
                 if let Some((end, code)) = end
                     .zip(words.found(text))
-                    .filter(|_| codes.len() != Coder::SAMPLE)
+                    .filter(|_| codes.len() != Interner::SAMPLE)
                 {
                     codes.push(code);
                     *bytes = end;
@@ -822,7 +811,7 @@ impl FieldBuilder {
             else {
                 return false;
             };
-            let sampled = codes.len() != Coder::SAMPLE || words.keys.len() <= Coder::SAMPLED;
+            let sampled = codes.len() != Interner::SAMPLE || words.keys.len() <= Interner::SAMPLED;
             if let Some(code) = sampled.then(|| words.code(text)).flatten() {
                 codes.push(code);
                 *bytes = end;
@@ -953,9 +942,17 @@ impl FieldBuilder {
         self.len += 1;
     }
 
-    fn run<'v>(&mut self, mut values: impl Iterator<Item = &'v Variable>, capacity: usize) {
+    fn run<'v>(
+        &mut self,
+        mut values: impl Iterator<Item = &'v Variable>,
+        capacity: usize,
+        nulls: bool,
+    ) {
         while let Some(value) = self.quick(&mut values) {
-            self.push(value, capacity);
+            match (nulls, value) {
+                (true, Variable::Null) => self.missing(),
+                _ => self.push(value, capacity),
+            }
         }
     }
 
@@ -1008,7 +1005,7 @@ impl FieldBuilder {
                     .filter(|&end| i32::try_from(end).is_ok());
                 match end
                     .zip(words.found(text))
-                    .filter(|_| codes.len() != Coder::SAMPLE)
+                    .filter(|_| codes.len() != Interner::SAMPLE)
                 {
                     Some((end, code)) => {
                         codes.push(code);
@@ -1062,6 +1059,7 @@ impl FieldBuilder {
 
 struct ListBuilder {
     nulls: bool,
+    escape: bool,
     primitive: bool,
     rows: usize,
     offsets: Vec<i32>,
@@ -1071,16 +1069,19 @@ struct ListBuilder {
     fields: Vec<FieldBuilder>,
     shapes: Vec<(Rc<Shape>, Vec<usize>)>,
     hosted: Vec<usize>,
+    voids: Option<Vec<usize>>,
 }
 
 impl ListBuilder {
     const CHUNK: usize = 64;
 
-    fn new(rows: usize, capacity: usize) -> Self {
+    fn new(rows: usize, capacity: usize, nulls: bool, voids: bool) -> Self {
         let mut offsets = Vec::with_capacity(rows + 1);
         offsets.push(0);
         Self {
-            nulls: false,
+            voids: voids.then(Vec::new),
+            escape: voids,
+            nulls,
             primitive: false,
             rows,
             offsets,
@@ -1094,25 +1095,26 @@ impl ListBuilder {
     }
 
     fn field(&mut self, hint: usize, key: &str) -> Option<usize> {
-        if self
-            .fields
-            .get(hint)
-            .is_some_and(|field| field.name.as_ref() == key)
-        {
+        let raw = |field: &FieldBuilder| *field.name == *key && !field.name.starts_with('\\');
+        if self.fields.get(hint).is_some_and(raw) {
             return Some(hint);
         }
-        if let Some(at) = self
-            .fields
-            .iter()
-            .position(|field| field.name.as_ref() == key)
-        {
+        if let Some(at) = self.fields.iter().position(raw) {
             return Some(at);
         }
-        if key.is_empty() || key.contains('.') {
-            return None;
-        }
+        let name = match DotPath::plain(key) {
+            true => Arc::from(key),
+            false if self.escape => {
+                let name = DotPath::escape(key);
+                if let Some(at) = self.fields.iter().position(|f| *f.name == *name) {
+                    return Some(at);
+                }
+                Arc::from(name.as_ref())
+            }
+            false => return None,
+        };
         self.fields
-            .push(FieldBuilder::new(Arc::from(key), self.children, true));
+            .push(FieldBuilder::new(name, self.children, true));
         Some(self.fields.len() - 1)
     }
 
@@ -1146,11 +1148,17 @@ impl ListBuilder {
             self.children += 1;
             return Some(());
         }
-        let Variable::Object(map) = item else {
-            return None;
-        };
         let child = self.children;
-        let map = map.borrow();
+        let map = match (item, &mut self.voids) {
+            (Variable::Object(map), _) => map.borrow(),
+            (Variable::Null, Some(voids)) => {
+                voids.push(child);
+                self.fields.iter_mut().for_each(FieldBuilder::missing);
+                self.children += 1;
+                return Some(());
+            }
+            _ => return None,
+        };
         let touched = match map.slots() {
             Some((_, values)) => {
                 let layout = self.layout(map.shape()?)?;
@@ -1195,6 +1203,9 @@ impl ListBuilder {
             self.fields
                 .iter_mut()
                 .for_each(|field| field.truncate(start));
+            if let Some(voids) = &mut self.voids {
+                voids.retain(|&child| child < start);
+            }
             self.children = start;
             self.host(row);
         }
@@ -1215,6 +1226,7 @@ impl ListBuilder {
             match column.values {
                 Values::Any(values) => match values.get(row) {
                     Some(Variable::Array(items)) => self.row(row, &items.borrow()),
+                    Some(Variable::Null) => Bits::set(&mut self.validity, row, false),
                     _ => self.host(row),
                 },
                 Values::List {
@@ -1222,6 +1234,15 @@ impl ListBuilder {
                     ..
                 } => match column.range(row).and_then(|(a, b)| items.get(a..b)) {
                     Some(slice) => self.row(row, slice),
+                    None => self.host(row),
+                },
+                Values::List { child, .. } => match column.range(row) {
+                    Some((a, b)) => {
+                        let child = child.column();
+                        let items: Vec<Variable> =
+                            (a..b).map(|item| child.variable(item)).collect();
+                        self.row(row, &items)
+                    }
                     None => self.host(row),
                 },
                 _ => return None,
@@ -1236,6 +1257,7 @@ impl ListBuilder {
         for row in 0..self.rows {
             match values.get(row) {
                 _ if !column.valid(row) => Bits::set(&mut self.validity, row, false),
+                Some(Variable::Null) => Bits::set(&mut self.validity, row, false),
                 Some(Variable::Array(items)) => {
                     let list = items.borrow();
                     self.children += list.len();
@@ -1289,7 +1311,7 @@ impl ListBuilder {
     }
 
     fn spread(&mut self, items: &[(usize, Ref<'_, [Variable]>)]) {
-        let (capacity, start) = (self.capacity, self.children - items.len());
+        let (capacity, start, nulls) = (self.capacity, self.children - items.len(), self.nulls);
         let shapes = &self.shapes;
         for (index, field) in self.fields.iter_mut().enumerate() {
             let slot = |layout: usize| {
@@ -1308,9 +1330,11 @@ impl ListBuilder {
                 Some(at) => field.run(
                     items.iter().filter_map(|(_, values)| values.get(at)),
                     capacity,
+                    nulls,
                 ),
                 None => items.iter().for_each(|(layout, values)| {
                     match slot(*layout).and_then(|at| values.get(at)) {
+                        Some(Variable::Null) if nulls => field.missing(),
                         Some(value) => field.push(value, capacity),
                         None => field.missing(),
                     }
@@ -1324,6 +1348,13 @@ impl ListBuilder {
             true => None,
             false => Some(Rc::from(self.validity)),
         };
+        let items = self.voids.filter(|voids| !voids.is_empty()).map(|voids| {
+            let mut bits = Bits::ones(self.children);
+            voids
+                .iter()
+                .for_each(|&child| Bits::set(&mut bits, child, false));
+            Rc::from(bits)
+        });
         Shred {
             frame: Frame {
                 offsets: self.offsets.into(),
@@ -1332,15 +1363,100 @@ impl ListBuilder {
             },
             fields: self.fields.into_iter().map(FieldBuilder::array).collect(),
             hosted: self.hosted.into(),
+            items,
         }
     }
 }
 
 impl Shred {
+    pub(crate) fn scalars(values: &[Variable]) -> Option<Array> {
+        let mut field = FieldBuilder::new(Arc::from(""), 0, false);
+        for value in values {
+            match value {
+                Variable::Null => field.missing(),
+                Variable::Number(_) | Variable::String(_) | Variable::Bool(_) => {
+                    field.push(value, values.len());
+                    if matches!(field.cells, Cells::Any(_)) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if matches!(field.cells, Cells::Empty) {
+            return None;
+        }
+        Some(field.array().1)
+    }
+
+    pub fn plain(column: &Column) -> Option<Shred> {
+        let (Values::Any([Variable::Array(items)]), true) = (column.values, column.valid(0)) else {
+            return None;
+        };
+        let items = items.borrow();
+        let len = items.len();
+        let mut names: Vec<Arc<str>> = Vec::new();
+        let mut cells: Vec<(Vec<Variable>, Vec<u64>)> = Vec::new();
+        for (at, item) in items.iter().enumerate() {
+            let Variable::Object(map) = item else {
+                return None;
+            };
+            let map = map.borrow();
+            let (shape, values) = map.slots()?;
+            for (key, value) in shape.keys().iter().zip(values) {
+                let key: &str = key;
+                if !DotPath::plain(key) {
+                    return None;
+                }
+                let field = match names.iter().position(|name| name.as_ref() == key) {
+                    Some(field) => field,
+                    None => {
+                        names.push(Arc::from(key));
+                        cells.push((vec![Variable::Null; len], vec![0u64; len.div_ceil(64)]));
+                        names.len() - 1
+                    }
+                };
+                cells[field].0[at] = value.clone();
+                Bits::set(&mut cells[field].1, at, true);
+            }
+        }
+        let fields = names
+            .into_iter()
+            .zip(cells)
+            .map(|(name, (values, present))| {
+                let valid = (!Bits::full(&present, 0, len)).then_some(present);
+                (name, Array::parts(Store::Any(values), valid, len))
+            })
+            .collect();
+        Some(Shred {
+            frame: Frame {
+                offsets: Rc::from([0, i32::try_from(len).ok()?]),
+                validity: None,
+                children: len,
+            },
+            fields,
+            hosted: Rc::from([]),
+            items: None,
+        })
+    }
+
     pub fn of(column: &Column, rows: usize) -> Option<Shred> {
+        Self::shred(column, rows, false, false)
+    }
+
+    pub fn entity(column: &Column, rows: usize) -> Option<Shred> {
+        Self::shred(column, rows, false, true)
+    }
+
+    pub fn sparse(column: &Column, rows: usize) -> Option<Shred> {
+        Self::shred(column, rows, true, true)
+    }
+
+    fn shred(column: &Column, rows: usize, nulls: bool, voids: bool) -> Option<Shred> {
         let capacity = match column.values {
             Values::Any(values) => {
-                if let Some(shred) = ListBuilder::new(rows, 0).uniform(column, values) {
+                if let Some(shred) = ListBuilder::new(rows, 0, nulls, voids).uniform(column, values)
+                {
                     return shred;
                 }
                 values
@@ -1355,669 +1471,7 @@ impl Shred {
             Values::List { child, .. } => child.len(),
             _ => return None,
         };
-        ListBuilder::new(rows, capacity).each(column)
-    }
-}
-
-impl<'a> Listing<'a> {
-    pub fn of(column: Column<'a>, owners: usize) -> Option<Listing<'a>> {
-        let validity = Bits::validity(column.validity, owners).map(Rc::from);
-        match column.values {
-            Values::List { offsets, child } => {
-                let offsets: Rc<[i32]> = offsets.get(..=owners)?.into();
-                match child {
-                    Dictionary::Any(_) => Self::shredded(&column, owners),
-                    Dictionary::Column(item) => match item.values {
-                        Values::Struct { fields, len } => {
-                            if Bits::partial(item.validity, len).is_some() {
-                                return None;
-                            }
-                            let fields = fields
-                                .iter()
-                                .map(|(name, field)| {
-                                    (Arc::from(*name), Normalizer::lean(*field, len))
-                                })
-                                .collect();
-                            Some(Listing {
-                                frame: Frame {
-                                    offsets,
-                                    validity,
-                                    children: len,
-                                },
-                                hosted: None,
-                                fields,
-                                dated: Vec::new(),
-                            })
-                        }
-                        Values::Any(_) | Values::List { .. } | Values::Dict { .. } => None,
-                        _ => {
-                            let len = item.len();
-                            Some(Listing {
-                                frame: Frame {
-                                    offsets,
-                                    validity,
-                                    children: len,
-                                },
-                                hosted: None,
-                                fields: vec![(Arc::from(""), Normalizer::lean(*item, len))],
-                                dated: Vec::new(),
-                            })
-                        }
-                    },
-                    scalar => {
-                        let len = scalar.len();
-                        Some(Listing {
-                            frame: Frame {
-                                offsets,
-                                validity,
-                                children: len,
-                            },
-                            hosted: None,
-                            fields: vec![(Arc::from(""), Normalizer::lean(scalar.column(), len))],
-                            dated: Vec::new(),
-                        })
-                    }
-                }
-            }
-            Values::Any(_) => Self::shredded(&column, owners),
-            _ => None,
-        }
-    }
-
-    pub fn leaf(leaf: &Leaf<'a>, owners: usize) -> Option<Listing<'a>> {
-        match leaf {
-            Leaf::Input(input) => Listing::of(input.column.resolved(), owners),
-            Leaf::Dated(dated) => match Self::undated(dated, owners) {
-                Some(listing) => Some(listing),
-                None => Self::leaf(dated.dense(), owners),
-            },
-            other => match other
-                .records()
-                .and_then(|records| Self::recorded(&records, owners))
-            {
-                Some(listing) => Some(listing),
-                None => Self::copied(&other.column(), owners),
-            },
-        }
-    }
-
-    pub fn spread(&self, outer: &Frame, rows: usize) -> Option<Listing<'a>> {
-        const LIMIT: usize = 1 << 24;
-        let children = outer.children;
-        let mut offsets: Vec<i32> = Vec::with_capacity(children + 1);
-        offsets.push(0);
-        let mut valid = Bits::ones(children);
-        let mut nulls = false;
-        let mut hosted = self
-            .hosted
-            .as_ref()
-            .map(|_| vec![0u64; children.div_ceil(64)]);
-        let mut picks: Vec<usize> = Vec::new();
-        let mut next = 0usize;
-        for row in 0..rows {
-            let Some((start, end)) = outer.range(row) else {
-                continue;
-            };
-            if start != next {
-                return None;
-            }
-            let items = self.frame.range(row);
-            let odd = self
-                .hosted
-                .as_ref()
-                .is_some_and(|bits| Bits::get(bits, row));
-            for child in start..end {
-                match items {
-                    Some((from, to)) => picks.extend(from..to),
-                    None => {
-                        Bits::set(&mut valid, child, false);
-                        nulls = true;
-                    }
-                }
-                if let (true, Some(bits)) = (odd, hosted.as_mut()) {
-                    Bits::set(bits, child, true);
-                }
-                offsets.push(i32::try_from(picks.len()).ok()?);
-            }
-            if picks.len() > LIMIT {
-                return None;
-            }
-            next = end;
-        }
-        if next != children {
-            return None;
-        }
-        let total = picks.len();
-        let picks: Rc<[usize]> = picks.into();
-        let picked = |leaf: &Leaf<'a>| match leaf {
-            Leaf::Dated(dated) if !dated.settled() => {
-                Dated::leaf(dated.raw().pick(&picks), total, dated.dating().clone())
-            }
-            other => other.pick(&picks),
-        };
-        Some(Listing {
-            frame: Frame {
-                offsets: offsets.into(),
-                validity: nulls.then(|| valid.into()),
-                children: total,
-            },
-            hosted: hosted.map(Rc::from),
-            fields: self
-                .fields
-                .iter()
-                .map(|(name, leaf)| (name.clone(), picked(leaf)))
-                .collect(),
-            dated: self
-                .dated
-                .iter()
-                .map(|(name, leaf)| (name.clone(), leaf.pick(&picks)))
-                .collect(),
-        })
-    }
-
-    fn undated(dated: &Dated<'a>, owners: usize) -> Option<Listing<'a>> {
-        if dated.settled() || !dated.dating().listed() {
-            return None;
-        }
-        let mut listing = Self::leaf(dated.raw(), owners)?;
-        let children = listing.frame.children;
-        for (name, leaf) in listing.fields.iter_mut() {
-            let Some(dating) = name
-                .split('.')
-                .try_fold(dated.dating().clone(), |dating, segment| {
-                    dating.field(segment)
-                })
-            else {
-                continue;
-            };
-            let wrapped = Dated::leaf(leaf.clone(), children, dating);
-            if let Some(raw) = wrapped.declared() {
-                listing.dated.push((name.clone(), raw));
-            }
-            *leaf = wrapped;
-        }
-        Some(listing)
-    }
-
-    fn recorded(records: &Records<'a>, owners: usize) -> Option<Listing<'a>> {
-        if !records.plain() {
-            return None;
-        }
-        let count = records.count();
-        let mut fields = Vec::with_capacity(records.fields().len());
-        for (key, leaf, present) in records.fields() {
-            Normalizer::class(&leaf.column().values)?;
-            let leaf = match Bits::full(present, 0, count) {
-                true => leaf.clone(),
-                false => Leaf::masked(leaf.clone(), present),
-            };
-            fields.push((Arc::from(key.as_str()), leaf));
-        }
-        let validity = records.validity();
-        Some(Listing {
-            frame: Frame {
-                offsets: records.offsets().get(..=owners)?.into(),
-                validity: (!Bits::full(validity, 0, owners))
-                    .then(|| Rc::from(Bits::window(validity, 0, owners))),
-                children: count,
-            },
-            hosted: None,
-            fields,
-            dated: Vec::new(),
-        })
-    }
-
-    fn coded(
-        column: &Column<'_>,
-        keys: &[i32],
-        values: &[Variable],
-        owners: usize,
-    ) -> Option<Listing<'a>> {
-        let distinct = Self::shredded(&Column::new(Values::Any(values)), values.len())?;
-        let mut offsets: Vec<i32> = Vec::with_capacity(owners + 1);
-        offsets.push(0);
-        let mut valid = Bits::ones(owners);
-        let mut nulls = false;
-        let mut hosted: Option<Vec<u64>> = None;
-        let mut picks: Vec<usize> = Vec::new();
-        for row in 0..owners {
-            let code = keys.get(row).and_then(|key| usize::try_from(*key).ok());
-            match code.filter(|_| column.valid(row)) {
-                Some(code) => {
-                    if distinct
-                        .hosted
-                        .as_ref()
-                        .is_some_and(|bits| Bits::get(bits, code))
-                    {
-                        Bits::set(
-                            hosted.get_or_insert_with(|| vec![0u64; owners.div_ceil(64)]),
-                            row,
-                            true,
-                        );
-                    }
-                    match distinct.frame.range(code) {
-                        Some((a, b)) => picks.extend(a..b),
-                        None => {
-                            Bits::set(&mut valid, row, false);
-                            nulls = true;
-                        }
-                    }
-                }
-                None => {
-                    Bits::set(&mut valid, row, false);
-                    nulls = true;
-                }
-            }
-            offsets.push(i32::try_from(picks.len()).ok()?);
-        }
-        let total = picks.len();
-        let picks: Rc<[usize]> = picks.into();
-        Some(Listing {
-            frame: Frame {
-                offsets: offsets.into(),
-                validity: nulls.then(|| valid.into()),
-                children: total,
-            },
-            hosted: hosted.map(Rc::from),
-            fields: distinct
-                .fields
-                .iter()
-                .map(|(name, leaf)| (name.clone(), leaf.pick(&picks)))
-                .collect(),
-            dated: distinct
-                .dated
-                .iter()
-                .map(|(name, leaf)| (name.clone(), leaf.pick(&picks)))
-                .collect(),
-        })
-    }
-
-    fn copied(column: &Column<'_>, owners: usize) -> Option<Listing<'a>> {
-        let validity = Bits::validity(column.validity, owners).map(Rc::from);
-        let Values::List { offsets, child } = column.values else {
-            return match column.values {
-                Values::Dict {
-                    keys,
-                    values: Dictionary::Any(values),
-                } if values.len() * 2 <= owners && keys.len() >= owners => {
-                    Self::coded(column, keys, values, owners)
-                }
-                Values::Any(_)
-                | Values::Dict {
-                    values: Dictionary::Any(_),
-                    ..
-                } => Self::shredded(column, owners),
-                _ => None,
-            };
-        };
-        let store = match child {
-            Dictionary::Any(_) => return Self::shredded(column, owners),
-            Dictionary::Scaled { mant, scale } => Store::Scaled {
-                mant: mant.to_vec(),
-                scale: scale.to_vec(),
-            },
-            Dictionary::Text { offsets, data } => Store::Text {
-                offsets: offsets.to_vec(),
-                data: data.to_string(),
-            },
-            Dictionary::Bool { bits } => Store::Bool(bits.to_vec()),
-            Dictionary::Column(_) => return None,
-        };
-        let len = child.len();
-        Some(Listing {
-            frame: Frame {
-                offsets: offsets.get(..=owners)?.into(),
-                validity,
-                children: len,
-            },
-            hosted: None,
-            fields: vec![(Arc::from(""), Leaf::typed(Array::parts(store, None, len)))],
-            dated: Vec::new(),
-        })
-    }
-
-    pub fn nested(&self, name: &str) -> Option<Listing<'a>> {
-        let (_, leaf) = self
-            .fields
-            .iter()
-            .rev()
-            .find(|(key, _)| key.as_ref() == name)?;
-        Listing::leaf(leaf, self.frame.children)
-    }
-
-    pub fn columns<'s>(&'s self, names: &[ColumnDef]) -> Option<Vec<Column<'s>>> {
-        names
-            .iter()
-            .map(|def| {
-                self.dated
-                    .iter()
-                    .chain(self.fields.iter().rev())
-                    .find(|(name, _)| name.as_ref() == def.path)
-                    .map(|(_, leaf)| leaf.column())
-            })
-            .collect()
-    }
-
-    fn sources(leaf: &Leaf<'a>, children: usize) -> Option<Leaf<'a>> {
-        let column = leaf.column();
-        let Values::Any(values) = column.values else {
-            return None;
-        };
-        let values = values.get(..children)?;
-        let live =
-            |at: usize, value: &Variable| column.valid(at) && !matches!(value, Variable::Null);
-        let mut texts = values
-            .iter()
-            .enumerate()
-            .filter(|(at, value)| live(*at, value))
-            .map(|(_, value)| zen_expression::DateValue::source(value));
-        texts.next()??;
-        if texts.any(|text| text.is_none()) {
-            return None;
-        }
-        let mut builder = ColumnBuilder::with_capacity(children);
-        for (at, value) in values.iter().enumerate() {
-            match live(at, value) {
-                true => builder.push_text(zen_expression::DateValue::source(value)?),
-                false => builder.push_null(),
-            }
-        }
-        Some(Leaf::typed(builder.finish()))
-    }
-
-    pub fn dates(&self) -> Vec<Arc<str>> {
-        self.dated.iter().map(|(name, _)| name.clone()).collect()
-    }
-
-    pub fn classes(&self) -> Vec<(Arc<str>, Class)> {
-        self.fields
-            .iter()
-            .filter_map(|(name, leaf)| Some((name.clone(), Normalizer::of(leaf)?)))
-            .collect()
-    }
-
-    fn items<R>(
-        column: &Column<'_>,
-        row: usize,
-        visit: impl FnOnce(Option<&[Variable]>) -> R,
-    ) -> Option<R> {
-        if !column.valid(row) {
-            return Some(visit(None));
-        }
-        let value = match column.values {
-            Values::Any(values) => values.get(row)?,
-            Values::List {
-                child: Dictionary::Any(items),
-                ..
-            } => {
-                let (a, b) = column.range(row)?;
-                return Some(visit(Some(items.get(a..b)?)));
-            }
-            Values::Dict {
-                keys,
-                values: Dictionary::Any(values),
-            } => match usize::try_from(*keys.get(row)?) {
-                Err(_) => return Some(visit(None)),
-                Ok(key) => values.get(key)?,
-            },
-            _ => return None,
-        };
-        match value {
-            Variable::Null => Some(visit(None)),
-            Variable::Array(items) => Some(visit(Some(&items.borrow()))),
-            _ => None,
-        }
-    }
-
-    fn sort(value: &Variable) -> Option<usize> {
-        match value {
-            Variable::Null => None,
-            Variable::Number(n) if Scaled::parts(n).is_some() => Some(0),
-            Variable::String(_) => Some(1),
-            Variable::Bool(_) => Some(2),
-            _ => Some(3),
-        }
-    }
-
-    fn odd(items: &[Variable], objects: bool, sorts: &[(Arc<str>, usize)]) -> bool {
-        let wanted = |key: &str| {
-            sorts
-                .iter()
-                .find(|(k, _)| k.as_ref() == key)
-                .map(|(_, sort)| *sort)
-        };
-        items.iter().any(|item| match (objects, item) {
-            (false, item) => Self::sort(item).is_some_and(|sort| Some(sort) != wanted("")),
-            (true, Variable::Object(map)) => map.borrow().iter().any(|(key, value)| {
-                Self::sort(value).is_some_and(|sort| Some(sort) != wanted(key))
-            }),
-            (true, _) => false,
-        })
-    }
-
-    fn shredded(column: &Column<'_>, owners: usize) -> Option<Listing<'a>> {
-        let mut capacity = 0;
-        let mut arrays = 0;
-        let mut objects = false;
-        let mut counts: Vec<(Arc<str>, [usize; 4])> = Vec::new();
-        let mut count = |key: &str, value: &Variable| {
-            let Some(sort) = Self::sort(value) else {
-                return;
-            };
-            match counts.iter_mut().find(|(k, _)| k.as_ref() == key) {
-                Some((_, c)) => c[sort] += 1,
-                None => {
-                    let mut c = [0usize; 4];
-                    c[sort] = 1;
-                    counts.push((Arc::from(key), c));
-                }
-            }
-        };
-        for row in 0..owners {
-            Self::items(column, row, |items| {
-                if let Some(items) = items {
-                    arrays += 1;
-                    capacity += items.len();
-                    objects |= items.iter().any(|item| matches!(item, Variable::Object(_)));
-                }
-            });
-        }
-        if arrays == 0 {
-            return None;
-        }
-        for row in 0..owners {
-            Self::items(column, row, |items| {
-                for item in items.into_iter().flatten() {
-                    match (objects, item) {
-                        (true, Variable::Object(map)) => map
-                            .borrow()
-                            .iter()
-                            .for_each(|(key, value)| count(key, value)),
-                        (true, _) => {}
-                        (false, item) => count("", item),
-                    }
-                }
-            });
-        }
-        let sorts: Vec<(Arc<str>, usize)> = counts
-            .into_iter()
-            .map(|(key, c)| {
-                (
-                    key,
-                    (0..4)
-                        .max_by_key(|&sort| (c[sort], std::cmp::Reverse(sort)))
-                        .unwrap_or(3),
-                )
-            })
-            .collect();
-        let mut builder = ListBuilder::new(owners, capacity);
-        builder.nulls = true;
-        builder.primitive = !objects;
-        if builder.primitive {
-            builder
-                .fields
-                .push(FieldBuilder::new(Arc::from(""), 0, true));
-        }
-        for row in 0..owners {
-            let placed = Self::items(column, row, |items| match items {
-                Some(items) if Self::odd(items, objects, &sorts) => false,
-                Some(items) => {
-                    builder.row(row, items);
-                    true
-                }
-                None => {
-                    Bits::set(&mut builder.validity, row, false);
-                    true
-                }
-            });
-            if placed != Some(true) {
-                builder.host(row);
-            }
-            builder.close()?;
-        }
-        let hosted = (!builder.hosted.is_empty()).then(|| {
-            let mut bits = vec![0u64; owners.div_ceil(64)];
-            builder
-                .hosted
-                .iter()
-                .for_each(|&row| Bits::set(&mut bits, row, true));
-            Rc::from(bits)
-        });
-        let shred = builder.finish();
-        let children = shred.frame.children;
-        let fields: Vec<(Arc<str>, Leaf<'a>)> = shred
-            .fields
-            .into_iter()
-            .map(|(name, array)| (name, Leaf::typed(array)))
-            .collect();
-        let dated = fields
-            .iter()
-            .filter(|(name, _)| !name.is_empty())
-            .filter_map(|(name, leaf)| Some((name.clone(), Self::sources(leaf, children)?)))
-            .collect();
-        Some(Listing {
-            frame: shred.frame,
-            hosted,
-            fields,
-            dated,
-        })
-    }
-}
-
-impl Normalizer {
-    pub(crate) fn of(leaf: &Leaf) -> Option<Class> {
-        match leaf {
-            Leaf::Dated(dated) if !dated.settled() => {
-                let class = Self::class(&dated.raw().column().values)?;
-                match dated.changed() {
-                    true => None,
-                    false => Some(class),
-                }
-            }
-            other => Self::class(&other.column().values),
-        }
-    }
-
-    fn scalars<'l>(leaf: &'l Leaf) -> Option<(Column<'l>, &'l [Variable])> {
-        if !matches!(leaf, Leaf::Any(_) | Leaf::Typed(_) | Leaf::Input(_)) {
-            return None;
-        }
-        let column = leaf.column();
-        match column.values {
-            Values::Any(values) => Some((column, values)),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn castable(leaf: &Leaf) -> Option<Class> {
-        let (_, values) = Self::scalars(leaf)?;
-        let first = values
-            .iter()
-            .find(|value| !matches!(value, Variable::Null))?;
-        let fits = |value: &Variable| match (first, value) {
-            (_, Variable::Null) => true,
-            (Variable::Bool(_), Variable::Bool(_)) | (Variable::String(_), Variable::String(_)) => {
-                true
-            }
-            (Variable::Number(_), Variable::Number(n)) => Scaled::parts(n).is_some(),
-            _ => false,
-        };
-        let class = match first {
-            Variable::Bool(_) => Class::Bool,
-            Variable::Number(_) => Class::Num,
-            Variable::String(_) => Class::Text,
-            _ => return None,
-        };
-        values.iter().all(fits).then_some(class)
-    }
-
-    pub(crate) fn cast<'a>(leaf: &Leaf<'a>) -> Option<Leaf<'a>> {
-        let class = Self::castable(leaf)?;
-        let (column, values) = Self::scalars(leaf)?;
-        let rows = values.len();
-        let mut valid = vec![0u64; rows.div_ceil(64)];
-        for (at, value) in values.iter().enumerate() {
-            if !matches!(value, Variable::Null) && column.valid(at) {
-                Bits::set(&mut valid, at, true);
-            }
-        }
-        let store = match class {
-            Class::Bool => {
-                let mut bits = vec![0u64; rows.div_ceil(64)];
-                for (at, value) in values.iter().enumerate() {
-                    if let Variable::Bool(on) = value {
-                        Bits::set(&mut bits, at, *on);
-                    }
-                }
-                Store::Bool(bits)
-            }
-            Class::Num => {
-                let (mut mant, mut scale) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
-                for value in values {
-                    let (m, e) = match value {
-                        Variable::Number(n) => Scaled::parts(n)?,
-                        _ => (0, 0),
-                    };
-                    mant.push(m);
-                    scale.push(e);
-                }
-                Store::Scaled { mant, scale }
-            }
-            _ => {
-                let mut offsets = Vec::with_capacity(rows + 1);
-                let mut data = String::new();
-                offsets.push(0);
-                for value in values {
-                    if let Variable::String(text) = value {
-                        data.push_str(text);
-                    }
-                    offsets.push(i32::try_from(data.len()).ok()?);
-                }
-                Store::Text { offsets, data }
-            }
-        };
-        Some(Leaf::typed(Array::parts(store, Some(valid), rows)))
-    }
-
-    pub(crate) fn class(values: &Values) -> Option<Class> {
-        match values {
-            Values::Scaled { .. } | Values::I64(_) | Values::Dec(_) => Some(Class::Num),
-            Values::Bool { .. } => Some(Class::Bool),
-            Values::Text { .. } | Values::Utf8 { .. } => Some(Class::Text),
-            Values::Dict { values, .. } => match values {
-                Dictionary::Scaled { .. } => Some(Class::Num),
-                Dictionary::Bool { .. } => Some(Class::Bool),
-                Dictionary::Text { .. } => Some(Class::Text),
-                Dictionary::Column(column) => match column.values {
-                    Values::Scaled { .. } => Some(Class::Num),
-                    Values::Bool { .. } => Some(Class::Bool),
-                    Values::Text { .. } | Values::Utf8 { .. } => Some(Class::Text),
-                    _ => None,
-                },
-                Dictionary::Any(_) => None,
-            },
-            _ => None,
-        }
+        ListBuilder::new(rows, capacity, nulls, voids).each(column)
     }
 }
 
@@ -2025,6 +1479,84 @@ impl Normalizer {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use zen_expression::lane::ShortKey;
+
+    struct Coder<'d> {
+        data: &'d [u8],
+        slots: [u8; Interner::SLOTS],
+        entries: Vec<((u64, u64, usize), usize)>,
+    }
+
+    impl<'d> Coder<'d> {
+        fn new(data: &'d [u8]) -> Self {
+            Self {
+                data,
+                slots: [u8::MAX; Interner::SLOTS],
+                entries: Vec::new(),
+            }
+        }
+
+        #[inline]
+        fn code(&mut self, lo: usize, hi: usize) -> Option<i32> {
+            let len = hi.checked_sub(lo)?;
+            let key = (
+                ShortKey::at(self.data, lo, len),
+                ShortKey::at(self.data, lo + 8, len.saturating_sub(8)),
+                len,
+            );
+            let mut slot = Interner::slot(key);
+            loop {
+                match self.slots[slot] {
+                    u8::MAX => {
+                        if self.entries.len() >= Interner::LIMIT || hi > self.data.len() {
+                            return None;
+                        }
+                        self.slots[slot] = self.entries.len() as u8;
+                        self.entries.push((key, lo));
+                        return i32::try_from(self.entries.len() - 1).ok();
+                    }
+                    at => {
+                        let (k, a) = self.entries[at as usize];
+                        if k == key
+                            && (len <= 16 || self.data.get(a..a + len) == self.data.get(lo..hi))
+                        {
+                            return Some(i32::from(at));
+                        }
+                        slot = (slot + 1) % Interner::SLOTS;
+                    }
+                }
+            }
+        }
+
+        fn scan(&mut self, offsets: &[i32]) -> Option<Vec<i32>> {
+            let mut codes = Vec::with_capacity(offsets.len().saturating_sub(1));
+            for (at, w) in offsets.windows(2).enumerate() {
+                if at == Interner::SAMPLE && self.entries.len() > Interner::SAMPLED {
+                    return None;
+                }
+                codes.push(self.code(usize::try_from(w[0]).ok()?, usize::try_from(w[1]).ok()?)?);
+            }
+            Some(codes)
+        }
+
+        fn codes(mut self, offsets: &[i32]) -> Option<(Vec<i32>, Dict)> {
+            let codes = self.scan(offsets)?;
+            let mut dict_offsets = Vec::with_capacity(self.entries.len() + 1);
+            let mut text = String::new();
+            dict_offsets.push(0);
+            for &((_, _, len), lo) in &self.entries {
+                text.push_str(std::str::from_utf8(self.data.get(lo..lo + len)?).ok()?);
+                dict_offsets.push(i32::try_from(text.len()).ok()?);
+            }
+            Some((
+                codes,
+                Dict::Text {
+                    offsets: dict_offsets,
+                    data: text,
+                },
+            ))
+        }
+    }
 
     struct Random(u64);
 
@@ -2184,15 +1716,163 @@ mod tests {
                     _ => 0,
                 })
                 .sum();
-            let generic = ListBuilder::new(count, capacity).each(&column);
+            let generic = ListBuilder::new(count, capacity, false, false).each(&column);
             coded += recoded(&generic);
             let expected = render(generic);
-            if let Some(shred) = ListBuilder::new(count, capacity).uniform(&column, &rows) {
+            if let Some(shred) =
+                ListBuilder::new(count, capacity, false, false).uniform(&column, &rows)
+            {
                 uniform += 1;
                 assert_eq!(render(shred), expected, "round {round}");
             }
             assert_eq!(render(Shred::of(&column, count)), expected, "round {round}");
+            let sparse = render(ListBuilder::new(count, capacity, true, true).each(&column));
+            if let Some(shred) =
+                ListBuilder::new(count, capacity, true, true).uniform(&column, &rows)
+            {
+                assert_eq!(render(shred), sparse, "round {round}");
+            }
+            assert_eq!(
+                render(Shred::sparse(&column, count)),
+                sparse,
+                "round {round}"
+            );
         }
         assert!(uniform > 1000 && coded > 1000, "{uniform} {coded}");
+    }
+
+    fn values(shred: Option<Shred>) -> String {
+        let Some(shred) = shred else {
+            return "none".to_string();
+        };
+        let fields: Vec<String> = shred
+            .fields
+            .into_iter()
+            .map(|(name, array)| {
+                let len = array.len();
+                let valid: Vec<bool> = (0..len).map(|at| array.valid(at)).collect();
+                let leaf = Leaf::typed(array);
+                let cells: Vec<String> = (0..len)
+                    .map(|at| match valid[at] {
+                        true => format!("{:?}", leaf.get(at)),
+                        false => "-".to_string(),
+                    })
+                    .collect();
+                format!("{name}={cells:?}")
+            })
+            .collect();
+        format!(
+            "{:?} {:?} {} {:?} {fields:?}",
+            shred.frame.offsets, shred.frame.validity, shred.frame.children, shred.hosted
+        )
+    }
+
+    #[test]
+    fn plain_lists_hold_the_shredded_values() {
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        let mut plain = 0;
+        for round in 0..3000u64 {
+            let rows = random.rows(round % 3);
+            for row in rows.iter().take(4) {
+                let one = std::slice::from_ref(row);
+                let column = Column::new(Values::Any(one));
+                if let Some(shred) = Shred::plain(&column) {
+                    plain += 1;
+                    assert_eq!(
+                        values(Some(shred)),
+                        values(Shred::of(&column, 1)),
+                        "round {round}"
+                    );
+                }
+            }
+        }
+        assert!(plain > 3000, "{plain}");
+    }
+
+    fn paths(shelved: &Shelved) -> Vec<&str> {
+        shelved
+            .fields
+            .iter()
+            .map(|(path, _)| path.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn batch_rows_keep_a_clashing_path_whole() {
+        let rows: Vec<Variable> = [
+            json!({"a": {"b": "x"}, "z": 1}),
+            json!({"a": {"b": {"c": 1}}}),
+            json!({"a": {"d": 2}}),
+        ]
+        .into_iter()
+        .map(Variable::from)
+        .collect();
+        let shelved = Shredder::rows(&rows);
+        assert_eq!(paths(&shelved), ["a.b", "z", "a.d"]);
+        let whole = &shelved.fields[0].1;
+        assert_eq!(whole.get(0).to_value(), json!("x"));
+        assert_eq!(whole.get(1).to_value(), json!({"c": 1}));
+        assert_eq!(whole.get(2), Variable::Null);
+    }
+
+    #[test]
+    fn layered_rows_put_shells_before_the_paths_under_them() {
+        let rows: Vec<Variable> = [
+            json!({"a": {"b": {"c": 1}}}),
+            json!({"a": {}}),
+            json!({"a": {"b": "x"}, "z": 1}),
+            json!({"a": null}),
+        ]
+        .into_iter()
+        .map(Variable::from)
+        .collect();
+        let shelved = Shredder::layered(&rows);
+        assert_eq!(paths(&shelved), ["a", "a.b", "a.b.c", "z"]);
+        let column = |at: usize| shelved.fields[at].1.column();
+        let shell = column(0);
+        assert_eq!(
+            (0..4).map(|row| shell.valid(row)).collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
+        assert_eq!(shell.variable(1).to_value(), json!({}));
+        assert_eq!(shelved.fields[1].1.get(2).to_value(), json!("x"));
+        assert!(!column(1).valid(0));
+        assert_eq!(shelved.fields[2].1.get(0).to_value(), json!(1));
+    }
+
+    #[test]
+    fn single_rows_drop_absent_paths_that_clash() {
+        let first = Variable::from(json!({"a": {"b": {"c": 1}}, "z": 1}));
+        let (_, seen) = Shredder::single(&first, &[]);
+        assert_eq!(
+            seen.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+            ["a.b.c", "z"]
+        );
+        let odd = Variable::from(json!({"a": {"b": "x"}}));
+        let (shelved, fresh) = Shredder::single(&odd, &seen);
+        assert_eq!(paths(&shelved), ["z", "a.b"]);
+        assert!(fresh.is_empty());
+        let (shelved, fresh) = Shredder::single(&first, &seen);
+        assert_eq!(paths(&shelved), ["a.b.c", "z"]);
+        assert!(fresh.is_empty());
+        let dotted = Variable::from(json!({"a.b": 1}));
+        let (shelved, fresh) = Shredder::single(&dotted, &seen);
+        assert_eq!(paths(&shelved), [""]);
+        assert!(fresh.is_empty());
+        let (_, fresh) = Shredder::single(&Variable::from(json!(5)), &[]);
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn batch_rows_keep_the_root_whole_when_one_row_needs_it() {
+        let rows: Vec<Variable> = [json!({"a.b": 1}), json!({"x": 1}), json!(5)]
+            .into_iter()
+            .map(Variable::from)
+            .collect();
+        let shelved = Shredder::rows(&rows);
+        assert_eq!(paths(&shelved), [""]);
+        let root = &shelved.fields[0].1;
+        assert_eq!(root.get(1).to_value(), json!({"x": 1}));
+        assert_eq!(root.get(2).to_value(), json!(5));
     }
 }

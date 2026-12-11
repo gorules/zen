@@ -230,6 +230,15 @@ impl Ops {
         }
     }
 
+    pub(crate) fn compare_fault(a: &Variable, b: &Variable) -> crate::lane::exec::Fault {
+        match (a, b) {
+            (Null | Bool(_), _) | (_, Null | Bool(_)) => {
+                crate::lane::exec::Fault::Vm(Self::unsupported("Compare"))
+            }
+            _ => crate::lane::exec::Fault::Unsupported("Compare"),
+        }
+    }
+
     pub(crate) fn compare(
         a: &Variable,
         b: &Variable,

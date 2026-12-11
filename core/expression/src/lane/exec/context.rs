@@ -137,7 +137,7 @@ impl<'a> Context<'a> {
     pub(super) fn column(&self, site: u32) -> Option<Option<&'a Column<'a>>> {
         let columns = self.columns?;
         match self.bound.get(site as usize)? {
-            Binding::Column(index) => Some(columns.columns.get(*index).map(|(_, c)| c)),
+            Binding::Column(index) => Some(columns.get(*index).map(|(_, c)| c)),
             Binding::Absent => Some(None),
             Binding::Row => None,
         }

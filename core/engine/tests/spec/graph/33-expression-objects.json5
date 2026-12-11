@@ -291,8 +291,8 @@
     ["both", "$.o.a + $.o.b"],
   ]}]},
   cases: [
-    [{a: 1, b: 2}, {o: {a: 1, b: 2}, both: 3}],
-    [{a: 0.5, b: 0.5}, {o: {a: 0.5, b: 0.5}, both: 1}],
+    {input: {a: 1, b: 2}, output: {o: {a: 1, b: 2}, both: 3}, engines: {modes: ["traced"], intended: true, why: "the walker's trace keeps the field's object and later dotted writes show through it; compiled traces show each field's value as computed"}},
+    {input: {a: 0.5, b: 0.5}, output: {o: {a: 0.5, b: 0.5}, both: 1}, engines: {modes: ["traced"], intended: true, why: "the walker's trace keeps the field's object and later dotted writes show through it; compiled traces show each field's value as computed"}},
   ],
 }
 

@@ -1,0 +1,77 @@
+{
+  "graph": {
+    "raw": {
+      "edges": [
+        {
+          "id": "e0",
+          "sourceHandle": null,
+          "sourceId": "input",
+          "targetId": "calc"
+        },
+        {
+          "id": "e1",
+          "sourceHandle": null,
+          "sourceId": "calc",
+          "targetId": "output"
+        }
+      ],
+      "nodes": [
+        {
+          "content": {},
+          "id": "input",
+          "name": "input",
+          "type": "inputNode"
+        },
+        {
+          "content": {
+            "expressions": [
+              {
+                "id": "x0",
+                "key": "a",
+                "value": "item"
+              },
+              {
+                "id": "x1",
+                "key": "b",
+                "value": "item"
+              },
+              {
+                "id": "x2",
+                "key": "a.side",
+                "value": "'left'"
+              },
+              {
+                "id": "x3",
+                "key": "b.side",
+                "value": "'right'"
+              },
+              {
+                "id": "x4",
+                "key": "b.n",
+                "value": "item.n + 1"
+              }
+            ],
+            "passThrough": false
+          },
+          "id": "calc",
+          "name": "calc",
+          "type": "expressionNode"
+        },
+        {
+          "content": {},
+          "id": "output",
+          "name": "output",
+          "type": "outputNode"
+        }
+      ]
+    }
+  },
+  "name": "alias: two copies of one path diverge when each is extended (shrunk)",
+  "rows": [
+    {
+      "item": {
+        "n": 1
+      }
+    }
+  ]
+}

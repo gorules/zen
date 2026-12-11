@@ -47,18 +47,28 @@ pub(super) struct Chosen {
 }
 
 pub(super) struct Fallback {
-    rows: Vec<bool>,
+    rows: smallvec::SmallVec<[bool; 16]>,
+    reasons: Vec<(usize, &'static str)>,
     fell: usize,
 }
 
 impl Fallback {
-    pub fn new(rows: Vec<bool>) -> Self {
-        Self { rows, fell: 0 }
+    pub fn new(rows: smallvec::SmallVec<[bool; 16]>) -> Self {
+        Self {
+            rows,
+            reasons: Vec::new(),
+            fell: 0,
+        }
     }
 
-    pub fn fall(&mut self, row: usize) {
+    pub fn reasons(&self) -> &[(usize, &'static str)] {
+        &self.reasons
+    }
+
+    pub fn fall(&mut self, row: usize, why: &'static str) {
         if !self.rows[row] {
             self.rows[row] = true;
+            self.reasons.push((row, why));
             self.fell += 1;
         }
     }
@@ -69,9 +79,5 @@ impl Fallback {
 
     pub fn fell(&self) -> usize {
         self.fell
-    }
-
-    pub fn rows(self) -> Vec<bool> {
-        self.rows
     }
 }

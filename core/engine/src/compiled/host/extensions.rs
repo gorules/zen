@@ -1,5 +1,4 @@
 use crate::compiled::host::custom::{DynamicCustomNode, NoopCustomNode};
-use crate::compiled::host::decision_table::index::TableIndex;
 use crate::compiled::host::function::http_handler::DynamicHttpHandler;
 use crate::compiled::host::function::v2::function::{Function, FunctionConfig};
 use crate::compiled::host::function::v2::module::console::ConsoleListener;
@@ -15,7 +14,6 @@ use std::sync::Arc;
 pub(crate) struct Settings {
     pub(crate) max_depth: u8,
     pub(crate) function_timeout_millis: u64,
-    pub(crate) nodes_in_context: bool,
 }
 
 impl Settings {
@@ -35,12 +33,9 @@ impl Default for Settings {
             function_timeout_millis: crate::ZEN_CONFIG
                 .function_timeout_millis
                 .load(Ordering::Relaxed),
-            nodes_in_context: crate::ZEN_CONFIG.nodes_in_context.load(Ordering::Relaxed),
         }
     }
 }
-
-pub(crate) type Runtime = Arc<tokio::sync::OnceCell<Function>>;
 
 #[derive(Debug, Clone)]
 pub struct NodeHandlerExtensions {
@@ -50,7 +45,6 @@ pub struct NodeHandlerExtensions {
     pub(crate) custom_node: DynamicCustomNode,
     pub(crate) http_handler: DynamicHttpHandler,
     pub(crate) stripped_functions: Option<Arc<ahash::HashMap<Arc<str>, Arc<str>>>>,
-    pub(crate) dt_indexes: Option<Arc<ahash::HashMap<Arc<str>, TableIndex>>>,
     pub(crate) prepared: Arc<crate::compiled::prepared::Prepared>,
     pub(crate) context: zen_expression::context::EvaluationContext,
     pub(crate) settings: Settings,
@@ -66,7 +60,6 @@ impl Default for NodeHandlerExtensions {
             loader: Arc::new(NoopLoader::default()),
             custom_node: Arc::new(NoopCustomNode::default()),
             stripped_functions: None,
-            dt_indexes: None,
             http_handler: None,
             prepared: Default::default(),
             context: Default::default(),
@@ -109,29 +102,12 @@ impl NodeHandlerExtensions {
         }
     }
 
-    pub(crate) fn isolated(&self) -> Self {
-        Self {
-            function_runtime: Default::default(),
-            ..self.clone()
-        }
-    }
-
     pub(crate) fn row(&self, row: usize) -> Self {
         Self {
             function_runtime: Default::default(),
             context: self.context.at(row),
             ..self.clone()
         }
-    }
-
-    pub(crate) fn rerun_row(&self, row: usize) -> Self {
-        self.context.restart(&[row]);
-        self.row(row)
-    }
-
-    pub(crate) fn rerun_rows(&self, rows: &[usize]) -> Self {
-        self.context.restart(rows);
-        self.scoped(self.context.rows(rows))
     }
 
     pub fn validator_cache(&self) -> &ValidatorCache {

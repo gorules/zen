@@ -1,7 +1,8 @@
-use super::{Column, Table};
+use super::{Column, Evaluated, Table};
 use crate::compiled::bound::Bound;
-use crate::compiled::leaf::{Array, Bits};
-use zen_expression::lane::{LaneRunner, Pieces};
+use crate::compiled::leaf::Bits;
+use crate::compiled::trace::record::FieldColumn;
+use zen_expression::lane::Pieces;
 
 pub(crate) struct Dispatch {
     pieces: Vec<Pieces>,
@@ -30,24 +31,13 @@ impl Dispatch {
         }
         let mut candidates: Vec<Vec<u64>> = Vec::new();
         let lut = (size <= Self::LUT).then(|| {
-            (0..size)
-                .map(|index| {
-                    let mut bits = Table::opened(rules, words, 1);
-                    for (p, stride) in pieces.iter().zip(&strides) {
-                        let piece = (index / stride) % p.len().max(1);
-                        if let Some(b) = p.bits.get(piece) {
-                            Bits::and(&mut bits, b);
-                        }
-                    }
-                    match candidates.iter().position(|c| *c == bits) {
-                        Some(at) => at as u32,
-                        None => {
-                            candidates.push(bits);
-                            (candidates.len() - 1) as u32
-                        }
-                    }
-                })
-                .collect()
+            Self::table(
+                &pieces,
+                &strides,
+                size,
+                Table::opened(rules, words, 1),
+                &mut candidates,
+            )
         });
         let firsts: Vec<i32> = candidates
             .iter()
@@ -71,32 +61,92 @@ impl Dispatch {
             chosen,
         })
     }
+
+    fn table(
+        pieces: &[Pieces],
+        strides: &[usize],
+        size: usize,
+        open: Vec<u64>,
+        candidates: &mut Vec<Vec<u64>>,
+    ) -> Vec<u32> {
+        let mut builder = Builder {
+            pieces,
+            strides,
+            memo: vec![ahash::HashMap::default(); pieces.len() + 1],
+            candidates,
+            lut: Vec::with_capacity(size),
+        };
+        builder.fill(pieces.len(), open);
+        builder.lut
+    }
+}
+
+struct Builder<'a> {
+    pieces: &'a [Pieces],
+    strides: &'a [usize],
+    memo: Vec<ahash::HashMap<Vec<u64>, usize>>,
+    candidates: &'a mut Vec<Vec<u64>>,
+    lut: Vec<u32>,
+}
+
+impl Builder<'_> {
+    fn fill(&mut self, free: usize, bits: Vec<u64>) {
+        if free == 0 {
+            let at = match self.memo[0].get(&bits) {
+                Some(&at) => at,
+                None => {
+                    let at = self.candidates.len();
+                    self.memo[0].insert(bits.clone(), at);
+                    self.candidates.push(bits);
+                    at
+                }
+            };
+            self.lut.push(at as u32);
+            return;
+        }
+        if let Some(&start) = self.memo[free].get(&bits) {
+            self.lut
+                .extend_from_within(start..start + self.strides[free]);
+            return;
+        }
+        let start = self.lut.len();
+        let piece = &self.pieces[free - 1];
+        if piece.bits.is_empty() {
+            self.fill(free - 1, bits.clone());
+        }
+        for b in &piece.bits {
+            let mut child = bits.clone();
+            Bits::and(&mut child, b);
+            self.fill(free - 1, child);
+        }
+        self.memo[free].insert(bits, start);
+    }
 }
 
 impl Table {
     pub(super) fn keyed(
         &self,
         dispatch: &Dispatch,
-        runner: &mut LaneRunner,
         bound: &Bound,
+        evaluated: &[Option<Evaluated>],
+        tapped: &mut Option<Vec<FieldColumn>>,
     ) -> Option<Vec<u32>> {
         dispatch.lut.as_ref()?;
         let rows = bound.rows();
         let mut keys = vec![0u32; rows];
         let mut pieces = vec![0u32; rows];
-        let mut failed = vec![false; rows];
-        for ((column, p), stride) in self
+        for (index, ((column, p), stride)) in self
             .columns
             .iter()
             .zip(&dispatch.pieces)
             .zip(&dispatch.strides)
+            .enumerate()
         {
-            let Column::Field { field, cells, .. } = column else {
+            let (Column::Field { cells, .. }, Some(value)) = (column, &evaluated[index]) else {
                 continue;
             };
-            failed.iter_mut().for_each(|f| *f = false);
-            let (direct, typed) = Self::field_column(runner, bound, field, &mut failed);
-            let view = direct.or_else(|| typed.as_ref().map(Array::column));
+            let (view, failed) = (value.column(), &value.failed);
+            self.tap(tapped, index, view, failed);
             match view {
                 Some(view) => cells.classify(p, &view, rows, &mut pieces, &bound.context),
                 None => pieces.iter_mut().for_each(|x| *x = p.failed),
@@ -108,7 +158,7 @@ impl Table {
                     .zip(&pieces)
                     .for_each(|(key, piece)| *key += *piece as u32 * stride),
                 true => {
-                    for ((key, piece), failed) in keys.iter_mut().zip(&pieces).zip(&failed) {
+                    for ((key, piece), failed) in keys.iter_mut().zip(&pieces).zip(failed) {
                         *key += match failed {
                             true => p.failed as u32,
                             false => *piece as u32,
@@ -123,14 +173,15 @@ impl Table {
     pub(super) fn dispatched(
         &self,
         dispatch: &Dispatch,
-        runner: &mut LaneRunner,
         bound: &Bound,
+        evaluated: &[Option<Evaluated>],
     ) -> Vec<u64> {
-        if let (Some(keys), Some(lut), 1) = (
-            self.keyed(dispatch, runner, bound),
-            &dispatch.lut,
-            self.words,
-        ) {
+        let mut tapped = Self::tapping(bound);
+        if let (Some(lut), 1) = (&dispatch.lut, self.words) {
+            let keys = self
+                .keyed(dispatch, bound, evaluated, &mut tapped)
+                .unwrap_or_default();
+            Self::tapped(bound, tapped);
             return keys
                 .iter()
                 .map(|key| {
@@ -144,29 +195,28 @@ impl Table {
         let (rows, words) = (bound.rows(), self.words);
         let mut keys = vec![0u32; rows];
         let mut pieces = vec![0u32; rows];
-        let mut failed = vec![false; rows];
         let tail = Self::tail(self.rules);
         let mut all: Vec<u64> = match dispatch.lut {
             Some(_) => Vec::new(),
             None => self.open(rows),
         };
-        for ((column, p), stride) in self
+        for (index, ((column, p), stride)) in self
             .columns
             .iter()
             .zip(&dispatch.pieces)
             .zip(&dispatch.strides)
+            .enumerate()
         {
-            let Column::Field { field, cells, .. } = column else {
+            let (Column::Field { cells, .. }, Some(value)) = (column, &evaluated[index]) else {
                 continue;
             };
-            failed.iter_mut().for_each(|f| *f = false);
-            let (direct, typed) = Self::field_column(runner, bound, field, &mut failed);
-            let view = direct.or_else(|| typed.as_ref().map(Array::column));
+            let (view, failed) = (value.column(), &value.failed);
+            self.tap(&mut tapped, index, view, failed);
             match view {
                 Some(view) => cells.classify(p, &view, rows, &mut pieces, &bound.context),
                 None => pieces.iter_mut().for_each(|x| *x = p.failed),
             }
-            for (piece, failed) in pieces.iter_mut().zip(&failed) {
+            for (piece, failed) in pieces.iter_mut().zip(failed) {
                 if *failed {
                     *piece = p.failed;
                 }
@@ -201,6 +251,7 @@ impl Table {
                 }
             }
         }
+        Self::tapped(bound, tapped);
         all
     }
 }

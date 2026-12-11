@@ -406,6 +406,7 @@ impl<'a> From<ValidationError<'a>> for ValidationErrorJson {
 pub struct NodeContextConfig {
     pub trace: bool,
     pub validation_salt: u64,
+    pub shared: bool,
 }
 
 impl Default for NodeContextConfig {
@@ -413,6 +414,7 @@ impl Default for NodeContextConfig {
         Self {
             trace: false,
             validation_salt: 0,
+            shared: false,
         }
     }
 }

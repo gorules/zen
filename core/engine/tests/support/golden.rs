@@ -155,6 +155,13 @@ impl Outcome {
         }
     }
 
+    pub fn result(&self) -> Result<&Value, &str> {
+        match self {
+            Outcome::Ok(value) => Ok(value),
+            Outcome::Err { debug, .. } => Err(debug),
+        }
+    }
+
     pub fn show(&self) -> String {
         match self {
             Outcome::Ok(value) => value.to_string(),

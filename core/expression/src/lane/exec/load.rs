@@ -5,6 +5,7 @@ use crate::compiler::FetchFastTarget;
 use crate::functions::{FunctionKind, InternalFunction};
 use crate::lane::builtins::{Arg, Builtins, ListView, Out, RowContext, Text, TextKernel};
 use crate::lane::columns::{Column, Dictionary, Values};
+use crate::lane::date::Date;
 use crate::lane::effect::Effect;
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -12,7 +13,6 @@ use crate::lane::output::Item;
 use crate::lane::program::{Kind, Load, LoadCall, Reg};
 use crate::lane::scaled::Scaled;
 use crate::lane::Bits;
-use crate::lane::ShortKey;
 use crate::variable::Variable;
 use crate::vm::VMError;
 use rust_decimal::Decimal;
@@ -21,6 +21,83 @@ use zen_types::variable::ShapeHint;
 
 impl Executor {
     const MEMO: usize = 256;
+
+    #[inline(never)]
+    fn list_reduce<M: LaneSet>(
+        c: &LoadCall,
+        list: &Column,
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context,
+    ) -> M {
+        let mut done = f.none();
+        let Some(child) = list.items() else {
+            return done;
+        };
+        let len = matches!(c.kind, FunctionKind::Internal(InternalFunction::Len));
+        let function = Self::reducer(&c.kind);
+        if !len && function.is_none() {
+            return done;
+        }
+        let child = &child;
+        for lane in Lanes::of(active) {
+            let row = ctx.base + f.rows[lane] as usize;
+            let (a, b) = match list.range(row) {
+                Some(range) => range,
+                None if c.guarded && !list.valid(row) => (0, 0),
+                None => continue,
+            };
+            let int = match (len, function, child.values) {
+                (true, ..) => i64::try_from(b - a).ok().map(|n| (n, 0)),
+                (false, Some(InternalFunction::Sum), _) if a == b => Some((0, 0)),
+                (false, Some(function), Values::I64(v)) if child.validity.is_none() => v
+                    .get(a..b)
+                    .and_then(|items| Self::reduce_ints(function, items))
+                    .map(|n| (n, 0)),
+                (false, Some(function), Values::Scaled { mant, scale })
+                    if child.validity.is_none() =>
+                {
+                    mant.get(a..b)
+                        .zip(scale.get(a..b))
+                        .and_then(|(mant, scale)| Self::reduce_scaled(function, mant, scale))
+                }
+                _ => None,
+            };
+            match (int, function, f.kind(c.dst)) {
+                (Some((v, s)), Some(InternalFunction::Avg), _) => {
+                    let r = Scaled::decimal(v, s).checked_div(Decimal::from(b - a));
+                    if let Some(n) = r {
+                        f.write_num(c.dst, lane, n);
+                        done.set(lane);
+                        continue;
+                    }
+                }
+                (Some((v, s)), _, Kind::Num) => {
+                    let at = f.at(c.dst, lane);
+                    f.mant[at] = v;
+                    f.scales[at] = s;
+                    f.wide[c.dst as usize].unset(lane);
+                    f.boxed[c.dst as usize].unset(lane);
+                    done.set(lane);
+                    continue;
+                }
+                (Some((v, s)), _, _) => {
+                    f.write_num(c.dst, lane, Scaled::decimal(v, s));
+                    done.set(lane);
+                    continue;
+                }
+                _ => {}
+            }
+            let out = function.and_then(|function| {
+                Self::reduce(function, (a..b).map(|i| Self::child_number(child, i)))
+            });
+            if let (false, Some(n)) = (len, out) {
+                f.write_num(c.dst, lane, n);
+                done.set(lane);
+            }
+        }
+        done
+    }
 
     #[inline(never)]
     pub(super) fn load_call<M: LaneSet>(
@@ -44,9 +121,16 @@ impl Executor {
         let mut hint = 0usize;
         let context = ctx.context;
         let drawn = std::cell::Cell::new(ctx.first);
+        let empty = match c.guarded {
+            true => Variable::empty_array(),
+            false => Variable::Null,
+        };
         let mut call = |first: Arg| -> Result<Out, Fault> {
             let mut args: smallvec::SmallVec<[Arg; 4]> = smallvec::SmallVec::new();
-            args.push(first);
+            args.push(match first {
+                Arg::Null if c.guarded => Arg::Var(&empty),
+                first => first,
+            });
             args.extend(consts.iter().map(Arg::of));
             Builtins::call_hinted(
                 builtin,
@@ -65,13 +149,15 @@ impl Executor {
                     Some(TextKernel::Test(_) | TextKernel::Size)
                 );
             let rows = ctx.columns.map_or(0, |c| c.rows);
-            let wide = matches!(col.values, Values::Dict { values, .. } if values.len() > Self::MEMO || values.len() * 4 > rows * 3);
-            if cheap
-                || wide
-                || !matches!(
-                    col.values,
-                    Values::Dict { .. } | Values::Any(_) | Values::List { .. }
-                )
+            let wide = col.items().is_none()
+                && matches!(col.values, Values::Dict { values, .. } if values.len() > Self::MEMO || values.len() * 4 > rows * 3);
+            if !c.guarded
+                && (cheap
+                    || wide
+                    || !matches!(
+                        col.values,
+                        Values::Dict { .. } | Values::Any(_) | Values::List { .. }
+                    ))
             {
                 Self::column_load(&c.site, &c.scratch, active, f, ctx);
                 Self::step(&c.call, active, f, &mut [], ctx);
@@ -82,93 +168,29 @@ impl Executor {
         if let (
             true,
             Some(Some(
-                list @ Column {
-                    values: Values::List { offsets, child },
+                col @ Column {
+                    values: Values::Any(_),
                     ..
                 },
             )),
         ) = (c.args.is_empty(), column)
         {
-            let len = matches!(c.kind, FunctionKind::Internal(InternalFunction::Len));
-            let function = Self::reducer(&c.kind);
-            let child = &child.column();
-            if len || function.is_some() {
-                for lane in Lanes::of(active) {
-                    let row = ctx.base + f.rows[lane] as usize;
-                    let (Some(a), Some(b), true) =
-                        (offsets.get(row), offsets.get(row + 1), list.valid(row))
-                    else {
-                        continue;
-                    };
-                    let a = usize::try_from(*a).unwrap_or(0);
-                    let b = usize::try_from(*b).unwrap_or(0).max(a);
-                    let int = match (len, function, child.values) {
-                        (true, ..) => i64::try_from(b - a).ok().map(|n| (n, 0)),
-                        (false, Some(InternalFunction::Sum), _) if a == b => Some((0, 0)),
-                        (false, Some(function), Values::I64(v)) if child.validity.is_none() => v
-                            .get(a..b)
-                            .and_then(|items| Self::reduce_ints(function, items))
-                            .map(|n| (n, 0)),
-                        (false, Some(function), Values::Scaled { mant, scale })
-                            if child.validity.is_none() =>
-                        {
-                            mant.get(a..b)
-                                .zip(scale.get(a..b))
-                                .and_then(|(mant, scale)| {
-                                    Self::reduce_scaled(function, mant, scale)
-                                })
-                        }
-                        _ => None,
-                    };
-                    match (int, function, f.kind(c.dst)) {
-                        (Some((v, s)), Some(InternalFunction::Avg), _) => {
-                            let r = Scaled::decimal(v, s)
-                                .checked_div(Decimal::from(b - a))
-                                .map(Out::Num);
-                            if let Some(out) = r {
-                                f.write(c.dst, lane, Ok(out));
-                                done.set(lane);
-                                continue;
-                            }
-                        }
-                        (Some((v, s)), _, Kind::Num) => {
-                            let at = f.at(c.dst, lane);
-                            f.mant[at] = v;
-                            f.scales[at] = s;
-                            f.wide[c.dst as usize].unset(lane);
-                            f.boxed[c.dst as usize].unset(lane);
-                            done.set(lane);
-                            continue;
-                        }
-                        (Some((v, s)), _, _) => {
-                            f.write(c.dst, lane, Ok(Out::Num(Scaled::decimal(v, s))));
-                            done.set(lane);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    let out = function.and_then(|function| {
-                        Self::reduce(function, (a..b).map(|i| Self::child_number(child, i)))
-                    });
-                    if let (false, Some(out)) = (len, out) {
-                        f.write(c.dst, lane, Ok(out));
-                        done.set(lane);
-                    }
-                }
-            }
+            done = Self::array_calls(c, col, active, f, ctx);
+        }
+        if let (true, Some(Some(list))) = (c.args.is_empty(), column) {
+            done |= Self::list_reduce(c, list, active, f, ctx);
         }
         if let (
             FunctionKind::Internal(InternalFunction::Contains),
             [Variable::String(needle)],
-            Some(Some(
-                list @ Column {
-                    values: Values::List { offsets, child },
-                    ..
-                },
-            )),
-        ) = (&c.kind, consts.as_slice(), column)
-        {
-            let child = child.column();
+            Some(Some(list)),
+            Some(child),
+        ) = (
+            &c.kind,
+            consts.as_slice(),
+            column,
+            column.flatten().and_then(Column::items),
+        ) {
             if matches!(
                 child.values,
                 Values::Text { .. }
@@ -179,17 +201,11 @@ impl Executor {
                 let needle = needle.as_bytes();
                 for lane in Lanes::of(active & !done) {
                     let row = ctx.base + f.rows[lane] as usize;
-                    let (Some(a), Some(b), true) =
-                        (offsets.get(row), offsets.get(row + 1), list.valid(row))
-                    else {
+                    let Some((a, b)) = list.range(row) else {
                         continue;
                     };
-                    let (a, b) = (
-                        usize::try_from(*a).unwrap_or(0),
-                        usize::try_from(*b).unwrap_or(0),
-                    );
                     let hit = (a..b).any(|i| child.valid(i) && child.bytes(i) == Some(needle));
-                    f.write(c.dst, lane, Ok(Out::Bool(hit)));
+                    f.write_bool(c.dst, lane, hit);
                     done.set(lane);
                 }
             }
@@ -262,7 +278,7 @@ impl Executor {
                     Err(e) => Err(Fault::Vm(e)),
                 }),
             };
-            f.write_call(c.dst, lane, r);
+            f.settle(c.dst, lane, r);
             if let (Some(code), false, true) =
                 (share, f.boxed[c.dst as usize].get(lane), f.alive.get(lane))
             {
@@ -272,6 +288,50 @@ impl Executor {
                 }
             }
         }
+    }
+
+    fn array_calls<M: LaneSet>(
+        c: &LoadCall,
+        col: &Column,
+        active: M,
+        f: &mut Frame<M>,
+        ctx: &Context,
+    ) -> M {
+        let mut done = f.none();
+        let len = matches!(c.kind, FunctionKind::Internal(InternalFunction::Len));
+        let function = Self::reducer(&c.kind);
+        if !len && function.is_none() {
+            return done;
+        }
+        let empty = Variable::empty_array();
+        for lane in Lanes::of(active) {
+            let row = ctx.base + f.rows[lane] as usize;
+            let items = match col.borrowed(row) {
+                Some(Variable::Array(items)) => items,
+                None | Some(Variable::Null) if c.guarded => match &empty {
+                    Variable::Array(items) => items,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let items = items.borrow();
+            let out = match function {
+                None => Some(Decimal::from(items.len())),
+                Some(InternalFunction::Sum) if items.is_empty() => Some(Decimal::ZERO),
+                Some(function) => Self::reduce(
+                    function,
+                    items.iter().map(|item| match item {
+                        Variable::Number(n) => Scaled::parts(n),
+                        _ => None,
+                    }),
+                ),
+            };
+            if let Some(n) = out {
+                f.write_num(c.dst, lane, n);
+                done.set(lane);
+            }
+        }
+        done
     }
 
     pub(super) fn with_column_arg<T>(col: &Column, row: usize, f: impl FnOnce(Arg) -> T) -> T {
@@ -296,18 +356,17 @@ impl Executor {
                 Some(b) => f(Arg::Bool(b)),
                 None => f(Arg::Null),
             },
-            Values::List { child, .. } => {
-                let (start, end) = col.range(row).unwrap_or_default();
-                let child = child.column();
-                f(Arg::List(ListView {
-                    child: &child,
-                    start,
-                    end,
-                }))
-            }
-            _ => match col.borrowed(row) {
-                Some(value) => f(Arg::of(value)),
-                None => {
+            _ => match (col.items(), col.borrowed(row)) {
+                (Some(child), _) => {
+                    let (start, end) = col.range(row).unwrap_or_default();
+                    f(Arg::List(ListView {
+                        child: &child,
+                        start,
+                        end,
+                    }))
+                }
+                (None, Some(value)) => f(Arg::of(value)),
+                (None, None) => {
                     let value = col.variable(row);
                     f(Arg::of(&value))
                 }
@@ -369,6 +428,48 @@ impl Executor {
         }
     }
 
+    fn fill_codes<M: LaneSet>(
+        f: &mut Frame<M>,
+        (site, dst): (u32, Reg),
+        column: &Column,
+        active: M,
+        index: impl Fn(&Frame<M>, usize) -> usize,
+    ) -> bool {
+        let (Values::Dict { keys, values }, Kind::Str) = (column.values, f.kind(dst)) else {
+            return false;
+        };
+        let (base, mut slow) = (f.at(dst, 0), f.none());
+        let mut cache = std::mem::take(Frame::<M>::cached(
+            &mut f.dicts,
+            site as usize,
+            values.len(),
+        ));
+        for lane in Lanes::of(active) {
+            let row = index(f, lane);
+            let code = keys.get(row).and_then(|k| usize::try_from(*k).ok());
+            let entry = code.filter(|_| column.valid(row));
+            let Some((code, span)) = entry.and_then(|code| Some((code, cache.get_mut(code)?)))
+            else {
+                slow.set(lane);
+                continue;
+            };
+            if *span == Frame::<M>::UNSET {
+                match values.valid(code).then(|| values.text(code)).flatten() {
+                    Some(text) => *span = f.intern(text),
+                    None => {
+                        slow.set(lane);
+                        continue;
+                    }
+                }
+            }
+            f.spans[base + lane] = *span;
+        }
+        f.dicts[site as usize] = cache;
+        f.boxed[dst as usize] &= !(active & !slow);
+        Self::fill_slow(f, dst, column, slow, index);
+        true
+    }
+
     #[inline(never)]
     pub(super) fn column_load<M: LaneSet>(
         site: &u32,
@@ -378,47 +479,10 @@ impl Executor {
         ctx: &mut Context,
     ) {
         match ctx.column(*site).flatten() {
-            Some(
-                column @ Column {
-                    values: Values::Dict { keys, values },
-                    ..
-                },
-            ) if f.kind(*dst) == Kind::Str => {
-                let base = *dst as usize * f.width;
-                let mut slow = f.none();
-                let cache = Frame::<M>::cached(&mut f.dicts, *site as usize, values.len());
-                for lane in Lanes::of(active) {
-                    let row = ctx.base + f.rows[lane] as usize;
-                    let code = keys.get(row).and_then(|k| usize::try_from(*k).ok());
-                    let (Some(code), true) = (code, column.valid(row)) else {
-                        slow.set(lane);
-                        continue;
-                    };
-                    let span = match cache.get(code) {
-                        Some(span) if *span != Frame::<M>::UNSET => *span,
-                        _ => match values.valid(code).then(|| values.text(code)).flatten() {
-                            Some(text) => {
-                                let start = f.arena.len() as u32;
-                                f.arena.push_str(text);
-                                let span = (start, f.arena.len() as u32);
-                                if let Some(entry) = cache.get_mut(code) {
-                                    *entry = span;
-                                }
-                                span
-                            }
-                            None => {
-                                slow.set(lane);
-                                continue;
-                            }
-                        },
-                    };
-                    f.spans[base + lane] = span;
-                }
-                f.boxed[*dst as usize] &= !(active & !slow);
-                Self::fill_slow(f, *dst, column, slow, |f, lane| {
+            Some(column)
+                if Self::fill_codes(f, (*site, *dst), column, active, |f, lane| {
                     ctx.base + f.rows[lane] as usize
-                });
-            }
+                }) => {}
             Some(column) => Self::fill(f, *dst, column, ctx.base, active),
             None if f.kind(*dst) == Kind::Dyn && active == M::all(f.width) => {
                 let base = *dst as usize * f.width;
@@ -525,7 +589,7 @@ impl Executor {
         dst: &Reg,
         src: &Reg,
         key: &Arc<str>,
-        nested: bool,
+        (site, nested): (u32, bool),
         active: M,
         f: &mut Frame<M>,
         ctx: &mut Context,
@@ -545,9 +609,17 @@ impl Executor {
             f.views.push(*dst);
             return;
         }
-        Self::fill_with(f, *dst, &field, active, |f, lane| {
-            f.elements.get(lane).copied().unwrap_or_default() as usize
-        });
+        let at =
+            |f: &Frame<M>, lane: usize| f.elements.get(lane).copied().unwrap_or_default() as usize;
+        if !Self::fill_codes(f, (site, *dst), &field, active, at) {
+            let dense = parent.validity.is_none() && active.count() * 2 >= f.width;
+            if let (Some(origin), true) = (f.origin, dense) {
+                if Self::fill_dense(f, *dst, &field, origin) {
+                    return;
+                }
+            }
+            Self::fill_with(f, *dst, &field, active, at);
+        }
         if parent.validity.is_some() {
             for lane in Lanes::of(active) {
                 let index = f.elements.get(lane).copied().unwrap_or_default() as usize;
@@ -569,31 +641,9 @@ impl Executor {
         let window = offsets.get(base..=base + width)?;
         let at = Self::prefixes(f, offsets, data, base)?;
         let entry = &f.prefixes[at];
-        let (n, key) = (u32::try_from(k.len()).ok()?, ShortKey::of(k));
-        let long = k.len() > 8;
-        let mut word = M::none(width);
-        for (chunk, (lens, words)) in entry
-            .lens
-            .chunks(64)
-            .zip(entry.words.chunks(64))
-            .enumerate()
-        {
-            let mut bits = 0u64;
-            for (i, (len, prefix)) in lens.iter().zip(words).enumerate() {
-                bits |= (((*len == n) & (*prefix == key)) as u64) << i;
-            }
-            if long {
-                let lo = chunk * 64;
-                Bits::each(bits, 0, |i| {
-                    let lane = lo + i;
-                    if data.get(window[lane] as usize..window[lane + 1] as usize) != Some(k) {
-                        bits &= !(1u64 << i);
-                    }
-                });
-            }
-            word.set_word(chunk, bits);
-        }
-        Some(word)
+        Some(entry.hits(k, |lane| {
+            data.get(window[lane] as usize..window[lane + 1] as usize)
+        }))
     }
 
     pub(super) fn prefixes<M: LaneSet>(
@@ -618,25 +668,10 @@ impl Executor {
                 };
                 let entry = &mut f.prefixes[at];
                 entry.id = id;
-                entry.words.resize(width, 0);
-                entry.lens.resize(width, 0);
-                for ((w, len), prefix) in window
-                    .windows(2)
-                    .zip(entry.lens.iter_mut())
-                    .zip(entry.words.iter_mut())
-                {
-                    let (a, b) = (w[0] as usize, w[1] as usize);
-                    let size = b.wrapping_sub(a);
-                    let fits = a <= b && b <= data.len();
-                    *prefix = match fits {
-                        true => ShortKey::at(data, a, size),
-                        false => 0,
-                    };
-                    *len = match fits {
-                        true => u32::try_from(size).unwrap_or(u32::MAX),
-                        false => u32::MAX,
-                    };
-                }
+                entry.read(
+                    data,
+                    window.windows(2).map(|w| (w[0] as usize, w[1] as usize)),
+                );
                 at
             }
         };
@@ -677,9 +712,8 @@ impl Executor {
                 for lane in Lanes::of(active) {
                     let row = ctx.base + f.rows[lane] as usize;
                     let hit = match (column.valid(row), column.code(row)) {
-                        (false, _) => null,
                         (true, Some(code)) => Bits::get(&matched, code),
-                        (true, None) => false,
+                        _ => null,
                     };
                     word.put(lane, hit);
                 }
@@ -783,12 +817,10 @@ impl Executor {
         ctx: &mut Context,
     ) {
         let list = match ctx.column(*site) {
-            Some(Some(column)) => match column.values {
-                Values::List { child, .. } if Self::scannable(&child.column()) => {
-                    Some((column, child.column()))
-                }
-                _ => None,
-            },
+            Some(Some(column)) => column
+                .items()
+                .filter(Self::scannable)
+                .map(|child| (column, child)),
             _ => None,
         };
         for lane in Lanes::of(active) {
@@ -815,7 +847,7 @@ impl Executor {
                     haystack.and_then(|h| Ops::membership(f.take(*a, lane), &h, ctx.context))
                 }
             };
-            f.put(*dst, lane, result.map(Variable::Bool));
+            f.settle(*dst, lane, result.map(Variable::Bool));
         }
     }
 
@@ -1031,11 +1063,24 @@ impl Executor {
                 };
                 f.regs[at..at + width].clone_from_slice(src);
             }
+            (Kind::Date, Values::Date(values)) => {
+                let Some(src) = values.get(base..base + width) else {
+                    return false;
+                };
+                for (slot, date) in f.dates[at..at + width].iter_mut().zip(src) {
+                    *slot = Date(*date);
+                }
+            }
             (
                 Kind::Num,
                 Values::Dict {
                     keys,
-                    values: Dictionary::Scaled { mant, scale },
+                    values:
+                        Dictionary::Scaled {
+                            mant,
+                            scale,
+                            valid: None,
+                        },
                 },
             ) => {
                 let Some(codes) = keys.get(base..base + width) else {
@@ -1058,7 +1103,7 @@ impl Executor {
                 Kind::Bool,
                 Values::Dict {
                     keys,
-                    values: Dictionary::Bool { bits },
+                    values: Dictionary::Bool { bits, valid: None },
                 },
             ) => {
                 let Some(codes) = keys.get(base..base + width) else {
@@ -1219,7 +1264,12 @@ impl Executor {
                 Kind::Num,
                 Values::Dict {
                     keys,
-                    values: Dictionary::Scaled { mant, scale },
+                    values:
+                        Dictionary::Scaled {
+                            mant,
+                            scale,
+                            valid: None,
+                        },
                 },
             ) => {
                 for lane in Lanes::of(active) {
@@ -1246,6 +1296,15 @@ impl Executor {
                     }
                 }
             }
+            (Kind::Date, Values::Date(values)) => {
+                for lane in Lanes::of(active) {
+                    let row = index(f, lane);
+                    match (column.valid(row), values.get(row)) {
+                        (true, Some(date)) => f.dates[at + lane] = Date(*date),
+                        _ => slow.set(lane),
+                    }
+                }
+            }
             (
                 Kind::Bool,
                 Values::Bool { .. }
@@ -1264,30 +1323,25 @@ impl Executor {
                 }
                 f.bits[d] = (f.bits[d] & !active) | word;
             }
-            (Kind::List, Values::List { offsets, child }) => {
-                let child = child.column();
-                if child.validity.is_some()
-                    || !matches!(
-                        child.values,
-                        Values::Scaled { .. }
-                            | Values::Text { .. }
-                            | Values::Bool { .. }
-                            | Values::Utf8 { .. }
-                            | Values::LargeUtf8 { .. }
-                            | Values::Strs(_)
-                            | Values::I64(_)
-                            | Values::Dec(_)
-                    )
-                {
-                    slow = active;
-                } else {
+            (Kind::List, _) => {
+                let child = column.items().filter(|child| {
+                    child.validity.is_none()
+                        && matches!(
+                            child.values,
+                            Values::Scaled { .. }
+                                | Values::Text { .. }
+                                | Values::Bool { .. }
+                                | Values::Utf8 { .. }
+                                | Values::LargeUtf8 { .. }
+                                | Values::Strs(_)
+                                | Values::I64(_)
+                                | Values::Dec(_)
+                        )
+                });
+                if let Some(child) = child {
                     for lane in Lanes::of(active) {
                         let row = index(f, lane);
-                        let range = offsets
-                            .get(row)
-                            .zip(offsets.get(row + 1))
-                            .map(|(a, b)| (*a as usize, (*b as usize).max(*a as usize)));
-                        let (true, Some((a, b))) = (column.valid(row), range) else {
+                        let Some((a, b)) = column.range(row) else {
                             slow.set(lane);
                             continue;
                         };
@@ -1368,6 +1422,8 @@ impl Executor {
                         }
                         f.lists[at + lane] = (start, f.items.len() as u32);
                     }
+                } else {
+                    slow = active;
                 }
             }
             _ => slow = active,
@@ -1435,7 +1491,7 @@ impl Executor {
         for lane in Lanes::of(slow) {
             let row = index(f, lane);
             if !column.valid(row) {
-                f.set(dst, lane, Variable::Null);
+                f.null(dst, lane);
                 continue;
             }
             match kind {

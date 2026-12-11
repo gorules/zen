@@ -28,8 +28,11 @@ impl TextTest {
     #[inline(always)]
     pub(crate) fn apply(self, a: &str, b: &str) -> bool {
         match self {
-            TextTest::Contains => match (b.as_bytes(), a.len() <= 64) {
-                ([byte], true) => a.as_bytes().iter().any(|c| c == byte),
+            TextTest::Contains => match (b.as_bytes().split_first(), a.len() <= 64) {
+                (Some((first, rest)), true) => a
+                    .as_bytes()
+                    .windows(b.len())
+                    .any(|w| w[0] == *first && w[1..] == *rest),
                 _ => a.contains(b),
             },
             TextTest::Starts => a.starts_with(b),

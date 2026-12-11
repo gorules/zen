@@ -1,8 +1,7 @@
 use super::super::api::{
-    bad, ConvertArgs, ConvertOutput, Evaluation, Input, Inspection, LegacyTrace, NodeError,
-    RestoreArgs, Status, TraceError, R,
+    bad, ConvertArgs, ConvertOutput, Input, Inspection, LegacyTrace, RestoreArgs, Status,
+    TraceError, R,
 };
-use super::super::collect;
 use super::core::{self, check_doc_tags, open_envelope};
 use super::marks;
 use super::value::{self, eq, Val};
@@ -23,46 +22,6 @@ pub(crate) fn legacy(t: LegacyTrace) -> R<Val> {
         LegacyTrace::Reference(v) => convert::from_reference(v),
         LegacyTrace::ReferenceString(s) => convert::from_reference_string(s),
     }
-}
-
-pub(crate) fn verified(
-    tree: Option<Val>,
-    json: String,
-    level: &collect::Level,
-    request: &Variable,
-    engine: Option<&Val>,
-    evaluation: Option<&Evaluation>,
-) -> Result<ConvertOutput, &'static str> {
-    let tree = match tree {
-        Some(v) => v,
-        None => value::parse(&json).map_err(|_| "native document does not parse")?,
-    };
-    let mut shared = convert::Shared::default();
-    let request = shared.val(request);
-    let out = settle(
-        Ok(tree),
-        &mut || shared.val(&level.legacy()),
-        &request,
-        false,
-        engine,
-        None,
-        true,
-    );
-    let doc = match (&out.status, evaluation) {
-        (Status::Verbatim { .. }, Some(e)) => e.stamp(out.doc),
-        _ => out.doc,
-    };
-    Ok(ConvertOutput {
-        json: doc.to_json(),
-        status: out.status,
-    })
-}
-
-pub(crate) fn error_info(e: Option<NodeError>) -> Option<graph::ErrorInfo> {
-    e.map(|e| graph::ErrorInfo {
-        node: e.node.to_string(),
-        message: e.message.map(|m| m.to_string()),
-    })
 }
 
 pub(crate) struct Encoded {
@@ -291,17 +250,8 @@ pub fn restore_json(args: RestoreArgs) -> Result<String, TraceError> {
 
 #[doc(hidden)]
 pub mod testing {
-    pub use crate::compiled::trace::value::{eq, json_len, parse, Obj, Val};
-    pub use crate::compiled::trace::{
-        batch_writes, columnar_traced, counters, graph_runs, native_misses, policy_pair,
-        reevaluations, Counters,
-    };
-
-    pub fn repack(doc: &str) -> Option<String> {
-        let v = parse(doc).ok()?;
-        let plain = crate::compiled::trace::core::unpack(&v).ok()?;
-        Some(crate::compiled::trace::core::pack(&plain).to_json())
-    }
+    pub use crate::compiled::trace::value::{eq, parse, Obj, Val};
+    pub use crate::compiled::trace::{columnar_traced, graph_runs};
 
     pub fn unpacked(doc: &str) -> Option<Val> {
         let v = parse(doc).ok()?;

@@ -1,0 +1,40 @@
+{
+  "id": "known-k3",
+  "known_as": "K3",
+  "area": "columns",
+  "cluster": "graph-columns-key-order",
+  "title": "Graph columns return object keys sorted instead of in input order",
+  "severity": "medium",
+  "severity_rationale": "Order difference on columns paths, visible through Object.keys in a function node.",
+  "modes": [
+    "columns.typed",
+    "columns.lane",
+    "columns.traced"
+  ],
+  "input": {
+    "o": {
+      "z": 1,
+      "y": 2
+    }
+  },
+  "v1": {
+    "keys": [
+      "z",
+      "y"
+    ]
+  },
+  "v2": {
+    "keys": [
+      "y",
+      "z"
+    ]
+  },
+  "repro": "zen-diff check cases/known-k3.json --modes columns --format text",
+  "root_cause": "Not investigated. Likely the struct columns keep fields in sorted order, so a row rebuilt from columns loses the input key order. zen-diff shrink also sorts keys, so this case was trimmed by hand.",
+  "verdict": "known",
+  "v1_bug": false,
+  "hunt": "seed",
+  "found": "2026-12-03",
+  "reason": "Found by zen-diff on the spec chapters before the first hunt; reproduced and trimmed by hand.",
+  "case_file": "cases/known-k3.json"
+}

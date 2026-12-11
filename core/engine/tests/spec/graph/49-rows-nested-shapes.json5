@@ -600,10 +600,10 @@
     nodes: [{expression: "e", fields: [["a", "base"], ["a.b", "extra"]]}],
   },
   cases: [
-    [{base: {x: 1}, extra: 2}, {a: {x: 1, b: 2}}],
-    [{base: {}, extra: "s"}, {a: {b: "s"}}],
+    {input: {base: {x: 1}, extra: 2}, output: {a: {x: 1, b: 2}}, engines: {modes: ["traced"], intended: true, why: "the release walker writes `a.b` through its alias of the request object, so its trace shows the request after the write; compiled traces show the request as given"}},
+    {input: {base: {}, extra: "s"}, output: {a: {b: "s"}}, engines: {modes: ["traced"], intended: true, why: "the release walker writes through its alias of the request object, so its trace shows the request after the write; compiled traces show the request as given"}},
     [{extra: 3}, {a: {b: 3}}, "bug: the earlier key `a` evaluated to null, and the later `a.b` write is then lost instead of creating the object, unlike dotted writes into a missing input key (11-pass-through)"],
-    [{base: {x: 1}}, {a: {x: 1, b: null}}],
+    {input: {base: {x: 1}}, output: {a: {x: 1, b: null}}, engines: {modes: ["traced"], intended: true, why: "the release walker writes `a.b` through its alias of the request object, so its trace shows the request after the write; compiled traces show the request as given"}},
     [{base: 5, extra: 1}, {a: 5}, "question: `a.b` cannot be written into the scalar the earlier key `a` produced, so it is silently dropped; pass-through dotted writes replace a primitive instead (11-pass-through)"],
     [{}, {}, "question: both writes are null; the nested null is not materialized here, unlike other nested null writes"],
   ],

@@ -1,8 +1,6 @@
 use crate::compiled::leaf::Bits;
 use std::cell::OnceCell;
 use std::rc::Rc;
-use zen_expression::lane::Column;
-use zen_expression::typed::List;
 
 pub(crate) type Family = (Rc<[usize]>, Rc<[usize]>);
 
@@ -37,24 +35,8 @@ impl Frame {
         Some((a.min(self.children), b.min(self.children)))
     }
 
-    pub fn span(&self, rows: usize) -> Option<(usize, usize)> {
-        let offsets = self.offsets.get(..=rows)?;
-        let base = usize::try_from(*offsets.first()?).ok()?;
-        let end = usize::try_from(*offsets.last()?).ok()?;
-        let sorted = offsets.windows(2).all(|pair| pair[0] <= pair[1]);
-        (sorted && base <= end && end <= self.children).then_some((base, end))
-    }
-
     pub fn identity(&self, kids: &[usize]) -> bool {
         kids.len() == self.children && kids.iter().enumerate().all(|(i, &k)| i == k)
-    }
-
-    pub fn list<'f>(&'f self, validity: Option<&'f [u64]>, fields: Vec<Column<'f>>) -> List<'f> {
-        List::new(
-            &self.offsets,
-            validity.or(self.validity.as_deref()).map(|bits| (bits, 0)),
-            fields,
-        )
     }
 }
 
@@ -150,14 +132,6 @@ mod tests {
         let lists = frame(&[0, 4, 2, 9], None, 6);
         assert_eq!(lists.range(1), Some((4, 4)));
         assert_eq!(lists.range(2), Some((2, 6)));
-    }
-
-    #[test]
-    fn spans_need_sorted_offsets_within_children() {
-        assert_eq!(frame(&[1, 2, 4], None, 4).span(2), Some((1, 4)));
-        assert_eq!(frame(&[0, 3, 2], None, 4).span(2), None);
-        assert_eq!(frame(&[0, 2, 5], None, 4).span(2), None);
-        assert_eq!(frame(&[0, 2], None, 4).span(2), None);
     }
 
     #[test]

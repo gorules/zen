@@ -8,7 +8,10 @@ use crate::compiled::host::function::purity::Purity;
 use crate::compiled::host::function::v1::runtime::{acquire_runtime, release_runtime};
 use crate::compiled::host::function::v1::script::{Script, Session};
 use crate::compiled::host::result::NodeResult;
-use crate::compiled::host::{NodeContext, NodeContextBase, NodeContextExt, NodeError};
+use crate::compiled::host::{
+    NodeContext, NodeContextBase, NodeContextConfig, NodeContextExt, NodeError,
+    NodeHandlerExtensions,
+};
 use crate::compiled::pinning::Located;
 use serde_json::Value;
 use zen_expression::variable::ToVariable;
@@ -59,22 +62,49 @@ impl NodeHandler for FunctionV1NodeHandler {
 }
 
 impl FunctionV1NodeHandler {
-    pub(crate) fn batch(id: &Arc<str>, source: &Arc<str>, rows: usize) -> Option<Batch> {
-        if rows < 2 {
-            return None;
-        }
-        let layout = Purity::layout(source)?;
-        Some(Batch {
+    pub(crate) async fn batch(
+        id: &Arc<str>,
+        name: &Arc<str>,
+        source: &Arc<str>,
+        extensions: &NodeHandlerExtensions,
+        rows: Vec<(Variable, Option<Variable>)>,
+    ) -> Vec<Result<Variable, NodeError>> {
+        let mut batch = Purity::layout(source).map(|layout| Batch {
             id: id.clone(),
             source: source.clone(),
             layout,
             session: None,
             failed: false,
-        })
+        });
+        let mut results = Vec::with_capacity(rows.len());
+        for (at, (input, nodes)) in rows.into_iter().enumerate() {
+            let context = extensions.context.at(at);
+            let shared = batch
+                .as_mut()
+                .and_then(|batch| batch.call(&input, nodes.as_ref(), &context));
+            let result = match shared {
+                Some(result) => result,
+                None => Self
+                    .handle(NodeContext {
+                        id: id.clone(),
+                        name: name.clone(),
+                        node: source.clone(),
+                        input,
+                        nodes,
+                        trace: None,
+                        extensions: extensions.scoped(context),
+                        config: NodeContextConfig::default(),
+                    })
+                    .await
+                    .map(|response| response.output),
+            };
+            results.push(result);
+        }
+        results
     }
 }
 
-pub(crate) struct Batch {
+struct Batch {
     id: Arc<str>,
     source: Arc<str>,
     layout: Rc<str>,
@@ -83,7 +113,7 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn call(
+    fn call(
         &mut self,
         input: &Variable,
         nodes: Option<&Variable>,

@@ -133,7 +133,7 @@ impl Differential {
             }
             None if cases.iter().any(|c| exempt(c)) => {}
             matched => {
-                if got != want {
+                if !support::agree(want, got) {
                     let location = matched.map(|case| suite.location(case)).unwrap_or_else(|| {
                         format!("{}:{} [{}]", suite.file, suite.line, suite.name)
                     });
@@ -154,11 +154,7 @@ impl Differential {
         got: &Result<Variable, String>,
         out: &mut Vec<String>,
     ) {
-        let same = match (want, got) {
-            (Ok(a), Ok(b)) => Spec::same(a, b),
-            (Err(a), Err(b)) => a == b,
-            _ => false,
-        };
+        let same = support::agree_by(want, got, Spec::same);
         let mode_name = format!("{mode:?}").to_lowercase();
         if let Some(engines) = case.engines.as_ref().filter(|e| e.covers(mode)) {
             match engines.intended {
@@ -167,11 +163,17 @@ impl Differential {
                         out.push(format!("{failure} | {mode_name} (intended)"));
                     }
                 }
-                false if same => out.push(format!(
+                false if match (want, got) {
+                    (Err(want), Err(got)) => want == got,
+                    _ => same,
+                } =>
+                {
+                    out.push(format!(
                     "{} {mode_name} | input {}: matches the reference now; remove {mode_name} from the engines note",
                     suite.location(case),
                     case.input_text
-                )),
+                    ))
+                }
                 false => {}
             }
             return;
@@ -204,7 +206,6 @@ struct Engines {
     columnar: usize,
     hosted: usize,
     nested: usize,
-    typed: usize,
     laned: usize,
 }
 
@@ -218,7 +219,6 @@ impl Engines {
             columnar: 0,
             hosted: 0,
             nested: 0,
-            typed: 0,
             laned: 0,
         }
     }
@@ -333,7 +333,6 @@ impl Engines {
                 .compiled
                 .evaluate_columns(&columns, crate::support::Clock::options())
                 .await;
-            self.typed += output.paths().typed;
             self.laned += output.paths().laned;
             for row in 0..built.rows {
                 let input = columns.row(row);
@@ -488,7 +487,6 @@ impl Engines {
             return;
         };
         self.hosted += output.paths().hosted;
-        self.typed += output.paths().typed;
         self.laned += output.paths().laned;
         for row in 0..columns.rows {
             let input = columns.row(row);
@@ -588,14 +586,7 @@ fn graph_engines_match_walker() {
         engines.columnar,
         engines.failures.len()
     );
-    eprintln!(
-        "graph engines: {} typed units, {} laned units",
-        engines.typed, engines.laned
-    );
-    assert!(
-        !support::switches().typed || engines.typed > 0,
-        "no graph unit ran typed"
-    );
+    eprintln!("graph engines: {} laned units", engines.laned);
     Differential::assert(problems, engines.failures);
 }
 
@@ -652,19 +643,12 @@ fn policy_engines_match_driver() {
     }
     engines.failures.extend(engines.reference.missing());
     eprintln!("policy engines: {} cases, {} columnar rows ({} with struct lists, {} hosted per row), {} mismatches", engines.compared, engines.columnar, engines.nested, engines.hosted, engines.failures.len());
-    eprintln!(
-        "policy engines: {} typed units, {} laned units",
-        engines.typed, engines.laned
-    );
+    eprintln!("policy engines: {} laned units", engines.laned);
     if support::switches().census {
         for (key, calls, rows, ns) in zen_engine::diagnostics::census() {
             println!("CENSUS\tspec-policy\t{key}\t{calls}\t{rows}\t{ns}");
         }
     }
-    assert!(
-        !support::switches().typed || engines.typed > 0,
-        "no policy unit ran typed"
-    );
     Differential::assert(problems, engines.failures);
 }
 
@@ -729,10 +713,9 @@ impl Snapshot {
                     .await;
                 let errors = output.errors.iter().flatten().map(|e| format!("{e:?}"));
                 self.lines.push(format!(
-                    "graph\t{}\t{label}\tcall{call}\trows={}\ttyped={}\tlaned={}\terrors=[{}]\tpaths={:016x}",
+                    "graph\t{}\t{label}\tcall{call}\trows={}\tlaned={}\terrors=[{}]\tpaths={:016x}",
                     suite.id(),
                     output.rows,
-                    output.paths().typed,
                     output.paths().laned,
                     Self::kinds(errors),
                     Self::paths(output.columns.iter().map(|(path, _)| path))
@@ -771,9 +754,8 @@ impl Snapshot {
                 for call in 1..=Self::CALLS {
                     let line = match run.workspace.evaluate_columns_pinned(&Arc::from(PolicyRun::MAIN), &targets, &columns, &crate::support::Clock::options()) {
                         Ok(output) => format!(
-                            "rows={}\ttyped={}\tlaned={}\thosted={}\terrors=[{}]\tpaths={:016x}\torder={:016x}",
+                            "rows={}\tlaned={}\thosted={}\terrors=[{}]\tpaths={:016x}\torder={:016x}",
                             output.rows,
-                            output.paths().typed,
                             output.paths().laned,
                             output.paths().hosted,
                             Self::kinds(output.errors.iter().flatten().map(|e| format!("{e:?}"))),

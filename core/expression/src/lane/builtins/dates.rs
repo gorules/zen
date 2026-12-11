@@ -17,6 +17,8 @@ pub(crate) enum Shift {
     Sub(Duration),
     Start(DurationUnit),
     End(DurationUnit),
+    Set(DurationUnit, u32),
+    Zone(Tz),
 }
 
 impl Shift {
@@ -27,6 +29,8 @@ impl Shift {
             Shift::Sub(d) => date.sub(d.clone()),
             Shift::Start(unit) => date.start_of(*unit),
             Shift::End(unit) => date.end_of(*unit),
+            Shift::Set(unit, value) => date.set(*value, *unit),
+            Shift::Zone(zone) => date.tz(*zone),
         }
     }
 }
@@ -135,60 +139,6 @@ impl Dates {
 
     fn other(ctx: &RowContext, args: &[Arg]) -> Result<Date, Fail> {
         Ok(Self::counterpart(Self::var(args, 1)?, ctx.context()))
-    }
-
-    pub(crate) fn unit_of(text: &str) -> Option<DurationUnit> {
-        DurationUnit::parse(text)
-    }
-
-    pub(crate) fn zone_of(text: &str) -> Option<Tz> {
-        Tz::from_str(text).ok()
-    }
-
-    pub(crate) fn truth_of(
-        method: &MethodKind,
-        date: &Date,
-        context: &crate::context::EvaluationContext,
-    ) -> Option<Option<bool>> {
-        let MethodKind::DateMethod(method) = method;
-        if let DateMethod::IsValid = method {
-            return Some(Some(date.is_valid()));
-        }
-        let Some(dt) = date.0 else {
-            return matches!(
-                method,
-                DateMethod::IsYesterday
-                    | DateMethod::IsToday
-                    | DateMethod::IsTomorrow
-                    | DateMethod::IsLeapYear
-            )
-            .then_some(None);
-        };
-        let day = Some(DurationUnit::Day);
-        Some(Some(match method {
-            DateMethod::IsYesterday => date.is_same(&Date::yesterday(context), day),
-            DateMethod::IsToday => date.is_same(&Date::now(context), day),
-            DateMethod::IsTomorrow => date.is_same(&Date::tomorrow(context), day),
-            DateMethod::IsLeapYear => dt.date_naive().leap_year(),
-            _ => return None,
-        }))
-    }
-
-    pub(crate) fn ordered(
-        method: &MethodKind,
-        this: &Date,
-        other: &Date,
-        unit: Option<DurationUnit>,
-    ) -> Option<bool> {
-        let MethodKind::DateMethod(method) = method;
-        Some(match method {
-            DateMethod::IsSame => this.is_same(other, unit),
-            DateMethod::IsBefore => this.is_before(other, unit),
-            DateMethod::IsAfter => this.is_after(other, unit),
-            DateMethod::IsSameOrBefore => this.is_same_or_before(other, unit),
-            DateMethod::IsSameOrAfter => this.is_same_or_after(other, unit),
-            _ => return None,
-        })
     }
 
     fn date(d: Date) -> Out {
@@ -318,6 +268,23 @@ impl Dates {
         fail: Self::NEVER,
     };
 
+    pub(crate) fn ordered(
+        method: &MethodKind,
+        this: &Date,
+        other: &Date,
+        unit: Option<DurationUnit>,
+    ) -> Option<bool> {
+        let MethodKind::DateMethod(method) = method;
+        Some(match method {
+            DateMethod::IsSame => this.is_same(other, unit),
+            DateMethod::IsBefore => this.is_before(other, unit),
+            DateMethod::IsAfter => this.is_after(other, unit),
+            DateMethod::IsSameOrBefore => this.is_same_or_before(other, unit),
+            DateMethod::IsSameOrAfter => this.is_same_or_after(other, unit),
+            _ => return None,
+        })
+    }
+
     pub(crate) fn shift(method: &MethodKind, args: &[Arg]) -> Option<Shift> {
         let MethodKind::DateMethod(method) = method;
         match method {
@@ -325,6 +292,13 @@ impl Dates {
             DateMethod::Sub => Self::duration(args, 1).ok().map(Shift::Sub),
             DateMethod::StartOf if args.len() == 2 => Self::unit(args, 1).ok().map(Shift::Start),
             DateMethod::EndOf if args.len() == 2 => Self::unit(args, 1).ok().map(Shift::End),
+            DateMethod::Set if args.len() == 3 => {
+                let value = Self::number(args, 2).ok()?.to_u32()?;
+                Self::unit(args, 1).ok().map(|unit| Shift::Set(unit, value))
+            }
+            DateMethod::Tz if args.len() == 2 => Tz::from_str(&Self::str(args, 1).ok()?)
+                .ok()
+                .map(Shift::Zone),
             _ => None,
         }
     }
@@ -344,18 +318,6 @@ impl Dates {
             DateMethod::Quarter => dt.quarter() as i64,
             DateMethod::Year => dt.year() as i64,
             DateMethod::Timestamp => dt.timestamp_millis(),
-            _ => return None,
-        })
-    }
-
-    pub(crate) fn order(method: &MethodKind, this: &Date, other: &Date) -> Option<bool> {
-        let MethodKind::DateMethod(method) = method;
-        Some(match method {
-            DateMethod::IsSame => this.is_same(other, None),
-            DateMethod::IsBefore => this.is_before(other, None),
-            DateMethod::IsAfter => this.is_after(other, None),
-            DateMethod::IsSameOrBefore => this.is_same_or_before(other, None),
-            DateMethod::IsSameOrAfter => this.is_same_or_after(other, None),
             _ => return None,
         })
     }

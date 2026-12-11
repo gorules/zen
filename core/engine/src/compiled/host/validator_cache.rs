@@ -19,8 +19,8 @@ impl Validators {
     pub(crate) fn build(schema: &Value) -> anyhow::Result<Validator<VariableJson>> {
         Ok(jsonschema::options_for::<VariableJson>()
             .with_draft(jsonschema::Draft::Draft7)
-            .with_format("date", zen_expression::DateValue::is_text)
-            .with_format("date-time", zen_expression::DateValue::is_text)
+            .with_format("date", zen_expression::DateValue::valid)
+            .with_format("date-time", zen_expression::DateValue::valid)
             .build(schema)?)
     }
 }

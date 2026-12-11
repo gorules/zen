@@ -27,9 +27,20 @@ impl Clock {
         Self::cell().get().copied().flatten()
     }
 
+    fn traced() -> zen_engine::trace::TraceFormat {
+        static TRACED: std::sync::OnceLock<zen_engine::trace::TraceFormat> =
+            std::sync::OnceLock::new();
+        *TRACED.get_or_init(|| match std::env::var("BENCH_TRACE").as_deref() {
+            Err(_) | Ok("0") => zen_engine::trace::TraceFormat::Off,
+            Ok("legacy") => zen_engine::trace::TraceFormat::Legacy,
+            Ok(_) => zen_engine::trace::TraceFormat::V1,
+        })
+    }
+
     pub fn options() -> zen_engine::EvaluationOptions {
         zen_engine::EvaluationOptions {
             now: Self::now(),
+            trace: Self::traced(),
             ..Default::default()
         }
     }
@@ -37,17 +48,14 @@ impl Clock {
 
 #[allow(dead_code)]
 pub struct Switches {
-    pub typed: bool,
     pub census: bool,
 }
 
 #[allow(dead_code)]
 pub fn switches() -> Switches {
     let switches = Switches {
-        typed: std::env::var("ZEN_TYPED").map_or(true, |v| v.trim() != "0"),
         census: std::env::var("ZEN_CENSUS").is_ok(),
     };
-    zen_engine::diagnostics::set_typed(switches.typed);
     zen_engine::diagnostics::set_census(switches.census);
     switches
 }
@@ -96,4 +104,22 @@ pub fn policy_error(
         zen_engine::EvaluationError::Policy(error) => Some(error),
         _ => None,
     }
+}
+
+#[allow(dead_code)]
+pub fn agree_by<T, E>(
+    want: &Result<T, E>,
+    got: &Result<T, E>,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
+    match (want, got) {
+        (Ok(want), Ok(got)) => same(want, got),
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
+pub fn agree<T: PartialEq, E>(want: &Result<T, E>, got: &Result<T, E>) -> bool {
+    agree_by(want, got, T::eq)
 }

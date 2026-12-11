@@ -1,4 +1,3 @@
-use crate::compiled::host::decision_table::index::TableIndex;
 use crate::compiled::host::function::v2::strip::TypeStripper;
 use crate::compiled::CompiledPlan;
 use crate::decision_graph::schema_dict;
@@ -46,7 +45,6 @@ impl Content {
 
     pub(crate) fn prepare(&mut self) -> Arc<CompiledPlan> {
         self.compile_functions();
-        self.build_dt_indexes();
         match &self.compiled_plan {
             Some(plan) => plan.clone(),
             None => {
@@ -55,13 +53,6 @@ impl Content {
                 plan
             }
         }
-    }
-
-    pub(crate) fn hosted(&self) -> (Content, Arc<CompiledPlan>) {
-        let mut owned = self.clone();
-        let plan = Arc::new(CompiledPlan::hosted(&owned));
-        owned.compiled_plan = Some(plan.clone());
-        (owned, plan)
     }
 
     pub(crate) async fn loaded(graph: Arc<Content>, loader: &DynamicLoader) -> Arc<Content> {
@@ -75,25 +66,6 @@ impl Content {
         owned.prepare();
         let _ = owned.resolve_schemas(loader).await;
         Arc::new(owned)
-    }
-
-    fn build_dt_indexes(&mut self) {
-        if self.dt_indexes.is_some() {
-            return;
-        }
-
-        let indexes: HashMap<Arc<str>, TableIndex> = self
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.kind {
-                DecisionNodeKind::DecisionTableNode { content } => {
-                    TableIndex::graph(content).map(|index| (node.id.clone(), index))
-                }
-                _ => None,
-            })
-            .collect();
-
-        self.dt_indexes = Some(Arc::new(indexes));
     }
 
     pub(crate) async fn resolve_schemas(&mut self, loader: &DynamicLoader) -> Result<(), String> {

@@ -1,4 +1,4 @@
-use super::{First, Hit, Kind, Table};
+use super::{Evaluated, First, Hit, Kind, Table};
 use crate::compiled::bound::Bound;
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal, Records};
@@ -111,8 +111,9 @@ impl Table {
         first: &First,
         candidates: &[u64],
         (targets, templates): &Targets,
-    ) -> Vec<Vec<Vec<Variable>>> {
+    ) -> (Vec<Vec<Vec<Variable>>>, Vec<(usize, usize)>) {
         let rows = bound.rows();
+        let mut dropped = Vec::new();
         let words = self.words;
         let mut collected: Vec<Vec<Vec<Variable>>> =
             vec![vec![Vec::new(); rows]; self.collect_columns.len()];
@@ -167,44 +168,65 @@ impl Table {
                         outputs.collect.as_ref(),
                         bound,
                         &lanes,
-                        &mut |row, values| {
-                            for (list, value) in order.iter().zip(values.iter().flatten()) {
-                                collected[*list][row].push(value.deep_clone());
+                        &mut |row, values| match values {
+                            Some(values) => {
+                                for (list, value) in order.iter().zip(&values) {
+                                    collected[*list][row].push(value.deep_clone());
+                                }
                             }
+                            None => dropped.push((row, rule)),
                         },
                     );
                 }
             }
         }
-        collected
+        (collected, dropped)
     }
 
     pub fn first_collect<'a>(&self, runner: &mut LaneRunner, bound: &Bound) -> Collected<'a> {
+        self.evaluating(runner, bound, |runner, bound, evaluated| {
+            self.collected(runner, bound, evaluated)
+        })
+    }
+
+    fn collected<'a>(
+        &self,
+        runner: &mut LaneRunner,
+        bound: &Bound,
+        evaluated: &[Option<Evaluated>],
+    ) -> Collected<'a> {
         let rows = bound.rows();
         let words = self.words;
-        let (candidates, deferred) = self.candidates(runner, bound, false);
+        let (candidates, deferred) = self.candidates(runner, bound, false, evaluated);
         let exact = deferred.is_empty();
         let first = self.choose(runner, bound, &candidates, deferred);
-        self.record_hits(bound, &candidates, Some(&first), exact);
         let lists = self.collect_columns.len();
         let targeted = self.targets();
         let (targets, templates) = &targeted;
         let literal = first.batches.is_empty() && self.deep_free(targets);
-        let lists_leaves: Vec<Leaf<'a>> = match literal {
-            true => Self::literal_lists(&first, &candidates, words, lists, targets, templates),
-            false => self
-                .gather(runner, bound, &first, &candidates, &targeted)
-                .into_iter()
-                .map(|lists| {
-                    Leaf::Any(
-                        lists
-                            .into_iter()
-                            .map(Variable::from_array)
-                            .collect::<std::rc::Rc<[Variable]>>(),
-                    )
-                })
-                .collect(),
+        let (lists_leaves, dropped): (Vec<Leaf<'a>>, _) = match literal {
+            true => (
+                Self::literal_lists(&first, &candidates, words, lists, targets, templates),
+                Vec::new(),
+            ),
+            false => {
+                let (gathered, dropped) =
+                    self.gather(runner, bound, &first, &candidates, &targeted);
+                let leaves = gathered
+                    .into_iter()
+                    .map(|lists| {
+                        Leaf::Any(
+                            lists
+                                .into_iter()
+                                .map(Variable::from_array)
+                                .collect::<std::rc::Rc<[Variable]>>(),
+                        )
+                    })
+                    .collect();
+                (leaves, dropped)
+            }
         };
+        self.record_hits(bound, &candidates, Some(&first), exact, &dropped);
         self.joined(first, lists_leaves, rows)
     }
 
@@ -216,132 +238,6 @@ impl Table {
                 Some(literals) => !literals.iter().any(Literal::deep),
                 None => !targets.iter().any(Option::is_some),
             })
-    }
-
-    pub fn computes(&self) -> bool {
-        self.hit == Hit::Collect
-            && !self.literal_outputs()
-            && self
-                .spec
-                .as_ref()
-                .is_some_and(|spec| spec.collect && spec.rules.iter().any(|r| !r.values.is_empty()))
-    }
-
-    pub fn computed<'a>(
-        &self,
-        candidates: &[u64],
-        rows: usize,
-        cells: &[(usize, usize, Leaf<'a>)],
-    ) -> Option<Leaf<'a>> {
-        let words = self.words;
-        let mut grid: Vec<Vec<Option<&Leaf<'a>>>> = self
-            .outputs
-            .iter()
-            .map(|outputs| vec![None; outputs.paths.len()])
-            .collect();
-        for (rule, at, leaf) in cells {
-            *grid.get_mut(*rule)?.get_mut(*at)? = Some(leaf);
-        }
-        let builders: Vec<Option<Rc<super::cells::Built>>> = (0..self.outputs.len())
-            .map(|rule| self.builder(rule, None))
-            .collect();
-        let columns: Vec<Vec<Option<zen_expression::lane::Column>>> = grid
-            .iter()
-            .map(|cells| cells.iter().map(|leaf| leaf.map(Leaf::column)).collect())
-            .collect();
-        let mut coded: Vec<Vec<Vec<Option<Variable>>>> = columns
-            .iter()
-            .map(|cells| {
-                cells
-                    .iter()
-                    .map(|column| match column.map(|c| c.values) {
-                        Some(zen_expression::lane::Values::Dict { values, .. }) => {
-                            vec![None; values.len()]
-                        }
-                        _ => Vec::new(),
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut values = Vec::with_capacity(rows);
-        let mut vals: Vec<Variable> = Vec::new();
-        for row in 0..rows {
-            let set = candidates.get(row * words..(row + 1) * words)?;
-            let mut items = Vec::new();
-            for rule in Bits::rows(set) {
-                let outputs = self.outputs.get(rule)?;
-                vals.clear();
-                for (column, memo) in columns.get(rule)?.iter().zip(coded.get_mut(rule)?) {
-                    vals.push(match column {
-                        None => Variable::Null,
-                        Some(column) if !memo.is_empty() => {
-                            match column.code(row).filter(|_| column.valid(row)) {
-                                Some(code) => match memo.get(code)? {
-                                    Some(value) => value.clone(),
-                                    None => {
-                                        let value = column.variable(row);
-                                        if matches!(
-                                            value,
-                                            Variable::Null
-                                                | Variable::Bool(_)
-                                                | Variable::Number(_)
-                                                | Variable::String(_)
-                                        ) {
-                                            memo[code] = Some(value.clone());
-                                        }
-                                        value
-                                    }
-                                },
-                                None => column.variable(row),
-                            }
-                        }
-                        Some(column) => column.variable(row),
-                    });
-                }
-                if vals.len() != outputs.paths.len() {
-                    return None;
-                }
-                items.push(self.built(builders[rule].as_ref(), rule, None, &vals));
-            }
-            values.push(Variable::from_array(items));
-        }
-        Some(Leaf::Any(values.into()))
-    }
-
-    pub fn assembles(&self, first: bool) -> bool {
-        match first {
-            false => self.hit == Hit::Collect && self.literal_outputs(),
-            true => {
-                self.hit == Hit::FirstCollect
-                    && self.split.is_some()
-                    && self.literal_outputs()
-                    && self.deep_free(&self.targets().0)
-            }
-        }
-    }
-
-    pub fn first_collected<'a>(&self, candidates: &[u64], rows: usize) -> Option<Collected<'a>> {
-        if !self.assembles(true) {
-            return None;
-        }
-        let (targets, templates) = self.targets();
-        let words = self.words;
-        let codes: Vec<i32> = candidates
-            .chunks_exact(words)
-            .take(rows)
-            .map(|row| {
-                row.iter()
-                    .enumerate()
-                    .find(|(_, word)| **word != 0)
-                    .map_or(-1, |(at, word)| {
-                        (at * 64 + word.trailing_zeros() as usize) as i32
-                    })
-            })
-            .collect();
-        let first = First::coded(self.outputs.len(), codes);
-        let lists = self.collect_columns.len();
-        let leaves = Self::literal_lists(&first, candidates, words, lists, &targets, &templates);
-        Some(self.joined(first, leaves, rows))
     }
 
     fn joined<'a>(&self, first: First, lists_leaves: Vec<Leaf<'a>>, rows: usize) -> Collected<'a> {
@@ -385,8 +281,10 @@ impl Table {
         if self.hit != Hit::Collect || !literal || !self.stable {
             return None;
         }
-        let (candidates, _) = self.candidates(runner, bound, false);
-        self.record_hits(bound, &candidates, None, true);
+        let candidates = self.evaluating(runner, bound, |runner, bound, evaluated| {
+            self.candidates(runner, bound, false, evaluated).0
+        });
+        self.record_hits(bound, &candidates, None, true, &[]);
         Some(self.listed(&candidates, bound.rows()))
     }
 
@@ -517,27 +415,11 @@ impl Table {
         }
         let names = self.record_names()?;
         let rows = bound.rows();
-        let (candidates, _) = self.candidates(runner, bound, false);
-        self.record_hits(bound, &candidates, None, true);
+        let candidates = self.evaluating(runner, bound, |runner, bound, evaluated| {
+            self.candidates(runner, bound, false, evaluated).0
+        });
+        self.record_hits(bound, &candidates, None, true, &[]);
         self.records(names, &candidates, rows)
-    }
-
-    pub fn assembled<'a>(
-        &self,
-        candidates: &[u64],
-        rows: usize,
-    ) -> Option<(Leaf<'a>, Vec<i32>, usize)> {
-        if !self.assembles(false) {
-            return None;
-        }
-        if let Some((records, codes, size)) = self
-            .record_names()
-            .and_then(|names| self.records(names, candidates, rows))
-        {
-            return Some((Leaf::Records(Rc::new(records)), codes, size));
-        }
-        let (values, codes, size) = self.listed(candidates, rows);
-        Some((Leaf::Any(values.into()), codes, size))
     }
 
     fn records<'a>(

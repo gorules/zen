@@ -43,10 +43,8 @@ impl NodeHandler for FunctionV2NodeHandler {
             .as_ref()
             .and_then(|stripped| stripped.get(ctx.node.source.as_ref()).cloned())
             .unwrap_or_else(|| strip::TypeStripper::strip(ctx.node.source.deref()));
-        let declared = function.reused_module(ctx.id.deref(), source.as_ref());
-        let module_name = declared
-            .clone()
-            .unwrap_or_else(|| function.suggest_module_name(ctx.id.deref(), source.as_ref()));
+        let suggested = (!ctx.config.shared)
+            .then(|| function.suggest_module_name(ctx.id.deref(), source.as_ref()));
 
         let max_duration = Duration::from_millis(ctx.extensions.settings.function_timeout_millis);
         let interrupt_handler = Box::new(move || start.elapsed() > max_duration);
@@ -67,13 +65,23 @@ impl NodeHandler for FunctionV2NodeHandler {
             .function_context(&function_context)
             .await?;
 
-        if declared.is_none() {
-            function
-                .register_module(&module_name, source.as_ref())
-                .await
-                .function_context(&function_context)
-                .await?;
-        }
+        let module_name = match suggested {
+            Some(module_name) => {
+                function
+                    .register_module(&module_name, source.as_ref())
+                    .await
+                    .function_context(&function_context)
+                    .await?;
+                module_name
+            }
+            None => {
+                function
+                    .shared_module(ctx.id.deref(), source.as_ref())
+                    .await
+                    .function_context(&function_context)
+                    .await?
+            }
+        };
 
         let response_result = function
             .call_handler(
@@ -126,6 +134,18 @@ impl FunctionV2NodeHandler {
 }
 
 impl FunctionV2NodeHandler {
+    fn source(content: &FunctionContent, extensions: &NodeHandlerExtensions) -> Arc<str> {
+        extensions
+            .stripped_functions
+            .as_ref()
+            .and_then(|stripped| stripped.get(content.source.as_ref()).cloned())
+            .unwrap_or_else(|| strip::TypeStripper::strip(content.source.deref()))
+    }
+
+    pub(crate) fn pure(content: &FunctionContent, extensions: &NodeHandlerExtensions) -> bool {
+        Purity::module(Self::source(content, extensions).as_ref())
+    }
+
     pub(crate) async fn batch(
         id: &Arc<str>,
         content: &FunctionContent,
@@ -133,12 +153,8 @@ impl FunctionV2NodeHandler {
         config: &NodeContextConfig,
         rows: Vec<(Variable, Option<Variable>)>,
     ) -> Vec<Result<Variable, NodeError>> {
-        let source = extensions
-            .stripped_functions
-            .as_ref()
-            .and_then(|stripped| stripped.get(content.source.as_ref()).cloned())
-            .unwrap_or_else(|| strip::TypeStripper::strip(content.source.deref()));
-        if rows.len() < 2 || Purity::module(source.as_ref()) {
+        let source = Self::source(content, extensions);
+        if Purity::module(source.as_ref()) {
             return Self::run(id, &source, extensions, config, rows).await;
         }
         let mut results = Vec::with_capacity(rows.len());

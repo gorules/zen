@@ -4,33 +4,39 @@ use crate::compiled::policy::Native;
 use crate::policy::blocks::{AssertionIr, MatchIr};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{LaneProgram, Scaled, Values};
+use zen_expression::lane::{Fault, LaneProgram, Scaled, Values};
 use zen_expression::Variable;
 
 impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn expression(
         &mut self,
+        block: usize,
         key: &Arc<str>,
         program: &LaneProgram,
         positions: &[usize],
     ) {
         let (leaf, failed) = self.run(program, positions);
-        self.fail(positions, &failed);
+        self.raise(&[block], positions, &failed);
         self.write(key, leaf, positions);
     }
 
     pub(super) fn assertion(
         &mut self,
+        block: usize,
         ir: &AssertionIr,
         conditions: &[LaneProgram],
         positions: &[usize],
     ) {
         let mut truths: Vec<Vec<u64>> = Vec::with_capacity(conditions.len());
-        for program in conditions {
+        for (condition, program) in conditions.iter().enumerate() {
             let (leaf, failed) = self.run(program, positions);
+            if failed.contains(&true) {
+                self.conditions_raised(block, condition, positions);
+            }
             self.fail(positions, &failed);
             truths.push(leaf.truths(positions.len()));
         }
+        self.tested(&truths, positions);
         let bits = Self::folded(ir, &truths, positions.len());
         let leaf = Leaf::typed(Array::parts(
             crate::compiled::leaf::Store::Bool(bits),
@@ -42,7 +48,7 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     pub(super) fn folded(ir: &AssertionIr, truths: &[Vec<u64>], count: usize) -> Vec<u64> {
         let width = truths.len();
-        if width > 6 {
+        if width > 6 || count < 1 << width {
             let mut results = vec![false; width];
             return Bits::of(count, |at| {
                 results
@@ -74,8 +80,10 @@ impl<'s, 'a> Pass<'s, 'a> {
     fn dict(values: &[Variable]) -> crate::compiled::leaf::Dict {
         use crate::compiled::leaf::Dict;
         if values.iter().all(|v| matches!(v, Variable::String(_))) {
-            let mut offsets = vec![0i32];
-            let mut data = String::new();
+            let mut offsets = Vec::with_capacity(values.len() + 1);
+            offsets.push(0i32);
+            let size = values.iter().map(|v| v.as_str().map_or(0, str::len)).sum();
+            let mut data = String::with_capacity(size);
             for value in values {
                 data.push_str(value.as_str().unwrap_or_default());
                 offsets.push(data.len() as i32);
@@ -122,24 +130,31 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn arms_of(leaf: &Leaf, count: usize) -> Vec<Option<usize>> {
+        let mut arms = Vec::with_capacity(count);
+        Self::arms_each(leaf, count, |_, arm| arms.push(arm));
+        arms
+    }
+
+    fn arms_each(leaf: &Leaf, count: usize, mut each: impl FnMut(usize, Option<usize>)) {
         let column = leaf.column();
         if let Values::Scaled { mant, scale } = column.values {
             if mant.len() >= count && scale.len() >= count && scale[..count].iter().all(|s| *s == 0)
             {
-                return mant[..count]
-                    .iter()
-                    .map(|m| usize::try_from(*m).ok())
-                    .collect();
+                mant[..count].iter().enumerate().for_each(|(at, m)| {
+                    each(at, usize::try_from(*m).ok().filter(|_| column.valid(at)))
+                });
+                return;
             }
         }
-        (0..count)
-            .map(|at| {
+        (0..count).for_each(|at| {
+            each(
+                at,
                 column
                     .number(at)
                     .and_then(|n| i64::try_from(n).ok())
-                    .and_then(|n| usize::try_from(n).ok())
-            })
-            .collect()
+                    .and_then(|n| usize::try_from(n).ok()),
+            )
+        });
     }
 
     pub(super) fn select(
@@ -152,10 +167,23 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut chosen: Vec<Option<usize>> = vec![None; self.sheet.rows];
         if let Some(pick) = pick {
             let (leaf, failed) = self.run(pick, positions);
-            self.fail(positions, &failed);
-            for (&row, arm) in positions.iter().zip(Self::arms_of(&leaf, positions.len())) {
-                chosen[row] = arm;
+            if failed.contains(&true) {
+                let faulted: Vec<usize> = positions
+                    .iter()
+                    .zip(&failed)
+                    .filter(|(_, &f)| f)
+                    .map(|(&row, _)| row)
+                    .collect();
+                self.diagnose(
+                    block,
+                    conditions,
+                    faulted.into_iter().map(|row| (row, None)).collect(),
+                );
             }
+            self.fail(positions, &failed);
+            Self::arms_each(&leaf, positions.len(), |at, arm| {
+                chosen[positions[at]] = arm
+            });
             match self.arms.get_mut(block) {
                 Some(arms) => positions.iter().for_each(|&row| arms[row] = chosen[row]),
                 None => self.arms.insert(block, chosen),
@@ -172,7 +200,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 break;
             };
             let (leaf, failed) = self.run(program, &open);
-            self.fail(&open, &failed);
+            self.conditioned(block, arm, &open, &failed);
             let mut next = Vec::with_capacity(open.len());
             for (at, &row) in open.iter().enumerate() {
                 match leaf.truthy(at) {
@@ -185,6 +213,44 @@ impl<'s, 'a> Pass<'s, 'a> {
         match self.arms.get_mut(block) {
             Some(arms) => positions.iter().for_each(|&row| arms[row] = chosen[row]),
             None => self.arms.insert(block, chosen),
+        }
+    }
+
+    pub(super) fn diagnose(
+        &mut self,
+        block: usize,
+        conditions: &[Option<LaneProgram>],
+        mut open: Vec<(usize, Option<Fault>)>,
+    ) {
+        for (arm, condition) in conditions.iter().enumerate() {
+            if open.is_empty() {
+                break;
+            }
+            let Some(program) = condition.as_ref() else {
+                for (row, fault) in open {
+                    if let Some(fault) = fault {
+                        self.evaluated(block, arm, row, fault);
+                    }
+                }
+                return;
+            };
+            let rows: Vec<usize> = open.iter().map(|&(row, _)| row).collect();
+            let (leaf, failed) = self.run(program, &rows);
+            self.conditioned(block, arm, &rows, &failed);
+            let mut next = Vec::with_capacity(open.len());
+            for (at, (row, fault)) in open.into_iter().enumerate() {
+                if failed[at] {
+                    continue;
+                }
+                if !leaf.truthy(at) {
+                    next.push((row, fault));
+                    continue;
+                }
+                if let Some(fault) = fault {
+                    self.evaluated(block, arm, row, fault);
+                }
+            }
+            open = next;
         }
     }
 
@@ -220,6 +286,19 @@ impl<'s, 'a> Pass<'s, 'a> {
         positions: &[usize],
     ) {
         if Self::constant(values, constants) {
+            if let [row] = positions[..] {
+                let code = self
+                    .arms
+                    .get(block)
+                    .map_or(-1, |arms| Self::code(arms[row], values));
+                if let Some(Some(value)) = usize::try_from(code)
+                    .ok()
+                    .and_then(|arm| constants.get(arm))
+                {
+                    self.write(&ir.key, Leaf::Any(Rc::from([value.variable()])), positions);
+                    return;
+                }
+            }
             let codes: Vec<i32> = match self.arms.get(block) {
                 Some(arms) => positions
                     .iter()
@@ -269,6 +348,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             };
             let members: Vec<usize> = locals.iter().map(|&local| positions[local]).collect();
             let (leaf, failed) = self.run(program, &members);
+            if failed.contains(&true) {
+                self.valued(block, arm, &members);
+            }
             self.fail(&members, &failed);
             for (i, &local) in locals.iter().enumerate() {
                 out[local] = leaf.get(i);
@@ -299,7 +381,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 return Some(key);
             }
         }
-        if let (Some(table), false) = (&self.plan.flat(block).table, self.hosted(block, row)) {
+        if let Some(table) = &self.plan.flat(block).table {
             if let Some(Chosen { firsts, matched }) = self.chosen.get(block) {
                 let outputs = table.picked().len().max(1);
                 let words = table.words();
@@ -325,9 +407,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 key.extend(units.into_iter().flatten());
                 return Some(key);
             }
-        }
-        if self.state.picked(row, block).is_some() {
-            return None;
         }
         match self.plan.flat(block).native() {
             Some(Native::Match { .. }) => Some(vec![3, code(self.arm(block, row))]),

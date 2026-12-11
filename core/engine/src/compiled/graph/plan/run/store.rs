@@ -2,11 +2,10 @@ use crate::compiled::graph::errors::SharedErrors;
 use crate::compiled::graph::plan::view::{Expr, MaskId, Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{SegPlan, Source};
 use crate::compiled::leaf::{Bits, Dict, Leaf, Records};
-use crate::compiled::shred::{Listing, Normalizer};
+use crate::compiled::shred::Normalizer;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
-use zen_expression::typed::Outputs;
 use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
@@ -84,15 +83,6 @@ pub(super) struct Group<'a> {
     pub positions: Option<Rc<[usize]>>,
     pub leaves: Vec<Flat<'a>>,
 }
-pub(super) struct Lowered {
-    pub out: Outputs,
-    pub keyed: Option<(Vec<u32>, usize)>,
-    pub select: Option<Vec<u64>>,
-    pub prefault: Option<Vec<u64>>,
-}
-type Shown<'a> = (Leaf<'a>, Option<Rc<[u64]>>);
-type Cached<'a> = (SlotId, Rc<str>, Option<Rc<Listing<'a>>>);
-pub(super) type Prepared<'a> = (Rc<Listing<'a>>, Option<Vec<u64>>, Option<Vec<u64>>);
 pub(super) struct Branch {
     pub seg: Arc<SegPlan>,
     pub positions: Option<Rc<[usize]>>,
@@ -122,13 +112,12 @@ pub(crate) struct Store<'a> {
     masked: Vec<(SlotId, M, Leaf<'a>)>,
     shared: Vec<(usize, Rc<[u64]>)>,
     pub(super) ones: Rc<[u64]>,
+    none: Option<Rc<[u64]>>,
     pub(super) errors: SharedErrors,
     pub(super) groups: Vec<Group<'a>>,
     pub(super) hints: Vec<(SlotId, Rc<[i32]>, usize)>,
-    views: Vec<(SlotId, bool, Option<Shown<'a>>)>,
-    viewed: Vec<(SlotId, M, bool, Leaf<'a>)>,
-    listings: std::cell::RefCell<Vec<Cached<'a>>>,
-    pub(super) counts: (usize, usize),
+    pub(super) laned: usize,
+    pub(super) vacant: Vec<SlotId>,
 }
 
 impl Drop for Store<'_> {
@@ -161,7 +150,7 @@ impl<'a> Store<'a> {
             .slots
             .iter()
             .map(|info| match info.source {
-                Source::Input(index) => input.columns.get(index).map(|(_, column)| {
+                Source::Input(index) => input.get(index).map(|(_, column)| {
                     let leaf = std::cell::OnceCell::new();
                     if let Some((_, dated)) = dated.iter().find(|(at, _)| *at == index) {
                         let _ = leaf.set(dated.clone());
@@ -189,13 +178,12 @@ impl<'a> Store<'a> {
             masked: Vec::new(),
             shared: Vec::new(),
             ones,
+            none: None,
             errors: SharedErrors::new(rows),
             groups: Vec::new(),
             hints: Vec::new(),
-            views: Vec::new(),
-            viewed: Vec::new(),
-            listings: std::cell::RefCell::new(Vec::new()),
-            counts: (0, 0),
+            laned: 0,
+            vacant: Vec::new(),
         }
     }
 
@@ -216,34 +204,6 @@ impl<'a> Store<'a> {
         };
         self.masked.retain(|(slot, m, _)| kept(*slot, *m));
         self.hints.retain(|(slot, ..)| kept(*slot, M::All));
-        self.views.retain(|(slot, ..)| kept(*slot, M::All));
-        self.viewed.retain(|(slot, m, ..)| kept(*slot, *m));
-        self.listings
-            .get_mut()
-            .retain(|(slot, ..)| kept(*slot, M::All));
-    }
-
-    pub(super) fn listing(&self, slot: SlotId, chain: &[&str]) -> Option<Rc<Listing<'a>>> {
-        let key = chain.join("\n");
-        if let Some((.., found)) = self
-            .listings
-            .borrow()
-            .iter()
-            .find(|(s, k, _)| *s == slot && k.as_ref() == key)
-        {
-            return found.clone();
-        }
-        let built = match chain.split_last() {
-            None => Listing::leaf(&self.leaf(slot), self.rows),
-            Some((field, rest)) => self
-                .listing(slot, rest)
-                .and_then(|parent| parent.nested(field)),
-        }
-        .map(Rc::new);
-        self.listings
-            .borrow_mut()
-            .push((slot, Rc::from(key), built.clone()));
-        built
     }
 
     pub(super) fn leaf(&self, slot: SlotId) -> Leaf<'a> {
@@ -270,11 +230,45 @@ impl<'a> Store<'a> {
                 if let Some((_, shared)) = self.shared.iter().find(|(offset, _)| *offset == at) {
                     return shared.clone();
                 }
-                let bits: Rc<[u64]> = self.bits(at).into();
+                let bits = self.bits(at);
+                let bits: Rc<[u64]> = match bits {
+                    _ if bits == &*self.ones => self.ones.clone(),
+                    _ if bits.iter().all(|word| *word == 0) => self
+                        .none
+                        .get_or_insert_with(|| vec![0u64; self.words].into())
+                        .clone(),
+                    _ => bits.into(),
+                };
                 self.shared.push((at, bits.clone()));
                 bits
             }
         }
+    }
+
+    pub(super) fn missing(&self, seg: &SegPlan, path: &str, r: Ref) -> bool {
+        (!path.contains('.') || Self::bounded(seg, r.present, r.slot)) && self.absent(seg, r.slot)
+    }
+
+    fn bounded(seg: &SegPlan, m: M, slot: SlotId) -> bool {
+        let M::Id(id) = m else {
+            return false;
+        };
+        match seg.masks.exprs.get(id as usize) {
+            Some(Expr::Validity(s) | Expr::Valued(s)) => *s == slot,
+            Some(Expr::And(a, b)) => Self::bounded(seg, *a, slot) || Self::bounded(seg, *b, slot),
+            _ => false,
+        }
+    }
+
+    fn absent(&self, seg: &SegPlan, slot: SlotId) -> bool {
+        let Some(Source::Input(index)) = seg.slots.get(slot as usize).map(|info| &info.source)
+        else {
+            return false;
+        };
+        self.input
+            .get(*index)
+            .and_then(|(_, column)| column.resolved_validity())
+            .is_some_and(|(bits, offset)| Bits::range(bits, offset, offset + self.rows, false))
     }
 
     fn region(&mut self, seg: &SegPlan, m: M) -> usize {
@@ -307,7 +301,6 @@ impl<'a> Store<'a> {
                 Source::Input(index) => {
                     match self
                         .input
-                        .columns
                         .get(index)
                         .and_then(|(_, c)| c.resolved_validity())
                     {
@@ -391,46 +384,6 @@ impl<'a> Store<'a> {
         masked
     }
 
-    pub(super) fn viewed(
-        &mut self,
-        seg: &SegPlan,
-        r: Ref,
-        code: bool,
-    ) -> (Leaf<'a>, Option<Rc<[u64]>>) {
-        let leaf = self.leaf(r.slot);
-        let code = code && matches!(leaf.column().values, Values::Text { .. });
-        let base = match self
-            .views
-            .iter()
-            .find(|(slot, coded, _)| *slot == r.slot && *coded == code)
-        {
-            Some((.., view)) => view.clone(),
-            None => {
-                let view = Normalizer::typed(&leaf, self.rows, code)
-                    .map(|(leaf, faults)| (leaf, faults.map(Rc::from)));
-                self.views.push((r.slot, code, view.clone()));
-                view
-            }
-        };
-        let Some((base, faults)) = base else {
-            return (self.value(seg, r), None);
-        };
-        if Self::implied(seg, r) {
-            return (base, faults);
-        }
-        if let Some((.., cached)) = self
-            .viewed
-            .iter()
-            .find(|(slot, m, coded, _)| *slot == r.slot && *m == r.present && *coded == code)
-        {
-            return (cached.clone(), faults);
-        }
-        let mask = self.mask(seg, r.present);
-        let masked = Leaf::masked(base, &mask);
-        self.viewed.push((r.slot, r.present, code, masked.clone()));
-        (masked, faults)
-    }
-
     pub(super) fn shape(&mut self, seg: &SegPlan, node: &Node) -> Shaped<'a> {
         let leaf = node
             .leaf
@@ -475,12 +428,15 @@ impl<'a> Store<'a> {
             };
             columns.push(column);
         }
-        let full = {
-            let mut map = VariableMap::with_capacity(shape.fields.len());
-            shape.fields.iter().for_each(|(key, _)| {
-                map.insert(key.clone(), Variable::Null);
-            });
-            map.shape().cloned()
+        let full = match rows > 1 {
+            true => {
+                let mut map = VariableMap::with_capacity(shape.fields.len());
+                shape.fields.iter().for_each(|(key, _)| {
+                    map.insert(key.clone(), Variable::Null);
+                });
+                map.shape().cloned()
+            }
+            false => None,
         };
         let leaf = shape
             .leaf
@@ -561,6 +517,29 @@ impl<'a> Store<'a> {
             }
             _ => Some(patch),
         }
+    }
+
+    fn held(&mut self, seg: &SegPlan, m: M, row: usize) -> bool {
+        let at = self.region(seg, m);
+        Bits::get(self.bits(at), row)
+    }
+
+    pub(super) fn built(&mut self, seg: &SegPlan, node: &Node, row: usize) -> Option<Variable> {
+        if let Some(r) = node.leaf {
+            if self.held(seg, r.present, row) {
+                return Some(self.leaf(r.slot).get(row));
+            }
+        }
+        if !self.held(seg, node.obj?, row) {
+            return None;
+        }
+        let mut map = VariableMap::with_capacity(node.fields.len());
+        for (key, child) in &node.fields {
+            if let Some(value) = self.built(seg, child, row) {
+                map.insert(Symbol::from(key.as_ref()), value);
+            }
+        }
+        Some(Variable::from_object(map))
     }
 
     pub(super) fn object(shape: &Shaped<'a>, row: usize) -> Variable {

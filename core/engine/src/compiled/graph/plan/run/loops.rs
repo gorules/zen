@@ -23,6 +23,7 @@ impl<'a> Run<'_, 'a> {
         node: petgraph::prelude::NodeIndex,
         list: Ref,
         out: SlotId,
+        nodes: &Option<Vec<(Arc<str>, Ref)>>,
         positions: Option<&Rc<[usize]>>,
     ) {
         let graph = self.graph;
@@ -38,6 +39,7 @@ impl<'a> Run<'_, 'a> {
             None => (0..rows).collect(),
         };
         let mut native: Option<(Leaf<'a>, Vec<usize>)> = None;
+        let mut head = None;
         let draws = CompiledGraph::draws(body);
         match leaf.items().filter(|_| !draws) {
             Some(items) => {
@@ -64,19 +66,31 @@ impl<'a> Run<'_, 'a> {
                         if let Some(leaf) = self.store.slots[out as usize].take() {
                             native = Some((leaf, lifted));
                             at = rest;
+                            head = self.probe().map(|probe| probe.finish());
                         }
                     }
                 }
             }
         }
+        let objects: Vec<Option<Variable>> = match nodes {
+            None => Vec::new(),
+            Some(_) => {
+                let rows: Rc<[usize]> = at.as_slice().into();
+                self.inputs(seg, None, nodes, Some(&rows)).2
+            }
+        };
         let mut items: Vec<Variable> = Vec::new();
+        let mut scoped: Vec<Option<Variable>> = Vec::new();
         let mut owners: Vec<(usize, usize)> = Vec::new();
         let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(at.len());
-        for &row in &at {
+        for (i, &row) in at.iter().enumerate() {
             match leaf.get(row).as_array() {
                 Some(array) => {
                     let start = items.len();
                     items.extend(array.borrow().iter().cloned());
+                    if let Some(object) = objects.get(i) {
+                        scoped.resize(items.len(), object.clone());
+                    }
                     if draws {
                         owners.extend((0..items.len() - start).map(|index| (row, index)));
                     }
@@ -99,8 +113,14 @@ impl<'a> Run<'_, 'a> {
             step,
             body,
             &items,
-            &[],
+            &scoped,
         );
+        if let Some(probe) = &probe {
+            probe.record_spans(&spans);
+            if let Some(head) = head {
+                probe.restore(head.joined(probe.finish()));
+            }
+        }
         let mut values = vec![Variable::Null; rows];
         for (row, start, end) in spans {
             let mut collected = Vec::with_capacity(end - start);
@@ -236,7 +256,7 @@ impl<'a> Run<'_, 'a> {
             .collect();
         let mut leaves = Vec::with_capacity(keys.len());
         let mut present = Vec::with_capacity(keys.len());
-        for key in &keys {
+        for key in keys.iter() {
             match fields
                 .iter()
                 .find(|(name, _, _)| name.as_str() == key.as_ref())
@@ -252,7 +272,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         let items: Rc<[usize]> = (0..count).collect();
-        let data = Data::record(&items, Layer::new(keys.into(), leaves, Some(present)), None);
+        let data = Data::record(&items, Layer::new(keys, leaves, Some(present)), None);
         let probe = self.probe();
         let (output, failures) = CompiledGraph::item_run(
             &mut self.runner,
@@ -261,6 +281,9 @@ impl<'a> Run<'_, 'a> {
             body,
             &data,
         );
+        if let Some(probe) = &probe {
+            probe.record_spans(&spans);
+        }
         let paths: Vec<(Arc<str>, Leaf<'a>)> = output.leaves().to_vec();
         let shaped = matches!(output.shape, DataShape::Patched { base: None, .. })
             && paths

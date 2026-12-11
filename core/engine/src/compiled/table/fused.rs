@@ -1,8 +1,7 @@
 use super::{Column, Table};
 use crate::compiled::bound::{Bound, Outs};
 use crate::compiled::leaf::{Array, Bits, Leaf};
-use std::sync::Arc;
-use zen_expression::lane::{Binding, LaneProgram, LaneRunner, Op};
+use zen_expression::lane::{Binding, LaneProgram, LaneRunner, Op, Term};
 
 pub(super) struct FusedCells {
     program: LaneProgram,
@@ -12,31 +11,33 @@ pub(super) struct FusedCells {
 impl Table {
     pub(super) fn fused(
         columns: &[Column],
-        plain: &[(usize, usize, Arc<str>)],
+        plain: &[(usize, usize, Term, u64)],
         lazy: bool,
     ) -> Option<FusedCells> {
-        let mut entries: Vec<(Arc<str>, Option<Arc<str>>)> = Vec::new();
+        let mut entries: Vec<Term> = Vec::new();
+        let mut labels: Vec<u64> = Vec::new();
         let mut cells: Vec<(usize, usize)> = Vec::new();
         for (index, column) in columns.iter().enumerate() {
             match column {
                 Column::Field {
                     field, cells: set, ..
                 } if !lazy && set.others() > 0 && !set.peelable() && field.path().is_some() => {
-                    let Some(target) = field.source() else {
+                    let Some(target) = field.single_term() else {
                         continue;
                     };
-                    let sources: Option<Vec<Arc<str>>> = (0..set.others())
+                    let sources: Option<Vec<(Term, u64)>> = (0..set.others())
                         .map(|other| {
-                            set.other(other)
-                                .and_then(|(program, _)| program.source())
-                                .map(Arc::from)
+                            let (program, _) = set.other(other)?;
+                            let label = program.labels().first().copied().unwrap_or(0);
+                            Some((program.single_term()?.clone(), label))
                         })
                         .collect();
                     let Some(sources) = sources else {
                         continue;
                     };
-                    for (other, source) in sources.into_iter().enumerate() {
-                        entries.push((source, Some(Arc::from(target))));
+                    for (other, (source, label)) in sources.into_iter().enumerate() {
+                        entries.push(Term::bind(source, target.clone(), Term::Bool(false)));
+                        labels.push(label);
                         cells.push((index, other));
                     }
                 }
@@ -46,9 +47,11 @@ impl Table {
                     || plain.len() <= 8
                     || !programs.iter().flat_map(|(p, _)| p).any(Self::heavy) =>
                 {
-                    for (_, cell, source) in plain.iter().filter(|(column, _, _)| *column == index)
+                    for (_, cell, source, label) in
+                        plain.iter().filter(|(column, _, _, _)| *column == index)
                     {
-                        entries.push((source.clone(), None));
+                        entries.push(source.clone());
+                        labels.push(*label);
                         cells.push((index, *cell));
                     }
                 }
@@ -58,11 +61,7 @@ impl Table {
         if entries.is_empty() || entries.len() > Self::FUSED {
             return None;
         }
-        let refs: Vec<(&str, Option<&str>)> = entries
-            .iter()
-            .map(|(s, f)| (s.as_ref(), f.as_deref()))
-            .collect();
-        LaneProgram::compile_cells(&refs)
+        LaneProgram::compile_cells(entries.into(), &labels)
             .ok()
             .map(|program| FusedCells { program, cells })
     }

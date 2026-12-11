@@ -1,9 +1,12 @@
 use crate::context::EvaluationContext;
+use crate::lane::date::DynamicVariableExt;
 use crate::lane::foreign::{Decimal128, Float, Float64, Temporal};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::program::{Binding, Kind};
 use crate::lane::Bits;
 use crate::variable::Variable;
+use chrono::DateTime;
+use chrono_tz::Tz;
 use rust_decimal::Decimal;
 use zen_types::path::DotPath;
 
@@ -49,14 +52,30 @@ pub enum Values<'a> {
     Decimal128(&'a Decimal128<'a>),
     Temporal(&'a Temporal<'a>),
     Float64(&'a Float64<'a>),
+    Date(&'a [Option<DateTime<Tz>>]),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum Dictionary<'a> {
     Column(&'a Column<'a>),
-    Text { offsets: &'a [i32], data: &'a str },
-    Scaled { mant: &'a [i64], scale: &'a [u8] },
-    Bool { bits: &'a [u64] },
+    Text {
+        offsets: &'a [i32],
+        data: &'a str,
+        valid: Option<&'a [u64]>,
+    },
+    Scaled {
+        mant: &'a [i64],
+        scale: &'a [u8],
+        valid: Option<&'a [u64]>,
+    },
+    Dec {
+        values: &'a [Decimal],
+        valid: Option<&'a [u64]>,
+    },
+    Bool {
+        bits: &'a [u64],
+        valid: Option<&'a [u64]>,
+    },
     Any(&'a [Variable]),
 }
 
@@ -68,12 +87,21 @@ impl<'a> From<&'a Column<'a>> for Dictionary<'a> {
 
 impl<'a> Dictionary<'a> {
     pub fn column(self) -> Column<'a> {
-        match self {
-            Dictionary::Column(column) => *column,
-            Dictionary::Text { offsets, data } => Column::new(Values::Text { offsets, data }),
-            Dictionary::Scaled { mant, scale } => Column::new(Values::Scaled { mant, scale }),
-            Dictionary::Bool { bits } => Column::new(Values::Bool { bits, offset: 0 }),
-            Dictionary::Any(values) => Column::new(Values::Any(values)),
+        let (values, valid) = match self {
+            Dictionary::Column(column) => return *column,
+            Dictionary::Text {
+                offsets,
+                data,
+                valid,
+            } => (Values::Text { offsets, data }, valid),
+            Dictionary::Scaled { mant, scale, valid } => (Values::Scaled { mant, scale }, valid),
+            Dictionary::Dec { values, valid } => (Values::Dec(values), valid),
+            Dictionary::Bool { bits, valid } => (Values::Bool { bits, offset: 0 }, valid),
+            Dictionary::Any(values) => (Values::Any(values), None),
+        };
+        Column {
+            values,
+            validity: valid.map(|bits| (bits, 0)),
         }
     }
 
@@ -187,6 +215,7 @@ impl<'a> Column<'a> {
                 _ => Kind::Dyn,
             },
             Values::Struct { .. } | Values::Any(_) => Kind::Dyn,
+            Values::Date(_) => Kind::Date,
         }
     }
 
@@ -208,14 +237,30 @@ impl<'a> Column<'a> {
 
     #[inline]
     pub fn range(&self, row: usize) -> Option<(usize, usize)> {
-        let Values::List { offsets, .. } = self.values else {
-            return None;
+        let offsets = match self.values {
+            Values::List { offsets, .. } => offsets,
+            Values::Dict {
+                values: Dictionary::Column(list),
+                ..
+            } => return list.range(self.code(row).filter(|_| self.valid(row))?),
+            _ => return None,
         };
         match (self.valid(row), offsets.get(row), offsets.get(row + 1)) {
             (true, Some(a), Some(b)) => {
                 let a = usize::try_from(*a).unwrap_or(0);
                 Some((a, usize::try_from(*b).unwrap_or(0).max(a)))
             }
+            _ => None,
+        }
+    }
+
+    pub fn items(&self) -> Option<Column<'a>> {
+        match self.values {
+            Values::List { child, .. } => Some(child.column()),
+            Values::Dict {
+                values: Dictionary::Column(list),
+                ..
+            } => list.items(),
             _ => None,
         }
     }
@@ -254,6 +299,7 @@ impl<'a> Column<'a> {
             Values::Decimal128(decimals) => decimals.len(),
             Values::Temporal(temporal) => temporal.len(),
             Values::Float64(floats) => floats.len(),
+            Values::Date(dates) => dates.len(),
         }
     }
 
@@ -375,7 +421,12 @@ impl<'a> Column<'a> {
             Values::Dec(v) => crate::lane::Scaled::parts(v.get(row)?),
             Values::Dict {
                 keys,
-                values: Dictionary::Scaled { mant, scale },
+                values:
+                    Dictionary::Scaled {
+                        mant,
+                        scale,
+                        valid: None,
+                    },
             } => {
                 let code = usize::try_from(*keys.get(row)?).ok()?;
                 Some((*mant.get(code)?, *scale.get(code)?))
@@ -428,8 +479,11 @@ impl<'a> Column<'a> {
         if self.foreign() {
             return self.resolved().equals(row, k, context);
         }
+        if matches!(k, Variable::Null) {
+            return self.null(row);
+        }
         if !self.valid(row) {
-            return matches!(k, Variable::Null);
+            return false;
         }
         match (self.values, k) {
             (
@@ -438,10 +492,6 @@ impl<'a> Column<'a> {
             ) => self
                 .number(row)
                 .is_some_and(|m| crate::lane::ops::Ops::same_number(&m, n)),
-            (
-                Values::Dec(_) | Values::Scaled { .. } | Values::I64(_) | Values::F64(_),
-                Variable::Null,
-            ) => self.number(row).is_none(),
             (Values::Bool { .. }, Variable::Bool(b)) => self.boolean(row) == Some(*b),
             (
                 Values::Utf8 { .. }
@@ -457,7 +507,37 @@ impl<'a> Column<'a> {
                 .code(row)
                 .is_some_and(|code| values.equals(code, k, context)),
             (Values::List { .. }, _) => false,
+            (Values::Date(dates), Variable::Dynamic(other)) => {
+                other.as_date().is_some_and(|other| {
+                    dates
+                        .get(row)
+                        .is_some_and(|date| crate::lane::date::Date(*date) == other)
+                })
+            }
+            (Values::Date(dates), value @ Variable::String(_)) => dates
+                .get(row)
+                .is_some_and(|date| crate::lane::date::Date(*date).matches(value, context)),
+            (Values::Date(_), _) => false,
             _ => false,
+        }
+    }
+
+    pub(crate) fn date(&self, row: usize) -> Option<crate::lane::date::Date> {
+        if !self.valid(row) {
+            return None;
+        }
+        let dynamic = |value: &Variable| match value {
+            Variable::Dynamic(dynamic) => dynamic.as_date(),
+            _ => None,
+        };
+        match self.values {
+            Values::Date(dates) => dates.get(row).map(|date| crate::lane::date::Date(*date)),
+            Values::Any(values) => values.get(row).and_then(dynamic),
+            Values::Dict {
+                values: Dictionary::Any(values),
+                ..
+            } => values.get(self.code(row)?).and_then(dynamic),
+            _ => None,
         }
     }
 
@@ -475,6 +555,28 @@ impl<'a> Column<'a> {
         }
     }
 
+    pub fn null(&self, row: usize) -> bool {
+        if self.foreign() {
+            return self.resolved().null(row);
+        }
+        if !self.valid(row) {
+            return true;
+        }
+        match self.values {
+            Values::Dec(_) | Values::Scaled { .. } | Values::I64(_) | Values::F64(_) => {
+                self.number(row).is_none()
+            }
+            Values::Bool { .. } => self.boolean(row).is_none(),
+            Values::Any(v) => v.get(row).is_none_or(|v| matches!(v, Variable::Null)),
+            Values::Date(dates) => dates.get(row).is_none(),
+            Values::Dict { values, .. } => {
+                self.code(row).is_none_or(|code| values.column().null(code))
+            }
+            Values::List { .. } | Values::Struct { .. } => false,
+            _ => self.text(row).is_none(),
+        }
+    }
+
     pub fn variable(&self, row: usize) -> Variable {
         if self.foreign() {
             return self.resolved().variable(row);
@@ -488,6 +590,9 @@ impl<'a> Column<'a> {
             }
             Values::Bool { .. } => self.boolean(row).map_or(Variable::Null, Variable::Bool),
             Values::Any(v) => v.get(row).cloned().unwrap_or(Variable::Null),
+            Values::Date(dates) => dates.get(row).map_or(Variable::Null, |date| {
+                crate::lane::date::Date(*date).variable()
+            }),
             Values::Dict { values, .. } => self
                 .code(row)
                 .map_or(Variable::Null, |code| values.variable(code)),
@@ -519,15 +624,63 @@ impl<'a> Column<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct Columns<'a> {
     pub rows: usize,
-    pub columns: Vec<(&'a str, Column<'a>)>,
+    columns: Vec<(&'a str, Column<'a>)>,
+    base: &'a [(&'a str, Column<'a>)],
+}
+
+impl<'a> std::ops::Index<usize> for Columns<'a> {
+    type Output = (&'a str, Column<'a>);
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match index.checked_sub(self.base.len()) {
+            Some(at) => &self.columns[at],
+            None => &self.base[index],
+        }
+    }
 }
 
 impl<'a> Columns<'a> {
     pub fn new(rows: usize) -> Self {
+        Self::with_capacity(rows, 0)
+    }
+
+    pub fn with_capacity(rows: usize, capacity: usize) -> Self {
         Self {
             rows,
-            columns: Vec::new(),
+            columns: Vec::with_capacity(capacity),
+            base: &[],
         }
+    }
+
+    pub fn over(&'a self) -> Self {
+        match self.base.is_empty() {
+            true => Self {
+                rows: self.rows,
+                columns: Vec::new(),
+                base: &self.columns,
+            },
+            false => Self {
+                rows: self.rows,
+                columns: self.columns.clone(),
+                base: self.base,
+            },
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.base.len() + self.columns.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<&(&'a str, Column<'a>)> {
+        (index < self.len()).then(|| &self[index])
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(&'a str, Column<'a>)> {
+        self.base.iter().chain(&self.columns)
     }
 
     pub fn column(mut self, path: &'a str, column: Column<'a>) -> Self {
@@ -541,25 +694,27 @@ impl<'a> Columns<'a> {
     }
 
     pub fn resolved(&self) -> Option<Columns<'a>> {
-        self.columns
-            .iter()
+        self.iter()
             .any(|(_, column)| column.foreign())
             .then(|| Columns {
                 rows: self.rows,
                 columns: self
-                    .columns
                     .iter()
                     .map(|(path, column)| (*path, column.resolved()))
                     .collect(),
+                base: &[],
             })
     }
 
     pub fn find(&self, path: &str) -> Option<usize> {
-        self.columns.iter().rposition(|(p, _)| *p == path)
+        match self.columns.iter().rposition(|(p, _)| *p == path) {
+            Some(at) => Some(self.base.len() + at),
+            None => self.base.iter().rposition(|(p, _)| *p == path),
+        }
     }
 
     pub fn bind(&self, path: &str) -> Binding {
-        let covered = self.columns.iter().any(|(p, _)| DotPath::nested(p, path));
+        let covered = self.iter().any(|(p, _)| DotPath::nested(p, path));
         match (covered, self.find(path)) {
             (true, _) => Binding::Row,
             (false, Some(i)) => Binding::Column(i),
@@ -569,7 +724,7 @@ impl<'a> Columns<'a> {
 
     pub fn row_of(&self, roots: &[std::sync::Arc<str>], row: usize) -> Variable {
         let object = Variable::empty_object();
-        for (path, column) in &self.columns {
+        for (path, column) in self.iter() {
             let wanted = roots.iter().any(|root| {
                 path.strip_prefix(root.as_ref())
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
@@ -579,10 +734,7 @@ impl<'a> Columns<'a> {
             }
             let column = column.resolved();
             let nested = matches!(column.values, Values::Any(_))
-                && self
-                    .columns
-                    .iter()
-                    .any(|(other, _)| DotPath::under(other, path));
+                && self.iter().any(|(other, _)| DotPath::under(other, path));
             let value = match nested {
                 true => column.variable(row).depth_clone(usize::MAX),
                 false => column.variable(row),
@@ -596,7 +748,7 @@ impl<'a> Columns<'a> {
 
     pub fn row(&self, row: usize) -> Variable {
         let object = Variable::empty_object();
-        for (path, column) in &self.columns {
+        for (path, column) in self.iter() {
             let column = column.resolved();
             let value = match column.values {
                 Values::Any(_) => column.variable(row).depth_clone(usize::MAX),

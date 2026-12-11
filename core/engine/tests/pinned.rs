@@ -70,6 +70,16 @@ fn options(trace: TraceFormat, now: &str, seed: u64) -> EvaluationOptions {
     }
 }
 
+fn restored(trace: Value, request: &Variable) -> Value {
+    let back = zen_engine::trace::restore(zen_engine::trace::RestoreArgs {
+        trace: zen_engine::trace::Input::Json(&trace.to_string()),
+        request: zen_engine::trace::Input::Variable(request),
+        documents: None,
+    })
+    .expect("restore");
+    serde_json::to_value(&back).unwrap()
+}
+
 fn untimed(v: Value) -> Value {
     match v {
         Value::Object(map) => Value::Object(
@@ -288,6 +298,22 @@ fn function_nodes_see_the_pinned_clock_and_stream() {
 }
 
 #[test]
+fn function_node_expressions_use_the_pinned_context() {
+    let d = graph(json!({
+        "id": "calc", "name": "calc", "type": "functionNode",
+        "content": {"source": "import zen from 'zen';\nexport const handler = async (input) => ({ t: zen.evaluateExpression('d().timestamp()', {}), today: zen.evaluateExpression('d().isToday()', {}), zone: zen.evaluateExpression('d().offsetName()', {}), r: zen.evaluateExpression('rand(1000000)', {}), x: zen.evaluateExpression('x + 1', input), big: zen.evaluateUnaryExpression('> 10', { $: input.x }) })"}
+    }));
+    let (a, _) = evaluated(&d, 11, options(TraceFormat::Off, NOW, 5));
+    assert_eq!(a["t"], json!(1_793_784_600_125i64));
+    assert_eq!(a["today"], json!(true));
+    assert_eq!(a["zone"], json!("Europe/Berlin"));
+    assert_eq!(a["x"], json!(12));
+    assert_eq!(a["big"], json!(true));
+    let (b, _) = evaluated(&d, 11, options(TraceFormat::Off, NOW, 5));
+    assert_eq!(a, b);
+}
+
+#[test]
 fn batch_rows_replay_alone() {
     let d = expressions();
     let inputs: Vec<Variable> = (0..6).map(input).collect();
@@ -328,7 +354,11 @@ fn columnar_rows_replay_alone() {
             assert_eq!(got, alone, "row {row}");
             if trace == TraceFormat::V1 {
                 let t: Value = serde_json::from_str(&output.trace_json(row).unwrap()).unwrap();
-                assert_eq!(untimed(t), untimed(doc.unwrap()));
+                let request = input(row as i64);
+                assert_eq!(
+                    untimed(restored(t, &request)),
+                    untimed(restored(doc.unwrap(), &request))
+                );
             }
         }
     }

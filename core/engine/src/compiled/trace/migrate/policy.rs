@@ -1,6 +1,7 @@
 pub(crate) use super::super::format::policy::*;
 use super::core::{
-    dot_to_ptr, envelope, escape, is_ref, pack, ptr_to_dot, ref_in, ref_out, unescape, Seg,
+    dot_to_ptr, envelope, escape, is_ref, pack, ptr_to_dot, ref_in, ref_out, same_prim, unescape,
+    Seg,
 };
 use super::sim::{
     apply_delta, find_alias, get, list_delta, props_of, reads_of, split, write_paths, Alias, Info,
@@ -702,6 +703,49 @@ fn reads_out(base: &[String], reads: &[String]) -> Option<Val> {
     Some(strs(reads))
 }
 
+fn named_rows(sim: &mut Sim, block: Option<&Val>, policy: Option<&Val>, rec: &mut Obj, det: &Obj) {
+    if rec.get("kind").and_then(|kind| kind.as_str()) != Some("decisionTable") {
+        return;
+    }
+    let rows = match rec
+        .get("rows")
+        .or_else(|| det.get("trace")?.get("matchedRows"))
+    {
+        Some(Val::Arr(rows)) => rows.clone(),
+        _ => return,
+    };
+    let block = block.unwrap_or(&Val::Null);
+    let doc = doc_for(sim, block, policy, "decisionTable", &[], &rows);
+    let Some(info) = sim.info(doc, block) else {
+        return;
+    };
+    let rules = info.d.get("rules").and_then(|rules| rules.as_arr());
+    let id = |row: &Val| {
+        let index = row.as_usize()?;
+        rules?
+            .get(index)?
+            .get("_id")
+            .filter(|id| id.as_str().is_some_and(|id| !id.is_empty()))
+            .cloned()
+    };
+    if !rows.iter().any(|row| id(row).is_some()) {
+        return;
+    }
+    let named = rows
+        .iter()
+        .map(|row| match id(row) {
+            Some(id) => {
+                let mut entry = Obj::with_capacity(2);
+                entry.insert(k("index"), row.clone());
+                entry.insert(k("id"), id);
+                Val::obj(entry)
+            }
+            None => row.clone(),
+        })
+        .collect();
+    rec.insert(k("rows"), Val::arr(named));
+}
+
 fn inst_of(e: &Obj) -> Option<String> {
     e.get("instancePath").map(js_string)
 }
@@ -799,6 +843,7 @@ fn to_record(sim: &mut Sim, e: &Obj, derive: bool, def: Absent) -> R<Recorded> {
     for (key, v) in t.details.iter() {
         details.insert(key.clone(), v.clone());
     }
+    named_rows(sim, block.as_ref(), e.get("policyPath"), &mut rec, &details);
     mark_absent(
         &mut rec,
         "operandsAbsent",

@@ -42,6 +42,9 @@ pub enum EvaluationError<T = crate::workspace::types::Trace> {
     #[error("goal property '{0}' not found in policy")]
     GoalNotFound(Arc<str>),
 
+    #[error("V2 engine cannot evaluate this yet: {0}")]
+    Unsupported(Arc<str>),
+
     #[error(
         "missing required inputs [{}] for goals [{}]",
         FormatList(.missing),
@@ -93,6 +96,10 @@ impl<T: serde::Serialize> EvaluationError<T> {
             Self::GoalNotFound(name) => {
                 map.serialize_entry("kind", "GoalNotFound")?;
                 map.serialize_entry("goal", name)?;
+            }
+            Self::Unsupported(reason) => {
+                map.serialize_entry("kind", "Unsupported")?;
+                map.serialize_entry("reason", reason)?;
             }
             Self::MissingRequiredInputs { goals, missing } => {
                 map.serialize_entry("kind", "MissingRequiredInputs")?;

@@ -383,7 +383,10 @@ impl<'a> Records<'a> {
     }
 
     pub fn object(fields: &[Field<'a>], item: usize) -> Variable {
-        if fields.iter().any(|(key, _, _)| !DotPath::plain(key.as_str())) {
+        if fields
+            .iter()
+            .any(|(key, _, _)| !DotPath::plain(key.as_str()))
+        {
             let object = Variable::empty_object();
             for (key, leaf, present) in fields {
                 if Bits::get(present, item) {

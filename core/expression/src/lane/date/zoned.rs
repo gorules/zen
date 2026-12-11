@@ -94,7 +94,10 @@ impl Zoned {
             DurationUnit::Quarter => {
                 let month = Month::try_from((first.quarter() * 3) as u8).ok()?;
                 let moved = first.with_month(month.number_from_month())?;
-                [Some(moved), moved.with_day(month.num_days(first.year())? as u32)]
+                [
+                    Some(moved),
+                    moved.with_day(month.num_days(first.year())? as u32),
+                ]
             }
             DurationUnit::Year => {
                 let moved = first.with_month(12)?;

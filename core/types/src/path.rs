@@ -116,7 +116,9 @@ mod tests {
 
     #[test]
     fn escaped_segments_round_trip_and_never_split() {
-        for key in ["a", "a.b", "", ".", "\\", "a\\:b", "\\:", "x.y.z", "\\\\.", "é.ü"] {
+        for key in [
+            "a", "a.b", "", ".", "\\", "a\\:b", "\\:", "x.y.z", "\\\\.", "é.ü",
+        ] {
             let escaped = DotPath::escape(key);
             assert!(!escaped.contains('.'), "{key:?} -> {escaped:?}");
             assert_eq!(DotPath::unescape(&escaped), key, "{key:?} -> {escaped:?}");

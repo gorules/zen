@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-
 use crate::compiled::policy::blocks::{MatchSelection, TableSelection};
 use crate::policy::blocks::BlockReadPlan;
 

@@ -80,5 +80,4 @@ impl Fallback {
     pub fn fell(&self) -> usize {
         self.fell
     }
-
 }

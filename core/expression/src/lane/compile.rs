@@ -462,9 +462,7 @@ impl<'a> LaneCompiler<'a> {
         for target in &path {
             match target {
                 FetchFastTarget::Begin => {}
-                FetchFastTarget::String(s) if DotPath::plain(s) => {
-                    segments.push(s.clone())
-                }
+                FetchFastTarget::String(s) if DotPath::plain(s) => segments.push(s.clone()),
                 FetchFastTarget::Root => return Some((Reg::MAX, Vec::new())),
                 _ => {
                     opaque = true;
@@ -833,9 +831,7 @@ impl<'a> LaneCompiler<'a> {
             Node::Member {
                 node,
                 property: Node::String(p),
-            } if DotPath::plain(p) => {
-                self.node_key(node).map(|k| format!("{k}.{p}"))
-            }
+            } if DotPath::plain(p) => self.node_key(node).map(|k| format!("{k}.{p}")),
             Node::FunctionCall {
                 kind: FunctionKind::Closure(ClosureFunction::Filter),
                 arguments,
@@ -1917,7 +1913,10 @@ impl<'a> LaneCompiler<'a> {
         match node {
             Node::Null | Node::Bool(_) | Node::Number(_) | Node::String(_) => true,
             Node::Identifier(name) => !name.starts_with('$') && self.named_relation(node).is_none(),
-            Node::Member { node: inner, property } => {
+            Node::Member {
+                node: inner,
+                property,
+            } => {
                 !Self::dollar_rooted(node)
                     && self.named_relation(node).is_none()
                     && self.shareable(inner)

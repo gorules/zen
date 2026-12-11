@@ -45,7 +45,10 @@ fn outcomes(ws: &PolicyWorkspace, input: serde_json::Value) -> [String; 3] {
 
 fn fails(ws: &PolicyWorkspace, input: serde_json::Value) {
     for outcome in outcomes(ws, input) {
-        assert!(outcome != "ok" && !outcome.contains("cannot evaluate this yet"), "{outcome}");
+        assert!(
+            outcome != "ok" && !outcome.contains("cannot evaluate this yet"),
+            "{outcome}"
+        );
     }
 }
 
@@ -95,8 +98,14 @@ fn a_failing_member_condition_fails_the_row() {
             blocks: [{assertion: "item.ok", conditions: ["item.a in [1..5]", "item.b in [1..5]"]}],
         }"#,
     );
-    fails(&ws, json!({"order": {"items": [{"a": 1, "b": null}, {"a": null, "b": 1}]}}));
-    fails(&ws, json!({"order": {"items": [{"a": null, "b": null}, {"a": 1, "b": 1}]}}));
+    fails(
+        &ws,
+        json!({"order": {"items": [{"a": 1, "b": null}, {"a": null, "b": 1}]}}),
+    );
+    fails(
+        &ws,
+        json!({"order": {"items": [{"a": null, "b": null}, {"a": 1, "b": 1}]}}),
+    );
 }
 
 #[test]
@@ -124,6 +133,12 @@ fn a_failing_member_arm_value_fails_the_row() {
             blocks: [{match: "item.band", arms: [["item.a == null", "item.a in [1..5]"], ["", "item.b in [1..5]"]]}],
         }"#,
     );
-    fails(&ws, json!({"order": {"items": [{"a": 1, "b": null}, {"a": null, "b": 1}]}}));
-    fails(&ws, json!({"order": {"items": [{"a": null, "b": null}, {"a": 1, "b": null}]}}));
+    fails(
+        &ws,
+        json!({"order": {"items": [{"a": 1, "b": null}, {"a": null, "b": 1}]}}),
+    );
+    fails(
+        &ws,
+        json!({"order": {"items": [{"a": null, "b": null}, {"a": 1, "b": null}]}}),
+    );
 }

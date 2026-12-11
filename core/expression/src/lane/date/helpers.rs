@@ -329,7 +329,9 @@ mod iso_tests {
                 4 => {
                     let sign = if next(2) == 0 { '+' } else { '-' };
                     let (oh, om) = (next(26), next(62));
-                    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}{sign}{oh:02}:{om:02}")
+                    format!(
+                        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}{sign}{oh:02}:{om:02}"
+                    )
                 }
                 5 => format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}"),
                 6 => format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{sec:02}.5Z"),

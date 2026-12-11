@@ -609,9 +609,8 @@ impl Executor {
             f.views.push(*dst);
             return;
         }
-        let at = |f: &Frame<M>, lane: usize| {
-            f.elements.get(lane).copied().unwrap_or_default() as usize
-        };
+        let at =
+            |f: &Frame<M>, lane: usize| f.elements.get(lane).copied().unwrap_or_default() as usize;
         if !Self::fill_codes(f, (site, *dst), &field, active, at) {
             let dense = parent.validity.is_none() && active.count() * 2 >= f.width;
             if let (Some(origin), true) = (f.origin, dense) {

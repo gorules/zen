@@ -404,8 +404,14 @@ impl<'a> GraphRun<'a> {
                 goals: &[],
                 input,
             };
-            self.collector
-                .compare(mode, stat, sample(), &want, &got, std::env::var_os("ZEN_DIFF_STRICT").is_none());
+            self.collector.compare(
+                mode,
+                stat,
+                sample(),
+                &want,
+                &got,
+                std::env::var_os("ZEN_DIFF_STRICT").is_none(),
+            );
             mutated |= self
                 .collector
                 .mutated(mode, stat, sample(), input, &columns.row(at));

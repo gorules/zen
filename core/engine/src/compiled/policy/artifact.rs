@@ -330,7 +330,10 @@ impl<'p, 'l, 'r, 'c> Steps<'p, 'l, 'r, 'c> {
                     && (i + 1 == last
                         || !matches!(column.values, zen_expression::lane::Values::Struct { .. }));
             }
-            if !step.under.any(self.columns, |column| Self::solid(column, rows)) {
+            if !step
+                .under
+                .any(self.columns, |column| Self::solid(column, rows))
+            {
                 return false;
             }
         }
@@ -359,7 +362,10 @@ impl<'p, 'l, 'r, 'c> Steps<'p, 'l, 'r, 'c> {
                     _ => false,
                 };
             }
-            if !step.under.any(self.columns, |column| Self::exists(column, row)) {
+            if !step
+                .under
+                .any(self.columns, |column| Self::exists(column, row))
+            {
                 return step.absent;
             }
         }

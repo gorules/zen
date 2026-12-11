@@ -1192,21 +1192,14 @@ mod calendar_tests {
         for round in 0..2 {
             for (at, text) in texts.iter().enumerate() {
                 let tz = zones[(at + round) % zones.len()];
-                let (kept, parsed) = (
-                    remembered(text, tz),
-                    super::Date::from_text(text, tz),
-                );
+                let (kept, parsed) = (remembered(text, tz), super::Date::from_text(text, tz));
                 assert_eq!(kept.0, parsed.0, "{text} in {tz}");
                 assert_eq!(
                     kept.0.map(|at| at.timezone()),
                     parsed.0.map(|at| at.timezone()),
                     "{text} in {tz}"
                 );
-                assert_eq!(
-                    remembered(text, tz).0,
-                    parsed.0,
-                    "{text} in {tz} again"
-                );
+                assert_eq!(remembered(text, tz).0, parsed.0, "{text} in {tz} again");
             }
         }
     }

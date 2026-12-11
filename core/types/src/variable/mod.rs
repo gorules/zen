@@ -264,18 +264,20 @@ impl Variable {
             };
             return object.borrow_mut().insert_str(key, variable);
         };
-        let head = parts.split('.').try_fold(self.shallow_clone(), |var, part| match var {
-            Variable::Object(obj) => {
-                let mut obj_ref = obj.borrow_mut();
-                if let Some(existing) = obj_ref.get_str(part) {
-                    return Some(existing.shallow_clone());
+        let head = parts
+            .split('.')
+            .try_fold(self.shallow_clone(), |var, part| match var {
+                Variable::Object(obj) => {
+                    let mut obj_ref = obj.borrow_mut();
+                    if let Some(existing) = obj_ref.get_str(part) {
+                        return Some(existing.shallow_clone());
+                    }
+                    let fresh = Self::empty_object();
+                    obj_ref.insert_str(part, fresh.shallow_clone());
+                    Some(fresh)
                 }
-                let fresh = Self::empty_object();
-                obj_ref.insert_str(part, fresh.shallow_clone());
-                Some(fresh)
-            }
-            _ => None,
-        })?;
+                _ => None,
+            })?;
         let Variable::Object(object_ref) = head else {
             return None;
         };
@@ -294,19 +296,21 @@ impl Variable {
                 .borrow_mut()
                 .insert_str(&DotPath::unescape(path), variable);
         };
-        let head = parts.split('.').try_fold(self.shallow_clone(), |var, part| match var {
-            Variable::Object(obj) => {
-                let part = DotPath::unescape(part);
-                let mut obj_ref = obj.borrow_mut();
-                if let Some(existing) = obj_ref.get_str(&part) {
-                    return Some(existing.shallow_clone());
+        let head = parts
+            .split('.')
+            .try_fold(self.shallow_clone(), |var, part| match var {
+                Variable::Object(obj) => {
+                    let part = DotPath::unescape(part);
+                    let mut obj_ref = obj.borrow_mut();
+                    if let Some(existing) = obj_ref.get_str(&part) {
+                        return Some(existing.shallow_clone());
+                    }
+                    let fresh = Self::empty_object();
+                    obj_ref.insert_str(&part, fresh.shallow_clone());
+                    Some(fresh)
                 }
-                let fresh = Self::empty_object();
-                obj_ref.insert_str(&part, fresh.shallow_clone());
-                Some(fresh)
-            }
-            _ => None,
-        })?;
+                _ => None,
+            })?;
         let Variable::Object(object) = head else {
             return None;
         };

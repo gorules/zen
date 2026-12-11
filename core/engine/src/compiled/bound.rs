@@ -146,10 +146,7 @@ impl<'a> Bound<'a> {
         }
         Self::SPECIALIZED.with_borrow_mut(|cache| {
             cache.get_or_insert_with((p.id, signature), || {
-                program
-                    .specialize_bound(columns, bind)
-                    .ok()
-                    .map(Rc::new)
+                program.specialize_bound(columns, bind).ok().map(Rc::new)
             })
         })
     }

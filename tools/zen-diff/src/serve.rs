@@ -29,8 +29,8 @@ impl Server {
     }
 
     pub fn run(&self, host: &str, port: u16) -> Result<()> {
-        let listener = TcpListener::bind((host, port))
-            .with_context(|| format!("binding {host}:{port}"))?;
+        let listener =
+            TcpListener::bind((host, port)).with_context(|| format!("binding {host}:{port}"))?;
         eprintln!(
             "zen-diff: serving {} on http://{host}:{port}",
             self.dir.display()
@@ -101,7 +101,11 @@ impl Server {
         let file = object
             .get("case_file")
             .and_then(Value::as_str)
-            .filter(|file| Path::new(file).components().all(|part| matches!(part, Component::Normal(_))))
+            .filter(|file| {
+                Path::new(file)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            })
             .map(|file| self.dir.join(file));
         if let (None | Some(Value::Null), Some(file)) = (object.get("case"), file) {
             if let Ok(text) = std::fs::read_to_string(file) {

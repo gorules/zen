@@ -125,11 +125,9 @@ impl Array {
             }
             (kind @ (Kind::Num | Kind::Bool | Kind::Str), Some((valid, wide))) => Array {
                 values: match kind {
-                    Kind::Num => Store::numbers(
-                        child.mantissas().to_vec(),
-                        child.scales().to_vec(),
-                        &wide,
-                    ),
+                    Kind::Num => {
+                        Store::numbers(child.mantissas().to_vec(), child.scales().to_vec(), &wide)
+                    }
                     Kind::Bool => Store::Bool(child.bools().to_vec()),
                     _ => Store::Text {
                         offsets: ends(child.offsets())?,

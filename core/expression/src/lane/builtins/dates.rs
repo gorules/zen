@@ -296,9 +296,9 @@ impl Dates {
                 let value = Self::number(args, 2).ok()?.to_u32()?;
                 Self::unit(args, 1).ok().map(|unit| Shift::Set(unit, value))
             }
-            DateMethod::Tz if args.len() == 2 => {
-                Tz::from_str(&Self::str(args, 1).ok()?).ok().map(Shift::Zone)
-            }
+            DateMethod::Tz if args.len() == 2 => Tz::from_str(&Self::str(args, 1).ok()?)
+                .ok()
+                .map(Shift::Zone),
             _ => None,
         }
     }

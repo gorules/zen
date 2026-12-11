@@ -1163,7 +1163,9 @@ impl Sureness<'_> {
             (PropertyTypeIr::Date, _) if Self::string(column) => {
                 let tz = zen_expression::context::system_timezone();
                 let odd = zen_expression::DateValue::reading(tz, |read| {
-                    Self::odd(column, len, |bytes| bytes.is_empty() || read(bytes).is_some())
+                    Self::odd(column, len, |bytes| {
+                        bytes.is_empty() || read(bytes).is_some()
+                    })
                 });
                 self.refused(kind, column, odd)
             }

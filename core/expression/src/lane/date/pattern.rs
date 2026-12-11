@@ -228,12 +228,15 @@ mod tests {
             state ^= state << 17;
             state % n
         };
-        let patterns: Vec<(Pattern, &str)> = PATTERNS.iter().map(|p| (Pattern::new(p), *p)).collect();
-        assert!(patterns
-            .iter()
-            .filter(|(p, _)| matches!(p, Pattern::Plain(_)))
-            .count()
-            >= 10);
+        let patterns: Vec<(Pattern, &str)> =
+            PATTERNS.iter().map(|p| (Pattern::new(p), *p)).collect();
+        assert!(
+            patterns
+                .iter()
+                .filter(|(p, _)| matches!(p, Pattern::Plain(_)))
+                .count()
+                >= 10
+        );
         for _ in 0..60_000 {
             let seconds = match next(4) {
                 0 => next(400_000_000_000) as i64 - 200_000_000_000,
@@ -258,7 +261,10 @@ mod tests {
                 );
             }
         }
-        let edge = Utc.with_ymd_and_hms(999, 1, 2, 3, 4, 5).unwrap().with_timezone(&Tz::UTC);
+        let edge = Utc
+            .with_ymd_and_hms(999, 1, 2, 3, 4, 5)
+            .unwrap()
+            .with_timezone(&Tz::UTC);
         for (pattern, text) in &patterns {
             assert_eq!(pattern.render(&edge, text), edge.format(text).to_string());
         }

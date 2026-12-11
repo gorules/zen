@@ -364,11 +364,7 @@ impl Shredder {
         match value {
             Variable::Object(map) => {
                 let map = map.borrow();
-                if (map.is_empty() && !root)
-                    || map
-                        .iter()
-                        .any(|(key, _)| !DotPath::plain(key))
-                {
+                if (map.is_empty() && !root) || map.iter().any(|(key, _)| !DotPath::plain(key)) {
                     out(path, value.clone());
                     return;
                 }
@@ -400,9 +396,7 @@ impl Shredder {
             Variable::Object(map) => {
                 let map = map.borrow();
                 if (map.is_empty() && node != 0)
-                    || map
-                        .iter()
-                        .any(|(key, _)| !DotPath::plain(key))
+                    || map.iter().any(|(key, _)| !DotPath::plain(key))
                     || (!self.whole.is_empty() && self.whole.contains(&self.nodes[node].path))
                 {
                     self.put(node, row, value.clone());

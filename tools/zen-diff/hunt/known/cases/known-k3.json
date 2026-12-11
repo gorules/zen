@@ -1,0 +1,59 @@
+{
+  "graph": {
+    "raw": {
+      "edges": [
+        {
+          "id": "e0",
+          "sourceHandle": null,
+          "sourceId": "input",
+          "targetId": "f"
+        },
+        {
+          "id": "e1",
+          "sourceHandle": null,
+          "sourceId": "f",
+          "targetId": "output"
+        }
+      ],
+      "nodes": [
+        {
+          "content": {},
+          "id": "input",
+          "name": "input",
+          "type": "inputNode"
+        },
+        {
+          "content": {
+            "source": "export const handler = async (input) => ({ keys: Object.keys(input.o) });"
+          },
+          "id": "f",
+          "name": "f",
+          "type": "functionNode"
+        },
+        {
+          "content": {},
+          "id": "output",
+          "name": "output",
+          "type": "outputNode"
+        }
+      ]
+    }
+  },
+  "name": "columns return object keys sorted instead of in input order",
+  "rows": [
+    {
+      "o": {
+        "z": 1,
+        "y": 2
+      }
+    },
+    {
+      "o": {
+        "b": 1,
+        "a": 3,
+        "10": 2,
+        "2": 4
+      }
+    }
+  ]
+}

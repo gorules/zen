@@ -1,0 +1,9 @@
+{
+  name: "indexed mapped list",
+  graph: {nodes: [{expression: "calc", fields: [["mapped", "map(items, #.code)"], ["read", "$.mapped[0].price"], ["total", "sum(map(items ?? [], #.price))"]]}]},
+  rows: [
+    {items: [{code: "A", price: 1, tags: ["x"]}, {code: "B", price: 2, tags: []}]},
+    {items: [{code: "C", price: 3, tags: ["y", "z"]}]},
+    {items: [{code: "D", price: 4.5, tags: []}, {code: "E", price: 5, tags: ["q"]}, {code: "F", price: 6, tags: []}]},
+  ],
+}

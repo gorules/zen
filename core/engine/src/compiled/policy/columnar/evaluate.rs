@@ -1,0 +1,515 @@
+use super::output::output;
+use super::trace::{Cx, Recorder, Render, Rendered};
+use super::{ByBlock, Fallback, Pass, Sheet};
+use crate::compiled::census::Census;
+use crate::compiled::diagnostics::Paths;
+use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
+use crate::compiled::policy::entity::Entity;
+use crate::compiled::policy::{Failures, PolicyPlan, Rows};
+use crate::compiled::shred::Shred;
+use crate::compiled::trace::{PolicyTrace, TraceFormat, Tracing};
+use crate::compiled::ColumnarOutput;
+use crate::workspace::{EvaluateRequest, EvaluationError};
+use std::cell::OnceCell;
+use std::sync::Arc;
+use zen_expression::context::EvaluationContext;
+use zen_expression::lane::Columns;
+use zen_expression::Variable;
+
+impl PolicyPlan {
+    fn safe(&self, artifact: &EvalArtifact) -> &[Iteration] {
+        self.safe.get_or_init(|| {
+            let mut found: Vec<Iteration> = Vec::new();
+            for (name, path, owner) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
+                if !found.iter().any(|(_, p, _)| p == path) {
+                    found.push((name.clone(), path.clone(), owner.clone()));
+                }
+            }
+            found.retain(|(name, path, _)| {
+                self.members_safe(name, path) && self.readers_safe(artifact, path)
+            });
+            found
+        })
+    }
+
+    fn entities<'a>(
+        &self,
+        artifact: &EvalArtifact,
+        sheet: &mut Sheet<'a>,
+        columns: &Columns<'a>,
+    ) -> Vec<Entity<'a>> {
+        self.safe(artifact)
+            .iter()
+            .filter_map(|(name, path, owner)| {
+                let (name, path, owner) = (name.clone(), path.clone(), owner.clone());
+                let listed = sheet
+                    .entries
+                    .iter()
+                    .position(|e| e.input && e.path == path)
+                    .and_then(|entry| {
+                        let column = columns.get(entry)?.1;
+                        Entity::new(name.clone(), path.clone(), owner.clone(), entry, column)
+                            .or_else(|| {
+                                Shred::entity(&column, sheet.rows).map(|shred| {
+                                    Entity::shredded(
+                                        name.clone(),
+                                        path.clone(),
+                                        owner.clone(),
+                                        entry,
+                                        shred,
+                                    )
+                                })
+                            })
+                    });
+                let entity = match listed {
+                    Some(mut entity) => {
+                        let objects = sheet.unlisted(&path);
+                        if !objects.is_empty() {
+                            let mut hosted = entity.hosted.as_deref().unwrap_or_default().to_vec();
+                            hosted.extend(objects);
+                            hosted.sort_unstable();
+                            hosted.dedup();
+                            entity.hosted = Some(hosted.into());
+                        }
+                        entity
+                    }
+                    None => {
+                        let (entry, single) = sheet.gathered(&path)?;
+                        let column = sheet.entries[entry].leaf.column();
+                        let shred = Shred::entity(&column, sheet.rows)?;
+                        let mut entity = Entity::shredded(name, path.clone(), owner, entry, shred);
+                        entity.single = Some(single.into());
+                        entity
+                    }
+                };
+                Some(entity)
+            })
+            .collect()
+    }
+
+    fn absent(&self, sheet: &Sheet) -> Vec<Arc<str>> {
+        let missing = |path: &str| {
+            !sheet
+                .entries
+                .iter()
+                .any(|e| match Sheet::related(&e.path, path) {
+                    Some(std::cmp::Ordering::Less) => {
+                        let rest = &path[e.path.len() + 1..];
+                        (0..sheet.rows).any(|row| {
+                            e.leaf
+                                .get(row)
+                                .dot(rest)
+                                .is_some_and(|value| !matches!(value, Variable::Null))
+                        })
+                    }
+                    related => related.is_some(),
+                })
+                && !sheet.refs.iter().any(|r| Sheet::related(r, path).is_some())
+                && self.flats().enumerate().all(|(block, plan)| {
+                    plan.iteration.is_some()
+                        || !self
+                            .rule(block)
+                            .kind
+                            .write_sites()
+                            .iter()
+                            .any(|site| Sheet::related(&site.path, path).is_some())
+                })
+        };
+        let mut absent: Vec<Arc<str>> = Vec::new();
+        for (_, path, _) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
+            if !absent.contains(path) && missing(path) {
+                absent.push(path.clone());
+            }
+        }
+        absent
+    }
+
+    #[cold]
+    fn unentitied(&self, artifact: &EvalArtifact, sheet: &Sheet) {
+        let safe = self.safe(artifact);
+        let mut seen: Vec<&Arc<str>> = Vec::new();
+        for (name, path, _) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
+            if seen.contains(&path) || sheet.entities.iter().any(|e| e.path == *path) {
+                continue;
+            }
+            seen.push(path);
+            let why = if !safe.iter().any(|(_, p, _)| p == path) {
+                match (
+                    self.members_safe(name, path),
+                    self.readers_safe(artifact, path),
+                ) {
+                    (false, _) => "members not safe",
+                    (_, false) => "readers not safe",
+                    _ => "?",
+                }
+            } else {
+                match sheet
+                    .entries
+                    .iter()
+                    .position(|e| e.input && e.path == *path)
+                {
+                    None if sheet.entries.iter().any(|e| {
+                        Sheet::related(&e.path, path) == Some(std::cmp::Ordering::Greater)
+                    }) =>
+                    {
+                        "path is an object of columns"
+                    }
+                    None => "no input column",
+                    Some(_) => "nested columns or unshreddable list",
+                }
+            };
+            Census::record(format!("policy no entity | {why}"), 0, 0);
+        }
+    }
+
+    #[cold]
+    fn refusals(&self) {
+        for (block, plan) in self.flats().enumerate() {
+            if let (Some(why), None) = (plan.refused(), &plan.table) {
+                let table = match &self.rule(block).kind {
+                    crate::policy::blocks::BlockKind::DecisionTable(ir) => {
+                        crate::compiled::table::Table::compile(
+                            crate::compiled::table::TableIr::policy(ir),
+                        )
+                        .err()
+                    }
+                    _ => None,
+                };
+                Census::record(
+                    format!(
+                        "policy block refused | {} | {why} | {}",
+                        self.rule(block).id,
+                        table.unwrap_or_default()
+                    ),
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
+    fn members_safe(&self, name: &str, path: &str) -> bool {
+        let prefix = format!("{name}.");
+        self.flats().enumerate().all(|(block, plan)| {
+            let Some((_, own, _)) = &plan.iteration else {
+                return true;
+            };
+            if Sheet::related(own, path) == Some(std::cmp::Ordering::Greater) {
+                return false;
+            }
+            if own.as_ref() != path {
+                return true;
+            }
+            if plan.native().is_none() && plan.table.is_none() {
+                return self.rule(block).kind.write_sites().iter().all(|site| {
+                    site.path
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|f| !f.is_empty())
+                });
+            }
+            let Some((_, keys)) = Pass::block(self, block) else {
+                return false;
+            };
+            keys.iter().all(|key| {
+                key.is_empty()
+                    || key
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|f| !f.is_empty())
+            })
+        })
+    }
+
+    pub(super) fn readers_safe(&self, artifact: &EvalArtifact, path: &str) -> bool {
+        (0..self.blocks.rules.len()).all(|block| {
+            let rule = self.rule(block);
+            if self
+                .flat(block)
+                .iteration
+                .as_ref()
+                .is_some_and(|(_, own, _)| own.as_ref() == path)
+            {
+                return true;
+            }
+            let writes = rule
+                .kind
+                .write_sites()
+                .iter()
+                .any(|site| Sheet::related(&site.path, path).is_some());
+            let reads = artifact
+                .reads
+                .get(&self.blocks.refs[block])
+                .map_or(Vec::new(), |reads| {
+                    reads
+                        .iter()
+                        .filter_map(|read| Sheet::related(&read.path, path))
+                        .collect::<Vec<_>>()
+                });
+            if writes {
+                return false;
+            }
+            reads.is_empty()
+                || matches!(
+                    (
+                        self.flat(block).native(),
+                        &self.flat(block).table,
+                        &self.flat(block).iteration
+                    ),
+                    (Some(_), _, None) | (None, Some(_), None)
+                )
+                || (self.flat(block).iteration.is_some()
+                    && (self.flat(block).native().is_some() || self.flat(block).table.is_some()))
+        })
+    }
+
+    pub(crate) fn evaluate_columns<'a>(
+        &self,
+        artifact: &EvalArtifact,
+        policy_path: &Arc<str>,
+        goals: &[Arc<str>],
+        columns: &'a Columns<'a>,
+        context: &EvaluationContext,
+        format: TraceFormat,
+    ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
+        let uniform = |_| format;
+        let tracing = format.is_on().then_some(Tracing {
+            extras: false,
+            format: &uniform,
+        });
+        let (mut output, rendered) = self.evaluate_shredded(
+            artifact,
+            policy_path,
+            goals,
+            columns,
+            None,
+            None,
+            context,
+            false,
+            tracing,
+        );
+        output.errors.resize_with(output.rows, || None);
+        (output, rendered.traces.into_vec())
+    }
+
+    pub(crate) fn evaluate_shredded<'a>(
+        &self,
+        artifact: &EvalArtifact,
+        policy_path: &Arc<str>,
+        goals: &[Arc<str>],
+        columns: &'a Columns<'a>,
+        inputs: Option<&[Variable]>,
+        shelved: Option<&crate::compiled::shred::Shelved>,
+        context: &EvaluationContext,
+        validated: bool,
+        tracing: Option<Tracing>,
+    ) -> (ColumnarOutput<'a>, Rendered) {
+        let resolved = columns.resolved();
+        let columns = resolved.as_ref().unwrap_or(columns);
+        let rows = columns.rows;
+        let rooted = inputs.is_some();
+        let request = |row: usize| EvaluateRequest {
+            policy_path: policy_path.clone(),
+            input: match inputs {
+                Some(inputs) => inputs[row].clone(),
+                None => columns.row(row),
+            },
+            goals: goals.to_vec(),
+            trace: crate::compiled::trace::TraceFormat::Off,
+        };
+        let unsupported = |why: &str| -> ColumnarOutput<'a> {
+            let reason: Arc<str> = Arc::from(why);
+            output(
+                rows,
+                Vec::new(),
+                (0..rows)
+                    .map(|_| Some(EvaluationError::Unsupported(reason.clone())))
+                    .collect(),
+                Paths::default(),
+            )
+        };
+        let Some(mut sheet) = Sheet::new(columns, self.blocks.refs.len(), shelved) else {
+            return match columns.iter().any(|(path, _)| path.is_empty()) {
+                true => (unsupported("input is not an object"), Rendered::default()),
+                false => (
+                    unsupported("input has nested list columns"),
+                    Rendered::default(),
+                ),
+            };
+        };
+        let mut errors = Failures::new(rows);
+        self.spread(artifact, &mut sheet, columns);
+        sheet.entities = self.entities(artifact, &mut sheet, columns);
+        let unresolved = self.references(artifact, &mut sheet, columns, context.timezone());
+        if !artifact.reference_fields.is_empty() && unresolved.is_none() {
+            let reason: Arc<str> = Arc::from("reference fields");
+            let output = output(
+                rows,
+                Vec::new(),
+                (0..rows)
+                    .map(|row| {
+                        let req = request(row);
+                        Some(
+                            match artifact.stored(&req, context.timezone(), false, validated) {
+                                Err(error) => error,
+                                Ok(_) => EvaluationError::Unsupported(reason.clone()),
+                            },
+                        )
+                    })
+                    .collect(),
+                Paths::default(),
+            );
+            return (output, Rendered::default());
+        }
+        if Census::on() {
+            self.unentitied(artifact, &sheet);
+            self.refusals();
+        }
+        let absent = self.absent(&sheet);
+        sheet.dates(&artifact.input_schema, context.timezone());
+        let mut dated: Option<Vec<bool>> = None;
+        let sure = match PolicyPlan::unhydrated(artifact) {
+            true => None,
+            false => Entity::sure(
+                artifact,
+                columns,
+                &sheet.entities,
+                goals,
+                true,
+                unresolved.is_some(),
+                validated,
+            ),
+        }
+        .map(|mut sure| {
+            if let Some(unresolved) = &unresolved {
+                sure.iter_mut()
+                    .zip(unresolved)
+                    .for_each(|(sure, missing)| *sure &= !missing);
+            }
+            if !sheet.links.is_empty() {
+                artifact.probes(goals, |probe| sheet.reached(probe, &mut sure));
+            }
+            for entity in &sheet.entities {
+                for &row in entity.hosted.as_deref().unwrap_or_default() {
+                    sure[row] = false;
+                }
+            }
+            sure
+        });
+        let suspects = (0..rows).filter(|&row| !sure.as_ref().is_some_and(|sure| sure[row]));
+        for row in suspects {
+            let req = request(row);
+            let missing = unresolved.as_ref().is_some_and(|missing| missing[row]);
+            let unlaid = !missing
+                && !dated.get_or_insert_with(|| sheet.dated())[row]
+                && artifact
+                    .input_schema
+                    .convert_dates(&req.input, context.timezone())
+                    .is_some();
+            let why = match unlaid {
+                true => Some("date input not laid out in columns"),
+                false => match artifact.stored(&req, context.timezone(), false, validated) {
+                    Err(error) => {
+                        errors.set(row, error);
+                        None
+                    }
+                    Ok(_) => missing.then_some("unresolved reference"),
+                },
+            };
+            if let Some(why) = why {
+                errors.set(row, EvaluationError::Unsupported(Arc::from(why)));
+            }
+        }
+        let base = sheet.entries.len();
+        if rows > 0 && errors.all() {
+            let output = output(
+                rows,
+                sheet.output(|_| false, rooted),
+                errors.into_vec(),
+                Paths::default(),
+            );
+            return (output, Rendered::default());
+        }
+        let live: super::Live = match errors.is_empty() {
+            true => (0..rows).collect(),
+            false => (0..rows).filter(|&row| errors.is_none(row)).collect(),
+        };
+        let mut runner = Self::RUNNER.with_borrow_mut(std::mem::take);
+        let (sheet, errors, counts, facts) = {
+            let runner = &mut runner;
+            let mut pass = Pass {
+                plan: self,
+                artifact,
+                sheet,
+                runner,
+                fallback: Fallback::new(smallvec::smallvec![false; rows]),
+                arms: ByBlock::default(),
+                state: Rows {
+                    context: context.clone(),
+                    failures: errors,
+                },
+                base,
+                chosen: ByBlock::default(),
+                members: ByBlock::default(),
+                kin: Vec::new(),
+                faults: Vec::new(),
+                counts: Paths::default(),
+                present: self.gates.iter().map(|_| OnceCell::new()).collect(),
+                absent,
+                listed: Vec::new(),
+                evaluated: Vec::new(),
+                trace: tracing
+                    .as_ref()
+                    .map(|tracing| Recorder::new(tracing.extras, self.blocks.rules.len()))
+                    .map(Box::new),
+                owners: self.owners.get_or_init(|| {
+                    self.flats()
+                        .map(|plan| plan.iteration.as_ref().map(|(_, path, _)| path.clone()))
+                        .collect()
+                }),
+            };
+            pass.walk(self.root.clone(), live);
+            for &(row, why) in pass.fallback.reasons() {
+                if pass.state.failures.is_none(row) {
+                    pass.state
+                        .failures
+                        .set(row, EvaluationError::Unsupported(Arc::from(why)));
+                }
+            }
+            let facts = pass.facts();
+            (pass.sheet, pass.state.failures, pass.counts, facts)
+        };
+        Self::RUNNER.with_borrow_mut(|slot| *slot = runner);
+        let columns = sheet.output(|row| errors.is_none(row), rooted);
+        let output = output(rows, columns, errors.into_vec(), counts);
+        let rendered = facts
+            .zip(tracing)
+            .map_or_else(Rendered::default, |(facts, tracing)| {
+                let starts = facts.extras().then(|| {
+                    (0..rows)
+                        .map(|row| {
+                            artifact
+                                .stored(&request(row), context.timezone(), true, true)
+                                .ok()
+                        })
+                        .collect()
+                });
+                let cx = Cx {
+                    plan: self,
+                    artifact,
+                    entry: policy_path,
+                };
+                let bare =
+                    |row: usize| inputs.is_some_and(|inputs| matches!(inputs[row], Variable::Null));
+                let input = |row: usize| request(row).input;
+                let evaluation =
+                    |row: usize| crate::compiled::pinning::evaluation(&context.at(row));
+                let render = Render {
+                    format: tracing.format,
+                    bare: &bare,
+                    request: &input,
+                    evaluation: &evaluation,
+                };
+                facts.traces(&cx, &artifact.trace_order(goals), &output, starts, &render)
+            });
+        (output, rendered)
+    }
+}

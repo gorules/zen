@@ -497,18 +497,13 @@ impl PolicyPlan {
                     artifact,
                     entry: policy_path,
                 };
-                let bare =
-                    |row: usize| inputs.is_some_and(|inputs| matches!(inputs[row], Variable::Null));
-                let input = |row: usize| request(row).input;
                 let evaluation =
                     |row: usize| crate::compiled::pinning::evaluation(&context.at(row));
                 let render = Render {
                     traced: tracing.traced,
-                    bare: &bare,
-                    request: &input,
                     evaluation: &evaluation,
                 };
-                facts.traces(&cx, &artifact.trace_order(goals), &output, starts, &render)
+                facts.traces(&cx, &output, starts, &render)
             });
         (output, rendered)
     }

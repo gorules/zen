@@ -1,13 +1,14 @@
-use super::collect::{Fact, Hit, Level, NodeT, RuleT, Slot, Template};
+use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::core::escape_seg;
 use super::native::{
-    build_results, deep_merge, empty_fact, function_log, hit_text, looped, place_at, present,
-    result_rows, row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_clean, Kind,
-    ResultRows,
+    build_results, deep_merge, empty_fact, function_log, place_at, present, result_rows,
+    row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_clean, Kind, ResultRows,
 };
 use super::value::write_str;
 use smallvec::SmallVec;
 use zen_types::variable::Variable;
+
+const COLUMNS_FROM: usize = 16;
 
 pub struct RowWriter<'t> {
     sources: Vec<(&'t str, Variable)>,
@@ -518,59 +519,50 @@ impl<'t> RowWriter<'t> {
         }
     }
 
-    pub fn looped_rules(
-        &mut self,
-        slot: Slot,
-        hits: impl Iterator<Item = (usize, u32)>,
-        out: &mut String,
-    ) -> bool {
-        let Some(node) = self.template.node(slot).filter(|n| n.looped) else {
+    pub fn rows(&mut self, slot: Slot, rules: &[u32], out: &mut String) -> bool {
+        let Some(node) = self.template.node(slot) else {
             return false;
         };
-        let mut texts: Vec<String> = Vec::new();
-        let mut keys: Vec<(u32, Option<usize>)> = Vec::new();
-        let mut at: Vec<u32> = Vec::new();
-        let mut next = 0usize;
-        for (item, rule) in hits {
-            let Some(entry) = node.rules.get(rule as usize) else {
-                return false;
-            };
-            let marker = (item != next).then_some(item);
-            next = item + 1;
-            let key = (rule, marker);
-            let k = match keys.iter().position(|x| *x == key) {
-                Some(k) => k,
-                None => {
-                    let mut text = String::with_capacity(entry.head.len() + 16);
-                    text.push_str(&entry.head);
-                    if let Some(item) = marker {
-                        text.push_str(",\"item\":");
-                        push_digits(item, &mut text);
-                    }
-                    text.push('}');
-                    texts.push(text);
-                    keys.push(key);
-                    keys.len() - 1
-                }
-            };
-            at.push(k as u32);
-        }
-        out.push_str(&super::collect::RuleT::listing(
-            keys.iter()
-                .filter_map(|(rule, _)| node.rules.get(*rule as usize)),
-        ));
-        out.push_str(",\"rules\":");
-        if emit_packed(&at, texts.len(), |k| texts[k].as_str(), out) {
+        if rules.is_empty() {
             return true;
         }
-        out.push('[');
-        for (i, k) in at.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+        out.push_str(",\"rows\":");
+        row_list(node, rules, out)
+    }
+
+    pub fn rows_per_item<'r>(
+        &mut self,
+        slot: Slot,
+        items: impl Iterator<Item = Option<&'r [u32]>>,
+        out: &mut String,
+    ) -> bool {
+        let Some(node) = self.template.node(slot) else {
+            return false;
+        };
+        let mut seen: super::value::FastMap<&[u32], u32> = Default::default();
+        let mut text = String::new();
+        let mut ends: Vec<usize> = Vec::new();
+        let mut at: Vec<u32> = Vec::new();
+        for rules in items {
+            let Some(rules) = rules else {
+                return false;
+            };
+            let next = ends.len() as u32;
+            let found = *seen.entry(rules).or_insert(next);
+            if found == next {
+                if !row_list(node, rules, &mut text) {
+                    return false;
+                }
+                ends.push(text.len());
             }
-            out.push_str(&texts[*k as usize]);
+            at.push(found);
         }
-        out.push(']');
+        let item = |k: usize| match k {
+            0 => &text[..ends[0]],
+            _ => &text[ends[k - 1]..ends[k]],
+        };
+        out.push_str(",\"rowsPerItem\":");
+        write_indexed(&at, ends.len(), item, out);
         true
     }
 
@@ -627,58 +619,6 @@ impl<'t> RowWriter<'t> {
         })
     }
 
-    pub fn hits(
-        &mut self,
-        slot: Slot,
-        hits: &[super::collect::Hit],
-        single: bool,
-        scope: &Variable,
-        out: &mut String,
-    ) -> bool {
-        let Some(node) = self.template.node(slot).filter(|n| !n.scoped && !n.looped) else {
-            return false;
-        };
-        out.push_str(&super::collect::RuleT::listing(
-            hits.iter()
-                .filter_map(|hit| node.rules.get(hit.rule as usize)),
-        ));
-        out.push_str(match single {
-            true => ",\"rule\":",
-            false => ",\"rules\":[",
-        });
-        for (i, hit) in hits.iter().enumerate() {
-            let Some(rule) = node.rules.get(hit.rule as usize) else {
-                return false;
-            };
-            if i > 0 {
-                out.push(',');
-            }
-            if !super::native::hit_text(rule, hit, Some(scope), None, out) {
-                return false;
-            }
-        }
-        if !single {
-            out.push(']');
-        }
-        true
-    }
-
-    pub fn rule(&mut self, slot: Slot, rule: u32, out: &mut String) -> bool {
-        let Some(rule) = self
-            .template
-            .node(slot)
-            .filter(|n| !n.scoped)
-            .and_then(|n| n.rules.get(rule as usize))
-        else {
-            return false;
-        };
-        out.push_str(&rule.listed);
-        out.push_str(",\"rule\":");
-        out.push_str(&rule.head);
-        out.push('}');
-        true
-    }
-
     pub fn branches(&mut self, slot: Slot, taken: &[u32], out: &mut String) -> bool {
         let Some(node) = self.template.node(slot) else {
             return false;
@@ -707,24 +647,7 @@ pub fn list_texts(text: &str, ends: &[u32], marks: &[u64], out: &mut String) {
         };
         &text[start..ends[i] as usize]
     };
-    let mut packed = false;
-    if count >= 4 {
-        let mut seen: super::value::FastMap<(&str, u64), u32> = Default::default();
-        let mut firsts: Vec<usize> = Vec::new();
-        let mut at: Vec<u32> = Vec::with_capacity(count);
-        for i in 0..count {
-            let next = firsts.len() as u32;
-            let found = *seen.entry((item(i), marks[i])).or_insert(next);
-            if found == next {
-                firsts.push(i);
-            }
-            at.push(found);
-        }
-        if !(firsts.len() * 2 > count && (1..count).all(|i| at[i] != at[i - 1])) {
-            packed = emit_packed(&at, firsts.len(), |k| item(firsts[k]), out);
-        }
-    }
-    if !packed {
+    if count < 4 {
         out.push('[');
         for i in 0..count {
             if i > 0 {
@@ -733,7 +656,20 @@ pub fn list_texts(text: &str, ends: &[u32], marks: &[u64], out: &mut String) {
             out.push_str(item(i));
         }
         out.push(']');
+        return;
     }
+    let mut seen: super::value::FastMap<(&str, u64), u32> = Default::default();
+    let mut firsts: Vec<usize> = Vec::new();
+    let mut at: Vec<u32> = Vec::with_capacity(count);
+    for i in 0..count {
+        let next = firsts.len() as u32;
+        let found = *seen.entry((item(i), marks[i])).or_insert(next);
+        if found == next {
+            firsts.push(i);
+        }
+        at.push(found);
+    }
+    write_indexed(&at, firsts.len(), |k| item(firsts[k]), out);
 }
 
 pub fn perf(ns: u64, out: &mut String) {
@@ -1147,7 +1083,7 @@ impl Runs {
         let text = |id: usize| &body[self.texts[id].start - base..self.texts[id].end - base];
         out.truncate(base - "\"path\":".len());
         out.push_str("\"iterationPaths\":");
-        let long = self.ids.len() >= super::loops::COLUMNS_FROM;
+        let long = self.ids.len() >= COLUMNS_FROM;
         if long && self.texts.len() * 2 > self.ids.len() {
             let packed = (0..self.texts.len())
                 .map(|id| super::core::unpack(&super::value::parse(text(id)).ok()?).ok())
@@ -1246,25 +1182,64 @@ fn without_reserved(value: &Variable) -> Option<Variable> {
     Some(copy)
 }
 
-#[derive(Default)]
-struct Texts {
-    text: String,
-    starts: Vec<u32>,
+fn row_list(node: &NodeT, rules: &[u32], out: &mut String) -> bool {
+    let mut texts: SmallVec<[&str; 4]> = SmallVec::new();
+    for rule in rules {
+        let Some(text) = node.rows.get(*rule as usize) else {
+            return false;
+        };
+        texts.push(text);
+    }
+    match texts.len() {
+        0..4 => {
+            out.push('[');
+            for (i, text) in texts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(text);
+            }
+            out.push(']');
+        }
+        _ => {
+            let mut seen: super::value::FastMap<&str, u32> = Default::default();
+            let mut distinct: SmallVec<[&str; 4]> = SmallVec::new();
+            let at: Vec<u32> = texts
+                .iter()
+                .map(|text| {
+                    let next = distinct.len() as u32;
+                    let found = *seen.entry(*text).or_insert(next);
+                    if found == next {
+                        distinct.push(text);
+                    }
+                    found
+                })
+                .collect();
+            write_indexed(&at, distinct.len(), |k| distinct[k], out);
+        }
+    }
+    true
 }
 
-impl Texts {
-    fn next(&mut self) -> &mut String {
-        self.starts.push(self.text.len() as u32);
-        &mut self.text
+fn write_indexed<'t>(
+    at: &[u32],
+    distinct: usize,
+    item: impl Fn(usize) -> &'t str,
+    out: &mut String,
+) {
+    let count = at.len();
+    let pack = count >= 4 && !(distinct * 2 > count && (1..count).all(|i| at[i] != at[i - 1]));
+    if pack && emit_packed(at, distinct, &item, out) {
+        return;
     }
-
-    fn write(self, out: &mut String) {
-        let mut ends: Vec<u32> = self.starts.iter().skip(1).copied().collect();
-        if !self.starts.is_empty() {
-            ends.push(self.text.len() as u32);
+    out.push('[');
+    for (i, k) in at.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
-        list_texts(&self.text, &ends, &vec![0; ends.len()], out);
+        out.push_str(item(*k as usize));
     }
+    out.push(']');
 }
 
 pub struct Shown<'v> {
@@ -1459,7 +1434,7 @@ impl<'t> RowWriter<'t> {
         let mut bases: Vec<(&'static str, Variable)> = Vec::new();
         let mut ok = true;
         let results = match kind {
-            Kind::Table | Kind::Decision | Kind::Expression if empty_fact(shown.fact) => {
+            Kind::Decision | Kind::Expression if empty_fact(shown.fact) => {
                 self.empty_loop(&mut tail);
                 false
             }
@@ -1468,7 +1443,7 @@ impl<'t> RowWriter<'t> {
                 true
             }
             _ => {
-                ok = self.facts(node, kind, attrs, shown, &mut tail);
+                ok = self.facts(kind, attrs, shown, &mut tail);
                 false
             }
         };
@@ -1690,7 +1665,6 @@ impl<'t> RowWriter<'t> {
 
     fn facts(
         &mut self,
-        node: &NodeT,
         kind: Kind,
         attrs: Option<&zen_types::decision::TransformAttributes>,
         shown: &Shown<'_>,
@@ -1721,7 +1695,7 @@ impl<'t> RowWriter<'t> {
                 }
             }
             Kind::Table if matches!(shown.fact, Fact::Hit(_) | Fact::Hits(_) | Fact::Items(_)) => {
-                self.table(node, attrs, shown, out)
+                self.table(shown, out)
             }
             Kind::Decision if matches!(shown.fact, Fact::Sub(_) | Fact::Items(_)) => {
                 self.subs(attrs, shown, out)
@@ -1739,122 +1713,26 @@ impl<'t> RowWriter<'t> {
         }
     }
 
-    fn table(
-        &mut self,
-        node: &NodeT,
-        attrs: Option<&zen_types::decision::TransformAttributes>,
-        shown: &Shown<'_>,
-        out: &mut String,
-    ) -> bool {
-        let input = shown.input;
-        let scoped = scope_of(input, attrs);
-        let is_loop = looped(attrs);
-        let list: Option<(String, Vec<Variable>)> = match &scoped {
-            Some((p, Variable::Array(a))) if is_loop => Some((p.clone(), a.borrow().clone())),
-            _ => None,
-        };
-        let (scope, single) = match (&scoped, is_loop) {
-            (Some((p, v)), false) => (Some(p.as_str()), v.clone()),
-            _ => (None, input.clone()),
-        };
-        let mut hit: Vec<&RuleT> = Vec::new();
-        let mut note = |h: &Hit| {
-            if let Some(rule) = node.rules.get(h.rule as usize) {
-                hit.push(rule);
-            }
-        };
-        let mut each = |f: &Fact| match f {
-            Fact::Hit(h) => note(h),
-            Fact::Hits(hs) => hs.iter().for_each(&mut note),
-            _ => {}
-        };
-        match shown.fact {
-            Fact::Items(items) => items.iter().for_each(&mut each),
-            other => each(other),
-        }
-        let listing = RuleT::listing(hit.into_iter());
-        let rule = |h: &Hit| node.rules.get(h.rule as usize);
-        let pointer = |field: &str, p: &str, out: &mut String| {
-            out.push_str(field);
-            write_str(p, out);
-        };
-        let mut ok = true;
-        match shown.fact {
-            Fact::Hit(h) => {
-                if let Some(p) = scope {
-                    pointer(",\"scope\":", p, out);
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rule\":");
-                ok = rule(h).is_some_and(|r| hit_text(r, h, Some(&single), None, out));
-            }
-            Fact::Hits(hits) => {
-                if let Some(p) = scope {
-                    pointer(",\"scope\":", p, out);
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rules\":");
-                let mut texts = Texts::default();
-                for h in hits.iter() {
-                    ok &=
-                        rule(h).is_some_and(|r| hit_text(r, h, Some(&single), None, texts.next()));
-                }
-                texts.write(out);
-            }
-            Fact::Items(items) if present(items).all(|f| matches!(f, Fact::Hits(_))) => {
-                if let Some((p, _)) = &list {
-                    pointer(",\"items\":", p, out);
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rulesPerItem\":");
-                let mut lists = Texts::default();
-                for (j, f) in present(items).enumerate() {
-                    let item = list.as_ref().and_then(|(_, l)| l.get(j));
-                    let mut texts = Texts::default();
-                    if let Fact::Hits(hits) = f {
-                        for h in hits.iter() {
-                            ok &= rule(h).is_some_and(|r| hit_text(r, h, item, None, texts.next()));
-                        }
-                    }
-                    texts.write(lists.next());
-                }
-                lists.write(out);
-            }
+    fn table(&mut self, shown: &Shown<'_>, out: &mut String) -> bool {
+        let rules = match shown.fact {
+            Fact::Hit(rule) => std::slice::from_ref(rule),
+            Fact::Hits(rules) => rules.as_slice(),
             Fact::Items(items) => {
-                let hits: Option<Vec<(usize, &Hit)>> = items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, f)| match f {
-                        Fact::Hit(h) => Some(Some((j, h))),
-                        Fact::None => None,
-                        _ => Some(None),
-                    })
-                    .collect();
-                let Some(hits) = hits else {
-                    return false;
-                };
-                match (&list, scope) {
-                    (Some((p, _)), _) => pointer(",\"items\":", p, out),
-                    (None, Some(p)) => pointer(",\"scope\":", p, out),
-                    (None, None) => {}
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rules\":");
-                let mut texts = Texts::default();
-                let mut next = 0usize;
-                for (j, h) in hits.iter() {
-                    let text = texts.next();
-                    ok &= rule(h).is_some_and(|r| match &list {
-                        Some((_, l)) => hit_text(r, h, l.get(*j), (*j != next).then_some(*j), text),
-                        None => hit_text(r, h, Some(&single), None, text),
-                    });
-                    next = j + 1;
-                }
-                texts.write(out);
+                self.items(shown.slot, out);
+                return self.rows_per_item(
+                    shown.slot,
+                    items.iter().map(|fact| match fact {
+                        Fact::Hit(rule) => Some(std::slice::from_ref(rule)),
+                        Fact::Hits(rules) => Some(rules.as_slice()),
+                        Fact::None => Some(&[][..]),
+                        _ => None,
+                    }),
+                    out,
+                );
             }
             _ => return false,
-        }
-        ok
+        };
+        self.rows(shown.slot, rules, out)
     }
 
     fn subs(
@@ -1952,7 +1830,7 @@ impl<'t> RowWriter<'t> {
                 true => (0..width).for_each(|j| self.timings.extend(column(j))),
                 false => self.timings.extend(rows.iter().flatten()),
             }
-        } else if uniform && rows.len() >= super::loops::COLUMNS_FROM {
+        } else if uniform && rows.len() >= COLUMNS_FROM {
             out.push_str(",\"timingColumns\":[[");
             comma(out, 0..width, |j, out| digits(out, column(j)));
             out.push_str("]]");

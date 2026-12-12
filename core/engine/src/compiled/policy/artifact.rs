@@ -3,7 +3,6 @@ use crate::compiled::policy::validator::InputSchema;
 use crate::compiled::policy::PolicyPlan;
 use crate::compiled::shred::{Shelved, Shredder};
 use crate::policy::evaluator::EvalArtifact;
-use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 use zen_expression::context::EvaluationContext;
@@ -71,15 +70,8 @@ impl FromIterator<Evaluated> for One {
 }
 
 pub(crate) struct Requirements {
-    order: Vec<Property>,
     goals: Vec<Arc<str>>,
     checks: Arc<[Requirement]>,
-}
-
-#[derive(Clone)]
-pub(crate) struct Property {
-    pub(crate) path: PropertyPath,
-    pub(crate) pointer: Arc<str>,
 }
 
 struct Requirement {
@@ -1093,26 +1085,9 @@ impl Artifact {
     fn requirements(&self) -> &Requirements {
         self.requirements.get_or_init(|| {
             let visible = &self.members;
-            let order: Vec<Property> = self
-                .execution_order
-                .iter()
-                .filter(|path| {
-                    self.eval_graph
-                        .writer_for(path)
-                        .is_some_and(|o| visible.contains(&o.policy_path))
-                })
-                .map(|path| Property {
-                    path: path.clone(),
-                    pointer: crate::compiled::trace::PolicyDocument::pointer(path),
-                })
-                .collect();
             let goals = self.eval_graph.terminal_sinks(visible);
             let checks = self.checks_for(&goals).into();
-            Requirements {
-                order,
-                goals,
-                checks,
-            }
+            Requirements { goals, checks }
         })
     }
 
@@ -1138,19 +1113,6 @@ impl Artifact {
             goals: req.goals.clone(),
             missing,
         })
-    }
-
-    pub(crate) fn trace_order(&self, goals: &[Arc<str>]) -> Cow<'_, [Property]> {
-        let order = &self.requirements().order;
-        if goals.is_empty() {
-            return Cow::Borrowed(order);
-        }
-        let reachable = self.eval_graph.reachable_from(goals);
-        order
-            .iter()
-            .filter(|p| reachable.contains(&p.path))
-            .cloned()
-            .collect()
     }
 
     fn input_missing(&self, input: &Variable, path: &str) -> bool {

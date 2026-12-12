@@ -425,10 +425,9 @@ export interface ZenJsonPointerMap<T> {
  * Optional features a document uses. A reader must understand every entry to read the document
  * correctly.
  *
- * - `absent-default`: the policy body has {@link ZenPolicyTraceV1.absent | absent}.
  * - `result-rows`: some expression node stores its `results` as {@link ZenGraphResultRow | rows}.
  */
-export type ZenTraceKnownFeature = 'absent-default' | 'result-rows';
+export type ZenTraceKnownFeature = 'result-rows';
 
 /**
  * A `requires` entry: a {@link ZenTraceKnownFeature}, or a feature added by a later writer.
@@ -511,8 +510,8 @@ export type ZenTraceList<T> = T[] | ZenTraceRuns<T> | ZenTracePick<T>;
 
 /**
  * User data as stored: JSON, where an object with a `$` key is wrapped in `$literal` and any
- * list may be packed. Used where data is kept as it is: `details`, function logs, rule cells,
- * policy writes.
+ * list may be packed. Used where data is kept as it is: `details`, function logs, policy writes
+ * and operands.
  */
 export type ZenTraceData =
   | ZenTraceScalar
@@ -733,72 +732,28 @@ export interface ZenGraphExpressionNode extends ZenGraphNodeBase {
 }
 
 /**
- * A map keyed by user strings (rule cells, references), escaped as a whole: when any key starts
- * with `$`, the map is written as `{ "$literal": map }`.
- */
-export type ZenTraceKeyedData = ZenTraceDataObject | ZenTraceLiteral;
-
-/**
- * A matched decision table row of a policy: its 0-based position, or the position with the
- * rule's `_id` when the rule has one.
+ * A matched decision table row: its 0-based position, or the position with the rule's `_id` when
+ * the rule has a non-empty one.
  *
+ * @example 2
  * @example { "index": 3, "id": "r3" }
  */
-export type ZenPolicyRow = number | { index: number; id: string };
-
-/**
- * A matched table rule, as the table logged it. Its `reference_map` is derived from the scope
- * (the input, `scope`, or the loop item) at each cell's field, then corrected by `references`
- * and `referencesAbsent`.
- *
- * @example { "id": "r0", "cells": { "i0": ">= 18" }, "index": 0 }
- */
-export interface ZenGraphRuleEntry {
-  /** The rule's `_id`, when the logged rule has a string `_id`. */
-  id?: string;
-  /**
-   * The logged rule without its string `_id`. When the node has `inputs`, a key that is listed
-   * there is an input column id and stands for the logged key `"<field>[<input id>]"`; any other
-   * key is the logged key as it is.
-   */
-  cells: ZenTraceKeyedData;
-  /** The rule's position, as logged. */
-  index: number;
-  /** In a loop: the 0-based item this entry belongs to, when it is not the next item. */
-  item?: number;
-  /** `reference_map` entries whose value differs from the one read from the scope. */
-  references?: ZenTraceKeyedData;
-  /** Fields a reader would derive that are missing from `reference_map`. */
-  referencesAbsent?: ZenTraceList<string>;
-}
+export type ZenTableRow = number | { index: number; id: string };
 
 /** A decision table node. Its default output is its input; what it produced is in `output`. */
 export interface ZenGraphTableNode extends ZenGraphNodeBase {
   type: 'table';
   /** Absent: the input. */
   output?: ZenGraphOutput;
-  /** The matched rule, when one entry was logged; `null` when the logged entry was `null`. */
-  rule?: ZenGraphRuleEntry | null;
+  /** The matched rows, in match order. Absent: none matched, or the table ran in loop mode. */
+  rows?: ZenTraceList<ZenTableRow>;
   /**
-   * A list of entries: with `items`, one per matched loop item; without, the matched rules of a
-   * collect table.
+   * Loop mode: the matched rows of each item, in item order; `[]` for an item that matched none.
+   * An empty list means the table looped over an empty list.
    */
-  rules?: ZenTraceList<ZenGraphRuleEntry>;
-  /** Loop-mode collect table: one list of entries per item. */
-  rulesPerItem?: ZenTraceList<ZenTraceList<ZenGraphRuleEntry>>;
-  /** The part of the input the table worked on, as a pointer into the input. Absent: the whole input. */
-  scope?: ZenJsonPointer;
+  rowsPerItem?: ZenTraceList<ZenTraceList<ZenTableRow>>;
   /** Loop mode: the list the table looped over, as a pointer into the input. */
   items?: ZenJsonPointer;
-  /**
-   * The input columns of the rules listed in this record: `{ "<input id>": "<field>" }`. Absent:
-   * rule cells are keyed by the logged `"<field>[<input id>]"`.
-   *
-   * @example { "i0": "customer.age", "i1": "upper(customer.country)" }
-   */
-  inputs?: ZenTraceKeyedData;
-  /** The table looped over an empty list. */
-  loop?: [];
 }
 
 /** A switch node. Its default output is its input. */
@@ -950,9 +905,6 @@ export interface ZenGraphTraceV1 extends ZenTraceEnvelope, ZenGraphTrace {
 /** A policy block kind. */
 export type ZenPolicyBlockKind = 'expression' | 'match' | 'assertion' | 'decisionTable';
 
-/** A field a policy body's `absent` can list. */
-export type ZenPolicyAbsentField = 'writes' | 'reads' | 'operands';
-
 /** One write in a multi-write list. */
 export interface ZenPolicyWrite {
   path: ZenJsonPointer;
@@ -960,154 +912,95 @@ export interface ZenPolicyWrite {
 }
 
 /**
- * What a block wrote, every value explicit: `{ pointer: value }` for one write, a list in write
- * order for several.
+ * What a block wrote, in write order: `{ pointer: value }` for one write, a list for several.
  *
  * @example { "/order/total": 250 }
  */
 export type ZenPolicyWrites = ZenJsonPointerMap<ZenTraceData> | ZenTraceList<ZenPolicyWrite>;
 
 /**
- * Fields of the block's own trace ({@link PolicyBlockExecution}) that the record fields don't
- * express, under the names it uses there.
+ * What a block read: the paths, and the value each read operand had. Both are written only when
+ * the evaluation asked for the detailed trace.
  */
-export interface ZenPolicyDetails {
-  /** Decision table: the table's whole trace. */
-  trace?: ZenTraceData;
-  /** The writes, when they can't be written as pointers. */
-  writes?: ZenTraceData;
-  /** The operand values the block read. */
-  operandValues?: ZenTraceData;
-  /** Expression: the written property, when it is not the first write's path. */
-  property?: string;
-  /** The block's value (an assertion's result), when it is not the first write's value. */
-  value?: ZenTraceData;
-  /** Match: the matched arm's id, when it is not the first true arm. */
-  matchedArm?: string | null;
-  /** Arm or condition ids, when they are not `<block>:<n>`. */
-  ids?: ZenTraceList<string>;
-}
-
-/** Fields of an execution record that are not tied to the block kind. */
-export interface ZenPolicyExecutionFields {
-  /**
-   * What the block wrote, in write order. Absent: nothing (`[]`), unless `writesAbsent` (or the
-   * body's `absent`) says the execution recorded no `writes`.
-   */
-  writes?: ZenPolicyWrites;
-  /**
-   * `true`: the execution recorded no `writes`. `false`: it did, though the body's `absent` lists
-   * `writes`. Absent: the body's default.
-   */
-  writesAbsent?: boolean;
-  /** The paths the block read. Absent: `[]`, or none recorded per `readsAbsent`. */
+export interface ZenPolicyReadFields {
+  /** The paths the block read, in read order. Absent: none recorded. */
   reads?: ZenTraceList<ZenJsonPointer>;
+  /** The value of each operand the block read, by path. Absent: none recorded. */
+  operands?: ZenJsonPointerMap<ZenTraceData>;
   /**
-   * `true`: the execution recorded no `reads`. `false`: it did, though the body's `absent` lists
-   * `reads`. Absent: the body's default.
+   * Decision table: which input cells passed, per rule. Base64 of `ceil(inputs / 8)` bytes per rule
+   * in rule order; input `c` of a rule is bit `c % 8` of its byte `c / 8`.
    */
-  readsAbsent?: boolean;
-  /**
-   * `true`: the execution recorded no `operandValues`. `false`: it did, though the body's
-   * `absent` lists `operands`. Absent: the body's default.
-   */
-  operandsAbsent?: boolean;
-  /** See {@link ZenPolicyDetails}. */
-  details?: ZenPolicyDetails;
+  passes?: string;
 }
 
-/** Fields that place an execution: which block, where, from which policy. */
+/** Fields that place an execution: which block, from which policy. */
 export interface ZenPolicyExecutionHead {
   /** The block id. */
-  block?: string;
-  /** The policy that holds the block (`policyPath` in {@link PolicyBlockExecution}). */
+  block: string;
+  /** The block kind. */
+  kind: ZenPolicyBlockKind;
+  /** The policy that holds the block, when it is not the evaluated one. */
   policy?: string;
 }
 
-/** An expression block execution. Its trace (property and value) is its first write. */
-export interface ZenPolicyExpressionFields {
-  kind: 'expression';
-}
-
-/** A match block execution. Arm `n`'s id is `<block>:<n>`; the matched arm is the first true one. */
-export interface ZenPolicyMatchFields {
-  kind: 'match';
-  /** Each arm's result, in order. */
+/** The kind-specific outcome of one execution. Absent fields are empty. */
+export interface ZenPolicyOutcome {
+  /** Match: each arm's result, in order. Arm `n`'s id is `<block>:<n>`; the first true arm matched. */
   arms?: ZenTraceList<boolean>;
-}
-
-/** An assertion block execution. Condition `n`'s id is `<block>:<n>`. */
-export interface ZenPolicyAssertionFields {
-  kind: 'assertion';
-  /** Each condition's result, in order. */
+  /** Assertion: each condition's result, in order. Condition `n`'s id is `<block>:<n>`. */
   conditions?: ZenTraceList<boolean>;
+  /** Decision table: the matched rows, in match order. */
+  rows?: ZenTraceList<ZenTableRow>;
 }
-
-/** A decision table execution. The table's own trace is in `details.trace`. */
-export interface ZenPolicyDecisionTableFields {
-  kind: 'decisionTable';
-  /** The matched rows (0-based rule positions). */
-  rows?: ZenTraceList<ZenPolicyRow>;
-}
-
-/** The kind-specific fields of an execution, discriminated by `kind`. */
-export type ZenPolicyKindFields =
-  | ZenPolicyExpressionFields
-  | ZenPolicyMatchFields
-  | ZenPolicyAssertionFields
-  | ZenPolicyDecisionTableFields;
 
 /**
- * One block execution.
+ * One block execution. Absent fields are empty.
  *
  * @example {"block":"b3","kind":"match","arms":[false,false,true],"writes":{"/order/couponOff":0}}
  */
-export type ZenPolicyExecution = ZenPolicyExecutionHead &
-  ZenPolicyExecutionFields &
-  ZenPolicyKindFields & {
-    /** The entity the block ran on (`instancePath` in {@link PolicyBlockExecution}). Absent: the root. */
-    member?: ZenJsonPointer;
-    members?: never;
-  };
+export interface ZenPolicyExecution extends ZenPolicyExecutionHead, ZenPolicyOutcome, ZenPolicyReadFields {
+  /** The entity the block ran on. Absent: the root. */
+  member?: ZenJsonPointer;
+  members?: never;
+  /** What the block wrote, in write order. */
+  writes?: ZenPolicyWrites;
+}
 
-/** A member's fields in a run that could not be shared or put in a column. */
-export type ZenPolicyMemberFields = ZenPolicyExecutionFields & {
-  kind?: ZenPolicyBlockKind;
-  arms?: ZenTraceList<boolean>;
-  conditions?: ZenTraceList<boolean>;
-  rows?: ZenTraceList<ZenPolicyRow>;
-};
+/** A member's own fields in a run: the ones that could not be shared or put in a column. */
+export interface ZenPolicyMemberFields extends ZenPolicyReadFields {
+  writes?: ZenPolicyWrites;
+}
 
 /** A column: one entry per member, `null` where a member has none. */
 export type ZenPolicyColumn<T> = ZenTraceList<T | null>;
 
 /**
- * A run of one block over every member of a list: member `k` is `<members>/<k>`. Column fields
- * hold one entry per member; any other field is shared by every member, and `perMember` holds
- * what is neither.
+ * A run of one block over every member of a list: member `k` is `<members>/<k>`. Outcome fields
+ * are columns with one entry per member. `reads`, `operands` and `passes` are shared by every
+ * member when present here; otherwise each member has its own in `perMember`.
  *
  * @example
- * {"block":"b1","kind":"match","members":"/order/lines","arms":[[false,true],[false,true]],
- *  "perMember":[{"details":{"value":2}},{"details":{"value":4}}]}
+ * {"block":"b1","kind":"match","members":"/order/lines","count":2,"arms":[[false,true],[true]],
+ *  "writes":{"/line/band":["low","high"]}}
  */
-export interface ZenPolicyRun extends ZenPolicyExecutionHead, Omit<ZenPolicyExecutionFields, 'writes'> {
+export interface ZenPolicyRun extends ZenPolicyExecutionHead, ZenPolicyReadFields {
   /** The list the block ran over. */
   members: ZenJsonPointer;
   member?: never;
-  /** The number of members, when it differs from the list's length at that moment. */
-  count?: number;
-  /** The block kind, when it is the same for every member. */
-  kind?: ZenPolicyBlockKind;
+  /** The number of members the block ran on. */
+  count: number;
   /**
-   * What each member wrote: `{ pointer: [value per member] }` for one write each, or one
-   * `{ path, values }` per write when every member wrote the same paths.
+   * What each member wrote, when every member wrote the same paths: `{ pointer: [value per member] }`
+   * for one path, one `{ path, values }` per path for several. Otherwise each member's writes are
+   * in `perMember`.
    */
   writes?:
     | ZenJsonPointerMap<ZenTraceList<ZenTraceData>>
     | ZenTraceList<{ path: ZenJsonPointer; values: ZenTraceList<ZenTraceData> }>;
   arms?: ZenPolicyColumn<ZenTraceList<boolean>>;
   conditions?: ZenPolicyColumn<ZenTraceList<boolean>>;
-  rows?: ZenPolicyColumn<ZenTraceList<ZenPolicyRow>>;
+  rows?: ZenPolicyColumn<ZenTraceList<ZenTableRow>>;
   /** One object per member with that member's own fields. */
   perMember?: ZenTraceList<ZenPolicyMemberFields>;
 }
@@ -1116,36 +1009,18 @@ export interface ZenPolicyRun extends ZenPolicyExecutionHead, Omit<ZenPolicyExec
 export type ZenPolicyExecutionRecord = ZenPolicyExecution | ZenPolicyRun;
 
 /**
- * The policy's resulting properties. Absent: none.
- * - `{ set }`: the properties by pointer, when no execution wrote anything;
- * - `{ verbatim }`: the properties keyed by their dotted paths.
- */
-export type ZenPolicyProperties =
-  | { set: ZenJsonPointerMap<ZenTraceData>; verbatim?: never }
-  | { verbatim: ZenTraceKeyedData; set?: never };
-
-/**
  * A version 1 policy trace.
  *
  * @example
  * {"version":1,"kind":"policy","engine":"2.2.0","evaluatedAt":"2026-11-04T09:30:00.125Z",
  *  "timezone":"UTC","executions":[
- *   {"block":"t","kind":"decisionTable","rows":[{"id":"r2","index":2}],"writes":{"/x/o":3},
- *    "reads":["/x/s"],"operandsAbsent":true,"details":{"trace":{"evaluations":[{"x.o":3}],
- *    "extras":{"inputPass":"AAAB"},"kind":"decisionTable","matchedRows":[2]}}}],
- *  "properties":{"verbatim":{"x.o":3}}}
+ *   {"block":"t","kind":"decisionTable","rows":[{"index":2,"id":"r2"}],"writes":{"/x/o":3},
+ *    "reads":["/x/s"],"operands":{"/x/s":7},"passes":"AAAB"}]}
  */
 export interface ZenPolicyTraceV1 extends ZenTraceEnvelope {
   kind: 'policy';
-  /**
-   * The fields most executions lack, in this order. Each listed field is absent in every record
-   * unless the record says `<field>Absent: false`. Requires `absent-default`. Absent: no default.
-   */
-  absent?: ZenPolicyAbsentField[];
   /** The execution records, in execution order. */
   executions: ZenTraceList<ZenPolicyExecutionRecord>;
-  /** See {@link ZenPolicyProperties}. */
-  properties?: ZenPolicyProperties;
 }
 
 export interface PolicyTrace {

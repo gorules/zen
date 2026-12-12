@@ -629,13 +629,9 @@ async fn v1_policy_trace_names_matched_rules() {
     let loader = Arc::new(MemoryLoader::default());
     loader.add("policy", make_policy_content(policy));
     let engine = engine_with(loader).compiled_engine();
-    for (amount, rows, positions) in [
-        (
-            5000,
-            Some(json!([{ "index": 2, "id": "large" }])),
-            json!([2]),
-        ),
-        (500, None, json!([1])),
+    for (amount, rows) in [
+        (5000, json!([{ "index": 2, "id": "large" }])),
+        (500, json!([1])),
     ] {
         let request = json!({ "order": { "amount": amount } });
         let options = EvaluationSerializedOptions {
@@ -652,11 +648,8 @@ async fn v1_policy_trace_names_matched_rules() {
             .and_then(|list| list.iter().find(|e| e.get("block") == Some(&json!("dt"))))
             .cloned()
             .expect("table execution");
-        assert_eq!(table.get("rows"), rows.as_ref());
-        assert_eq!(
-            table.pointer("/details/trace/matchedRows"),
-            Some(&positions)
-        );
+        assert_eq!(table.get("rows"), Some(&rows));
+        assert_eq!(table.get("details"), None);
     }
 }
 

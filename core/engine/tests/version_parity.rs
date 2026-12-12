@@ -632,7 +632,7 @@ fn a_batch_row_reads_node_values_after_a_table_writing_the_root() {
 }
 
 #[test]
-fn a_batch_trace_keeps_the_references_of_a_described_rule() {
+fn a_batch_trace_names_the_matched_row_like_a_single_trace() {
     let graph = graph(json!({
         "id": "node", "name": "node", "type": "decisionTableNode",
         "content": {
@@ -656,7 +656,7 @@ fn a_batch_trace_keeps_the_references_of_a_described_rule() {
         trace: true,
         ..Default::default()
     };
-    let references = |response: zen_engine::DecisionGraphResponse| {
+    let matched = |response: zen_engine::DecisionGraphResponse| {
         let trace = serde_json::to_value(&response).unwrap()["trace"].clone();
         let node = trace["nodes"]
             .as_array()
@@ -665,22 +665,21 @@ fn a_batch_trace_keeps_the_references_of_a_described_rule() {
             .find(|node| node["id"] == "node")
             .unwrap()
             .clone();
-        json!({"inputs": node["inputs"], "rule": node["rule"]})
+        node["rows"].clone()
     };
-    let single = references(
+    let single = matched(
         runtime
             .block_on(decision.evaluate_with_opts(request.clone(), options))
             .unwrap(),
     );
-    assert_eq!(single["inputs"], json!({"i0": "a", "i1": "c"}));
-    assert_eq!(single["rule"]["id"], json!("r0"));
+    assert_eq!(single, json!([{"index": 0, "id": "r0"}]));
     let rows = vec![request.clone(), request.clone()];
     for (at, row) in runtime
         .block_on(decision.evaluate_batch(&rows, options))
         .into_iter()
         .enumerate()
     {
-        assert_eq!(references(row.unwrap()), single, "batch row {at}");
+        assert_eq!(matched(row.unwrap()), single, "batch row {at}");
     }
 }
 

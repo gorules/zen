@@ -1,46 +1,127 @@
 use super::core::dot_to_ptr;
-use super::native::veq;
 use super::rows::emit_packed;
 use super::value::{from_variable, write_json, write_num, write_str, FastMap};
 use super::Evaluation;
-use crate::compiled::policy::artifact::Property;
-use crate::workspace::types::{BlockExecution, BlockTrace, ConditionTrace, WriteTrace};
 use smallvec::SmallVec;
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 use zen_expression::Variable;
 
 const PACK_MIN: usize = 4;
 
-const FIELDS: [&str; 9] = [
-    "arms",
-    "conditions",
-    "rows",
-    "writes",
-    "writesAbsent",
-    "reads",
-    "readsAbsent",
-    "operandsAbsent",
-    "details",
-];
-
-const COLUMNS: [&str; 3] = ["arms", "conditions", "rows"];
-
 thread_local! {
     static HINT: Cell<usize> = const { Cell::new(256) };
 }
 
+pub(crate) struct Execution {
+    pub(crate) block: Arc<str>,
+    pub(crate) policy: Option<Arc<str>>,
+    pub(crate) member: Option<Arc<str>>,
+    pub(crate) outcome: Outcome,
+    pub(crate) writes: Vec<Write>,
+    pub(crate) reads: Vec<Arc<str>>,
+    pub(crate) operands: Vec<(Arc<str>, Variable)>,
+}
+
+pub(crate) struct Write {
+    pub(crate) path: Arc<str>,
+    pub(crate) value: Variable,
+}
+
+pub(crate) enum Outcome {
+    Expression,
+    Match(Vec<bool>),
+    Assertion(Vec<bool>),
+    Table {
+        rows: Vec<(u32, Option<Arc<str>>)>,
+        passes: Option<String>,
+    },
+}
+
+impl Outcome {
+    fn kind(&self) -> &'static str {
+        match self {
+            Outcome::Expression => "\"expression\"",
+            Outcome::Match(_) => "\"match\"",
+            Outcome::Assertion(_) => "\"assertion\"",
+            Outcome::Table { .. } => "\"decisionTable\"",
+        }
+    }
+
+    fn column(&self, out: &mut String) -> Option<&'static str> {
+        match self {
+            Outcome::Expression => None,
+            Outcome::Match(arms) if arms.is_empty() => None,
+            Outcome::Match(arms) => {
+                bits(arms, out);
+                Some("arms")
+            }
+            Outcome::Assertion(conditions) if conditions.is_empty() => None,
+            Outcome::Assertion(conditions) => {
+                bits(conditions, out);
+                Some("conditions")
+            }
+            Outcome::Table { rows, .. } if rows.is_empty() => None,
+            Outcome::Table { rows, .. } => {
+                named(rows, out);
+                Some("rows")
+            }
+        }
+    }
+
+    fn passes(&self) -> Option<&str> {
+        match self {
+            Outcome::Table { passes, .. } => passes.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct PolicyDocument<'d> {
-    pub(crate) executions: &'d [BlockExecution],
-    pub(crate) collection: &'d dyn Fn(&str) -> Option<usize>,
+    pub(crate) executions: &'d [Execution],
     pub(crate) evaluation: &'d Evaluation,
 }
 
-type Fields = SmallVec<[(&'static str, u32, u32); 6]>;
+impl PolicyDocument<'_> {
+    pub(crate) fn write(&self) -> String {
+        let mut out = String::with_capacity(HINT.get());
+        out.push_str("{\"version\":1,\"kind\":\"policy\",\"engine\":");
+        write_str(crate::ENGINE_VERSION, &mut out);
+        self.evaluation.write(&mut out);
+        out.push_str(",\"executions\":[");
+        let mut rest = self.executions;
+        while let Some(lead) = rest.first() {
+            if rest.len() < self.executions.len() {
+                out.push(',');
+            }
+            let (end, coll) = match sweep(lead) {
+                Some((coll, 0)) => (
+                    rest.iter()
+                        .enumerate()
+                        .take_while(|(at, e)| {
+                            e.block == lead.block
+                                && e.policy == lead.policy
+                                && sweep(e) == Some((coll, *at))
+                        })
+                        .count(),
+                    coll,
+                ),
+                _ => (1, ""),
+            };
+            match end {
+                1 => single(lead, &mut out),
+                _ => run(&rest[..end], coll, &mut out),
+            }
+            rest = &rest[end..];
+        }
+        out.push_str("]}");
+        HINT.set(out.len() + 64);
+        out
+    }
+}
 
-fn sweep(e: &BlockExecution) -> Option<(&str, usize)> {
-    let member = e.instance_path.as_deref()?;
+fn sweep(e: &Execution) -> Option<(&str, usize)> {
+    let member = e.member.as_deref()?;
     let (coll, tail) = member.rsplit_once('.')?;
     if tail.is_empty()
         || !tail.bytes().all(|b| b.is_ascii_digit())
@@ -51,228 +132,20 @@ fn sweep(e: &BlockExecution) -> Option<(&str, usize)> {
     Some((coll, tail.parse().ok()?))
 }
 
-fn same_head(a: &BlockExecution, b: &BlockExecution) -> bool {
-    a.block_id == b.block_id && a.policy_path == b.policy_path
-}
-
-struct Sink<'b> {
-    text: &'b mut String,
-    fields: Option<&'b mut Fields>,
-}
-
-impl Sink<'_> {
-    fn field(&mut self, name: &'static str, write: impl FnOnce(&mut String)) {
-        self.part(name, |text| {
-            write(text);
-            true
-        });
-    }
-
-    fn part(&mut self, name: &'static str, write: impl FnOnce(&mut String) -> bool) {
-        let before = self.text.len();
-        if self.fields.is_none() {
-            self.text.push_str(",\"");
-            self.text.push_str(name);
-            self.text.push_str("\":");
-        }
-        let start = self.text.len();
-        if !write(self.text) {
-            return self.text.truncate(before);
-        }
-        if let Some(fields) = self.fields.as_mut() {
-            fields.push((name, start as u32, self.text.len() as u32));
-        }
-    }
-
-    fn flag(&mut self, name: &'static str, absent: bool, default: bool) {
-        if absent != default {
-            self.field(name, |text| {
-                text.push_str(if absent { "true" } else { "false" })
-            });
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Absent {
-    writes: bool,
-    reads: bool,
-    operands: bool,
-}
-
-impl Absent {
-    fn of(executions: &[BlockExecution]) -> Self {
-        let n = executions.len();
-        let most = |missing: usize| missing >= 2 && missing * 2 > n;
-        Self {
-            writes: most(executions.iter().filter(|e| e.writes.is_empty()).count()),
-            reads: most(executions.iter().filter(|e| e.reads.is_empty()).count()),
-            operands: most(
-                executions
-                    .iter()
-                    .filter(|e| e.operand_values.is_empty())
-                    .count(),
-            ),
-        }
-    }
-
-    fn any(self) -> bool {
-        self.writes || self.reads || self.operands
-    }
-}
-
-impl PolicyDocument<'_> {
-    pub(crate) fn pointer(path: &str) -> Arc<str> {
-        let mut out = String::new();
-        pointer(path, &mut out);
-        out.into()
-    }
-
-    pub(crate) fn write<'p>(
-        &self,
-        properties: impl Iterator<Item = (&'p Property, Variable)>,
-    ) -> String {
-        let mut out = String::with_capacity(HINT.get());
-        out.push_str("{\"version\":1,\"kind\":\"policy\",\"engine\":");
-        write_str(crate::ENGINE_VERSION, &mut out);
-        self.evaluation.write(&mut out);
-        let def = Absent::of(self.executions);
-        if def.any() {
-            out.push_str(",\"requires\":[\"absent-default\"],\"absent\":[");
-            let mut first = true;
-            for (name, on) in [
-                ("writes", def.writes),
-                ("reads", def.reads),
-                ("operands", def.operands),
-            ] {
-                if on {
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    write_str(name, &mut out);
-                }
-            }
-            out.push(']');
-        }
-        out.push_str(",\"executions\":[");
-        let counted = self.executions.iter().any(|e| !e.writes.is_empty());
-        let mut rest = self.executions;
-        while let Some(first) = rest.first() {
-            if rest.len() < self.executions.len() {
-                out.push(',');
-            }
-            let coll = match sweep(first) {
-                Some((coll, 0)) => coll,
-                _ => "",
-            };
-            let end = match coll.is_empty() {
-                true => 1,
-                false => rest
-                    .iter()
-                    .enumerate()
-                    .take_while(|(at, e)| same_head(e, first) && sweep(e) == Some((coll, *at)))
-                    .count(),
-            };
-            if end < 2 {
-                single(first, def, &mut out);
-                rest = &rest[1..];
-                continue;
-            }
-            let count = match counted {
-                true => None,
-                false => (self.collection)(coll),
-            };
-            run(&rest[..end], def, coll, count, &mut out);
-            rest = &rest[end..];
-        }
-        out.push(']');
-        match counted {
-            false => {
-                let mut open = false;
-                for (property, value) in properties {
-                    out.push_str(match open {
-                        true => ",",
-                        false => ",\"properties\":{\"set\":{",
-                    });
-                    open = true;
-                    out.push_str(&property.pointer);
-                    out.push(':');
-                    put(&value, &mut out);
-                }
-                if open {
-                    out.push_str("}}");
-                }
-            }
-            true => {
-                let owned: SmallVec<[(&Property, Variable); 8]> = properties.collect();
-                let entries: SmallVec<[(&Arc<str>, &Variable); 8]> =
-                    owned.iter().map(|(p, value)| (&p.path, value)).collect();
-                out.push_str(",\"properties\":{\"verbatim\":");
-                map(&entries, &mut out);
-                out.push('}');
-            }
-        }
-        out.push('}');
-        HINT.set(out.len() + 64);
-        out
-    }
-}
-
 fn pointer(dot: &str, out: &mut String) {
-    let mut dots = 0usize;
-    let mut plain = true;
-    for b in dot.bytes() {
-        plain &= !(b < 0x20 || matches!(b, b'"' | b'\\' | b'~' | b'/'));
-        dots += (b == b'.') as usize;
-    }
-    if !plain {
+    if dot
+        .bytes()
+        .any(|b| b < 0x20 || matches!(b, b'"' | b'\\' | b'~' | b'/'))
+    {
         return write_str(&dot_to_ptr(dot), out);
     }
     out.reserve(dot.len() + 3);
     out.push('"');
     if !dot.is_empty() {
         out.push('/');
-    }
-    match dots {
-        0 => out.push_str(dot),
-        _ => {
-            for (at, segment) in dot.split('.').enumerate() {
-                if at > 0 {
-                    out.push('/');
-                }
-                out.push_str(segment);
-            }
-        }
+        out.extend(dot.chars().map(|c| if c == '.' { '/' } else { c }));
     }
     out.push('"');
-}
-
-fn head(e: &BlockExecution, out: &mut String) {
-    out.push_str("{\"block\":");
-    write_str(&e.block_id, out);
-}
-
-fn single(e: &BlockExecution, def: Absent, out: &mut String) {
-    head(e, out);
-    entry("kind", kind(e), out);
-    if let Some(member) = &e.instance_path {
-        out.push_str(",\"member\":");
-        pointer(member, out);
-    }
-    if let Some(policy) = &e.policy_path {
-        out.push_str(",\"policy\":");
-        write_str(policy, out);
-    }
-    fields(
-        e,
-        def,
-        Sink {
-            text: out,
-            fields: None,
-        },
-    );
-    out.push('}');
 }
 
 fn entry(key: &str, text: &str, out: &mut String) {
@@ -282,94 +155,173 @@ fn entry(key: &str, text: &str, out: &mut String) {
     out.push_str(text);
 }
 
-fn run(
-    members: &[BlockExecution],
-    def: Absent,
-    coll: &str,
-    count: Option<usize>,
-    out: &mut String,
-) {
-    let first = &members[0];
-    let mut buf = String::with_capacity(members.len() * 64);
-    let recs: SmallVec<[Fields; 8]> = members
-        .iter()
-        .map(|e| {
-            let mut list = Fields::new();
-            let sink = Sink {
-                text: &mut buf,
-                fields: Some(&mut list),
-            };
-            fields(e, def, sink);
-            list
-        })
-        .collect();
-    let buf = buf.as_str();
-    let get = |fields: &Fields, name: &str| {
-        fields
-            .iter()
-            .find(|(key, _, _)| *key == name)
-            .map(|&(_, start, end)| &buf[start as usize..end as usize])
-    };
-    head(first, out);
-    entry("kind", kind(first), out);
-    let mut hoisted: SmallVec<[(&str, Cow<str>); 8]> = SmallVec::new();
-    let mut kept: SmallVec<[SmallVec<[(&str, &str); 6]>; 8]> =
-        (0..recs.len()).map(|_| SmallVec::new()).collect();
-    for name in FIELDS {
-        let texts: SmallVec<[Option<&str>; 8]> = recs.iter().map(|r| get(r, name)).collect();
-        let Some(lead) = texts.iter().copied().flatten().next() else {
-            continue;
-        };
-        if COLUMNS.contains(&name) {
-            let mut items = Items::default();
-            texts.iter().for_each(|t| items.push(t.unwrap_or("null")));
-            hoisted.push((name, Cow::Owned(items.text())));
-            continue;
-        }
-        if name != "writes" && texts.iter().all(|t| *t == Some(lead)) {
-            hoisted.push((name, Cow::Borrowed(lead)));
-            continue;
-        }
-        for (slot, text) in kept.iter_mut().zip(&texts) {
-            if let Some(text) = text {
-                slot.push((name, text));
-            }
-        }
+fn head(e: &Execution, out: &mut String) {
+    out.push_str("{\"block\":");
+    write_str(&e.block, out);
+    entry("kind", e.outcome.kind(), out);
+}
+
+fn single(e: &Execution, out: &mut String) {
+    head(e, out);
+    if let Some(member) = &e.member {
+        out.push_str(",\"member\":");
+        pointer(member, out);
     }
-    out.push_str(",\"members\":");
-    pointer(coll, out);
-    if count != Some(recs.len()) {
-        out.push_str(",\"count\":");
-        out.push_str(itoa::Buffer::new().format(recs.len()));
-    }
-    if let Some(policy) = &first.policy_path {
+    if let Some(policy) = &e.policy {
         out.push_str(",\"policy\":");
         write_str(policy, out);
     }
-    for (key, text) in &hoisted {
-        entry(key, text, out);
+    let mut text = String::new();
+    if let Some(name) = e.outcome.column(&mut text) {
+        entry(name, &text, out);
     }
-    if kept.iter().any(|fields| !fields.is_empty()) {
-        let mut items = Items::default();
-        for fields in &kept {
-            items.with(|text| {
-                text.push('{');
-                for (at, (key, value)) in fields.iter().enumerate() {
-                    if at > 0 {
-                        text.push(',');
-                    }
-                    text.push('"');
-                    text.push_str(key);
-                    text.push_str("\":");
-                    text.push_str(value);
+    if !e.writes.is_empty() {
+        out.push_str(",\"writes\":");
+        writes(&e.writes, out);
+    }
+    for (name, write) in SHARED {
+        text.clear();
+        if write(e, &mut text) {
+            entry(name, &text, out);
+        }
+    }
+    out.push('}');
+}
+
+type Field = fn(&Execution, &mut String) -> bool;
+
+const SHARED: [(&str, Field); 3] = [
+    ("reads", |e, out| {
+        if e.reads.is_empty() {
+            return false;
+        }
+        list(e.reads.iter(), out, |read, text| pointer(read, text));
+        true
+    }),
+    ("operands", |e, out| {
+        if e.operands.is_empty() {
+            return false;
+        }
+        operands(&e.operands, out);
+        true
+    }),
+    ("passes", |e, out| match e.outcome.passes() {
+        Some(passes) => {
+            write_str(passes, out);
+            true
+        }
+        None => false,
+    }),
+];
+
+fn run(members: &[Execution], coll: &str, out: &mut String) {
+    let lead = &members[0];
+    head(lead, out);
+    out.push_str(",\"members\":");
+    pointer(coll, out);
+    out.push_str(",\"count\":");
+    out.push_str(itoa::Buffer::new().format(members.len()));
+    if let Some(policy) = &lead.policy {
+        out.push_str(",\"policy\":");
+        write_str(policy, out);
+    }
+    let mut own: SmallVec<[String; 8]> = members.iter().map(|_| String::new()).collect();
+    let mut column = Items::default();
+    let mut name = None;
+    for e in members {
+        column.with(|text| {
+            let start = text.len();
+            name = e.outcome.column(text).or(name);
+            if text.len() == start {
+                text.push_str("null");
+            }
+        });
+    }
+    if let Some(name) = name {
+        entry(name, &column.text(), out);
+    }
+    let lead_paths = || lead.writes.iter().map(|w| &w.path);
+    let columned = !lead.writes.is_empty()
+        && members.iter().all(|m| {
+            m.writes.len() == lead.writes.len() && m.writes.iter().map(|w| &w.path).eq(lead_paths())
+        });
+    match columned {
+        true => {
+            out.push_str(",\"writes\":");
+            write_columns(members, out);
+        }
+        false => {
+            for (e, text) in members.iter().zip(own.iter_mut()) {
+                if !e.writes.is_empty() {
+                    text.push_str(",\"writes\":");
+                    writes(&e.writes, text);
                 }
-                text.push('}');
+            }
+        }
+    }
+    let mut texts: SmallVec<[Option<String>; 8]> = SmallVec::new();
+    for (key, write) in SHARED {
+        texts.clear();
+        texts.extend(members.iter().map(|e| {
+            let mut text = String::new();
+            write(e, &mut text).then_some(text)
+        }));
+        if texts.iter().all(|t| *t == texts[0]) {
+            if let Some(text) = &texts[0] {
+                entry(key, text, out);
+            }
+            continue;
+        }
+        for (text, slot) in texts.iter().zip(own.iter_mut()) {
+            if let Some(text) = text {
+                entry(key, text, slot);
+            }
+        }
+    }
+    if own.iter().any(|text| !text.is_empty()) {
+        let mut items = Items::default();
+        for text in &own {
+            items.with(|item| {
+                item.push('{');
+                item.push_str(text.strip_prefix(',').unwrap_or(text));
+                item.push('}');
             });
         }
         out.push_str(",\"perMember\":");
         items.write(out);
     }
     out.push('}');
+}
+
+fn write_columns(members: &[Execution], out: &mut String) {
+    let lead = &members[0];
+    let values = |at: usize| {
+        let mut items = Items::default();
+        for e in members {
+            items.with(|text| put(&e.writes[at].value, text));
+        }
+        items.text()
+    };
+    if let [only] = lead.writes.as_slice() {
+        out.push('{');
+        pointer(&only.path, out);
+        out.push(':');
+        out.push_str(&values(0));
+        out.push('}');
+        return;
+    }
+    out.push('[');
+    for (at, write) in lead.writes.iter().enumerate() {
+        if at > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"path\":");
+        pointer(&write.path, out);
+        out.push_str(",\"values\":");
+        out.push_str(&values(at));
+        out.push('}');
+    }
+    out.push(']');
 }
 
 #[derive(Default)]
@@ -379,11 +331,6 @@ struct Items {
 }
 
 impl Items {
-    fn push(&mut self, text: &str) {
-        self.buf.push_str(text);
-        self.ends.push(self.buf.len());
-    }
-
     fn with(&mut self, write: impl FnOnce(&mut String)) {
         write(&mut self.buf);
         self.ends.push(self.buf.len());
@@ -469,64 +416,14 @@ fn list<T>(
     out.push(']');
 }
 
-fn kind(e: &BlockExecution) -> &'static str {
-    match &e.trace {
-        BlockTrace::Expression { .. } => "\"expression\"",
-        BlockTrace::Match { .. } => "\"match\"",
-        BlockTrace::Assertion { .. } => "\"assertion\"",
-        BlockTrace::DecisionTable { .. } => "\"decisionTable\"",
-    }
-}
-
-fn fields(e: &BlockExecution, def: Absent, mut sink: Sink) {
-    match &e.trace {
-        BlockTrace::Match { arms, .. } => sink.field("arms", |buf| bits(arms, buf)),
-        BlockTrace::Assertion { conditions, .. } => {
-            sink.field("conditions", |buf| bits(conditions, buf))
-        }
-        BlockTrace::DecisionTable {
-            matched_rows,
-            matched_ids,
-            ..
-        } if matched_ids.iter().any(Option::is_some) => {
-            sink.field("rows", |buf| named(matched_rows, matched_ids, buf))
-        }
-        _ => {}
-    }
-    let good = !e.writes.is_empty() && unique(&e.writes);
-    if good {
-        sink.field("writes", |buf| writes(&e.writes, buf));
-    }
-    sink.flag("writesAbsent", e.writes.is_empty(), def.writes);
-    if !e.reads.is_empty() {
-        sink.field("reads", |buf| {
-            list(e.reads.iter(), buf, |read, text| pointer(read, text))
-        });
-    }
-    sink.flag("readsAbsent", e.reads.is_empty(), def.reads);
-    sink.flag("operandsAbsent", e.operand_values.is_empty(), def.operands);
-    sink.part("details", |buf| {
-        let start = buf.len();
-        details(e, good.then(|| &e.writes[0]), buf);
-        buf.len() - start > 2
+fn bits(values: &[bool], out: &mut String) {
+    list(values.iter(), out, |value, text| {
+        text.push_str(if *value { "true" } else { "false" })
     });
 }
 
-fn unique(writes: &[WriteTrace]) -> bool {
-    writes
-        .iter()
-        .enumerate()
-        .all(|(at, w)| writes[..at].iter().all(|x| x.path != w.path))
-}
-
-fn bits(conditions: &[ConditionTrace], out: &mut String) {
-    list(conditions.iter(), out, |c, text| {
-        text.push_str(if c.result { "true" } else { "false" })
-    });
-}
-
-fn named(rows: &[u32], ids: &[Option<Arc<str>>], out: &mut String) {
-    list(rows.iter().zip(ids), out, |(row, id), item| match id {
+fn named(rows: &[(u32, Option<Arc<str>>)], out: &mut String) {
+    list(rows.iter(), out, |(row, id), item| match id {
         Some(id) => {
             item.push_str("{\"index\":");
             item.push_str(itoa::Buffer::new().format(*row));
@@ -538,7 +435,7 @@ fn named(rows: &[u32], ids: &[Option<Arc<str>>], out: &mut String) {
     });
 }
 
-fn writes(writes: &[WriteTrace], out: &mut String) {
+fn writes(writes: &[Write], out: &mut String) {
     if let [only] = writes {
         out.push('{');
         pointer(&only.path, out);
@@ -556,140 +453,19 @@ fn writes(writes: &[WriteTrace], out: &mut String) {
     });
 }
 
-fn default_ids(block: &str, list: &[ConditionTrace]) -> bool {
-    list.iter().enumerate().all(|(at, c)| {
-        c.id.strip_prefix(block)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .is_some_and(|n| n == itoa::Buffer::new().format(at))
-    })
-}
-
-struct Details<'b> {
-    out: &'b mut String,
-    start: usize,
-}
-
-impl Details<'_> {
-    fn key(&mut self, key: &str) -> &mut String {
-        if self.out.len() > self.start + 1 {
-            self.out.push(',');
-        }
-        self.out.push('"');
-        self.out.push_str(key);
-        self.out.push_str("\":");
-        self.out
-    }
-
-    fn ids(&mut self, block: &str, conditions: &[ConditionTrace]) {
-        if !default_ids(block, conditions) {
-            list(conditions.iter(), self.key("ids"), |c, item| {
-                write_str(&c.id, item)
-            });
-        }
-    }
-}
-
-fn details(e: &BlockExecution, first: Option<&WriteTrace>, out: &mut String) {
-    let start = out.len();
+fn operands(operands: &[(Arc<str>, Variable)], out: &mut String) {
+    let mut entries: SmallVec<[&(Arc<str>, Variable); 8]> = operands.iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     out.push('{');
-    let mut d = Details { out, start };
-    let same = |value: &Variable| first.is_some_and(|w| veq(&w.value, value));
-    match &e.trace {
-        BlockTrace::Expression { property, value } => {
-            if first.is_none_or(|w| w.path != *property) {
-                write_str(property, d.key("property"));
-            }
-            if !same(value) {
-                put(value, d.key("value"));
-            }
-        }
-        BlockTrace::Match {
-            matched_arm,
-            value,
-            arms,
-        } => {
-            d.ids(&e.block_id, arms);
-            if !same(value) {
-                put(value, d.key("value"));
-            }
-            let lead = arms.iter().find(|arm| arm.result).map(|arm| &arm.id);
-            if lead != matched_arm.as_ref() {
-                match matched_arm {
-                    Some(arm) => write_str(arm, d.key("matchedArm")),
-                    None => d.key("matchedArm").push_str("null"),
-                }
-            }
-        }
-        BlockTrace::Assertion { result, conditions } => {
-            d.ids(&e.block_id, conditions);
-            if !same(&Variable::Bool(*result)) {
-                d.key("value")
-                    .push_str(if *result { "true" } else { "false" });
-            }
-        }
-        BlockTrace::DecisionTable {
-            matched_rows,
-            evaluations,
-            extras,
-            ..
-        } => {
-            let out = d.key("trace");
-            out.push_str("{\"evaluations\":");
-            list(evaluations.iter(), out, |fields, item| {
-                let mut entries: SmallVec<[(&Arc<str>, &Variable); 8]> = fields.iter().collect();
-                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                map(&entries, item);
-            });
-            if let Some(extras) = extras {
-                out.push_str(",\"extras\":{\"inputPass\":");
-                write_str(&extras.input_pass, out);
-                out.push('}');
-            }
-            out.push_str(",\"kind\":\"decisionTable\",\"matchedRows\":");
-            list(matched_rows.iter(), out, |row, item| {
-                item.push_str(itoa::Buffer::new().format(*row))
-            });
-            out.push('}');
-        }
-    }
-    if first.is_none() && !e.writes.is_empty() {
-        let out = d.key("writes");
-        out.push('[');
-        for (at, w) in e.writes.iter().enumerate() {
-            if at > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"path\":");
-            write_str(&w.path, out);
-            out.push_str(",\"value\":");
-            put(&w.value, out);
-            out.push('}');
-        }
-        out.push(']');
-    }
-    if !e.operand_values.is_empty() {
-        let mut entries: SmallVec<[(&Arc<str>, &Variable); 8]> = e.operand_values.iter().collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        map(&entries, d.key("operandValues"));
-    }
-    d.out.push('}');
-}
-
-fn map(entries: &[(&Arc<str>, &Variable)], out: &mut String) {
-    let literal = entries.iter().any(|(key, _)| key.starts_with('$'));
-    out.push_str(if literal { "{\"$literal\":{" } else { "{" });
-    for (at, (key, value)) in entries.iter().enumerate() {
+    for (at, (path, value)) in entries.into_iter().enumerate() {
         if at > 0 {
             out.push(',');
         }
-        write_str(key, out);
+        pointer(path, out);
         out.push(':');
-        match literal {
-            true => write_json(&from_variable(value), out),
-            false => put(value, out),
-        }
+        put(value, out);
     }
-    out.push_str(if literal { "}}" } else { "}" });
+    out.push('}');
 }
 
 fn put(v: &Variable, out: &mut String) {

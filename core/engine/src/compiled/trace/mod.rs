@@ -6,12 +6,11 @@ pub(crate) mod record;
 mod v1;
 
 pub(crate) use format::{core, transcode, value};
-pub(crate) use v1::policy::PolicyDocument;
+pub(crate) use v1::policy::{Execution, Outcome, PolicyDocument, Write};
 pub(crate) use v1::{native, rows};
 
 pub(crate) use api::Evaluation;
 use api::{bad, R};
-pub(crate) use format::graph::plain_path;
 use transcode::JsonText;
 
 use crate::decision_graph::graph::{DecisionGraphResponse, EvaluationTrace};

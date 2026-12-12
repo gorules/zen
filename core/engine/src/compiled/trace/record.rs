@@ -1,21 +1,14 @@
 use super::batch::{Cols, Facts, ResultKeys};
-use super::collect::{Fact, Hit, Level, Slot, Template};
+use super::collect::{Fact, Level};
 use crate::compiled::leaf::Leaf;
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::SourceInfo;
 use zen_expression::Variable;
 
 pub(crate) type Results = (Arc<[Arc<str>]>, Vec<Leaf<'static>>);
 pub(crate) type RuleHits = Vec<SmallVec<[u32; 4]>>;
-
-pub(crate) struct FieldColumn {
-    pub(crate) name: Arc<str>,
-    pub(crate) values: Vec<Variable>,
-    pub(crate) failed: Vec<bool>,
-}
 
 #[derive(Default)]
 pub(crate) struct KernelFacts {
@@ -24,37 +17,25 @@ pub(crate) struct KernelFacts {
     results: Option<Results>,
     entries: Option<Vec<Option<Leaf<'static>>>>,
     rows: Option<Vec<Fact>>,
-    fields: Option<Vec<FieldColumn>>,
     spans: Option<Vec<(usize, u32, u32)>>,
     calls: usize,
 }
 
 pub(crate) struct Probe {
-    fields: bool,
     facts: RefCell<KernelFacts>,
 }
 
 pub(crate) enum LoopBody {
     Results(Arc<ResultKeys>),
-    FirstDerived,
     Table { first: bool },
     Other,
 }
 
 impl Probe {
-    pub(crate) fn new(fields: bool) -> Rc<Self> {
+    pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
-            fields,
             facts: RefCell::new(KernelFacts::default()),
         })
-    }
-
-    pub(crate) fn wants_fields(&self) -> bool {
-        self.fields
-    }
-
-    pub(crate) fn record_fields(&self, fields: Vec<FieldColumn>) {
-        self.facts.borrow_mut().fields = Some(fields);
     }
 
     pub(crate) fn record_hits(&self, hits: Option<RuleHits>) {
@@ -160,18 +141,6 @@ impl KernelFacts {
                     .collect()
             }),
             rows: self.rows.and_then(|rows| pick(&rows, at)),
-            fields: self.fields.and_then(|fields| {
-                fields
-                    .into_iter()
-                    .map(|field| {
-                        Some(FieldColumn {
-                            values: pick(&field.values, at)?,
-                            failed: pick(&field.failed, at)?,
-                            name: field.name,
-                        })
-                    })
-                    .collect()
-            }),
             spans: None,
             calls: self.calls,
         }
@@ -187,7 +156,7 @@ impl KernelFacts {
     }
 
     fn tabled(&self) -> bool {
-        self.fields.is_some() || self.hits.is_some()
+        self.first.is_some() || self.hits.is_some()
     }
 
     fn items(&self) -> Option<Vec<Fact>> {
@@ -228,10 +197,7 @@ impl KernelFacts {
             first[..total]
                 .iter()
                 .map(|rule| match rule {
-                    Some(rule) => Fact::Hit(Hit {
-                        rule: *rule,
-                        refs: None,
-                    }),
+                    Some(rule) => Fact::Hit(*rule),
                     None => Fact::None,
                 })
                 .collect(),
@@ -274,39 +240,6 @@ impl KernelFacts {
         }
     }
 
-    fn joined_fields(
-        head: Option<Vec<FieldColumn>>,
-        head_len: usize,
-        tail: Option<Vec<FieldColumn>>,
-        tail_len: usize,
-    ) -> Result<Option<Vec<FieldColumn>>, ()> {
-        match (head, tail) {
-            (None, None) => Ok(None),
-            (Some(head), None) if tail_len == 0 => Ok(Some(head)),
-            (None, Some(tail)) if head_len == 0 => Ok(Some(tail)),
-            (Some(head), Some(tail)) if head.len() == tail.len() => head
-                .into_iter()
-                .zip(tail)
-                .map(|(head, tail)| {
-                    if head.name != tail.name {
-                        return Err(());
-                    }
-                    let values =
-                        Self::concat(Some(head.values), head_len, Some(tail.values), tail_len)?;
-                    let failed =
-                        Self::concat(Some(head.failed), head_len, Some(tail.failed), tail_len)?;
-                    Ok(FieldColumn {
-                        name: head.name,
-                        values: values.unwrap_or_default(),
-                        failed: failed.unwrap_or_default(),
-                    })
-                })
-                .collect::<Result<Vec<_>, ()>>()
-                .map(Some),
-            _ => Err(()),
-        }
-    }
-
     pub(crate) fn joined(self, other: KernelFacts) -> KernelFacts {
         let refused = KernelFacts {
             calls: self.calls + other.calls,
@@ -321,7 +254,6 @@ impl KernelFacts {
                 Ok::<_, ()>(KernelFacts {
                     first: Self::concat(self.first, a, other.first, b)?,
                     hits: Self::concat(self.hits, a, other.hits, b)?,
-                    fields: Self::joined_fields(self.fields, a, other.fields, b)?,
                     spans: Some(spans),
                     calls: 1,
                     ..KernelFacts::default()
@@ -342,8 +274,6 @@ impl KernelFacts {
 
     pub(crate) fn loop_facts<'x>(
         self,
-        template: &Template,
-        slot: Slot,
         rows: &[usize],
         inner: LoopBody,
     ) -> Result<Facts<'x>, &'static str> {
@@ -375,7 +305,7 @@ impl KernelFacts {
             }
             .filter(|count| *count >= end)
             .ok_or("loop table rules not captured")?;
-            let facts = self.table(template, slot, first, false, count)?;
+            let facts = self.table(first, count)?;
             return Ok(Facts::Loop(spans, Box::new(facts)));
         }
         if matches!(inner, LoopBody::Other) {
@@ -402,11 +332,6 @@ impl KernelFacts {
                     .ok_or("loop")?;
                 Facts::Results((keys, Cols::Owned(leaves)))
             }
-            LoopBody::FirstDerived => Facts::First(
-                self.first
-                    .filter(|first| first.len() >= end)
-                    .ok_or("loop")?,
-            ),
             LoopBody::Table { .. } | LoopBody::Other => return Err("loop"),
         };
         Ok(Facts::Loop(spans, Box::new(inner)))
@@ -426,107 +351,28 @@ impl KernelFacts {
 
     pub(crate) fn table_facts<'x>(
         self,
-        template: &Template,
-        slot: Slot,
         first: bool,
-        derived: bool,
         count: usize,
     ) -> Result<Facts<'x>, &'static str> {
         if self.calls != 1 {
             return Err("evaluated outside the batch kernels");
         }
-        self.table(template, slot, first, derived, count)
+        self.table(first, count)
     }
 
-    fn table<'x>(
-        self,
-        template: &Template,
-        slot: Slot,
-        first: bool,
-        derived: bool,
-        count: usize,
-    ) -> Result<Facts<'x>, &'static str> {
-        if first {
-            let first = self
+    fn table<'x>(self, first: bool, count: usize) -> Result<Facts<'x>, &'static str> {
+        match first {
+            true => self
                 .first
                 .filter(|first| first.len() == count)
-                .ok_or("table rules not captured")?;
-            if derived {
-                return Ok(Facts::First(first));
-            }
-            let fields = self.fields.ok_or("table fields not captured")?;
-            let mut seen: SmallVec<[u32; 16]> = SmallVec::new();
-            for rule in first.iter().flatten() {
-                if !seen.contains(rule) {
-                    seen.push(*rule);
-                }
-            }
-            let known = fields.iter().all(|field| field.values.len() >= count)
-                && seen.iter().all(|rule| {
-                    template
-                        .refs_with(slot, *rule, |name| {
-                            Self::captured(&fields, name).map(|_| None)
-                        })
-                        .is_some()
-                });
-            if !known {
-                return Err("table field references");
-            }
-            return Ok(Facts::Fields(first, fields.into()));
+                .map(Facts::First)
+                .ok_or("table rules not captured"),
+            false => self
+                .hits
+                .filter(|hits| hits.len() == count)
+                .map(Facts::Collected)
+                .ok_or("collected rules not captured"),
         }
-        let hits = self
-            .hits
-            .filter(|hits| hits.len() == count)
-            .ok_or("collected rules not captured")?;
-        let fields = self.fields.ok_or("table fields not captured")?;
-        let mut seen: SmallVec<[u32; 16]> = SmallVec::new();
-        for rule in hits.iter().flatten() {
-            if !seen.contains(rule) {
-                seen.push(*rule);
-            }
-        }
-        let known = fields.iter().all(|field| field.values.len() >= count)
-            && seen.iter().all(|rule| {
-                template
-                    .refs_with(slot, *rule, |name| {
-                        Self::captured(&fields, name).map(|_| None)
-                    })
-                    .is_some()
-            });
-        if !known {
-            return Err("table field references");
-        }
-        Ok(Facts::Collected(hits, fields.into()))
-    }
-
-    fn captured<'f>(fields: &'f [FieldColumn], name: &str) -> Option<Option<&'f FieldColumn>> {
-        match fields.iter().find(|field| &*field.name == name) {
-            Some(field) => Some(Some(field)),
-            None if !SourceInfo::parses(name, false) => Some(None),
-            None => None,
-        }
-    }
-
-    pub(crate) fn captured_hit(
-        template: &Template,
-        slot: Slot,
-        rule: u32,
-        fields: &[FieldColumn],
-        position: usize,
-    ) -> Option<Hit> {
-        let refs = template.refs_with(slot, rule, |name| {
-            let Some(field) = Self::captured(fields, name)? else {
-                return Some(None);
-            };
-            Some(match field.failed.get(position).copied().unwrap_or(true) {
-                true => None,
-                false => Some(field.values.get(position)?.clone()),
-            })
-        })?;
-        Some(Hit {
-            rule,
-            refs: Some(refs),
-        })
     }
 }
 

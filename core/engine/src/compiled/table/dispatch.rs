@@ -1,7 +1,6 @@
 use super::{Column, Evaluated, Table};
 use crate::compiled::bound::Bound;
 use crate::compiled::leaf::Bits;
-use crate::compiled::trace::record::FieldColumn;
 use zen_expression::lane::Pieces;
 
 pub(crate) struct Dispatch {
@@ -129,7 +128,6 @@ impl Table {
         dispatch: &Dispatch,
         bound: &Bound,
         evaluated: &[Option<Evaluated>],
-        tapped: &mut Option<Vec<FieldColumn>>,
     ) -> Option<Vec<u32>> {
         dispatch.lut.as_ref()?;
         let rows = bound.rows();
@@ -146,7 +144,6 @@ impl Table {
                 continue;
             };
             let (view, failed) = (value.column(), &value.failed);
-            self.tap(tapped, index, view, failed);
             match view {
                 Some(view) => cells.classify(p, &view, rows, &mut pieces, &bound.context),
                 None => pieces.iter_mut().for_each(|x| *x = p.failed),
@@ -176,12 +173,8 @@ impl Table {
         bound: &Bound,
         evaluated: &[Option<Evaluated>],
     ) -> Vec<u64> {
-        let mut tapped = Self::tapping(bound);
         if let (Some(lut), 1) = (&dispatch.lut, self.words) {
-            let keys = self
-                .keyed(dispatch, bound, evaluated, &mut tapped)
-                .unwrap_or_default();
-            Self::tapped(bound, tapped);
+            let keys = self.keyed(dispatch, bound, evaluated).unwrap_or_default();
             return keys
                 .iter()
                 .map(|key| {
@@ -211,7 +204,6 @@ impl Table {
                 continue;
             };
             let (view, failed) = (value.column(), &value.failed);
-            self.tap(&mut tapped, index, view, failed);
             match view {
                 Some(view) => cells.classify(p, &view, rows, &mut pieces, &bound.context),
                 None => pieces.iter_mut().for_each(|x| *x = p.failed),
@@ -251,7 +243,6 @@ impl Table {
                 }
             }
         }
-        Self::tapped(bound, tapped);
         all
     }
 }

@@ -96,7 +96,6 @@ pub(super) struct Step {
     pub(super) dynamic: bool,
     programs: OnceLock<Arc<Programs>>,
     pub(super) item_keys: OnceLock<Option<Arc<[Arc<str>]>>>,
-    pub(super) derived: OnceLock<bool>,
     pub(super) results: OnceLock<Option<Arc<crate::compiled::trace::batch::ResultKeys>>>,
 }
 
@@ -523,7 +522,6 @@ impl CompiledGraph {
             node: node.clone(),
             programs: OnceLock::new(),
             item_keys: OnceLock::new(),
-            derived: OnceLock::new(),
             results: OnceLock::new(),
             nodes: matches!(kind, Kind::Host(_)) || reads.nodes,
             root: match &kind {

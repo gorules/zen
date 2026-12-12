@@ -1,4 +1,3 @@
-use super::format::graph::{cell_field, cell_parts};
 use super::value::write_str;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -15,7 +14,7 @@ pub struct Template {
 pub(crate) struct NodeT {
     pub(crate) node: Arc<DecisionNode>,
     pub(crate) id: Arc<str>,
-    pub(crate) rules: Vec<RuleT>,
+    pub(crate) rows: Vec<String>,
     pub(crate) statements: Vec<Arc<str>>,
     pub(crate) head: String,
     pub(crate) bare: Option<String>,
@@ -23,224 +22,30 @@ pub(crate) struct NodeT {
     pub(crate) key: String,
     pub(crate) results_at: Option<String>,
     pub(crate) touched: Option<Arc<[Arc<str>]>>,
-    pub(crate) scoped: bool,
     pub(crate) items: Option<String>,
-    pub(crate) looped: bool,
     pub(crate) at: Option<Arc<str>>,
     pub(crate) items_at: Option<Arc<str>>,
     pub(crate) source: String,
     pub(crate) exprs: Vec<(Arc<str>, Arc<str>)>,
 }
 
-pub(crate) struct RuleT {
-    pub(crate) id: Option<Arc<str>>,
-    pub(crate) cells: Vec<(Arc<str>, Arc<str>)>,
-    pub(crate) derive: Option<Vec<Arc<str>>>,
-    pub(crate) head: String,
-    pub(crate) dollar: bool,
-    pub(crate) index: usize,
-    pub(crate) keyed: bool,
-    pub(crate) inputs: Vec<(Arc<str>, Arc<str>)>,
-    pub(crate) listed: String,
-}
-
-impl RuleT {
-    fn build(index: usize, entries: Vec<(Arc<str>, Arc<str>)>) -> Self {
-        let mut entries = entries;
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        entries.dedup_by(|b, a| {
-            if a.0 == b.0 {
-                a.1 = b.1.clone();
-                true
-            } else {
-                false
-            }
-        });
-        let id = entries
-            .iter()
-            .find(|(k, _)| &**k == "_id")
-            .map(|(_, v)| v.clone());
-        let cells: Vec<(Arc<str>, Arc<str>)> = entries
-            .iter()
-            .filter(|(k, _)| id.is_none() || &**k != "_id")
-            .cloned()
-            .collect();
-        let mut derive = Some(Vec::new());
-        for (k, _) in &entries {
-            if &**k == "_id" {
-                continue;
-            }
-            match (cell_field(k), derive.as_mut()) {
-                (Some(f), Some(list)) => list.push(Arc::from(f)),
-                _ => derive = None,
-            }
-        }
-        let dollar = cells.iter().any(|(k, _)| k.starts_with('$'));
-        let mut head = String::with_capacity(32 + cells.len() * 24);
-        head.push('{');
-        if let Some(id) = &id {
-            head.push_str("\"id\":");
-            write_str(id, &mut head);
-            head.push(',');
-        }
-        head.push_str("\"cells\":");
-        if dollar {
-            head.push_str("{\"$literal\":");
-        }
-        head.push('{');
-        for (i, (k, v)) in cells.iter().enumerate() {
-            if i > 0 {
-                head.push(',');
-            }
-            write_str(k, &mut head);
-            head.push(':');
-            write_str(v, &mut head);
-        }
-        head.push('}');
-        if dollar {
-            head.push('}');
-        }
-        head.push_str(",\"index\":");
-        head.push_str(&index.to_string());
-        Self {
-            id,
-            cells,
-            derive,
-            head,
-            dollar,
-            index,
-            keyed: false,
-            inputs: Vec::new(),
-            listed: String::new(),
-        }
-    }
-
-    pub(crate) fn key(&self, at: usize) -> &str {
-        let key = &*self.cells[at].0;
-        match (self.keyed, cell_parts(key)) {
-            (true, Some((_, id))) => id,
-            _ => key,
-        }
-    }
-
-    fn rekey(&mut self) {
-        self.keyed = true;
-        let mut inputs: Vec<(Arc<str>, Arc<str>)> = self
-            .cells
-            .iter()
-            .filter_map(|(key, _)| cell_parts(key))
-            .map(|(field, id)| (Arc::from(id), Arc::from(field)))
-            .collect();
-        inputs.sort_by(|a, b| a.0.cmp(&b.0));
-        self.inputs = inputs;
-        self.listed = Self::listing(std::iter::once(&*self));
-        let mut head = String::with_capacity(self.head.len());
-        head.push('{');
-        if let Some(id) = &self.id {
-            head.push_str("\"id\":");
-            write_str(id, &mut head);
-            head.push(',');
-        }
-        head.push_str("\"cells\":{");
-        for at in 0..self.cells.len() {
-            if at > 0 {
-                head.push(',');
-            }
-            write_str(self.key(at), &mut head);
-            head.push(':');
-            write_str(&self.cells[at].1, &mut head);
-        }
-        head.push_str("},\"index\":");
-        head.push_str(&self.index.to_string());
-        self.head = head;
-    }
-
-    pub(crate) fn union<'r>(rules: impl Iterator<Item = &'r RuleT>) -> Vec<(&'r str, &'r str)> {
-        let mut all: Vec<(&str, &str)> = Vec::new();
-        for rule in rules {
-            for (id, field) in &rule.inputs {
-                if !all.iter().any(|(known, _)| *known == &**id) {
-                    all.push((id, field));
-                }
-            }
-        }
-        all.sort_by(|a, b| a.0.cmp(b.0));
-        all
-    }
-
-    pub(crate) fn listing<'r>(rules: impl Iterator<Item = &'r RuleT>) -> String {
-        let all = Self::union(rules);
-        let mut text = String::new();
-        if all.is_empty() {
-            return text;
-        }
-        text.push_str(",\"inputs\":{");
-        for (i, (id, field)) in all.iter().enumerate() {
-            if i > 0 {
-                text.push(',');
-            }
-            write_str(id, &mut text);
-            text.push(':');
-            write_str(field, &mut text);
-        }
-        text.push('}');
-        text
-    }
-}
-
 impl NodeT {
     fn new(node: Arc<DecisionNode>) -> Self {
-        let mut rules = Vec::new();
+        let mut rows = Vec::new();
         let mut statements = Vec::new();
         match &node.kind {
             DecisionNodeKind::DecisionTableNode { content } => {
-                for (index, rule) in content.rules.iter().enumerate() {
-                    let mut entries: Vec<(Arc<str>, Arc<str>)> = Vec::new();
-                    entries.push((
-                        Arc::from("_id"),
-                        rule.get("_id").cloned().unwrap_or_else(|| Arc::from("")),
-                    ));
-                    if let Some(description) = rule.get("_description") {
-                        entries.push((Arc::from("_description"), description.clone()));
-                    }
-                    for input in content.inputs.iter() {
-                        let (Some(cell), Some(field)) = (rule.get(&input.id), &input.field) else {
-                            continue;
-                        };
-                        entries.push((Arc::from(format!("{field}[{}]", input.id)), cell.clone()));
-                    }
-                    rules.push(RuleT::build(index, entries));
-                }
+                rows = content
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .map(|(index, rule)| Self::row(index, rule.get("_id")))
+                    .collect();
             }
             DecisionNodeKind::SwitchNode { content } => {
                 statements = content.statements.iter().map(|s| s.id.clone()).collect();
             }
             _ => {}
-        }
-        let mut known: Vec<(&str, &str)> = Vec::new();
-        let mut plain: Vec<&str> = Vec::new();
-        let mut keyed = !rules.is_empty();
-        for rule in &rules {
-            keyed &= !rule.dollar;
-            for (key, _) in &rule.cells {
-                match cell_parts(key) {
-                    Some((field, id)) => match known.iter().find(|(seen, _)| *seen == id) {
-                        Some((_, other)) => keyed &= *other == field,
-                        None => {
-                            keyed &= !id.starts_with('$');
-                            known.push((id, field));
-                        }
-                    },
-                    None => plain.push(key),
-                }
-            }
-        }
-        keyed &= !known.is_empty()
-            && !plain
-                .iter()
-                .any(|key| known.iter().any(|(id, _)| id == key));
-        if keyed {
-            rules.iter_mut().for_each(RuleT::rekey);
         }
         let exprs = match &node.kind {
             DecisionNodeKind::ExpressionNode { content } => content
@@ -288,17 +93,10 @@ impl NodeT {
         let at = attrs.and_then(|a| a.output_path.clone());
         let items_at = attrs
             .and_then(|a| a.input_field.clone())
-            .filter(|f| super::format::graph::plain_path(f));
-        let scoped = attrs.is_some_and(|a| a.input_field.is_some());
-        let looped = attrs.is_some_and(|a| {
-            matches!(
-                a.execution_mode,
-                zen_types::decision::TransformExecutionMode::Loop
-            )
-        });
+            .filter(|f| super::native::plain_path(f));
         let items = attrs
             .and_then(|a| a.input_field.as_deref())
-            .filter(|f| super::format::graph::plain_path(f))
+            .filter(|f| super::native::plain_path(f))
             .map(|f| {
                 let mut text = String::from(",\"items\":");
                 write_str(&super::core::dot_to_ptr(f), &mut text);
@@ -307,7 +105,7 @@ impl NodeT {
         Self {
             id: node.id.clone(),
             node,
-            rules,
+            rows,
             statements,
             head,
             bare,
@@ -315,13 +113,27 @@ impl NodeT {
             key,
             results_at,
             touched,
-            scoped,
             items,
-            looped,
             at,
             items_at,
             source,
             exprs,
+        }
+    }
+
+    fn row(index: usize, id: Option<&Arc<str>>) -> String {
+        let index = itoa::Buffer::new().format(index).to_owned();
+        match id.filter(|id| !id.is_empty()) {
+            None => index,
+            Some(id) => {
+                let mut text = String::with_capacity(id.len() + index.len() + 20);
+                text.push_str("{\"index\":");
+                text.push_str(&index);
+                text.push_str(",\"id\":");
+                write_str(id, &mut text);
+                text.push('}');
+                text
+            }
         }
     }
 
@@ -386,42 +198,6 @@ impl Template {
         self.nodes.get(slot as usize)?.as_ref()
     }
 
-    pub fn refs(&self, slot: Slot, rule: u32, input: &Variable) -> Refs {
-        let Some(node) = self.node(slot) else {
-            return Refs::new();
-        };
-        let Some(rule) = node.rules.get(rule as usize) else {
-            return Refs::new();
-        };
-        let env = super::native::table_env(&node.node, input);
-        let fetched = matches!(env, Variable::Object(_) | Variable::Null);
-        rule.cells
-            .iter()
-            .filter_map(|(k, _)| super::format::graph::cell_field(k))
-            .filter(|f| fetched && !f.is_empty())
-            .map(|f| (Arc::from(f), super::native::dotted_or_null(&env, f)))
-            .collect()
-    }
-
-    pub fn refs_with(
-        &self,
-        slot: Slot,
-        rule: u32,
-        mut value: impl FnMut(&str) -> Option<Option<Variable>>,
-    ) -> Option<Refs> {
-        let rule = self.node(slot)?.rules.get(rule as usize)?;
-        let mut refs = Refs::new();
-        for (k, _) in &rule.cells {
-            let Some(field) = super::format::graph::cell_field(k).filter(|f| !f.is_empty()) else {
-                continue;
-            };
-            if let Some(v) = value(field)? {
-                refs.push((Arc::from(field), v));
-            }
-        }
-        Some(refs)
-    }
-
     pub fn touched(&self, slot: Slot) -> Option<&Arc<[Arc<str>]>> {
         self.node(slot)?.touched.as_ref()
     }
@@ -435,22 +211,14 @@ impl Template {
     }
 }
 
-pub type Refs = SmallVec<[(Arc<str>, Variable); 4]>;
-
-#[derive(Clone)]
-pub struct Hit {
-    pub rule: u32,
-    pub refs: Option<Refs>,
-}
-
 #[derive(Clone, Default)]
 pub enum Fact {
     #[default]
     None,
     Data(Variable),
     Results(Vec<(Arc<str>, Variable)>),
-    Hit(Hit),
-    Hits(Vec<Hit>),
+    Hit(u32),
+    Hits(SmallVec<[u32; 4]>),
     Branches(SmallVec<[u32; 4]>),
     Sub(Rc<Level>),
     Items(Rc<[Fact]>),
@@ -484,11 +252,3 @@ impl Level {
         self.records.push(record);
     }
 }
-
-impl Fact {}
-
-impl Hit {}
-
-impl Fact {}
-
-impl Level {}

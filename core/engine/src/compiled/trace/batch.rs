@@ -1,4 +1,4 @@
-use super::collect::{Fact, Hit, Level, Record, Slot, Template};
+use super::collect::{Fact, Level, Record, Slot, Template};
 use super::rows::RowWriter;
 use crate::compiled::graph::data::{Data, Keys};
 use crate::compiled::host::graph::walker::GraphWalker;
@@ -135,13 +135,12 @@ pub(crate) enum Facts<'a> {
     First(Vec<Option<u32>>),
     Branches(Vec<SmallVec<[u32; 4]>>),
     Rows(Vec<Fact>),
-    Fields(Vec<Option<u32>>, Rc<[super::record::FieldColumn]>),
-    Collected(super::record::RuleHits, Rc<[super::record::FieldColumn]>),
+    Collected(super::record::RuleHits),
     Loop(Rc<[(u32, u32)]>, Box<Facts<'a>>),
 }
 
 impl Facts<'_> {
-    fn at(&self, position: usize, template: &Template, slot: Slot, input: &Variable) -> Fact {
+    fn at(&self, position: usize) -> Fact {
         match self {
             Facts::None => Fact::None,
             Facts::Results((keys, leaves)) => Fact::Results(
@@ -152,51 +151,21 @@ impl Facts<'_> {
                     .collect(),
             ),
             Facts::First(rules) => match rules.get(position).copied().flatten() {
-                Some(rule) => Fact::Hit(Hit {
-                    rule,
-                    refs: Some(template.refs(slot, rule, input)),
-                }),
+                Some(rule) => Fact::Hit(rule),
                 None => Fact::None,
             },
             Facts::Branches(taken) => {
                 Fact::Branches(taken.get(position).cloned().unwrap_or_default())
             }
             Facts::Rows(facts) => facts.get(position).cloned().unwrap_or(Fact::None),
-            Facts::Fields(rules, fields) => rules
-                .get(position)
-                .copied()
-                .flatten()
-                .and_then(|rule| {
-                    super::record::KernelFacts::captured_hit(template, slot, rule, fields, position)
-                })
-                .map_or(Fact::None, Fact::Hit),
-            Facts::Collected(rules, fields) => Fact::Hits(
-                rules
-                    .get(position)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|rule| {
-                        super::record::KernelFacts::captured_hit(
-                            template, slot, *rule, fields, position,
-                        )
-                    })
-                    .collect(),
-            ),
+            Facts::Collected(rules) => Fact::Hits(rules.get(position).cloned().unwrap_or_default()),
             Facts::Loop(spans, inner) => {
                 let Some(&(start, count)) = spans.get(position) else {
                     return Fact::None;
                 };
                 Fact::Items(
                     (start..start + count)
-                        .map(|item| match inner.as_ref() {
-                            Facts::First(rules) => {
-                                match rules.get(item as usize).copied().flatten() {
-                                    Some(rule) => Fact::Hit(Hit { rule, refs: None }),
-                                    None => Fact::None,
-                                }
-                            }
-                            other => other.at(item as usize, template, slot, input),
-                        })
+                        .map(|item| inner.at(item as usize))
                         .collect(),
                 )
             }
@@ -331,16 +300,10 @@ impl Keyer {
     }
 }
 
-struct Hitter {
-    derived: Vec<Arc<str>>,
-    texts: std::cell::RefCell<super::value::FastMap<Vec<u64>, Box<str>>>,
-}
-
 #[derive(Default)]
 struct Cache<'a> {
     head: usize,
     narrow: std::cell::Cell<(u32, u32)>,
-    hitter: OnceCell<Option<Hitter>>,
     keyer: OnceCell<Option<Keyer>>,
     edits: OnceCell<Option<crate::compiled::graph::data::Edits<'a>>>,
     bodies: std::cell::RefCell<Bodies>,
@@ -350,7 +313,6 @@ struct Plan<'a> {
     caches: Vec<Cache<'a>>,
     heads: String,
     positions: Vec<u32>,
-    hit_keys: std::cell::RefCell<Keys>,
     keys: std::cell::RefCell<Keys>,
     walk: std::cell::RefCell<Walk>,
 }
@@ -453,7 +415,7 @@ impl<'a> Traces<'a> {
                 Some(Value::Null) => Variable::Null,
                 _ => value.clone(),
             };
-            let fact = event.facts.at(position, &self.template, event.slot, &input);
+            let fact = event.facts.at(position);
             level.push(Record {
                 slot: event.slot,
                 parents,
@@ -505,7 +467,6 @@ impl<'a> Traces<'a> {
                 caches,
                 heads,
                 positions,
-                hit_keys: Default::default(),
                 keys: Default::default(),
                 walk: Default::default(),
             })
@@ -537,7 +498,7 @@ impl<'a> Traces<'a> {
     fn fact(&self, at: usize, position: usize) -> Option<u64> {
         match &self.events[at].facts {
             Facts::None => Some(0),
-            Facts::First(rules) | Facts::Fields(rules, _) => Some(
+            Facts::First(rules) => Some(
                 rules
                     .get(position)
                     .copied()
@@ -546,7 +507,7 @@ impl<'a> Traces<'a> {
             ),
             Facts::Rows(facts) => match facts.get(position) {
                 Some(Fact::None) => Some(0),
-                Some(Fact::Hit(Hit { rule, refs: None })) => Some(u64::from(*rule) + 1),
+                Some(Fact::Hit(rule)) => Some(u64::from(*rule) + 1),
                 _ => None,
             },
             _ => None,
@@ -561,7 +522,7 @@ impl<'a> Traces<'a> {
                 let (input, after, edits) = self.edited(plan, at)?;
                 let facts = match &event.facts {
                     Facts::None => 1,
-                    Facts::First(rules) | Facts::Fields(rules, _) => rules
+                    Facts::First(rules) => rules
                         .iter()
                         .flatten()
                         .max()
@@ -569,7 +530,7 @@ impl<'a> Traces<'a> {
                     Facts::Rows(facts) => facts
                         .iter()
                         .filter_map(|fact| match fact {
-                            Fact::Hit(hit) => Some(u64::from(hit.rule) + 2),
+                            Fact::Hit(rule) => Some(u64::from(*rule) + 2),
                             _ => None,
                         })
                         .max()
@@ -578,29 +539,7 @@ impl<'a> Traces<'a> {
                 };
                 let mut weight = facts;
                 let mut columns = Vec::new();
-                let mut keyed = after.key_columns(input, edits)?;
-                if let Facts::Fields(_, fields) = &event.facts {
-                    let count = after.len();
-                    for field in fields.iter() {
-                        let values: Rc<[Variable]> =
-                            field.values.iter().take(count).cloned().collect();
-                        let (codes, card) = crate::compiled::leaf::Leaf::Any(values).codes(count);
-                        keyed.push((
-                            codes
-                                .iter()
-                                .enumerate()
-                                .map(|(row, code)| {
-                                    match field.failed.get(row).copied().unwrap_or(true) {
-                                        true => 0,
-                                        false => code + 1,
-                                    }
-                                })
-                                .collect(),
-                            card + 1,
-                        ));
-                    }
-                    keyed.extend(input.scope_columns(&self.derived(event.slot)?)?);
-                }
+                let keyed = after.key_columns(input, edits)?;
                 for (codes, card) in keyed {
                     columns.push((codes, weight));
                     weight = weight.checked_mul(u64::from(card))?;
@@ -787,102 +726,6 @@ impl<'a> Traces<'a> {
         Some((out, free))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn hits(
-        &self,
-        plan: &Plan<'a>,
-        at: usize,
-        position: usize,
-        rules: &[u32],
-        fields: &[super::record::FieldColumn],
-        single: bool,
-        walk: &mut Walk,
-        parent: Option<Slot>,
-        writer: &mut RowWriter<'_>,
-        out: &mut String,
-    ) -> Result<bool, &'static str> {
-        let slot = self.events[at].slot;
-        let scope = self.scope(walk, slot, parent, rules).ok_or("hit scope")?;
-        let hitter = plan.caches[at]
-            .hitter
-            .get_or_init(|| {
-                Some(Hitter {
-                    derived: self.derived(slot)?,
-                    texts: Default::default(),
-                })
-            })
-            .as_ref();
-        let mut keys = plan.hit_keys.borrow_mut();
-        let keyed = hitter.is_some_and(|hitter| {
-            keys.words.clear();
-            keys.mark(rules.len() as u64);
-            rules.iter().for_each(|rule| keys.mark(u64::from(*rule)));
-            let fields = fields.iter().all(|field| {
-                match field.failed.get(position).copied().unwrap_or(true) {
-                    true => {
-                        keys.mark(5);
-                        true
-                    }
-                    false => field
-                        .values
-                        .get(position)
-                        .is_some_and(|value| keys.value(value).is_some()),
-                }
-            });
-            fields
-                && hitter.derived.iter().all(|field| {
-                    match super::native::dotted_get(Some(&scope), field) {
-                        None => {
-                            keys.mark(6);
-                            true
-                        }
-                        Some(value) => keys.value(&value).is_some(),
-                    }
-                })
-        });
-        if let (true, Some(hitter)) = (keyed, hitter) {
-            if let Some(text) = hitter.texts.borrow().get(keys.words.as_slice()) {
-                out.push_str(text);
-                return Ok(true);
-            }
-        }
-        let hits: Vec<Hit> = rules
-            .iter()
-            .map(|rule| {
-                super::record::KernelFacts::captured_hit(
-                    &self.template,
-                    slot,
-                    *rule,
-                    fields,
-                    position,
-                )
-            })
-            .collect::<Option<_>>()
-            .ok_or("table field references")?;
-        let mark = out.len();
-        let ok = writer.hits(slot, &hits, single, &scope, out);
-        if let (true, true, Some(hitter)) = (ok, keyed, hitter) {
-            let mut texts = hitter.texts.borrow_mut();
-            if texts.len() < 4096 {
-                texts.insert(keys.words.clone(), out[mark..].into());
-            }
-        }
-        Ok(ok)
-    }
-
-    fn derived(&self, slot: Slot) -> Option<Vec<Arc<str>>> {
-        let node = self.template.node(slot)?;
-        let mut fields: Vec<Arc<str>> = Vec::new();
-        for rule in &node.rules {
-            for field in rule.derive.iter().flatten() {
-                if !fields.contains(field) {
-                    fields.push(field.clone());
-                }
-            }
-        }
-        Some(fields)
-    }
-
     fn keyed(
         &self,
         plan: &Plan<'a>,
@@ -890,7 +733,6 @@ impl<'a> Traces<'a> {
         position: usize,
         walk: &Walk,
         key: &mut Keys,
-        columnar: bool,
     ) -> bool {
         let event = &self.events[at];
         let Some((input, after, edits)) = self.edited(plan, at) else {
@@ -911,33 +753,12 @@ impl<'a> Traces<'a> {
             },
             Facts::Rows(facts) => match facts.get(position) {
                 Some(Fact::None) => key.mark(13),
-                Some(Fact::Hit(Hit { rule, refs: None })) => {
+                Some(Fact::Hit(rule)) => {
                     key.mark(14);
                     key.mark(u64::from(*rule));
                 }
                 _ => return false,
             },
-            Facts::Fields(rules, fields) if columnar => {
-                key.mark(15);
-                if let Some(rule) = rules.get(position).copied().flatten() {
-                    key.mark(u64::from(rule));
-                    let flat = fields.iter().all(|field| {
-                        field.failed.get(position).copied().unwrap_or(true)
-                            || field.values.get(position).is_some_and(|value| {
-                                !matches!(
-                                    value,
-                                    Variable::Array(_) | Variable::Object(_) | Variable::Dynamic(_)
-                                )
-                            })
-                    });
-                    let scoped = self
-                        .derived(event.slot)
-                        .is_some_and(|derived| input.scope_flat(position, &derived));
-                    if !flat || !scoped {
-                        return false;
-                    }
-                }
-            }
             _ => return false,
         }
         after.edit_key(input, edits, position, key)
@@ -1208,7 +1029,7 @@ impl<'a> Traces<'a> {
                         continue;
                     }
                     Body::Rowwise => {}
-                    Body::Unknown => match self.keyed(plan, at, position, &walk, &mut key, true) {
+                    Body::Unknown => match self.keyed(plan, at, position, &walk, &mut key) {
                         true => pending = Some((keyer, code)),
                         false => *body = Body::Rowwise,
                     },
@@ -1219,7 +1040,7 @@ impl<'a> Traces<'a> {
                 && columnar.is_none()
                 && !bodies.off
                 && parent.is_some()
-                && self.keyed(plan, at, position, &walk, &mut key, false);
+                && self.keyed(plan, at, position, &walk, &mut key);
             if keyed {
                 if let Some(text) = bodies.texts.get(key.words.as_slice()) {
                     out.push_str(text);
@@ -1257,7 +1078,7 @@ impl<'a> Traces<'a> {
                 let output = self.value(&mut walk, event.slot).unwrap_or(Variable::Null);
                 let fact = match row_fact {
                     Some(fact) => fact.clone(),
-                    None => event.facts.at(position, &self.template, event.slot, &input),
+                    None => event.facts.at(position),
                 };
                 let sources = self.sourced(&mut walk, &parents);
                 writer.sources(request.get(), sources.into_iter());
@@ -1669,19 +1490,24 @@ impl<'a> Traces<'a> {
                         ok && (!items || writer.items(slot, out))
                     }
                     Facts::First(rules) => {
-                        let hits = rules[range.clone()]
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(j, rule)| rule.map(|r| (j, r)));
-                        match hits.clone().next() {
-                            None => {
-                                writer.empty_loop(out);
-                                true
-                            }
-                            Some(_) => {
-                                writer.items(slot, out) && writer.looped_rules(slot, hits, out)
-                            }
-                        }
+                        writer.items(slot, out);
+                        writer.rows_per_item(
+                            slot,
+                            rules[range.clone()]
+                                .iter()
+                                .map(|rule| Some(rule.as_slice())),
+                            out,
+                        )
+                    }
+                    Facts::Collected(rules) => {
+                        writer.items(slot, out);
+                        writer.rows_per_item(
+                            slot,
+                            rules[range.clone()]
+                                .iter()
+                                .map(|rules| Some(rules.as_slice())),
+                            out,
+                        )
                     }
                     Facts::Results(_) => {
                         writer.empty_loop(out);
@@ -1691,61 +1517,21 @@ impl<'a> Traces<'a> {
                 }
             }
             Facts::First(rules) => match rules.get(position).copied().flatten() {
-                Some(rule) => writer.rule(slot, rule, out),
+                Some(rule) => writer.rows(slot, &[rule], out),
                 None => true,
             },
             Facts::Branches(taken) => match taken.get(position) {
                 Some(taken) => writer.branches(slot, taken, out),
                 None => false,
             },
-            Facts::Fields(rules, fields) => match rules.get(position).copied().flatten() {
+            Facts::Collected(rules) => match rules.get(position) {
+                Some(rules) => writer.rows(slot, rules, out),
                 None => true,
-                Some(rule) => self.hits(
-                    plan,
-                    at,
-                    position,
-                    &[rule],
-                    fields,
-                    true,
-                    walk,
-                    parent,
-                    writer,
-                    out,
-                )?,
             },
-            Facts::Collected(rules, fields) => {
-                let rules = rules
-                    .get(position)
-                    .map(|rules| rules.as_slice())
-                    .unwrap_or(&[]);
-                match rules.is_empty() {
-                    true => {
-                        writer.empty_loop(out);
-                        true
-                    }
-                    false => self.hits(
-                        plan, at, position, rules, fields, false, walk, parent, writer, out,
-                    )?,
-                }
-            }
             Facts::Rows(facts) => match facts.get(position) {
                 Some(Fact::None) => true,
-                Some(Fact::Hit(Hit { rule, refs: None })) => writer.rule(slot, *rule, out),
-                Some(Fact::Hit(hit)) => {
-                    let scope = self
-                        .scope(walk, slot, parent, &[hit.rule])
-                        .ok_or("hit scope")?;
-                    writer.hits(slot, std::slice::from_ref(hit), true, &scope, out)
-                }
-                Some(Fact::Hits(hits)) if hits.is_empty() => {
-                    writer.empty_loop(out);
-                    true
-                }
-                Some(Fact::Hits(hits)) => {
-                    let rules: SmallVec<[u32; 4]> = hits.iter().map(|hit| hit.rule).collect();
-                    let scope = self.scope(walk, slot, parent, &rules).ok_or("hit scope")?;
-                    writer.hits(slot, hits, false, &scope, out)
-                }
+                Some(Fact::Hit(rule)) => writer.rows(slot, &[*rule], out),
+                Some(Fact::Hits(rules)) => writer.rows(slot, rules, out),
                 Some(Fact::Results(_)) => match rowed {
                     Some(rowed) => writer.results(slot, rowed.into_iter(), out),
                     None => return Err("row fact: results"),
@@ -1760,43 +1546,6 @@ impl<'a> Traces<'a> {
         match ok {
             true => Ok(()),
             false => Err("fact"),
-        }
-    }
-
-    fn scope(
-        &self,
-        walk: &mut Walk,
-        slot: Slot,
-        parent: Option<Slot>,
-        rules: &[u32],
-    ) -> Option<Variable> {
-        let sparse = || {
-            if walk.input(slot).is_some() {
-                return None;
-            }
-            let (at, position) = walk.ran(parent?)?;
-            let Some(Value::Data(data)) = &self.events[at].output else {
-                return None;
-            };
-            let node = self.template.node(slot)?;
-            let mut fields: SmallVec<[Arc<str>; 8]> = SmallVec::new();
-            for rule in rules {
-                if let Some(derive) = &node.rules.get(*rule as usize)?.derive {
-                    fields.extend(derive.iter().cloned());
-                }
-            }
-            data.sparse(position, &fields)
-        };
-        match sparse() {
-            Some(scope) => Some(scope),
-            None => self.input_of(walk, slot, parent),
-        }
-    }
-
-    fn input_of(&self, walk: &mut Walk, slot: Slot, parent: Option<Slot>) -> Option<Variable> {
-        match walk.input(slot).cloned() {
-            Some(merged) => Some(merged),
-            None => self.value(walk, parent?),
         }
     }
 

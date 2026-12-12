@@ -323,7 +323,7 @@ fn gen_matches(v: &Val, d: &Step, t: usize, target: &Val) -> bool {
 }
 
 pub fn pack(v: &Val) -> Val {
-    Packer::default().pack(v)
+    Packer::default().pack(v).0
 }
 
 pub(crate) fn hmix(a: u64, b: u64) -> u64 {
@@ -355,79 +355,36 @@ pub(crate) fn hnum(d: &Decimal) -> u64 {
     hmix(hmix(m as u64, (m >> 64) as u64), n.scale() as u64 + 1)
 }
 
+fn hash_of(v: &Val) -> u64 {
+    match v {
+        Val::Null => 1,
+        Val::Bool(true) => 2,
+        Val::Bool(false) => 3,
+        Val::Num(d) => hmix(4, hnum(d)),
+        Val::Str(s) => hmix(5, hstr(s)),
+        Val::Arr(a) => a.iter().fold(6, |h, x| hmix(h, hash_of(x))),
+        Val::Obj(o) => o
+            .iter()
+            .fold(7, |h, (k, x)| hmix(hmix(h, hstr(k)), hash_of(x))),
+    }
+}
+
+fn measured(v: Val) -> (Val, u64, usize) {
+    let (h, n) = (hash_of(&v), json_len(&v));
+    (v, h, n)
+}
+
 #[derive(Default)]
 struct Packer {
-    done: HashMap<usize, Val>,
-    known: HashMap<usize, (Val, u64)>,
-    lens: HashMap<usize, (Val, usize)>,
+    done: HashMap<usize, (Val, u64, usize)>,
 }
 
 impl Packer {
-    fn hash(&mut self, v: &Val) -> u64 {
-        match v {
-            Val::Null => 1,
-            Val::Bool(true) => 2,
-            Val::Bool(false) => 3,
-            Val::Num(d) => hmix(4, hnum(d)),
-            Val::Str(s) => hmix(5, hstr(s)),
-            Val::Arr(a) => {
-                if let Some((_, h)) = self.known.get(&v.ptr()) {
-                    return *h;
-                }
-                let mut h: u64 = 6;
-                for x in a.iter() {
-                    h = hmix(h, self.hash(x));
-                }
-                self.known.insert(v.ptr(), (v.clone(), h));
-                h
-            }
-            Val::Obj(o) => {
-                if let Some((_, h)) = self.known.get(&v.ptr()) {
-                    return *h;
-                }
-                let mut h: u64 = 7;
-                for (k, x) in o.iter() {
-                    h = hmix(hmix(h, hstr(k)), self.hash(x));
-                }
-                self.known.insert(v.ptr(), (v.clone(), h));
-                h
-            }
-        }
-    }
-
-    fn len(&mut self, v: &Val) -> usize {
-        match v {
-            Val::Arr(a) => {
-                if let Some((_, n)) = self.lens.get(&v.ptr()) {
-                    return *n;
-                }
-                let mut n = 2 + a.len().saturating_sub(1);
-                for x in a.iter() {
-                    n += self.len(x);
-                }
-                self.lens.insert(v.ptr(), (v.clone(), n));
-                n
-            }
-            Val::Obj(o) => {
-                if let Some((_, n)) = self.lens.get(&v.ptr()) {
-                    return *n;
-                }
-                let mut n = 2 + o.len().saturating_sub(1);
-                for (k, x) in o.iter() {
-                    n += super::value::js_str_quoted_len(k) + 1 + self.len(x);
-                }
-                self.lens.insert(v.ptr(), (v.clone(), n));
-                n
-            }
-            _ => json_len(v),
-        }
-    }
-
-    fn pack(&mut self, v: &Val) -> Val {
+    fn pack(&mut self, v: &Val) -> (Val, u64, usize) {
         let shared = match v {
             Val::Obj(o) => Rc::strong_count(o) > 1,
             Val::Arr(a) => Rc::strong_count(a) > 1,
-            _ => return v.clone(),
+            _ => return (v.clone(), hash_of(v), json_len(v)),
         };
         if shared {
             if let Some(p) = self.done.get(&v.ptr()) {
@@ -435,17 +392,21 @@ impl Packer {
             }
         }
         let out = match v {
-            Val::Obj(_) if is_literal(v) => v.clone(),
-            Val::Obj(o) if pack_mark(o) => literal(v.clone()),
+            Val::Obj(_) if is_literal(v) => measured(v.clone()),
+            Val::Obj(o) if pack_mark(o) => measured(literal(v.clone())),
             Val::Obj(o) => {
                 let mut kids: Option<Vec<Val>> = None;
-                for (i, (_, x)) in o.iter().enumerate() {
-                    let px = self.pack(x);
+                let mut h: u64 = 7;
+                let mut n = 2 + o.len().saturating_sub(1);
+                for (i, (k, x)) in o.iter().enumerate() {
+                    let (px, xh, xn) = self.pack(x);
+                    h = hmix(hmix(h, hstr(k)), xh);
+                    n += super::value::js_str_quoted_len(k) + 1 + xn;
                     if px.ptr() != x.ptr() {
                         kids.get_or_insert_with(|| o.values().cloned().collect())[i] = px;
                     }
                 }
-                match kids {
+                let packed = match kids {
                     Some(kids) => {
                         let mut out = Obj::with_capacity(o.len());
                         for ((k, _), px) in o.iter().zip(kids) {
@@ -454,32 +415,32 @@ impl Packer {
                         Val::obj(out)
                     }
                     None => v.clone(),
-                }
+                };
+                (packed, h, n)
             }
             Val::Arr(a) => {
                 let mut items: Option<Vec<Val>> = None;
+                let mut hashes: Vec<u64> = Vec::with_capacity(a.len());
+                let mut lens: Vec<usize> = Vec::with_capacity(a.len());
                 for (i, x) in a.iter().enumerate() {
-                    let px = self.pack(x);
+                    let (px, xh, xn) = self.pack(x);
+                    hashes.push(xh);
+                    lens.push(xn);
                     if px.ptr() != x.ptr() {
                         items.get_or_insert_with(|| (**a).clone())[i] = px;
                     }
                 }
                 let list: &[Val] = items.as_deref().unwrap_or(a);
-                let packed = match list.len() >= PACK_MIN {
-                    true => {
-                        let hashes: Vec<u64> = list.iter().map(|x| self.hash(x)).collect();
-                        let lens: Vec<usize> = list.iter().map(|x| self.len(x)).collect();
-                        pack_array(list, &hashes, &lens)
+                match pack_array(list, &hashes, &lens) {
+                    Some(p) => measured(p),
+                    None => {
+                        let h = hashes.iter().fold(6, |h, x| hmix(h, *x));
+                        let n = 2 + a.len().saturating_sub(1) + lens.iter().sum::<usize>();
+                        (items.map(Val::arr).unwrap_or_else(|| v.clone()), h, n)
                     }
-                    false => None,
-                };
-                match (packed, items) {
-                    (Some(p), _) => p,
-                    (None, Some(items)) => Val::arr(items),
-                    (None, None) => v.clone(),
                 }
             }
-            _ => v.clone(),
+            _ => unreachable!(),
         };
         if shared {
             self.done.insert(v.ptr(), out.clone());

@@ -141,7 +141,7 @@ fn escape_changed(v: &Val) -> Option<Val> {
     }
 }
 
-const PACK_MIN: usize = 4;
+pub(crate) const PACK_MIN: usize = 4;
 
 fn pack_mark(o: &Obj) -> bool {
     o.has("$runs") || o.has("$pick")
@@ -326,7 +326,7 @@ pub fn pack(v: &Val) -> Val {
     Packer::default().pack(v)
 }
 
-fn hmix(a: u64, b: u64) -> u64 {
+pub(crate) fn hmix(a: u64, b: u64) -> u64 {
     (a ^ b
         .wrapping_add(0x9e37_79b9_7f4a_7c15)
         .wrapping_add(a << 6)
@@ -334,7 +334,7 @@ fn hmix(a: u64, b: u64) -> u64 {
     .wrapping_mul(0x0100_0000_01b3)
 }
 
-fn hstr(s: &str) -> u64 {
+pub(crate) fn hstr(s: &str) -> u64 {
     let mut x: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
         x = (x ^ b as u64).wrapping_mul(0x0100_0000_01b3);
@@ -342,7 +342,7 @@ fn hstr(s: &str) -> u64 {
     x
 }
 
-fn hnum(d: &Decimal) -> u64 {
+pub(crate) fn hnum(d: &Decimal) -> u64 {
     if d.is_zero() {
         return 0x5bd1_e995;
     }

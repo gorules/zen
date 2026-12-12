@@ -886,7 +886,10 @@ fn pack_list(items: &[Variable], out: &mut String) -> Option<bool> {
         }
         return Some(true);
     }
-    let list = super::value::Val::arr(items.iter().map(clean_val).collect());
+    if !may_pack(items) {
+        return None;
+    }
+    let list = super::value::Val::arr(items.iter().map(super::value::from_variable).collect());
     let packed = super::core::pack(&super::core::escape(&list));
     if packed.is_arr() {
         return None;
@@ -895,24 +898,77 @@ fn pack_list(items: &[Variable], out: &mut String) -> Option<bool> {
     Some(true)
 }
 
-fn clean_val(v: &Variable) -> super::value::Val {
-    match v {
-        Variable::Array(a) => super::value::Val::arr(a.borrow().iter().map(clean_val).collect()),
-        Variable::Object(o) => {
-            let o = o.borrow();
-            let mut entries: SmallVec<[(&str, &Variable); 8]> =
-                o.iter().map(|(k, x)| (&**k, x)).collect();
-            if o.shape().is_none() {
-                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            }
-            let mut out = super::value::Obj::with_capacity(entries.len());
-            for (k, x) in entries {
-                out.insert(std::rc::Rc::from(k), clean_val(x));
-            }
-            super::value::Val::obj(out)
-        }
-        _ => super::value::from_variable(v),
+fn may_pack(items: &[Variable]) -> bool {
+    if items.windows(2).any(|pair| may_follow(&pair[0], &pair[1])) {
+        return true;
     }
+    let mut hashes: Vec<u64> = Vec::with_capacity(items.len());
+    for item in items {
+        match item_hash(item) {
+            Some(h) => hashes.push(h),
+            None => return true,
+        }
+    }
+    hashes.sort_unstable();
+    hashes.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+fn may_follow(a: &Variable, b: &Variable) -> bool {
+    use super::core::PACK_MIN;
+    match (a, b) {
+        (Variable::Number(_), Variable::Number(_)) => true,
+        (Variable::Array(x), Variable::Array(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() >= PACK_MIN
+                || y.len() >= PACK_MIN
+                || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| may_follow(p, q)))
+        }
+        (Variable::Object(x), Variable::Object(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            if x.len() != y.len() {
+                return false;
+            }
+            match (x.shape_id(), y.shape_id()) {
+                (Some(p), Some(q)) if p == q => x
+                    .iter()
+                    .zip(y.iter())
+                    .all(|((_, p), (_, q))| may_follow(p, q)),
+                _ => x
+                    .iter()
+                    .all(|(k, p)| y.get_str(k).is_some_and(|q| may_follow(p, q))),
+            }
+        }
+        (Variable::Dynamic(_), _) | (_, Variable::Dynamic(_)) => true,
+        (Variable::Null, Variable::Null) => true,
+        (Variable::Bool(x), Variable::Bool(y)) => x == y,
+        (Variable::String(x), Variable::String(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn item_hash(v: &Variable) -> Option<u64> {
+    use super::core::{hmix, hnum, hstr};
+    Some(match v {
+        Variable::Null => 1,
+        Variable::Bool(b) => 2 + *b as u64,
+        Variable::Number(d) => hmix(4, hnum(d)),
+        Variable::String(s) => hmix(5, hstr(s)),
+        Variable::Array(a) => {
+            let mut h: u64 = 6;
+            for x in a.borrow().iter() {
+                h = hmix(h, item_hash(x)?);
+            }
+            h
+        }
+        Variable::Object(o) => {
+            let mut h: u64 = 0;
+            for (k, x) in o.borrow().iter() {
+                h = h.wrapping_add(hmix(hstr(k), item_hash(x)?));
+            }
+            hmix(7, h)
+        }
+        Variable::Dynamic(_) => return None,
+    })
 }
 
 pub(super) fn emit_packed<'t>(

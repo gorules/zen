@@ -25,6 +25,7 @@ pub struct RowWriter<'t> {
     hoist: bool,
     timings: Vec<u64>,
     packed: std::cell::RefCell<super::value::FastMap<usize, (Variable, Option<Box<str>>)>>,
+    cap: std::cell::Cell<usize>,
 }
 
 impl<'t> RowWriter<'t> {
@@ -44,6 +45,7 @@ impl<'t> RowWriter<'t> {
             hoist: false,
             timings: Vec::new(),
             packed: Default::default(),
+            cap: std::cell::Cell::new(usize::MAX),
         }
     }
 
@@ -767,6 +769,9 @@ impl RowWriter<'_> {
     }
 
     fn put_value(&self, v: &Variable, out: &mut String) -> bool {
+        if out.len() > self.cap.get() && unresolved(false) {
+            return true;
+        }
         let sources = &self.sources;
         let big = match v {
             Variable::Array(a) => a.borrow().len() >= 8,
@@ -1485,10 +1490,8 @@ impl<'t> RowWriter<'t> {
             if !shorter(output, out.len() - mark - 10) {
                 return exact;
             }
-        }
-        let mut text = String::new();
-        let ok = self.output(output, &mut text);
-        if exact.is_some() {
+            let mut text = String::new();
+            let ok = self.output(output, &mut text);
             if ok && text.len() < out.len() - mark {
                 out.truncate(mark);
                 out.push_str(&text);
@@ -1496,11 +1499,8 @@ impl<'t> RowWriter<'t> {
             }
             return exact;
         }
-        if !ok {
-            return Some("");
-        }
-        out.push_str(&text);
-        let mut chosen = None;
+        let mut best: Option<(&'static str, String)> = None;
+        let mut text = String::new();
         for (label, doc) in &bases {
             if !self.diff_objects(doc, output, false) {
                 continue;
@@ -1510,13 +1510,27 @@ impl<'t> RowWriter<'t> {
                 true => self.bag("output", &[], &mut text),
                 false => self.bag("output", &["\"$from\":\"", label, "\""], &mut text),
             };
-            if ok && text.len() < out.len() - mark {
-                out.truncate(mark);
-                out.push_str(&text);
-                chosen = Some(*label);
+            if ok && text.len() < self.cap.get() {
+                self.cap.set(text.len());
+                best = Some((label, std::mem::take(&mut text)));
             }
         }
-        chosen
+        text.clear();
+        let ok = self.output(output, &mut text);
+        self.cap.set(usize::MAX);
+        if !ok {
+            return Some("");
+        }
+        match best {
+            Some((label, edits)) if edits.len() < text.len() => {
+                out.push_str(&edits);
+                Some(label)
+            }
+            _ => {
+                out.push_str(&text);
+                None
+            }
+        }
     }
 
     fn result_facts(

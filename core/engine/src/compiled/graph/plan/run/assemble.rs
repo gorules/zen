@@ -245,9 +245,6 @@ impl CompiledGraph {
             } => scalars(values),
             _ => true,
         };
-        let clean = columns
-            .iter()
-            .all(|(path, _)| !path.split('.').any(|part| part.starts_with('$')));
         let paths: Arc<[Arc<str>]> = columns.iter().map(|(path, _)| Arc::from(*path)).collect();
         let leaves: Vec<Leaf<'a>> = columns
             .iter()
@@ -275,15 +272,8 @@ impl CompiledGraph {
                 .collect()
         });
         let all: Rc<[usize]> = (0..rows).collect();
-        let containers = columns
-            .iter()
-            .zip(&leaves)
-            .filter(|((_, column), _)| !scalar(column))
-            .map(|(_, leaf)| leaf.clone())
-            .collect();
         super::trace::Source::Derived {
             data: Rc::new(Data::record(&all, Layer::new(paths, leaves, masks), None)),
-            reserved: crate::compiled::trace::batch::Reserved::new(clean, containers, rows),
         }
     }
 
@@ -370,13 +360,12 @@ impl CompiledGraph {
             rows,
         );
         traces.events = trace.events;
-        traces.reserved = trace.reserved;
         let requests = match trace.source {
             super::trace::Source::Rows { requests, .. } => {
                 crate::compiled::trace::Requests::Owned(requests)
             }
-            super::trace::Source::Derived { data, reserved } => {
-                traces.derived = Some(reserved);
+            super::trace::Source::Derived { data } => {
+                traces.derived = true;
                 crate::compiled::trace::Requests::derived(data)
             }
         };
@@ -481,7 +470,6 @@ impl Plan {
                 };
                 let mut trace = super::PlanTrace::new(graph.steps.len(), source, lazy);
                 trace.aliased = overlapping;
-                trace.reserved = root.reserved;
                 Box::new(trace)
             }),
             whole,

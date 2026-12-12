@@ -250,7 +250,6 @@ pub(crate) struct SegPlan {
     pub ops: Vec<Op>,
     pub end: SegEnd,
     pub hosted: Vec<Refusal>,
-    pub reserved: bool,
     views: Vec<(NodeIndex, Node)>,
     arrays: Vec<NodeIndex>,
     results: Vec<(NodeIndex, Node)>,
@@ -273,7 +272,6 @@ struct Builder<'g> {
     results: Vec<(NodeIndex, Node)>,
     objects: Vec<(Node, Ref)>,
     hosted: Vec<Refusal>,
-    reserved: bool,
     null: Option<SlotId>,
     nested: Nested,
 }
@@ -1387,15 +1385,12 @@ impl<'g> Builder<'g> {
         }
     }
 
-    fn unreserved(node: &mut Node) -> bool {
-        let before = node.fields.len();
+    fn unreserved(node: &mut Node) {
         node.fields
             .retain(|(key, _)| !ZEN_RESERVED_PROPERTIES.contains(&key.as_ref()));
-        let mut pruned = node.fields.len() != before;
         for (_, child) in node.fields.iter_mut() {
-            pruned |= Self::unreserved(child);
+            Self::unreserved(child);
         }
-        pruned
     }
 
     fn empties(&mut self, node: &mut Node, empty: &mut Option<(SlotId, M)>) {
@@ -1585,7 +1580,7 @@ impl<'g> Builder<'g> {
                         acc
                     }
                 };
-                self.reserved = Self::unreserved(&mut acc);
+                Self::unreserved(&mut acc);
                 let mut empty = None;
                 for (_, child) in acc.fields.iter_mut() {
                     self.empties(child, &mut empty);
@@ -1667,7 +1662,6 @@ impl<'g> Builder<'g> {
             ops: self.catalog.ops,
             end,
             hosted: self.hosted,
-            reserved: self.reserved,
             views: self.views,
             arrays: self.arrays,
             results: self.results,
@@ -1728,7 +1722,6 @@ impl SegPlan {
             results: self.results.clone(),
             objects: Vec::new(),
             hosted: Vec::new(),
-            reserved: false,
             null: None,
             nested: self.nested.clone(),
         };
@@ -1881,7 +1874,6 @@ impl Plan {
             results: Vec::new(),
             objects: Vec::new(),
             hosted: Vec::new(),
-            reserved: false,
             null: None,
             nested,
         };

@@ -225,41 +225,8 @@ impl<'x> Asked<'x> {
     }
 }
 
-pub(crate) struct Reserved<'a> {
-    pub(crate) paths: bool,
-    pub(crate) leaves: Vec<crate::compiled::leaf::Leaf<'a>>,
-    pub(crate) rows: usize,
-    plain: OnceCell<bool>,
-}
-
-impl<'a> Reserved<'a> {
-    pub(crate) fn new(
-        paths: bool,
-        leaves: Vec<crate::compiled::leaf::Leaf<'a>>,
-        rows: usize,
-    ) -> Self {
-        Self {
-            paths,
-            leaves,
-            rows,
-            plain: OnceCell::new(),
-        }
-    }
-
-    fn plain(&self) -> bool {
-        *self.plain.get_or_init(|| {
-            self.paths
-                && self
-                    .leaves
-                    .iter()
-                    .all(|leaf| (0..self.rows).all(|row| !super::rows::reserved(&leaf.get(row))))
-        })
-    }
-}
-
 pub(crate) struct Traces<'a> {
-    pub(crate) derived: Option<Reserved<'a>>,
-    pub(crate) reserved: bool,
+    pub(crate) derived: bool,
     pub(crate) template: Arc<Template>,
     pub(crate) events: Vec<BatchEvent<'a>>,
     pub(crate) slots: usize,
@@ -367,8 +334,7 @@ const ABSENT: u32 = u32::MAX;
 impl<'a> Traces<'a> {
     pub(crate) fn new(template: Arc<Template>, slots: usize, rows: usize) -> Self {
         Self {
-            derived: None,
-            reserved: false,
+            derived: false,
             template,
             events: Vec::new(),
             slots,
@@ -994,7 +960,6 @@ impl<'a> Traces<'a> {
                 place.ran = Some((at as u32, position as u32));
             }
             let generic = explicit
-                || self.reserved
                 || !structural
                 || matches!(
                     row_fact,
@@ -1251,32 +1216,20 @@ impl<'a> Traces<'a> {
         let mut items = false;
         match &event.encoding {
             Encoding::Null | Encoding::Passed => {}
-            Encoding::Request => match self.derived.as_ref().map(Reserved::plain) {
-                Some(true) => {}
-                Some(false) => {
-                    let request = request.get();
-                    if super::rows::reserved(request) && !writer.output(request, out) {
-                        return Err("value");
-                    }
+            Encoding::Request if self.derived => {}
+            Encoding::Request => {
+                let Some(value) = self.value(walk, slot) else {
+                    return Err("request");
+                };
+                let same = match (&value, owned) {
+                    (Variable::Object(a), Some(Variable::Object(b))) => Rc::ptr_eq(a, b),
+                    (Variable::Array(a), Some(Variable::Array(b))) => Rc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if !same && !super::native::veq(&value, request.get()) {
+                    return Err("request changed");
                 }
-                None => {
-                    let Some(value) = self.value(walk, slot) else {
-                        return Err("request");
-                    };
-                    let request = request.get();
-                    let same = match (&value, owned) {
-                        (Variable::Object(a), Some(Variable::Object(b))) => Rc::ptr_eq(a, b),
-                        (Variable::Array(a), Some(Variable::Array(b))) => Rc::ptr_eq(a, b),
-                        _ => false,
-                    };
-                    if !same && !super::native::veq(&value, request) {
-                        return Err("request changed");
-                    }
-                    if super::rows::reserved(request) && !writer.output(&value, out) {
-                        return Err("value");
-                    }
-                }
-            },
+            }
             Encoding::Results(complete) => {
                 if complete
                     .as_ref()

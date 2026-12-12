@@ -67,7 +67,6 @@ pub(crate) enum Source<'a> {
     },
     Derived {
         data: Rc<Data<'a>>,
-        reserved: crate::compiled::trace::batch::Reserved<'a>,
     },
 }
 
@@ -81,7 +80,6 @@ pub(crate) struct PlanTrace<'a> {
     pub(crate) source: Source<'a>,
     lazy: bool,
     pub(crate) aliased: bool,
-    pub(crate) reserved: bool,
     pub(crate) refused: Option<&'static str>,
 }
 
@@ -97,7 +95,6 @@ impl<'a> PlanTrace<'a> {
             source,
             lazy,
             aliased: true,
-            reserved: false,
             refused: None,
         }
     }

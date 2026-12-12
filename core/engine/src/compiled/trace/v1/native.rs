@@ -282,7 +282,7 @@ pub(crate) fn write_key(k: &str, out: &mut String) {
     out.push(':');
 }
 
-pub(crate) fn write_clean(v: &Variable, literal: bool, out: &mut String) -> bool {
+pub(crate) fn write_variable(v: &Variable, literal: bool, out: &mut String) -> bool {
     match v {
         Variable::Null => out.push_str("null"),
         Variable::Bool(true) => out.push_str("true"),
@@ -295,37 +295,32 @@ pub(crate) fn write_clean(v: &Variable, literal: bool, out: &mut String) -> bool
                 if i > 0 {
                     out.push(',');
                 }
-                write_clean(x, literal, out);
+                write_variable(x, literal, out);
             }
             out.push(']');
         }
         Variable::Object(o) => {
             let o = o.borrow();
-            let wrap = literal
-                && o.iter()
-                    .any(|(k, _)| k.starts_with('$') && &**k != "$nodes");
+            let wrap = literal && o.iter().any(|(k, _)| k.starts_with('$'));
             if wrap {
                 out.push_str("{\"$literal\":");
             }
             out.push('{');
             let mut first = true;
             each_entry(&o, |k, x| {
-                if &**k == "$nodes" {
-                    return;
-                }
                 if !first {
                     out.push(',');
                 }
                 first = false;
                 write_key(k, out);
-                write_clean(x, literal && !wrap, out);
+                write_variable(x, literal && !wrap, out);
             });
             out.push('}');
             if wrap {
                 out.push('}');
             }
         }
-        Variable::Dynamic(d) => return write_clean(&Variable::from(d.to_value()), literal, out),
+        Variable::Dynamic(d) => return write_variable(&Variable::from(d.to_value()), literal, out),
     }
     true
 }

@@ -2,7 +2,7 @@ use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::core::escape_seg;
 use super::native::{
     build_results, deep_merge, empty_fact, function_log, place_at, present, result_rows,
-    row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_clean, Kind, ResultRows,
+    row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_variable, Kind, ResultRows,
 };
 use super::value::write_str;
 use smallvec::SmallVec;
@@ -502,7 +502,7 @@ impl<'t> RowWriter<'t> {
             }
             write_str(k, out);
             out.push(':');
-            ok &= write_clean(&v, true, out);
+            ok &= write_variable(&v, true, out);
         }
         out.push('}');
         ok
@@ -688,43 +688,6 @@ pub fn null_free(v: &Variable) -> bool {
     }
 }
 
-pub fn reserved(v: &Variable) -> bool {
-    let mut clean: SmallVec<[*const (); 8]> = SmallVec::new();
-    reserved_in(v, &mut clean)
-}
-
-fn reserved_in(v: &Variable, clean: &mut SmallVec<[*const (); 8]>) -> bool {
-    match v {
-        Variable::Array(a) => a.borrow().iter().any(|x| {
-            matches!(x, Variable::Array(_) | Variable::Object(_)) && reserved_in(x, clean)
-        }),
-        Variable::Object(o) => {
-            let o = o.borrow();
-            match o.slots() {
-                Some((shape, values)) => {
-                    let at = shape as *const _ as *const ();
-                    if !clean.contains(&at) {
-                        if shape.keys().iter().any(|k| &**k == "$nodes") {
-                            return true;
-                        }
-                        if clean.len() < 64 {
-                            clean.push(at);
-                        }
-                    }
-                    values.iter().any(|x| {
-                        matches!(x, Variable::Array(_) | Variable::Object(_))
-                            && reserved_in(x, clean)
-                    })
-                }
-                None => o
-                    .iter()
-                    .any(|(k, x)| &**k == "$nodes" || reserved_in(x, clean)),
-            }
-        }
-        _ => false,
-    }
-}
-
 pub fn merge_exact(base: &Variable, patch: &Variable) -> bool {
     let (Variable::Object(a), Variable::Object(b)) = (base, patch) else {
         return true;
@@ -837,28 +800,21 @@ impl RowWriter<'_> {
             }
             Variable::Object(o) => {
                 let o = o.borrow();
-                if o.iter()
-                    .any(|(k, _)| k.starts_with('$') && &**k != "$nodes")
-                {
+                if o.iter().any(|(k, _)| k.starts_with('$')) {
                     drop(o);
-                    return write_clean(v, true, out);
+                    return write_variable(v, true, out);
                 }
                 out.push('{');
                 let mut ok = true;
-                let mut first = true;
                 let mut entries: SmallVec<[(&str, &Variable); 8]> =
                     o.iter().map(|(k, x)| (&**k, x)).collect();
                 if o.shape().is_none() {
                     entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
                 }
-                for (k, x) in entries {
-                    if k == "$nodes" {
-                        continue;
-                    }
-                    if !first {
+                for (at, (k, x)) in entries.into_iter().enumerate() {
+                    if at > 0 {
                         out.push(',');
                     }
-                    first = false;
                     write_str(k, out);
                     out.push(':');
                     ok &= self.put_value(x, out);
@@ -866,7 +822,7 @@ impl RowWriter<'_> {
                 out.push('}');
                 ok
             }
-            _ => write_clean(v, true, out),
+            _ => write_variable(v, true, out),
         }
     }
 }
@@ -944,11 +900,8 @@ fn clean_val(v: &Variable) -> super::value::Val {
         Variable::Array(a) => super::value::Val::arr(a.borrow().iter().map(clean_val).collect()),
         Variable::Object(o) => {
             let o = o.borrow();
-            let mut entries: SmallVec<[(&str, &Variable); 8]> = o
-                .iter()
-                .filter(|(k, _)| &***k != "$nodes")
-                .map(|(k, x)| (&**k, x))
-                .collect();
+            let mut entries: SmallVec<[(&str, &Variable); 8]> =
+                o.iter().map(|(k, x)| (&**k, x)).collect();
             if o.shape().is_none() {
                 entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
             }
@@ -1169,19 +1122,6 @@ fn lower_len(v: &Variable, budget: &mut isize) -> bool {
     *budget > 0
 }
 
-pub(crate) fn reserved_key(key: &str) -> bool {
-    key == "$nodes" || key.starts_with("$nodes.")
-}
-
-fn without_reserved(value: &Variable) -> Option<Variable> {
-    if !reserved(value) {
-        return None;
-    }
-    let copy = value.deep_clone();
-    crate::decision_graph::cleaner::VariableCleaner::new().clean(&copy);
-    Some(copy)
-}
-
 fn row_list(node: &NodeT, rules: &[u32], out: &mut String) -> bool {
     let mut texts: SmallVec<[&str; 4]> = SmallVec::new();
     for rule in rules {
@@ -1323,8 +1263,6 @@ impl<'t> RowWriter<'t> {
         }
         out.push_str(head);
         self.used.clear();
-        let stripped = without_reserved(input);
-        let input = stripped.as_ref().unwrap_or(input);
         let mark = out.len();
         out.push_str(",\"input\":");
         let ok = self.put(input, out);
@@ -1367,8 +1305,6 @@ impl<'t> RowWriter<'t> {
             out.push(',');
         }
         out.push_str(head);
-        let stripped = without_reserved(input);
-        let input = stripped.as_ref().unwrap_or(input);
         let mark = out.len();
         out.push_str(",\"input\":{");
         self.merge_tag(parents, out);
@@ -1473,8 +1409,7 @@ impl<'t> RowWriter<'t> {
         mut bases: Vec<(&'static str, Variable)>,
         out: &mut String,
     ) -> Option<&'static str> {
-        let stripped = without_reserved(shown.output);
-        let output = stripped.as_ref().unwrap_or(shown.output);
+        let output = shown.output;
         bases.push(("input", shown.input.clone()));
         bases.push(("empty", Variable::empty_object()));
         bases.push(("null", Variable::Null));
@@ -1539,14 +1474,8 @@ impl<'t> RowWriter<'t> {
             return false;
         };
         let many = matches!(shown.fact, Fact::Items(_));
-        let sorted: Vec<Vec<(super::value::Key, Variable)>> = found
-            .iter()
-            .map(|m| {
-                let mut sorted = sorted_results(m);
-                sorted.retain(|(key, _)| !reserved_key(key));
-                sorted
-            })
-            .collect();
+        let sorted: Vec<Vec<(super::value::Key, Variable)>> =
+            found.iter().map(|m| sorted_results(m)).collect();
         let rows: Vec<Option<ResultRows>> = found
             .iter()
             .zip(&sorted)
@@ -1689,7 +1618,7 @@ impl<'t> RowWriter<'t> {
                 match o.borrow().get_str("log") {
                     Some(log @ Variable::Array(a)) if !a.borrow().is_empty() => {
                         out.push_str(",\"log\":");
-                        write_clean(log, true, out)
+                        write_variable(log, true, out)
                     }
                     _ => true,
                 }
@@ -1708,7 +1637,7 @@ impl<'t> RowWriter<'t> {
             _ if matches!(data, Variable::Null) => true,
             _ => {
                 out.push_str(",\"details\":");
-                write_clean(data, true, out)
+                write_variable(data, true, out)
             }
         }
     }

@@ -7,7 +7,6 @@ use zen_engine::loader::{DynamicLoader, FilesystemLoader, FilesystemLoaderOption
 use zen_engine::model::DecisionContent;
 use zen_engine::nodes::custom::{CustomNodeAdapter, CustomNodeRequest};
 use zen_engine::nodes::{NodeError, NodeResponse, NodeResult};
-use zen_engine::trace::TraceFormat;
 use zen_engine::EvaluationOptions;
 use zen_expression::Variable;
 
@@ -96,7 +95,7 @@ impl Host {
         self.runtime.block_on(future)
     }
 
-    pub fn traced(&self, trace: TraceFormat) -> EvaluationOptions {
+    pub fn traced(&self, trace: bool) -> EvaluationOptions {
         EvaluationOptions {
             trace,
             ..self.options

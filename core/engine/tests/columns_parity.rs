@@ -377,7 +377,7 @@ fn policy_columns_keep_the_error_of_a_tested_value() {
             policy_path: path.clone(),
             input: Variable::from(row.clone()),
             goals: Vec::new(),
-            trace: zen_engine::trace::TraceFormat::Off,
+            trace: false,
         };
         let want = old
             .evaluate_pinned(&request, &options)
@@ -424,7 +424,9 @@ fn column_traces_come_in_the_requested_format() {
         fn strip(value: &mut Value) {
             match value {
                 Value::Object(map) => {
-                    map.remove("performance");
+                    for key in ["performance", "perf", "evaluatedAt"] {
+                        map.remove(key);
+                    }
                     map.values_mut().for_each(strip);
                 }
                 Value::Array(items) => items.iter_mut().for_each(strip),
@@ -434,32 +436,25 @@ fn column_traces_come_in_the_requested_format() {
         strip(&mut value);
         value
     };
-    for format in [
-        zen_engine::trace::TraceFormat::Legacy,
-        zen_engine::trace::TraceFormat::V1,
-    ] {
-        let options = EvaluationOptions {
-            trace: format,
-            ..Default::default()
-        };
-        let output = runtime.block_on(decision.evaluate_columns(&columns, options));
-        let mut all = String::new();
-        let ends = output.traces().unwrap().write_all(&mut all);
-        for (at, row) in rows.iter().enumerate() {
-            let single = runtime
-                .block_on(decision.evaluate_with_opts(Variable::from(row.clone()), options))
-                .unwrap();
-            let want = serde_json::to_value(&single).unwrap()["trace"].clone();
-            let got: Value = serde_json::from_str(&output.trace_json(at).unwrap()).unwrap();
-            let start = at.checked_sub(1).map_or(0, |before| ends[before] + 1);
-            let line: Value = serde_json::from_str(&all[start..ends[at]]).unwrap();
-            let legacy = format == zen_engine::trace::TraceFormat::Legacy;
-            assert_eq!(got.get("version").is_none(), legacy, "{format:?} row {at}");
-            assert_eq!(timeless(line), timeless(got.clone()), "{format:?} row {at}");
-            if legacy {
-                assert_eq!(timeless(got), timeless(want), "{format:?} row {at}");
-            }
-        }
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    let output = runtime.block_on(decision.evaluate_columns(&columns, options));
+    let mut all = String::new();
+    let ends = output.traces().unwrap().write_all(&mut all);
+    for (at, row) in rows.iter().enumerate() {
+        let single = runtime
+            .block_on(decision.evaluate_with_opts(Variable::from(row.clone()), options))
+            .unwrap();
+        let want: Value =
+            serde_json::from_str(&serde_json::to_string(&single.trace).unwrap()).unwrap();
+        let got: Value = serde_json::from_str(&output.trace_json(at).unwrap()).unwrap();
+        let start = at.checked_sub(1).map_or(0, |before| ends[before] + 1);
+        let line: Value = serde_json::from_str(&all[start..ends[at]]).unwrap();
+        assert_eq!(got["version"], json!(1), "row {at}");
+        assert_eq!(timeless(line), timeless(got.clone()), "row {at}");
+        assert_eq!(timeless(got), timeless(want), "row {at}");
     }
 }
 

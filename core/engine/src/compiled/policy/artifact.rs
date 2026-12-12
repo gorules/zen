@@ -13,7 +13,7 @@ use zen_expression::variable::Variable;
 
 use zen_expression::lane::Bits;
 
-use crate::compiled::trace::{PolicyTrace, TraceFormat, Tracing};
+use crate::compiled::trace::{PolicyTrace, Tracing};
 use crate::policy::blocks::Block;
 use crate::policy::ir::PropertyPath;
 use crate::policy::queries::dependency::{DataModelPaths, WriteScope};
@@ -477,10 +477,10 @@ impl Runtime {
             return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
         }
         Self::check_imports_resolved(db, &req.policy_path)?;
-        let mut req = req.clone();
-        if req.trace != crate::compiled::trace::TraceFormat::V1 {
-            req.trace = crate::compiled::trace::TraceFormat::Legacy;
-        }
+        let req = EvaluateRequest {
+            trace: true,
+            ..req.clone()
+        };
         artifacts.get(db, &req.policy_path).enhanced(&req, context)
     }
 
@@ -491,13 +491,13 @@ impl Runtime {
         goals: &[Arc<str>],
         columns: &'a zen_expression::lane::Columns<'a>,
         context: &EvaluationContext,
-        format: TraceFormat,
+        traced: bool,
     ) -> Result<crate::compiled::ColumnarOutput<'a>, EvaluationError> {
         let probe = EvaluateRequest {
             policy_path: policy_path.clone(),
             input: Variable::Null,
             goals: goals.to_vec(),
-            trace: crate::compiled::trace::TraceFormat::Off,
+            trace: false,
         };
         Self::check_evaluable(db, &probe)?;
         let artifact = artifacts.get(db, policy_path);
@@ -507,9 +507,9 @@ impl Runtime {
             goals,
             columns,
             context,
-            format,
+            traced,
         );
-        if !format.is_on() {
+        if !traced {
             return Ok(output);
         }
         let mut traces = traces.into_iter();
@@ -732,13 +732,13 @@ impl Artifact {
             return std::iter::empty().collect();
         };
         let columns = shelved.columns();
-        let format = |row: usize| requests[row].trace;
+        let traced = |row: usize| requests[row].trace;
         let tracing = requests
             .iter()
-            .any(|request| request.trace.is_on())
+            .any(|request| request.trace)
             .then_some(Tracing {
                 extras,
-                format: &format,
+                traced: &traced,
             });
         let (mut output, rendered) = plan.evaluate_shredded(
             self,

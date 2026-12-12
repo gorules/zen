@@ -60,7 +60,7 @@ A case is a JSON5 file in the conformance suite format, or a raw JDM graph or po
 
 `family[:layout:encoding][@size]`, for example `columns:nested:arrow@4097`.
 
-Graph families: `single`, `cold`, `compiled`, `engine`, `traced`, `traced.legacy`, `batch`,
+Graph families: `single`, `cold`, `compiled`, `engine`, `traced`, `batch`,
 `batch.traced`, `columns`, `columns.traced`.
 Policy families: `single`, `traced`, `enhanced`, `engine`, `batch`, `columns`.
 

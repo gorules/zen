@@ -9,11 +9,11 @@ use crate::compiled::policy::site::Pick;
 use crate::compiled::policy::{Native, PolicyPlan};
 use crate::compiled::table::Table;
 use crate::compiled::trace::PolicyDocument;
-use crate::compiled::trace::{Evaluation, PolicyTrace, TraceDocument, TraceFormat};
+use crate::compiled::trace::{Evaluation, PolicyTrace, TraceDocument};
 use crate::compiled::ColumnarOutput;
 use crate::policy::blocks::{BlockKind, DecisionTableIr};
 use crate::workspace::types::{
-    BlockExecution, BlockTrace, ConditionTrace, DecisionTableExtras, Trace, WriteTrace,
+    BlockExecution, BlockTrace, ConditionTrace, DecisionTableExtras, WriteTrace,
 };
 use ahash::{HashMap, HashMapExt};
 use base64::Engine;
@@ -91,7 +91,7 @@ pub(super) struct Cx<'c> {
 }
 
 pub(crate) struct Render<'r> {
-    pub(crate) format: &'r dyn Fn(usize) -> TraceFormat,
+    pub(crate) traced: &'r dyn Fn(usize) -> bool,
     pub(crate) bare: &'r dyn Fn(usize) -> bool,
     pub(crate) request: &'r dyn Fn(usize) -> Variable,
     pub(crate) evaluation: &'r dyn Fn(usize) -> Evaluation,
@@ -101,13 +101,6 @@ pub(crate) struct Render<'r> {
 pub(crate) struct Rendered {
     pub(crate) stores: SmallVec<[Option<Variable>; 1]>,
     pub(crate) traces: SmallVec<[Option<PolicyTrace>; 1]>,
-}
-
-fn engine_version() -> Arc<str> {
-    static VERSION: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    VERSION
-        .get_or_init(|| Arc::from(crate::ENGINE_VERSION))
-        .clone()
 }
 
 struct Executed {
@@ -549,17 +542,9 @@ impl Facts {
                         .filter(|_| !bare)
                         .filter_map(|property| Some((property, store.dot(&property.path)?)))
                 };
-                match (render.format)(row) {
-                    TraceFormat::Off => None,
-                    TraceFormat::Legacy => Some(PolicyTrace::Legacy(Trace {
-                        engine_version: engine_version(),
-                        properties: properties()
-                            .map(|(property, v)| (property.path.clone(), v.deep_clone()))
-                            .collect(),
-
-                        executions,
-                    })),
-                    TraceFormat::V1 => {
+                match (render.traced)(row) {
+                    false => None,
+                    true => {
                         let request = std::cell::OnceCell::new();
                         let collection = |path: &str| match request
                             .get_or_init(|| (render.request)(row))
@@ -574,7 +559,7 @@ impl Facts {
                             evaluation: &(render.evaluation)(row),
                         };
                         let text = document.write(properties());
-                        Some(PolicyTrace::V1(TraceDocument::new(text, None)))
+                        Some(PolicyTrace::V1(TraceDocument::new(text)))
                     }
                 }
             })

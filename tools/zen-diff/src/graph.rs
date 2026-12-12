@@ -10,7 +10,6 @@ use std::sync::Arc;
 use zen_engine::columns::Columns;
 use zen_engine::loader::DynamicLoader;
 use zen_engine::model::DecisionContent;
-use zen_engine::trace::TraceFormat;
 use zen_engine::{
     Decision, DecisionEngine, DecisionGraphResponse, EngineVersion, EvaluationError,
     EvaluationOptions,
@@ -98,7 +97,7 @@ impl<'a> GraphRun<'a> {
         let oracle = &self.oracle;
         let host = self.host;
         let options = match traced {
-            true => host.traced(TraceFormat::V1),
+            true => host.traced(true),
             false => host.options,
         };
         let outcome = Self::outcome(Guard::catch(|| {
@@ -147,21 +146,16 @@ impl<'a> GraphRun<'a> {
             host.block(compiled.evaluate_with_opts(input, host.options))
         });
         self.engine(&wants);
-        for (family, format) in [
-            ("traced", TraceFormat::V1),
-            ("traced.legacy", TraceFormat::Legacy),
-        ] {
-            let options = self.host.traced(format);
-            self.rows(&Mode::plain(family), &traced, |_, input, host| {
-                host.block(compiled.evaluate_with_opts(input, options))
-            });
-        }
+        let options = self.host.traced(true);
+        self.rows(&Mode::plain("traced"), &traced, |_, input, host| {
+            host.block(compiled.evaluate_with_opts(input, options))
+        });
         for size in self.plan.sizes(rows) {
             self.batch(&Mode::sized("batch", size), &wants, self.host.options);
             self.batch(
                 &Mode::sized("batch.traced", size),
                 &traced,
-                self.host.traced(TraceFormat::V1),
+                self.host.traced(true),
             );
         }
         for size in self.plan.sizes(rows) {
@@ -308,10 +302,7 @@ impl<'a> GraphRun<'a> {
         for layout in Layout::ALL {
             let mut built: Option<Option<Shaped>> = None;
             for encoding in self.plan.encodings.clone() {
-                for (family, trace) in [
-                    ("columns", TraceFormat::Off),
-                    ("columns.traced", TraceFormat::V1),
-                ] {
+                for (family, trace) in [("columns", false), ("columns.traced", true)] {
                     let mode = Mode::columns(family, layout, encoding, size);
                     if !self.plan.wants(&mode)
                         || !self.collector.affordable(&mode, self.plan.budget)
@@ -350,7 +341,7 @@ impl<'a> GraphRun<'a> {
         let host = self.host;
         let case = self.case;
         let rows = case.rows.len();
-        let traced = options.trace.is_on();
+        let traced = options.trace;
         let mut recall = Recall::new(rows);
         let before: Vec<Variable> = (0..columns.rows)
             .map(|at| columns.row(at).depth_clone(usize::MAX))

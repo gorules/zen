@@ -39,28 +39,20 @@ pub(crate) enum Traced<'a> {
 
 pub(crate) struct Rendered {
     documents: Vec<Option<crate::compiled::trace::TraceDocument>>,
-    legacy: Option<Vec<Option<String>>>,
 }
 
 impl Rendered {
     fn of(batch: &crate::compiled::trace::TraceBatch<'_>) -> Self {
-        let rows = batch.len();
         Self {
-            documents: (0..rows).map(|row| batch.document(row)).collect(),
-            legacy: (batch.format() == crate::compiled::trace::TraceFormat::Legacy)
-                .then(|| (0..rows).map(|row| batch.json(row)).collect()),
+            documents: (0..batch.len()).map(|row| batch.document(row)).collect(),
         }
     }
 
     fn json(&self, row: usize) -> Option<String> {
-        match &self.legacy {
-            Some(legacy) => legacy.get(row).cloned().flatten(),
-            None => self
-                .documents
-                .get(row)?
-                .as_ref()
-                .map(|doc| doc.json().to_string()),
-        }
+        self.documents
+            .get(row)?
+            .as_ref()
+            .map(|doc| doc.json().to_string())
     }
 }
 
@@ -186,24 +178,11 @@ impl ColumnarOutput<'_> {
         self,
         traces: Vec<Option<crate::compiled::trace::PolicyTrace>>,
     ) -> Self {
-        let legacy = traces
-            .iter()
-            .map(|trace| match trace {
-                Some(crate::compiled::trace::PolicyTrace::Legacy(trace)) => {
-                    serde_json::to_string(trace).ok()
-                }
-                _ => None,
-            })
-            .collect();
         let documents = traces
             .into_iter()
             .map(|trace| trace.and_then(|trace| trace.as_v1().cloned()))
             .collect();
-        self.rendered(Rendered {
-            documents,
-            legacy: Some(legacy)
-                .filter(|legacy: &Vec<Option<String>>| legacy.iter().any(Option::is_some)),
-        })
+        self.rendered(Rendered { documents })
     }
 
     #[doc(hidden)]
@@ -375,7 +354,6 @@ impl CompiledGraph {
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         columns: &'a Columns<'a>,
-        format: crate::compiled::trace::TraceFormat,
     ) -> ColumnarOutput<'a> {
         if extensions.depth >= extensions.settings.max_depth {
             return ColumnarOutput::from_results(
@@ -390,7 +368,6 @@ impl CompiledGraph {
                 content,
                 extensions,
                 &inputs,
-                format,
                 |results, batch, _| {
                     let output = ColumnarOutput::from_results(Self::responses(results, ""));
                     match batch {
@@ -403,14 +380,7 @@ impl CompiledGraph {
         }
         let admitted = self.planned_input(content, extensions, columns, None).await;
         match Box::pin(self.plan().evaluate(
-            self,
-            content,
-            extensions,
-            columns,
-            admitted,
-            Some(format),
-            None,
-            None,
+            self, content, extensions, columns, admitted, true, None, None,
         ))
         .await
         {
@@ -454,7 +424,6 @@ impl CompiledGraph {
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         inputs: &[Variable],
-        format: crate::compiled::trace::TraceFormat,
         finish: impl for<'b> FnOnce(
             Vec<Result<Variable, Box<EvaluationError>>>,
             Option<&crate::compiled::trace::TraceBatch<'b>>,
@@ -483,7 +452,7 @@ impl CompiledGraph {
             extensions,
             &columns,
             admitted,
-            Some(format),
+            true,
             Some(inputs),
             None,
         ))
@@ -518,13 +487,11 @@ impl CompiledGraph {
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         inputs: &[Variable],
-        format: crate::compiled::trace::TraceFormat,
     ) -> Vec<crate::compiled::trace::GraphResult> {
         Box::pin(self.traced_with(
             content,
             extensions,
             inputs,
-            format,
             |results, batch, performance| match batch {
                 Some(batch) => batch.responses(results, performance),
                 None => Self::responses(results, performance),
@@ -564,7 +531,7 @@ impl CompiledGraph {
             extensions,
             &columns,
             admitted,
-            Some(crate::compiled::trace::TraceFormat::V1),
+            true,
             Some(inputs),
             Some(&parents),
         ))
@@ -804,7 +771,7 @@ impl CompiledGraph {
             extensions,
             columns,
             admitted,
-            None,
+            false,
             inputs_given,
             parents,
         ))

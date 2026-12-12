@@ -20,9 +20,6 @@ pub type Key = Rc<str>;
 
 pub(crate) type FastMap<K, V> =
     std::collections::HashMap<K, V, std::hash::BuildHasherDefault<ahash::AHasher>>;
-pub(crate) type FastSet<K> =
-    std::collections::HashSet<K, std::hash::BuildHasherDefault<ahash::AHasher>>;
-
 const INDEX_AT: usize = 32;
 
 #[derive(Default)]
@@ -73,10 +70,6 @@ pub fn array_index(k: &str) -> Option<u32> {
 }
 
 impl Obj {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn with_capacity(n: usize) -> Self {
         Self {
             entries: Vec::with_capacity(n),
@@ -87,10 +80,6 @@ impl Obj {
 
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn find(&self, k: &str) -> Option<usize> {
@@ -122,11 +111,6 @@ impl Obj {
 
     pub fn has(&self, k: &str) -> bool {
         self.find(k).is_some()
-    }
-
-    pub fn get_mut_val(&mut self, k: &str) -> Option<&mut Val> {
-        let i = self.find(k)?;
-        Some(&mut self.entries[i].1)
     }
 
     pub fn insert(&mut self, k: Key, v: Val) {
@@ -179,16 +163,6 @@ impl Obj {
         self.insert(Rc::from(k), v);
     }
 
-    pub fn remove(&mut self, k: &str) -> Option<Val> {
-        let i = self.find(k)?;
-        let (key, v) = self.entries.remove(i);
-        if array_index(&key).is_some() {
-            self.ints -= 1;
-        }
-        self.index = OnceCell::new();
-        Some(v)
-    }
-
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Key, &Val)> + ExactSizeIterator {
         self.entries.iter().map(|(k, v)| (k, v))
     }
@@ -199,10 +173,6 @@ impl Obj {
 
     pub fn values(&self) -> impl Iterator<Item = &Val> {
         self.entries.iter().map(|(_, v)| v)
-    }
-
-    pub fn first_key(&self) -> Option<&Key> {
-        self.entries.first().map(|(k, _)| k)
     }
 }
 
@@ -219,23 +189,8 @@ impl Val {
         Val::Arr(Rc::new(v))
     }
 
-    pub fn empty_obj() -> Val {
-        Val::obj(Obj::new())
-    }
-
     pub fn int(n: i64) -> Val {
         Val::Num(Decimal::from(n))
-    }
-
-    pub fn is_null(&self) -> bool {
-        matches!(self, Val::Null)
-    }
-
-    pub fn as_obj(&self) -> Option<&Obj> {
-        match self {
-            Val::Obj(o) => Some(o),
-            _ => None,
-        }
     }
 
     pub fn as_arr(&self) -> Option<&Vec<Val>> {
@@ -245,51 +200,8 @@ impl Val {
         }
     }
 
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Val::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub fn as_num(&self) -> Option<Decimal> {
-        match self {
-            Val::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Val::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    pub fn is_obj(&self) -> bool {
-        matches!(self, Val::Obj(_))
-    }
-
     pub fn is_arr(&self) -> bool {
         matches!(self, Val::Arr(_))
-    }
-
-    pub fn is_container(&self) -> bool {
-        matches!(self, Val::Obj(_) | Val::Arr(_))
-    }
-
-    pub fn get(&self, k: &str) -> Option<&Val> {
-        match self {
-            Val::Obj(o) => o.get(k),
-            _ => None,
-        }
-    }
-
-    pub fn has(&self, k: &str) -> bool {
-        match self {
-            Val::Obj(o) => o.has(k),
-            _ => false,
-        }
     }
 
     pub fn ptr(&self) -> usize {
@@ -306,19 +218,6 @@ impl Val {
             Val::Num(n) if n.is_zero() => Some(0),
             _ => None,
         }
-    }
-
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Val::Num(n) if n.is_integer() => n.to_i64(),
-            _ => None,
-        }
-    }
-
-    pub fn to_json(&self) -> String {
-        let mut s = String::new();
-        write_json(self, &mut s);
-        s
     }
 }
 
@@ -347,14 +246,6 @@ pub fn eq(a: &Val, b: &Val) -> bool {
                 })
         }
         _ => false,
-    }
-}
-
-pub fn utf16_len(s: &str) -> usize {
-    if s.is_ascii() {
-        s.len()
-    } else {
-        s.encode_utf16().count()
     }
 }
 
@@ -432,18 +323,6 @@ pub fn js_num(d: &Decimal) -> String {
     }
     let f: f64 = d.normalize().to_string().parse().unwrap_or(0.0);
     js_f64(f)
-}
-
-pub fn js_num_into(d: &Decimal, out: &mut String) {
-    out.clear();
-    if d.is_zero() {
-        out.push('0');
-        return;
-    }
-    match plain_parts(d) {
-        Some((neg, m, scale)) => plain_text(neg, m, scale, out),
-        None => out.push_str(&js_num(d)),
-    }
 }
 
 pub fn js_f64(f: f64) -> String {
@@ -1069,23 +948,6 @@ pub(crate) fn from_json(v: &serde_json::Value) -> Val {
                 out.insert(Rc::from(k.as_str()), from_json(x));
             }
             Val::obj(out)
-        }
-    }
-}
-
-pub(crate) fn to_variable(v: &Val) -> Variable {
-    match v {
-        Val::Null => Variable::Null,
-        Val::Bool(b) => Variable::Bool(*b),
-        Val::Num(n) => Variable::Number(*n),
-        Val::Str(s) => Variable::String(zen_types::symbol::Symbol::from(&**s)),
-        Val::Arr(a) => Variable::from_array(a.iter().map(to_variable).collect()),
-        Val::Obj(o) => {
-            let mut m = zen_types::variable::VariableMap::with_capacity(o.len());
-            for (k, x) in o.iter() {
-                m.insert(zen_types::symbol::Symbol::from(&**k), to_variable(x));
-            }
-            Variable::from_object(m)
         }
     }
 }

@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zen_engine::loader::{LoaderError, MemoryLoader};
 use zen_engine::model::{DecisionContent, PolicyContent};
-use zen_engine::trace::TraceFormat;
 use zen_engine::{DecisionEngine, EvaluationError, EvaluationOptions, EvaluationSerializedOptions};
 
 mod support;
@@ -218,14 +217,14 @@ async fn missing_import_is_loader_error() {
     );
 }
 
-fn assert_trace_format(response: serde_json::Value, format: TraceFormat) {
+fn assert_trace_format(response: serde_json::Value, document: bool) {
     let trace = response.get("trace").expect("trace present");
-    match format {
-        TraceFormat::V1 => {
+    match document {
+        true => {
             assert_eq!(trace.pointer("/version"), Some(&json!(1)));
             assert_eq!(trace.pointer("/kind"), Some(&json!("policy")));
         }
-        _ => {
+        false => {
             assert!(trace.pointer("/properties").is_some());
             assert!(trace.pointer("/executions").is_some());
         }
@@ -241,43 +240,30 @@ async fn serialized_trace_formats_for_policies() {
             true => engine_with(loader).compiled_engine(),
             false => engine_with(loader),
         };
-        let expected = |format: TraceFormat| match compiled {
-            true => format,
-            false => TraceFormat::Legacy,
+        let options = EvaluationSerializedOptions {
+            trace: true,
+            ..Default::default()
         };
-
-        for format in [TraceFormat::V1, TraceFormat::Legacy] {
-            let options = EvaluationSerializedOptions {
-                trace: format,
-                ..Default::default()
-            };
-            let lazy = engine
-                .evaluate_serialized(
-                    "policy",
-                    json!({ "customer": { "age": 30 } }).into(),
-                    options,
-                )
-                .await
-                .expect("evaluate ok");
-            assert_trace_format(lazy, expected(format));
-        }
+        let lazy = engine
+            .evaluate_serialized(
+                "policy",
+                json!({ "customer": { "age": 30 } }).into(),
+                options,
+            )
+            .await
+            .expect("evaluate ok");
+        assert_trace_format(lazy, compiled);
 
         engine.compile();
-        for format in [TraceFormat::V1, TraceFormat::Legacy] {
-            let options = EvaluationSerializedOptions {
-                trace: format,
-                ..Default::default()
-            };
-            let precompiled = engine
-                .evaluate_serialized(
-                    "policy",
-                    json!({ "customer": { "age": 30 } }).into(),
-                    options,
-                )
-                .await
-                .expect("evaluate ok");
-            assert_trace_format(precompiled, expected(format));
-        }
+        let precompiled = engine
+            .evaluate_serialized(
+                "policy",
+                json!({ "customer": { "age": 30 } }).into(),
+                options,
+            )
+            .await
+            .expect("evaluate ok");
+        assert_trace_format(precompiled, compiled);
     }
 }
 
@@ -354,7 +340,7 @@ async fn trace_serializes_for_policies() {
             "policy",
             json!({ "customer": { "age": 30 } }).into(),
             EvaluationOptions {
-                trace: zen_engine::trace::TraceFormat::Legacy,
+                trace: true,
                 ..Default::default()
             },
         )
@@ -652,35 +638,25 @@ async fn v1_policy_trace_names_matched_rules() {
         (500, None, json!([1])),
     ] {
         let request = json!({ "order": { "amount": amount } });
-        let mut tables = Vec::new();
-        for format in [TraceFormat::V1, TraceFormat::Legacy] {
-            let options = EvaluationSerializedOptions {
-                trace: format,
-                ..Default::default()
-            };
-            let response = engine
-                .evaluate_serialized("policy", request.clone().into(), options)
-                .await
-                .expect("evaluate ok");
-            let table = response
-                .pointer("/trace/executions")
-                .and_then(|list| list.as_array())
-                .and_then(|list| {
-                    list.iter().find(|e| {
-                        e.get("block") == Some(&json!("dt"))
-                            || e.get("blockId") == Some(&json!("dt"))
-                    })
-                })
-                .cloned()
-                .expect("table execution");
-            tables.push(table);
-        }
-        assert_eq!(tables[0].get("rows"), rows.as_ref());
+        let options = EvaluationSerializedOptions {
+            trace: true,
+            ..Default::default()
+        };
+        let response = engine
+            .evaluate_serialized("policy", request.into(), options)
+            .await
+            .expect("evaluate ok");
+        let table = response
+            .pointer("/trace/executions")
+            .and_then(|list| list.as_array())
+            .and_then(|list| list.iter().find(|e| e.get("block") == Some(&json!("dt"))))
+            .cloned()
+            .expect("table execution");
+        assert_eq!(table.get("rows"), rows.as_ref());
         assert_eq!(
-            tables[0].pointer("/details/trace/matchedRows"),
+            table.pointer("/details/trace/matchedRows"),
             Some(&positions)
         );
-        assert_eq!(tables[1].pointer("/trace/matchedRows"), Some(&positions));
     }
 }
 
@@ -699,14 +675,11 @@ async fn engine_version_selects_the_engine() {
     };
     assert_eq!(build().version(), EngineVersion::V1);
 
-    for (version, format) in [
-        (EngineVersion::V1, TraceFormat::Legacy),
-        (EngineVersion::V2, TraceFormat::V1),
-    ] {
+    for (version, document) in [(EngineVersion::V1, false), (EngineVersion::V2, true)] {
         let engine = build().with_version(version);
         assert_eq!(engine.version(), version);
         let options = EvaluationSerializedOptions {
-            trace: TraceFormat::from(true),
+            trace: true,
             ..Default::default()
         };
         let response = engine
@@ -721,6 +694,6 @@ async fn engine_version_selects_the_engine() {
             response.pointer("/result/customer/isAdult"),
             Some(&json!(true))
         );
-        assert_trace_format(response, format);
+        assert_trace_format(response, document);
     }
 }

@@ -87,7 +87,7 @@ impl Decision {
         let mut decision_graph = DecisionGraph::try_new(DecisionGraphConfig {
             content: self.content.clone(),
             max_depth: options.max_depth,
-            trace: options.trace.is_on(),
+            trace: options.trace,
             iteration: 0,
             extensions: NodeHandlerExtensions {
                 loader: self.loader.clone(),
@@ -187,14 +187,6 @@ impl Decision {
             engine: crate::compiled::Engine::Compiled,
             ..self.clone()
         }
-    }
-
-    #[doc(hidden)]
-    pub async fn evaluate_trace_pair(
-        &self,
-        context: Variable,
-    ) -> Option<(crate::trace::TraceDocument, crate::trace::TraceDocument)> {
-        self.compiled().trace_pair_pinned(context).await
     }
 
     pub(crate) fn compiled(&self) -> &crate::compiled::decision::CompiledDecision {

@@ -200,12 +200,13 @@ describe('Expressions', () => {
   });
 
   it('Serialises traces in the string and reference modes on both engine versions', async () => {
+    const untimed = ['performance', 'perf', 'timings', 'timingColumns', 'evaluatedAt'];
     const timeless = (value: any): any => {
       if (Array.isArray(value)) return value.map(timeless);
       if (value && typeof value === 'object') {
         return Object.fromEntries(
           Object.entries(value)
-            .filter(([key]) => key !== 'performance')
+            .filter(([key]) => !untimed.includes(key))
             .map(([key, inner]) => [key, timeless(inner)]),
         );
       }
@@ -215,7 +216,7 @@ describe('Expressions', () => {
     for (const version of [1, 2] as const) {
       const engine = new ZenEngine({ loader, version });
       const input = { input: 12 };
-      const plain: any = await engine.evaluate('table.json', input, { trace: 'legacy' });
+      const plain: any = await engine.evaluate('table.json', input, { trace: true });
       const text: any = await engine.evaluate('table.json', input, { trace: 'string' });
       const reference: any = await engine.evaluate('table.json', input, { trace: 'reference' });
       const referenceText: any = await engine.evaluate('table.json', input, { trace: 'referenceString' });

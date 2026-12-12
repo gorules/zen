@@ -3,11 +3,11 @@ use std::sync::Arc;
 use zen_expression::variable::Variable;
 
 #[derive(Debug, Clone)]
-pub struct EvaluateRequest<T = bool> {
+pub struct EvaluateRequest {
     pub policy_path: Arc<str>,
     pub input: Variable,
     pub goals: Vec<Arc<str>>,
-    pub trace: T,
+    pub trace: bool,
 }
 
 #[derive(Debug, Clone)]

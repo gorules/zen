@@ -125,8 +125,8 @@ impl Policies {
             input: Variable::from(input.clone()),
             goals: Vec::new(),
             trace: match trace {
-                true => zen_engine::trace::TraceFormat::Legacy,
-                false => zen_engine::trace::TraceFormat::Off,
+                true => true,
+                false => false,
             },
         }
     }
@@ -981,27 +981,28 @@ fn policy_collects_in_output_order() {
     ] }));
     let request = Policies::request(&json!({ "order": { "amount": 1 } }), true);
     let writes = |result: EvaluationResult| -> Vec<String> {
-        result
-            .trace
-            .map(|trace| {
-                trace
-                    .as_legacy()
-                    .expect("legacy trace")
-                    .executions
-                    .iter()
-                    .flat_map(|execution| {
-                        execution.writes.iter().map(|write| write.path.to_string())
-                    })
-                    .collect()
+        let trace = serde_json::to_value(&result.trace).unwrap();
+        trace["executions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|execution| execution["writes"].as_array().into_iter().flatten())
+            .filter_map(|write| write["path"].as_str())
+            .map(|path| match path.starts_with('/') {
+                true => path.to_string(),
+                false => format!("/{}", path.replace('.', "/")),
             })
-            .unwrap_or_default()
+            .collect()
     };
     let output = Policies::text(ws.evaluate_pinned(&request, &crate::support::Clock::options()));
     let log = writes(
         ws.enhance_trace_pinned(&request, &crate::support::Clock::options())
             .unwrap(),
     );
-    assert_eq!(log, ["order.a", "order.b", "order.c", "order.d", "order.e"]);
+    assert_eq!(
+        log,
+        ["/order/a", "/order/b", "/order/c", "/order/d", "/order/e"]
+    );
     let unordered = |text: &str| serde_json::from_str::<Value>(text).ok();
     let driven = || Policies::request(&json!({ "order": { "amount": 1 } }), true);
     let mut driver_log = writes(

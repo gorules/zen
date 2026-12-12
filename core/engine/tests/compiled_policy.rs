@@ -61,7 +61,7 @@ impl Differential {
             policy_path: Arc::from(path),
             input: Variable::from(input.clone()),
             goals: goals.iter().map(|g| Arc::from(g.as_str())).collect(),
-            trace: zen_engine::trace::TraceFormat::Off,
+            trace: false,
         }
     }
 
@@ -251,7 +251,7 @@ impl Columnar {
                 policy_path: Arc::from(Generated::PATH),
                 input: input.depth_clone(64),
                 goals: Vec::new(),
-                trace: zen_engine::trace::TraceFormat::Off,
+                trace: false,
             };
             let want = reference.policy(
                 || Canon::key(label, &[], &input),
@@ -639,7 +639,7 @@ impl Anchor {
                 policy_path: Arc::from(Anchor::PATH),
                 input: input.depth_clone(64),
                 goals: Vec::new(),
-                trace: zen_engine::trace::TraceFormat::Off,
+                trace: false,
             };
             let want = reference.policy(
                 || Canon::key(suite, &[], &input),
@@ -684,7 +684,7 @@ impl Anchor {
                 policy_path: Arc::from("anchor"),
                 input: r.depth_clone(usize::MAX),
                 goals: Vec::new(),
-                trace: zen_engine::trace::TraceFormat::Off,
+                trace: false,
             })
             .collect()
     }
@@ -960,7 +960,7 @@ fn policy_columnar_shredded_irregular_lists() {
                 policy_path: Arc::from("anchor"),
                 input: columns.row(row),
                 goals: Vec::new(),
-                trace: zen_engine::trace::TraceFormat::Off,
+                trace: false,
             };
             let want = ws
                 .evaluate_with_driver(&request, crate::support::Clock::now())
@@ -1044,7 +1044,7 @@ fn policy_columnar_converts_declared_dates_without_hosting() {
                 policy_path: Arc::from("anchor"),
                 input: columns.row(row),
                 goals: Vec::new(),
-                trace: zen_engine::trace::TraceFormat::Off,
+                trace: false,
             };
             let want = ws
                 .evaluate_with_driver(&request, crate::support::Clock::now())
@@ -1169,7 +1169,7 @@ fn policy_member_blocks_reading_their_own_list_match_the_driver() {
                     policy_path: Arc::from("anchor"),
                     input: columns.row(row),
                     goals: Vec::new(),
-                    trace: zen_engine::trace::TraceFormat::Off,
+                    trace: false,
                 };
                 let want = ws
                     .evaluate_with_driver(&request, crate::support::Clock::now())
@@ -1467,10 +1467,7 @@ fn single_row_latency() {
     let traced = |rows: &[Variable]| -> Vec<EvaluateRequest> {
         Anchor::fresh(rows)
             .into_iter()
-            .map(|r| EvaluateRequest {
-                trace: zen_engine::trace::TraceFormat::Legacy,
-                ..r
-            })
+            .map(|r| EvaluateRequest { trace: true, ..r })
             .collect()
     };
     let mut results: Vec<(&str, f64)> = vec![
@@ -1833,10 +1830,10 @@ fn policy_evaluation_leaves_the_request_input_untouched() {
         policy_path: Arc::from("anchor"),
         input: input.clone(),
         goals: Vec::new(),
-        trace: zen_engine::trace::TraceFormat::Off,
+        trace: false,
     };
     let traced = EvaluateRequest {
-        trace: zen_engine::trace::TraceFormat::V1,
+        trace: true,
         ..request.clone()
     };
     let total = |result: Result<EvaluationResult, EvaluationError>| {
@@ -1892,7 +1889,7 @@ fn policy_batches_with_null_and_object_entities_match_single_rows() {
                 policy_path: Arc::from("anchor"),
                 input: input.clone(),
                 goals: Vec::new(),
-                trace: zen_engine::trace::TraceFormat::Off,
+                trace: false,
             })
             .collect();
         let value = |result: Result<EvaluationResult, EvaluationError>| match result {

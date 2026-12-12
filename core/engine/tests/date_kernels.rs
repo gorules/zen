@@ -184,7 +184,7 @@ fn date_methods_match_version_one() {
             policy_path: path.clone(),
             input: columns.row(at).depth_clone(usize::MAX),
             goals: Vec::new(),
-            trace: zen_engine::trace::TraceFormat::Off,
+            trace: false,
         };
         let want = old
             .evaluate_pinned(&request, &options)

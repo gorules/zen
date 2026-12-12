@@ -34,7 +34,7 @@ pub use types::{
 
 use types::Global;
 
-pub type EvaluateRequest = types::EvaluateRequest<crate::trace::TraceFormat>;
+pub type EvaluateRequest = types::EvaluateRequest;
 pub type EvaluationResult = types::EvaluationResult<crate::trace::PolicyTrace>;
 pub type EvaluationError = types::EvaluationError<crate::trace::PolicyTrace>;
 
@@ -188,7 +188,7 @@ impl Workspace {
         now: Option<zen_expression::context::Instant>,
     ) -> Result<EvaluationResult, EvaluationError> {
         self.db
-            .evaluate_at(&req.legacy(), now)
+            .evaluate_at(req, now)
             .map(Into::into)
             .map_err(Into::into)
     }
@@ -200,7 +200,7 @@ impl Workspace {
         now: Option<zen_expression::context::Instant>,
     ) -> Result<EvaluationResult, EvaluationError> {
         self.db
-            .enhance_trace(&req.legacy(), now)
+            .enhance_trace(req, now)
             .map(Into::into)
             .map_err(Into::into)
     }

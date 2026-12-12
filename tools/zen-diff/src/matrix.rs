@@ -149,7 +149,7 @@ impl Plan {
 pub struct Families;
 
 impl Families {
-    pub const GRAPH: [(&'static str, &'static str); 10] = [
+    pub const GRAPH: [(&'static str, &'static str); 9] = [
         (
             "single",
             "V2 decision without compile(), rows evaluated one after another",
@@ -168,11 +168,7 @@ impl Families {
         ),
         (
             "traced",
-            "compiled V2 decision with the V1 trace format on; result compared",
-        ),
-        (
-            "traced.legacy",
-            "compiled V2 decision with the legacy trace format on",
+            "compiled V2 decision with tracing on; result compared",
         ),
         (
             "batch",

@@ -105,17 +105,8 @@ pub(crate) fn same_prim(a: &Variable, b: &Variable) -> bool {
 
 fn child(v: &Variable, s: &Seg) -> Option<Variable> {
     match v {
-        Variable::Array(a) => {
-            let i = match s {
-                Seg::I(i) => *i,
-                Seg::K(k) => canonical_index(k)?,
-            };
-            a.borrow().get(i).cloned()
-        }
-        Variable::Object(o) => match s {
-            Seg::K(k) => o.borrow().get_str(k).cloned(),
-            Seg::I(i) => o.borrow().get_str(&i.to_string()).cloned(),
-        },
+        Variable::Array(a) => a.borrow().get(canonical_index(s)?).cloned(),
+        Variable::Object(o) => o.borrow().get_str(s).cloned(),
         _ => None,
     }
 }
@@ -201,7 +192,7 @@ pub(crate) fn place_at(path: &[Seg], value: Variable) -> Variable {
     let mut v = value;
     for s in path.iter().rev() {
         let mut o = VariableMap::with_capacity(1);
-        o.insert((&*s.key()).into(), v);
+        o.insert((&**s).into(), v);
         v = Variable::from_object(o);
     }
     v
@@ -262,21 +253,6 @@ pub(crate) fn table_env(node: &DecisionNode, input: &Variable) -> Variable {
 
 pub(crate) fn dotted_or_null(v: &Variable, f: &str) -> Variable {
     dotted_get(Some(v), f).unwrap_or(Variable::Null)
-}
-
-pub(crate) fn table_scope(
-    node: &DecisionNode,
-    input: &Variable,
-    item: Option<usize>,
-) -> Option<Variable> {
-    let (_, attrs) = Kind::of(node);
-    let scoped = scope_of(input, attrs);
-    match (scoped, looped(attrs), item) {
-        (Some((_, Variable::Array(a))), true, Some(j)) => a.borrow().get(j).cloned(),
-        (_, true, Some(_)) => Some(input.clone()),
-        (Some((_, v)), false, _) => Some(v),
-        _ => Some(input.clone()),
-    }
 }
 
 fn hit_refs(hit: &Hit) -> SmallVec<[(&str, &Variable); 8]> {

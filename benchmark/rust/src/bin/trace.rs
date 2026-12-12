@@ -59,49 +59,27 @@ static ALLOC: Counting = Counting;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Off,
-    Legacy,
-    #[cfg(not(feature = "base"))]
-    V1,
+    On,
 }
 
 impl Mode {
     fn all() -> Vec<Mode> {
-        #[cfg(feature = "base")]
-        return vec![Mode::Off, Mode::Legacy];
-        #[cfg(not(feature = "base"))]
-        return vec![Mode::Off, Mode::V1, Mode::Legacy];
+        vec![Mode::Off, Mode::On]
     }
 
     fn name(self) -> &'static str {
         match self {
             Mode::Off => "off",
             #[cfg(feature = "base")]
-            Mode::Legacy => "legacy (base)",
+            Mode::On => "on (base)",
             #[cfg(not(feature = "base"))]
-            Mode::Legacy => "legacy via restore",
-            #[cfg(not(feature = "base"))]
-            Mode::V1 => "v1",
+            Mode::On => "on",
         }
     }
 
-    #[cfg(feature = "base")]
     fn options(self) -> EvaluationOptions {
         EvaluationOptions {
-            trace: (self != Mode::Off).into(),
-            max_depth: 10,
-            ..Default::default()
-        }
-    }
-
-    #[cfg(not(feature = "base"))]
-    fn options(self) -> EvaluationOptions {
-        use zen_engine::trace::TraceFormat;
-        EvaluationOptions {
-            trace: match self {
-                Mode::Off => TraceFormat::Off,
-                Mode::Legacy => TraceFormat::Legacy,
-                Mode::V1 => TraceFormat::V1,
-            },
+            trace: self == Mode::On,
             max_depth: 10,
             ..Default::default()
         }

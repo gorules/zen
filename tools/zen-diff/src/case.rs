@@ -61,7 +61,7 @@ impl Engines {
             "engine" => &["engine"],
             "batch" => &["batch"],
             "batch.traced" => &["batch", "traced"],
-            "traced" | "traced.legacy" | "enhanced" => &["traced"],
+            "traced" | "enhanced" => &["traced"],
             "columns.traced" => &["columnar", "traced"],
             _ if family.starts_with("columns") => &["columnar"],
             _ => &[],

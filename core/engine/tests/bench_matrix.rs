@@ -559,7 +559,7 @@ impl Matrix {
                     policy_path: job.path.clone(),
                     input: Variable::from(r.clone()),
                     goals: job.goals.clone(),
-                    trace: zen_engine::trace::TraceFormat::Off,
+                    trace: false,
                 })
                 .collect()
         };

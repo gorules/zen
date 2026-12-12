@@ -44,7 +44,7 @@ fn request(path: &str) -> EvaluateRequest {
         policy_path: Arc::from(path),
         input: Variable::from(json!({"customer": {"age": 19}})),
         goals: vec![],
-        trace: zen_engine::trace::TraceFormat::Off,
+        trace: false,
     }
 }
 

@@ -127,9 +127,10 @@ impl NodeEvalResponse {
                     TraceField::Arena(arena.add(&Variable::from(value), &mut memo))
                 }
             },
-            Some(EvaluationTrace::V1(document)) => {
-                TraceField::Arena(arena.add(&document.to_variable(), &mut memo))
-            }
+            Some(EvaluationTrace::V1(document)) => match kind.text() {
+                true => TraceField::Text(document.json().to_string()),
+                false => TraceField::Arena(arena.add(&document.to_variable(), &mut memo)),
+            },
         };
 
         Self {

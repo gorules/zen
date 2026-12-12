@@ -7,7 +7,7 @@ use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
 use crate::compiled::policy::entity::Entity;
 use crate::compiled::policy::{Failures, PolicyPlan, Rows};
 use crate::compiled::shred::Shred;
-use crate::compiled::trace::{PolicyTrace, TraceFormat, Tracing};
+use crate::compiled::trace::{PolicyTrace, Tracing};
 use crate::compiled::ColumnarOutput;
 use crate::workspace::{EvaluateRequest, EvaluationError};
 use std::cell::OnceCell;
@@ -268,12 +268,12 @@ impl PolicyPlan {
         goals: &[Arc<str>],
         columns: &'a Columns<'a>,
         context: &EvaluationContext,
-        format: TraceFormat,
+        traced: bool,
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
-        let uniform = |_| format;
-        let tracing = format.is_on().then_some(Tracing {
+        let uniform = |_| traced;
+        let tracing = traced.then_some(Tracing {
             extras: false,
-            format: &uniform,
+            traced: &uniform,
         });
         let (mut output, rendered) = self.evaluate_shredded(
             artifact,
@@ -313,7 +313,7 @@ impl PolicyPlan {
                 None => columns.row(row),
             },
             goals: goals.to_vec(),
-            trace: crate::compiled::trace::TraceFormat::Off,
+            trace: false,
         };
         let unsupported = |why: &str| -> ColumnarOutput<'a> {
             let reason: Arc<str> = Arc::from(why);
@@ -503,7 +503,7 @@ impl PolicyPlan {
                 let evaluation =
                     |row: usize| crate::compiled::pinning::evaluation(&context.at(row));
                 let render = Render {
-                    format: tracing.format,
+                    traced: tracing.traced,
                     bare: &bare,
                     request: &input,
                     evaluation: &evaluation,

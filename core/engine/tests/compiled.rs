@@ -981,7 +981,7 @@ async fn single_row_latency() {
         .unwrap_or(5);
     let filter = std::env::var("BENCH_FILE").ok();
     let traced = EvaluationOptions {
-        trace: zen_engine::trace::TraceFormat::Legacy,
+        trace: true,
         max_depth: 10,
         ..crate::support::Clock::options()
     };

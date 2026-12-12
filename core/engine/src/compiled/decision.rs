@@ -1,6 +1,6 @@
 use crate::compiled::content::Content;
 use crate::compiled::host::NodeHandlerExtensions;
-use crate::compiled::pinning::{self, Invocation};
+use crate::compiled::pinning::Invocation;
 use crate::compiled::prepared::Prepared;
 use crate::compiled::{ColumnarOutput, CompiledGraph, CompiledPlan, Invalid};
 use crate::decision_graph::graph::DecisionGraphResponse;
@@ -78,28 +78,12 @@ impl CompiledDecision {
         self.evaluate_columns(columns, &invocation).await
     }
 
-    pub(crate) async fn trace_pair_pinned(
-        &self,
-        input: Variable,
-    ) -> Option<(
-        crate::compiled::trace::TraceDocument,
-        crate::compiled::trace::TraceDocument,
-    )> {
-        let options = EvaluationOptions {
-            trace: crate::compiled::trace::TraceFormat::V1,
-            max_depth: 10,
-            ..Default::default()
-        };
-        let invocation = Invocation::single(&options);
-        self.trace_pair(input, &invocation).await
-    }
-
     pub(crate) async fn evaluate_with_opts(
         &self,
         input: Variable,
         invocation: &Invocation,
     ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
-        if invocation.trace.is_on() {
+        if invocation.trace {
             let mut responses =
                 Box::pin(self.traced(std::slice::from_ref(&input), invocation)).await;
             return responses.swap_remove(0);
@@ -124,7 +108,7 @@ impl CompiledDecision {
         contexts: &[Variable],
         invocation: &Invocation,
     ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
-        if invocation.trace.is_on() {
+        if invocation.trace {
             return Box::pin(self.traced(contexts, invocation)).await;
         }
 
@@ -153,7 +137,7 @@ impl CompiledDecision {
         columns: &'a Columns<'a>,
         invocation: &Invocation,
     ) -> ColumnarOutput<'a> {
-        if invocation.trace.is_on() {
+        if invocation.trace {
             return match Self::compiled(self.prepared()) {
                 Ok((compiled, content)) => {
                     let content = compiled.schemas(content, &self.loader).await;
@@ -162,7 +146,6 @@ impl CompiledDecision {
                             &content,
                             &self.extensions(&content, invocation),
                             columns,
-                            invocation.trace,
                         )
                         .await
                 }
@@ -199,36 +182,10 @@ impl CompiledDecision {
             Ok((compiled, content)) => {
                 let content = compiled.schemas(content, &self.loader).await;
                 let extensions = self.extensions(&content, invocation);
-                Box::pin(compiled.traced_inputs(&content, &extensions, inputs, invocation.trace))
-                    .await
+                Box::pin(compiled.traced_inputs(&content, &extensions, inputs)).await
             }
             Err(invalid) => inputs.iter().map(|_| Err(invalid.evaluation())).collect(),
         }
-    }
-
-    pub(crate) async fn trace_pair(
-        &self,
-        input: Variable,
-        invocation: &Invocation,
-    ) -> Option<(
-        crate::compiled::trace::TraceDocument,
-        crate::compiled::trace::TraceDocument,
-    )> {
-        let (compiled, content) = Self::compiled(self.prepared()).ok()?;
-        let content = compiled.schemas(content, &self.loader).await;
-        let extensions = self.extensions(&content, invocation);
-        let request = input.deep_clone();
-        let evaluation = pinning::evaluation(&invocation.context);
-        Box::pin(compiled.traced_with(
-            &content,
-            &extensions,
-            std::slice::from_ref(&input),
-            invocation.trace,
-            |results, batch, _| {
-                crate::compiled::trace::pair(&request, results.first()?, batch?, Some(&evaluation))
-            },
-        ))
-        .await
     }
 
     fn prepared(&self) -> (&Arc<Content>, &CompiledPlan) {

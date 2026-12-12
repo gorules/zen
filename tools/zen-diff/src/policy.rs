@@ -13,7 +13,6 @@ use zen_engine::model::DecisionContent;
 use zen_engine::policy::{
     EvaluateRequest, EvaluationError, EvaluationResult, PolicyWorkspace, Severity,
 };
-use zen_engine::trace::TraceFormat;
 use zen_engine::{DecisionEngine, EngineVersion};
 use zen_expression::Variable;
 
@@ -95,7 +94,7 @@ impl<'a> PolicyRun<'a> {
         })
     }
 
-    fn request(&self, input: Variable, goals: &[Arc<str>], trace: TraceFormat) -> EvaluateRequest {
+    fn request(&self, input: Variable, goals: &[Arc<str>], trace: bool) -> EvaluateRequest {
         EvaluateRequest {
             policy_path: self.path.clone(),
             input,
@@ -117,7 +116,7 @@ impl<'a> PolicyRun<'a> {
         if let Some(found) = self.memo.get(&key) {
             return found.clone();
         }
-        let request = self.request(input.depth_clone(usize::MAX), goals, TraceFormat::Off);
+        let request = self.request(input.depth_clone(usize::MAX), goals, false);
         let now = self.host.options.now;
         let workspace = &self.workspace;
         let outcome = Self::outcome(Guard::catch(|| {
@@ -147,11 +146,11 @@ impl<'a> PolicyRun<'a> {
         }
         let options = self.host.options;
         self.rows(&Mode::plain("single"), &wants, |run, row| {
-            let request = run.request(row.fresh(), &row.goals, TraceFormat::Off);
+            let request = run.request(row.fresh(), &row.goals, false);
             run.workspace.evaluate_pinned(&request, &options)
         });
         self.rows(&Mode::plain("traced"), &wants, |run, row| {
-            let request = run.request(row.fresh(), &row.goals, TraceFormat::V1);
+            let request = run.request(row.fresh(), &row.goals, true);
             run.workspace.evaluate_pinned(&request, &options)
         });
         self.enhanced();
@@ -214,8 +213,8 @@ impl<'a> PolicyRun<'a> {
         let mut stat = ModeStat::start(&mode, case.rows.len());
         let options = self.host.options;
         for (at, row) in case.rows.iter().enumerate() {
-            let reference = self.request(row.fresh(), &row.goals, TraceFormat::Off);
-            let request = self.request(row.fresh(), &row.goals, TraceFormat::Off);
+            let reference = self.request(row.fresh(), &row.goals, false);
+            let request = self.request(row.fresh(), &row.goals, false);
             let workspace = &self.workspace;
             let want = Self::outcome(Guard::catch(|| {
                 workspace.enhance_trace_with_driver(&reference, options.now)
@@ -297,7 +296,7 @@ impl<'a> PolicyRun<'a> {
         let requests: Vec<EvaluateRequest> = (0..size)
             .map(|at| {
                 let row = &case.rows[at % rows];
-                self.request(row.fresh(), &row.goals, TraceFormat::Off)
+                self.request(row.fresh(), &row.goals, false)
             })
             .collect();
         let mut stat = ModeStat::start(mode, size);

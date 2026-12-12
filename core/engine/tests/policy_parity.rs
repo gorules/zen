@@ -32,7 +32,7 @@ fn request(input: Variable) -> EvaluateRequest {
         policy_path: Arc::from(PATH),
         input,
         goals: Vec::new(),
-        trace: zen_engine::trace::TraceFormat::Off,
+        trace: false,
     }
 }
 

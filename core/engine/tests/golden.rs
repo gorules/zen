@@ -147,7 +147,7 @@ struct Graphs;
 impl Graphs {
     fn traced() -> EvaluationOptions {
         EvaluationOptions {
-            trace: zen_engine::trace::TraceFormat::Legacy,
+            trace: true,
             max_depth: 10,
             ..crate::support::Clock::options()
         }
@@ -296,7 +296,7 @@ impl Graphs {
 struct Modes;
 
 impl Modes {
-    const ALL: [zen_engine::trace::TraceFormat; 1] = [zen_engine::trace::TraceFormat::Legacy];
+    const ALL: [bool; 1] = [true];
 
     async fn compare(
         check: &mut Check,
@@ -353,10 +353,7 @@ impl Policies {
             policy_path: Arc::from(path),
             input: input.depth_clone(64),
             goals: goals.iter().map(|g| Arc::from(g.as_str())).collect(),
-            trace: match trace {
-                true => zen_engine::trace::TraceFormat::Legacy,
-                false => zen_engine::trace::TraceFormat::Off,
-            },
+            trace,
         }
     }
 
@@ -623,6 +620,10 @@ impl Check {
             return;
         }
         self.compared += 1;
+        let (want, got) = match mode == Mode::Traced && got.documented() {
+            true => (&want.untraced(), &got.untraced()),
+            false => (want, got),
+        };
         if !support::agree(&want.result(), &got.result()) {
             self.failures.push(format!(
                 "{key} {path}\n  golden {}\n  got    {}",

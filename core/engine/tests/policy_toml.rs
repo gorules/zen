@@ -134,8 +134,8 @@ fn run_evaluation(file_name: &str, toml_data: &str) {
             input: Variable::from(toml_to_json(&test.input)),
             goals: Vec::new(),
             trace: match test.trace.is_some() {
-                true => zen_engine::trace::TraceFormat::Legacy,
-                false => zen_engine::trace::TraceFormat::Off,
+                true => true,
+                false => false,
             },
         };
         let result = ws

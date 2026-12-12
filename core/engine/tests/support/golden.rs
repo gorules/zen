@@ -137,21 +137,31 @@ impl Outcome {
         }
     }
 
-    pub fn without_trace(&self) -> Outcome {
+    pub fn documented(&self) -> bool {
+        let value = match self {
+            Outcome::Ok(value) | Outcome::Err { value, .. } => value,
+        };
+        value
+            .get("trace")
+            .is_some_and(|trace| trace.get("version") == Some(&Value::from(1)))
+    }
+
+    pub fn untraced(&self) -> Outcome {
+        let strip = |value: &Value| match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(k, _)| k.as_str() != "trace")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            other => other.clone(),
+        };
         match self {
+            Outcome::Ok(value) => Outcome::Ok(strip(value)),
             Outcome::Err { debug, value } => Outcome::Err {
                 debug: debug.clone(),
-                value: match value {
-                    Value::Object(map) => Value::Object(
-                        map.iter()
-                            .filter(|(k, _)| k.as_str() != "trace")
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect(),
-                    ),
-                    other => other.clone(),
-                },
+                value: strip(value),
             },
-            other => other.clone(),
         }
     }
 

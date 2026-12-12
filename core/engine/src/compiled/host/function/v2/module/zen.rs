@@ -82,18 +82,14 @@ impl ZenListener {
             }
         };
         let start = Instant::now();
-        let run = call
-            .traced(&graph, context.0, None, &extensions.context)
+        let response = call
+            .documented(&graph, context.0, &extensions.context)
             .await
             .map_err(|error| rquickjs::Exception::throw_message(ctx, &error.to_string()))?;
-        let trace = Some(crate::decision_graph::graph::EvaluationTrace::Graph(
-            run.recording.graph_map(),
-        ));
-        run.result
-            .map(|result| DecisionGraphResponse {
+        response
+            .map(|response| DecisionGraphResponse {
                 performance: format!("{:.1?}", start.elapsed()),
-                result,
-                trace,
+                ..response
             })
             .or_throw(ctx)
     }

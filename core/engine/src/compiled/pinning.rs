@@ -12,7 +12,7 @@ use zen_expression::context::{
 
 pub(crate) fn single(options: &EvaluationOptions) -> EvaluationContext {
     let context = EvaluationContext::new(options.pinned());
-    if options.trace.is_on() {
+    if options.trace {
         context.now();
     }
     context
@@ -24,7 +24,7 @@ pub(crate) fn batch(options: &EvaluationOptions) -> EvaluationContext {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Invocation {
-    pub(crate) trace: crate::compiled::trace::TraceFormat,
+    pub(crate) trace: bool,
     pub(crate) settings: crate::compiled::host::Settings,
     pub(crate) context: EvaluationContext,
 }
@@ -55,7 +55,7 @@ impl Invocation {
 
     pub(crate) fn untraced(&self) -> Self {
         Self {
-            trace: crate::compiled::trace::TraceFormat::Off,
+            trace: false,
             ..self.clone()
         }
     }

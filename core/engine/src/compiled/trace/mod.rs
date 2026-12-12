@@ -2,7 +2,6 @@ pub mod api;
 pub(crate) mod batch;
 pub(crate) mod collect;
 mod format;
-pub(crate) mod migrate;
 pub(crate) mod record;
 mod v1;
 
@@ -11,63 +10,26 @@ pub(crate) use v1::policy::PolicyDocument;
 pub(crate) use v1::{native, rows};
 
 pub(crate) use api::Evaluation;
-use api::{
-    bad, malformed, ConvertArgs, ConvertOutput, Input, LegacyTrace, Need, NodeError, Status,
-    TraceError, R,
-};
+use api::{bad, R};
 pub(crate) use format::graph::plain_path;
 use transcode::JsonText;
 
 use crate::decision_graph::graph::{DecisionGraphResponse, EvaluationTrace};
-use crate::decision_graph::DecisionGraphTrace;
 use crate::workspace::types::Trace;
 use crate::EvaluationError;
-use ahash::HashMap;
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
-use std::sync::{Arc, OnceLock};
-use strum::{EnumString, IntoStaticStr};
+use std::sync::Arc;
 use zen_expression::variable::{ToVariable, Variable};
-
-/// Trace format requested from an evaluation.
-///
-/// `V1` and `Legacy` apply to the compiled engine, the default. The interpreted engine always
-/// produces legacy traces: any format other than `Off` returns the legacy trace, exactly as
-/// before format v1 existed, and the `now`, `timezone` and `seed` evaluation options are ignored
-/// by it (it reads the real clock and draws unseeded random numbers).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, EnumString, IntoStaticStr)]
-#[strum(serialize_all = "camelCase")]
-pub enum TraceFormat {
-    #[default]
-    Off,
-    V1,
-    Legacy,
-}
-
-impl TraceFormat {
-    pub fn is_on(self) -> bool {
-        self != TraceFormat::Off
-    }
-}
 
 pub(crate) struct Tracing<'t> {
     pub(crate) extras: bool,
-    pub(crate) format: &'t dyn Fn(usize) -> TraceFormat,
-}
-
-impl From<bool> for TraceFormat {
-    fn from(value: bool) -> Self {
-        match value {
-            true => TraceFormat::V1,
-            false => TraceFormat::Off,
-        }
-    }
+    pub(crate) traced: &'t dyn Fn(usize) -> bool,
 }
 
 #[derive(Debug)]
 struct Document {
     json: String,
-    verbatim: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,22 +38,10 @@ pub struct TraceDocument {
 }
 
 impl TraceDocument {
-    pub(crate) fn new(json: String, verbatim: Option<Arc<str>>) -> Self {
+    pub(crate) fn new(json: String) -> Self {
         Self {
-            inner: Arc::new(Document { json, verbatim }),
+            inner: Arc::new(Document { json }),
         }
-    }
-
-    pub(crate) fn failed(reason: String) -> Self {
-        Self::new("null".to_string(), Some(Arc::from(reason)))
-    }
-
-    pub(crate) fn from_output(output: ConvertOutput) -> Self {
-        let verbatim = match output.status {
-            Status::Converted => None,
-            Status::Verbatim { reason } => Some(Arc::from(reason)),
-        };
-        Self::new(output.json, verbatim)
     }
 
     pub fn json(&self) -> &str {
@@ -100,10 +50,6 @@ impl TraceDocument {
 
     pub fn raw(&self) -> Option<&RawValue> {
         serde_json::from_str(self.json()).ok()
-    }
-
-    pub fn verbatim_reason(&self) -> Option<&str> {
-        self.inner.verbatim.as_deref()
     }
 
     pub fn to_variable(&self) -> Variable {
@@ -170,37 +116,6 @@ impl PolicyTrace {
     }
 }
 
-pub(crate) fn verify() -> bool {
-    static VERIFY: OnceLock<bool> = OnceLock::new();
-    *VERIFY.get_or_init(|| std::env::var("ZEN_TRACE_VERIFY").is_ok_and(|v| v != "0"))
-}
-
-pub(crate) type GraphMap = HashMap<Arc<str>, DecisionGraphTrace>;
-
-pub(crate) fn graph_v1_at(
-    legacy: &Variable,
-    request: &Variable,
-    error: Option<(&str, &str)>,
-    evaluation: Option<&Evaluation>,
-) -> TraceDocument {
-    let args = ConvertArgs {
-        trace: LegacyTrace::Variable(legacy),
-        request: Input::Variable(request),
-        error: error.map(|(node, message)| NodeError {
-            node,
-            message: Some(message),
-        }),
-        engine_version: Some(crate::ENGINE_VERSION),
-        documents: None,
-        verify: verify(),
-        evaluation,
-    };
-    match api::convert(args) {
-        Ok(output) => TraceDocument::from_output(output),
-        Err(error) => TraceDocument::failed(error.to_string()),
-    }
-}
-
 pub(crate) fn policy_variable(trace: &Trace) -> Variable {
     Variable::from(serde_json::to_value(trace).unwrap_or_default())
 }
@@ -226,11 +141,6 @@ pub(crate) fn count_run() {
     count(|c| c.runs += 1);
 }
 
-#[doc(hidden)]
-pub fn graph_runs() -> usize {
-    COUNTERS.with_borrow(|c| c.runs)
-}
-
 pub(crate) fn count_columnar(planned: bool, rows: usize) {
     count(|c| match planned {
         true => c.planned += rows,
@@ -239,37 +149,13 @@ pub(crate) fn count_columnar(planned: bool, rows: usize) {
 }
 
 #[doc(hidden)]
+pub fn graph_runs() -> usize {
+    COUNTERS.with_borrow(|c| c.runs)
+}
+
+#[doc(hidden)]
 pub fn columnar_traced() -> (usize, usize) {
     COUNTERS.with_borrow(|c| (c.planned, c.batched))
-}
-
-pub(crate) fn failure(
-    result: &Result<Variable, Box<EvaluationError>>,
-) -> Option<(Arc<str>, String)> {
-    match result.as_ref().err()?.as_ref() {
-        EvaluationError::NodeError {
-            node_id, source, ..
-        } => Some((node_id.clone(), source.to_string())),
-        _ => None,
-    }
-}
-
-pub(crate) fn pair(
-    request: &Variable,
-    result: &Result<Variable, Box<EvaluationError>>,
-    batch: &TraceBatch<'_>,
-    evaluation: Option<&Evaluation>,
-) -> Option<(TraceDocument, TraceDocument)> {
-    let failed = failure(result);
-    if result.is_err() && failed.is_none() {
-        return None;
-    }
-    let level = batch.level(0)?;
-    let error = failed.as_ref().map(|(n, m)| (&**n, m.as_str()));
-    Some((
-        batch.document(0)?,
-        graph_v1_at(&level.legacy(), request, error, evaluation),
-    ))
 }
 
 pub(crate) enum Requests<'a> {
@@ -309,7 +195,6 @@ pub struct TraceBatch<'a> {
     requests: Requests<'a>,
     owned: Vec<Variable>,
     failures: Vec<Option<(Arc<str>, String)>>,
-    format: TraceFormat,
     context: zen_expression::context::EvaluationContext,
 }
 
@@ -319,7 +204,6 @@ impl<'a> TraceBatch<'a> {
         requests: Requests<'a>,
         owned: Vec<Variable>,
         failures: Vec<Option<(Arc<str>, String)>>,
-        format: TraceFormat,
         context: &zen_expression::context::EvaluationContext,
     ) -> Self {
         Self {
@@ -328,7 +212,6 @@ impl<'a> TraceBatch<'a> {
             requests,
             owned,
             failures,
-            format,
             context: context.clone(),
         }
     }
@@ -365,30 +248,8 @@ impl<'a> TraceBatch<'a> {
         self.len() == 0
     }
 
-    pub fn format(&self) -> TraceFormat {
-        self.format
-    }
-
     pub(crate) fn recorded(&self, row: usize) -> collect::Level {
         self.traces.level(row)
-    }
-
-    fn level(&self, row: usize) -> Option<collect::Level> {
-        let mut level = self.traces.level(row);
-        if !level.reserved() {
-            return Some(level);
-        }
-        for key in crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES {
-            level.strip(key);
-        }
-        let mut cleaner = crate::decision_graph::cleaner::VariableCleaner::new();
-        level.values_mut(&mut |v| {
-            if rows::reserved(v) {
-                *v = v.deep_clone();
-                cleaner.clean(v);
-            }
-        });
-        Some(level)
     }
 
     pub fn document(&self, row: usize) -> Option<TraceDocument> {
@@ -397,36 +258,22 @@ impl<'a> TraceBatch<'a> {
             return None;
         }
         self.hint.set(out.len() + out.len() / 8);
-        Some(TraceDocument::new(out, None))
+        Some(TraceDocument::new(out))
     }
 
     pub fn trace(&self, row: usize) -> Option<EvaluationTrace> {
-        if row >= self.len() {
-            return None;
-        }
-        Some(match self.format {
-            TraceFormat::Legacy => EvaluationTrace::Graph(self.level(row)?.graph_map()),
-            _ => EvaluationTrace::V1(self.document(row)?),
-        })
+        self.document(row).map(EvaluationTrace::V1)
     }
 
     pub fn json(&self, row: usize) -> Option<String> {
-        match self.format {
-            TraceFormat::Legacy => serde_json::to_string(&self.trace(row)?).ok(),
-            _ => self.document(row).map(|doc| doc.json().to_string()),
-        }
+        self.document(row).map(|doc| doc.json().to_string())
     }
 
     pub fn write_all(&self, out: &mut String) -> Vec<usize> {
         let mut ends = Vec::with_capacity(self.len());
         let start = out.len();
         for row in 0..self.len() {
-            if self.format == TraceFormat::Legacy {
-                match self.json(row) {
-                    Some(text) => out.push_str(&text),
-                    None => out.push_str("null"),
-                }
-            } else if !self.write(row, out) {
+            if !self.write(row, out) {
                 out.push_str("null");
             }
             if row == 0 {
@@ -471,17 +318,6 @@ impl<'a> TraceBatch<'a> {
                 },
             })
             .collect()
-    }
-}
-
-impl crate::workspace::types::EvaluateRequest<TraceFormat> {
-    pub(crate) fn legacy(&self) -> crate::workspace::types::EvaluateRequest {
-        crate::workspace::types::EvaluateRequest {
-            policy_path: self.policy_path.clone(),
-            input: self.input.clone(),
-            goals: self.goals.clone(),
-            trace: self.trace.is_on(),
-        }
     }
 }
 
@@ -586,12 +422,15 @@ impl DecisionGraphResponse {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("performance", &self.performance)?;
         map.serialize_entry("result", &self.result)?;
-        match &self.trace {
-            None => {}
-            Some(EvaluationTrace::Graph(graph)) => {
+        match (&self.trace, mode) {
+            (None, _) => {}
+            (Some(_), crate::EvaluationTraceKind::None) => {
+                map.serialize_entry("trace", &serde_json::Value::Null)?
+            }
+            (Some(EvaluationTrace::Graph(graph)), _) => {
                 map.serialize_entry("trace", &mode.serialize_trace(&graph.to_variable()))?;
             }
-            Some(other) => match mode.text() {
+            (Some(other), _) => match mode.text() {
                 true => {
                     map.serialize_entry("trace", &serde_json::to_string(other).unwrap_or_default())?
                 }

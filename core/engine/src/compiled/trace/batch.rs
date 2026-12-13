@@ -7,6 +7,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
+use zen_types::symbol::Symbol;
 
 pub(crate) type Masked<'a> = (crate::compiled::leaf::Leaf<'a>, Option<Rc<[u64]>>);
 
@@ -374,6 +375,39 @@ fn field_of(value: &Variable, key: &str) -> Option<Option<Variable>> {
         Variable::Object(map) => Some(map.borrow().get_str(key).cloned()),
         _ => None,
     }
+}
+
+fn union(rows: &[&Variable]) -> Option<Variable> {
+    let (Variable::Object(first), rest) = rows.split_first()? else {
+        return None;
+    };
+    let mut out = first.borrow().clone();
+    let mut shared: SmallVec<[(Symbol, SmallVec<[Variable; 4]>); 2]> = SmallVec::new();
+    for row in rest {
+        let Variable::Object(map) = row else {
+            return None;
+        };
+        for (key, value) in map.borrow().iter() {
+            match out.get(key) {
+                None => {
+                    out.insert(key.clone(), value.clone());
+                }
+                Some(existing) => match shared.iter_mut().find(|(name, _)| name == key) {
+                    Some((_, values)) => values.push(value.clone()),
+                    None => {
+                        let values = SmallVec::from_iter([existing.clone(), value.clone()]);
+                        shared.push((key.clone(), values));
+                    }
+                },
+            }
+        }
+    }
+    for (key, values) in shared {
+        let values: SmallVec<[&Variable; 4]> = values.iter().collect();
+        let merged = union(&values)?;
+        *out.get_mut(&key)? = merged;
+    }
+    Some(Variable::from_object(out))
 }
 
 fn holds(value: &Variable, key: &str) -> Option<bool> {
@@ -1168,12 +1202,8 @@ impl<'a> Traces<'a> {
                 Some(merged)
             }
             Join::Rows(rows) => {
-                let (first, rest) = rows.split_first()?;
-                let mut merged = first.clone();
-                for row in rest {
-                    merged = merged.merge_clone(row);
-                }
-                Some(merged)
+                let rows: SmallVec<[&Variable; 4]> = rows.iter().collect();
+                union(&rows)
             }
         }
     }

@@ -1325,8 +1325,8 @@ impl<'a> Traces<'a> {
         row: usize,
         request: &Asked,
         owned: Option<&Variable>,
-        engine: Option<&str>,
-        evaluation: Option<&crate::compiled::trace::Evaluation>,
+        header: &str,
+        seed: Option<u64>,
         failure: Option<(&str, &str)>,
         out: &mut String,
     ) {
@@ -1335,7 +1335,7 @@ impl<'a> Traces<'a> {
         let mut writer = RowWriter::new(&self.template);
         let mut walk = plan.walk.borrow_mut();
         walk.reset(self.slots);
-        writer.begin(engine, evaluation, out);
+        writer.begin(header, seed, out);
         let mut key = plan.keys.borrow_mut();
         let last = failure.and_then(|_| {
             (0..self.events.len())

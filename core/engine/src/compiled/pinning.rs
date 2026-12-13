@@ -69,17 +69,6 @@ pub(crate) fn evaluation(context: &EvaluationContext) -> crate::compiled::trace:
     }
 }
 
-pub(crate) fn row_evaluation(
-    context: &EvaluationContext,
-    row: usize,
-) -> crate::compiled::trace::Evaluation {
-    crate::compiled::trace::Evaluation {
-        evaluated_at: Some(context.evaluated_at()),
-        timezone: Some(context.zone()),
-        seed: context.row_seed(row),
-    }
-}
-
 pub(crate) struct Located;
 
 impl Located {

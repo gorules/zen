@@ -195,6 +195,7 @@ pub struct TraceBatch<'a> {
     owned: Vec<Variable>,
     failures: Vec<Option<(Arc<str>, String)>>,
     context: zen_expression::context::EvaluationContext,
+    header: std::cell::OnceCell<String>,
 }
 
 impl<'a> TraceBatch<'a> {
@@ -212,11 +213,21 @@ impl<'a> TraceBatch<'a> {
             owned,
             failures,
             context: context.clone(),
+            header: std::cell::OnceCell::new(),
         }
     }
 
-    fn evaluation(&self, row: usize) -> Option<Evaluation> {
-        Some(crate::compiled::pinning::row_evaluation(&self.context, row))
+    fn header(&self) -> &str {
+        self.header.get_or_init(|| {
+            let mut out = String::from("{\"version\":1,\"kind\":\"graph\",\"engine\":");
+            value::write_str(crate::ENGINE_VERSION, &mut out);
+            Evaluation {
+                seed: None,
+                ..crate::compiled::pinning::evaluation(&self.context)
+            }
+            .write(&mut out);
+            out
+        })
     }
 
     fn write(&self, row: usize, out: &mut String) -> bool {
@@ -229,8 +240,8 @@ impl<'a> TraceBatch<'a> {
             row,
             &asked,
             self.owned.get(row),
-            Some(crate::ENGINE_VERSION),
-            self.evaluation(row).as_ref(),
+            self.header(),
+            self.context.row_seed(row),
             failure
                 .as_ref()
                 .map(|(node, message)| (&**node, message.as_str())),

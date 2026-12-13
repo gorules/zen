@@ -108,22 +108,14 @@ impl<'t> RowWriter<'t> {
         self.missed.set(false);
     }
 
-    pub fn begin(
-        &mut self,
-        engine: Option<&str>,
-        evaluation: Option<&super::Evaluation>,
-        out: &mut String,
-    ) {
+    pub fn begin(&mut self, header: &str, seed: Option<u64>, out: &mut String) {
         self.open.clear();
         self.count = 0;
         self.used.clear();
-        out.push_str("{\"version\":1,\"kind\":\"graph\"");
-        if let Some(engine) = engine {
-            out.push_str(",\"engine\":");
-            write_str(engine, out);
-        }
-        if let Some(e) = evaluation {
-            e.write(out);
+        out.push_str(header);
+        if let Some(seed) = seed {
+            out.push_str(",\"seed\":");
+            out.push_str(itoa::Buffer::new().format(seed));
         }
         out.push_str(",\"nodes\":[");
     }

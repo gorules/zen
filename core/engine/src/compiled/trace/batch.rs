@@ -577,6 +577,43 @@ impl<'a> Traces<'a> {
             .as_ref()
     }
 
+    fn follows(listing: &crate::compiled::leaf::Listing<'_>, a: usize, b: usize) -> bool {
+        let nulled = |item| {
+            listing
+                .nulled
+                .is_some_and(|nulled| crate::compiled::leaf::Bits::get(nulled, item))
+        };
+        match (nulled(a), nulled(b)) {
+            (true, true) => return true,
+            (false, false) => {}
+            _ => return false,
+        }
+        listing.fields.iter().all(|(_, present, column, kind)| {
+            match (
+                crate::compiled::leaf::Bits::get(present, a),
+                crate::compiled::leaf::Bits::get(present, b),
+            ) {
+                (false, false) => true,
+                (true, true) => match (column.valid(a), column.valid(b)) {
+                    (false, false) => true,
+                    (true, true) => match kind {
+                        0 => match (column.text(a), column.text(b)) {
+                            (Some(x), Some(y)) => x == y,
+                            _ => true,
+                        },
+                        1 => true,
+                        _ => match (column.boolean(a), column.boolean(b)) {
+                            (Some(x), Some(y)) => x == y,
+                            _ => true,
+                        },
+                    },
+                    _ => false,
+                },
+                _ => false,
+            }
+        })
+    }
+
     fn cell(
         column: &zen_expression::lane::Column<'_>,
         kind: u8,
@@ -692,6 +729,10 @@ impl<'a> Traces<'a> {
             }
         }
         let listing = records.listing()?;
+        if end - start >= 4 && (start..end - 1).any(|item| Self::follows(&listing, item, item + 1))
+        {
+            return None;
+        }
         let labels: SmallVec<[String; 8]> = listing
             .fields
             .iter()
@@ -1407,6 +1448,11 @@ impl<'a> Traces<'a> {
             _ => SmallVec::new(),
         };
         let listed_free = listed.iter().flatten().all(|(_, free)| *free);
+        let itemized = span.is_none()
+            || self
+                .template
+                .node(slot)
+                .is_some_and(|node| node.items.is_some());
         let mut items = false;
         match &event.encoding {
             Encoding::Null | Encoding::Passed => {}
@@ -1461,11 +1507,11 @@ impl<'a> Traces<'a> {
                         }
                     }
                     (Some(_), true, None) => writer.output_from("input+results", out),
-                    (Some(_), true, Some(_)) => {
+                    (Some(_), true, Some(_)) if itemized => {
                         writer.output_from("input+items+results", out);
                         items = true;
                     }
-                    (Some(before), false, _) => {
+                    (Some(before), _, _) => {
                         let (Variable::Object(a), Variable::Object(b)) = (&before, &after) else {
                             return Err("checked shape");
                         };
@@ -1494,7 +1540,7 @@ impl<'a> Traces<'a> {
                 };
                 match (results, free, span) {
                     (true, true, None) => writer.output_from("input+results", out),
-                    (true, true, Some(_)) => {
+                    (true, true, Some(_)) if itemized => {
                         writer.output_from("input+items+results", out);
                         items = true;
                     }

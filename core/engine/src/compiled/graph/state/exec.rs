@@ -4,8 +4,7 @@ use crate::compiled::host::function::v1::FunctionV1NodeHandler;
 use crate::compiled::host::function::v2::FunctionV2NodeHandler;
 use crate::compiled::host::input::dates::DeclaredDates;
 use crate::compiled::host::variable_json::{Guards, VariableNode};
-use crate::compiled::host::NodeError;
-use crate::compiled::host::{NodeContextConfig, NodeHandlerExtensions};
+use crate::compiled::host::{NodeContextConfig, NodeError, NodeHandlerExtensions, NodeResult};
 use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::decision::FunctionNodeContent;
@@ -18,37 +17,55 @@ impl CompiledGraph {
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
     ) -> Vec<Result<Variable, NodeError>> {
-        let rows = || {
-            inputs
-                .iter()
-                .enumerate()
-                .map(|(i, value)| (value.clone(), nodes.get(i).cloned().flatten()))
-                .collect()
-        };
         match external {
             External::Decision(content) => {
                 Self::nested(step, content, inputs, nodes, extensions).await
             }
-            External::Function(FunctionNodeContent::Version2(content)) => {
-                let config = NodeContextConfig {
-                    trace: false,
-                    ..Default::default()
-                };
-                FunctionV2NodeHandler::batch(&step.node.id, content, extensions, &config, rows())
-                    .await
+            External::Function(content) => Self::functions(
+                step,
+                content,
+                inputs,
+                nodes,
+                extensions,
+                &NodeContextConfig::default(),
+            )
+            .await
+            .into_iter()
+            .map(|result| result.map(|response| response.output))
+            .collect(),
+            External::Custom(content) => {
+                Self::custom(step, content, inputs.to_vec(), nodes.to_vec(), extensions).await
             }
-            External::Function(FunctionNodeContent::Version1(source)) => {
+        }
+    }
+
+    pub(in crate::compiled::graph) async fn functions(
+        step: &Step,
+        content: &FunctionNodeContent,
+        inputs: &[Variable],
+        nodes: &[Option<Variable>],
+        extensions: &NodeHandlerExtensions,
+        config: &NodeContextConfig,
+    ) -> Vec<NodeResult> {
+        let rows = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, value)| (value.clone(), nodes.get(i).cloned().flatten()))
+            .collect();
+        match content {
+            FunctionNodeContent::Version2(content) => {
+                FunctionV2NodeHandler::batch(&step.node.id, content, extensions, config, rows).await
+            }
+            FunctionNodeContent::Version1(source) => {
                 FunctionV1NodeHandler::batch(
                     &step.node.id,
                     &step.node.name,
                     source,
                     extensions,
-                    rows(),
+                    config,
+                    rows,
                 )
                 .await
-            }
-            External::Custom(content) => {
-                Self::custom(step, content, inputs.to_vec(), nodes.to_vec(), extensions).await
             }
         }
     }

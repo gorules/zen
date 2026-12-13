@@ -1932,6 +1932,62 @@ impl<'a> Data<'a> {
         Some(Edits { groups })
     }
 
+    fn single_layer(&self) -> Option<&Layer<'a>> {
+        match &self.shape {
+            Shape::Patched {
+                base: None,
+                layers,
+                nulls: None,
+                ..
+            } => match &**layers {
+                [layer] => Some(layer),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn whole_columns(&self) -> Option<Vec<(Vec<u32>, u32)>> {
+        let layer = self.single_layer()?;
+        let count = self.len();
+        let mut columns = Vec::with_capacity(layer.columns.len() * 2);
+        for (index, leaf) in layer.columns.iter().enumerate() {
+            if layer.present.is_some() {
+                columns.push((
+                    (0..count)
+                        .map(|row| u32::from(layer.has(index, row)))
+                        .collect(),
+                    2,
+                ));
+            }
+            columns.push(leaf.codes(count));
+        }
+        Some(columns)
+    }
+
+    pub fn whole_exact(&self, row: usize) -> bool {
+        let Some(layer) = self.single_layer() else {
+            return false;
+        };
+        layer
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| layer.has(*index, row))
+            .all(|(_, leaf)| {
+                if leaf.listed(row).is_some() {
+                    return false;
+                }
+                match leaf.get(row) {
+                    Variable::Dynamic(_) => false,
+                    Variable::Array(_) | Variable::Object(_) => {
+                        leaf.literal(row).is_some_and(|(_, _, container)| container)
+                    }
+                    _ => true,
+                }
+            })
+    }
+
     pub fn key_columns(&self, input: &Data<'a>, edits: &Edits<'a>) -> Option<Vec<(Vec<u32>, u32)>> {
         let layer = self.extends(input)?;
         if !matches!(&input.shape, Shape::Patched { base: None, .. }) {

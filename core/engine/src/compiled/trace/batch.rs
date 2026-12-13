@@ -718,6 +718,12 @@ impl<'a> Traces<'a> {
         key: &mut Keys,
     ) -> bool {
         let event = &self.events[at];
+        if let (Encoding::Checked(false), Some(Value::Data(after))) =
+            (&event.encoding, &event.output)
+        {
+            return after.whole_exact(position)
+                && !RowWriter::referable(&after.materialize_row(position));
+        }
         let Facts::Results((_, cols)) = &event.facts else {
             return self.keyed(plan, at, position, walk, key);
         };
@@ -813,7 +819,6 @@ impl<'a> Traces<'a> {
             }
             return Some(Keyer::new(1, columns, weight));
         }
-        let (input, after, edits) = self.edited(plan, at)?;
         let facts = match &event.facts {
             Facts::None => 1,
             Facts::First(rules) => rules
@@ -832,7 +837,13 @@ impl<'a> Traces<'a> {
             _ => return None,
         };
         weight = facts;
-        let keyed = after.key_columns(input, edits)?;
+        let keyed = match (&event.encoding, &event.output) {
+            (Encoding::Checked(false), Some(Value::Data(after))) => after.whole_columns()?,
+            _ => {
+                let (input, after, edits) = self.edited(plan, at)?;
+                after.key_columns(input, edits)?
+            }
+        };
         for (codes, card) in keyed {
             columns.push((codes, weight));
             weight = weight.checked_mul(u64::from(card))?;

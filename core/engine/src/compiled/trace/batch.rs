@@ -276,6 +276,36 @@ struct Cache<'a> {
     edits: OnceCell<Option<crate::compiled::graph::data::Edits<'a>>>,
     bodies: std::cell::RefCell<Bodies>,
     fielded: bool,
+    built: std::cell::RefCell<Option<Built>>,
+}
+
+struct Built {
+    logged: bool,
+    failed: Option<Option<Box<str>>>,
+    head: Rc<str>,
+}
+
+impl Cache<'_> {
+    fn head(
+        &self,
+        logged: bool,
+        failed: Option<Option<&str>>,
+        build: impl FnOnce() -> String,
+    ) -> Rc<str> {
+        let mut built = self.built.borrow_mut();
+        if let Some(known) = built.as_ref().filter(|known| {
+            known.logged == logged && known.failed.as_ref().map(|e| e.as_deref()) == failed
+        }) {
+            return known.head.clone();
+        }
+        let head: Rc<str> = build().into();
+        *built = Some(Built {
+            logged,
+            failed: failed.map(|error| error.map(Box::from)),
+            head: head.clone(),
+        });
+        head
+    }
 }
 
 struct Plan<'a> {
@@ -1365,11 +1395,18 @@ impl<'a> Traces<'a> {
                     let error = failure
                         .filter(|(id, _)| node.is_some_and(|n| *id == &*n.id))
                         .map(|(_, message)| message);
-                    built = writer.head_of(
-                        event.slot,
-                        row_fact.unwrap_or(&Fact::None),
-                        Some(event.ns),
+                    let fact = row_fact.unwrap_or(&Fact::None);
+                    built = plan.caches[at].head(
+                        super::native::function_log(fact),
                         failed.then_some(error),
+                        || {
+                            writer.head_of(
+                                event.slot,
+                                fact,
+                                Some(event.ns),
+                                failed.then_some(error),
+                            )
+                        },
                     );
                     &built
                 }

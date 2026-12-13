@@ -289,6 +289,7 @@ struct Plan<'a> {
 struct Walk {
     free: SmallVec<[(usize, bool); 8]>,
     places: Vec<Place>,
+    previous: Vec<Place>,
 }
 
 #[derive(Clone, Default)]
@@ -302,6 +303,7 @@ struct Place {
 impl Walk {
     fn reset(&mut self, slots: usize) {
         self.free.clear();
+        std::mem::swap(&mut self.places, &mut self.previous);
         self.places.clear();
         self.places.resize(slots, Place::default());
     }

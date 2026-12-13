@@ -1530,6 +1530,7 @@ impl<'a> Traces<'a> {
                     out,
                 ),
             };
+            let varied = writer.varied();
             if encoded.is_err() {
                 out.truncate(start);
                 writer.retry();
@@ -1554,6 +1555,17 @@ impl<'a> Traces<'a> {
                 );
                 keyed = false;
                 pending = None;
+            }
+            if varied {
+                keyed = false;
+                if let Some((keyer, code)) = pending.take() {
+                    match &mut *keyer.bodies.borrow_mut() {
+                        Bodied::Dense(bodies) => bodies[code as usize] = Body::Rowwise,
+                        Bodied::Sparse(bodies) => {
+                            bodies.insert(code, Body::Rowwise);
+                        }
+                    }
+                }
             }
             if keyed && !bodies.off {
                 bodies.texts.insert(key.words.clone(), out[start..].into());
@@ -1817,9 +1829,7 @@ impl<'a> Traces<'a> {
                                     input,
                                     edits,
                                     position,
-                                    &mut |pointer, before, after| {
-                                        writer.diff_at(pointer, before, after)
-                                    },
+                                    &mut *writer,
                                     &mut |pointer, leaf, row| match self
                                         .listed(walk, &around, leaf, row)
                                     {
@@ -1836,11 +1846,14 @@ impl<'a> Traces<'a> {
                                 }
                                 edited
                             }
-                            _ => false,
+                            _ => None,
                         };
+                        if edited != Some(false) {
+                            writer.vary();
+                        }
                         let rest: &[Arc<str>] = match edited {
-                            true => &unsettled,
-                            false => keys,
+                            Some(_) => &unsettled,
+                            None => keys,
                         };
                         let fielded = plan.caches[at].fielded;
                         for key in rest.iter().filter(|_| fielded) {

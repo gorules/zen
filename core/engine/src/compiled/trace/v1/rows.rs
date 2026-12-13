@@ -26,6 +26,26 @@ pub struct RowWriter<'t> {
     timings: Vec<u64>,
     packed: std::cell::RefCell<super::value::FastMap<usize, (Variable, Option<Box<str>>)>>,
     cap: std::cell::Cell<usize>,
+    varied: bool,
+}
+
+impl crate::compiled::graph::data::EditSink for RowWriter<'_> {
+    fn diff_at(&mut self, pointer: &str, before: Option<&Variable>, after: Option<&Variable>) {
+        self.path.clear();
+        self.path.push_str(pointer);
+        let mut path = std::mem::take(&mut self.path);
+        self.diff(&mut path, before, after);
+        self.path = path;
+    }
+
+    fn mark(&self) -> (usize, usize) {
+        (self.sets.len(), self.deletes.len())
+    }
+
+    fn reset(&mut self, mark: (usize, usize)) {
+        self.sets.truncate(mark.0);
+        self.deletes.truncate(mark.1);
+    }
 }
 
 impl<'t> RowWriter<'t> {
@@ -46,6 +66,7 @@ impl<'t> RowWriter<'t> {
             timings: Vec::new(),
             packed: Default::default(),
             cap: std::cell::Cell::new(usize::MAX),
+            varied: false,
         }
     }
 
@@ -187,12 +208,12 @@ impl<'t> RowWriter<'t> {
             .push((pointer.to_string(), Variable::Null, Some(text.into())));
     }
 
-    pub fn diff_at(&mut self, pointer: &str, before: Option<&Variable>, after: Option<&Variable>) {
-        self.path.clear();
-        self.path.push_str(pointer);
-        let mut path = std::mem::take(&mut self.path);
-        self.diff(&mut path, before, after);
-        self.path = path;
+    pub fn vary(&mut self) {
+        self.varied = true;
+    }
+
+    pub fn varied(&mut self) -> bool {
+        std::mem::take(&mut self.varied)
     }
 
     fn diff(
@@ -200,25 +221,26 @@ impl<'t> RowWriter<'t> {
         path: &mut String,
         before: Option<&Variable>,
         after: Option<&Variable>,
-    ) -> (Option<usize>, usize) {
+    ) -> (Option<usize>, usize, bool) {
         let (sets, deletes) = (self.sets.len(), self.deletes.len());
         let mark = path.len();
         let Some(b) = after else {
             if before.is_none() {
-                return (Some(0), 0);
+                return (Some(0), 0, false);
             }
             self.deletes.push(path.clone());
-            return (Some(0), path.len() + 3);
+            return (Some(0), path.len() + 3, false);
         };
         let mut lens: SmallVec<[Option<usize>; 8]> = SmallVec::new();
         let mut cost = 0;
+        let mut kept = false;
         match (before, b) {
             (None, _) => {
                 let fresh = Fresh::of(path.len(), b);
                 self.added(path, b, fresh.whole);
-                return (fresh.len, fresh.cost);
+                return (fresh.len, fresh.cost, false);
             }
-            (Some(a), _) if same_prim(a, b) => return (None, 0),
+            (Some(a), _) if same_prim(a, b) => return (None, 0, true),
             (Some(Variable::Object(x)), Variable::Object(y)) => {
                 let (x, y) = (x.borrow(), y.borrow());
                 let aligned = prefixed(&x, &y);
@@ -239,13 +261,15 @@ impl<'t> RowWriter<'t> {
                     };
                     if was.is_some_and(|a| same_prim(a, v)) {
                         lens.push(None);
+                        kept = true;
                         continue;
                     }
                     escape_seg(k, path);
-                    let (n, c) = self.diff(path, was, Some(v));
+                    let (n, c, k) = self.diff(path, was, Some(v));
                     path.truncate(mark);
                     lens.push(n);
                     cost += c;
+                    kept |= k;
                 }
             }
             (Some(Variable::Array(x)), Variable::Array(y))
@@ -254,26 +278,30 @@ impl<'t> RowWriter<'t> {
                 for (i, (p, q)) in x.borrow().iter().zip(y.borrow().iter()).enumerate() {
                     path.push('/');
                     push_digits(i, path);
-                    let (n, c) = self.diff(path, Some(p), Some(q));
+                    let (n, c, k) = self.diff(path, Some(p), Some(q));
                     path.truncate(mark);
                     lens.push(n);
                     cost += c;
+                    kept |= k;
                 }
             }
-            (Some(a), _) if veq(a, b) => return (None, 0),
-            _ => return self.set(path, b),
+            (Some(a), _) if veq(a, b) => return (None, 0, true),
+            _ => {
+                let (len, cost) = self.set(path, b);
+                return (len, cost, false);
+            }
         }
         if self.sets.len() + self.deletes.len() <= sets + deletes + 1 {
-            return (measured(b, &lens, false), cost);
+            return (measured(b, &lens, false), cost, kept);
         }
         let len = measured(b, &lens, true).unwrap_or_default();
-        if path.len() + 4 + len >= cost {
-            return (Some(len), cost);
+        if path.len() + 4 + len >= cost || kept && matches!(b, Variable::Object(_)) {
+            return (Some(len), cost, kept);
         }
         self.sets.truncate(sets);
         self.deletes.truncate(deletes);
         self.sets.push((path.clone(), b.clone(), None));
-        (Some(len), path.len() + 4 + len)
+        (Some(len), path.len() + 4 + len, false)
     }
 
     fn added(&mut self, path: &mut String, b: &Variable, whole: bool) {

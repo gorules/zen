@@ -681,3 +681,77 @@
     [{a: 1, b: [1]}, "!error"],
   ],
 }
+
+// ---------------------------------------------------------------------------------------
+// Pass-through tables writing several fields into one object: each row's result and trace
+// depend only on that row, whatever the other rows of a batch hold.
+
+{
+  name: "a later pass-through table overwrites the fields an earlier one wrote",
+  graph: {
+    nodes: [
+      {table: "t1", passThrough: true, inputs: [], outputs: ["eligibility.a", "eligibility.b"], rules: [["1", "2"]]},
+      {table: "t2", passThrough: true, inputs: [], outputs: ["eligibility.a", "eligibility.b"], rules: [["3", "4"]]},
+    ],
+  },
+  cases: [
+    [{x: 1}, {x: 1, eligibility: {a: 3, b: 4}}],
+    [{x: 2}, {x: 2, eligibility: {a: 3, b: 4}}],
+    [{x: 3, eligibility: {c: 1}}, {x: 3, eligibility: {a: 3, b: 4, c: 1}}],
+    [{x: 4}, {x: 4, eligibility: {a: 3, b: 4}}],
+  ],
+}
+
+{
+  name: "a pass-through table writes two fields into an object from the request",
+  graph: {
+    nodes: [
+      {table: "t", passThrough: true, inputs: [], outputs: ["customer.a", "customer.b"], rules: [["x", "x + 1"]]},
+    ],
+  },
+  cases: [
+    [{x: 1, customer: {b: 0, a: 0}}, {x: 1, customer: {a: 1, b: 2}}],
+    [{x: 2, customer: {a: 2, b: 0, c: 1}}, {x: 2, customer: {a: 2, b: 3, c: 1}}],
+    [{x: 3, customer: {a: 3, b: 4, c: 2}}, {x: 3, customer: {a: 3, b: 4, c: 2}}],
+    [{x: 4, customer: {zzzzzzzzzzzzzzzz: 1}}, {x: 4, customer: {zzzzzzzzzzzzzzzz: 1, a: 4, b: 5}}],
+    [{x: 5}, {x: 5, customer: {a: 5, b: 6}}],
+    [{x: 6, customer: {a: 6, b: 7}}, {x: 6, customer: {a: 6, b: 7}}],
+    [{x: 7, customer: {b: 0, a: 0}}, {x: 7, customer: {a: 7, b: 8}}],
+  ],
+}
+
+{
+  name: "a pass-through table patches an object an earlier table wrote whole",
+  graph: {
+    nodes: [
+      {table: "t1", passThrough: true, inputs: [], outputs: ["a"], rules: [["{x: x % 3, y: 1}"]]},
+      {table: "t2", passThrough: true, inputs: [], outputs: ["a.x", "a.z"], rules: [["1", "2"]]},
+    ],
+  },
+  cases: [
+    [{x: 1}, {x: 1, a: {x: 1, y: 1, z: 2}}],
+    [{x: 2}, {x: 2, a: {x: 1, y: 1, z: 2}}],
+    [{x: 3}, {x: 3, a: {x: 1, y: 1, z: 2}}],
+    [{x: 4}, {x: 4, a: {x: 1, y: 1, z: 2}}],
+    [{x: 5}, {x: 5, a: {x: 1, y: 1, z: 2}}],
+  ],
+}
+
+{
+  name: "an empty cell and a null cell for one field, then two more fields of the same object",
+  graph: {
+    nodes: [
+      {table: "t1", passThrough: true, inputs: ["x"], outputs: ["result.section.k", "result.section.a"], rules: [
+        ["> 4", "", "1"],
+        ["", "null", "1"],
+      ]},
+      {table: "t2", passThrough: true, inputs: [], outputs: ["result.section.a", "result.section.b"], rules: [["2", "3"]]},
+    ],
+  },
+  cases: [
+    [{x: 1}, {x: 1, result: {section: {k: null, a: 2, b: 3}}}],
+    [{x: 5}, {x: 5, result: {section: {a: 2, b: 3}}}],
+    [{x: 2}, {x: 2, result: {section: {k: null, a: 2, b: 3}}}],
+    [{x: 6}, {x: 6, result: {section: {a: 2, b: 3}}}],
+  ],
+}

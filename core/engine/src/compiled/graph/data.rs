@@ -262,6 +262,66 @@ impl<'a> Layer<'a> {
         )
     }
 
+    fn present(&self, nested: &Nested, row: usize) -> bool {
+        nested.nodes.iter().any(|node| match node {
+            Nest::Leaf(_, index) => self.has(*index, row),
+            Nest::Branch(_, nested) => self.present(nested, row),
+        })
+    }
+
+    fn nulled(&self, nested: &Nested, row: usize) -> bool {
+        nested.nodes.iter().any(|node| match node {
+            Nest::Leaf(_, index) => self.has(*index, row) && self.columns[*index].null(row),
+            Nest::Branch(_, nested) => self.nulled(nested, row),
+        })
+    }
+
+    fn fresh(&self, nested: &Nested, row: usize) -> Option<Variable> {
+        match self.nulled(nested, row) {
+            true => None,
+            false => self.nested(nested, row).map(Variable::from_object),
+        }
+    }
+
+    fn patched(&self, before: &Variable, nested: &Nested, row: usize) -> Option<Variable> {
+        let Variable::Object(map) = before else {
+            return None;
+        };
+        let mut map = map.borrow().clone();
+        for node in &nested.nodes {
+            let (key, value) = match node {
+                Nest::Leaf(key, index) => {
+                    if !self.has(*index, row) {
+                        continue;
+                    }
+                    let value = self.columns[*index].shared(row);
+                    let merges = matches!(
+                        (&value, map.get(key)),
+                        (Variable::Object(_), Some(Variable::Object(_)))
+                    );
+                    if merges || matches!(value, Variable::Null) {
+                        return None;
+                    }
+                    (key, value)
+                }
+                Nest::Branch(key, nested) => {
+                    if !self.present(nested, row) {
+                        continue;
+                    }
+                    let value = match map.get(key) {
+                        Some(existing @ Variable::Object(_)) => {
+                            self.patched(existing, nested, row)?
+                        }
+                        _ => self.fresh(nested, row)?,
+                    };
+                    (key, value)
+                }
+            };
+            map.insert(key.clone(), value);
+        }
+        Some(Variable::from_object(map))
+    }
+
     fn object_key(&self, row: usize, top: &str, under: &[usize]) -> Option<Variable> {
         if let [index] = under {
             if self.paths[*index].as_ref() == top {
@@ -645,6 +705,28 @@ impl<'a> Data<'a> {
 
     fn nulled(&self, row: usize) -> bool {
         matches!(&self.shape, Shape::Patched { nulls: Some(nulls), .. } if Bits::get(nulls, row))
+    }
+
+    fn leaf_state(&self, index: usize, row: usize) -> u32 {
+        let Shape::Patched {
+            presence, leaves, ..
+        } = &self.shape
+        else {
+            return 3;
+        };
+        if self.nulled(row) {
+            return 0;
+        }
+        let leaf = &leaves[index].1;
+        match (presence, leaf.null(row)) {
+            (None, true) => 3,
+            (None, false) => 2,
+            (Some(presence), null) => match (presence[index].at(leaf, row), null) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+            },
+        }
     }
 
     pub fn key(&self, row: usize, top: &str) -> Option<Option<Variable>> {
@@ -1538,26 +1620,89 @@ impl<'a> Data<'a> {
     }
 }
 
-struct EditField<'a> {
-    name: Arc<str>,
+struct EditNode {
     pointer: String,
-    index: usize,
-    column: Leaf<'a>,
-    before: Option<usize>,
+    exact: Option<usize>,
+    under: Vec<usize>,
+    others: Vec<usize>,
+    own: Vec<usize>,
+    children: Vec<EditNode>,
+}
+
+impl EditNode {
+    fn holds(&self, leaf: usize) -> bool {
+        self.exact == Some(leaf) || self.under.contains(&leaf) && !self.others.contains(&leaf)
+    }
+
+    fn of(
+        path: &str,
+        pointer: String,
+        nested: Option<&Nested>,
+        earlier: &[(Arc<str>, Leaf<'_>)],
+        escape: fn(&str, &mut String),
+    ) -> Option<EditNode> {
+        let exact = earlier.iter().position(|(at, _)| &**at == path);
+        let under: Vec<usize> = earlier
+            .iter()
+            .enumerate()
+            .filter(|(_, (at, _))| DotPath::under(at, path))
+            .map(|(index, _)| index)
+            .collect();
+        if exact.is_some() && !under.is_empty() {
+            return None;
+        }
+        let mut own = Vec::new();
+        let mut children = Vec::new();
+        for node in nested.map_or(&[][..], |nested| &nested.nodes[..]) {
+            let key = node.key().as_str();
+            let mut at = pointer.clone();
+            escape(key, &mut at);
+            let inner = format!("{path}.{key}");
+            let child = match node {
+                Nest::Leaf(_, index) => match EditNode::of(&inner, at, None, earlier, escape)? {
+                    leaf if leaf.under.is_empty() => EditNode {
+                        own: vec![*index],
+                        ..leaf
+                    },
+                    _ => return None,
+                },
+                Nest::Branch(_, nested) => EditNode::of(&inner, at, Some(nested), earlier, escape)?,
+            };
+            own.extend_from_slice(&child.own);
+            children.push(child);
+        }
+        let others = under
+            .iter()
+            .copied()
+            .filter(|&leaf| !children.iter().any(|child| child.holds(leaf)))
+            .collect();
+        Some(EditNode {
+            pointer,
+            exact,
+            under,
+            others,
+            own,
+            children,
+        })
+    }
 }
 
 enum EditKind<'a> {
     Dynamic,
     Flat {
-        index: usize,
         column: Leaf<'a>,
         before: Option<usize>,
     },
-    Nested {
-        fields: Vec<EditField<'a>>,
-        exact: Option<usize>,
-        under: Vec<usize>,
+    Tree {
+        branch: usize,
+        root: EditNode,
     },
+}
+
+pub(crate) trait EditSink {
+    fn diff_at(&mut self, pointer: &str, before: Option<&Variable>, after: Option<&Variable>);
+    fn mark(&self) -> (usize, usize);
+    fn reset(&mut self, mark: (usize, usize));
 }
 
 struct EditGroup<'a> {
@@ -1663,11 +1808,32 @@ impl Keys {
     }
 }
 
-enum Earlier {
+enum Before {
     Absent,
-    Value(Variable),
-    Object,
-    Unknown,
+    Real(Variable),
+    Virtual(Option<Variable>),
+}
+
+impl Before {
+    fn of(node: &EditNode, base: Option<Variable>, prior: &Prior<'_, '_>) -> Option<Before> {
+        match (node.exact, node.under.is_empty()) {
+            (Some(leaf), _) => prior.known(leaf).map(Before::Real),
+            (None, false) => match prior.touched(&node.under)? {
+                true => Some(Before::Virtual(base)),
+                false => Some(base.map_or(Before::Absent, Before::Real)),
+            },
+            (None, true) => Some(base.map_or(Before::Absent, Before::Real)),
+        }
+    }
+
+    fn child(&self, key: &Symbol) -> Option<Variable> {
+        match self {
+            Before::Real(Variable::Object(map)) | Before::Virtual(Some(Variable::Object(map))) => {
+                map.borrow().get(key).cloned()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Data<'a> {
@@ -1725,38 +1891,26 @@ impl<'a> Data<'a> {
                     [] => EditKind::Dynamic,
                     [index] if layer.paths[*index] == *top => match under.is_empty() {
                         true => EditKind::Flat {
-                            index: *index,
                             column: layer.columns[*index].clone(),
                             before: exact,
                         },
                         false => EditKind::Dynamic,
                     },
-                    all if all.iter().all(|&index| parts(index).len() == 2)
-                        && (exact.is_none() || under.is_empty()) =>
-                    {
-                        EditKind::Nested {
-                            fields: all
-                                .iter()
-                                .map(|&index| {
-                                    let name = parts(index)[1];
-                                    let mut at = pointer.clone();
-                                    escape(name, &mut at);
-                                    EditField {
-                                        name: Arc::from(name),
-                                        pointer: at,
-                                        index,
-                                        column: layer.columns[index].clone(),
-                                        before: earlier
-                                            .iter()
-                                            .position(|(path, _)| *path == layer.paths[index]),
-                                    }
-                                })
-                                .collect(),
-                            exact,
-                            under: under.clone(),
-                        }
-                    }
-                    _ => EditKind::Dynamic,
+                    _ => layer
+                        .nest
+                        .as_deref()
+                        .and_then(|nest| {
+                            let branch = nest.nodes.iter().position(|node| {
+                                matches!(node, Nest::Branch(key, _) if key.as_str() == &**top)
+                            })?;
+                            let Nest::Branch(_, nested) = &nest.nodes[branch] else {
+                                return None;
+                            };
+                            let root =
+                                EditNode::of(top, pointer.clone(), Some(nested), earlier, escape)?;
+                            Some(EditKind::Tree { branch, root })
+                        })
+                        .unwrap_or(EditKind::Dynamic),
                 };
                 EditGroup {
                     top: top.clone(),
@@ -1795,19 +1949,20 @@ impl<'a> Data<'a> {
                 EditKind::Flat { before, .. } => {
                     leaves.extend(before.iter().map(|&leaf| &earlier[leaf].1));
                 }
-                EditKind::Nested {
-                    fields,
-                    exact,
-                    under,
-                } => {
-                    leaves.extend(exact.iter().map(|&leaf| &earlier[leaf].1));
-                    leaves.extend(under.iter().map(|&leaf| &earlier[leaf].1));
+                EditKind::Tree { root, .. } => {
+                    leaves.extend(root.exact.iter().map(|&leaf| &earlier[leaf].1));
                     leaves.extend(
-                        fields
+                        root.under
                             .iter()
-                            .filter_map(|field| field.before)
-                            .map(|leaf| &earlier[leaf].1),
+                            .filter(|leaf| !root.others.contains(leaf))
+                            .map(|&leaf| &earlier[leaf].1),
                     );
+                    for &leaf in &root.under {
+                        columns.push((
+                            (0..count).map(|row| input.leaf_state(leaf, row)).collect(),
+                            3,
+                        ));
+                    }
                 }
             }
         }
@@ -1883,55 +2038,32 @@ impl<'a> Data<'a> {
                     };
                     key.scalar(column, row)?;
                 }
-                EditKind::Nested {
-                    fields,
-                    exact,
-                    under,
-                } => {
-                    let was = match (exact, under.is_empty()) {
-                        (Some(leaf), _) => match earlier[*leaf].1.shared(row) {
-                            Variable::Null => return None,
-                            value => Some(value),
-                        },
-                        (None, false) => match under.iter().any(|&leaf| !earlier[leaf].1.null(row))
-                        {
-                            true => Some(Variable::empty_object()),
-                            false => return None,
-                        },
-                        (None, true) => based(),
+                EditKind::Tree { branch, root } => {
+                    let Some(Nest::Branch(_, nested)) =
+                        layer.nest.as_deref().map(|nest| &nest.nodes[*branch])
+                    else {
+                        return None;
                     };
-                    match &was {
-                        Some(Variable::Object(map)) => {
+                    let prior = Prior {
+                        input,
+                        earlier,
+                        row,
+                    };
+                    match Self::before_cells(root, based(), &prior, key)? {
+                        before @ (Before::Real(Variable::Object(_)) | Before::Virtual(_)) => {
                             key.mark(8);
-                            let outer = match (exact, under.is_empty()) {
-                                (None, false) => None,
-                                _ => Some(map),
-                            };
-                            for field in fields {
-                                if !layer.has(field.index, row) {
-                                    key.mark(5);
-                                    continue;
-                                }
-                                if !key.scalar(&field.column, row)? {
-                                    return None;
-                                }
-                                match (field.before, outer) {
-                                    (Some(leaf), _) => key.known(&earlier[leaf].1, row)?,
-                                    (None, Some(map)) => {
-                                        key.earlier(map.borrow().get_str(&field.name))?
+                            if matches!(before, Before::Virtual(_)) {
+                                for &leaf in &root.under {
+                                    match input.leaf_state(leaf, row) {
+                                        3 => return None,
+                                        state => key.mark(u64::from(state)),
                                     }
-                                    (None, None) => match based() {
-                                        Some(Variable::Object(map)) => {
-                                            key.earlier(map.borrow().get_str(&field.name))?
-                                        }
-                                        _ => key.mark(6),
-                                    },
-                                };
+                                }
                             }
+                            Self::tree_cells(layer, root, nested, &before, &prior, key)?;
                         }
-                        was => {
+                        _ => {
                             key.mark(9);
-                            key.earlier(was.as_ref())?;
                             for &index in &group.layer {
                                 match layer.has(index, row) {
                                     true => {
@@ -1953,21 +2085,20 @@ impl<'a> Data<'a> {
         input: &Data<'a>,
         edits: &Edits<'a>,
         row: usize,
-        emit: &mut dyn FnMut(&str, Option<&Variable>, Option<&Variable>),
+        sink: &mut dyn EditSink,
         list: &mut dyn FnMut(&str, &Leaf<'a>, usize) -> bool,
         unsettled: &mut dyn FnMut(&Arc<str>),
-    ) -> bool {
-        let Some(layer) = self.extends(input) else {
-            return false;
-        };
+    ) -> Option<bool> {
+        let layer = self.extends(input)?;
         if !self.object(row) || !input.object(row) {
-            return false;
+            return None;
         }
-        let earlier = input.leaves();
-        let known = |index: usize| match earlier[index].1.shared(row) {
-            Variable::Null => None,
-            value => Some(value),
+        let prior = Prior {
+            input,
+            earlier: input.leaves(),
+            row,
         };
+        let mut varied = false;
         for group in &edits.groups {
             if !group.layer.iter().any(|&index| layer.has(index, row)) {
                 continue;
@@ -1979,135 +2110,253 @@ impl<'a> Data<'a> {
             };
             let settled = match &group.kind {
                 EditKind::Dynamic => false,
-                EditKind::Flat {
-                    index,
-                    column,
-                    before,
-                } => {
+                EditKind::Flat { column, before } => {
                     let was = match before {
-                        Some(leaf) => match known(*leaf) {
-                            Some(value) => Earlier::Value(value),
-                            None => Earlier::Unknown,
-                        },
-                        None => match based() {
-                            Some(value) => Earlier::Value(value),
-                            None => Earlier::Absent,
-                        },
+                        Some(leaf) => prior.known(*leaf).map(Before::Real),
+                        None => Some(based().map_or(Before::Absent, Before::Real)),
                     };
-                    if matches!(was, Earlier::Absent)
+                    if matches!(was, Some(Before::Absent))
                         && column
                             .listed(row)
                             .is_some_and(|(records, at)| records.range(at).is_some())
                         && list(&group.pointer, column, row)
                     {
-                        let _ = index;
                         continue;
                     }
                     let now = column.shared(row);
                     match (&was, &now) {
-                        (Earlier::Unknown, _) => false,
-                        (Earlier::Value(Variable::Object(_)), Variable::Object(_)) => false,
-                        (Earlier::Value(was), Variable::Null) => {
-                            emit(&group.pointer, Some(was), None);
+                        (None | Some(Before::Virtual(_)), _) => false,
+                        (Some(Before::Real(Variable::Object(_))), Variable::Object(_)) => false,
+                        (Some(Before::Real(was)), Variable::Null) => {
+                            sink.diff_at(&group.pointer, Some(was), None);
                             true
                         }
-                        (Earlier::Value(was), now) => {
-                            emit(&group.pointer, Some(was), Some(now));
+                        (Some(Before::Real(was)), now) => {
+                            sink.diff_at(&group.pointer, Some(was), Some(now));
                             true
                         }
                         (_, Variable::Null) => true,
                         (_, now) => {
-                            emit(&group.pointer, None, Some(now));
-                            let _ = index;
+                            sink.diff_at(&group.pointer, None, Some(now));
                             true
                         }
                     }
                 }
-                EditKind::Nested {
-                    fields,
-                    exact,
-                    under,
-                } => {
-                    let was = match (exact, under.is_empty()) {
-                        (Some(leaf), _) => match known(*leaf) {
-                            Some(value) => Earlier::Value(value),
-                            None => Earlier::Unknown,
-                        },
-                        (None, false) => match under.iter().any(|&leaf| known(leaf).is_some()) {
-                            true => Earlier::Object,
-                            false => Earlier::Unknown,
-                        },
-                        (None, true) => match based() {
-                            Some(value) => Earlier::Value(value),
-                            None => Earlier::Absent,
-                        },
+                EditKind::Tree { branch, root } => {
+                    let Some(Nest::Branch(_, nested)) =
+                        layer.nest.as_deref().map(|nest| &nest.nodes[*branch])
+                    else {
+                        return None;
                     };
-                    match &was {
-                        Earlier::Unknown => false,
-                        Earlier::Absent | Earlier::Value(_)
-                            if !matches!(&was, Earlier::Value(Variable::Object(_))) =>
-                        {
-                            let whole = layer.object_key(row, &group.top, &group.layer);
-                            let before = match &was {
-                                Earlier::Value(value) => Some(value),
-                                _ => None,
-                            };
-                            emit(&group.pointer, before, whole.as_ref());
+                    let mark = sink.mark();
+                    match Before::of(root, based(), &prior) {
+                        None => false,
+                        Some(before @ Before::Virtual(_)) => {
+                            let walked = Self::walk(layer, root, nested, &before, &prior, sink);
+                            if walked.is_none() {
+                                sink.reset(mark);
+                                unsettled(&group.top);
+                                continue;
+                            }
                             true
                         }
-                        _ => {
-                            let mut found: SmallVec<[(usize, Option<Variable>, Variable); 8]> =
-                                SmallVec::new();
-                            let mut simple = true;
-                            for (at, field) in fields.iter().enumerate() {
-                                if !layer.has(field.index, row) {
-                                    continue;
+                        Some(Before::Real(was @ Variable::Object(_))) => {
+                            match layer.patched(&was, nested, row) {
+                                Some(after) => {
+                                    sink.diff_at(&group.pointer, Some(&was), Some(&after));
+                                    true
                                 }
-                                let now = field.column.shared(row);
-                                let before = match field.before {
-                                    Some(leaf) => match known(leaf) {
-                                        Some(value) => Some(value),
-                                        None => {
-                                            simple = false;
-                                            break;
-                                        }
-                                    },
-                                    None => match &was {
-                                        Earlier::Value(Variable::Object(map)) => {
-                                            map.borrow().get_str(&field.name).cloned()
-                                        }
-                                        _ => based().and_then(|top| match top {
-                                            Variable::Object(map) => {
-                                                map.borrow().get_str(&field.name).cloned()
-                                            }
-                                            _ => None,
-                                        }),
-                                    },
-                                };
-                                let merges = matches!(
-                                    (&before, &now),
-                                    (Some(Variable::Object(_)), Variable::Object(_))
-                                );
-                                if matches!(now, Variable::Null) || merges {
-                                    simple = false;
-                                    break;
-                                }
-                                found.push((at, before, now));
+                                None => false,
                             }
-                            if simple {
-                                for (at, before, now) in &found {
-                                    emit(&fields[*at].pointer, before.as_ref(), Some(now));
-                                }
-                            }
-                            simple
+                        }
+                        Some(before) => {
+                            let whole = layer.object_key(row, &group.top, &group.layer);
+                            let was = match &before {
+                                Before::Real(was) => Some(was),
+                                _ => None,
+                            };
+                            sink.diff_at(&group.pointer, was, whole.as_ref());
+                            true
                         }
                     }
                 }
             };
             if !settled {
+                varied = true;
                 unsettled(&group.top);
             }
         }
-        true
+        Some(varied)
+    }
+
+    fn walk(
+        layer: &Layer<'a>,
+        node: &EditNode,
+        nested: &Nested,
+        before: &Before,
+        prior: &Prior<'_, 'a>,
+        sink: &mut dyn EditSink,
+    ) -> Option<()> {
+        let row = prior.row;
+        let start = sink.mark();
+        for (child, nest) in node.children.iter().zip(&nested.nodes) {
+            if !child.own.iter().any(|&index| layer.has(index, row)) {
+                continue;
+            }
+            let inner = Before::of(child, before.child(nest.key()), prior)?;
+            match (nest, inner) {
+                (Nest::Leaf(_, index), inner) => {
+                    let now = layer.columns[*index].shared(row);
+                    match (inner, &now) {
+                        (_, Variable::Null) | (Before::Virtual(_), _) => return None,
+                        (Before::Real(Variable::Object(_)), Variable::Object(_)) => return None,
+                        (Before::Real(was), _) => {
+                            sink.diff_at(&child.pointer, Some(&was), Some(&now))
+                        }
+                        (Before::Absent, _) => sink.diff_at(&child.pointer, None, Some(&now)),
+                    }
+                }
+                (Nest::Branch(_, nested), inner @ Before::Virtual(_)) => {
+                    Self::walk(layer, child, nested, &inner, prior, sink)?
+                }
+                (Nest::Branch(_, nested), Before::Real(was @ Variable::Object(_))) => {
+                    let after = layer.patched(&was, nested, row)?;
+                    sink.diff_at(&child.pointer, Some(&was), Some(&after));
+                }
+                (Nest::Branch(_, nested), inner) => {
+                    let fresh = layer.fresh(nested, row)?;
+                    let was = match &inner {
+                        Before::Real(was) => Some(was),
+                        _ => None,
+                    };
+                    sink.diff_at(&child.pointer, was, Some(&fresh));
+                }
+            }
+        }
+        let (sets, deletes) = sink.mark();
+        let kept = node
+            .others
+            .iter()
+            .any(|&leaf| prior.input.leaf_state(leaf, row) == 2);
+        match sets + deletes > start.0 + start.1 + 1 && !kept {
+            true => None,
+            false => Some(()),
+        }
+    }
+
+    fn before_cells(
+        node: &EditNode,
+        base: Option<Variable>,
+        prior: &Prior<'_, 'a>,
+        key: &mut Keys,
+    ) -> Option<Before> {
+        match (node.exact, node.under.is_empty()) {
+            (Some(leaf), _) => {
+                key.known(&prior.earlier[leaf].1, prior.row)?;
+                match prior.known(leaf)? {
+                    Variable::Object(_) => None,
+                    value => Some(Before::Real(value)),
+                }
+            }
+            (None, false) if prior.touched(&node.under)? => {
+                key.mark(7);
+                Some(Before::Virtual(base))
+            }
+            (None, _) => {
+                key.earlier(base.as_ref())?;
+                Some(base.map_or(Before::Absent, Before::Real))
+            }
+        }
+    }
+
+    fn tree_cells(
+        layer: &Layer<'a>,
+        node: &EditNode,
+        nested: &Nested,
+        before: &Before,
+        prior: &Prior<'_, 'a>,
+        key: &mut Keys,
+    ) -> Option<()> {
+        let row = prior.row;
+        let map = match before {
+            Before::Real(Variable::Object(map)) | Before::Virtual(Some(Variable::Object(map))) => {
+                Some(map.borrow())
+            }
+            _ => None,
+        };
+        let mut matched = 0;
+        for (child, nest) in node.children.iter().zip(&nested.nodes) {
+            if !child.own.iter().any(|&index| layer.has(index, row)) {
+                key.mark(5);
+                continue;
+            }
+            matched += usize::from(map.as_ref().is_some_and(|map| map.contains_key(nest.key())));
+            let inner = match before {
+                Before::Virtual(_) => {
+                    Self::before_cells(child, before.child(nest.key()), prior, key)?
+                }
+                _ => {
+                    let value = before.child(nest.key());
+                    key.earlier(value.as_ref())?;
+                    value.map_or(Before::Absent, Before::Real)
+                }
+            };
+            match (nest, &inner) {
+                (Nest::Leaf(..), Before::Virtual(_)) => return None,
+                (Nest::Leaf(_, index), _) => {
+                    if !key.scalar(&layer.columns[*index], row)? {
+                        return None;
+                    }
+                }
+                (
+                    Nest::Branch(_, nested),
+                    Before::Virtual(_) | Before::Real(Variable::Object(_)),
+                ) => {
+                    key.mark(8);
+                    Self::tree_cells(layer, child, nested, &inner, prior, key)?;
+                }
+                (Nest::Branch(..), _) => {
+                    key.mark(9);
+                    for &index in &child.own {
+                        match layer.has(index, row) {
+                            true if key.scalar(&layer.columns[index], row)? => {}
+                            true => return None,
+                            false => key.mark(5),
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(map) = map {
+            key.mark(10 + u64::from(map.len() > matched));
+        }
+        Some(())
+    }
+}
+
+struct Prior<'p, 'a> {
+    input: &'p Data<'a>,
+    earlier: &'p [(Arc<str>, Leaf<'a>)],
+    row: usize,
+}
+
+impl Prior<'_, '_> {
+    fn known(&self, index: usize) -> Option<Variable> {
+        match self.earlier[index].1.shared(self.row) {
+            Variable::Null => None,
+            value => Some(value),
+        }
+    }
+
+    fn touched(&self, under: &[usize]) -> Option<bool> {
+        let mut unknown = false;
+        for &index in under {
+            match self.input.leaf_state(index, self.row) {
+                0 => {}
+                3 => unknown = true,
+                _ => return Some(true),
+            }
+        }
+        (!unknown).then_some(false)
     }
 }

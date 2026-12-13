@@ -1,7 +1,7 @@
 use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::core::escape_seg;
 use super::native::{
-    build_results, deep_merge, empty_fact, function_log, place_at, present, result_rows,
+    build_results, deep_merge, empty_fact, function_log, place_at, prefixed, present, result_rows,
     row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_variable, Kind, ResultRows,
 };
 use super::value::write_str;
@@ -213,30 +213,36 @@ impl<'t> RowWriter<'t> {
         let mut lens: SmallVec<[Option<usize>; 8]> = SmallVec::new();
         let mut cost = 0;
         match (before, b) {
-            (None, Variable::Object(y)) if !y.borrow().is_empty() => {
-                for (k, v) in y.borrow().iter() {
-                    escape_seg(k, path);
-                    let (n, c) = self.diff(path, None, Some(v));
-                    path.truncate(mark);
-                    lens.push(n);
-                    cost += c;
-                }
+            (None, _) => {
+                let fresh = Fresh::of(path.len(), b);
+                self.added(path, b, fresh.whole);
+                return (fresh.len, fresh.cost);
             }
-            (None, _) => return self.set(path, b),
             (Some(a), _) if same_prim(a, b) => return (None, 0),
             (Some(Variable::Object(x)), Variable::Object(y)) => {
                 let (x, y) = (x.borrow(), y.borrow());
-                for (k, _) in x.iter() {
-                    if !y.contains_key_str(k) {
-                        escape_seg(k, path);
-                        cost += path.len() + 3;
-                        self.deletes.push(path.clone());
-                        path.truncate(mark);
+                let aligned = prefixed(&x, &y);
+                if aligned.is_none() {
+                    for (k, _) in x.iter() {
+                        if !y.contains_key_str(k) {
+                            escape_seg(k, path);
+                            cost += path.len() + 3;
+                            self.deletes.push(path.clone());
+                            path.truncate(mark);
+                        }
                     }
                 }
-                for (k, v) in y.iter() {
+                for (at, (k, v)) in y.iter().enumerate() {
+                    let was = match aligned {
+                        Some(earlier) => earlier.get(at),
+                        None => x.get_str(k),
+                    };
+                    if was.is_some_and(|a| same_prim(a, v)) {
+                        lens.push(None);
+                        continue;
+                    }
                     escape_seg(k, path);
-                    let (n, c) = self.diff(path, x.get_str(k), Some(v));
+                    let (n, c) = self.diff(path, was, Some(v));
                     path.truncate(mark);
                     lens.push(n);
                     cost += c;
@@ -268,6 +274,24 @@ impl<'t> RowWriter<'t> {
         self.deletes.truncate(deletes);
         self.sets.push((path.clone(), b.clone(), None));
         (Some(len), path.len() + 4 + len)
+    }
+
+    fn added(&mut self, path: &mut String, b: &Variable, whole: bool) {
+        let Variable::Object(y) = b else {
+            self.sets.push((path.clone(), b.clone(), None));
+            return;
+        };
+        if whole {
+            self.sets.push((path.clone(), b.clone(), None));
+            return;
+        }
+        let mark = path.len();
+        for (k, v) in y.borrow().iter() {
+            escape_seg(k, path);
+            let whole = Fresh::of(path.len(), v).whole;
+            self.added(path, v, whole);
+            path.truncate(mark);
+        }
     }
 
     fn set(&mut self, path: &str, b: &Variable) -> (Option<usize>, usize) {
@@ -1118,6 +1142,66 @@ impl Runs {
         out.push('[');
         comma(out, &self.ids, |&id, out| out.push_str(text(id as usize)));
         out.push(']');
+    }
+}
+
+struct Fresh {
+    len: Option<usize>,
+    cost: usize,
+    edits: usize,
+    whole: bool,
+}
+
+impl Fresh {
+    fn of(depth: usize, b: &Variable) -> Fresh {
+        let leaf = || {
+            let len = size(b);
+            Fresh {
+                len: Some(len),
+                cost: depth + 4 + len,
+                edits: 1,
+                whole: true,
+            }
+        };
+        let Variable::Object(y) = b else {
+            return leaf();
+        };
+        let y = y.borrow();
+        if y.is_empty() {
+            return leaf();
+        }
+        let mut lens: SmallVec<[Option<usize>; 8]> = SmallVec::new();
+        let (mut cost, mut edits) = (0, 0);
+        for (k, v) in y.iter() {
+            let seg = 1 + k.len() + k.bytes().filter(|c| matches!(c, b'~' | b'/')).count();
+            let child = Fresh::of(depth + seg, v);
+            lens.push(child.len);
+            cost += child.cost;
+            edits += child.edits;
+        }
+        if edits <= 1 {
+            return Fresh {
+                len: measured(b, &lens, false),
+                cost,
+                edits,
+                whole: false,
+            };
+        }
+        let len = measured(b, &lens, true).unwrap_or_default();
+        match depth + 4 + len >= cost {
+            true => Fresh {
+                len: Some(len),
+                cost,
+                edits,
+                whole: false,
+            },
+            false => Fresh {
+                len: Some(len),
+                cost: depth + 4 + len,
+                edits: 1,
+                whole: true,
+            },
+        }
     }
 }
 

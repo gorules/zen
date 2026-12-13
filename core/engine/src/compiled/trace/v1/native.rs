@@ -88,6 +88,18 @@ pub(crate) fn veq(a: &Variable, b: &Variable) -> bool {
     }
 }
 
+pub(crate) fn prefixed<'m>(
+    before: &'m zen_types::variable::VariableMap,
+    after: &zen_types::variable::VariableMap,
+) -> Option<&'m [Variable]> {
+    let (earlier, values) = before.slots()?;
+    let (mut shape, _) = after.slots()?;
+    while shape.len() > earlier.len() {
+        shape = shape.parent()?;
+    }
+    (shape.id() == earlier.id()).then_some(values)
+}
+
 pub(crate) fn same_prim(a: &Variable, b: &Variable) -> bool {
     match (a, b) {
         (Variable::Array(x), Variable::Array(y)) => Rc::ptr_eq(x, y),

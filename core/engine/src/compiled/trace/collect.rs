@@ -144,7 +144,7 @@ impl NodeT {
                     if matches!(
                         content.hit_policy,
                         zen_types::decision::DecisionTableHitPolicy::First
-                    ) =>
+                    ) || content.transform_attributes.output_path.is_some() =>
                 {
                     (
                         &content.transform_attributes,

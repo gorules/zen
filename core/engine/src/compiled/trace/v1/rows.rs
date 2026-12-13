@@ -1232,6 +1232,18 @@ fn size(v: &Variable) -> usize {
     (isize::MAX - budget) as usize
 }
 
+fn disjoint(base: &Variable, output: &Variable) -> bool {
+    let (Variable::Object(base), Variable::Object(output)) = (base, output) else {
+        return false;
+    };
+    let base = base.borrow();
+    output.borrow().iter().all(|(key, value)| {
+        !key.starts_with('$')
+            && !matches!(value, Variable::Object(map) if !map.borrow().is_empty())
+            && !base.contains_key(key)
+    })
+}
+
 fn shorter(v: &Variable, limit: usize) -> bool {
     let mut budget = limit as isize;
     lower_len(v, &mut budget)
@@ -1423,7 +1435,7 @@ impl<'t> RowWriter<'t> {
             let Some(base) = base else {
                 continue;
             };
-            if !self.diff_objects(base, input, !tag.is_empty()) {
+            if disjoint(base, input) || !self.diff_objects(base, input, !tag.is_empty()) {
                 continue;
             }
             text.clear();
@@ -1586,7 +1598,7 @@ impl<'t> RowWriter<'t> {
         let mut best: Option<(&'static str, String)> = None;
         let mut text = String::new();
         for (label, doc) in &bases {
-            if !self.diff_objects(doc, output, false) {
+            if disjoint(doc, output) || !self.diff_objects(doc, output, false) {
                 continue;
             }
             text.clear();

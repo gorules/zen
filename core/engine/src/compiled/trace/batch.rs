@@ -236,6 +236,15 @@ pub(crate) struct Traces<'a> {
 }
 
 #[derive(Default)]
+struct Reuse {
+    texts: super::value::FastMap<Vec<u64>, Box<str>>,
+    key: Vec<u64>,
+    hits: u32,
+    misses: u32,
+    off: bool,
+}
+
+#[derive(Default)]
 struct Bodies {
     texts: super::value::FastMap<Vec<u64>, Box<str>>,
     hits: u32,
@@ -326,6 +335,7 @@ struct Plan<'a> {
     positions: Vec<u32>,
     keys: std::cell::RefCell<Keys>,
     walk: std::cell::RefCell<Walk>,
+    reuse: std::cell::RefCell<Reuse>,
 }
 
 #[derive(Default)]
@@ -587,6 +597,7 @@ impl<'a> Traces<'a> {
                 positions,
                 keys: Default::default(),
                 walk: Default::default(),
+                reuse: Default::default(),
             })
         })
     }
@@ -1531,7 +1542,29 @@ impl<'a> Traces<'a> {
         let mut walk = plan.walk.borrow_mut();
         walk.reset(self.slots);
         writer.begin(header, seed, out);
+        let begun = out.len();
         let mut key = plan.keys.borrow_mut();
+        let mut reuse = plan.reuse.borrow_mut();
+        let mut codable = failure.is_none()
+            && rows > 1
+            && !reuse.off
+            && self.row_key(plan, row, &walk, &mut key, &mut reuse.key);
+        if codable {
+            if let Some(text) = reuse.texts.get(&reuse.key) {
+                out.push_str(text);
+                reuse.hits += 1;
+                return;
+            }
+        }
+        if !reuse.off && rows > 1 {
+            reuse.misses += 1;
+            if reuse.misses >= 64 && reuse.hits * 2 < reuse.misses || reuse.texts.len() >= 4096 {
+                reuse.off = true;
+                reuse.texts = Default::default();
+                codable = false;
+            }
+        }
+        drop(reuse);
         let last = failure.and_then(|_| {
             (0..self.events.len())
                 .rev()
@@ -1577,6 +1610,7 @@ impl<'a> Traces<'a> {
                 }
             };
             let parents = walk.parents(event);
+            codable &= !failed && node.is_some_and(|n| n.bare.is_none()) && parents.len() < 2;
             let mut shown: SmallVec<[Slot; 4]> = SmallVec::new();
             let mut explicit = false;
             let joined = match (writer.first(), parents.len(), event.input) {
@@ -1621,6 +1655,7 @@ impl<'a> Traces<'a> {
                 }
                 _ => explicit = true,
             }
+            codable &= !explicit;
             if explicit {
                 let input = self.input_value(&mut walk, event, &parents);
                 let open: SmallVec<[Slot; 8]> = writer.open().iter().copied().collect();
@@ -1652,6 +1687,7 @@ impl<'a> Traces<'a> {
                     (false, [p]) => self.value(&mut walk, *p),
                     (false, _) => self.input_of(&mut walk, event.slot),
                 };
+                codable &= input.is_none();
                 match input {
                     None => {
                         writer.node(head, shown, out);
@@ -1754,6 +1790,10 @@ impl<'a> Traces<'a> {
                 ),
             };
             let varied = writer.varied();
+            codable &= !generic
+                && !varied
+                && encoded.is_ok()
+                && (pending.is_some() || keyed || self.constant(event));
             if encoded.is_err() {
                 out.truncate(start);
                 writer.retry();
@@ -1806,6 +1846,151 @@ impl<'a> Traces<'a> {
             writer.end(event.slot, out);
         }
         writer.finish(out);
+        if codable {
+            let mut reuse = plan.reuse.borrow_mut();
+            if !reuse.off {
+                let text = out[begun..].into();
+                let key = reuse.key.clone();
+                reuse.texts.insert(key, text);
+            }
+        }
+    }
+
+    fn constant(&self, event: &BatchEvent<'a>) -> bool {
+        match &event.encoding {
+            Encoding::Null | Encoding::Passed => true,
+            Encoding::Request => self.derived,
+            _ => false,
+        }
+    }
+
+    fn row_key(
+        &self,
+        plan: &Plan<'a>,
+        row: usize,
+        walk: &Walk,
+        keys: &mut Keys,
+        out: &mut Vec<u64>,
+    ) -> bool {
+        out.clear();
+        let rows = self.rows();
+        let mut ran: SmallVec<[(u32, u32); 16]> = SmallVec::from_elem((ABSENT, 0), self.slots);
+        let mut first = true;
+        for (at, event) in self.events.iter().enumerate() {
+            let position = plan.positions[at * rows + row];
+            if position == ABSENT {
+                out.push(u64::MAX);
+                continue;
+            }
+            let position = position as usize;
+            if self
+                .template
+                .node(event.slot)
+                .is_none_or(|node| !node.structural || node.bare.is_some())
+            {
+                return false;
+            }
+            let mut parents = event.parents.iter().filter(|parent| {
+                ran.get(**parent as usize)
+                    .is_some_and(|(at, _)| *at != ABSENT)
+            });
+            let parent = parents.next().copied();
+            if parents.next().is_some() {
+                return false;
+            }
+            match (first, parent, event.input) {
+                (true, None, false) => {}
+                (false, Some(parent), true) => {
+                    let (at, position) = ran[parent as usize];
+                    if !self.events[at as usize].container(position as usize) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            let columnar = parent.and_then(|_| self.keyer(plan, at)).and_then(|keyer| {
+                self.fact(at, position)
+                    .filter(|fact| *fact < keyer.facts)
+                    .map(|fact| (keyer, keyer.key(fact, position)))
+            });
+            match columnar {
+                Some((keyer, code)) => {
+                    let rowwise = match &*keyer.bodies.borrow() {
+                        Bodied::Dense(bodies) => matches!(bodies[code as usize], Body::Rowwise),
+                        Bodied::Sparse(bodies) => match bodies.get(&code) {
+                            Some(body) => matches!(body, Body::Rowwise),
+                            None => bodies.len() >= 1 << 16,
+                        },
+                    };
+                    if rowwise {
+                        return false;
+                    }
+                    out.extend_from_slice(&[1, code]);
+                }
+                None if parent.is_some()
+                    && !plan.caches[at].bodies.borrow().off
+                    && self.keyed(plan, at, position, walk, keys) =>
+                {
+                    out.extend_from_slice(&[2, keys.words.len() as u64]);
+                    out.extend_from_slice(&keys.words);
+                }
+                None => {
+                    if !self.constant(event) || !Self::fact_key(&event.facts, position, out) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(place) = ran.get_mut(event.slot as usize) {
+                *place = (at as u32, position as u32);
+            }
+            first = false;
+        }
+        true
+    }
+
+    fn fact_key(facts: &Facts<'a>, position: usize, out: &mut Vec<u64>) -> bool {
+        let list = |out: &mut Vec<u64>, items: &[u32]| {
+            out.push(items.len() as u64);
+            out.extend(items.iter().map(|item| u64::from(*item)));
+        };
+        match facts {
+            Facts::None => out.push(3),
+            Facts::First(rules) => {
+                out.push(4);
+                out.push(
+                    rules
+                        .get(position)
+                        .copied()
+                        .flatten()
+                        .map_or(0, |rule| u64::from(rule) + 1),
+                );
+            }
+            Facts::Branches(taken) => {
+                let Some(taken) = taken.get(position) else {
+                    return false;
+                };
+                out.push(5);
+                list(out, taken);
+            }
+            Facts::Collected(rules) => match rules.get(position) {
+                Some(rules) => {
+                    out.push(6);
+                    list(out, rules);
+                }
+                None => out.push(7),
+            },
+            Facts::Rows(facts) => match facts.get(position) {
+                Some(Fact::None) => out.push(8),
+                Some(Fact::Hit(rule)) => out.extend_from_slice(&[9, u64::from(*rule)]),
+                Some(Fact::Hits(rules)) => {
+                    out.push(10);
+                    list(out, rules);
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

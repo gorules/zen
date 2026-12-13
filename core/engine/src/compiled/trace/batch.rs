@@ -362,7 +362,10 @@ impl Walk {
     }
 }
 
-type Join<'d, 'a> = (SmallVec<[(&'d Layer<'a>, usize); 4]>, Variable);
+enum Join<'d, 'a> {
+    Layers(SmallVec<[(&'d Layer<'a>, usize); 4]>, Variable),
+    Rows(SmallVec<[Variable; 4]>),
+}
 
 const ABSENT: u32 = u32::MAX;
 
@@ -1060,61 +1063,119 @@ impl<'a> Traces<'a> {
         })
     }
 
-    fn joins<'d>(&'d self, walk: &mut Walk, parents: &[Slot]) -> Option<Option<Join<'d, 'a>>> {
-        let mut common: Option<Slot> = None;
+    fn gather<'d>(&'d self, walk: &mut Walk, parents: &[Slot]) -> Option<Join<'d, 'a>> {
+        let mut common: Option<Option<Slot>> = None;
         let mut layers: SmallVec<[(&'d Layer<'a>, usize); 4]> = SmallVec::new();
+        let mut rows: SmallVec<[Variable; 4]> = SmallVec::new();
         for &slot in parents {
             let (at, position) = walk.ran(slot)?;
             let event = &self.events[at];
             let Some(Value::Data(data)) = &event.output else {
                 return None;
             };
-            if data.stored(position).is_some() || walk.merged(slot) {
+            if let Some(row) = data.stored(position) {
+                rows.push(row);
+                continue;
+            }
+            if walk.merged(slot) {
                 return None;
             }
-            let parent = walk.parent(event)?;
-            if *common.get_or_insert(parent) != parent {
-                return None;
-            }
-            let layer = self.own_layer(walk, slot, event, data, position, Some(parent))?;
-            if !layer.null_free(position) {
+            let (layer, base) = match data.sole(position) {
+                Some(layer) => (layer, None),
+                None => {
+                    let parent = walk.parent(event)?;
+                    let layer = self.own_layer(walk, slot, event, data, position, Some(parent))?;
+                    (layer, Some(parent))
+                }
+            };
+            if *common.get_or_insert(base) != base {
                 return None;
             }
             layers.push((layer, position));
         }
-        for (index, (layer, _)) in layers.iter().enumerate() {
-            if layers[index + 1..]
-                .iter()
-                .any(|(other, _)| layer.overlaps(other))
-            {
-                return None;
+        match (layers.is_empty(), rows.is_empty()) {
+            (true, false) => Some(Join::Rows(rows)),
+            (false, true) => {
+                let base = match common? {
+                    Some(parent) => self.value(walk, parent)?,
+                    None => Variable::empty_object(),
+                };
+                Some(Join::Layers(layers, base))
+            }
+            _ => None,
+        }
+    }
+
+    fn joins(&self, walk: &mut Walk, parents: &[Slot]) -> Option<bool> {
+        match self.gather(walk, parents)? {
+            Join::Rows(rows) => {
+                for (index, row) in rows.iter().enumerate() {
+                    if rows[index + 1..]
+                        .iter()
+                        .any(|other| !Self::commute(row, other))
+                    {
+                        return None;
+                    }
+                }
+                Some(true)
+            }
+            Join::Layers(layers, base) => {
+                for (index, (layer, position)) in layers.iter().enumerate() {
+                    if !layer.null_free(*position)
+                        || layers[index + 1..]
+                            .iter()
+                            .any(|(other, _)| layer.overlaps(other))
+                    {
+                        return None;
+                    }
+                }
+                let Variable::Object(map) = &base else {
+                    return None;
+                };
+                let map = map.borrow();
+                if layers
+                    .iter()
+                    .any(|(layer, _)| layer.tops().any(|top| map.contains_key(top)))
+                {
+                    return None;
+                }
+                let nulled = map.values().any(|value| matches!(value, Variable::Null));
+                Some(!nulled)
             }
         }
-        let base = self.value(walk, common?)?;
-        let Variable::Object(map) = &base else {
-            return None;
+    }
+
+    fn commute(a: &Variable, b: &Variable) -> bool {
+        let (Variable::Object(a), Variable::Object(b)) = (a, b) else {
+            return false;
         };
-        {
-            let map = map.borrow();
-            if layers
-                .iter()
-                .any(|(layer, _)| layer.tops().any(|top| map.contains_key(top)))
-            {
-                return None;
-            }
-            if map.values().any(|value| matches!(value, Variable::Null)) {
-                return Some(None);
-            }
-        }
-        Some(Some((layers, base)))
+        let (a, b) = (a.borrow(), b.borrow());
+        let kept = |value: &Variable| !matches!(value, Variable::Null);
+        a.iter().all(|(key, value)| match b.get(key) {
+            Some(other) => Self::commute(value, other),
+            None => kept(value),
+        }) && b
+            .iter()
+            .all(|(key, value)| a.contains_key(key) || kept(value))
     }
 
     fn joined(&self, walk: &mut Walk, parents: &[Slot]) -> Option<Variable> {
-        let (layers, mut merged) = self.joins(walk, parents)??;
-        for (layer, position) in &layers {
-            merged = Data::apply(layer, *position, &merged)?;
+        match self.gather(walk, parents)? {
+            Join::Layers(layers, mut merged) => {
+                for (layer, position) in &layers {
+                    merged = Data::apply(layer, *position, &merged)?;
+                }
+                Some(merged)
+            }
+            Join::Rows(rows) => {
+                let (first, rest) = rows.split_first()?;
+                let mut merged = first.clone();
+                for row in rest {
+                    merged = merged.merge_clone(row);
+                }
+                Some(merged)
+            }
         }
-        Some(merged)
     }
 
     fn input_of(&self, walk: &mut Walk, slot: Slot) -> Option<Variable> {
@@ -1266,7 +1327,7 @@ impl<'a> Traces<'a> {
             let mut shown: SmallVec<[Slot; 4]> = SmallVec::new();
             let mut explicit = false;
             let joined = match (writer.first(), parents.len(), event.input) {
-                (false, 2.., true) => self.joins(&mut walk, &parents).map(|exact| exact.is_some()),
+                (false, 2.., true) => self.joins(&mut walk, &parents),
                 _ => None,
             };
             let commutes = joined.is_some();

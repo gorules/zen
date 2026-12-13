@@ -727,6 +727,21 @@ impl<'a> Data<'a> {
         }
     }
 
+    pub fn sole(&self, row: usize) -> Option<&Layer<'a>> {
+        if self.whole().is_some() || self.nulled(row) {
+            return None;
+        }
+        match &self.shape {
+            Shape::Patched {
+                base: None, layers, ..
+            } => match &**layers {
+                [layer] => Some(layer),
+                _ => None,
+            },
+            Shape::Plain(_) | Shape::Patched { .. } => None,
+        }
+    }
+
     pub fn stored(&self, row: usize) -> Option<Variable> {
         self.whole().map(|whole| whole[row].clone())
     }

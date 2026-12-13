@@ -290,11 +290,13 @@ struct Plan<'a> {
 struct Walk {
     free: SmallVec<[(usize, bool); 8]>,
     places: Vec<Place>,
-    previous: Vec<Place>,
+    touched: Vec<Slot>,
+    retired: Vec<Place>,
 }
 
 #[derive(Clone, Default)]
 struct Place {
+    touched: bool,
     ran: Option<(u32, u32)>,
     value: Option<Variable>,
     input: Option<Variable>,
@@ -305,9 +307,26 @@ struct Place {
 impl Walk {
     fn reset(&mut self, slots: usize) {
         self.free.clear();
-        std::mem::swap(&mut self.places, &mut self.previous);
-        self.places.clear();
-        self.places.resize(slots, Place::default());
+        if self.places.len() != slots {
+            self.touched.clear();
+            self.places.clear();
+            self.places.resize(slots, Place::default());
+            return;
+        }
+        self.retired.clear();
+        for slot in self.touched.drain(..) {
+            self.retired
+                .push(std::mem::take(&mut self.places[slot as usize]));
+        }
+    }
+
+    fn place_mut(&mut self, slot: Slot) -> Option<&mut Place> {
+        let place = self.places.get_mut(slot as usize)?;
+        if !place.touched {
+            place.touched = true;
+            self.touched.push(slot);
+        }
+        Some(place)
     }
 
     fn ran(&self, slot: Slot) -> Option<(usize, usize)> {
@@ -320,13 +339,13 @@ impl Walk {
     }
 
     fn set_input(&mut self, slot: Slot, input: Variable) {
-        if let Some(place) = self.places.get_mut(slot as usize) {
+        if let Some(place) = self.place_mut(slot) {
             place.input = Some(input);
         }
     }
 
     fn set_pending(&mut self, slot: Slot, parents: SmallVec<[Slot; 4]>) {
-        if let Some(place) = self.places.get_mut(slot as usize) {
+        if let Some(place) = self.place_mut(slot) {
             place.pending = Some(parents);
         }
     }
@@ -906,7 +925,9 @@ impl<'a> Traces<'a> {
                 }
             },
         };
-        walk.places[slot as usize].value = Some(value.clone());
+        if let Some(place) = walk.place_mut(slot) {
+            place.value = Some(value.clone());
+        }
         Some(value)
     }
 
@@ -963,9 +984,9 @@ impl<'a> Traces<'a> {
             return Some(found.clone());
         }
         let found = self.read_field(walk, slot, key)?;
-        walk.places[slot as usize]
-            .fields
-            .push((key.clone(), found.clone()));
+        if let Some(place) = walk.place_mut(slot) {
+            place.fields.push((key.clone(), found.clone()));
+        }
         Some(found)
     }
 
@@ -1450,7 +1471,7 @@ impl<'a> Traces<'a> {
                     }
                 }
             }
-            if let Some(place) = walk.places.get_mut(event.slot as usize) {
+            if let Some(place) = walk.place_mut(event.slot) {
                 place.ran = Some((at as u32, position as u32));
             }
             let generic = explicit

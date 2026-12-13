@@ -516,8 +516,7 @@ impl<'a> Run<'_, 'a> {
                         .pass_through
                         .then(|| trace.input(&event.parents, &rows));
                     let columned = match trace.lazy && rows.len() > 1 {
-                        true => Store::columned(&self.store.shape(seg, own), &rows, total)
-                            .filter(|columned| !(transform.pass_through && columned.nulls)),
+                        true => Store::columned(&self.store.shape(seg, own), &rows, total),
                         false => None,
                     };
                     let touched = graph.template().touched(slot).is_some();

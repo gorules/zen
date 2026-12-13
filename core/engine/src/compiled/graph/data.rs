@@ -227,6 +227,71 @@ impl<'a> Layer<'a> {
         }
     }
 
+    pub fn put_with(
+        &self,
+        row: usize,
+        top: &str,
+        before: impl FnOnce() -> Option<Option<Variable>>,
+    ) -> Option<Option<Variable>> {
+        self.put_under(row, top, &self.under(top), before)
+    }
+
+    fn put_under(
+        &self,
+        row: usize,
+        top: &str,
+        under: &[usize],
+        before: impl FnOnce() -> Option<Option<Variable>>,
+    ) -> Option<Option<Variable>> {
+        if under.is_empty() {
+            return before();
+        }
+        match self.object_key(row, top, under) {
+            None => before(),
+            Some(Variable::Null) => Some(None),
+            Some(value @ Variable::Object(_)) => Some(match before()? {
+                Some(mut existing @ Variable::Object(_)) => Some(existing.merge_clone(&value)),
+                _ => Some(value),
+            }),
+            Some(value) => Some(Some(value)),
+        }
+    }
+
+    pub fn sets_key(&self, row: usize, top: &str) -> Option<bool> {
+        self.key_null(row, top, &self.under(top)).map(|null| !null)
+    }
+
+    fn key_null(&self, row: usize, top: &str, under: &[usize]) -> Option<bool> {
+        if under.is_empty() {
+            return None;
+        }
+        if let [index] = under {
+            if self.paths[*index].as_ref() == top {
+                return self
+                    .has(*index, row)
+                    .then(|| self.columns[*index].null(row));
+            }
+        }
+        if let Some(nest) = &self.nest {
+            let found = nest.iter().find_map(|node| match node {
+                Nest::Branch(key, children) if key.as_str() == top => Some(children),
+                _ => None,
+            });
+            if let Some(children) = found {
+                return self.nest_present(children, row).then_some(false);
+            }
+        }
+        self.object_key(row, top, under)
+            .map(|value| matches!(value, Variable::Null))
+    }
+
+    fn nest_present(&self, nodes: &[Nest], row: usize) -> bool {
+        nodes.iter().any(|node| match node {
+            Nest::Leaf(_, index) => self.has(*index, row),
+            Nest::Branch(_, children) => self.nest_present(children, row),
+        })
+    }
+
     fn apply(&self, row: usize, current: &mut VariableMap) {
         match self.flat {
             true => {
@@ -513,6 +578,81 @@ impl<'a> Data<'a> {
         matches!(&self.shape, Shape::Patched { nulls: Some(nulls), .. } if Bits::get(nulls, row))
     }
 
+    pub fn key(&self, row: usize, top: &str) -> Option<Option<Variable>> {
+        if let Some(whole) = self.whole() {
+            return Self::field(&whole[row], top);
+        }
+        self.key_under(row, top, &self.unders(top))
+    }
+
+    pub fn has_key(&self, row: usize, top: &str) -> Option<bool> {
+        let contains = |value: &Variable| match value {
+            Variable::Object(map) => Some(map.borrow().contains_key_str(top)),
+            _ => None,
+        };
+        if let Some(whole) = self.whole() {
+            return contains(&whole[row]);
+        }
+        if self.nulled(row) {
+            return None;
+        }
+        match &self.shape {
+            Shape::Plain(values) => contains(&values[row]),
+            Shape::Patched { base, layers, .. } => {
+                let mut layers = layers.iter();
+                let mut exists = match base.as_ref().map(|b| &b[row]) {
+                    Some(value @ Variable::Object(_)) => contains(value)?,
+                    _ => layers
+                        .next()
+                        .is_some_and(|first| first.key_null(row, top, &first.under(top)).is_some()),
+                };
+                for layer in layers {
+                    if let Some(set) = layer.sets_key(row, top) {
+                        exists = set;
+                    }
+                }
+                Some(exists)
+            }
+        }
+    }
+
+    fn unders(&self, top: &str) -> Vec<Vec<usize>> {
+        match &self.shape {
+            Shape::Plain(_) => Vec::new(),
+            Shape::Patched { layers, .. } => layers.iter().map(|layer| layer.under(top)).collect(),
+        }
+    }
+
+    fn field(value: &Variable, top: &str) -> Option<Option<Variable>> {
+        match value {
+            Variable::Object(map) => Some(map.borrow().get_str(top).cloned()),
+            _ => None,
+        }
+    }
+
+    fn key_under(&self, row: usize, top: &str, under: &[Vec<usize>]) -> Option<Option<Variable>> {
+        if self.nulled(row) {
+            return None;
+        }
+        match &self.shape {
+            Shape::Plain(values) => Self::field(&values[row], top),
+            Shape::Patched { base, layers, .. } => {
+                let mut layers = layers.iter().zip(under);
+                let mut current = match base.as_ref().map(|b| &b[row]) {
+                    Some(value @ Variable::Object(_)) => Self::field(value, top)?,
+                    _ => layers
+                        .next()
+                        .and_then(|(first, under)| first.object_key(row, top, under)),
+                };
+                for (layer, under) in layers {
+                    let before = current;
+                    current = layer.put_under(row, top, under, || Some(before))?;
+                }
+                Some(current)
+            }
+        }
+    }
+
     pub fn stored(&self, row: usize) -> Option<Variable> {
         self.whole().map(|whole| whole[row].clone())
     }
@@ -644,11 +784,12 @@ impl<'a> Data<'a> {
                 .iter()
                 .map(|v| Self::lookup(v, top).unwrap_or(Variable::Null))
                 .collect(),
-            (None, Shape::Patched { layers, .. }) => {
-                let under: Vec<Vec<usize>> = layers.iter().map(|layer| layer.under(top)).collect();
+            (None, Shape::Patched { .. }) => {
+                let under = self.unders(top);
                 (0..self.len())
                     .map(|row| {
-                        self.materialize_key(row, top, &under)
+                        self.key_under(row, top, &under)
+                            .flatten()
                             .unwrap_or(Variable::Null)
                     })
                     .collect()
@@ -658,43 +799,6 @@ impl<'a> Data<'a> {
             .borrow_mut()
             .push((Arc::from(top), column.clone()));
         column
-    }
-
-    fn materialize_key(&self, row: usize, top: &str, under: &[Vec<usize>]) -> Option<Variable> {
-        if self.nulled(row) {
-            return None;
-        }
-        match &self.shape {
-            Shape::Plain(values) => Self::lookup(&values[row], top),
-            Shape::Patched { base, layers, .. } => {
-                let mut layers = layers.iter().zip(under);
-                let mut current = match base.as_ref().map(|b| &b[row]) {
-                    Some(value @ Variable::Object(_)) => Self::lookup(value, top),
-                    _ => layers
-                        .next()
-                        .and_then(|(first, under)| first.object_key(row, top, under)),
-                };
-                for (layer, under) in layers {
-                    if under.is_empty() {
-                        continue;
-                    }
-                    let Some(value) = layer.object_key(row, top, under) else {
-                        continue;
-                    };
-                    current = match value {
-                        Variable::Null => None,
-                        value @ Variable::Object(_) => match current {
-                            Some(mut existing @ Variable::Object(_)) => {
-                                Some(existing.merge_clone(&value))
-                            }
-                            _ => Some(value),
-                        },
-                        value => Some(value),
-                    };
-                }
-                current
-            }
-        }
     }
 
     pub fn materialized(&self) -> Col {

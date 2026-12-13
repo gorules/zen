@@ -592,7 +592,6 @@ pub(super) struct Columned<'a> {
     pub leaves: Vec<Leaf<'a>>,
     pub present: Vec<Vec<u64>>,
     pub wanted: Vec<u64>,
-    pub nulls: bool,
 }
 
 impl<'a> Columned<'a> {
@@ -670,9 +669,8 @@ impl<'a> Store<'a> {
             leaves: Vec::new(),
             present: Vec::new(),
             wanted: wanted.clone(),
-            nulls: false,
         };
-        Self::flatten(shape, "", &wanted, total, true, &mut out)?;
+        Self::flatten(shape, "", &wanted, true, &mut out)?;
         Some(out)
     }
 
@@ -680,7 +678,6 @@ impl<'a> Store<'a> {
         shape: &Shaped<'a>,
         prefix: &str,
         active: &[u64],
-        total: usize,
         root: bool,
         out: &mut Columned<'a>,
     ) -> Option<()> {
@@ -709,9 +706,6 @@ impl<'a> Store<'a> {
                 .collect();
             if let Some((column, _)) = &child.leaf {
                 if !Bits::none(&leaf) {
-                    let valued = column.valued(total);
-                    out.nulls |=
-                        (0..words).any(|at| leaf[at] & !valued.get(at).copied().unwrap_or(0) != 0);
                     out.paths.push(path.clone());
                     out.leaves.push(column.clone());
                     out.present.push(leaf.clone());
@@ -723,7 +717,7 @@ impl<'a> Store<'a> {
             match child.fields.is_empty() {
                 true if !Bits::none(&object) => return None,
                 true => {}
-                false => Self::flatten(child, &path, &object, total, false, out)?,
+                false => Self::flatten(child, &path, &object, false, out)?,
             }
             Bits::or(&mut exists, &leaf);
             Bits::or(&mut exists, &object);

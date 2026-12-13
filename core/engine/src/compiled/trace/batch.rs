@@ -1,6 +1,6 @@
 use super::collect::{Fact, Level, Record, Slot, Template};
 use super::rows::RowWriter;
-use crate::compiled::graph::data::{Data, Keys};
+use crate::compiled::graph::data::{Data, Keys, Layer};
 use crate::compiled::host::graph::walker::GraphWalker;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -274,6 +274,7 @@ struct Cache<'a> {
     keyer: OnceCell<Option<Keyer>>,
     edits: OnceCell<Option<crate::compiled::graph::data::Edits<'a>>>,
     bodies: std::cell::RefCell<Bodies>,
+    fielded: bool,
 }
 
 struct Plan<'a> {
@@ -295,6 +296,7 @@ struct Place {
     ran: Option<(u32, u32)>,
     value: Option<Variable>,
     input: Option<Variable>,
+    fields: SmallVec<[(Arc<str>, Option<Variable>); 2]>,
 }
 
 impl Walk {
@@ -319,6 +321,14 @@ impl Walk {
         }
     }
 
+    fn parent(&self, event: &BatchEvent<'_>) -> Option<Slot> {
+        event
+            .parents
+            .iter()
+            .find(|parent| self.ran(**parent).is_some())
+            .copied()
+    }
+
     fn parents(&self, event: &BatchEvent<'_>) -> SmallVec<[Slot; 4]> {
         event
             .parents
@@ -330,6 +340,20 @@ impl Walk {
 }
 
 const ABSENT: u32 = u32::MAX;
+
+fn field_of(value: &Variable, key: &str) -> Option<Option<Variable>> {
+    match value {
+        Variable::Object(map) => Some(map.borrow().get_str(key).cloned()),
+        _ => None,
+    }
+}
+
+fn holds(value: &Variable, key: &str) -> Option<bool> {
+    match value {
+        Variable::Object(map) => Some(map.borrow().contains_key_str(key)),
+        _ => None,
+    }
+}
 
 impl<'a> Traces<'a> {
     pub(crate) fn new(template: Arc<Template>, slots: usize, rows: usize) -> Self {
@@ -429,6 +453,11 @@ impl<'a> Traces<'a> {
                 });
                 writer.head(event.slot, event.ns, &mut heads);
             }
+            let mut rowed = false;
+            for (at, event) in self.events.iter().enumerate().rev() {
+                caches[at].fielded = !rowed;
+                rowed |= self.rowed(event);
+            }
             Box::new(Plan {
                 caches,
                 heads,
@@ -437,6 +466,29 @@ impl<'a> Traces<'a> {
                 walk: Default::default(),
             })
         })
+    }
+
+    fn rowed(&self, event: &BatchEvent<'a>) -> bool {
+        let generic = match &event.facts {
+            Facts::Rows(facts) => facts.iter().any(|fact| {
+                matches!(
+                    fact,
+                    Fact::Data(_) | Fact::Sub(_) | Fact::Items(_) | Fact::Branches(_)
+                )
+            }),
+            _ => false,
+        };
+        generic
+            || !self
+                .template
+                .node(event.slot)
+                .is_some_and(|node| node.structural)
+            || event.input && event.parents.len() > 1
+            || match &event.encoding {
+                Encoding::Checked(_) => true,
+                Encoding::Request => !self.derived,
+                _ => false,
+            }
     }
 
     fn edited<'p>(
@@ -736,13 +788,7 @@ impl<'a> Traces<'a> {
         }
         let (at, position) = walk.ran(slot)?;
         let event = &self.events[at];
-        let parent = || {
-            event
-                .parents
-                .iter()
-                .find(|p| walk.ran(**p).is_some())
-                .copied()
-        };
+        let parent = || walk.parent(event);
         let value = match &event.output {
             Some(Value::Data(data)) => self
                 .layered(walk, slot, event, data, position, parent())
@@ -757,6 +803,30 @@ impl<'a> Traces<'a> {
         Some(value)
     }
 
+    fn own_layer<'d>(
+        &'d self,
+        walk: &Walk,
+        slot: Slot,
+        event: &'d BatchEvent<'a>,
+        data: &'d Data<'a>,
+        position: usize,
+        parent: Option<Slot>,
+    ) -> Option<&'d Layer<'a>> {
+        match &event.encoding {
+            Encoding::Touched(input) => data.extends(input.as_deref()?),
+            _ => {
+                let (at, at_position) = walk.ran(parent?)?;
+                if at_position != position || walk.input(slot).is_some() {
+                    return None;
+                }
+                match &self.events[at].output {
+                    Some(Value::Data(input)) => data.extends(input),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     fn layered(
         &self,
         walk: &mut Walk,
@@ -769,24 +839,126 @@ impl<'a> Traces<'a> {
         if let Some(value) = data.stored(position) {
             return Some(value);
         }
-        let layer = match &event.encoding {
-            Encoding::Touched(input) => data.extends(input.as_deref()?)?,
-            _ => {
-                let (at, at_position) = walk.ran(parent?)?;
-                if at_position != position || walk.input(slot).is_some() {
-                    return None;
-                }
-                match &self.events[at].output {
-                    Some(Value::Data(input)) => data.extends(input)?,
-                    _ => return None,
-                }
-            }
-        };
+        let layer = self.own_layer(walk, slot, event, data, position, parent)?;
         let before = match walk.input(slot).cloned() {
             Some(merged) => merged,
             None => self.value(walk, parent?)?,
         };
         Data::apply(layer, position, &before)
+    }
+
+    fn field(&self, walk: &mut Walk, slot: Slot, key: &Arc<str>) -> Option<Option<Variable>> {
+        let place = walk.places.get(slot as usize)?;
+        if let Some(value) = &place.value {
+            return field_of(value, key);
+        }
+        if let Some((_, found)) = place.fields.iter().find(|(name, _)| name == key) {
+            return Some(found.clone());
+        }
+        let found = self.read_field(walk, slot, key)?;
+        walk.places[slot as usize]
+            .fields
+            .push((key.clone(), found.clone()));
+        Some(found)
+    }
+
+    fn read_field(&self, walk: &mut Walk, slot: Slot, key: &Arc<str>) -> Option<Option<Variable>> {
+        let (at, position) = walk.ran(slot)?;
+        let event = &self.events[at];
+        let parent = walk.parent(event);
+        match &event.output {
+            Some(Value::Data(data)) => {
+                if let Some(value) = data.stored(position) {
+                    return field_of(&value, key);
+                }
+                match self.own_layer(walk, slot, event, data, position, parent) {
+                    Some(layer) if self.input_object(walk, slot, parent) == Some(true) => {
+                        layer.put_with(position, key, || self.input_key(walk, slot, parent, key))
+                    }
+                    _ => data.key(position, key),
+                }
+            }
+            Some(Value::Null) => None,
+            None => self.input_key(walk, slot, parent, key),
+        }
+    }
+
+    fn input_key(
+        &self,
+        walk: &mut Walk,
+        slot: Slot,
+        parent: Option<Slot>,
+        key: &Arc<str>,
+    ) -> Option<Option<Variable>> {
+        match walk.input(slot) {
+            Some(merged) => field_of(merged, key),
+            None => self.field(walk, parent?, key),
+        }
+    }
+
+    fn row_object(&self, walk: &Walk, slot: Slot) -> Option<bool> {
+        let place = walk.places.get(slot as usize)?;
+        if let Some(value) = &place.value {
+            return Some(matches!(value, Variable::Object(_)));
+        }
+        if !place.fields.is_empty() {
+            return Some(true);
+        }
+        let (at, position) = walk.ran(slot)?;
+        let event = &self.events[at];
+        match &event.output {
+            Some(Value::Data(data)) => Some(data.object(position)),
+            Some(Value::Null) => Some(false),
+            None => self.input_object(walk, slot, walk.parent(event)),
+        }
+    }
+
+    fn input_object(&self, walk: &Walk, slot: Slot, parent: Option<Slot>) -> Option<bool> {
+        match walk.input(slot) {
+            Some(value) => Some(matches!(value, Variable::Object(_))),
+            None => self.row_object(walk, parent?),
+        }
+    }
+
+    fn exists(&self, walk: &Walk, slot: Slot, key: &Arc<str>) -> Option<bool> {
+        let place = walk.places.get(slot as usize)?;
+        if let Some(value) = &place.value {
+            return holds(value, key);
+        }
+        if let Some((_, found)) = place.fields.iter().find(|(name, _)| name == key) {
+            return Some(found.is_some());
+        }
+        let (at, position) = walk.ran(slot)?;
+        let event = &self.events[at];
+        let parent = walk.parent(event);
+        match &event.output {
+            Some(Value::Data(data)) => {
+                match self.own_layer(walk, slot, event, data, position, parent) {
+                    Some(layer) if self.input_object(walk, slot, parent) == Some(true) => {
+                        match layer.sets_key(position, key) {
+                            Some(set) => Some(set),
+                            None => self.input_exists(walk, slot, parent, key),
+                        }
+                    }
+                    _ => data.has_key(position, key),
+                }
+            }
+            Some(Value::Null) => None,
+            None => self.input_exists(walk, slot, parent, key),
+        }
+    }
+
+    fn input_exists(
+        &self,
+        walk: &Walk,
+        slot: Slot,
+        parent: Option<Slot>,
+        key: &Arc<str>,
+    ) -> Option<bool> {
+        match walk.input(slot) {
+            Some(merged) => holds(merged, key),
+            None => self.exists(walk, parent?, key),
+        }
     }
 
     fn merged(&self, walk: &mut Walk, parents: &[Slot]) -> Option<Variable> {
@@ -1363,7 +1535,23 @@ impl<'a> Traces<'a> {
                             true => &unsettled,
                             false => keys,
                         };
-                        if !rest.is_empty() {
+                        let fielded = plan.caches[at].fielded;
+                        for key in rest.iter().filter(|_| fielded) {
+                            let Some(after) = self.field(walk, slot, key) else {
+                                return Err("touched input");
+                            };
+                            let before = match &after {
+                                Some(_) => self.input_key(walk, slot, Some(parent), key),
+                                None => self
+                                    .input_exists(walk, slot, Some(parent), key)
+                                    .map(|exists| exists.then_some(Variable::Null)),
+                            };
+                            let Some(before) = before else {
+                                return Err("touched input");
+                            };
+                            writer.touched(key, before.as_ref(), after.as_ref());
+                        }
+                        if !fielded && !rest.is_empty() {
                             let before = match walk.input(slot).cloned() {
                                 Some(merged) => Some(merged),
                                 None => self.value(walk, parent),

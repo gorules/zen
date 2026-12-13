@@ -679,20 +679,24 @@ impl<'a> Traces<'a> {
         }
     }
 
-    fn hole(cols: &Cols<'a>, index: usize, position: usize) -> u32 {
-        fn kind(leaf: &crate::compiled::leaf::Leaf<'_>, row: usize) -> u32 {
+    fn hole(cols: &Cols<'a>, index: usize, position: usize, touched: bool) -> u32 {
+        let kind = |leaf: &crate::compiled::leaf::Leaf<'_>, row: usize| -> u32 {
             if leaf.scalar() {
                 return u32::from(leaf.null(row));
             }
             if leaf.listed(row).is_some() {
-                return 2;
+                return 3;
             }
             match leaf.get(row) {
                 Variable::Null => 1,
                 Variable::Bool(_) | Variable::Number(_) | Variable::String(_) => 0,
-                Variable::Array(_) | Variable::Object(_) | Variable::Dynamic(_) => 2,
+                value @ (Variable::Array(_) | Variable::Object(_)) => {
+                    let free = !touched || super::rows::null_free(&value);
+                    2 + u32::from(RowWriter::referable(&value) || !free)
+                }
+                Variable::Dynamic(_) => 3,
             }
-        }
+        };
         match cols {
             Cols::Owned(leaves) => kind(&leaves[index], position),
             Cols::Lazy(leaves, rows) => {
@@ -706,30 +710,52 @@ impl<'a> Traces<'a> {
                     false => kind(leaf, row),
                 }
             }
-            Cols::Rows(..) => 2,
+            Cols::Rows(..) => 3,
         }
     }
 
-    fn result_columns(cols: &Cols<'a>, positions: usize) -> Option<(Vec<Coded>, Vec<usize>)> {
+    fn result_columns(
+        cols: &Cols<'a>,
+        positions: usize,
+        touched: bool,
+    ) -> Option<(Vec<Coded>, Vec<usize>)> {
         use crate::compiled::graph::data::Cell;
         let sample = positions.min(64);
-        let mut cells: Vec<Vec<Cell>> = Vec::with_capacity(cols.len());
-        let mut distinct: Vec<usize> = Vec::with_capacity(cols.len());
-        for index in 0..cols.len() {
-            let mut seen: super::value::FastMap<Cell, ()> = Default::default();
-            let mut column = Vec::with_capacity(sample);
-            for position in 0..sample {
-                let cell = Cell::of(&cols.get(index, position))?;
-                if cell == Cell::Container {
-                    return None;
-                }
-                seen.insert(cell.clone(), ());
-                column.push(cell);
-            }
-            distinct.push(seen.len());
-            cells.push(column);
-        }
+        let mut cells: Vec<Vec<Cell>> = vec![Vec::with_capacity(sample); cols.len()];
+        let mut fits = vec![(true, true); sample];
         let mut holes: Vec<usize> = Vec::new();
+        for chunk in [0..sample.min(8), sample.min(8)..sample] {
+            for (index, column) in cells.iter_mut().enumerate() {
+                for position in chunk.clone() {
+                    let value = cols.get(index, position);
+                    let cell = Cell::of(&value)?;
+                    let fit = &mut fits[position];
+                    if cell == Cell::Container {
+                        fit.0 &= !RowWriter::referable(&value);
+                        if !holes.contains(&index) {
+                            holes.push(index);
+                        }
+                    }
+                    if touched {
+                        fit.1 &= super::rows::null_free(&value);
+                    }
+                    column.push(cell);
+                }
+            }
+            if !holes.is_empty() && Self::unfit(&fits[..chunk.end]) {
+                return None;
+            }
+        }
+        holes.sort_unstable();
+        let distinct: Vec<usize> = cells
+            .iter()
+            .map(|column| {
+                column
+                    .iter()
+                    .collect::<std::collections::HashSet<&Cell, ahash::RandomState>>()
+                    .len()
+            })
+            .collect();
         loop {
             let tuples: std::collections::HashSet<Vec<&Cell>, ahash::RandomState> = (0..sample)
                 .map(|position| {
@@ -749,6 +775,9 @@ impl<'a> Traces<'a> {
                 break;
             };
             holes.push(widest);
+        }
+        if !holes.is_empty() && Self::unfit(&fits) {
+            return None;
         }
         let hole = |index: usize| -> Coded {
             let scalar = match cols {
@@ -779,10 +808,10 @@ impl<'a> Traces<'a> {
                     })
                     .collect(),
                 None => (0..positions)
-                    .map(|position| Self::hole(cols, index, position))
+                    .map(|position| Self::hole(cols, index, position, touched))
                     .collect(),
             };
-            (codes, 3)
+            (codes, 4)
         };
         let columns: Vec<Coded> = match cols {
             Cols::Owned(leaves) => leaves
@@ -821,6 +850,10 @@ impl<'a> Traces<'a> {
                 .collect(),
         };
         Some((columns, holes))
+    }
+
+    fn unfit(fits: &[(bool, bool)]) -> bool {
+        fits.iter().filter(|(plain, free)| *plain && *free).count() * 2 < fits.len()
     }
 
     fn template(
@@ -891,19 +924,20 @@ impl<'a> Traces<'a> {
         let Facts::Results((_, cols)) = &event.facts else {
             return self.keyed(plan, at, position, walk, key);
         };
-        if !Self::results_exact(cols, position) {
+        if !Self::results_exact(cols, position, holes) {
             return false;
         }
         if !holes.is_empty() {
-            return holes
-                .iter()
-                .all(|hole| Self::hole(cols, *hole, position) < 2)
-                && match &event.encoding {
-                    Encoding::Results(_) => true,
-                    Encoding::Touched(_) => (0..cols.len())
-                        .all(|index| super::rows::null_free(&cols.get(index, position))),
-                    _ => false,
-                };
+            return holes.iter().all(|hole| {
+                let touched = matches!(event.encoding, Encoding::Touched(_));
+                Self::hole(cols, *hole, position, touched) < 3
+            }) && match &event.encoding {
+                Encoding::Results(_) => true,
+                Encoding::Touched(_) => {
+                    (0..cols.len()).all(|index| super::rows::null_free(&cols.get(index, position)))
+                }
+                _ => false,
+            };
         }
         match &event.encoding {
             Encoding::Results(_) => true,
@@ -917,8 +951,11 @@ impl<'a> Traces<'a> {
         }
     }
 
-    fn results_exact(cols: &Cols<'a>, position: usize) -> bool {
+    fn results_exact(cols: &Cols<'a>, position: usize, holes: &[usize]) -> bool {
         let exact = |leaf: &crate::compiled::leaf::Leaf<'_>, row: usize, index: usize| {
+            if holes.contains(&index) {
+                return true;
+            }
             if leaf.listed(row).is_some() {
                 return false;
             }
@@ -984,7 +1021,8 @@ impl<'a> Traces<'a> {
                 Encoding::Touched(_) => Some(self.edited(plan, at)?),
                 _ => return None,
             };
-            let (mut keyed, holes) = Self::result_columns(cols, event.rows.len())?;
+            let (mut keyed, holes) =
+                Self::result_columns(cols, event.rows.len(), edited.is_some())?;
             let holes: Box<[usize]> = match holes.is_empty() {
                 true => Box::default(),
                 false => keys

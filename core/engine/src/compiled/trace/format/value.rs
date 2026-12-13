@@ -292,7 +292,10 @@ fn plain_parts(d: &Decimal) -> Option<(bool, u128, u32)> {
 
 fn plain_text(neg: bool, m: u128, scale: u32, out: &mut String) {
     let mut buf = itoa::Buffer::new();
-    let t = buf.format(m as u64);
+    let t = match u64::try_from(m) {
+        Ok(m) => buf.format(m),
+        Err(_) => buf.format(m),
+    };
     if neg {
         out.push('-');
     }
@@ -502,6 +505,12 @@ pub fn write_num(d: &Decimal, out: &mut String) {
         return;
     }
     let n = d.normalize();
+    let m = n.mantissa().unsigned_abs();
+    let lead = m.ilog10() as i64 - n.scale() as i64;
+    if (-6..21).contains(&lead) {
+        plain_text(n.is_sign_negative(), m, n.scale(), out);
+        return;
+    }
     let abs = n.abs();
     if abs >= Decimal::from_i128_with_scale(10i128.pow(21), 0) || abs < Decimal::new(1, 6) {
         let m = n.mantissa().unsigned_abs();

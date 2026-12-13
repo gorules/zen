@@ -625,20 +625,30 @@ impl<'a> Leaf<'a> {
                 if !matches!(values, Dictionary::Any(_)) =>
             {
                 let mut table: Vec<u32> = Vec::new();
+                let mut entries: Vec<u8> = Vec::new();
                 (0..rows)
-                    .map(|row| match null(&column, row) {
-                        true => slot(0, &mut next),
-                        false => {
-                            let code = column.code(row).map_or(0, |code| code + 1);
-                            if code >= table.len() {
-                                table.resize(code + 1, u32::MAX);
+                    .map(|row| {
+                        let code = column.valid(row).then(|| column.code(row)).flatten();
+                        let Some(code) = code.filter(|&code| {
+                            if code >= entries.len() {
+                                entries.resize(code + 1, 0);
                             }
-                            if table[code] == u32::MAX {
-                                table[code] = next;
-                                next += 1;
+                            if entries[code] == 0 {
+                                entries[code] = 1 + u8::from(values.valid(code));
                             }
-                            table[code]
+                            entries[code] == 2
+                        }) else {
+                            return slot(0, &mut next);
+                        };
+                        let code = code + 1;
+                        if code >= table.len() {
+                            table.resize(code + 1, u32::MAX);
                         }
+                        if table[code] == u32::MAX {
+                            table[code] = next;
+                            next += 1;
+                        }
+                        table[code]
                     })
                     .collect()
             }
@@ -646,7 +656,7 @@ impl<'a> Leaf<'a> {
                 let mut numbers: Fast<(i64, u8)> =
                     Fast::with_capacity_and_hasher(rows, Default::default());
                 (0..rows)
-                    .map(|row| match null(&column, row) {
+                    .map(|row| match !column.valid(row) {
                         true => slot(0, &mut next),
                         false => intern(&mut numbers, &mut next, (mant[row], scale[row])),
                     })
@@ -656,7 +666,7 @@ impl<'a> Leaf<'a> {
                 let mut numbers: Fast<i64> =
                     Fast::with_capacity_and_hasher(rows, Default::default());
                 (0..rows)
-                    .map(|row| match null(&column, row) {
+                    .map(|row| match !column.valid(row) {
                         true => slot(0, &mut next),
                         false => intern(&mut numbers, &mut next, values[row]),
                     })

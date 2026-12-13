@@ -261,6 +261,18 @@ struct Keyer {
 }
 
 impl Keyer {
+    fn new(facts: u64, columns: Vec<(Vec<u32>, u64)>, weight: u64) -> Keyer {
+        let bodies = match weight <= 1 << 12 {
+            true => Bodied::Dense((0..weight).map(|_| Body::Unknown).collect()),
+            false => Bodied::Sparse(Default::default()),
+        };
+        Keyer {
+            facts,
+            columns,
+            bodies: std::cell::RefCell::new(bodies),
+        }
+    }
+
     fn key(&self, fact: u64, position: usize) -> u64 {
         self.columns.iter().fold(fact, |key, (codes, weight)| {
             key + u64::from(codes[position]) * weight
@@ -639,7 +651,118 @@ impl<'a> Traces<'a> {
                 Some(Fact::Hit(rule)) => Some(u64::from(*rule) + 1),
                 _ => None,
             },
+            Facts::Results(_) => match &self.events[at].encoding {
+                Encoding::Results(complete) => complete
+                    .as_ref()
+                    .is_none_or(|complete| complete.get(position) == Some(&true))
+                    .then_some(0),
+                Encoding::Touched(_) => Some(0),
+                _ => None,
+            },
             _ => None,
+        }
+    }
+
+    fn result_columns(cols: &Cols<'a>, positions: usize) -> Option<Vec<(Vec<u32>, u32)>> {
+        let sample = positions.min(64);
+        let mut seen: super::value::FastMap<crate::compiled::graph::data::Cell, ()> =
+            Default::default();
+        for index in 0..cols.len() {
+            seen.clear();
+            for position in 0..sample {
+                let cell = crate::compiled::graph::data::Cell::of(&cols.get(index, position))?;
+                if cell == crate::compiled::graph::data::Cell::Container {
+                    return None;
+                }
+                seen.insert(cell, ());
+            }
+            if seen.len() * 16 > sample * 15 {
+                return None;
+            }
+        }
+        match cols {
+            Cols::Owned(leaves) => Some(leaves.iter().map(|leaf| leaf.codes(positions)).collect()),
+            Cols::Rows(..) => None,
+            Cols::Lazy(leaves, rows) => Some(
+                leaves
+                    .iter()
+                    .map(|(leaf, present)| {
+                        let (codes, card) = match rows {
+                            Some(_) => leaf.codes(leaf.len()),
+                            None => leaf.codes(positions),
+                        };
+                        let codes = (0..positions)
+                            .map(|position| {
+                                let row = rows.as_ref().map_or(position, |rows| rows[position]);
+                                match present.as_ref().is_some_and(|present| {
+                                    !crate::compiled::leaf::Bits::get(present, row)
+                                }) {
+                                    true => card,
+                                    false => codes[row],
+                                }
+                            })
+                            .collect();
+                        (codes, card + 1)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn exact(
+        &self,
+        plan: &Plan<'a>,
+        at: usize,
+        position: usize,
+        walk: &Walk,
+        key: &mut Keys,
+    ) -> bool {
+        let event = &self.events[at];
+        let Facts::Results((_, cols)) = &event.facts else {
+            return self.keyed(plan, at, position, walk, key);
+        };
+        if !Self::results_exact(cols, position) {
+            return false;
+        }
+        match &event.encoding {
+            Encoding::Results(_) => true,
+            _ => match self.edited(plan, at) {
+                Some((input, after, edits)) if !walk.merged(event.slot) => {
+                    key.words.clear();
+                    after.edit_key(input, edits, position, key)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn results_exact(cols: &Cols<'a>, position: usize) -> bool {
+        let exact = |leaf: &crate::compiled::leaf::Leaf<'_>, row: usize, index: usize| {
+            if leaf.listed(row).is_some() {
+                return false;
+            }
+            match cols.get(index, position) {
+                Variable::Dynamic(_) => false,
+                value @ (Variable::Array(_) | Variable::Object(_)) => {
+                    leaf.literal(row).is_some_and(|(_, _, container)| container)
+                        && !RowWriter::referable(&value)
+                }
+                _ => true,
+            }
+        };
+        match cols {
+            Cols::Owned(leaves) => leaves
+                .iter()
+                .enumerate()
+                .all(|(index, leaf)| exact(leaf, position, index)),
+            Cols::Lazy(leaves, rows) => {
+                let row = rows.as_ref().map_or(position, |rows| rows[position]);
+                leaves
+                    .iter()
+                    .enumerate()
+                    .all(|(index, (leaf, _))| exact(leaf, row, index))
+            }
+            Cols::Rows(..) => false,
         }
     }
 
@@ -647,43 +770,74 @@ impl<'a> Traces<'a> {
         plan.caches[at]
             .keyer
             .get_or_init(|| {
-                let event = &self.events[at];
-                let (input, after, edits) = self.edited(plan, at)?;
-                let facts = match &event.facts {
-                    Facts::None => 1,
-                    Facts::First(rules) => rules
-                        .iter()
-                        .flatten()
-                        .max()
-                        .map_or(1, |rule| u64::from(*rule) + 2),
-                    Facts::Rows(facts) => facts
-                        .iter()
-                        .filter_map(|fact| match fact {
-                            Fact::Hit(rule) => Some(u64::from(*rule) + 2),
-                            _ => None,
-                        })
-                        .max()
-                        .unwrap_or(1),
-                    _ => return None,
-                };
-                let mut weight = facts;
-                let mut columns = Vec::new();
-                let keyed = after.key_columns(input, edits)?;
-                for (codes, card) in keyed {
-                    columns.push((codes, weight));
-                    weight = weight.checked_mul(u64::from(card))?;
+                let keyer = self.built(plan, at)?;
+                let positions = self.events[at].rows.len();
+                let mut seen: super::value::FastMap<u64, ()> =
+                    super::value::FastMap::with_capacity_and_hasher(positions, Default::default());
+                let mut count = 0usize;
+                for position in 0..positions {
+                    if let Some(fact) = self.fact(at, position).filter(|fact| *fact < keyer.facts) {
+                        count += 1;
+                        seen.insert(keyer.key(fact, position), ());
+                    }
                 }
-                let bodies = match weight <= 1 << 16 {
-                    true => Bodied::Dense((0..weight).map(|_| Body::Unknown).collect()),
-                    false => Bodied::Sparse(Default::default()),
-                };
-                Some(Keyer {
-                    facts,
-                    columns,
-                    bodies: std::cell::RefCell::new(bodies),
-                })
+                match seen.len() * 4 > count * 3 {
+                    true => {
+                        plan.caches[at].bodies.borrow_mut().off = true;
+                        None
+                    }
+                    false => Some(keyer),
+                }
             })
             .as_ref()
+    }
+
+    fn built(&self, plan: &Plan<'a>, at: usize) -> Option<Keyer> {
+        let event = &self.events[at];
+        let mut columns = Vec::new();
+        let mut weight = 1u64;
+        if let Facts::Results((keys, cols)) = &event.facts {
+            keys.sorted.as_ref()?;
+            let edited = match &event.encoding {
+                Encoding::Results(_) => None,
+                Encoding::Touched(_) => Some(self.edited(plan, at)?),
+                _ => return None,
+            };
+            let mut keyed = Self::result_columns(cols, event.rows.len())?;
+            if let Some((input, after, edits)) = edited {
+                keyed.extend(after.key_columns(input, edits)?);
+            }
+            for (codes, card) in keyed {
+                columns.push((codes, weight));
+                weight = weight.checked_mul(u64::from(card))?;
+            }
+            return Some(Keyer::new(1, columns, weight));
+        }
+        let (input, after, edits) = self.edited(plan, at)?;
+        let facts = match &event.facts {
+            Facts::None => 1,
+            Facts::First(rules) => rules
+                .iter()
+                .flatten()
+                .max()
+                .map_or(1, |rule| u64::from(*rule) + 2),
+            Facts::Rows(facts) => facts
+                .iter()
+                .filter_map(|fact| match fact {
+                    Fact::Hit(rule) => Some(u64::from(*rule) + 2),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(1),
+            _ => return None,
+        };
+        weight = facts;
+        let keyed = after.key_columns(input, edits)?;
+        for (codes, card) in keyed {
+            columns.push((codes, weight));
+            weight = weight.checked_mul(u64::from(card))?;
+        }
+        Some(Keyer::new(facts, columns, weight))
     }
 
     fn follows(listing: &crate::compiled::leaf::Listing<'_>, a: usize, b: usize) -> bool {
@@ -1546,7 +1700,7 @@ impl<'a> Traces<'a> {
                         continue;
                     }
                     Body::Rowwise => {}
-                    Body::Unknown => match self.keyed(plan, at, position, &walk, &mut key) {
+                    Body::Unknown => match self.exact(plan, at, position, &walk, &mut key) {
                         true => pending = Some((keyer, code)),
                         false => *body = Body::Rowwise,
                     },

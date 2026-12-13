@@ -1774,7 +1774,10 @@ impl Keys {
         Some(())
     }
 
-    fn scalar(&mut self, leaf: &Leaf, row: usize) -> Option<bool> {
+    fn scalar(&mut self, leaf: &Leaf, row: usize, blind: bool) -> Option<bool> {
+        if blind && leaf.literal(row).is_some_and(|(_, _, container)| container) {
+            return None;
+        }
         if leaf.words(row, &mut self.words) {
             return Some(true);
         }
@@ -1787,24 +1790,30 @@ impl Keys {
         Some(valued)
     }
 
-    fn known(&mut self, leaf: &Leaf, row: usize) -> Option<()> {
+    fn known(&mut self, leaf: &Leaf, row: usize) -> Option<bool> {
         if leaf.words(row, &mut self.words) {
-            return Some(());
+            return Some(false);
         }
         if let Some((records, at)) = leaf.listed(row) {
             return match records.range(at) {
-                Some(_) => self.cell(Cell::Container),
+                Some(_) => self.cell(Cell::Container).map(|_| true),
                 None => None,
             };
         }
         match leaf.get(row) {
             Variable::Null => None,
-            value => self.cell(Cell::of(&value)?),
+            value => self.blind(Cell::of(&value)?),
         }
     }
 
-    fn earlier(&mut self, value: Option<&Variable>) -> Option<()> {
-        self.cell(Cell::earlier(value)?)
+    fn earlier(&mut self, value: Option<&Variable>) -> Option<bool> {
+        self.blind(Cell::earlier(value)?)
+    }
+
+    fn blind(&mut self, cell: Cell) -> Option<bool> {
+        let container = cell == Cell::Container;
+        self.cell(cell)?;
+        Some(container)
     }
 }
 
@@ -2032,11 +2041,11 @@ impl<'a> Data<'a> {
             match &group.kind {
                 EditKind::Dynamic => return None,
                 EditKind::Flat { column, before, .. } => {
-                    match before {
+                    let blind = match before {
                         Some(leaf) => key.known(&earlier[*leaf].1, row)?,
                         None => key.earlier(based().as_ref())?,
                     };
-                    key.scalar(column, row)?;
+                    key.scalar(column, row, blind)?;
                 }
                 EditKind::Tree { branch, root } => {
                     let Some(Nest::Branch(_, nested)) =
@@ -2067,7 +2076,7 @@ impl<'a> Data<'a> {
                             for &index in &group.layer {
                                 match layer.has(index, row) {
                                     true => {
-                                        key.scalar(&layer.columns[index], row)?;
+                                        key.scalar(&layer.columns[index], row, false)?;
                                     }
                                     false => key.mark(5),
                                 }
@@ -2303,8 +2312,12 @@ impl<'a> Data<'a> {
             };
             match (nest, &inner) {
                 (Nest::Leaf(..), Before::Virtual(_)) => return None,
-                (Nest::Leaf(_, index), _) => {
-                    if !key.scalar(&layer.columns[*index], row)? {
+                (Nest::Leaf(_, index), inner) => {
+                    let blind = matches!(
+                        inner,
+                        Before::Real(Variable::Array(_) | Variable::Object(_))
+                    );
+                    if !key.scalar(&layer.columns[*index], row, blind)? {
                         return None;
                     }
                 }
@@ -2319,7 +2332,7 @@ impl<'a> Data<'a> {
                     key.mark(9);
                     for &index in &child.own {
                         match layer.has(index, row) {
-                            true if key.scalar(&layer.columns[index], row)? => {}
+                            true if key.scalar(&layer.columns[index], row, false)? => {}
                             true => return None,
                             false => key.mark(5),
                         }

@@ -70,7 +70,7 @@ impl<'t> RowWriter<'t> {
         }
     }
 
-    fn referable(value: &Variable) -> bool {
+    pub(crate) fn referable(value: &Variable) -> bool {
         match value {
             Variable::Array(a) => {
                 let a = a.borrow();

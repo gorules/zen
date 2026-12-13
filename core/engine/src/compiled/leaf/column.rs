@@ -445,7 +445,7 @@ impl<'a> Leaf<'a> {
         }
     }
 
-    fn scalar(&self) -> bool {
+    pub fn scalar(&self) -> bool {
         if let Leaf::Dated(dated) = self {
             return dated.dense().scalar();
         }

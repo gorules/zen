@@ -84,7 +84,7 @@ impl<'t> RowWriter<'t> {
         }
     }
 
-    fn put(&self, value: &Variable, out: &mut String) -> bool {
+    pub(crate) fn put(&self, value: &Variable, out: &mut String) -> bool {
         if self.partial && Self::referable(value) {
             self.missed.set(true);
             return true;

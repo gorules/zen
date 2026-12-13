@@ -644,6 +644,7 @@ impl<'a> Store<'a> {
         shape: &Shaped<'a>,
         rows: &[usize],
         total: usize,
+        absent: impl Fn(usize) -> bool,
     ) -> Option<Columned<'a>> {
         let words = total.div_ceil(64);
         let wanted = match rows.len() == total {
@@ -660,17 +661,25 @@ impl<'a> Store<'a> {
                 return None;
             }
         }
-        let obj = shape.obj.as_ref()?;
-        if (0..words).any(|at| wanted[at] & !word(obj, at) != 0) {
+        let active: Vec<u64> = match &shape.obj {
+            Some(obj) => (0..words).map(|at| wanted[at] & word(obj, at)).collect(),
+            None => vec![0; words],
+        };
+        if active != wanted
+            && !rows
+                .iter()
+                .enumerate()
+                .all(|(position, &row)| Bits::get(&active, row) || absent(position))
+        {
             return None;
         }
         let mut out = Columned {
             paths: Vec::new(),
             leaves: Vec::new(),
             present: Vec::new(),
-            wanted: wanted.clone(),
+            wanted,
         };
-        Self::flatten(shape, "", &wanted, true, &mut out)?;
+        Self::flatten(shape, "", &active, true, &mut out)?;
         Some(out)
     }
 

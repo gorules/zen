@@ -297,6 +297,7 @@ struct Place {
     ran: Option<(u32, u32)>,
     value: Option<Variable>,
     input: Option<Variable>,
+    pending: Option<SmallVec<[Slot; 4]>>,
     fields: SmallVec<[(Arc<str>, Option<Variable>); 2]>,
 }
 
@@ -323,6 +324,26 @@ impl Walk {
         }
     }
 
+    fn set_pending(&mut self, slot: Slot, parents: SmallVec<[Slot; 4]>) {
+        if let Some(place) = self.places.get_mut(slot as usize) {
+            place.pending = Some(parents);
+        }
+    }
+
+    fn merged(&self, slot: Slot) -> bool {
+        self.places
+            .get(slot as usize)
+            .is_some_and(|place| place.input.is_some() || place.pending.is_some())
+    }
+
+    fn pending(&self, slot: Slot) -> Option<&[Slot]> {
+        let place = self.places.get(slot as usize)?;
+        match place.input {
+            Some(_) => None,
+            None => place.pending.as_deref(),
+        }
+    }
+
     fn parent(&self, event: &BatchEvent<'_>) -> Option<Slot> {
         event
             .parents
@@ -340,6 +361,8 @@ impl Walk {
             .collect()
     }
 }
+
+type Join<'d, 'a> = (SmallVec<[(&'d Layer<'a>, usize); 4]>, Variable);
 
 const ABSENT: u32 = u32::MAX;
 
@@ -485,7 +508,7 @@ impl<'a> Traces<'a> {
                 .template
                 .node(event.slot)
                 .is_some_and(|node| node.structural)
-            || event.input && event.parents.len() > 1
+            || event.input && event.parents.len() > 1 && !self.joinable(event)
             || match &event.encoding {
                 Encoding::Checked(_) => true,
                 Encoding::Request => !self.derived,
@@ -799,7 +822,7 @@ impl<'a> Traces<'a> {
         let Some((input, after, edits)) = self.edited(plan, at) else {
             return false;
         };
-        if walk.input(event.slot).is_some() {
+        if walk.merged(event.slot) {
             return false;
         }
         key.words.clear();
@@ -831,15 +854,19 @@ impl<'a> Traces<'a> {
         }
         let (at, position) = walk.ran(slot)?;
         let event = &self.events[at];
-        let parent = || walk.parent(event);
         let value = match &event.output {
-            Some(Value::Data(data)) => self
-                .layered(walk, slot, event, data, position, parent())
-                .unwrap_or_else(|| data.materialize_row(position)),
+            Some(Value::Data(data)) => {
+                let parent = walk.parent(event);
+                self.layered(walk, slot, event, data, position, parent)
+                    .unwrap_or_else(|| data.materialize_row(position))
+            }
             Some(Value::Null) => Variable::Null,
-            None => match walk.input(slot).cloned() {
+            None => match self.input_of(walk, slot) {
                 Some(merged) => merged,
-                None => self.value(walk, parent()?)?,
+                None => {
+                    let parent = walk.parent(event)?;
+                    self.value(walk, parent)?
+                }
             },
         };
         walk.places[slot as usize].value = Some(value.clone());
@@ -859,7 +886,7 @@ impl<'a> Traces<'a> {
             Encoding::Touched(input) => data.extends(input.as_deref()?),
             _ => {
                 let (at, at_position) = walk.ran(parent?)?;
-                if at_position != position || walk.input(slot).is_some() {
+                if at_position != position || walk.merged(slot) {
                     return None;
                 }
                 match &self.events[at].output {
@@ -883,7 +910,7 @@ impl<'a> Traces<'a> {
             return Some(value);
         }
         let layer = self.own_layer(walk, slot, event, data, position, parent)?;
-        let before = match walk.input(slot).cloned() {
+        let before = match self.input_of(walk, slot) {
             Some(merged) => merged,
             None => self.value(walk, parent?)?,
         };
@@ -933,8 +960,8 @@ impl<'a> Traces<'a> {
         parent: Option<Slot>,
         key: &Arc<str>,
     ) -> Option<Option<Variable>> {
-        match walk.input(slot) {
-            Some(merged) => field_of(merged, key),
+        match self.input_of(walk, slot) {
+            Some(merged) => field_of(&merged, key),
             None => self.field(walk, parent?, key),
         }
     }
@@ -957,18 +984,21 @@ impl<'a> Traces<'a> {
     }
 
     fn input_object(&self, walk: &Walk, slot: Slot, parent: Option<Slot>) -> Option<bool> {
+        if walk.pending(slot).is_some() {
+            return Some(true);
+        }
         match walk.input(slot) {
             Some(value) => Some(matches!(value, Variable::Object(_))),
             None => self.row_object(walk, parent?),
         }
     }
 
-    fn exists(&self, walk: &Walk, slot: Slot, key: &Arc<str>) -> Option<bool> {
+    fn exists(&self, walk: &Walk, slot: Slot, key: &str) -> Option<bool> {
         let place = walk.places.get(slot as usize)?;
         if let Some(value) = &place.value {
             return holds(value, key);
         }
-        if let Some((_, found)) = place.fields.iter().find(|(name, _)| name == key) {
+        if let Some((_, found)) = place.fields.iter().find(|(name, _)| &**name == key) {
             return Some(found.is_some());
         }
         let (at, position) = walk.ran(slot)?;
@@ -996,12 +1026,134 @@ impl<'a> Traces<'a> {
         walk: &Walk,
         slot: Slot,
         parent: Option<Slot>,
-        key: &Arc<str>,
+        key: &str,
     ) -> Option<bool> {
+        if let Some(parents) = walk.pending(slot) {
+            let mut absent = true;
+            for parent in parents {
+                match self.exists(walk, *parent, key) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => absent = false,
+                }
+            }
+            return absent.then_some(false);
+        }
         match walk.input(slot) {
             Some(merged) => holds(merged, key),
             None => self.exists(walk, parent?, key),
         }
+    }
+
+    fn joinable(&self, event: &BatchEvent<'a>) -> bool {
+        let mut common: Option<Slot> = None;
+        event.parents.iter().all(|parent| {
+            self.events
+                .iter()
+                .filter(|other| other.slot == *parent)
+                .all(|other| match (&other.encoding, other.parents.as_slice()) {
+                    (Encoding::Touched(Some(_)), [single]) => {
+                        *common.get_or_insert(*single) == *single
+                    }
+                    _ => false,
+                })
+        })
+    }
+
+    fn joins<'d>(&'d self, walk: &mut Walk, parents: &[Slot]) -> Option<Option<Join<'d, 'a>>> {
+        let mut common: Option<Slot> = None;
+        let mut layers: SmallVec<[(&'d Layer<'a>, usize); 4]> = SmallVec::new();
+        for &slot in parents {
+            let (at, position) = walk.ran(slot)?;
+            let event = &self.events[at];
+            let Some(Value::Data(data)) = &event.output else {
+                return None;
+            };
+            if data.stored(position).is_some() || walk.merged(slot) {
+                return None;
+            }
+            let parent = walk.parent(event)?;
+            if *common.get_or_insert(parent) != parent {
+                return None;
+            }
+            let layer = self.own_layer(walk, slot, event, data, position, Some(parent))?;
+            if !layer.null_free(position) {
+                return None;
+            }
+            layers.push((layer, position));
+        }
+        for (index, (layer, _)) in layers.iter().enumerate() {
+            if layers[index + 1..]
+                .iter()
+                .any(|(other, _)| layer.overlaps(other))
+            {
+                return None;
+            }
+        }
+        let base = self.value(walk, common?)?;
+        let Variable::Object(map) = &base else {
+            return None;
+        };
+        {
+            let map = map.borrow();
+            if layers
+                .iter()
+                .any(|(layer, _)| layer.tops().any(|top| map.contains_key(top)))
+            {
+                return None;
+            }
+            if map.values().any(|value| matches!(value, Variable::Null)) {
+                return Some(None);
+            }
+        }
+        Some(Some((layers, base)))
+    }
+
+    fn joined(&self, walk: &mut Walk, parents: &[Slot]) -> Option<Variable> {
+        let (layers, mut merged) = self.joins(walk, parents)??;
+        for (layer, position) in &layers {
+            merged = Data::apply(layer, *position, &merged)?;
+        }
+        Some(merged)
+    }
+
+    fn input_of(&self, walk: &mut Walk, slot: Slot) -> Option<Variable> {
+        if let Some(input) = walk.input(slot) {
+            return Some(input.clone());
+        }
+        let parents: SmallVec<[Slot; 4]> = walk.pending(slot)?.iter().copied().collect();
+        let merged = self.joined(walk, &parents)?;
+        walk.set_input(slot, merged.clone());
+        Some(merged)
+    }
+
+    fn adds_key(&self, walk: &Walk, open: &[Slot], target: &Variable) -> bool {
+        let Variable::Object(target) = target else {
+            return false;
+        };
+        let target = target.borrow();
+        open.iter()
+            .all(|slot| self.row_object(walk, *slot) == Some(true))
+            && open.iter().any(|&slot| {
+                let Some((at, position)) = walk.ran(slot) else {
+                    return false;
+                };
+                let event = &self.events[at];
+                let Some(Value::Data(data)) = &event.output else {
+                    return false;
+                };
+                if data.stored(position).is_some() {
+                    return false;
+                }
+                let Some(layer) =
+                    self.own_layer(walk, slot, event, data, position, walk.parent(event))
+                else {
+                    return false;
+                };
+                layer.tops().any(|top| {
+                    !target.contains_key(top) && self.exists(walk, slot, top) == Some(true)
+                })
+            })
     }
 
     fn merged(&self, walk: &mut Walk, parents: &[Slot]) -> Option<Variable> {
@@ -1026,8 +1178,8 @@ impl<'a> Traces<'a> {
         if !event.input {
             return Variable::Null;
         }
-        if let Some(merged) = walk.input(event.slot) {
-            return merged.clone();
+        if let Some(merged) = self.input_of(walk, event.slot) {
+            return merged;
         }
         let values: SmallVec<[Variable; 4]> = parents
             .iter()
@@ -1113,8 +1265,15 @@ impl<'a> Traces<'a> {
             let parents = walk.parents(event);
             let mut shown: SmallVec<[Slot; 4]> = SmallVec::new();
             let mut explicit = false;
-            let merged = match (writer.first(), parents.len(), event.input) {
-                (false, 2.., true) => self.merged(&mut walk, &parents),
+            let joined = match (writer.first(), parents.len(), event.input) {
+                (false, 2.., true) => self.joins(&mut walk, &parents).map(|exact| exact.is_some()),
+                _ => None,
+            };
+            let commutes = joined.is_some();
+            let merged = match (joined, writer.first(), parents.len(), event.input) {
+                (Some(true), ..) => Some(None),
+                (Some(false), ..) => None,
+                (None, false, 2.., true) => self.merged(&mut walk, &parents).map(Some),
                 _ => None,
             };
             match (writer.first(), parents.as_slice(), event.input) {
@@ -1129,15 +1288,21 @@ impl<'a> Traces<'a> {
                         && open != parents
                         && parents.iter().all(|parent| open.contains(parent));
                     if reordered
-                        && merged.as_ref().is_some_and(|merged| {
-                            self.merged(&mut walk, &open)
-                                .is_some_and(|other| super::native::veq(&other, merged))
-                        })
+                        && (commutes
+                            || merged
+                                .as_ref()
+                                .and_then(Option::as_ref)
+                                .is_some_and(|merged| {
+                                    self.merged(&mut walk, &open)
+                                        .is_some_and(|other| super::native::veq(&other, merged))
+                                }))
                     {
                         shown = open;
                     }
-                    if let Some(merged) = merged {
-                        walk.set_input(event.slot, merged);
+                    match merged {
+                        Some(Some(merged)) => walk.set_input(event.slot, merged),
+                        Some(None) => walk.set_pending(event.slot, parents.clone()),
+                        None => {}
                     }
                 }
                 _ => explicit = true,
@@ -1171,11 +1336,14 @@ impl<'a> Traces<'a> {
                 ) {
                     (true, _) | (false, []) => None,
                     (false, [p]) => self.value(&mut walk, *p),
-                    (false, _) => walk.input(event.slot).cloned(),
+                    (false, _) => self.input_of(&mut walk, event.slot),
                 };
                 match input {
                     None => {
                         writer.node(head, shown, out);
+                    }
+                    Some(input) if self.adds_key(&walk, &open, &input) => {
+                        writer.merged_input(head, &input, shown, out);
                     }
                     Some(input) => {
                         let parts: SmallVec<[Variable; 8]> = open
@@ -1202,7 +1370,7 @@ impl<'a> Traces<'a> {
                 );
             let parent = parents.first().copied();
             let start = out.len();
-            let merged = walk.input(event.slot).is_some();
+            let merged = walk.merged(event.slot);
             let columnar = match (generic, parent, merged, self.keyer(plan, at)) {
                 (false, Some(_), false, Some(keyer)) => self
                     .fact(at, position)
@@ -1483,7 +1651,7 @@ impl<'a> Traces<'a> {
                 let before = match pass {
                     false => None,
                     true => {
-                        let before = match walk.input(slot).cloned() {
+                        let before = match self.input_of(walk, slot) {
                             Some(merged) => Some(merged),
                             None => parent.and_then(|p| self.value(walk, p)),
                         };
@@ -1551,7 +1719,7 @@ impl<'a> Traces<'a> {
                         };
                         let mut unsettled: SmallVec<[Arc<str>; 4]> = SmallVec::new();
                         let edited = match self.edited(plan, at) {
-                            Some((input, after, edits)) if walk.input(slot).is_none() => {
+                            Some((input, after, edits)) if !walk.merged(slot) => {
                                 let texts: std::cell::RefCell<Vec<(String, String)>> =
                                     Default::default();
                                 let edited = after.edit(
@@ -1600,7 +1768,7 @@ impl<'a> Traces<'a> {
                             writer.touched(key, before.as_ref(), after.as_ref());
                         }
                         if !fielded && !rest.is_empty() {
-                            let before = match walk.input(slot).cloned() {
+                            let before = match self.input_of(walk, slot) {
                                 Some(merged) => Some(merged),
                                 None => self.value(walk, parent),
                             };

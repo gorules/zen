@@ -123,6 +123,24 @@ impl<'a> Layer<'a> {
         }
     }
 
+    pub fn tops(&self) -> impl Iterator<Item = &Symbol> {
+        self.tops.iter().map(|(top, _)| top)
+    }
+
+    pub fn null_free(&self, row: usize) -> bool {
+        (0..self.columns.len()).all(|index| !self.has(index, row) || !self.columns[index].null(row))
+    }
+
+    pub fn overlaps(&self, other: &Layer<'_>) -> bool {
+        let under = |path: &str, prefix: &str| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        self.paths
+            .iter()
+            .any(|a| other.paths.iter().any(|b| under(a, b) || under(b, a)))
+    }
+
     fn has(&self, index: usize, row: usize) -> bool {
         self.present.as_ref().is_none_or(|p| p[index].get(row))
     }

@@ -707,6 +707,36 @@ impl<'a> Data<'a> {
         matches!(&self.shape, Shape::Patched { nulls: Some(nulls), .. } if Bits::get(nulls, row))
     }
 
+    fn leaf_states(&self, index: usize, count: usize) -> Vec<u32> {
+        let Shape::Patched {
+            presence, leaves, ..
+        } = &self.shape
+        else {
+            return vec![3; count];
+        };
+        let leaf = &leaves[index].1;
+        let valued = leaf.valued(leaf.len());
+        (0..count)
+            .map(|row| {
+                if self.nulled(row) {
+                    return 0;
+                }
+                let null = !Bits::get(&valued, row);
+                let present = match presence.as_ref().map(|presence| &presence[index]) {
+                    None => return 3 - u32::from(!null),
+                    Some(Presence::Valued) => !null,
+                    Some(Presence::All) => true,
+                    Some(Presence::Mask(mask)) => mask.get(row),
+                };
+                match (present, null) {
+                    (false, _) => 0,
+                    (true, true) => 1,
+                    (true, false) => 2,
+                }
+            })
+            .collect()
+    }
+
     fn leaf_state(&self, index: usize, row: usize) -> u32 {
         let Shape::Patched {
             presence, leaves, ..
@@ -2023,10 +2053,7 @@ impl<'a> Data<'a> {
                             .map(|&leaf| &earlier[leaf].1),
                     );
                     for &leaf in &root.under {
-                        columns.push((
-                            (0..count).map(|row| input.leaf_state(leaf, row)).collect(),
-                            3,
-                        ));
+                        columns.push((input.leaf_states(leaf, count), 3));
                     }
                 }
             }

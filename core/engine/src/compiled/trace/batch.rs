@@ -743,30 +743,50 @@ impl<'a> Traces<'a> {
                 .find(|p| walk.ran(**p).is_some())
                 .copied()
         };
-        let value = match (&event.output, &event.encoding) {
-            (Some(Value::Data(data)), Encoding::Touched(input)) => {
-                let layer = input.as_ref().and_then(|input| data.extends(input));
-                let before = match (layer, walk.input(slot).cloned(), parent()) {
-                    (None, _, _) => None,
-                    (Some(_), Some(merged), _) => Some(merged),
-                    (Some(_), None, Some(p)) => self.value(walk, p),
-                    (Some(_), None, None) => None,
-                };
-                match (layer, before) {
-                    (Some(layer), Some(before)) => Data::apply(layer, position, &before),
-                    _ => None,
-                }
-                .unwrap_or_else(|| data.materialize_row(position))
-            }
-            (Some(Value::Data(data)), _) => data.materialize_row(position),
-            (Some(Value::Null), _) => Variable::Null,
-            (None, _) => match walk.input(slot).cloned() {
+        let value = match &event.output {
+            Some(Value::Data(data)) => self
+                .layered(walk, slot, event, data, position, parent())
+                .unwrap_or_else(|| data.materialize_row(position)),
+            Some(Value::Null) => Variable::Null,
+            None => match walk.input(slot).cloned() {
                 Some(merged) => merged,
                 None => self.value(walk, parent()?)?,
             },
         };
         walk.places[slot as usize].value = Some(value.clone());
         Some(value)
+    }
+
+    fn layered(
+        &self,
+        walk: &mut Walk,
+        slot: Slot,
+        event: &BatchEvent<'a>,
+        data: &Data<'a>,
+        position: usize,
+        parent: Option<Slot>,
+    ) -> Option<Variable> {
+        if let Some(value) = data.stored(position) {
+            return Some(value);
+        }
+        let layer = match &event.encoding {
+            Encoding::Touched(input) => data.extends(input.as_deref()?)?,
+            _ => {
+                let (at, at_position) = walk.ran(parent?)?;
+                if at_position != position || walk.input(slot).is_some() {
+                    return None;
+                }
+                match &self.events[at].output {
+                    Some(Value::Data(input)) => data.extends(input)?,
+                    _ => return None,
+                }
+            }
+        };
+        let before = match walk.input(slot).cloned() {
+            Some(merged) => merged,
+            None => self.value(walk, parent?)?,
+        };
+        Data::apply(layer, position, &before)
     }
 
     fn merged(&self, walk: &mut Walk, parents: &[Slot]) -> Option<Variable> {
@@ -1309,6 +1329,7 @@ impl<'a> Traces<'a> {
                         else {
                             return Err("touched");
                         };
+                        let mut unsettled: SmallVec<[Arc<str>; 4]> = SmallVec::new();
                         let edited = match self.edited(plan, at) {
                             Some((input, after, edits)) if walk.input(slot).is_none() => {
                                 let texts: std::cell::RefCell<Vec<(String, String)>> =
@@ -1329,6 +1350,7 @@ impl<'a> Traces<'a> {
                                         }
                                         None => false,
                                     },
+                                    &mut |top| unsettled.push(top.clone()),
                                 );
                                 for (pointer, text) in texts.into_inner() {
                                     writer.set_text(&pointer, text);
@@ -1337,7 +1359,11 @@ impl<'a> Traces<'a> {
                             }
                             _ => false,
                         };
-                        if !edited {
+                        let rest: &[Arc<str>] = match edited {
+                            true => &unsettled,
+                            false => keys,
+                        };
+                        if !rest.is_empty() {
                             let before = match walk.input(slot).cloned() {
                                 Some(merged) => Some(merged),
                                 None => self.value(walk, parent),
@@ -1351,7 +1377,7 @@ impl<'a> Traces<'a> {
                                 return Err("touched shape");
                             };
                             let (a, b) = (a.borrow(), b.borrow());
-                            for key in keys.iter() {
+                            for key in rest {
                                 writer.touched(key, a.get_str(key), b.get_str(key));
                             }
                         }

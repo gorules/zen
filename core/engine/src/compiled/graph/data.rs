@@ -513,6 +513,10 @@ impl<'a> Data<'a> {
         matches!(&self.shape, Shape::Patched { nulls: Some(nulls), .. } if Bits::get(nulls, row))
     }
 
+    pub fn stored(&self, row: usize) -> Option<Variable> {
+        self.whole().map(|whole| whole[row].clone())
+    }
+
     pub fn materialize_row(&self, row: usize) -> Variable {
         if let Some(whole) = self.whole() {
             return whole[row].clone();
@@ -1366,8 +1370,6 @@ enum EditKind<'a> {
 struct EditGroup<'a> {
     top: Arc<str>,
     pointer: String,
-    before: Vec<Vec<usize>>,
-    after: Vec<Vec<usize>>,
     layer: Vec<usize>,
     kind: EditKind<'a>,
 }
@@ -1476,13 +1478,6 @@ enum Earlier {
 }
 
 impl<'a> Data<'a> {
-    fn unders(&self, top: &str) -> Vec<Vec<usize>> {
-        match &self.shape {
-            Shape::Plain(_) => Vec::new(),
-            Shape::Patched { layers, .. } => layers.iter().map(|layer| layer.under(top)).collect(),
-        }
-    }
-
     fn based(&self, row: usize) -> Option<&Variable> {
         match &self.shape {
             Shape::Plain(values) => values.get(row),
@@ -1573,8 +1568,6 @@ impl<'a> Data<'a> {
                 EditGroup {
                     top: top.clone(),
                     pointer,
-                    before: input.unders(top),
-                    after: self.unders(top),
                     layer: own,
                     kind,
                 }
@@ -1769,6 +1762,7 @@ impl<'a> Data<'a> {
         row: usize,
         emit: &mut dyn FnMut(&str, Option<&Variable>, Option<&Variable>),
         list: &mut dyn FnMut(&str, &Leaf<'a>, usize) -> bool,
+        unsettled: &mut dyn FnMut(&Arc<str>),
     ) -> bool {
         let Some(layer) = self.extends(input) else {
             return false;
@@ -1918,9 +1912,7 @@ impl<'a> Data<'a> {
                 }
             };
             if !settled {
-                let before = input.materialize_key(row, &group.top, &group.before);
-                let after = self.materialize_key(row, &group.top, &group.after);
-                emit(&group.pointer, before.as_ref(), after.as_ref());
+                unsettled(&group.top);
             }
         }
         true

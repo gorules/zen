@@ -1768,6 +1768,23 @@ fn an_unchanged_object_keeps_the_existing_form_of_an_equal_number() {
 }
 
 #[test]
+fn a_failing_output_overwritten_by_a_later_output_still_drops_its_rule() {
+    let graph = graph(
+        json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
+            "hitPolicy": "first",
+            "inputs": [{"id": "i0", "field": "k"}],
+            "outputs": [{"id": "o0", "field": "r.a"}, {"id": "o1", "field": "r"}],
+            "rules": [
+                {"_id": "r0", "i0": "> 0", "o0": "x + 1", "o1": "'later'"},
+                {"_id": "r1", "i0": "", "o0": "0", "o1": "'fallback'"}
+            ]
+        }}),
+    );
+    same_on_every_path(&graph, &json!({"k": 1, "x": "s"}), json!({"r": "fallback"}));
+    same_on_every_path(&graph, &json!({"k": 1, "x": 1}), json!({"r": "later"}));
+}
+
+#[test]
 fn a_loop_keeps_the_existing_form_of_an_equal_number() {
     let graph = json!({
         "nodes": [

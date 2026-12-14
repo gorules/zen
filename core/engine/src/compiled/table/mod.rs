@@ -389,12 +389,16 @@ impl Table {
                     ir.cell(rule, output.id).map(|cell| (column, output, cell))
                 })
                 .collect();
+            let mut checks: Vec<(&Term, u64)> = Vec::new();
             for (at, &(column, output, cell)) in written.iter().enumerate() {
                 let shadowed = !output.collect
                     && written[at + 1..].iter().any(|(_, later, _)| {
                         !later.collect && zen_types::path::DotPath::within(output.path, later.path)
                     });
                 if shadowed {
+                    if memo.cell(cell).1.is_none() {
+                        checks.push((cell, ir.label(index, output.id)));
+                    }
                     continue;
                 }
                 let key = format!("o{}", full.len());
@@ -404,6 +408,9 @@ impl Table {
                     collect.push((format!("o{}", collect.len()), cell, label));
                 }
                 paths.push((Arc::from(output.path), output.collect, column));
+            }
+            for (cell, label) in checks {
+                full.push((format!("o{}", full.len()), cell, label));
             }
             let literals = full
                 .iter()

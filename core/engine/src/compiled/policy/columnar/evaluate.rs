@@ -398,21 +398,18 @@ impl PolicyPlan {
         for row in suspects {
             let req = request(row);
             let missing = unresolved.as_ref().is_some_and(|missing| missing[row]);
-            let unlaid = !missing
-                && !dated.get_or_insert_with(|| sheet.dated())[row]
-                && artifact
-                    .input_schema
-                    .convert_dates(&req.input, context.timezone())
-                    .is_some();
-            let why = match unlaid {
-                true => Some("date input not laid out in columns"),
-                false => match artifact.stored(&req, context.timezone(), false, validated) {
-                    Err(error) => {
-                        errors.set(row, error);
-                        None
-                    }
-                    Ok(_) => missing.then_some("unresolved reference"),
-                },
+            let why = match artifact.stored(&req, context.timezone(), false, validated) {
+                Err(error) => {
+                    errors.set(row, error);
+                    None
+                }
+                Ok(_) if missing => Some("unresolved reference"),
+                Ok(_) => (!dated.get_or_insert_with(|| sheet.dated())[row]
+                    && artifact
+                        .input_schema
+                        .convert_dates(&req.input, context.timezone())
+                        .is_some())
+                .then_some("date input not laid out in columns"),
             };
             if let Some(why) = why {
                 errors.set(row, EvaluationError::Unsupported(Arc::from(why)));

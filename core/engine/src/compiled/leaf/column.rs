@@ -1155,12 +1155,7 @@ impl<'a> Leaf<'a> {
             }
             _ => {
                 let column = self.column();
-                match column.values {
-                    Values::Any(values) => {
-                        column.valid(row) && matches!(values.get(row), Some(Variable::Bool(true)))
-                    }
-                    _ => column.valid(row) && column.boolean(row) == Some(true),
-                }
+                column.valid(row) && column.boolean(row) == Some(true)
             }
         }
     }

@@ -689,6 +689,29 @@ impl Op {
 }
 
 impl Program {
+    pub fn loose(&self) -> Vec<bool> {
+        let mut loose = vec![false; self.kinds.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for step in &self.steps {
+                let (dst, from) = match &step.op {
+                    Op::Coalesce { dst, a, .. } => (
+                        *dst,
+                        self.kinds[*a as usize] == Kind::Dyn || loose[*a as usize],
+                    ),
+                    Op::Merge { dst, a, b, .. } => (*dst, loose[*a as usize] || loose[*b as usize]),
+                    _ => continue,
+                };
+                if from && self.kinds[dst as usize] != Kind::Dyn && !loose[dst as usize] {
+                    loose[dst as usize] = true;
+                    changed = true;
+                }
+            }
+        }
+        loose
+    }
+
     pub(crate) fn whole(&self, reg: Reg) -> bool {
         self.out == reg
             || self.outputs.contains(&reg)

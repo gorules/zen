@@ -777,6 +777,7 @@ impl<'g> Builder<'g> {
         };
         let lane_program = reduced.as_ref().map_or(program, |r| &r.program);
         let lp = lane_program.program();
+        let loose = lp.loose();
         let lane_regs: Vec<_> = match lp.outputs.is_empty() {
             true => vec![lp.out],
             false => lp.outputs.clone(),
@@ -805,6 +806,7 @@ impl<'g> Builder<'g> {
             };
             let shape = match (lp.kinds[reg as usize], source.trim() == "null") {
                 (_, true) => Shape::Null,
+                _ if loose[reg as usize] => Shape::Dyn,
                 (LaneKind::Num, _) => Shape::Num,
                 (LaneKind::Bool, _) => Shape::Bool,
                 (LaneKind::Str, _) => Shape::Text,

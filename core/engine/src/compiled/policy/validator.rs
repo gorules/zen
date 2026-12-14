@@ -89,6 +89,7 @@ impl InputSchema {
             dictionaries: &self.dictionaries,
             ref_pools: &ref_pools,
             errors: Vec::new(),
+            places: smallvec::SmallVec::new(),
             depth: 0,
             path: smallvec::SmallVec::new(),
             dates: None,
@@ -96,13 +97,9 @@ impl InputSchema {
 
         let Some(input_obj) = input.as_object() else {
             if !matches!(input, Variable::Null) {
-                validator.errors.push(InputValidationError {
-                    path: String::new(),
-                    expected: "object".into(),
-                    got: input.type_name().into(),
-                });
+                validator.fail("object".into(), input.type_name().into());
             }
-            return validator.errors;
+            return validator.sorted();
         };
 
         for (key, val) in input_obj.borrow().iter() {
@@ -121,7 +118,7 @@ impl InputSchema {
             validator.path.pop();
         }
 
-        validator.errors
+        validator.sorted()
     }
 }
 
@@ -445,10 +442,21 @@ pub(crate) enum DatesAt {
     Property(Property, usize),
 }
 
+#[derive(Clone)]
 enum Segment {
     Key(Symbol),
     Name(Arc<str>),
     Index(usize),
+}
+
+impl Segment {
+    fn rank(&self) -> Result<usize, &str> {
+        match self {
+            Segment::Index(index) => Ok(*index),
+            Segment::Key(key) => Err(key.as_ref()),
+            Segment::Name(name) => Err(name),
+        }
+    }
 }
 
 struct InputValidator<'a> {
@@ -456,6 +464,7 @@ struct InputValidator<'a> {
     dictionaries: &'a HashMap<Arc<str>, Arc<DictionaryIr>>,
     ref_pools: &'a RefIds,
     errors: Vec<InputValidationError>,
+    places: smallvec::SmallVec<[smallvec::SmallVec<[Segment; 4]>; 2]>,
     depth: usize,
     path: smallvec::SmallVec<[Segment; 8]>,
     dates: Option<&'a RefCell<HashMap<Box<str>, bool>>>,
@@ -503,8 +512,26 @@ impl InputValidator<'_> {
         out
     }
 
+    fn sorted(&mut self) -> Vec<InputValidationError> {
+        let errors = std::mem::take(&mut self.errors);
+        let places = &self.places;
+        if places.windows(2).all(|pair| {
+            pair[0]
+                .iter()
+                .map(Segment::rank)
+                .le(pair[1].iter().map(Segment::rank))
+        }) {
+            return errors;
+        }
+        let mut pairs: Vec<_> = places.iter().zip(errors).collect();
+        pairs
+            .sort_by(|(a, _), (b, _)| a.iter().map(Segment::rank).cmp(b.iter().map(Segment::rank)));
+        pairs.into_iter().map(|(_, error)| error).collect()
+    }
+
     fn fail(&mut self, expected: String, got: String) {
         let path = self.rendered();
+        self.places.push(self.path.iter().cloned().collect());
         self.errors.push(InputValidationError {
             path,
             expected,
@@ -893,6 +920,7 @@ impl Sureness<'_> {
             dictionaries: &self.schema.dictionaries,
             ref_pools: &pools,
             errors: Vec::new(),
+            places: smallvec::SmallVec::new(),
             depth: 0,
             path: smallvec::SmallVec::new(),
             dates: Some(&self.dates),
@@ -1028,6 +1056,7 @@ impl Sureness<'_> {
             dictionaries: &self.schema.dictionaries,
             ref_pools: &pools,
             errors: Vec::new(),
+            places: smallvec::SmallVec::new(),
             depth: 0,
             path: smallvec::SmallVec::new(),
             dates: Some(&self.dates),

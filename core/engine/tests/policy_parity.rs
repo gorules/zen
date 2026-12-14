@@ -3458,3 +3458,58 @@ fn member_writes_into_existing_item_objects_match_version_one() {
         .collect();
     everywhere_matches_version_one(policy, rows, true);
 }
+
+const ERRORS: &str = r#"{
+  globals: {settings: {rate: "number"}},
+  models: {customer: {age: "number", name: "string", companies: "company[]", tags: "string[]"}, company: {revenue: "number"}, order: {total: "number"}},
+  blocks: [{expression: "order.due", value: "order.total * rate"}],
+}"#;
+
+#[test]
+fn validation_errors_are_listed_by_path_whatever_the_key_order() {
+    let ws = workspace(&[(PATH, ERRORS)], EngineVersion::V2);
+    let tags = r#"["a", "b", 1, "c", "d", "e", "f", "g", "h", "i", false]"#;
+    let requests = [
+        format!(
+            r#"{{"rate": "x", "order": {{"total": "z"}}, "customer": {{"tags": {tags}, "name": 2, "companies": [{{"revenue": "c"}}], "age": "1"}}}}"#
+        ),
+        format!(
+            r#"{{"customer": {{"age": "1", "companies": [{{"revenue": "c"}}], "name": 2, "tags": {tags}}}, "order": {{"total": "z"}}, "rate": "x"}}"#
+        ),
+        format!(
+            r#"{{"order": {{"total": "z"}}, "customer": {{"name": 2, "age": "1", "tags": {tags}, "companies": [{{"revenue": "c"}}]}}, "rate": "x"}}"#
+        ),
+    ];
+    let expected = [
+        "customer.age",
+        "customer.companies[0].revenue",
+        "customer.name",
+        "customer.tags[2]",
+        "customer.tags[10]",
+        "order.total",
+        "rate",
+    ];
+    let requests: Vec<EvaluateRequest> = requests
+        .iter()
+        .map(|text| request(serde_json::from_str::<Variable>(text).expect("request")))
+        .collect();
+    let paths = |result: Result<
+        zen_engine::policy::EvaluationResult,
+        zen_engine::policy::EvaluationError,
+    >| match result {
+        Err(zen_engine::policy::EvaluationError::InputValidationFailed { errors }) => errors
+            .into_iter()
+            .map(|error| error.path)
+            .collect::<Vec<_>>(),
+        other => panic!(
+            "expected a validation error, got {:?}",
+            other.map(|r| r.output)
+        ),
+    };
+    for request in &requests {
+        assert_eq!(paths(ws.evaluate_pinned(request, &options())), expected);
+    }
+    for result in ws.evaluate_batch_pinned(&requests, &options()) {
+        assert_eq!(paths(result), expected);
+    }
+}

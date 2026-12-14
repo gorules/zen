@@ -2,7 +2,7 @@ use rust_decimal_macros::dec;
 use serde_json::json;
 use std::error::Error;
 use zen_types::rccell::RcCell;
-use zen_types::variable::Variable;
+use zen_types::variable::{Variable, VariableMap};
 
 type TestResult = Result<(), Box<dyn Error>>;
 #[test]
@@ -203,4 +203,54 @@ fn edge_cases() -> TestResult {
     assert_eq!(original.dot("a"), Some(Variable::Number(dec!(1))));
 
     Ok(())
+}
+
+fn object(pairs: Vec<(&str, Variable)>) -> Variable {
+    let mut map = VariableMap::new();
+    for (key, value) in pairs {
+        map.insert_new_str(key, value);
+    }
+    Variable::from_object(map)
+}
+
+#[test]
+fn merges_keep_the_written_form_of_an_equal_value() {
+    let n = Variable::Number;
+    let doc = object(vec![
+        ("a", n(dec!(3.0))),
+        ("b", Variable::from_array(vec![n(dec!(1.50))])),
+        (
+            "c",
+            object(vec![("k", Variable::Null), ("d", n(dec!(2.00)))]),
+        ),
+        ("e", n(dec!(1))),
+    ]);
+    let patch = object(vec![
+        ("a", n(dec!(3))),
+        ("b", Variable::from_array(vec![n(dec!(1.5))])),
+        ("c", object(vec![("k", Variable::Null), ("d", n(dec!(2)))])),
+    ]);
+    let want = object(vec![
+        ("a", n(dec!(3))),
+        ("b", Variable::from_array(vec![n(dec!(1.5))])),
+        ("c", object(vec![("k", Variable::Null), ("d", n(dec!(2)))])),
+        ("e", n(dec!(1))),
+    ]);
+    assert_eq!(doc, want);
+    assert!(!doc.alike(&want));
+    for merged in [
+        doc.merge_value(&patch),
+        doc.patch_value(&patch),
+        doc.merge_nested(&patch),
+        doc.overlay_value(&patch),
+    ] {
+        assert!(merged.alike(&want), "{merged}");
+    }
+
+    let kept = object(vec![("a", n(dec!(3.0))), ("e", n(dec!(1)))]);
+    assert!(
+        kept.merge_value(&object(vec![("a", n(dec!(3.0)))]))
+            .alike(&kept)
+    );
+    assert!(kept.overlay_value(&Variable::Null).alike(&kept));
 }

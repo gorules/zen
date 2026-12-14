@@ -293,7 +293,7 @@ impl<'a> Run<'_, 'a> {
                     out,
                 } => {
                     let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
-                    let [rr, rb, ra] = parts.map(|m| self.store.mask(seg, m));
+                    let [rr, rb, ra, same] = parts.map(|m| self.store.mask(seg, m));
                     let rows = self.store.rows;
                     let mut bits = vec![0u64; rows.div_ceil(64)];
                     let values: Vec<Variable> = (0..rows)
@@ -304,6 +304,7 @@ impl<'a> Run<'_, 'a> {
                                 Bits::get(&rr, row),
                                 Bits::get(&rb, row),
                                 Bits::get(&ra, row),
+                                Bits::get(&same, row),
                                 *level,
                                 row,
                             );

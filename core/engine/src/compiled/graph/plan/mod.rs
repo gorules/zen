@@ -166,7 +166,7 @@ pub(crate) enum Op {
     MergeRows {
         a: Node,
         b: Node,
-        parts: [M; 3],
+        parts: [M; 4],
         present: M,
         level: Level,
         out: SlotId,
@@ -305,7 +305,7 @@ impl Slots for Catalog {
         self.slots[slot as usize].shape
     }
 
-    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId {
+    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 4], present: M, level: Level) -> SlotId {
         let out = self.slot(Shape::Dyn);
         self.ops.push(Op::MergeRows {
             a,

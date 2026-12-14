@@ -497,6 +497,7 @@ impl<'a> Store<'a> {
         rr: bool,
         rb: bool,
         ra: bool,
+        same: bool,
         level: Level,
         row: usize,
     ) -> Option<Variable> {
@@ -505,6 +506,13 @@ impl<'a> Store<'a> {
         }
         if rb {
             return Self::exists(b, row).then(|| Self::object(b, row));
+        }
+        if same {
+            let doc = Self::exists(a, row).then(|| Self::object(a, row))?;
+            return Some(match Self::exists(b, row) {
+                true => doc.overlay_value(&Self::object(b, row)),
+                false => doc,
+            });
         }
         if !rr {
             return None;

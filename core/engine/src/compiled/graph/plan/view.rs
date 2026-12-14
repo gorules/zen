@@ -208,7 +208,7 @@ impl Masks {
 pub(crate) trait Slots {
     fn shape(&self, slot: SlotId) -> Shape;
     fn select(&mut self, a: Ref, b: Ref, take: M, present: M) -> SlotId;
-    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId;
+    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 4], present: M, level: Level) -> SlotId;
     fn equal(&mut self, a: Node, b: Node, rows: M, nulls: Vec<[Ref; 2]>, out: M);
 }
 
@@ -550,7 +550,13 @@ impl Node {
         if rr != M::None && a_object && b_object && (a_dyn || b_dyn) {
             {
                 let present = masks.produced();
-                let parts = [masks.and_not(rr, same), rb, masks.or(ra, same)];
+                let kept = masks.and_not(same, rr);
+                let parts = [
+                    masks.and_not(rr, same),
+                    rb,
+                    masks.or(ra, kept),
+                    masks.and(rr, same),
+                ];
                 let slot = slots.merge_rows(a.clone(), b.clone(), parts, present, level);
                 return Node {
                     leaf: Some(Ref { slot, present }),

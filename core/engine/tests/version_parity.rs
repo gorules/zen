@@ -1617,3 +1617,103 @@ fn a_dollar_after_a_field_that_fails_to_compile_reads_the_last_good_field() {
         json!([{"o": "t"}, {"o": "t!"}]),
     );
 }
+
+fn object(pairs: Vec<(&str, Variable)>) -> Variable {
+    let mut map = zen_expression::variable::VariableMap::new();
+    for (key, value) in pairs {
+        map.insert_new_str(key, value);
+    }
+    Variable::from_object(map)
+}
+
+fn number(mantissa: i64, scale: u32) -> Variable {
+    Variable::Number(rust_decimal::Decimal::new(mantissa, scale))
+}
+
+fn written_form_matches(graph: Value, rows: &[Variable], written: &str) {
+    let content: DecisionContent = serde_json::from_value(graph).unwrap();
+    let decision = DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(Arc::new(content))
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let single = |row: &Variable| {
+        runtime
+            .block_on(
+                decision.evaluate_with_opts(row.depth_clone(64), EvaluationOptions::default()),
+            )
+            .unwrap()
+            .result
+    };
+    let batch = runtime.block_on(decision.evaluate_batch(rows, EvaluationOptions::default()));
+    for (at, (row, got)) in rows.iter().zip(batch).enumerate() {
+        let (got, want) = (got.unwrap().result, single(row));
+        assert!(got.alike(&want), "row {at}: batch {got} single {want}");
+    }
+    let first = single(&rows[0]);
+    assert!(
+        first
+            .dot(written)
+            .is_some_and(|value| value.alike(&number(3, 0))),
+        "{first}"
+    );
+}
+
+#[test]
+fn a_batch_row_keeps_the_written_form_of_an_equal_number() {
+    let graph = chained(vec![
+        json!({"id": "t", "name": "t", "type": "decisionTableNode", "content": {
+            "hitPolicy": "first", "passThrough": true, "inputs": [],
+            "outputs": [{"id": "o0", "field": "customer.a"}, {"id": "o1", "field": "customer.b"}],
+            "rules": [{"_id": "r0", "o0": "x", "o1": "x + 1"}]
+        }}),
+    ]);
+    let customer = |a: Variable| object(vec![("a", a), ("b", number(4, 0)), ("c", number(2, 0))]);
+    let rows = [
+        object(vec![
+            ("customer", customer(number(30, 1))),
+            ("x", number(3, 0)),
+        ]),
+        object(vec![
+            ("customer", Variable::from_array(vec![])),
+            ("x", Variable::String("".into())),
+        ]),
+        object(vec![
+            ("customer", customer(number(3, 0))),
+            ("x", number(3, 0)),
+        ]),
+    ];
+    written_form_matches(graph, &rows, "customer.a");
+}
+
+#[test]
+fn an_unchanged_object_takes_the_written_form_of_an_equal_number() {
+    let graph = chained(vec![
+        json!({"id": "e", "name": "e", "type": "expressionNode", "content": {
+            "expressions": [{"id": "x0", "key": "o", "value": "{k: o.k, a: x, d: o.d}"}],
+            "passThrough": true
+        }}),
+    ]);
+    let o = |a: Variable, d: Variable| object(vec![("k", Variable::Null), ("a", a), ("d", d)]);
+    let rows = [
+        object(vec![
+            ("o", o(number(30, 1), object(vec![("p", number(1, 0))]))),
+            ("x", number(3, 0)),
+        ]),
+        object(vec![
+            (
+                "o",
+                o(number(30, 1), Variable::from_array(vec![number(1, 0)])),
+            ),
+            ("x", number(3, 0)),
+        ]),
+        object(vec![
+            ("o", o(number(3, 0), Variable::String("s".into()))),
+            ("x", number(3, 0)),
+        ]),
+    ];
+    written_form_matches(graph, &rows, "o.a");
+}

@@ -208,8 +208,13 @@ impl<'t> TableIr<'t> {
             Some(value) => value.any(&SourceInfo::draws),
             None => SourceInfo::draws(field),
         };
+        let owner = self
+            .inputs
+            .iter()
+            .find(|other| other.field == input.field)
+            .map_or(input.id, |other| other.id);
         match draws {
-            true => Located::field(self.site, input.id),
+            true => Located::field(self.site, owner),
             false => 0,
         }
     }
@@ -326,7 +331,7 @@ struct Dollar {
 impl Dollar {
     fn unbound() -> Self {
         Self {
-            value: Term::text("null"),
+            value: Term::text("$root['$']"),
             merged: Term::Bool(false),
         }
     }
@@ -415,16 +420,28 @@ impl<'w, 't> Walk<'w, 't> {
     }
 
     fn first(&mut self, at: usize, rule: usize) -> Term {
-        let field = Term::text(self.field(at).unwrap_or_default());
+        let text = self.field(at).unwrap_or_default();
+        let field = Term::text(text);
         let rules = self.ir.rules.len();
+        let same: Vec<usize> = (0..self.ir.inputs.len())
+            .filter(|&k| self.field(k) == Some(text))
+            .collect();
         let mut chain = match rule < rules {
             true => self.dollar(rule, at).apply(field.clone()),
             false => Term::text("null"),
         };
-        for earlier in (0..rule.min(rules)).rev() {
-            if self.binds(earlier, at) {
-                let here = self.dollar(earlier, at).apply(field.clone());
-                chain = Self::choose(self.reached(earlier, at), here, chain);
+        let earlier = (0..rule.min(rules))
+            .flat_map(|r| same.iter().map(move |&k| (r, k)))
+            .chain(
+                same.iter()
+                    .filter(|&&k| k < at && rule < rules)
+                    .map(|&k| (rule, k)),
+            )
+            .collect::<Vec<_>>();
+        for (r, k) in earlier.into_iter().rev() {
+            if self.binds(r, k) {
+                let here = self.dollar(r, k).apply(field.clone());
+                chain = Self::choose(self.reached(r, k), here, chain);
             }
         }
         chain

@@ -1807,6 +1807,33 @@ fn a_local_date_setter_with_a_non_finite_argument_keeps_the_date() {
 }
 
 #[test]
+fn a_dollar_with_no_input_reference_reads_the_input_key() {
+    let graph = graph(
+        json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
+            "hitPolicy": "first",
+            "inputs": [{"id": "i0", "field": "x"}],
+            "outputs": [{"id": "o0", "field": "y"}],
+            "rules": [{"_id": "r0", "i0": "", "o0": "$"}]
+        }}),
+    );
+    same_on_every_path(&graph, &json!({"x": 3, "$": 9}), json!({"y": 9}));
+}
+
+#[test]
+fn input_fields_with_the_same_text_share_their_first_value() {
+    let graph = graph(
+        json!({"id": "node", "name": "node", "type": "decisionTableNode", "content": {
+            "hitPolicy": "first",
+            "inputs": [{"id": "a", "field": "$"}, {"id": "b", "field": "p"}, {"id": "c", "field": "$"}],
+            "outputs": [{"id": "o", "field": "r"}],
+            "rules": [{"_id": "r0", "a": "p > 0", "b": "< 3", "c": "$ > 0", "o": "'HIT'"}]
+        }}),
+    );
+    same_on_every_path(&graph, &json!({"p": 2}), json!({}));
+    same_on_every_path(&graph, &json!({"p": 2, "$": 1}), json!({"r": "HIT"}));
+}
+
+#[test]
 fn a_loop_keeps_the_existing_form_of_an_equal_number() {
     let graph = json!({
         "nodes": [

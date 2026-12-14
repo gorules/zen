@@ -35,6 +35,9 @@ impl Clock {
     pub fn options() -> zen_engine::EvaluationOptions {
         zen_engine::EvaluationOptions {
             now: Self::now(),
+            timezone: std::env::var("TZ")
+                .ok()
+                .and_then(|zone| zen_engine::context::parse_timezone(&zone)),
             trace: Self::traced(),
             ..Default::default()
         }

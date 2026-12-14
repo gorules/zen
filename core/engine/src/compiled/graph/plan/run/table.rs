@@ -70,7 +70,11 @@ impl<'a> Run<'_, 'a> {
         let held: Vec<Option<Rc<Records<'a>>>> = match Records::LANE_VIEW {
             true => leaves
                 .iter()
-                .map(|leaf| leaf.as_ref().and_then(Leaf::records))
+                .map(|leaf| {
+                    leaf.as_ref()
+                        .and_then(Leaf::records)
+                        .filter(|r| r.viewable())
+                })
                 .collect(),
             false => Vec::new(),
         };

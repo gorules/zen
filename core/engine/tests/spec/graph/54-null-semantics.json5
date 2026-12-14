@@ -547,6 +547,23 @@
 }
 
 {
+  name: "loop: a field copied from a key some items lack stays as null in closures",
+  graph: {
+    nodes: [
+      {expression: "p", inputField: "items", outputPath: "out", executionMode: "loop", fields: {k: "v"}},
+      {expression: "obs", fields: {
+        keyed: "len(filter(out, 'k' in keys(#)))",
+        keys: "map(out, keys(#))",
+      }},
+    ],
+  },
+  cases: [
+    [{items: [{v: 1}, {}]}, {keyed: 2, keys: [["k"], ["k"]]}],
+    [{items: [{v: 1}, {v: 2}, {w: 3}]}, {keyed: 3, keys: [["k"], ["k"], ["k"]]}],
+  ],
+}
+
+{
   name: "loop: in the graph result, nulls inside the array survive",
   graph: {
     nodes: [

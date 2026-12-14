@@ -734,6 +734,10 @@
     [{x: 1, d: "2024-01-01"}, {kind: "date", x: 1}],
     [{x: 1}, {kind: "null", x: 1}],
     [{y: 1}, "!error: NodeError"],
+    // With several violations V2 reports the one at the smallest instance path whatever the key
+    // order of the request (pinned by the goldens; the V1 reference reports the first key's).
+    [{x: [1], d: "42"}, "!error: NodeError"],
+    [{d: "42", x: [1]}, "!error: NodeError"],
   ],
 }
 

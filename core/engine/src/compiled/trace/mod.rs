@@ -385,10 +385,16 @@ impl From<crate::workspace::EvaluationResult> for DecisionGraphResponse {
                 text.to_string()
             }),
             result: result.output,
-            trace: result.trace.map(|trace| match trace {
-                PolicyTrace::V1(document) => EvaluationTrace::V1(document),
-                legacy => EvaluationTrace::Policy(legacy),
-            }),
+            trace: result.trace.map(EvaluationTrace::from),
+        }
+    }
+}
+
+impl From<PolicyTrace> for EvaluationTrace {
+    fn from(trace: PolicyTrace) -> Self {
+        match trace {
+            PolicyTrace::Legacy(trace) => Self::Policy(trace),
+            PolicyTrace::V1(document) => Self::V1(document),
         }
     }
 }
@@ -396,7 +402,7 @@ impl From<crate::workspace::EvaluationResult> for DecisionGraphResponse {
 impl EvaluationTrace {
     pub fn as_policy(&self) -> Option<&Trace> {
         match self {
-            Self::Policy(trace) => trace.as_legacy(),
+            Self::Policy(trace) => Some(trace),
             _ => None,
         }
     }
@@ -404,16 +410,15 @@ impl EvaluationTrace {
     pub fn as_v1(&self) -> Option<&TraceDocument> {
         match self {
             Self::V1(document) => Some(document),
-            Self::Policy(trace) => trace.as_v1(),
-            Self::Graph(_) => None,
+            _ => None,
         }
     }
 
     pub fn to_variable(&self) -> Variable {
         match self {
             Self::Graph(map) => map.to_variable(),
-            Self::Policy(PolicyTrace::Legacy(trace)) => policy_variable(trace),
-            Self::Policy(PolicyTrace::V1(document)) | Self::V1(document) => document.to_variable(),
+            Self::Policy(trace) => policy_variable(trace),
+            Self::V1(document) => document.to_variable(),
         }
     }
 }

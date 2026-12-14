@@ -60,7 +60,7 @@ pub(crate) async fn evaluate_policy(
     Ok(DecisionGraphResponse {
         performance: format!("{:.1?}", result.duration),
         result: result.output,
-        trace: result.trace.map(EvaluationTrace::Policy),
+        trace: result.trace.map(EvaluationTrace::from),
     })
 }
 

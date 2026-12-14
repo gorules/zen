@@ -1785,6 +1785,28 @@ fn a_failing_output_overwritten_by_a_later_output_still_drops_its_rule() {
 }
 
 #[test]
+fn a_local_date_setter_with_a_non_finite_argument_keeps_the_date() {
+    let source = r#"export const handler = async () => {
+  const run = (f) => { const d = new Date(1705312800000); const r = f(d); return [String(r), String(d.getTime())]; };
+  return {
+    hours: run(d => d.setHours(undefined)),
+    minutes: run(d => d.setMinutes(5, NaN)),
+    year: run(d => d.setFullYear(Infinity)),
+    none: run(d => d.setHours()),
+  };
+};"#;
+    let graph = graph(
+        json!({"id": "node", "name": "node", "type": "functionNode", "content": {"source": source}}),
+    );
+    let kept = json!(["NaN", "1705312800000"]);
+    same_on_every_path(
+        &graph,
+        &json!({}),
+        json!({"hours": kept, "minutes": kept, "year": kept, "none": ["NaN", "NaN"]}),
+    );
+}
+
+#[test]
 fn a_loop_keeps_the_existing_form_of_an_equal_number() {
     let graph = json!({
         "nodes": [

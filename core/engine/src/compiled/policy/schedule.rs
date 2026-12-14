@@ -4,6 +4,7 @@ use crate::policy::blocks::{Block, BlockKind, BlockReadPlan, ConditionalReads};
 use crate::workspace::types::BlockRef;
 use ahash::{HashMap, HashSet};
 use std::sync::Arc;
+use zen_types::path::DotPath;
 
 pub(crate) type Demand = Arc<[Arc<str>]>;
 
@@ -41,10 +42,17 @@ pub(crate) struct Blocks {
     pub(crate) refs: Vec<BlockRef>,
     pub(crate) rules: Vec<Arc<Block>>,
     index: HashMap<BlockRef, usize>,
+    pools: Vec<Pool>,
+}
+
+struct Pool {
+    path: Arc<str>,
+    target: Arc<str>,
+    writers: Vec<(Arc<str>, BlockRef)>,
 }
 
 impl Blocks {
-    pub(crate) fn new(artifact: &EvalArtifact) -> Self {
+    pub(crate) fn new(artifact: &EvalArtifact, roots: &[Arc<str>]) -> Self {
         let mut entries: Vec<(&BlockRef, &Arc<Block>)> = artifact.rule_by_ref.iter().collect();
         entries.sort_by(|(a, _), (b, _)| {
             (a.policy_path.as_ref(), a.block_id.as_ref())
@@ -57,18 +65,80 @@ impl Blocks {
             .enumerate()
             .map(|(i, r)| (r.clone(), i))
             .collect();
-        Self { refs, rules, index }
+        let pools = Self::pools(artifact, roots);
+        Self {
+            refs,
+            rules,
+            index,
+            pools,
+        }
     }
 
-    pub(crate) fn idle(artifact: &EvalArtifact, owner: &BlockRef, plan: &BlockReadPlan) -> bool {
+    fn pools(artifact: &EvalArtifact, roots: &[Arc<str>]) -> Vec<Pool> {
+        let mut settled: HashSet<&BlockRef> = HashSet::default();
+        let mut paths: Vec<&Arc<str>> = roots.iter().collect();
+        while let Some(path) = paths.pop() {
+            for writer in artifact.writers_of_longest_prefix(path) {
+                if settled.insert(writer) {
+                    if let Some(plan) = artifact.read_plans.get(writer) {
+                        paths.extend(plan.unconditional.iter());
+                    }
+                }
+            }
+        }
+        artifact
+            .reference_fields
+            .iter()
+            .map(|field| {
+                let mut writers: Vec<(Arc<str>, BlockRef)> = artifact
+                    .eval_graph
+                    .writers()
+                    .filter(|(path, writer)| {
+                        DotPath::within(path, &field.target) && settled.contains(writer)
+                    })
+                    .map(|(path, writer)| (path.clone(), writer.clone()))
+                    .collect();
+                writers.sort_by(|a, b| a.0.cmp(&b.0));
+                Pool {
+                    path: field.path.clone(),
+                    target: field.target.clone(),
+                    writers,
+                }
+            })
+            .collect()
+    }
+
+    fn writers<'a>(&'a self, artifact: &'a EvalArtifact, prop: &str) -> Vec<&'a BlockRef> {
+        let mut writers: Vec<&BlockRef> = artifact.writers_of_longest_prefix(prop).iter().collect();
+        for pool in &self.pools {
+            let target: Arc<str> = match DotPath::tail(prop, &pool.path) {
+                Some(rest) => Arc::from(format!("{}.{rest}", pool.target)),
+                None if DotPath::within(&pool.path, prop) => pool.target.clone(),
+                None => continue,
+            };
+            for (path, writer) in &pool.writers {
+                if DotPath::overlaps(path, &target) && !writers.contains(&writer) {
+                    writers.push(writer);
+                }
+            }
+        }
+        writers
+    }
+
+    pub(crate) fn idle(
+        &self,
+        artifact: &EvalArtifact,
+        owner: &BlockRef,
+        plan: &BlockReadPlan,
+    ) -> bool {
         let mut demanded: Option<Vec<&BlockRef>> = None;
         let mut quiet = |paths: &[Arc<str>]| {
             paths.iter().all(|path| {
-                let writers = artifact.writers_of_longest_prefix(path);
+                let writers = self.writers(artifact, path);
                 if writers.is_empty() {
                     return true;
                 }
-                let before = demanded.get_or_insert_with(|| Self::demanded(artifact, plan));
+                let before = demanded.get_or_insert_with(|| self.demanded(artifact, plan));
                 !before.contains(&owner) && writers.iter().all(|writer| before.contains(&writer))
             })
         };
@@ -81,11 +151,15 @@ impl Blocks {
         }
     }
 
-    fn demanded<'a>(artifact: &'a EvalArtifact, plan: &'a BlockReadPlan) -> Vec<&'a BlockRef> {
+    fn demanded<'a>(
+        &'a self,
+        artifact: &'a EvalArtifact,
+        plan: &'a BlockReadPlan,
+    ) -> Vec<&'a BlockRef> {
         let mut seen: Vec<&BlockRef> = Vec::new();
         let mut paths: Vec<&Arc<str>> = plan.unconditional.iter().collect();
         while let Some(path) = paths.pop() {
-            for writer in artifact.writers_of_longest_prefix(path) {
+            for writer in self.writers(artifact, path) {
                 if seen.contains(&writer) {
                     continue;
                 }
@@ -119,7 +193,8 @@ struct Sim<'a> {
 
 impl Sim<'_> {
     fn demand(&mut self, prop: &str) -> Result<(), Stop> {
-        for owner in self.artifact.writers_of_longest_prefix(prop) {
+        let (artifact, blocks) = (self.artifact, self.blocks);
+        for owner in blocks.writers(artifact, prop) {
             self.run_block(owner)?;
         }
         Ok(())
@@ -150,7 +225,7 @@ impl Sim<'_> {
         let rule = &self.blocks.rules[block];
         if Blocks::selects(rule) {
             self.events.push(Event::Select(block));
-            let conditional = plan.is_some_and(|p| !Blocks::idle(self.artifact, owner, p));
+            let conditional = plan.is_some_and(|p| !self.blocks.idle(self.artifact, owner, p));
             if conditional {
                 let Some(demand) = self.script.get(self.used) else {
                     self.stopped = Some(block);

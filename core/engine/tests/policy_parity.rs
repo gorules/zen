@@ -108,7 +108,8 @@ fn goals_match(
                     .map_or_else(|| format!("{error:?}"), Outcome::debug)),
                 None => Ok(Built::normalized(output.row(at).to_value())),
             };
-        if !matches!((&got, &want), (Err(got), Err(_)) if !got.starts_with("Unsupported(")) {
+        let unsupported = matches!(&got, Err(got) if got.starts_with("Unsupported("));
+        if want.is_ok() || unsupported {
             assert_eq!(
                 got,
                 want,

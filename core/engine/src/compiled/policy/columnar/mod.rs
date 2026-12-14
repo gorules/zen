@@ -184,9 +184,10 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .refs
                 .iter()
                 .map(|owner| {
-                    self.artifact.read_plans.get(owner).is_none_or(|plan| {
-                        crate::compiled::policy::schedule::Blocks::idle(self.artifact, owner, plan)
-                    })
+                    self.artifact
+                        .read_plans
+                        .get(owner)
+                        .is_none_or(|plan| self.plan.blocks.idle(self.artifact, owner, plan))
                 })
                 .collect()
         });

@@ -74,10 +74,37 @@ impl Nest {
     }
 }
 
+struct Derived {
+    nest: Option<Nested>,
+    tops: Box<[(Symbol, Box<[usize]>)]>,
+}
+
+impl Derived {
+    fn of(segments: &[Segments]) -> Derived {
+        let nest = Nested::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0);
+        let mut tops: Vec<(Symbol, Vec<usize>)> = Vec::new();
+        for (index, parts) in segments.iter().enumerate() {
+            let Some(top) = parts.first() else {
+                continue;
+            };
+            match tops.iter_mut().find(|(key, _)| key == top) {
+                Some((_, under)) => under.push(index),
+                None => tops.push((top.clone(), vec![index])),
+            }
+        }
+        Derived {
+            nest,
+            tops: tops
+                .into_iter()
+                .map(|(top, under)| (top, under.into_boxed_slice()))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Layer<'a> {
-    nest: Option<Rc<Nested>>,
-    tops: Rc<[(Symbol, Box<[usize]>)]>,
+    derived: Rc<OnceCell<Derived>>,
     pub paths: Arc<[Arc<str>]>,
     segments: Rc<[Segments]>,
     pub columns: Rc<[Leaf<'a>]>,
@@ -97,23 +124,8 @@ impl<'a> Layer<'a> {
             .iter()
             .map(|p| p.split('.').map(Symbol::from).collect())
             .collect();
-        let nest = Nested::of(&segments, &(0..segments.len()).collect::<Vec<_>>(), 0).map(Rc::new);
-        let mut tops: Vec<(Symbol, Vec<usize>)> = Vec::new();
-        for (index, parts) in segments.iter().enumerate() {
-            let Some(top) = parts.first() else {
-                continue;
-            };
-            match tops.iter_mut().find(|(key, _)| key == top) {
-                Some((_, under)) => under.push(index),
-                None => tops.push((top.clone(), vec![index])),
-            }
-        }
         Layer {
-            nest,
-            tops: tops
-                .into_iter()
-                .map(|(top, under)| (top, under.into_boxed_slice()))
-                .collect(),
+            derived: Rc::new(OnceCell::new()),
             paths,
             segments,
             columns: columns.into(),
@@ -123,8 +135,16 @@ impl<'a> Layer<'a> {
         }
     }
 
+    fn derived(&self) -> &Derived {
+        self.derived.get_or_init(|| Derived::of(&self.segments))
+    }
+
+    fn nest(&self) -> Option<&Nested> {
+        self.derived().nest.as_ref()
+    }
+
     pub fn tops(&self) -> impl Iterator<Item = &Symbol> {
-        self.tops.iter().map(|(top, _)| top)
+        self.derived().tops.iter().map(|(top, _)| top)
     }
 
     pub fn null_free(&self, row: usize) -> bool {
@@ -146,7 +166,7 @@ impl<'a> Layer<'a> {
     }
 
     fn object(&self, row: usize) -> Variable {
-        if let Some(nest) = &self.nest {
+        if let Some(nest) = self.nest() {
             return Variable::from_object(
                 self.nested(nest, row)
                     .unwrap_or_else(|| VariableMap::with_capacity(0)),
@@ -246,7 +266,8 @@ impl<'a> Layer<'a> {
     fn under(&self, top: &str) -> Cow<'_, [usize]> {
         if !top.contains('.') {
             return Cow::Borrowed(
-                self.tops
+                self.derived()
+                    .tops
                     .iter()
                     .find(|(key, _)| key.as_str() == top)
                     .map_or(&[][..], |(_, under)| &under[..]),
@@ -330,7 +351,7 @@ impl<'a> Layer<'a> {
                     .then(|| self.columns[*index].shared(row));
             }
         }
-        if let Some(nest) = &self.nest {
+        if let Some(nest) = self.nest() {
             let found = nest.nodes.iter().find_map(|node| match node {
                 Nest::Branch(key, children) if key.as_str() == top => Some(children),
                 _ => None,
@@ -400,7 +421,7 @@ impl<'a> Layer<'a> {
                     .then(|| self.columns[*index].null(row));
             }
         }
-        if let Some(nest) = &self.nest {
+        if let Some(nest) = self.nest() {
             let found = nest.nodes.iter().find_map(|node| match node {
                 Nest::Branch(key, children) if key.as_str() == top => Some(children),
                 _ => None,
@@ -443,8 +464,7 @@ impl<'a> Layer<'a> {
     fn gather(&self, positions: &Rc<[usize]>) -> Layer<'a> {
         Layer {
             paths: self.paths.clone(),
-            nest: self.nest.clone(),
-            tops: self.tops.clone(),
+            derived: self.derived.clone(),
             segments: self.segments.clone(),
             columns: self.columns.iter().map(|c| c.pick(positions)).collect(),
             present: self
@@ -1936,8 +1956,7 @@ impl<'a> Data<'a> {
                         false => EditKind::Dynamic,
                     },
                     _ => layer
-                        .nest
-                        .as_deref()
+                        .nest()
                         .and_then(|nest| {
                             let branch = nest.nodes.iter().position(|node| {
                                 matches!(node, Nest::Branch(key, _) if key.as_str() == &**top)
@@ -2132,7 +2151,7 @@ impl<'a> Data<'a> {
                 }
                 EditKind::Tree { branch, root } => {
                     let Some(Nest::Branch(_, nested)) =
-                        layer.nest.as_deref().map(|nest| &nest.nodes[*branch])
+                        layer.nest().map(|nest| &nest.nodes[*branch])
                     else {
                         return None;
                     };
@@ -2236,7 +2255,7 @@ impl<'a> Data<'a> {
                 }
                 EditKind::Tree { branch, root } => {
                     let Some(Nest::Branch(_, nested)) =
-                        layer.nest.as_deref().map(|nest| &nest.nodes[*branch])
+                        layer.nest().map(|nest| &nest.nodes[*branch])
                     else {
                         return None;
                     };

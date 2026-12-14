@@ -101,28 +101,32 @@ impl<'a> Run<'_, 'a> {
         &mut self,
         seg: &SegPlan,
         node: &Node,
-        prefix: &str,
+        prefix: Option<&str>,
         out: &mut Vec<Layered<'a>>,
     ) -> Option<Vec<u64>> {
         match (node.leaf, node.fields.is_empty()) {
             (Some(_), false) => None,
             (Some(r), true) => {
                 let bits = self.store.mask(seg, r.present);
-                out.push((Arc::from(prefix), self.store.leaf(r.slot), bits.clone()));
+                out.push((
+                    Arc::from(prefix.unwrap_or_default()),
+                    self.store.leaf(r.slot),
+                    bits.clone(),
+                ));
                 Some(bits.to_vec())
             }
             (None, empty) => {
                 let mut any = vec![0u64; self.store.words];
                 for (key, child) in &node.fields {
-                    let path = match prefix.is_empty() {
-                        true => key.to_string(),
-                        false => format!("{prefix}.{key}"),
+                    let path = match prefix {
+                        None => key.to_string(),
+                        Some(prefix) => format!("{prefix}.{key}"),
                     };
-                    let bits = self.layer(seg, child, &path, out)?;
+                    let bits = self.layer(seg, child, Some(&path), out)?;
                     any.iter_mut().zip(&bits).for_each(|(a, b)| *a |= b);
                 }
                 let obj = self.store.mask(seg, node.obj.unwrap_or(M::None));
-                let agrees = match (empty, prefix.is_empty()) {
+                let agrees = match (empty, prefix.is_none()) {
                     (_, true) => obj
                         .iter()
                         .zip(self.store.ones.iter())
@@ -142,7 +146,7 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
     ) -> Option<Data<'a>> {
         let mut leaves = Vec::new();
-        self.layer(seg, view, "", &mut leaves)?;
+        self.layer(seg, view, None, &mut leaves)?;
         if leaves.iter().any(|(path, _, _)| path.is_empty()) {
             return None;
         }

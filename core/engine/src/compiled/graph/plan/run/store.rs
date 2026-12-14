@@ -825,7 +825,7 @@ impl<'a> Store<'a> {
             if key.contains('.') {
                 return None;
             }
-            let path: Arc<str> = match prefix.is_empty() {
+            let path: Arc<str> = match root {
                 true => Arc::from(key.as_ref()),
                 false => Arc::from(format!("{prefix}.{key}")),
             };

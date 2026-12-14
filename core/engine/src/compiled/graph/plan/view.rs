@@ -740,16 +740,20 @@ impl Node {
         Node { leaf, obj, fields }
     }
 
-    pub fn leaves(&self, prefix: &str, out: &mut Vec<(Arc<str>, Ref)>) {
+    pub fn leaves(&self, out: &mut Vec<(Arc<str>, Ref)>) {
+        self.gather(None, out);
+    }
+
+    fn gather(&self, prefix: Option<&str>, out: &mut Vec<(Arc<str>, Ref)>) {
         if let Some(leaf) = self.leaf {
-            out.push((Arc::from(prefix), leaf));
+            out.push((Arc::from(prefix.unwrap_or_default()), leaf));
         }
         for (key, child) in &self.fields {
-            let path = match prefix.is_empty() {
-                true => key.to_string(),
-                false => format!("{prefix}.{key}"),
+            let path = match prefix {
+                None => key.to_string(),
+                Some(prefix) => format!("{prefix}.{key}"),
             };
-            child.leaves(&path, out);
+            child.gather(Some(&path), out);
         }
     }
 }

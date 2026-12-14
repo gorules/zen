@@ -1184,7 +1184,7 @@ impl<'g> Builder<'g> {
             return Err(Refusal::Child(ChildRefusal::Whole));
         }
         let mut leaves = Vec::new();
-        view.leaves("", &mut leaves);
+        view.leaves(&mut leaves);
         let layout = Layout(
             leaves
                 .iter()
@@ -1685,7 +1685,7 @@ impl<'g> Builder<'g> {
                     });
                 }
                 let mut output = Vec::new();
-                acc.leaves("", &mut output);
+                acc.leaves(&mut output);
                 SegEnd::Finish(output)
             }
             End::Switch {

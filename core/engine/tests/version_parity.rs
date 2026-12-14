@@ -1843,6 +1843,25 @@ fn an_assignment_in_an_object_literal_is_visible_to_later_keys() {
 }
 
 #[test]
+fn an_output_path_with_a_leading_dot_writes_under_an_empty_key() {
+    let node = |pass: bool| {
+        graph(
+            json!({"id": "node", "name": "node", "type": "expressionNode", "content": {
+                "expressions": [{"id": "x", "key": "w", "value": "2"}],
+                "outputPath": ".b",
+                "passThrough": pass
+            }}),
+        )
+    };
+    same_on_every_path(
+        &node(true),
+        &json!({"b": 1, "k": 1}),
+        json!({"": {"b": {"w": 2}}, "b": 1, "k": 1}),
+    );
+    same_on_every_path(&node(false), &json!({"k": 1}), json!({"": {"b": {"w": 2}}}));
+}
+
+#[test]
 fn a_loop_keeps_the_existing_form_of_an_equal_number() {
     let graph = json!({
         "nodes": [

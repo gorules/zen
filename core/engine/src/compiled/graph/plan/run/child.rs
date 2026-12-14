@@ -109,7 +109,7 @@ impl<'a> Run<'_, 'a> {
 
     fn columns(&mut self, seg: &SegPlan, op: &ChildOp, at: &Rc<[usize]>) -> Option<Vec<Leaf<'a>>> {
         let mut layered: Vec<Layered<'a>> = Vec::new();
-        self.layer(seg, &op.view, "", &mut layered)?;
+        self.layer(seg, &op.view, None, &mut layered)?;
         if layered.len() != op.layout.0.len() {
             return None;
         }

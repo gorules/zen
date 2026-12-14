@@ -1293,6 +1293,28 @@ impl Sureness<'_> {
         (a..b).all(|item| !child.valid(item) || self.objects(target, &child, item))
     }
 
+    fn nesting(column: &zen_expression::lane::Column) -> usize {
+        use zen_expression::lane::{Dictionary, Values};
+        match &column.values {
+            Values::Struct { fields, .. } => {
+                1 + fields
+                    .iter()
+                    .map(|(_, field)| Self::nesting(field))
+                    .max()
+                    .unwrap_or(0)
+            }
+            Values::List {
+                child: Dictionary::Column(child),
+                ..
+            } => 1 + Self::nesting(child),
+            Values::Dict {
+                values: Dictionary::Column(values),
+                ..
+            } => Self::nesting(values),
+            _ => 0,
+        }
+    }
+
     fn mark(&mut self, column: &zen_expression::lane::Column, test: impl Fn(&Self, usize) -> bool) {
         for row in 0..self.rows {
             if self.sure[row] && column.valid(row) && !test(self, row) {
@@ -1314,7 +1336,7 @@ impl Sureness<'_> {
             self.mark(column, |s, row| s.pool(first, column, row));
             return Some(());
         }
-        if length > MAX_RECURSION_DEPTH / 2 {
+        if length + Self::nesting(column) > MAX_RECURSION_DEPTH / 2 {
             self.mark(column, |_, _| false);
             return Some(());
         }

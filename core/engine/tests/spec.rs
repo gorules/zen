@@ -133,7 +133,7 @@ impl Differential {
             }
             None if cases.iter().any(|c| exempt(c)) => {}
             matched => {
-                if !support::agree(want, got) {
+                if !Self::agree(want, got, Value::eq) {
                     let location = matched.map(|case| suite.location(case)).unwrap_or_else(|| {
                         format!("{}:{} [{}]", suite.file, suite.line, suite.name)
                     });
@@ -154,7 +154,7 @@ impl Differential {
         got: &Result<Variable, String>,
         out: &mut Vec<String>,
     ) {
-        let same = support::agree_by(want, got, Spec::same);
+        let same = Self::agree(want, got, Spec::same);
         let mode_name = format!("{mode:?}").to_lowercase();
         if let Some(engines) = case.engines.as_ref().filter(|e| e.covers(mode)) {
             match engines.intended {
@@ -187,6 +187,31 @@ impl Differential {
                 Self::show(want),
                 Self::show(got)
             ));
+        }
+    }
+
+    fn agree<T>(
+        want: &Result<T, String>,
+        got: &Result<T, String>,
+        same: impl Fn(&T, &T) -> bool,
+    ) -> bool {
+        match (want, got) {
+            (Err(want), Err(got)) => Self::kind(want) == Self::kind(got),
+            _ => support::agree_by(want, got, same),
+        }
+    }
+
+    fn kind(error: &str) -> String {
+        match serde_json::from_str::<Value>(error) {
+            Ok(value) => value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or(error)
+                .to_string(),
+            Err(_) => error
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect(),
         }
     }
 

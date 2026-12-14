@@ -269,7 +269,7 @@
     [{a: null, b: [1], x: 0}, {has: false, t: "null"}],
     [{a: null, b: 2, x: 0}, {has: false, t: "null"}],
     [{a: null, b: "s", x: 0}, {has: false, t: "null"}],
-    [{a: null, b: null, x: 0}, {has: false, t: "null"}],
+    {input: {a: null, b: null, x: 0}, output: {has: true, t: "null"}, note: "bug: the walker drops a null both parents carry when they are separate but equal objects, and keeps it when they are the same object", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "joining equal parents changes nothing, whatever their identity"}},
     [{a: null, x: 0}, {has: false, t: "null"}],
   ],
 }

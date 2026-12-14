@@ -48,6 +48,13 @@ impl Shape {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Level {
+    Patch,
+    Join,
+    Nested,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Ref {
     pub slot: SlotId,
@@ -201,7 +208,8 @@ impl Masks {
 pub(crate) trait Slots {
     fn shape(&self, slot: SlotId) -> Shape;
     fn select(&mut self, a: Ref, b: Ref, take: M, present: M) -> SlotId;
-    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M) -> SlotId;
+    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId;
+    fn equal(&mut self, a: Node, b: Node, rows: M, nulls: Vec<[Ref; 2]>, out: M);
 }
 
 impl Node {
@@ -396,12 +404,26 @@ impl Node {
         head
     }
 
-    pub fn merge(a: &Node, b: &Node, masks: &mut Masks, slots: &mut dyn Slots) -> Node {
+    pub fn merge(
+        a: &Node,
+        b: &Node,
+        level: Level,
+        masks: &mut Masks,
+        slots: &mut dyn Slots,
+    ) -> Node {
         if a.leaf.is_some() || b.leaf.is_some() {
-            return Self::child(a, b, M::All, M::None, M::None, masks, slots);
+            return Self::child(
+                a,
+                b,
+                [M::All, M::None, M::None],
+                M::None,
+                level,
+                masks,
+                slots,
+            );
         }
         if Self::same_slots(a, b) {
-            return Self::shared(a, b, [M::All, M::All], M::All, masks, slots);
+            return Self::shared(a, b, [M::All, M::All], M::All, level, masks, slots);
         }
         let (oa, ob) = (a.obj(), b.obj());
         let rr = masks.and(oa, ob);
@@ -411,16 +433,48 @@ impl Node {
         let left = masks.and(ra, oa);
         let both = masks.or(ob, left);
         node.obj = Some(both);
-        node.fields = Self::fields(a, b, rr, rb, ra, masks, slots);
+        let same = match level {
+            Level::Patch => M::None,
+            _ => Self::equal(a, b, rr, masks, slots),
+        };
+        node.fields = Self::fields(a, b, [rr, rb, ra], same, masks, slots);
         node
+    }
+
+    fn equal(a: &Node, b: &Node, rows: M, masks: &mut Masks, slots: &mut dyn Slots) -> M {
+        if rows == M::None || a == b {
+            return rows;
+        }
+        let mut pairs = Vec::new();
+        for (key, child) in &b.fields {
+            let Some(theirs) = child.leaf else {
+                continue;
+            };
+            let Some(ours) = a
+                .fields
+                .iter()
+                .find(|(other, _)| other == key)
+                .and_then(|(_, child)| child.leaf)
+            else {
+                continue;
+            };
+            if ours.present != M::None && theirs.present != M::None {
+                pairs.push([ours, theirs]);
+            }
+        }
+        if pairs.is_empty() {
+            return M::None;
+        }
+        let out = masks.produced();
+        slots.equal(a.clone(), b.clone(), rows, pairs, out);
+        out
     }
 
     fn fields(
         a: &Node,
         b: &Node,
-        rr: M,
-        rb: M,
-        ra: M,
+        parts: [M; 3],
+        same: M,
         masks: &mut Masks,
         slots: &mut dyn Slots,
     ) -> Vec<(Arc<str>, Node)> {
@@ -443,7 +497,7 @@ impl Node {
                 .iter()
                 .find(|(k, _)| k == key)
                 .map_or(&empty, |(_, n)| n);
-            let merged = Self::child(ca, cb, rr, rb, ra, masks, slots);
+            let merged = Self::child(ca, cb, parts, same, Level::Nested, masks, slots);
             if !merged.empty() {
                 out.push((key.clone(), merged));
             }
@@ -454,16 +508,17 @@ impl Node {
     fn child(
         a: &Node,
         b: &Node,
-        rr: M,
-        rb: M,
-        ra: M,
+        [rr, rb, ra]: [M; 3],
+        same: M,
+        level: Level,
         masks: &mut Masks,
         slots: &mut dyn Slots,
     ) -> Node {
         if Self::same_slots(a, b) {
             let keep_a = masks.or(ra, rr);
             let keep_b = masks.or(rb, rr);
-            return Self::shared(a, b, [keep_a, keep_b], rr, masks, slots);
+            let deletes = masks.and_not(rr, same);
+            return Self::shared(a, b, [keep_a, keep_b], deletes, level, masks, slots);
         }
         if a.leaf.is_none() && !a.fields.is_empty() && a.fields == b.fields && a.obj == b.obj {
             match b.leaf {
@@ -495,7 +550,8 @@ impl Node {
         if rr != M::None && a_object && b_object && (a_dyn || b_dyn) {
             {
                 let present = masks.produced();
-                let slot = slots.merge_rows(a.clone(), b.clone(), [rr, rb, ra], present);
+                let parts = [masks.and_not(rr, same), rb, masks.or(ra, same)];
+                let slot = slots.merge_rows(a.clone(), b.clone(), parts, present, level);
                 return Node {
                     leaf: Some(Ref { slot, present }),
                     obj: None,
@@ -508,6 +564,7 @@ impl Node {
             Some(leaf) => masks.valued(leaf.slot),
             None => M::None,
         };
+        let vb = masks.or(vb, same);
         let keep_b = masks.and(rb, pb);
         let set_b = {
             let x = masks.and(rr, pb);
@@ -563,7 +620,13 @@ impl Node {
         let ra2 = masks.and(oa, keep);
         let fields = match a.fields.is_empty() && b.fields.is_empty() {
             true => Vec::new(),
-            false => Self::fields(a, b, rr2, rb2, ra2, masks, slots),
+            false => {
+                let known = masks.and(same, rr2);
+                let rest = masks.and_not(rr2, same);
+                let found = Self::equal(a, b, rest, masks, slots);
+                let same = masks.or(known, found);
+                Self::fields(a, b, [rr2, rb2, ra2], same, masks, slots)
+            }
         };
         Node {
             leaf,
@@ -596,21 +659,25 @@ impl Node {
         b: &Node,
         keep: [M; 2],
         deletes: M,
+        level: Level,
         masks: &mut Masks,
         slots: &mut dyn Slots,
     ) -> Node {
         let [keep_a, keep_b] = keep;
         let leaf = match (a.leaf, b.leaf) {
             (Some(x), Some(y)) => {
-                let valued = match slots.shape(y.slot) {
-                    Shape::Null => M::None,
-                    _ => masks.valued(y.slot),
+                let null = match slots.shape(y.slot) {
+                    Shape::Null => y.present,
+                    _ => {
+                        let valued = masks.valued(y.slot);
+                        masks.and_not(y.present, valued)
+                    }
                 };
-                let kept = masks.or(valued, x.present);
-                let dropped = masks.and_not(deletes, kept);
+                let deleted = masks.and(deletes, null);
                 let from_a = masks.and(x.present, keep_a);
+                let from_a = masks.and_not(from_a, deleted);
                 let from_b = masks.and(y.present, keep_b);
-                let from_b = masks.and_not(from_b, dropped);
+                let from_b = masks.and_not(from_b, deleted);
                 Some(Ref {
                     slot: x.slot,
                     present: masks.or(from_a, from_b),
@@ -628,12 +695,20 @@ impl Node {
         };
         let both = masks.and(a.obj(), b.obj());
         let inner = masks.and(deletes, both);
+        let same = match level {
+            Level::Patch => M::None,
+            _ => Self::equal(a, b, inner, masks, slots),
+        };
+        let inner = masks.and_not(inner, same);
         let fields = a
             .fields
             .iter()
             .filter_map(|(key, x)| {
                 let (_, y) = b.fields.iter().find(|(other, _)| other == key)?;
-                Some((key.clone(), Self::shared(x, y, keep, inner, masks, slots)))
+                Some((
+                    key.clone(),
+                    Self::shared(x, y, keep, inner, Level::Nested, masks, slots),
+                ))
             })
             .collect();
         Node { leaf, obj, fields }

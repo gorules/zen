@@ -19,7 +19,7 @@ pub(crate) struct Attributes;
 impl Attributes {
     pub fn item(pass_through: bool, item: &Variable, output: Variable) -> Variable {
         match pass_through {
-            true => item.clone().merge_clone(&output),
+            true => item.clone().patch_value(&output),
             false => output,
         }
     }
@@ -39,7 +39,7 @@ impl Attributes {
             None => output,
         };
         match pass_through {
-            true => input.clone().merge_clone(&output),
+            true => input.clone().patch_value(&output),
             false => output,
         }
     }

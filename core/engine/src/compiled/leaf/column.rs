@@ -898,6 +898,45 @@ impl<'a> Leaf<'a> {
         }
     }
 
+    pub fn keep_nulls(&self, rows: &mut [u64]) {
+        if let Some((source, positions)) = self.scatter_parts() {
+            let column = source.direct();
+            for (at, &row) in positions.iter().enumerate() {
+                if Bits::get(rows, row) && !source.null_in(column.as_ref(), at) {
+                    Bits::set(rows, row, false);
+                }
+            }
+            return;
+        }
+        let column = self.direct();
+        for at in 0..rows.len() {
+            let mut word = rows[at];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                if !self.null_in(column.as_ref(), at * 64 + bit) {
+                    rows[at] &= !(1u64 << bit);
+                }
+            }
+        }
+    }
+
+    fn direct(&self) -> Option<Column<'_>> {
+        match self {
+            Leaf::Input(_) | Leaf::Typed(_) | Leaf::Masked(_) | Leaf::Scattered(_) => {
+                Some(self.column())
+            }
+            _ => None,
+        }
+    }
+
+    fn null_in(&self, column: Option<&Column>, row: usize) -> bool {
+        match column {
+            Some(column) => ColumnBuilder::null_at(column, row),
+            None => self.null(row),
+        }
+    }
+
     pub fn valid_at(&self, row: usize) -> bool {
         match self {
             Leaf::Input(input) => input.column.resolved().valid(row),

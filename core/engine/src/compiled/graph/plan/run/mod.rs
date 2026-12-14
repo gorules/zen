@@ -1,6 +1,6 @@
 use crate::compiled::census::Census;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::view::{SlotId, M};
+use crate::compiled::graph::plan::view::{Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{JoinMode, Layout, Op, Program, SegEnd, SegPlan};
 use crate::compiled::graph::CompiledGraph;
 use crate::compiled::graph::Host;
@@ -117,6 +117,66 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    fn equal(
+        &mut self,
+        seg: &SegPlan,
+        a: &Node,
+        b: &Node,
+        rows: M,
+        nulls: &[[Ref; 2]],
+        positions: Option<&Rc<[usize]>>,
+    ) -> Vec<u64> {
+        let words = self.store.rows.div_ceil(64);
+        let mut wanted = self.store.mask(seg, rows).to_vec();
+        if let Some(positions) = positions {
+            let mut live = vec![0u64; words];
+            positions
+                .iter()
+                .for_each(|&row| Bits::set(&mut live, row, true));
+            wanted
+                .iter_mut()
+                .zip(&live)
+                .for_each(|(word, live)| *word &= live);
+        }
+        let mut found = vec![0u64; words];
+        if wanted.iter().all(|word| *word == 0) {
+            return found;
+        }
+        let mut null = |side: &Ref, into: &mut [u64]| {
+            let present = self.store.mask(seg, side.present);
+            into.iter_mut()
+                .zip(present.iter())
+                .for_each(|(word, present)| *word &= present);
+            if into.iter().any(|word| *word != 0) {
+                self.store.leaf(side.slot).keep_nulls(into);
+            }
+            into.iter().any(|word| *word != 0)
+        };
+        let mut candidates = vec![0u64; words];
+        for [ours, theirs] in nulls {
+            let mut both = wanted.clone();
+            if null(theirs, &mut both) && null(ours, &mut both) {
+                candidates
+                    .iter_mut()
+                    .zip(&both)
+                    .for_each(|(word, both)| *word |= both);
+            }
+        }
+        if candidates.iter().all(|word| *word == 0) {
+            return found;
+        }
+        let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
+        let eq = Store::equality(&sa, &sb, self.store.rows);
+        for (at, &word) in candidates.iter().enumerate() {
+            Bits::each(word, at * 64, |row| {
+                if Store::equal(&sa, &sb, &eq, row) {
+                    Bits::set(&mut found, row, true);
+                }
+            });
+        }
+        found
+    }
+
     async fn segment(
         &mut self,
         seg: &SegPlan,
@@ -229,6 +289,7 @@ impl<'a> Run<'_, 'a> {
                     b,
                     parts,
                     present,
+                    level,
                     out,
                 } => {
                     let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
@@ -243,6 +304,7 @@ impl<'a> Run<'_, 'a> {
                                 Bits::get(&rr, row),
                                 Bits::get(&rb, row),
                                 Bits::get(&ra, row),
+                                *level,
                                 row,
                             );
                             if value.is_some() {
@@ -253,6 +315,16 @@ impl<'a> Run<'_, 'a> {
                         .collect();
                     self.store.slots[*out as usize] = Some(Leaf::Any(values.into()));
                     self.store.produce(*present, bits.into());
+                }
+                Op::Equal {
+                    a,
+                    b,
+                    rows,
+                    nulls,
+                    out,
+                } => {
+                    let bits = self.equal(seg, a, b, *rows, nulls, positions);
+                    self.store.produce(*out, bits.into());
                 }
                 Op::Null { out } => {
                     self.store.slots[*out as usize] = Some(Leaf::nulls(self.store.rows));

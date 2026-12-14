@@ -108,15 +108,23 @@ impl Differential {
         out: &mut Vec<String>,
     ) {
         let row = Built::normalized(input.to_value());
+        let lossless = |case: &Case| {
+            let value = case.input.to_value();
+            Built::normalized(value.clone()) == value
+        };
+        let same = |case: &&&Case| Built::normalized(case.input.to_value()) == row;
         let matched = cases
             .iter()
-            .find(|c| Built::normalized(c.input.to_value()) == row);
+            .filter(same)
+            .find(|c| lossless(c))
+            .or_else(|| cases.iter().find(same));
         let exempt = |case: &Case| {
             case.engines
                 .as_ref()
                 .is_some_and(|e| e.covers(Mode::Columnar))
         };
         match matched {
+            Some(case) if exempt(case) && !lossless(case) => {}
             Some(case) if exempt(case) => {
                 let got = got.clone().map(|v| Variable::from(v));
                 let want = want.clone().map(|v| Variable::from(v));

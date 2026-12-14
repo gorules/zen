@@ -431,7 +431,19 @@ impl Variable {
 
     pub fn merge_value(&self, patch: &Variable) -> Variable {
         let mut new_self = self.shallow_clone();
-        let _ = merge_by_value(&mut new_self, patch, true);
+        let _ = merge_by_value(&mut new_self, patch, true, false);
+        new_self
+    }
+
+    pub fn patch_value(&self, patch: &Variable) -> Variable {
+        let mut new_self = self.shallow_clone();
+        let _ = merge_by_value(&mut new_self, patch, true, true);
+        new_self
+    }
+
+    pub fn merge_nested(&self, patch: &Variable) -> Variable {
+        let mut new_self = self.shallow_clone();
+        let _ = merge_by_value(&mut new_self, patch, false, false);
         new_self
     }
 
@@ -515,7 +527,7 @@ enum MergeStrategy {
     CloneOnWrite,
 }
 
-fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool) -> bool {
+fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes: bool) -> bool {
     if top_level {
         match patch {
             Variable::Array(_) => {
@@ -535,17 +547,30 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool) -> bool
         }
         return false;
     };
-    if Rc::ptr_eq(doc_ref, patch_ref) || !top_level && *doc_ref.borrow() == *patch_ref.borrow() {
+    let same = Rc::ptr_eq(doc_ref, patch_ref);
+    let doc_ref = doc_ref.clone();
+    let current = doc_ref.borrow();
+    let patch = patch_ref.borrow();
+    let unchanged = match top_level && deletes {
+        true => {
+            same && !patch
+                .iter()
+                .any(|(_, value)| matches!(value, Variable::Null))
+        }
+        false => {
+            same || patch.iter().any(|(key, value)| {
+                matches!(value, Variable::Null) && matches!(current.get(key), Some(Variable::Null))
+            }) && *current == *patch
+        }
+    };
+    if unchanged {
         return false;
     }
-
-    let doc_ref = doc_ref.clone();
-    let patch = patch_ref.borrow();
-    let merged = doc_ref
-        .borrow()
-        .merge_cow(&patch, |entry, value| merge_by_value(entry, value, false));
-    match merged {
+    match current.merge_cow(&patch, |entry, value| {
+        merge_by_value(entry, value, false, false)
+    }) {
         Some(Some(map)) => {
+            drop(current);
             *doc = Variable::from_object(map);
             return true;
         }
@@ -553,22 +578,34 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool) -> bool
         None => {}
     }
 
-    let mut map = doc_ref.borrow().clone();
-    let mut changed = false;
+    let mut map: Option<VariableMap> = None;
     for (key, value) in patch.deref() {
-        changed |= match value {
-            Variable::Null => map.remove(key).is_some(),
-            _ => merge_by_value(
-                map.entry(key.clone()).or_insert(Variable::Null),
-                value,
-                false,
-            ),
-        };
+        match value {
+            Variable::Null => {
+                if current.contains_key(key) {
+                    map.get_or_insert_with(|| current.clone()).remove(key);
+                }
+            }
+            _ => {
+                let mut entry = current
+                    .get(key)
+                    .map_or(Variable::Null, Variable::shallow_clone);
+                if merge_by_value(&mut entry, value, false, false) {
+                    *map.get_or_insert_with(|| current.clone())
+                        .entry(key.clone())
+                        .or_insert(Variable::Null) = entry;
+                }
+            }
+        }
     }
-    if changed {
-        *doc = Variable::from_object(map);
+    drop(current);
+    match map {
+        Some(map) => {
+            *doc = Variable::from_object(map);
+            true
+        }
+        None => false,
     }
-    changed
 }
 
 fn merge_variables(

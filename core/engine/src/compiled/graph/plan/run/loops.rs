@@ -360,7 +360,7 @@ impl<'a> Run<'_, 'a> {
                         .map(|item| {
                             let value = values.get(item).cloned().unwrap_or(Variable::Null);
                             match pass_through {
-                                true => Records::object(&fields, item).merge_clone(&value),
+                                true => Records::object(&fields, item).patch_value(&value),
                                 false => value,
                             }
                         })

@@ -187,6 +187,12 @@ fn chained(nodes: Vec<Value>) -> Value {
 }
 
 fn batch_rows_match_single_rows(graph: &Value, rows: &[Value]) {
+    batch_rows_match(graph, rows, |row| {
+        outcomes(EngineVersion::V1, Path::Repeated, graph, row).remove(0)
+    });
+}
+
+fn batch_rows_match(graph: &Value, rows: &[Value], want: impl Fn(&Value) -> Value) {
     let content: DecisionContent = serde_json::from_value(graph.clone()).unwrap();
     let decision = DecisionEngine::default()
         .with_version(EngineVersion::V2)
@@ -202,8 +208,7 @@ fn batch_rows_match_single_rows(graph: &Value, rows: &[Value]) {
         let got = got
             .map(|response| response.result.to_value())
             .unwrap_or_else(|error| json!({"error": error.to_string()}));
-        let want = outcomes(EngineVersion::V1, Path::Repeated, graph, row).remove(0);
-        assert_eq!(got, want, "row {at}");
+        assert_eq!(got, want(row), "row {at}");
     }
 }
 
@@ -1344,54 +1349,74 @@ fn a_table_reading_the_whole_root_sees_the_tested_value_under_its_key() {
 }
 
 #[test]
-fn a_value_read_from_an_earlier_node_merges_like_a_copy() {
-    let graph = chained(vec![
-        json!({"id": "n2", "name": "n2", "type": "expressionNode", "content": {"expressions": [
-            {"id": "a", "key": "a", "value": "{b: {res: null}}"}
-        ]}}),
-        json!({"id": "n3", "name": "n3", "type": "expressionNode", "content": {
-            "passThrough": true,
-            "expressions": [{"id": "b", "key": "a", "value": "$nodes.n2.a"}]
-        }}),
-    ]);
-    same_on_every_path(&graph, &json!({}), json!({"a": {"b": {}}}));
-    batch_rows_match_single_rows(&graph, &[json!({}), json!({"x": 1})]);
+fn a_value_read_from_an_earlier_node_merges_like_the_same_value_read_directly() {
+    let graph = |source: &str| {
+        chained(vec![
+            json!({"id": "n2", "name": "n2", "type": "expressionNode", "content": {"expressions": [
+                {"id": "a", "key": "a", "value": "{b: {res: null}}"}
+            ]}}),
+            json!({"id": "n3", "name": "n3", "type": "expressionNode", "content": {
+                "passThrough": true,
+                "expressions": [{"id": "b", "key": "a", "value": source}]
+            }}),
+        ])
+    };
+    let want = json!({"a": {"b": {"res": null}}});
+    same_on_every_path(&graph("a"), &json!({}), want.clone());
+    same_on_paths_of(
+        &[EngineVersion::V2],
+        &graph("$nodes.n2.a"),
+        &json!({}),
+        want,
+    );
+    let rows = [json!({}), json!({"x": 1})];
+    for source in ["a", "$nodes.n2.a"] {
+        batch_rows_match(&graph(source), &rows, |row| {
+            outcomes(EngineVersion::V1, Path::Repeated, &graph("a"), row).remove(0)
+        });
+    }
 }
 
 #[test]
-fn a_pass_through_writing_a_value_back_keeps_or_drops_nulls_like_version_1() {
+fn a_pass_through_writing_a_value_back_keeps_its_nulls_wherever_it_was_read() {
     let expression = |id: &str, pass: bool, key: &str, value: &str| {
         json!({"id": id, "name": id, "type": "expressionNode", "content": {
             "passThrough": pass,
             "expressions": [{"id": format!("{id}e"), "key": key, "value": value}]
         }})
     };
+    let written = |source: &str| {
+        chained(vec![
+            expression("n1", false, "x", "{k: a}"),
+            expression("n2", true, "x", source),
+        ])
+    };
     let cases = [
-        chained(vec![
-            expression("n1", false, "x", "{k: a}"),
-            expression("n2", true, "x", "x"),
-        ]),
-        chained(vec![
-            expression("n1", false, "x", "{k: a}"),
-            expression("n2", true, "x", "$nodes.n1.x"),
-        ]),
-        chained(vec![expression("n1", true, "a", "$nodes.in.a")]),
-        chained(vec![expression("n1", true, "obj", "obj")]),
+        (written("x"), written("x")),
+        (written("$nodes.n1.x"), written("x")),
+        (
+            chained(vec![expression("n1", true, "a", "$nodes.in.a")]),
+            chained(vec![expression("n1", true, "a", "a")]),
+        ),
+        (
+            chained(vec![expression("n1", true, "obj", "obj")]),
+            chained(vec![expression("n1", true, "obj", "obj")]),
+        ),
     ];
     let rows = [
         json!({}),
         json!({"a": {"p": null, "q": 1}, "obj": {"x": {"y": null}, "k": null, "v": 1}}),
     ];
-    for (at, graph) in cases.iter().enumerate() {
+    for (at, (graph, direct)) in cases.iter().enumerate() {
+        let want = |row: &Value| outcomes(EngineVersion::V1, Path::Repeated, direct, row).remove(0);
         for row in &rows {
-            let want = outcomes(EngineVersion::V1, Path::Repeated, graph, row).remove(0);
             for path in [Path::Repeated, Path::Compiled, Path::Batch] {
                 for got in outcomes(EngineVersion::V2, path, graph, row) {
-                    assert_eq!(got, want, "case {at} {path:?} {row}");
+                    assert_eq!(got, want(row), "case {at} {path:?} {row}");
                 }
             }
         }
-        batch_rows_match_single_rows(graph, &rows);
+        batch_rows_match(graph, &rows, want);
     }
 }
 

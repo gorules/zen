@@ -18,7 +18,7 @@ use petgraph::prelude::NodeIndex;
 use refusal::{ChildRefusal, Hosted, Refusal};
 use std::sync::{Arc, OnceLock, RwLock};
 use subgraphs::{Closure, Subgraphs};
-use view::{Masks, Node, Ref, Resolved, Shape, SlotId, Slots, M};
+use view::{Level, Masks, Node, Ref, Resolved, Shape, SlotId, Slots, M};
 use zen_expression::lane::{
     Binding as Site, Columns, Dictionary, Kind as LaneKind, LaneProgram, Values,
 };
@@ -168,7 +168,15 @@ pub(crate) enum Op {
         b: Node,
         parts: [M; 3],
         present: M,
+        level: Level,
         out: SlotId,
+    },
+    Equal {
+        a: Node,
+        b: Node,
+        rows: M,
+        nulls: Vec<[Ref; 2]>,
+        out: M,
     },
     Rows(Box<RowsOp>),
     Join {
@@ -297,16 +305,27 @@ impl Slots for Catalog {
         self.slots[slot as usize].shape
     }
 
-    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M) -> SlotId {
+    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId {
         let out = self.slot(Shape::Dyn);
         self.ops.push(Op::MergeRows {
             a,
             b,
             parts,
             present,
+            level,
             out,
         });
         out
+    }
+
+    fn equal(&mut self, a: Node, b: Node, rows: M, nulls: Vec<[Ref; 2]>, out: M) {
+        self.ops.push(Op::Equal {
+            a,
+            b,
+            rows,
+            nulls,
+            out,
+        });
     }
 
     fn select(&mut self, a: Ref, b: Ref, take: M, _present: M) -> SlotId {
@@ -719,7 +738,13 @@ impl<'g> Builder<'g> {
             let out = Node::root(M::All);
             self.results.push((node, out.clone()));
             return match transform.pass_through {
-                true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
+                true => Node::merge(
+                    input,
+                    &out,
+                    Level::Patch,
+                    &mut self.masks,
+                    &mut self.catalog,
+                ),
                 false => out,
             };
         }
@@ -835,7 +860,13 @@ impl<'g> Builder<'g> {
         }
         self.results.push((node, out.clone()));
         match transform.pass_through {
-            true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
+            true => Node::merge(
+                input,
+                &out,
+                Level::Patch,
+                &mut self.masks,
+                &mut self.catalog,
+            ),
             false => out,
         }
     }
@@ -873,7 +904,13 @@ impl<'g> Builder<'g> {
         };
         self.results.push((node, out.clone()));
         match transform.pass_through {
-            true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
+            true => Node::merge(
+                input,
+                &out,
+                Level::Patch,
+                &mut self.masks,
+                &mut self.catalog,
+            ),
             false => out,
         }
     }
@@ -995,7 +1032,13 @@ impl<'g> Builder<'g> {
         };
         self.results.push((node, out.clone()));
         match transform.pass_through && !replaced {
-            true => Node::merge(input, &out, &mut self.masks, &mut self.catalog),
+            true => Node::merge(
+                input,
+                &out,
+                Level::Patch,
+                &mut self.masks,
+                &mut self.catalog,
+            ),
             false => out,
         }
     }
@@ -1218,7 +1261,13 @@ impl<'g> Builder<'g> {
             None => out,
         };
         match attributes.pass_through {
-            true => Ok(Node::merge(input, &out, &mut self.masks, &mut self.catalog)),
+            true => Ok(Node::merge(
+                input,
+                &out,
+                Level::Patch,
+                &mut self.masks,
+                &mut self.catalog,
+            )),
             false => Ok(out),
         }
     }
@@ -1361,7 +1410,13 @@ impl<'g> Builder<'g> {
         let output = Node::wrap(leaf, path);
         self.results.push((node, output.clone()));
         match transform.pass_through {
-            true => Node::merge(input, &output, &mut self.masks, &mut self.catalog),
+            true => Node::merge(
+                input,
+                &output,
+                Level::Patch,
+                &mut self.masks,
+                &mut self.catalog,
+            ),
             false => output,
         }
     }
@@ -1474,7 +1529,13 @@ impl<'g> Builder<'g> {
             None => Node::root(M::All),
         };
         for parent in parents {
-            acc = Node::merge(&acc, parent, &mut self.masks, &mut self.catalog);
+            acc = Node::merge(
+                &acc,
+                parent,
+                Level::Join,
+                &mut self.masks,
+                &mut self.catalog,
+            );
         }
         acc
     }
@@ -1577,7 +1638,13 @@ impl<'g> Builder<'g> {
                     false => {
                         let mut acc = Node::root(M::All);
                         for view in &views {
-                            acc = Node::merge(&acc, view, &mut self.masks, &mut self.catalog);
+                            acc = Node::merge(
+                                &acc,
+                                view,
+                                Level::Join,
+                                &mut self.masks,
+                                &mut self.catalog,
+                            );
                         }
                         acc
                     }

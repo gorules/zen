@@ -1,5 +1,5 @@
 use crate::compiled::graph::errors::SharedErrors;
-use crate::compiled::graph::plan::view::{Expr, MaskId, Node, Ref, SlotId, M};
+use crate::compiled::graph::plan::view::{Expr, Level, MaskId, Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{SegPlan, Source};
 use crate::compiled::leaf::{Bits, Dict, Leaf, Records};
 use crate::compiled::shred::Normalizer;
@@ -17,6 +17,12 @@ pub(super) struct Shaped<'a> {
     obj: Option<Rc<[u64]>>,
     fields: Vec<(Symbol, Shaped<'a>)>,
     same: Vec<Option<usize>>,
+}
+
+pub(super) struct Equality {
+    valued: (Option<Vec<u64>>, Option<Vec<u64>>),
+    pairs: Vec<(usize, usize, Equality)>,
+    only: (Vec<usize>, Vec<usize>),
 }
 
 struct Shared<'a> {
@@ -491,6 +497,7 @@ impl<'a> Store<'a> {
         rr: bool,
         rb: bool,
         ra: bool,
+        level: Level,
         row: usize,
     ) -> Option<Variable> {
         if ra {
@@ -509,9 +516,13 @@ impl<'a> Store<'a> {
         match (&patch, Self::exists(a, row)) {
             (Variable::Null, _) => None,
             (Variable::Object(_), true) => {
-                let mut doc = Self::object(a, row);
+                let doc = Self::object(a, row);
                 Some(match doc {
-                    Variable::Object(_) => doc.merge_clone(&patch),
+                    Variable::Object(_) => match level {
+                        Level::Patch => doc.patch_value(&patch),
+                        Level::Join => doc.merge_value(&patch),
+                        Level::Nested => doc.merge_nested(&patch),
+                    },
                     _ => patch,
                 })
             }
@@ -540,6 +551,78 @@ impl<'a> Store<'a> {
             }
         }
         Some(Variable::from_object(map))
+    }
+
+    pub(super) fn equality(a: &Shaped<'a>, b: &Shaped<'a>, rows: usize) -> Equality {
+        let valued = |shape: &Shaped<'a>| shape.leaf.as_ref().map(|(leaf, _)| leaf.valued(rows));
+        let mut pairs = Vec::new();
+        let mut only = (Vec::new(), Vec::new());
+        for (at, (key, x)) in a.fields.iter().enumerate() {
+            match b.fields.iter().position(|(other, _)| other == key) {
+                Some(to) => pairs.push((at, to, Self::equality(x, &b.fields[to].1, rows))),
+                None => only.0.push(at),
+            }
+        }
+        for (at, (key, _)) in b.fields.iter().enumerate() {
+            if !a.fields.iter().any(|(other, _)| other == key) {
+                only.1.push(at);
+            }
+        }
+        Equality {
+            valued: (valued(a), valued(b)),
+            pairs,
+            only,
+        }
+    }
+
+    fn slot<'s>(
+        shape: &'s Shaped<'a>,
+        valued: Option<&Vec<u64>>,
+        row: usize,
+    ) -> Option<(&'s Leaf<'a>, bool)> {
+        shape
+            .leaf
+            .as_ref()
+            .filter(|(_, present)| Bits::get(present, row))
+            .map(|(leaf, _)| (leaf, valued.is_some_and(|bits| Bits::get(bits, row))))
+    }
+
+    pub(super) fn equal(a: &Shaped<'a>, b: &Shaped<'a>, eq: &Equality, row: usize) -> bool {
+        let obj = |shape: &Shaped<'a>| shape.obj.as_ref().is_some_and(|obj| Bits::get(obj, row));
+        match (
+            Self::slot(a, eq.valued.0.as_ref(), row),
+            Self::slot(b, eq.valued.1.as_ref(), row),
+        ) {
+            (Some((_, false)), Some((_, false))) => true,
+            (Some((_, false)), Some(_)) | (Some(_), Some((_, false))) => false,
+            (Some((x, true)), Some((y, true))) => x.get(row) == y.get(row),
+            (Some((_, false)), None) | (None, Some((_, false))) => false,
+            (Some((x, true)), None) => obj(b) && x.get(row) == Self::object(b, row),
+            (None, Some((y, true))) => obj(a) && Self::object(a, row) == y.get(row),
+            (None, None) => match (obj(a), obj(b)) {
+                (false, false) => true,
+                (true, true) => {
+                    eq.only
+                        .0
+                        .iter()
+                        .all(|&at| !Self::exists(&a.fields[at].1, row))
+                        && eq
+                            .only
+                            .1
+                            .iter()
+                            .all(|&at| !Self::exists(&b.fields[at].1, row))
+                        && eq.pairs.iter().all(|(x, y, eq)| {
+                            let (x, y) = (&a.fields[*x].1, &b.fields[*y].1);
+                            match (Self::exists(x, row), Self::exists(y, row)) {
+                                (false, false) => true,
+                                (true, true) => Self::equal(x, y, eq, row),
+                                _ => false,
+                            }
+                        })
+                }
+                _ => false,
+            },
+        }
     }
 
     pub(super) fn object(shape: &Shaped<'a>, row: usize) -> Variable {

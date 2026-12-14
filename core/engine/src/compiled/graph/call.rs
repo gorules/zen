@@ -209,6 +209,23 @@ impl Call<'_> {
         }
     }
 
+    pub(crate) async fn documented(
+        &self,
+        graph: &Arc<Content>,
+        input: Variable,
+        context: &EvaluationContext,
+    ) -> Result<crate::compiled::trace::GraphResult, Box<dyn Error>> {
+        let compiled = Self::compiled(graph)?;
+        let content = compiled.schemas(graph, self.extensions.loader()).await;
+        let extensions = self.sub_extensions(&content, context);
+        let inputs = std::slice::from_ref(&input);
+        let mut results = Box::pin(compiled.traced_inputs(&content, &extensions, inputs)).await;
+        Ok(match results.is_empty() {
+            true => Err(Box::new(EvaluationError::DepthLimitExceeded)),
+            false => results.swap_remove(0),
+        })
+    }
+
     pub(crate) async fn traced(
         &self,
         graph: &Arc<Content>,

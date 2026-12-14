@@ -445,7 +445,7 @@ impl<'a> Leaf<'a> {
         }
     }
 
-    fn scalar(&self) -> bool {
+    pub fn scalar(&self) -> bool {
         if let Leaf::Dated(dated) = self {
             return dated.dense().scalar();
         }
@@ -602,72 +602,200 @@ impl<'a> Leaf<'a> {
         }
         type Fast<K> =
             std::collections::HashMap<K, u32, std::hash::BuildHasherDefault<ahash::AHasher>>;
-        let mut numbers: Fast<(i128, u32)> = Default::default();
-        let mut texts: Fast<zen_types::symbol::Symbol> = Default::default();
-        let mut next = 5u32;
-        let mut number = |key: (i128, u32)| {
-            *numbers.entry(key).or_insert_with(|| {
-                next += 1;
-                next - 1
+        fn intern<K: std::hash::Hash + Eq>(map: &mut Fast<K>, next: &mut u32, key: K) -> u32 {
+            *map.entry(key).or_insert_with(|| {
+                *next += 1;
+                *next - 1
             })
+        }
+        let mut next = 0u32;
+        let mut fixed = [u32::MAX; 3];
+        let mut slot = |at: usize, next: &mut u32| {
+            if fixed[at] == u32::MAX {
+                fixed[at] = *next;
+                *next += 1;
+            }
+            fixed[at]
         };
         let typed = !matches!(self, Leaf::Any(_) | Leaf::Records(_) | Leaf::Templated(_));
         let column = typed.then(|| self.column());
+        let null = |column: &Column, row: usize| ColumnBuilder::null_at(column, row);
         let codes: Vec<u32> = match column.map(|column| (column, column.values)) {
             Some((column, Values::Dict { values, .. }))
                 if !matches!(values, Dictionary::Any(_)) =>
             {
+                let mut table: Vec<u32> = Vec::new();
+                let mut entries: Vec<u8> = Vec::new();
                 (0..rows)
-                    .map(|row| match ColumnBuilder::null_at(&column, row) {
-                        true => 0,
-                        false => column.code(row).map_or(0, |code| 5 + code as u32),
+                    .map(|row| {
+                        let code = column.valid(row).then(|| column.code(row)).flatten();
+                        let Some(code) = code.filter(|&code| {
+                            if code >= entries.len() {
+                                entries.resize(code + 1, 0);
+                            }
+                            if entries[code] == 0 {
+                                entries[code] = 1 + u8::from(values.valid(code));
+                            }
+                            entries[code] == 2
+                        }) else {
+                            return slot(0, &mut next);
+                        };
+                        let code = code + 1;
+                        if code >= table.len() {
+                            table.resize(code + 1, u32::MAX);
+                        }
+                        if table[code] == u32::MAX {
+                            table[code] = next;
+                            next += 1;
+                        }
+                        table[code]
                     })
                     .collect()
             }
-            Some((column, Values::Scaled { mant, scale })) => (0..rows)
-                .map(|row| match ColumnBuilder::null_at(&column, row) {
-                    true => 0,
-                    false => number((i128::from(mant[row]), u32::from(scale[row]) | 1 << 31)),
-                })
-                .collect(),
-            _ => {
-                let mut next = 1u32 << 30;
+            Some((column, Values::Scaled { mant, scale })) => {
+                let mut numbers: Fast<(i64, u8)> =
+                    Fast::with_capacity_and_hasher(rows, Default::default());
                 (0..rows)
-                    .map(|row| match self.listed(row) {
-                        Some((records, at)) => match records.range(at) {
-                            Some(_) => Variable::empty_array(),
-                            None => Variable::Null,
-                        },
-                        None => self.get(row),
+                    .map(|row| match !column.valid(row) {
+                        true => slot(0, &mut next),
+                        false => intern(&mut numbers, &mut next, (mant[row], scale[row])),
                     })
-                    .map(|value| match value {
-                        Variable::Null => 0,
-                        Variable::Array(_) | Variable::Object(_) => 1,
-                        Variable::Dynamic(_) => 2,
-                        Variable::Bool(flag) => 3 + u32::from(flag),
-                        Variable::Number(d) => number((d.mantissa(), d.scale())),
-                        Variable::String(text) => *texts.entry(text).or_insert_with(|| {
+                    .collect()
+            }
+            Some((column, Values::I64(values))) => {
+                let mut numbers: Fast<i64> =
+                    Fast::with_capacity_and_hasher(rows, Default::default());
+                (0..rows)
+                    .map(|row| match !column.valid(row) {
+                        true => slot(0, &mut next),
+                        false => intern(&mut numbers, &mut next, values[row]),
+                    })
+                    .collect()
+            }
+            Some((column, Values::F64(values))) => {
+                let mut numbers: Fast<u64> =
+                    Fast::with_capacity_and_hasher(rows, Default::default());
+                (0..rows)
+                    .map(|row| match null(&column, row) {
+                        true => slot(0, &mut next),
+                        false => intern(&mut numbers, &mut next, values[row].to_bits()),
+                    })
+                    .collect()
+            }
+            Some((column, Values::Bool { .. })) => (0..rows)
+                .map(
+                    |row| match column.valid(row).then(|| column.boolean(row)).flatten() {
+                        None => slot(0, &mut next),
+                        Some(flag) => slot(1 + usize::from(flag), &mut next),
+                    },
+                )
+                .collect(),
+            Some((
+                column,
+                Values::Utf8 { .. }
+                | Values::Text { .. }
+                | Values::LargeUtf8 { .. }
+                | Values::Strs(_),
+            )) => {
+                let mut texts: Fast<&str> =
+                    Fast::with_capacity_and_hasher(rows, Default::default());
+                (0..rows)
+                    .map(|row| match (column.valid(row), column.text(row)) {
+                        (false, _) => slot(0, &mut next),
+                        (true, Some(text)) => intern(&mut texts, &mut next, text),
+                        (true, None) => {
                             next += 1;
                             next - 1
-                        }),
+                        }
+                    })
+                    .collect()
+            }
+            _ => {
+                let mut numbers: Fast<(i128, u32)> = Default::default();
+                let mut texts: Fast<zen_types::symbol::Symbol> = Default::default();
+                let mut literals: Fast<(u64, u64)> = Default::default();
+                let mut containers = u32::MAX;
+                let mut dynamics = u32::MAX;
+                (0..rows)
+                    .map(|row| {
+                        if let Some((id, code, _)) = self.literal(row) {
+                            return intern(&mut literals, &mut next, (id, code));
+                        }
+                        let value = match self.listed(row) {
+                            Some((records, at)) => match records.range(at) {
+                                Some(_) => Variable::empty_array(),
+                                None => Variable::Null,
+                            },
+                            None => self.get(row),
+                        };
+                        let once = |cell: &mut u32, next: &mut u32| {
+                            if *cell == u32::MAX {
+                                *cell = *next;
+                                *next += 1;
+                            }
+                            *cell
+                        };
+                        match value {
+                            Variable::Null => slot(0, &mut next),
+                            Variable::Bool(flag) => slot(1 + usize::from(flag), &mut next),
+                            Variable::Array(_) | Variable::Object(_) => {
+                                once(&mut containers, &mut next)
+                            }
+                            Variable::Dynamic(_) => once(&mut dynamics, &mut next),
+                            Variable::Number(d) => {
+                                intern(&mut numbers, &mut next, (d.mantissa(), d.scale()))
+                            }
+                            Variable::String(text) => intern(&mut texts, &mut next, text),
+                        }
                     })
                     .collect()
             }
         };
-        let mut dense: Fast<u32> = Default::default();
-        let codes: Vec<u32> = codes
-            .into_iter()
-            .map(|code| {
-                let next = dense.len() as u32;
-                *dense.entry(code).or_insert(next)
-            })
-            .collect();
-        (codes, dense.len().max(1) as u32)
+        (codes, next.max(1))
+    }
+
+    pub fn literal(&self, row: usize) -> Option<(u64, u64, bool)> {
+        match self {
+            Leaf::Templated(templated) => {
+                let code = u64::try_from(*templated.codes.get(row)?).ok()?;
+                let literal = templated.template(row)?;
+                let id = Rc::as_ptr(&templated.templates) as *const Literal as usize as u64;
+                let container = matches!(literal, Literal::Array(_) | Literal::Object(_));
+                Some((id, code, container))
+            }
+            Leaf::Picked(_) | Leaf::Stitched(_) => {
+                let (leaf, at) = self.source(row)?;
+                leaf.literal(at)
+            }
+            Leaf::Masked(masked) => match Bits::get(masked.bits(), row) {
+                true => masked.inner.literal(row),
+                false => None,
+            },
+            Leaf::Typed(typed) => match &typed.values {
+                super::array::Store::Coded { codes, dict } if typed.valid(row) => {
+                    let code = u64::try_from(*codes.get(row)?).ok()?;
+                    let container = match &**dict {
+                        Dict::Any(values) => matches!(
+                            values.get(code as usize)?,
+                            Variable::Array(_) | Variable::Object(_)
+                        ),
+                        _ => false,
+                    };
+                    Some((Rc::as_ptr(dict) as usize as u64, code, container))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn words(&self, row: usize, key: &mut Vec<u64>) -> bool {
         if let Leaf::Dated(dated) = self {
             return dated.dense().words(row, key);
+        }
+        if let Some((id, code, _)) = self.literal(row) {
+            key.extend_from_slice(&[5, id, code]);
+            return true;
         }
         if matches!(self, Leaf::Any(_) | Leaf::Records(_)) {
             return false;
@@ -1027,12 +1155,7 @@ impl<'a> Leaf<'a> {
             }
             _ => {
                 let column = self.column();
-                match column.values {
-                    Values::Any(values) => {
-                        column.valid(row) && matches!(values.get(row), Some(Variable::Bool(true)))
-                    }
-                    _ => column.valid(row) && column.boolean(row) == Some(true),
-                }
+                column.valid(row) && column.boolean(row) == Some(true)
             }
         }
     }

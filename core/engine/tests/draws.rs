@@ -6,7 +6,6 @@ use support::columns::Built;
 use zen_engine::context::{parse_instant, parse_timezone, row_seed, unrowed_draws};
 use zen_engine::loader::MemoryLoader;
 use zen_engine::model::DecisionContent;
-use zen_engine::trace::TraceFormat;
 use zen_engine::{Decision, DecisionEngine, EvaluationOptions, Variable};
 
 const NOW: &str = "2026-11-04T09:30:00.125Z";
@@ -287,7 +286,7 @@ fn row(x: usize) -> Variable {
     Variable::from(json!({"x": x, "xs": xs, "items": items}))
 }
 
-fn options(trace: TraceFormat, seed: u64) -> EvaluationOptions {
+fn options(trace: bool, seed: u64) -> EvaluationOptions {
     EvaluationOptions {
         trace,
         now: parse_instant(NOW),
@@ -297,21 +296,16 @@ fn options(trace: TraceFormat, seed: u64) -> EvaluationOptions {
     }
 }
 
-fn restored(trace: Value, request: &Variable) -> Value {
-    let back = zen_engine::trace::restore(zen_engine::trace::RestoreArgs {
-        trace: zen_engine::trace::Input::Json(&trace.to_string()),
-        request: zen_engine::trace::Input::Variable(request),
-        documents: None,
-    })
-    .expect("restore");
-    serde_json::to_value(&back).unwrap()
-}
-
 fn untimed(v: Value) -> Value {
     match v {
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .filter(|(k, _)| k != "perf" && k != "performance" && k != "timings")
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "perf" | "performance" | "timings" | "timingColumns" | "msSinceRun"
+                    )
+                })
                 .map(|(k, x)| (k, untimed(x)))
                 .collect(),
         ),
@@ -321,8 +315,8 @@ fn untimed(v: Value) -> Value {
 }
 
 fn alone(d: &Decision, x: usize, seed: u64) -> (Value, Value) {
-    let r = block(d.evaluate_with_opts(row(x), options(TraceFormat::V1, seed))).unwrap();
-    let off = block(d.evaluate_with_opts(row(x), options(TraceFormat::Off, seed))).unwrap();
+    let r = block(d.evaluate_with_opts(row(x), options(true, seed))).unwrap();
+    let off = block(d.evaluate_with_opts(row(x), options(false, seed))).unwrap();
     let result = serde_json::to_value(&r.result).unwrap();
     assert_eq!(
         result,
@@ -335,7 +329,7 @@ fn alone(d: &Decision, x: usize, seed: u64) -> (Value, Value) {
 fn rows_match_alone(name: &str, d: &Decision, base: u64) -> Vec<Value> {
     let inputs: Vec<Variable> = (0..ROWS).map(row).collect();
     let singles: Vec<(Value, Value)> = (0..ROWS).map(|x| alone(d, x, row_seed(base, x))).collect();
-    for trace in [TraceFormat::V1, TraceFormat::Off] {
+    for trace in [true, false] {
         let runs = zen_engine::trace::testing::graph_runs();
         let batch = block(d.evaluate_batch(&inputs, options(trace, base)));
         assert_eq!(
@@ -376,7 +370,7 @@ fn columns_match_alone(name: &str, d: &Decision, base: u64, json: impl Fn(usize)
         .or_else(|| Built::new(&rows))
         .expect("columns");
     let columns = built.columns();
-    for trace in [TraceFormat::V1, TraceFormat::Off] {
+    for trace in [true, false] {
         let runs = zen_engine::trace::testing::graph_runs();
         let output = block(d.evaluate_columns(&columns, options(trace, base)));
         assert_eq!(
@@ -386,24 +380,21 @@ fn columns_match_alone(name: &str, d: &Decision, base: u64, json: impl Fn(usize)
         );
         for (x, row) in rows.iter().enumerate() {
             let input = Variable::from(row.clone());
-            let single = block(
-                d.evaluate_with_opts(input.clone(), options(TraceFormat::V1, row_seed(base, x))),
-            )
-            .unwrap();
+            let single =
+                block(d.evaluate_with_opts(input.clone(), options(true, row_seed(base, x))))
+                    .unwrap();
             let got = serde_json::to_value(output.row(x)).unwrap();
             assert_eq!(
                 got,
                 serde_json::to_value(&single.result).unwrap(),
                 "{name}: columnar row {x} ({trace:?})"
             );
-            if trace == TraceFormat::V1 {
+            if trace {
                 let t: Value = serde_json::from_str(&output.trace_json(x).unwrap()).unwrap();
-                let doc = serde_json::to_value(single.trace.unwrap()).unwrap();
-                assert_eq!(
-                    untimed(restored(t, &input)),
-                    untimed(restored(doc, &input)),
-                    "{name}: columnar trace {x}"
-                );
+                let doc: Value =
+                    serde_json::from_str(&serde_json::to_string(&single.trace.unwrap()).unwrap())
+                        .unwrap();
+                assert_eq!(untimed(t), untimed(doc), "{name}: columnar trace {x}");
             }
         }
     }
@@ -514,8 +505,8 @@ fn switch_branches_draw_per_row() {
 #[test]
 fn rows_with_different_seeds_differ() {
     let d = top_level();
-    let a = block(d.evaluate_with_opts(row(1), options(TraceFormat::Off, 1))).unwrap();
-    let b = block(d.evaluate_with_opts(row(1), options(TraceFormat::Off, 2))).unwrap();
+    let a = block(d.evaluate_with_opts(row(1), options(false, 1))).unwrap();
+    let b = block(d.evaluate_with_opts(row(1), options(false, 2))).unwrap();
     assert_ne!(
         serde_json::to_value(a.result).unwrap(),
         serde_json::to_value(b.result).unwrap()
@@ -562,7 +553,7 @@ fn policy_input(x: usize) -> Value {
     json!({"customer": {"age": x, "companies": companies}})
 }
 
-fn policy_request(x: usize, trace: TraceFormat) -> zen_engine::policy::EvaluateRequest {
+fn policy_request(x: usize, trace: bool) -> zen_engine::policy::EvaluateRequest {
     zen_engine::policy::EvaluateRequest {
         policy_path: Arc::from("policy"),
         input: Variable::from(policy_input(x)),
@@ -593,10 +584,10 @@ fn policy_rows_draw_from_their_streams() {
         .map(|x| {
             let seed = row_seed(base, x);
             let traced = ws
-                .evaluate_pinned(&policy_request(x, TraceFormat::V1), &pinned(seed))
+                .evaluate_pinned(&policy_request(x, true), &pinned(seed))
                 .unwrap();
             let plain = ws
-                .evaluate_pinned(&policy_request(x, TraceFormat::Off), &pinned(seed))
+                .evaluate_pinned(&policy_request(x, false), &pinned(seed))
                 .unwrap();
             let value = serde_json::to_value(&traced.output).unwrap();
             assert_eq!(
@@ -607,7 +598,7 @@ fn policy_rows_draw_from_their_streams() {
             (value, policy_trace(&traced))
         })
         .collect();
-    for trace in [TraceFormat::V1, TraceFormat::Off] {
+    for trace in [true, false] {
         let requests: Vec<_> = (0..ROWS).map(|x| policy_request(x, trace)).collect();
         let batch = ws.evaluate_batch_pinned(&requests, &pinned(base));
         for (x, result) in batch.into_iter().enumerate() {
@@ -617,7 +608,7 @@ fn policy_rows_draw_from_their_streams() {
                 singles[x].0,
                 "policy batch row {x} ({trace:?})"
             );
-            if trace == TraceFormat::V1 {
+            if trace {
                 assert_eq!(policy_trace(&result), singles[x].1, "policy trace {x}");
             }
         }
@@ -653,7 +644,7 @@ fn engine_policy_batches_draw_per_row() {
         .with_version(zen_engine::EngineVersion::V2)
         .with_loader(loader);
     let inputs: Vec<Variable> = (0..ROWS).map(|x| Variable::from(policy_input(x))).collect();
-    for trace in [TraceFormat::V1, TraceFormat::Off] {
+    for trace in [true, false] {
         let batch = block(engine.evaluate_batch("policy", &inputs, options(trace, 31)));
         for (x, result) in batch.into_iter().enumerate() {
             let result = result.unwrap();
@@ -682,7 +673,7 @@ fn engine_policy_batches_draw_per_row() {
 }
 
 fn located(d: &Decision, x: usize, seed: u64) -> Value {
-    let result = block(d.evaluate_with_opts(row(x), options(TraceFormat::Off, seed))).unwrap();
+    let result = block(d.evaluate_with_opts(row(x), options(false, seed))).unwrap();
     serde_json::to_value(result.result).unwrap()
 }
 
@@ -1099,17 +1090,12 @@ fn policies_draw_by_block() {
         let singles: Vec<Value> = (0..ROWS)
             .map(|x| {
                 let r = ws
-                    .evaluate_pinned(
-                        &policy_request(x, TraceFormat::Off),
-                        &pinned(row_seed(131, x)),
-                    )
+                    .evaluate_pinned(&policy_request(x, false), &pinned(row_seed(131, x)))
                     .unwrap();
                 serde_json::to_value(&r.output).unwrap()
             })
             .collect();
-        let requests: Vec<_> = (0..ROWS)
-            .map(|x| policy_request(x, TraceFormat::Off))
-            .collect();
+        let requests: Vec<_> = (0..ROWS).map(|x| policy_request(x, false)).collect();
         let batch = ws.evaluate_batch_pinned(&requests, &pinned(131));
         for (x, result) in batch.into_iter().enumerate() {
             assert_eq!(
@@ -1142,7 +1128,7 @@ fn a_seed_is_written_only_when_a_row_draws() {
         &[],
     );
     let inputs: Vec<Variable> = (0..ROWS).map(row).collect();
-    let batch = block(d.evaluate_batch(&inputs, options(TraceFormat::V1, 9)));
+    let batch = block(d.evaluate_batch(&inputs, options(true, 9)));
     for (x, result) in batch.into_iter().enumerate() {
         let t = serde_json::to_value(result.unwrap().trace.unwrap()).unwrap();
         match x > 3 {
@@ -1201,17 +1187,12 @@ fn policy_tables_draw_per_row_by_rule_and_column() {
         let singles: Vec<Value> = (0..ROWS)
             .map(|x| {
                 let r = ws
-                    .evaluate_pinned(
-                        &policy_request(x, TraceFormat::Off),
-                        &pinned(row_seed(base, x)),
-                    )
+                    .evaluate_pinned(&policy_request(x, false), &pinned(row_seed(base, x)))
                     .unwrap();
                 serde_json::to_value(&r.output).unwrap()
             })
             .collect();
-        let requests: Vec<_> = (0..ROWS)
-            .map(|x| policy_request(x, TraceFormat::Off))
-            .collect();
+        let requests: Vec<_> = (0..ROWS).map(|x| policy_request(x, false)).collect();
         let batch = ws.evaluate_batch_pinned(&requests, &pinned(base));
         for (x, result) in batch.into_iter().enumerate() {
             assert_eq!(
@@ -1333,7 +1314,7 @@ fn dollars_hold(name: &str, rows: &[Value]) {
 fn dollar_singles(d: &Decision) -> Vec<Value> {
     (0..40)
         .map(|x| {
-            let r = block(d.evaluate_with_opts(row(x % ROWS), options(TraceFormat::Off, x as u64)));
+            let r = block(d.evaluate_with_opts(row(x % ROWS), options(false, x as u64)));
             serde_json::to_value(&r.unwrap().result).unwrap()
         })
         .collect()
@@ -1342,13 +1323,12 @@ fn dollar_singles(d: &Decision) -> Vec<Value> {
 fn untraced_agree(name: &str, d: &Decision, base: u64) -> Vec<Value> {
     let singles: Vec<Value> = (0..ROWS)
         .map(|x| {
-            let r =
-                block(d.evaluate_with_opts(row(x), options(TraceFormat::Off, row_seed(base, x))));
+            let r = block(d.evaluate_with_opts(row(x), options(false, row_seed(base, x))));
             serde_json::to_value(&r.unwrap().result).unwrap()
         })
         .collect();
     let inputs: Vec<Variable> = (0..ROWS).map(row).collect();
-    let batch = block(d.evaluate_batch(&inputs, options(TraceFormat::Off, base)));
+    let batch = block(d.evaluate_batch(&inputs, options(false, base)));
     for (x, result) in batch.into_iter().enumerate() {
         let result = serde_json::to_value(&result.unwrap().result).unwrap();
         assert_eq!(result, singles[x], "{name}: batch row {x}");
@@ -1356,7 +1336,7 @@ fn untraced_agree(name: &str, d: &Decision, base: u64) -> Vec<Value> {
     let rows: Vec<Value> = (0..ROWS).map(row_json).collect();
     let built = Built::new(&rows).expect("columns");
     let columns = built.columns();
-    let output = block(d.evaluate_columns(&columns, options(TraceFormat::Off, base)));
+    let output = block(d.evaluate_columns(&columns, options(false, base)));
     for (x, single) in singles.iter().enumerate() {
         let got = serde_json::to_value(output.row(x)).unwrap();
         assert_eq!(&got, single, "{name}: columnar row {x}");
@@ -1459,10 +1439,7 @@ fn a_policy_cell_reads_the_field_its_column_evaluated_once() {
         (0..RUNS)
             .map(|x| {
                 let r = ws
-                    .evaluate_pinned(
-                        &policy_request(x, TraceFormat::Off),
-                        &pinned(row_seed(base, x)),
-                    )
+                    .evaluate_pinned(&policy_request(x, false), &pinned(row_seed(base, x)))
                     .unwrap();
                 serde_json::to_value(&r.output).unwrap()
             })
@@ -1473,7 +1450,7 @@ fn a_policy_cell_reads_the_field_its_column_evaluated_once() {
     bands_hold("v2 singles", &v2);
     let mut ws = zen_engine::Workspace::new().with_version(zen_engine::EngineVersion::V2);
     ws.set_policy("policy", banded_policy());
-    for trace in [TraceFormat::V1, TraceFormat::Off] {
+    for trace in [true, false] {
         let requests: Vec<_> = (0..RUNS).map(|x| policy_request(x, trace)).collect();
         let batch = ws.evaluate_batch_pinned(&requests, &pinned(base));
         for (x, result) in batch.into_iter().enumerate() {

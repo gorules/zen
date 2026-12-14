@@ -24,7 +24,6 @@ use crate::safe_result::SafeResult;
 use crate::types::{ZenEngineHandlerRequest, ZenEngineHandlerResponse};
 use zen_engine::loader::{DynamicLoader, LoaderConfig};
 use zen_engine::model::DecisionContent;
-use zen_engine::trace::TraceFormat;
 use zen_engine::{
     DecisionEngine, EvaluationOptions, EvaluationSerializedOptions, EvaluationTraceKind,
 };
@@ -39,49 +38,35 @@ pub struct ZenEngine {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct JsTraceFormat(pub TraceFormat, pub EvaluationTraceKind);
+pub struct JsEvaluationTraceKind(pub EvaluationTraceKind);
 
-impl FromNapiValue for JsTraceFormat {
+impl FromNapiValue for JsEvaluationTraceKind {
     unsafe fn from_napi_value(env: napi_env, napi_val: napi_value) -> napi::Result<Self> {
         let js_value = Unknown::from_napi_value(env, napi_val)?;
 
         match js_value.get_type()? {
-            ValueType::Undefined | ValueType::Null => Ok(JsTraceFormat::default()),
-            ValueType::Boolean => Ok(Self::switched(js_value.coerce_to_bool()?)),
+            ValueType::Undefined | ValueType::Null => Ok(JsEvaluationTraceKind::default()),
+            ValueType::Boolean => Ok(JsEvaluationTraceKind(match js_value.coerce_to_bool()? {
+                true => EvaluationTraceKind::Default,
+                false => EvaluationTraceKind::None,
+            })),
             ValueType::String => {
                 let utf8 = js_value.coerce_to_string()?.into_utf8()?;
-                let text = utf8.as_str()?;
-                if let Ok(format) = TraceFormat::from_str(text) {
-                    return Ok(match format {
-                        TraceFormat::Off => Self::switched(false),
-                        format => JsTraceFormat(format, EvaluationTraceKind::Default),
-                    });
-                }
-                let kind = EvaluationTraceKind::from_str(text).context("invalid trace format")?;
-                Ok(match kind {
-                    EvaluationTraceKind::None => Self::switched(false),
-                    EvaluationTraceKind::Default => Self::switched(true),
-                    kind => JsTraceFormat(TraceFormat::Legacy, kind),
-                })
+                let kind = EvaluationTraceKind::from_str(utf8.as_str()?)
+                    .context("invalid evaluation mode")?;
+                Ok(JsEvaluationTraceKind(kind))
             }
             _ => Err(anyhow!("Invalid trace setting").into()),
         }
     }
 }
 
-impl JsTraceFormat {
-    fn switched(on: bool) -> Self {
-        match on {
-            true => JsTraceFormat(TraceFormat::from(true), EvaluationTraceKind::Default),
-            false => JsTraceFormat(TraceFormat::Off, EvaluationTraceKind::None),
-        }
-    }
-
+impl JsEvaluationTraceKind {
     pub(crate) fn kind(options: &Option<ZenEvaluateOptions>) -> EvaluationTraceKind {
         options
             .as_ref()
             .and_then(|options| options.trace)
-            .map(|trace| trace.1)
+            .map(|trace| trace.0)
             .unwrap_or_default()
     }
 
@@ -100,21 +85,15 @@ impl JsTraceFormat {
     }
 }
 
-impl ToNapiValue for JsTraceFormat {
+impl ToNapiValue for JsEvaluationTraceKind {
     unsafe fn to_napi_value(env: napi_env, val: Self) -> napi::Result<napi_value> {
-        match val {
-            JsTraceFormat(TraceFormat::Off, _) => ToNapiValue::to_napi_value(env, false),
-            JsTraceFormat(
-                _,
-                kind @ (EvaluationTraceKind::String
-                | EvaluationTraceKind::Reference
-                | EvaluationTraceKind::ReferenceString),
-            ) => {
+        match val.0 {
+            EvaluationTraceKind::None => ToNapiValue::to_napi_value(env, false),
+            EvaluationTraceKind::Default => ToNapiValue::to_napi_value(env, true),
+            kind => {
                 let text: &'static str = kind.into();
                 ToNapiValue::to_napi_value(env, text)
             }
-            JsTraceFormat(TraceFormat::V1, _) => ToNapiValue::to_napi_value(env, true),
-            JsTraceFormat(TraceFormat::Legacy, _) => ToNapiValue::to_napi_value(env, "legacy"),
         }
     }
 }
@@ -123,8 +102,8 @@ impl ToNapiValue for JsTraceFormat {
 #[napi(object)]
 pub struct ZenEvaluateOptions {
     pub max_depth: Option<u8>,
-    #[napi(ts_type = "boolean | 'v1' | 'legacy' | 'string' | 'reference' | 'referenceString'")]
-    pub trace: Option<JsTraceFormat>,
+    #[napi(ts_type = "boolean | 'string' | 'reference' | 'referenceString'")]
+    pub trace: Option<JsEvaluationTraceKind>,
     #[napi(ts_type = "string | number")]
     pub now: Option<Either<String, f64>>,
     pub timezone: Option<String>,
@@ -136,7 +115,7 @@ impl Default for ZenEvaluateOptions {
     fn default() -> Self {
         Self {
             max_depth: Some(5),
-            trace: Some(JsTraceFormat::default()),
+            trace: Some(JsEvaluationTraceKind::default()),
             now: None,
             timezone: None,
             seed: None,
@@ -189,7 +168,7 @@ impl TryFrom<ZenEvaluateOptions> for EvaluationSerializedOptions {
         };
         Ok(Self {
             max_depth: value.max_depth.unwrap_or(5),
-            trace: value.trace.unwrap_or_default().0,
+            trace: value.trace.unwrap_or_default().0 != EvaluationTraceKind::None,
             now,
             timezone,
             seed,
@@ -351,7 +330,7 @@ impl ZenEngine {
         opts: Option<ZenEvaluateOptions>,
     ) -> napi::Result<NodeEvalResponse> {
         let graph = self.graph.clone();
-        let kind = JsTraceFormat::kind(&opts);
+        let kind = JsEvaluationTraceKind::kind(&opts);
         let options: EvaluationOptions = opts.unwrap_or_default().try_into()?;
         let result = spawn_worker(move || async move {
             let context = zen_engine::Variable::try_from_value(context).map_err(
@@ -361,7 +340,7 @@ impl ZenEngine {
                 .evaluate_with_opts(key, context, options)
                 .await
                 .map(|response| NodeEvalResponse::build(response, kind))
-                .map_err(|e| JsTraceFormat::failure(&e, kind))
+                .map_err(|e| JsEvaluationTraceKind::failure(&e, kind))
         })
         .await
         .map_err(|_| anyhow!("Hook timed out"))?
@@ -432,7 +411,7 @@ impl ZenEngine {
         requests: Vec<EvaluateBatchRequest>,
         opts: Option<ZenEvaluateOptions>,
     ) -> napi::Result<Vec<EvaluateBatchResult>> {
-        let kind = JsTraceFormat::kind(&opts);
+        let kind = JsEvaluationTraceKind::kind(&opts);
         let options: EvaluationSerializedOptions = opts.unwrap_or_default().try_into()?;
 
         let mut handles = Vec::with_capacity(requests.len());
@@ -449,7 +428,7 @@ impl ZenEngine {
                     .evaluate_with_opts(key, context, eval_opts)
                     .await
                     .map(|response| NodeEvalResponse::build(response, kind))
-                    .map_err(|e| JsTraceFormat::failure(&e, kind))
+                    .map_err(|e| JsEvaluationTraceKind::failure(&e, kind))
             }));
         }
 

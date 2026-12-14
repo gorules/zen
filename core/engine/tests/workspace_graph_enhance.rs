@@ -64,7 +64,7 @@ async fn graph_trace(documents: &[(&str, Value)], entry: &str, input: Value) -> 
             entry,
             input.into(),
             EvaluationOptions {
-                trace: zen_engine::trace::TraceFormat::Legacy,
+                trace: true,
                 max_depth: 10,
                 ..Default::default()
             },

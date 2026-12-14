@@ -1580,19 +1580,19 @@ mod tests {
             .await
             .expect("module");
         let response = function
-            .call_handler(
+            .call_rows(
                 &name,
-                Variable::Null,
+                (0, 5, false),
+                vec![(Variable::Null, None)],
+                std::time::Duration::from_secs(5),
+                &|| {},
                 &zen_expression::context::EvaluationContext::default(),
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
             )
             .await
+            .pop()
+            .and_then(|(result, _)| result.ok())
             .expect("names");
-        let names = response
-            .data
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_default();
+        let names = response.as_str().map(str::to_string).unwrap_or_default();
         assert!(!names.is_empty());
         let missing: Vec<&str> = names
             .split(',')

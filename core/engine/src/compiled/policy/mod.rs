@@ -223,7 +223,7 @@ impl PolicyPlan {
     }
 
     pub(crate) fn compile(artifact: &EvalArtifact, roots: Vec<Arc<str>>) -> Self {
-        let blocks = Blocks::new(artifact);
+        let blocks = Blocks::new(artifact, &roots);
         let root = Arc::new(
             Replay {
                 artifact,

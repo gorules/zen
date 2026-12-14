@@ -145,6 +145,7 @@ impl Layout {
         present: &[Presence],
         row: usize,
         out: &mut Vec<u8>,
+        held: &mut Variable,
     ) {
         match &self.0 {
             Some(parts) => {
@@ -153,7 +154,9 @@ impl Layout {
                 out.push(b'}');
             }
             None => {
-                let _ = serde_json::to_writer(&mut *out, &OutputColumn::row(columns, row));
+                let value = OutputColumn::row(columns, row);
+                let _ = serde_json::to_writer(&mut *out, &value);
+                *held = value;
             }
         }
     }

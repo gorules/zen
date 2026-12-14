@@ -6,7 +6,6 @@ use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::{DynamicCustomNode, NoopCustomNode};
 use crate::nodes::function::http_handler::DynamicHttpHandler;
 use crate::policy::runtime::{CompiledEntry, CompiledSet};
-use crate::trace::TraceFormat;
 use crate::{CompileFailure, EvaluationError};
 use arc_swap::ArcSwapOption;
 use serde_json::Value;
@@ -53,7 +52,7 @@ impl Debug for DecisionEngine {
 /// makes such calls is not guaranteed to reproduce its result.
 #[derive(Debug, Clone, Copy)]
 pub struct EvaluationOptions {
-    pub trace: TraceFormat,
+    pub trace: bool,
     pub max_depth: u8,
     /// Instant the evaluation runs at.
     pub now: Option<zen_expression::context::Instant>,
@@ -66,7 +65,7 @@ pub struct EvaluationOptions {
 impl Default for EvaluationOptions {
     fn default() -> Self {
         Self {
-            trace: TraceFormat::Off,
+            trace: false,
             max_depth: 10,
             now: None,
             timezone: None,
@@ -233,7 +232,7 @@ impl DecisionEngine {
             if let Some(entry) = set.get(key_str) {
                 return match entry {
                     CompiledEntry::Policy(artifact) => artifact
-                        .evaluate_entry(key_str, context, options.trace.is_on(), options.now)
+                        .evaluate_entry(key_str, context, options.trace, options.now)
                         .map(DecisionGraphResponse::from)
                         .map_err(|e| Box::new(EvaluationError::Policy(e.into()))),
                     CompiledEntry::Graph(graph) => {
@@ -287,12 +286,7 @@ impl DecisionEngine {
                     CompiledEntry::Policy(artifact) => {
                         return DecisionGraphResponse::serialized(
                             artifact
-                                .evaluate_entry(
-                                    key_str,
-                                    context,
-                                    options.trace.is_on(),
-                                    options.now,
-                                )
+                                .evaluate_entry(key_str, context, options.trace, options.now)
                                 .map(DecisionGraphResponse::from)
                                 .map_err(|e| Box::new(EvaluationError::Policy(e.into()))),
                         );

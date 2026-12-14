@@ -1,13 +1,14 @@
-use super::collect::{Fact, Hit, Level, NodeT, RuleT, Slot, Template};
+use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::core::escape_seg;
 use super::native::{
-    build_results, deep_merge, empty_fact, function_log, hit_text, looped, place_at, present,
-    result_rows, row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_clean, Kind,
-    ResultRows,
+    build_results, deep_merge, empty_fact, function_log, place_at, present, result_rows,
+    row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_variable, Kind, ResultRows,
 };
 use super::value::write_str;
 use smallvec::SmallVec;
 use zen_types::variable::Variable;
+
+const COLUMNS_FROM: usize = 16;
 
 pub struct RowWriter<'t> {
     sources: Vec<(&'t str, Variable)>,
@@ -24,6 +25,27 @@ pub struct RowWriter<'t> {
     hoist: bool,
     timings: Vec<u64>,
     packed: std::cell::RefCell<super::value::FastMap<usize, (Variable, Option<Box<str>>)>>,
+    cap: std::cell::Cell<usize>,
+    varied: bool,
+}
+
+impl crate::compiled::graph::data::EditSink for RowWriter<'_> {
+    fn diff_at(&mut self, pointer: &str, before: Option<&Variable>, after: Option<&Variable>) {
+        self.path.clear();
+        self.path.push_str(pointer);
+        let mut path = std::mem::take(&mut self.path);
+        self.diff(&mut path, before, after);
+        self.path = path;
+    }
+
+    fn mark(&self) -> (usize, usize) {
+        (self.sets.len(), self.deletes.len())
+    }
+
+    fn reset(&mut self, mark: (usize, usize)) {
+        self.sets.truncate(mark.0);
+        self.deletes.truncate(mark.1);
+    }
 }
 
 impl<'t> RowWriter<'t> {
@@ -43,10 +65,12 @@ impl<'t> RowWriter<'t> {
             hoist: false,
             timings: Vec::new(),
             packed: Default::default(),
+            cap: std::cell::Cell::new(usize::MAX),
+            varied: false,
         }
     }
 
-    fn referable(value: &Variable) -> bool {
+    pub(crate) fn referable(value: &Variable) -> bool {
         match value {
             Variable::Array(a) => {
                 let a = a.borrow();
@@ -60,7 +84,7 @@ impl<'t> RowWriter<'t> {
         }
     }
 
-    fn put(&self, value: &Variable, out: &mut String) -> bool {
+    pub(crate) fn put(&self, value: &Variable, out: &mut String) -> bool {
         if self.partial && Self::referable(value) {
             self.missed.set(true);
             return true;
@@ -84,22 +108,14 @@ impl<'t> RowWriter<'t> {
         self.missed.set(false);
     }
 
-    pub fn begin(
-        &mut self,
-        engine: Option<&str>,
-        evaluation: Option<&super::Evaluation>,
-        out: &mut String,
-    ) {
+    pub fn begin(&mut self, header: &str, seed: Option<u64>, out: &mut String) {
         self.open.clear();
         self.count = 0;
         self.used.clear();
-        out.push_str("{\"version\":1,\"kind\":\"graph\"");
-        if let Some(engine) = engine {
-            out.push_str(",\"engine\":");
-            write_str(engine, out);
-        }
-        if let Some(e) = evaluation {
-            e.write(out);
+        out.push_str(header);
+        if let Some(seed) = seed {
+            out.push_str(",\"seed\":");
+            out.push_str(itoa::Buffer::new().format(seed));
         }
         out.push_str(",\"nodes\":[");
     }
@@ -184,12 +200,12 @@ impl<'t> RowWriter<'t> {
             .push((pointer.to_string(), Variable::Null, Some(text.into())));
     }
 
-    pub fn diff_at(&mut self, pointer: &str, before: Option<&Variable>, after: Option<&Variable>) {
-        self.path.clear();
-        self.path.push_str(pointer);
-        let mut path = std::mem::take(&mut self.path);
-        self.diff(&mut path, before, after);
-        self.path = path;
+    pub fn vary(&mut self) {
+        self.varied = true;
+    }
+
+    pub fn varied(&mut self) -> bool {
+        std::mem::take(&mut self.varied)
     }
 
     fn diff(
@@ -197,30 +213,26 @@ impl<'t> RowWriter<'t> {
         path: &mut String,
         before: Option<&Variable>,
         after: Option<&Variable>,
-    ) -> (Option<usize>, usize) {
+    ) -> (Option<usize>, usize, bool) {
         let (sets, deletes) = (self.sets.len(), self.deletes.len());
         let mark = path.len();
         let Some(b) = after else {
             if before.is_none() {
-                return (Some(0), 0);
+                return (Some(0), 0, false);
             }
             self.deletes.push(path.clone());
-            return (Some(0), path.len() + 3);
+            return (Some(0), path.len() + 3, false);
         };
         let mut lens: SmallVec<[Option<usize>; 8]> = SmallVec::new();
         let mut cost = 0;
+        let mut kept = false;
         match (before, b) {
-            (None, Variable::Object(y)) if !y.borrow().is_empty() => {
-                for (k, v) in y.borrow().iter() {
-                    escape_seg(k, path);
-                    let (n, c) = self.diff(path, None, Some(v));
-                    path.truncate(mark);
-                    lens.push(n);
-                    cost += c;
-                }
+            (None, _) => {
+                let fresh = Fresh::of(path.len(), b);
+                self.added(path, b, fresh.whole);
+                return (fresh.len, fresh.cost, false);
             }
-            (None, _) => return self.set(path, b),
-            (Some(a), _) if same_prim(a, b) => return (None, 0),
+            (Some(a), _) if same_prim(a, b) => return (None, 0, true),
             (Some(Variable::Object(x)), Variable::Object(y)) => {
                 let (x, y) = (x.borrow(), y.borrow());
                 for (k, _) in x.iter() {
@@ -232,11 +244,18 @@ impl<'t> RowWriter<'t> {
                     }
                 }
                 for (k, v) in y.iter() {
+                    let was = x.get_str(k);
+                    if was.is_some_and(|a| same_prim(a, v)) {
+                        lens.push(None);
+                        kept = true;
+                        continue;
+                    }
                     escape_seg(k, path);
-                    let (n, c) = self.diff(path, x.get_str(k), Some(v));
+                    let (n, c, k) = self.diff(path, was, Some(v));
                     path.truncate(mark);
                     lens.push(n);
                     cost += c;
+                    kept |= k;
                 }
             }
             (Some(Variable::Array(x)), Variable::Array(y))
@@ -245,26 +264,48 @@ impl<'t> RowWriter<'t> {
                 for (i, (p, q)) in x.borrow().iter().zip(y.borrow().iter()).enumerate() {
                     path.push('/');
                     push_digits(i, path);
-                    let (n, c) = self.diff(path, Some(p), Some(q));
+                    let (n, c, k) = self.diff(path, Some(p), Some(q));
                     path.truncate(mark);
                     lens.push(n);
                     cost += c;
+                    kept |= k;
                 }
             }
-            (Some(a), _) if veq(a, b) => return (None, 0),
-            _ => return self.set(path, b),
+            (Some(a), _) if veq(a, b) => return (None, 0, true),
+            _ => {
+                let (len, cost) = self.set(path, b);
+                return (len, cost, false);
+            }
         }
         if self.sets.len() + self.deletes.len() <= sets + deletes + 1 {
-            return (measured(b, &lens, false), cost);
+            return (measured(b, &lens, false), cost, kept);
         }
         let len = measured(b, &lens, true).unwrap_or_default();
-        if path.len() + 4 + len >= cost {
-            return (Some(len), cost);
+        if path.len() + 4 + len >= cost || kept && matches!(b, Variable::Object(_)) {
+            return (Some(len), cost, kept);
         }
         self.sets.truncate(sets);
         self.deletes.truncate(deletes);
         self.sets.push((path.clone(), b.clone(), None));
-        (Some(len), path.len() + 4 + len)
+        (Some(len), path.len() + 4 + len, false)
+    }
+
+    fn added(&mut self, path: &mut String, b: &Variable, whole: bool) {
+        let Variable::Object(y) = b else {
+            self.sets.push((path.clone(), b.clone(), None));
+            return;
+        };
+        if whole {
+            self.sets.push((path.clone(), b.clone(), None));
+            return;
+        }
+        let mark = path.len();
+        for (k, v) in y.borrow().iter() {
+            escape_seg(k, path);
+            let whole = Fresh::of(path.len(), v).whole;
+            self.added(path, v, whole);
+            path.truncate(mark);
+        }
     }
 
     fn set(&mut self, path: &str, b: &Variable) -> (Option<usize>, usize) {
@@ -501,7 +542,7 @@ impl<'t> RowWriter<'t> {
             }
             write_str(k, out);
             out.push(':');
-            ok &= write_clean(&v, true, out);
+            ok &= write_variable(&v, true, out);
         }
         out.push('}');
         ok
@@ -518,59 +559,50 @@ impl<'t> RowWriter<'t> {
         }
     }
 
-    pub fn looped_rules(
-        &mut self,
-        slot: Slot,
-        hits: impl Iterator<Item = (usize, u32)>,
-        out: &mut String,
-    ) -> bool {
-        let Some(node) = self.template.node(slot).filter(|n| n.looped) else {
+    pub fn rows(&mut self, slot: Slot, rules: &[u32], out: &mut String) -> bool {
+        let Some(node) = self.template.node(slot) else {
             return false;
         };
-        let mut texts: Vec<String> = Vec::new();
-        let mut keys: Vec<(u32, Option<usize>)> = Vec::new();
-        let mut at: Vec<u32> = Vec::new();
-        let mut next = 0usize;
-        for (item, rule) in hits {
-            let Some(entry) = node.rules.get(rule as usize) else {
-                return false;
-            };
-            let marker = (item != next).then_some(item);
-            next = item + 1;
-            let key = (rule, marker);
-            let k = match keys.iter().position(|x| *x == key) {
-                Some(k) => k,
-                None => {
-                    let mut text = String::with_capacity(entry.head.len() + 16);
-                    text.push_str(&entry.head);
-                    if let Some(item) = marker {
-                        text.push_str(",\"item\":");
-                        push_digits(item, &mut text);
-                    }
-                    text.push('}');
-                    texts.push(text);
-                    keys.push(key);
-                    keys.len() - 1
-                }
-            };
-            at.push(k as u32);
-        }
-        out.push_str(&super::collect::RuleT::listing(
-            keys.iter()
-                .filter_map(|(rule, _)| node.rules.get(*rule as usize)),
-        ));
-        out.push_str(",\"rules\":");
-        if emit_packed(&at, texts.len(), |k| texts[k].as_str(), out) {
+        if rules.is_empty() {
             return true;
         }
-        out.push('[');
-        for (i, k) in at.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+        out.push_str(",\"rows\":");
+        row_list(node, rules, out)
+    }
+
+    pub fn rows_per_item<'r>(
+        &mut self,
+        slot: Slot,
+        items: impl Iterator<Item = Option<&'r [u32]>>,
+        out: &mut String,
+    ) -> bool {
+        let Some(node) = self.template.node(slot) else {
+            return false;
+        };
+        let mut seen: super::value::FastMap<&[u32], u32> = Default::default();
+        let mut text = String::new();
+        let mut ends: Vec<usize> = Vec::new();
+        let mut at: Vec<u32> = Vec::new();
+        for rules in items {
+            let Some(rules) = rules else {
+                return false;
+            };
+            let next = ends.len() as u32;
+            let found = *seen.entry(rules).or_insert(next);
+            if found == next {
+                if !row_list(node, rules, &mut text) {
+                    return false;
+                }
+                ends.push(text.len());
             }
-            out.push_str(&texts[*k as usize]);
+            at.push(found);
         }
-        out.push(']');
+        let item = |k: usize| match k {
+            0 => &text[..ends[0]],
+            _ => &text[ends[k - 1]..ends[k]],
+        };
+        out.push_str(",\"rowsPerItem\":");
+        write_indexed(&at, ends.len(), item, out);
         true
     }
 
@@ -627,58 +659,6 @@ impl<'t> RowWriter<'t> {
         })
     }
 
-    pub fn hits(
-        &mut self,
-        slot: Slot,
-        hits: &[super::collect::Hit],
-        single: bool,
-        scope: &Variable,
-        out: &mut String,
-    ) -> bool {
-        let Some(node) = self.template.node(slot).filter(|n| !n.scoped && !n.looped) else {
-            return false;
-        };
-        out.push_str(&super::collect::RuleT::listing(
-            hits.iter()
-                .filter_map(|hit| node.rules.get(hit.rule as usize)),
-        ));
-        out.push_str(match single {
-            true => ",\"rule\":",
-            false => ",\"rules\":[",
-        });
-        for (i, hit) in hits.iter().enumerate() {
-            let Some(rule) = node.rules.get(hit.rule as usize) else {
-                return false;
-            };
-            if i > 0 {
-                out.push(',');
-            }
-            if !super::native::hit_text(rule, hit, Some(scope), None, out) {
-                return false;
-            }
-        }
-        if !single {
-            out.push(']');
-        }
-        true
-    }
-
-    pub fn rule(&mut self, slot: Slot, rule: u32, out: &mut String) -> bool {
-        let Some(rule) = self
-            .template
-            .node(slot)
-            .filter(|n| !n.scoped)
-            .and_then(|n| n.rules.get(rule as usize))
-        else {
-            return false;
-        };
-        out.push_str(&rule.listed);
-        out.push_str(",\"rule\":");
-        out.push_str(&rule.head);
-        out.push('}');
-        true
-    }
-
     pub fn branches(&mut self, slot: Slot, taken: &[u32], out: &mut String) -> bool {
         let Some(node) = self.template.node(slot) else {
             return false;
@@ -707,24 +687,7 @@ pub fn list_texts(text: &str, ends: &[u32], marks: &[u64], out: &mut String) {
         };
         &text[start..ends[i] as usize]
     };
-    let mut packed = false;
-    if count >= 4 {
-        let mut seen: super::value::FastMap<(&str, u64), u32> = Default::default();
-        let mut firsts: Vec<usize> = Vec::new();
-        let mut at: Vec<u32> = Vec::with_capacity(count);
-        for i in 0..count {
-            let next = firsts.len() as u32;
-            let found = *seen.entry((item(i), marks[i])).or_insert(next);
-            if found == next {
-                firsts.push(i);
-            }
-            at.push(found);
-        }
-        if !(firsts.len() * 2 > count && (1..count).all(|i| at[i] != at[i - 1])) {
-            packed = emit_packed(&at, firsts.len(), |k| item(firsts[k]), out);
-        }
-    }
-    if !packed {
+    if count < 4 {
         out.push('[');
         for i in 0..count {
             if i > 0 {
@@ -733,7 +696,20 @@ pub fn list_texts(text: &str, ends: &[u32], marks: &[u64], out: &mut String) {
             out.push_str(item(i));
         }
         out.push(']');
+        return;
     }
+    let mut seen: super::value::FastMap<(&str, u64), u32> = Default::default();
+    let mut firsts: Vec<usize> = Vec::new();
+    let mut at: Vec<u32> = Vec::with_capacity(count);
+    for i in 0..count {
+        let next = firsts.len() as u32;
+        let found = *seen.entry((item(i), marks[i])).or_insert(next);
+        if found == next {
+            firsts.push(i);
+        }
+        at.push(found);
+    }
+    write_indexed(&at, firsts.len(), |k| item(firsts[k]), out);
 }
 
 pub fn perf(ns: u64, out: &mut String) {
@@ -749,43 +725,6 @@ pub fn null_free(v: &Variable) -> bool {
         Variable::Array(a) => a.borrow().iter().all(null_free),
         Variable::Object(o) => o.borrow().iter().all(|(_, x)| null_free(x)),
         _ => true,
-    }
-}
-
-pub fn reserved(v: &Variable) -> bool {
-    let mut clean: SmallVec<[*const (); 8]> = SmallVec::new();
-    reserved_in(v, &mut clean)
-}
-
-fn reserved_in(v: &Variable, clean: &mut SmallVec<[*const (); 8]>) -> bool {
-    match v {
-        Variable::Array(a) => a.borrow().iter().any(|x| {
-            matches!(x, Variable::Array(_) | Variable::Object(_)) && reserved_in(x, clean)
-        }),
-        Variable::Object(o) => {
-            let o = o.borrow();
-            match o.slots() {
-                Some((shape, values)) => {
-                    let at = shape as *const _ as *const ();
-                    if !clean.contains(&at) {
-                        if shape.keys().iter().any(|k| &**k == "$nodes") {
-                            return true;
-                        }
-                        if clean.len() < 64 {
-                            clean.push(at);
-                        }
-                    }
-                    values.iter().any(|x| {
-                        matches!(x, Variable::Array(_) | Variable::Object(_))
-                            && reserved_in(x, clean)
-                    })
-                }
-                None => o
-                    .iter()
-                    .any(|(k, x)| &**k == "$nodes" || reserved_in(x, clean)),
-            }
-        }
-        _ => false,
     }
 }
 
@@ -868,6 +807,9 @@ impl RowWriter<'_> {
     }
 
     fn put_value(&self, v: &Variable, out: &mut String) -> bool {
+        if out.len() > self.cap.get() && unresolved(false) {
+            return true;
+        }
         let sources = &self.sources;
         let big = match v {
             Variable::Array(a) => a.borrow().len() >= 8,
@@ -901,28 +843,21 @@ impl RowWriter<'_> {
             }
             Variable::Object(o) => {
                 let o = o.borrow();
-                if o.iter()
-                    .any(|(k, _)| k.starts_with('$') && &**k != "$nodes")
-                {
+                if o.iter().any(|(k, _)| k.starts_with('$')) {
                     drop(o);
-                    return write_clean(v, true, out);
+                    return write_variable(v, true, out);
                 }
                 out.push('{');
                 let mut ok = true;
-                let mut first = true;
                 let mut entries: SmallVec<[(&str, &Variable); 8]> =
                     o.iter().map(|(k, x)| (&**k, x)).collect();
                 if o.shape().is_none() {
                     entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
                 }
-                for (k, x) in entries {
-                    if k == "$nodes" {
-                        continue;
-                    }
-                    if !first {
+                for (at, (k, x)) in entries.into_iter().enumerate() {
+                    if at > 0 {
                         out.push(',');
                     }
-                    first = false;
                     write_str(k, out);
                     out.push(':');
                     ok &= self.put_value(x, out);
@@ -930,7 +865,7 @@ impl RowWriter<'_> {
                 out.push('}');
                 ok
             }
-            _ => write_clean(v, true, out),
+            _ => write_variable(v, true, out),
         }
     }
 }
@@ -994,7 +929,10 @@ fn pack_list(items: &[Variable], out: &mut String) -> Option<bool> {
         }
         return Some(true);
     }
-    let list = super::value::Val::arr(items.iter().map(clean_val).collect());
+    if !may_pack(items) {
+        return None;
+    }
+    let list = super::value::Val::arr(items.iter().map(super::value::from_variable).collect());
     let packed = super::core::pack(&super::core::escape(&list));
     if packed.is_arr() {
         return None;
@@ -1003,27 +941,77 @@ fn pack_list(items: &[Variable], out: &mut String) -> Option<bool> {
     Some(true)
 }
 
-fn clean_val(v: &Variable) -> super::value::Val {
-    match v {
-        Variable::Array(a) => super::value::Val::arr(a.borrow().iter().map(clean_val).collect()),
-        Variable::Object(o) => {
-            let o = o.borrow();
-            let mut entries: SmallVec<[(&str, &Variable); 8]> = o
-                .iter()
-                .filter(|(k, _)| &***k != "$nodes")
-                .map(|(k, x)| (&**k, x))
-                .collect();
-            if o.shape().is_none() {
-                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            }
-            let mut out = super::value::Obj::with_capacity(entries.len());
-            for (k, x) in entries {
-                out.insert(std::rc::Rc::from(k), clean_val(x));
-            }
-            super::value::Val::obj(out)
-        }
-        _ => super::value::from_variable(v),
+fn may_pack(items: &[Variable]) -> bool {
+    if items.windows(2).any(|pair| may_follow(&pair[0], &pair[1])) {
+        return true;
     }
+    let mut hashes: Vec<u64> = Vec::with_capacity(items.len());
+    for item in items {
+        match item_hash(item) {
+            Some(h) => hashes.push(h),
+            None => return true,
+        }
+    }
+    hashes.sort_unstable();
+    hashes.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+fn may_follow(a: &Variable, b: &Variable) -> bool {
+    use super::core::PACK_MIN;
+    match (a, b) {
+        (Variable::Number(_), Variable::Number(_)) => true,
+        (Variable::Array(x), Variable::Array(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() >= PACK_MIN
+                || y.len() >= PACK_MIN
+                || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| may_follow(p, q)))
+        }
+        (Variable::Object(x), Variable::Object(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            if x.len() != y.len() {
+                return false;
+            }
+            match (x.shape_id(), y.shape_id()) {
+                (Some(p), Some(q)) if p == q => x
+                    .iter()
+                    .zip(y.iter())
+                    .all(|((_, p), (_, q))| may_follow(p, q)),
+                _ => x
+                    .iter()
+                    .all(|(k, p)| y.get_str(k).is_some_and(|q| may_follow(p, q))),
+            }
+        }
+        (Variable::Dynamic(_), _) | (_, Variable::Dynamic(_)) => true,
+        (Variable::Null, Variable::Null) => true,
+        (Variable::Bool(x), Variable::Bool(y)) => x == y,
+        (Variable::String(x), Variable::String(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn item_hash(v: &Variable) -> Option<u64> {
+    use super::core::{hmix, hnum, hstr};
+    Some(match v {
+        Variable::Null => 1,
+        Variable::Bool(b) => 2 + *b as u64,
+        Variable::Number(d) => hmix(4, hnum(d)),
+        Variable::String(s) => hmix(5, hstr(s)),
+        Variable::Array(a) => {
+            let mut h: u64 = 6;
+            for x in a.borrow().iter() {
+                h = hmix(h, item_hash(x)?);
+            }
+            h
+        }
+        Variable::Object(o) => {
+            let mut h: u64 = 0;
+            for (k, x) in o.borrow().iter() {
+                h = h.wrapping_add(hmix(hstr(k), item_hash(x)?));
+            }
+            hmix(7, h)
+        }
+        Variable::Dynamic(_) => return None,
+    })
 }
 
 pub(super) fn emit_packed<'t>(
@@ -1147,7 +1135,7 @@ impl Runs {
         let text = |id: usize| &body[self.texts[id].start - base..self.texts[id].end - base];
         out.truncate(base - "\"path\":".len());
         out.push_str("\"iterationPaths\":");
-        let long = self.ids.len() >= super::loops::COLUMNS_FROM;
+        let long = self.ids.len() >= COLUMNS_FROM;
         if long && self.texts.len() * 2 > self.ids.len() {
             let packed = (0..self.texts.len())
                 .map(|id| super::core::unpack(&super::value::parse(text(id)).ok()?).ok())
@@ -1168,6 +1156,66 @@ impl Runs {
         out.push('[');
         comma(out, &self.ids, |&id, out| out.push_str(text(id as usize)));
         out.push(']');
+    }
+}
+
+struct Fresh {
+    len: Option<usize>,
+    cost: usize,
+    edits: usize,
+    whole: bool,
+}
+
+impl Fresh {
+    fn of(depth: usize, b: &Variable) -> Fresh {
+        let leaf = || {
+            let len = size(b);
+            Fresh {
+                len: Some(len),
+                cost: depth + 4 + len,
+                edits: 1,
+                whole: true,
+            }
+        };
+        let Variable::Object(y) = b else {
+            return leaf();
+        };
+        let y = y.borrow();
+        if y.is_empty() {
+            return leaf();
+        }
+        let mut lens: SmallVec<[Option<usize>; 8]> = SmallVec::new();
+        let (mut cost, mut edits) = (0, 0);
+        for (k, v) in y.iter() {
+            let seg = 1 + k.len() + k.bytes().filter(|c| matches!(c, b'~' | b'/')).count();
+            let child = Fresh::of(depth + seg, v);
+            lens.push(child.len);
+            cost += child.cost;
+            edits += child.edits;
+        }
+        if edits <= 1 {
+            return Fresh {
+                len: measured(b, &lens, false),
+                cost,
+                edits,
+                whole: false,
+            };
+        }
+        let len = measured(b, &lens, true).unwrap_or_default();
+        match depth + 4 + len >= cost {
+            true => Fresh {
+                len: Some(len),
+                cost,
+                edits,
+                whole: false,
+            },
+            false => Fresh {
+                len: Some(len),
+                cost: depth + 4 + len,
+                edits: 1,
+                whole: true,
+            },
+        }
     }
 }
 
@@ -1196,6 +1244,18 @@ fn size(v: &Variable) -> usize {
     let mut budget = isize::MAX;
     lower_len(v, &mut budget);
     (isize::MAX - budget) as usize
+}
+
+fn disjoint(base: &Variable, output: &Variable) -> bool {
+    let (Variable::Object(base), Variable::Object(output)) = (base, output) else {
+        return false;
+    };
+    let base = base.borrow();
+    output.borrow().iter().all(|(key, value)| {
+        !key.starts_with('$')
+            && !matches!(value, Variable::Object(map) if !map.borrow().is_empty())
+            && !base.contains_key(key)
+    })
 }
 
 fn shorter(v: &Variable, limit: usize) -> bool {
@@ -1233,38 +1293,64 @@ fn lower_len(v: &Variable, budget: &mut isize) -> bool {
     *budget > 0
 }
 
-pub(crate) fn reserved_key(key: &str) -> bool {
-    key == "$nodes" || key.starts_with("$nodes.")
-}
-
-fn without_reserved(value: &Variable) -> Option<Variable> {
-    if !reserved(value) {
-        return None;
+fn row_list(node: &NodeT, rules: &[u32], out: &mut String) -> bool {
+    let mut texts: SmallVec<[&str; 4]> = SmallVec::new();
+    for rule in rules {
+        let Some(text) = node.rows.get(*rule as usize) else {
+            return false;
+        };
+        texts.push(text);
     }
-    let copy = value.deep_clone();
-    crate::decision_graph::cleaner::VariableCleaner::new().clean(&copy);
-    Some(copy)
-}
-
-#[derive(Default)]
-struct Texts {
-    text: String,
-    starts: Vec<u32>,
-}
-
-impl Texts {
-    fn next(&mut self) -> &mut String {
-        self.starts.push(self.text.len() as u32);
-        &mut self.text
-    }
-
-    fn write(self, out: &mut String) {
-        let mut ends: Vec<u32> = self.starts.iter().skip(1).copied().collect();
-        if !self.starts.is_empty() {
-            ends.push(self.text.len() as u32);
+    match texts.len() {
+        0..4 => {
+            out.push('[');
+            for (i, text) in texts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(text);
+            }
+            out.push(']');
         }
-        list_texts(&self.text, &ends, &vec![0; ends.len()], out);
+        _ => {
+            let mut seen: super::value::FastMap<&str, u32> = Default::default();
+            let mut distinct: SmallVec<[&str; 4]> = SmallVec::new();
+            let at: Vec<u32> = texts
+                .iter()
+                .map(|text| {
+                    let next = distinct.len() as u32;
+                    let found = *seen.entry(*text).or_insert(next);
+                    if found == next {
+                        distinct.push(text);
+                    }
+                    found
+                })
+                .collect();
+            write_indexed(&at, distinct.len(), |k| distinct[k], out);
+        }
     }
+    true
+}
+
+fn write_indexed<'t>(
+    at: &[u32],
+    distinct: usize,
+    item: impl Fn(usize) -> &'t str,
+    out: &mut String,
+) {
+    let count = at.len();
+    let pack = count >= 4 && !(distinct * 2 > count && (1..count).all(|i| at[i] != at[i - 1]));
+    if pack && emit_packed(at, distinct, &item, out) {
+        return;
+    }
+    out.push('[');
+    for (i, k) in at.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(item(*k as usize));
+    }
+    out.push(']');
 }
 
 pub struct Shown<'v> {
@@ -1348,8 +1434,6 @@ impl<'t> RowWriter<'t> {
         }
         out.push_str(head);
         self.used.clear();
-        let stripped = without_reserved(input);
-        let input = stripped.as_ref().unwrap_or(input);
         let mark = out.len();
         out.push_str(",\"input\":");
         let ok = self.put(input, out);
@@ -1365,7 +1449,7 @@ impl<'t> RowWriter<'t> {
             let Some(base) = base else {
                 continue;
             };
-            if !self.diff_objects(base, input, !tag.is_empty()) {
+            if disjoint(base, input) || !self.diff_objects(base, input, !tag.is_empty()) {
                 continue;
             }
             text.clear();
@@ -1392,8 +1476,6 @@ impl<'t> RowWriter<'t> {
             out.push(',');
         }
         out.push_str(head);
-        let stripped = without_reserved(input);
-        let input = stripped.as_ref().unwrap_or(input);
         let mark = out.len();
         out.push_str(",\"input\":{");
         self.merge_tag(parents, out);
@@ -1459,7 +1541,7 @@ impl<'t> RowWriter<'t> {
         let mut bases: Vec<(&'static str, Variable)> = Vec::new();
         let mut ok = true;
         let results = match kind {
-            Kind::Table | Kind::Decision | Kind::Expression if empty_fact(shown.fact) => {
+            Kind::Decision | Kind::Expression if empty_fact(shown.fact) => {
                 self.empty_loop(&mut tail);
                 false
             }
@@ -1468,7 +1550,7 @@ impl<'t> RowWriter<'t> {
                 true
             }
             _ => {
-                ok = self.facts(node, kind, attrs, shown, &mut tail);
+                ok = self.facts(kind, attrs, shown, &mut tail);
                 false
             }
         };
@@ -1498,8 +1580,7 @@ impl<'t> RowWriter<'t> {
         mut bases: Vec<(&'static str, Variable)>,
         out: &mut String,
     ) -> Option<&'static str> {
-        let stripped = without_reserved(shown.output);
-        let output = stripped.as_ref().unwrap_or(shown.output);
+        let output = shown.output;
         bases.push(("input", shown.input.clone()));
         bases.push(("empty", Variable::empty_object()));
         bases.push(("null", Variable::Null));
@@ -1519,10 +1600,8 @@ impl<'t> RowWriter<'t> {
             if !shorter(output, out.len() - mark - 10) {
                 return exact;
             }
-        }
-        let mut text = String::new();
-        let ok = self.output(output, &mut text);
-        if exact.is_some() {
+            let mut text = String::new();
+            let ok = self.output(output, &mut text);
             if ok && text.len() < out.len() - mark {
                 out.truncate(mark);
                 out.push_str(&text);
@@ -1530,13 +1609,10 @@ impl<'t> RowWriter<'t> {
             }
             return exact;
         }
-        if !ok {
-            return Some("");
-        }
-        out.push_str(&text);
-        let mut chosen = None;
+        let mut best: Option<(&'static str, String)> = None;
+        let mut text = String::new();
         for (label, doc) in &bases {
-            if !self.diff_objects(doc, output, false) {
+            if disjoint(doc, output) || !self.diff_objects(doc, output, false) {
                 continue;
             }
             text.clear();
@@ -1544,13 +1620,27 @@ impl<'t> RowWriter<'t> {
                 true => self.bag("output", &[], &mut text),
                 false => self.bag("output", &["\"$from\":\"", label, "\""], &mut text),
             };
-            if ok && text.len() < out.len() - mark {
-                out.truncate(mark);
-                out.push_str(&text);
-                chosen = Some(*label);
+            if ok && text.len() < self.cap.get() {
+                self.cap.set(text.len());
+                best = Some((label, std::mem::take(&mut text)));
             }
         }
-        chosen
+        text.clear();
+        let ok = self.output(output, &mut text);
+        self.cap.set(usize::MAX);
+        if !ok {
+            return Some("");
+        }
+        match best {
+            Some((label, edits)) if edits.len() < text.len() => {
+                out.push_str(&edits);
+                Some(label)
+            }
+            _ => {
+                out.push_str(&text);
+                None
+            }
+        }
     }
 
     fn result_facts(
@@ -1564,14 +1654,8 @@ impl<'t> RowWriter<'t> {
             return false;
         };
         let many = matches!(shown.fact, Fact::Items(_));
-        let sorted: Vec<Vec<(super::value::Key, Variable)>> = found
-            .iter()
-            .map(|m| {
-                let mut sorted = sorted_results(m);
-                sorted.retain(|(key, _)| !reserved_key(key));
-                sorted
-            })
-            .collect();
+        let sorted: Vec<Vec<(super::value::Key, Variable)>> =
+            found.iter().map(|m| sorted_results(m)).collect();
         let rows: Vec<Option<ResultRows>> = found
             .iter()
             .zip(&sorted)
@@ -1690,7 +1774,6 @@ impl<'t> RowWriter<'t> {
 
     fn facts(
         &mut self,
-        node: &NodeT,
         kind: Kind,
         attrs: Option<&zen_types::decision::TransformAttributes>,
         shown: &Shown<'_>,
@@ -1715,13 +1798,13 @@ impl<'t> RowWriter<'t> {
                 match o.borrow().get_str("log") {
                     Some(log @ Variable::Array(a)) if !a.borrow().is_empty() => {
                         out.push_str(",\"log\":");
-                        write_clean(log, true, out)
+                        write_variable(log, true, out)
                     }
                     _ => true,
                 }
             }
             Kind::Table if matches!(shown.fact, Fact::Hit(_) | Fact::Hits(_) | Fact::Items(_)) => {
-                self.table(node, attrs, shown, out)
+                self.table(shown, out)
             }
             Kind::Decision if matches!(shown.fact, Fact::Sub(_) | Fact::Items(_)) => {
                 self.subs(attrs, shown, out)
@@ -1734,127 +1817,31 @@ impl<'t> RowWriter<'t> {
             _ if matches!(data, Variable::Null) => true,
             _ => {
                 out.push_str(",\"details\":");
-                write_clean(data, true, out)
+                write_variable(data, true, out)
             }
         }
     }
 
-    fn table(
-        &mut self,
-        node: &NodeT,
-        attrs: Option<&zen_types::decision::TransformAttributes>,
-        shown: &Shown<'_>,
-        out: &mut String,
-    ) -> bool {
-        let input = shown.input;
-        let scoped = scope_of(input, attrs);
-        let is_loop = looped(attrs);
-        let list: Option<(String, Vec<Variable>)> = match &scoped {
-            Some((p, Variable::Array(a))) if is_loop => Some((p.clone(), a.borrow().clone())),
-            _ => None,
-        };
-        let (scope, single) = match (&scoped, is_loop) {
-            (Some((p, v)), false) => (Some(p.as_str()), v.clone()),
-            _ => (None, input.clone()),
-        };
-        let mut hit: Vec<&RuleT> = Vec::new();
-        let mut note = |h: &Hit| {
-            if let Some(rule) = node.rules.get(h.rule as usize) {
-                hit.push(rule);
-            }
-        };
-        let mut each = |f: &Fact| match f {
-            Fact::Hit(h) => note(h),
-            Fact::Hits(hs) => hs.iter().for_each(&mut note),
-            _ => {}
-        };
-        match shown.fact {
-            Fact::Items(items) => items.iter().for_each(&mut each),
-            other => each(other),
-        }
-        let listing = RuleT::listing(hit.into_iter());
-        let rule = |h: &Hit| node.rules.get(h.rule as usize);
-        let pointer = |field: &str, p: &str, out: &mut String| {
-            out.push_str(field);
-            write_str(p, out);
-        };
-        let mut ok = true;
-        match shown.fact {
-            Fact::Hit(h) => {
-                if let Some(p) = scope {
-                    pointer(",\"scope\":", p, out);
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rule\":");
-                ok = rule(h).is_some_and(|r| hit_text(r, h, Some(&single), None, out));
-            }
-            Fact::Hits(hits) => {
-                if let Some(p) = scope {
-                    pointer(",\"scope\":", p, out);
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rules\":");
-                let mut texts = Texts::default();
-                for h in hits.iter() {
-                    ok &=
-                        rule(h).is_some_and(|r| hit_text(r, h, Some(&single), None, texts.next()));
-                }
-                texts.write(out);
-            }
-            Fact::Items(items) if present(items).all(|f| matches!(f, Fact::Hits(_))) => {
-                if let Some((p, _)) = &list {
-                    pointer(",\"items\":", p, out);
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rulesPerItem\":");
-                let mut lists = Texts::default();
-                for (j, f) in present(items).enumerate() {
-                    let item = list.as_ref().and_then(|(_, l)| l.get(j));
-                    let mut texts = Texts::default();
-                    if let Fact::Hits(hits) = f {
-                        for h in hits.iter() {
-                            ok &= rule(h).is_some_and(|r| hit_text(r, h, item, None, texts.next()));
-                        }
-                    }
-                    texts.write(lists.next());
-                }
-                lists.write(out);
-            }
+    fn table(&mut self, shown: &Shown<'_>, out: &mut String) -> bool {
+        let rules = match shown.fact {
+            Fact::Hit(rule) => std::slice::from_ref(rule),
+            Fact::Hits(rules) => rules.as_slice(),
             Fact::Items(items) => {
-                let hits: Option<Vec<(usize, &Hit)>> = items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, f)| match f {
-                        Fact::Hit(h) => Some(Some((j, h))),
-                        Fact::None => None,
-                        _ => Some(None),
-                    })
-                    .collect();
-                let Some(hits) = hits else {
-                    return false;
-                };
-                match (&list, scope) {
-                    (Some((p, _)), _) => pointer(",\"items\":", p, out),
-                    (None, Some(p)) => pointer(",\"scope\":", p, out),
-                    (None, None) => {}
-                }
-                out.push_str(&listing);
-                out.push_str(",\"rules\":");
-                let mut texts = Texts::default();
-                let mut next = 0usize;
-                for (j, h) in hits.iter() {
-                    let text = texts.next();
-                    ok &= rule(h).is_some_and(|r| match &list {
-                        Some((_, l)) => hit_text(r, h, l.get(*j), (*j != next).then_some(*j), text),
-                        None => hit_text(r, h, Some(&single), None, text),
-                    });
-                    next = j + 1;
-                }
-                texts.write(out);
+                self.items(shown.slot, out);
+                return self.rows_per_item(
+                    shown.slot,
+                    items.iter().map(|fact| match fact {
+                        Fact::Hit(rule) => Some(std::slice::from_ref(rule)),
+                        Fact::Hits(rules) => Some(rules.as_slice()),
+                        Fact::None => Some(&[][..]),
+                        _ => None,
+                    }),
+                    out,
+                );
             }
             _ => return false,
-        }
-        ok
+        };
+        self.rows(shown.slot, rules, out)
     }
 
     fn subs(
@@ -1952,7 +1939,7 @@ impl<'t> RowWriter<'t> {
                 true => (0..width).for_each(|j| self.timings.extend(column(j))),
                 false => self.timings.extend(rows.iter().flatten()),
             }
-        } else if uniform && rows.len() >= super::loops::COLUMNS_FROM {
+        } else if uniform && rows.len() >= COLUMNS_FROM {
             out.push_str(",\"timingColumns\":[[");
             comma(out, 0..width, |j, out| digits(out, column(j)));
             out.push_str("]]");

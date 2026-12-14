@@ -288,10 +288,7 @@ impl<'a> Run<'_, 'a> {
         let shaped = matches!(output.shape, DataShape::Patched { base: None, .. })
             && paths
                 .iter()
-                .all(|(path, _)| !path.is_empty() && !path.split('.').any(str::is_empty))
-            && !paths
-                .iter()
-                .any(|(a, _)| paths.iter().any(|(b, _)| DotPath::under(b, a)));
+                .all(|(path, _)| !path.is_empty() && !path.contains('.'));
         let nulled: Option<Rc<[u64]>> = match (&output.shape, pass_through) {
             (
                 DataShape::Patched {
@@ -387,13 +384,6 @@ impl<'a> Run<'_, 'a> {
         let mut merged: Vec<Field<'a>> = fields.to_vec();
         for (path, _) in paths {
             let (leaf, bits) = output.present(path);
-            if let Some((top, _)) = path.split_once('.') {
-                if fields.iter().any(|(name, _, _)| name.as_str() == top) {
-                    return None;
-                }
-                merged.push((Symbol::from(path.as_ref()), leaf, bits.into()));
-                continue;
-            }
             let valued: Vec<u64> = leaf
                 .valued(count)
                 .iter()

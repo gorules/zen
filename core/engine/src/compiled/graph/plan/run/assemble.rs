@@ -245,9 +245,6 @@ impl CompiledGraph {
             } => scalars(values),
             _ => true,
         };
-        let clean = columns
-            .iter()
-            .all(|(path, _)| !path.split('.').any(|part| part.starts_with('$')));
         let paths: Arc<[Arc<str>]> = columns.iter().map(|(path, _)| Arc::from(*path)).collect();
         let leaves: Vec<Leaf<'a>> = columns
             .iter()
@@ -275,15 +272,8 @@ impl CompiledGraph {
                 .collect()
         });
         let all: Rc<[usize]> = (0..rows).collect();
-        let containers = columns
-            .iter()
-            .zip(&leaves)
-            .filter(|((_, column), _)| !scalar(column))
-            .map(|(_, leaf)| leaf.clone())
-            .collect();
         super::trace::Source::Derived {
             data: Rc::new(Data::record(&all, Layer::new(paths, leaves, masks), None)),
-            reserved: crate::compiled::trace::batch::Reserved::new(clean, containers, rows),
         }
     }
 
@@ -362,7 +352,6 @@ impl CompiledGraph {
         columns: &Columns<'_>,
         trace: super::PlanTrace<'a>,
         output: &ColumnarOutput<'_>,
-        format: crate::compiled::trace::TraceFormat,
     ) -> crate::compiled::trace::TraceBatch<'a> {
         let rows = columns.rows;
         let mut traces = crate::compiled::trace::batch::Traces::new(
@@ -371,13 +360,12 @@ impl CompiledGraph {
             rows,
         );
         traces.events = trace.events;
-        traces.reserved = trace.reserved;
         let requests = match trace.source {
             super::trace::Source::Rows { requests, .. } => {
                 crate::compiled::trace::Requests::Owned(requests)
             }
-            super::trace::Source::Derived { data, reserved } => {
-                traces.derived = Some(reserved);
+            super::trace::Source::Derived { data } => {
+                traces.derived = true;
                 crate::compiled::trace::Requests::derived(data)
             }
         };
@@ -394,7 +382,6 @@ impl CompiledGraph {
             requests,
             Vec::new(),
             failures,
-            format,
             &extensions.context,
         )
     }
@@ -408,7 +395,7 @@ impl Plan {
         extensions: &NodeHandlerExtensions,
         columns: &'a Columns<'a>,
         admitted: Admitted<'a>,
-        traced: Option<crate::compiled::trace::TraceFormat>,
+        traced: bool,
         given: Option<&[zen_expression::Variable]>,
         parents: Option<super::Parents<'_>>,
     ) -> PlanOutcome<'a> {
@@ -455,7 +442,7 @@ impl Plan {
             failures: Vec::new(),
             shreds: Vec::new(),
             parents,
-            trace: traced.map(|_| {
+            trace: traced.then(|| {
                 let overlapping = graph.compiled_steps().any(|step| {
                     matches!(
                         &step.kind,
@@ -483,7 +470,6 @@ impl Plan {
                 };
                 let mut trace = super::PlanTrace::new(graph.steps.len(), source, lazy);
                 trace.aliased = overlapping;
-                trace.reserved = root.reserved;
                 Box::new(trace)
             }),
             whole,
@@ -503,18 +489,18 @@ impl Plan {
         let nested = graph.compiled_steps().any(|step| step.nodes);
         let output = Run::assemble(store, extensions.depth == 0, nested);
         let output = match (traced, trace) {
-            (Some(_), Some(trace)) if trace.refused.is_some() => {
+            (true, Some(trace)) if trace.refused.is_some() => {
                 if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {
                     eprintln!("plan not traced: {}", trace.refused.unwrap_or_default());
                 }
                 crate::compiled::trace::count_columnar(false, rows);
                 output
             }
-            (Some(format), Some(trace)) => {
+            (true, Some(trace)) => {
                 if top {
                     crate::compiled::trace::count_columnar(true, rows);
                 }
-                let batch = graph.plan_traces(extensions, columns, *trace, &output, format);
+                let batch = graph.plan_traces(extensions, columns, *trace, &output);
                 output.traced(batch)
             }
             _ => output,

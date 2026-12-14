@@ -7,7 +7,6 @@ use conformance::policy::Policy;
 use serde_json::json;
 use std::sync::Arc;
 use zen_engine::policy::{EvaluateRequest, PolicyWorkspace};
-use zen_engine::trace::TraceFormat;
 use zen_engine::{EngineVersion, EvaluationOptions};
 use zen_expression::Variable;
 
@@ -31,10 +30,10 @@ fn outcomes(ws: &PolicyWorkspace, input: serde_json::Value) -> [String; 3] {
         Err(error) => error.to_string(),
     };
     let options = EvaluationOptions::default();
-    let single = ws.evaluate_pinned(&request(TraceFormat::Off), &options);
-    let traced = ws.evaluate_pinned(&request(TraceFormat::V1), &options);
+    let single = ws.evaluate_pinned(&request(false), &options);
+    let traced = ws.evaluate_pinned(&request(true), &options);
     let batch = ws
-        .evaluate_batch_pinned(&[request(TraceFormat::Off)], &options)
+        .evaluate_batch_pinned(&[request(false)], &options)
         .remove(0);
     [
         text(single.map(drop)),

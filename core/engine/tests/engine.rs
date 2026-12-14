@@ -227,7 +227,7 @@ fn engine_with_trace() {
         "table.json",
         json!({ "input": 12 }).into(),
         EvaluationOptions {
-            trace: zen_engine::trace::TraceFormat::Legacy,
+            trace: true,
             ..crate::support::Clock::options()
         },
     ));
@@ -443,7 +443,7 @@ async fn engine_snapshot_tests() {
                 .evaluate_with_opts(
                     input.clone(),
                     EvaluationOptions {
-                        trace: zen_engine::trace::TraceFormat::Legacy,
+                        trace: true,
                         ..crate::support::Clock::options()
                     },
                 )
@@ -453,7 +453,7 @@ async fn engine_snapshot_tests() {
                 .evaluate_with_opts(
                     input.clone(),
                     EvaluationOptions {
-                        trace: zen_engine::trace::TraceFormat::Legacy,
+                        trace: true,
                         ..crate::support::Clock::options()
                     },
                 )
@@ -484,7 +484,7 @@ async fn engine_function_v2() {
                 "function-v2.json",
                 json!({ "input": 12 }).into(),
                 EvaluationOptions {
-                    trace: zen_engine::trace::TraceFormat::Legacy,
+                    trace: true,
                     ..crate::support::Clock::options()
                 },
             )
@@ -657,7 +657,7 @@ async fn decision_table_index_matches_linear_semantics() {
                 .evaluate_with_opts(
                     Variable::from(probe),
                     EvaluationOptions {
-                        trace: zen_engine::trace::TraceFormat::Legacy,
+                        trace: true,
                         max_depth: 5,
                         ..crate::support::Clock::options()
                     },

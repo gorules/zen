@@ -607,7 +607,7 @@ fn decimal128_and_temporal_columns_evaluate_policies_like_text_and_single_rows()
             policy_path: path.clone(),
             input: expected.row(row),
             goals: Vec::new(),
-            trace: zen_engine::trace::TraceFormat::Off,
+            trace: false,
         };
         match ws.evaluate_pinned(&request, &options()) {
             Ok(single) => {

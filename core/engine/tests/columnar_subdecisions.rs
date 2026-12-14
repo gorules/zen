@@ -300,7 +300,7 @@ impl Scenario {
         let counts = Counts::default();
         let decision = self.decision(&counts);
         let options = EvaluationOptions {
-            trace: zen_engine::trace::TraceFormat::Off,
+            trace: false,
             max_depth: self.max_depth,
             ..Default::default()
         };

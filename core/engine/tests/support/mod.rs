@@ -27,19 +27,17 @@ impl Clock {
         Self::cell().get().copied().flatten()
     }
 
-    fn traced() -> zen_engine::trace::TraceFormat {
-        static TRACED: std::sync::OnceLock<zen_engine::trace::TraceFormat> =
-            std::sync::OnceLock::new();
-        *TRACED.get_or_init(|| match std::env::var("BENCH_TRACE").as_deref() {
-            Err(_) | Ok("0") => zen_engine::trace::TraceFormat::Off,
-            Ok("legacy") => zen_engine::trace::TraceFormat::Legacy,
-            Ok(_) => zen_engine::trace::TraceFormat::V1,
-        })
+    fn traced() -> bool {
+        static TRACED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *TRACED.get_or_init(|| !matches!(std::env::var("BENCH_TRACE").as_deref(), Err(_) | Ok("0")))
     }
 
     pub fn options() -> zen_engine::EvaluationOptions {
         zen_engine::EvaluationOptions {
             now: Self::now(),
+            timezone: std::env::var("TZ")
+                .ok()
+                .and_then(|zone| zen_engine::context::parse_timezone(&zone)),
             trace: Self::traced(),
             ..Default::default()
         }

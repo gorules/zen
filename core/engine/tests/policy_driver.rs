@@ -15,8 +15,8 @@ fn request(input: serde_json::Value, goals: Vec<&str>, trace: bool) -> EvaluateR
         input: Variable::from(input),
         goals: goals.into_iter().map(Arc::from).collect(),
         trace: match trace {
-            true => zen_engine::trace::TraceFormat::Legacy,
-            false => zen_engine::trace::TraceFormat::Off,
+            true => true,
+            false => false,
         },
     }
 }

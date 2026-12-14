@@ -3,7 +3,6 @@ use std::sync::Arc;
 use zen_engine::columns::{Column, Columns, Values};
 use zen_engine::context::{clock_reads, parse_instant, parse_timezone, row_seed};
 use zen_engine::model::DecisionContent;
-use zen_engine::trace::TraceFormat;
 use zen_engine::{Decision, DecisionEngine, EvaluationOptions, Variable};
 
 fn block<F: std::future::Future>(f: F) -> F::Output {
@@ -60,7 +59,7 @@ fn input(x: i64) -> Variable {
     Variable::from(json!({"x": x}))
 }
 
-fn options(trace: TraceFormat, now: &str, seed: u64) -> EvaluationOptions {
+fn options(trace: bool, now: &str, seed: u64) -> EvaluationOptions {
     EvaluationOptions {
         trace,
         now: parse_instant(now),
@@ -70,21 +69,16 @@ fn options(trace: TraceFormat, now: &str, seed: u64) -> EvaluationOptions {
     }
 }
 
-fn restored(trace: Value, request: &Variable) -> Value {
-    let back = zen_engine::trace::restore(zen_engine::trace::RestoreArgs {
-        trace: zen_engine::trace::Input::Json(&trace.to_string()),
-        request: zen_engine::trace::Input::Variable(request),
-        documents: None,
-    })
-    .expect("restore");
-    serde_json::to_value(&back).unwrap()
-}
-
 fn untimed(v: Value) -> Value {
     match v {
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .filter(|(k, _)| k != "perf" && k != "performance" && k != "timings")
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "perf" | "performance" | "timings" | "timingColumns" | "msSinceRun"
+                    )
+                })
                 .map(|(k, x)| (k, untimed(x)))
                 .collect(),
         ),
@@ -105,8 +99,8 @@ const NOW: &str = "2026-11-04T09:30:00.125Z";
 fn supplied_now_seed_and_zone_reproduce_results_and_traces() {
     {
         let d = expressions();
-        let (a, da) = evaluated(&d, 4, options(TraceFormat::V1, NOW, 99));
-        let (b, db) = evaluated(&d, 4, options(TraceFormat::V1, NOW, 99));
+        let (a, da) = evaluated(&d, 4, options(true, NOW, 99));
+        let (b, db) = evaluated(&d, 4, options(true, NOW, 99));
         assert_eq!(a, b);
         assert_eq!(untimed(da.clone().unwrap()), untimed(db.unwrap()));
         let doc = da.unwrap();
@@ -118,9 +112,9 @@ fn supplied_now_seed_and_zone_reproduce_results_and_traces() {
         assert_eq!(a["zone"], json!("Europe/Berlin"));
         assert_eq!(a["parsed"], json!(1_767_344_400_000i64));
         assert_ne!(a["r"], a["s"]);
-        let (c, _) = evaluated(&d, 4, options(TraceFormat::Off, NOW, 99));
+        let (c, _) = evaluated(&d, 4, options(false, NOW, 99));
         assert_eq!(a, c);
-        let (other, _) = evaluated(&d, 4, options(TraceFormat::Off, NOW, 100));
+        let (other, _) = evaluated(&d, 4, options(false, NOW, 100));
         assert_ne!((&a["r"], &a["s"]), (&other["r"], &other["s"]));
     }
 }
@@ -145,7 +139,7 @@ fn zoned_function() -> Decision {
 fn zoned(zone: &str) -> EvaluationOptions {
     EvaluationOptions {
         timezone: parse_timezone(zone),
-        ..options(TraceFormat::Off, NOW, 3)
+        ..options(false, NOW, 3)
     }
 }
 
@@ -221,7 +215,7 @@ fn the_interpreted_engine_pins_only_the_expression_clock() {
     let zone = zoned_function().interpreted();
     let d = expressions().interpreted();
     let pinned_millis = parse_instant(NOW).unwrap().timestamp_millis();
-    for trace in [TraceFormat::V1, TraceFormat::Legacy, TraceFormat::Off] {
+    for trace in [true, false] {
         let (a, doc) = evaluated(&d, 4, options(trace, NOW, 99));
         let (b, _) = evaluated(&d, 4, options(trace, NOW, 99));
         assert_eq!(a["t"], json!(pinned_millis), "{a}");
@@ -260,8 +254,8 @@ fn the_interpreted_engine_pins_only_the_expression_clock() {
             r.trace.map(|t| serde_json::to_value(&t).unwrap()),
         )
     };
-    let (a, doc) = run(options(TraceFormat::V1, NOW, 12));
-    let (b, _) = run(options(TraceFormat::V1, NOW, 12));
+    let (a, doc) = run(options(true, NOW, 12));
+    let (b, _) = run(options(true, NOW, 12));
     assert_eq!(a["customer"]["at"], b["customer"]["at"], "{a}");
     assert!(!real_clock(&a["customer"]["at"]), "{a}");
     assert_ne!(a["customer"]["lucky"], b["customer"]["lucky"]);
@@ -287,12 +281,12 @@ fn an_unpinned_evaluation_uses_the_host_clock_and_a_fresh_seed() {
 #[test]
 fn function_nodes_see_the_pinned_clock_and_stream() {
     let d = functions();
-    let (a, doc) = evaluated(&d, 1, options(TraceFormat::V1, NOW, 5));
+    let (a, doc) = evaluated(&d, 1, options(true, NOW, 5));
     assert_eq!(a["now"], json!(1_793_784_600_125i64));
     assert_eq!(a["iso"], json!(NOW));
     assert_eq!(a["same"], json!(true));
     assert_ne!(a["r"], a["q"]);
-    let (b, _) = evaluated(&d, 1, options(TraceFormat::Off, NOW, 5));
+    let (b, _) = evaluated(&d, 1, options(false, NOW, 5));
     assert_eq!(a, b);
     assert_eq!(doc.unwrap()["seed"], json!(5));
 }
@@ -303,13 +297,13 @@ fn function_node_expressions_use_the_pinned_context() {
         "id": "calc", "name": "calc", "type": "functionNode",
         "content": {"source": "import zen from 'zen';\nexport const handler = async (input) => ({ t: zen.evaluateExpression('d().timestamp()', {}), today: zen.evaluateExpression('d().isToday()', {}), zone: zen.evaluateExpression('d().offsetName()', {}), r: zen.evaluateExpression('rand(1000000)', {}), x: zen.evaluateExpression('x + 1', input), big: zen.evaluateUnaryExpression('> 10', { $: input.x }) })"}
     }));
-    let (a, _) = evaluated(&d, 11, options(TraceFormat::Off, NOW, 5));
+    let (a, _) = evaluated(&d, 11, options(false, NOW, 5));
     assert_eq!(a["t"], json!(1_793_784_600_125i64));
     assert_eq!(a["today"], json!(true));
     assert_eq!(a["zone"], json!("Europe/Berlin"));
     assert_eq!(a["x"], json!(12));
     assert_eq!(a["big"], json!(true));
-    let (b, _) = evaluated(&d, 11, options(TraceFormat::Off, NOW, 5));
+    let (b, _) = evaluated(&d, 11, options(false, NOW, 5));
     assert_eq!(a, b);
 }
 
@@ -317,14 +311,14 @@ fn function_node_expressions_use_the_pinned_context() {
 fn batch_rows_replay_alone() {
     let d = expressions();
     let inputs: Vec<Variable> = (0..6).map(input).collect();
-    for trace in [TraceFormat::V1, TraceFormat::Off] {
+    for trace in [true, false] {
         let batch = block(d.evaluate_batch(&inputs, options(trace, NOW, 31)));
         let mut seen = Vec::new();
         for (row, result) in batch.into_iter().enumerate() {
             let result = result.unwrap();
             let got = serde_json::to_value(&result.result).unwrap();
             let seed = row_seed(31, row);
-            let (alone, doc) = evaluated(&d, row as i64, options(TraceFormat::V1, NOW, seed));
+            let (alone, doc) = evaluated(&d, row as i64, options(true, NOW, seed));
             assert_eq!(got, alone, "row {row}");
             if let Some(t) = result.trace {
                 let t = serde_json::to_value(&t).unwrap();
@@ -345,20 +339,16 @@ fn columnar_rows_replay_alone() {
     let xs: Vec<rust_decimal::Decimal> = (0..6).map(rust_decimal::Decimal::from).collect();
     let bits = vec![u64::MAX];
     let columns = Columns::new(6).column("x", Column::with_validity(Values::Dec(&xs), &bits, 0));
-    for trace in [TraceFormat::V1, TraceFormat::Off] {
+    for trace in [true, false] {
         let output = block(d.evaluate_columns(&columns, options(trace, NOW, 8)));
         for row in 0..6 {
             let got = serde_json::to_value(output.row(row)).unwrap();
             let seed = row_seed(8, row);
-            let (alone, doc) = evaluated(&d, row as i64, options(TraceFormat::V1, NOW, seed));
+            let (alone, doc) = evaluated(&d, row as i64, options(true, NOW, seed));
             assert_eq!(got, alone, "row {row}");
-            if trace == TraceFormat::V1 {
+            if trace {
                 let t: Value = serde_json::from_str(&output.trace_json(row).unwrap()).unwrap();
-                let request = input(row as i64);
-                assert_eq!(
-                    untimed(restored(t, &request)),
-                    untimed(restored(doc.unwrap(), &request))
-                );
+                assert_eq!(untimed(t), untimed(doc.unwrap()));
             }
         }
     }
@@ -411,7 +401,7 @@ fn the_clock_is_read_once_per_evaluation_and_batch() {
     let _ = evaluated(&plain, 1, unpinned);
     assert_eq!(clock_reads() - before, 0);
     let before = clock_reads();
-    let _ = block(d.evaluate_batch(&inputs, options(TraceFormat::Off, NOW, 1)));
+    let _ = block(d.evaluate_batch(&inputs, options(false, NOW, 1)));
     assert_eq!(clock_reads() - before, 0);
 }
 
@@ -453,8 +443,8 @@ fn policies_pin_the_clock_and_stream() {
             r.trace.map(|t| serde_json::to_value(&t).unwrap()),
         )
     };
-    let (a, doc) = run(options(TraceFormat::V1, NOW, 12));
-    let (b, _) = run(options(TraceFormat::Off, NOW, 12));
+    let (a, doc) = run(options(true, NOW, 12));
+    let (b, _) = run(options(false, NOW, 12));
     assert_eq!(a, b);
     assert_eq!(a["customer"]["at"], json!(1_793_784_600_125i64));
     let doc = doc.unwrap();
@@ -464,13 +454,13 @@ fn policies_pin_the_clock_and_stream() {
     let inputs: Vec<Variable> = (0..4)
         .map(|age| Variable::from(json!({"customer": {"age": age}})))
         .collect();
-    let batch = block(engine.evaluate_batch("policy", &inputs, options(TraceFormat::Off, NOW, 12)));
+    let batch = block(engine.evaluate_batch("policy", &inputs, options(false, NOW, 12)));
     for (row, result) in batch.into_iter().enumerate() {
         let got = serde_json::to_value(result.unwrap().result).unwrap();
         let r = block(engine.evaluate_with_opts(
             "policy",
             inputs[row].clone(),
-            options(TraceFormat::Off, NOW, row_seed(12, row)),
+            options(false, NOW, row_seed(12, row)),
         ))
         .unwrap();
         assert_eq!(got, serde_json::to_value(r.result).unwrap(), "row {row}");
@@ -484,12 +474,12 @@ fn v1_function_nodes_see_the_pinned_clock_and_stream() {
             "id": "calc", "name": "calc", "type": "functionNode",
             "content": "const handler = (input) => ({ now: Date.now(), global: now, iso: new Date().toISOString(), r: Math.random(), q: Math.random() })"
         }));
-        let (a, doc) = evaluated(&d, 1, options(TraceFormat::V1, NOW, 6));
+        let (a, doc) = evaluated(&d, 1, options(true, NOW, 6));
         assert_eq!(a["now"], json!(1_793_784_600_125i64));
         assert_eq!(a["global"], json!(1_793_784_600_125i64));
         assert_eq!(a["iso"], json!(NOW));
         assert_ne!(a["r"], a["q"]);
-        let (b, _) = evaluated(&d, 1, options(TraceFormat::Off, NOW, 6));
+        let (b, _) = evaluated(&d, 1, options(false, NOW, 6));
         assert_eq!(a, b);
         assert_eq!(doc.unwrap()["seed"], json!(6));
     }
@@ -502,7 +492,7 @@ fn an_unpinned_evaluation_replays_from_its_trace() {
             &d,
             7,
             EvaluationOptions {
-                trace: TraceFormat::V1,
+                trace: true,
                 ..Default::default()
             },
         );
@@ -513,7 +503,7 @@ fn an_unpinned_evaluation_replays_from_its_trace() {
             .as_u64()
             .expect("a drawing evaluation writes its seed");
         let replay = EvaluationOptions {
-            trace: TraceFormat::V1,
+            trace: true,
             now: parse_instant(at),
             timezone: parse_timezone(zone),
             seed: Some(seed),
@@ -535,7 +525,7 @@ fn a_plain_evaluation_writes_no_seed() {
         &d,
         1,
         EvaluationOptions {
-            trace: TraceFormat::V1,
+            trace: true,
             ..Default::default()
         },
     );
@@ -548,7 +538,7 @@ fn a_plain_evaluation_writes_no_seed() {
 #[test]
 fn repeated_keys_are_stored_as_rows() {
     let d = expressions();
-    let (_, doc) = evaluated(&d, 4, options(TraceFormat::V1, NOW, 1));
+    let (_, doc) = evaluated(&d, 4, options(true, NOW, 1));
     let doc = doc.unwrap();
     assert!(doc["requires"]
         .as_array()
@@ -564,9 +554,6 @@ fn repeated_keys_are_stored_as_rows() {
     assert_eq!(rows[0], json!({"id": "x0", "key": "v", "value": 1}));
     assert_eq!(rows[1], json!({"id": "x1", "key": "v", "value": 5}));
     assert_eq!(rows.len(), 8);
-    let r = block(d.evaluate_with_opts(input(4), options(TraceFormat::Legacy, NOW, 1))).unwrap();
-    let legacy = serde_json::to_value(r.trace.unwrap()).unwrap();
-    assert_eq!(legacy["calc"]["traceData"]["v"], json!({"result": 5}));
 }
 
 #[test]
@@ -582,7 +569,7 @@ fn batches_without_draws_share_one_clock() {
     let batch = block(d.evaluate_batch(
         &inputs,
         EvaluationOptions {
-            trace: TraceFormat::V1,
+            trace: true,
             ..Default::default()
         },
     ));
@@ -595,7 +582,7 @@ fn batches_without_draws_share_one_clock() {
     assert!(docs
         .iter()
         .all(|d| &d["evaluatedAt"] == at && d.get("seed").is_none()));
-    let replay = options(TraceFormat::V1, at.as_str().unwrap(), 0);
+    let replay = options(true, at.as_str().unwrap(), 0);
     let (first, doc) = evaluated(
         &d,
         0,
@@ -629,7 +616,7 @@ fn repeated_keys_are_rows_in_every_compiled_path() {
             ]
         }
     }));
-    let at = options(TraceFormat::V1, NOW, 3);
+    let at = options(true, NOW, 3);
     for (d, looping) in [(single, false), (looped, true)] {
         let inputs: Vec<Variable> = (0..20)
             .map(|x| Variable::from(json!({"x": x, "items": [{"n": x}, {"n": x + 1}]})))

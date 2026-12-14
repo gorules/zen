@@ -10,7 +10,7 @@ use crate::compiled::host::function::v1::script::{Script, Session};
 use crate::compiled::host::result::NodeResult;
 use crate::compiled::host::{
     NodeContext, NodeContextBase, NodeContextConfig, NodeContextExt, NodeError,
-    NodeHandlerExtensions,
+    NodeHandlerExtensions, NodeResponse,
 };
 use crate::compiled::pinning::Located;
 use serde_json::Value;
@@ -67,14 +67,16 @@ impl FunctionV1NodeHandler {
         name: &Arc<str>,
         source: &Arc<str>,
         extensions: &NodeHandlerExtensions,
+        config: &NodeContextConfig,
         rows: Vec<(Variable, Option<Variable>)>,
-    ) -> Vec<Result<Variable, NodeError>> {
+    ) -> Vec<NodeResult> {
         let mut batch = Purity::layout(source).map(|layout| Batch {
             id: id.clone(),
             source: source.clone(),
             layout,
             session: None,
             failed: false,
+            trace: config.trace,
         });
         let mut results = Vec::with_capacity(rows.len());
         for (at, (input, nodes)) in rows.into_iter().enumerate() {
@@ -84,19 +86,19 @@ impl FunctionV1NodeHandler {
                 .and_then(|batch| batch.call(&input, nodes.as_ref(), &context));
             let result = match shared {
                 Some(result) => result,
-                None => Self
-                    .handle(NodeContext {
+                None => {
+                    Self.handle(NodeContext {
                         id: id.clone(),
                         name: name.clone(),
                         node: source.clone(),
                         input,
                         nodes,
-                        trace: None,
+                        trace: config.trace.then(Default::default),
                         extensions: extensions.scoped(context),
-                        config: NodeContextConfig::default(),
+                        config: config.clone(),
                     })
                     .await
-                    .map(|response| response.output),
+                }
             };
             results.push(result);
         }
@@ -110,6 +112,7 @@ struct Batch {
     layout: Rc<str>,
     session: Option<Session>,
     failed: bool,
+    trace: bool,
 }
 
 impl Batch {
@@ -118,7 +121,7 @@ impl Batch {
         input: &Variable,
         nodes: Option<&Variable>,
         context: &zen_expression::context::EvaluationContext,
-    ) -> Option<Result<Variable, NodeError>> {
+    ) -> Option<NodeResult> {
         if self.session.is_none() && !self.failed {
             self.session = Session::open(&self.source, MAX_DURATION);
             self.failed = self.session.is_none();
@@ -132,11 +135,14 @@ impl Batch {
         if result.is_err() || !session.settled() {
             self.session = None;
         }
-        Some(
-            result
-                .map(|response| response.output)
-                .map_err(|error| NodeError::new(self.id.clone(), error)),
-        )
+        let trace = |log: Vec<Value>| self.trace.then(|| FunctionV1Trace { log }.to_variable());
+        Some(match result {
+            Ok(response) => Ok(NodeResponse {
+                output: response.output,
+                trace_data: trace(response.log),
+            }),
+            Err(error) => Err(NodeError::traced(self.id.clone(), trace(Vec::new()), error)),
+        })
     }
 }
 

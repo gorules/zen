@@ -67,7 +67,6 @@ pub(crate) enum Source<'a> {
     },
     Derived {
         data: Rc<Data<'a>>,
-        reserved: crate::compiled::trace::batch::Reserved<'a>,
     },
 }
 
@@ -81,7 +80,6 @@ pub(crate) struct PlanTrace<'a> {
     pub(crate) source: Source<'a>,
     lazy: bool,
     pub(crate) aliased: bool,
-    pub(crate) reserved: bool,
     pub(crate) refused: Option<&'static str>,
 }
 
@@ -97,7 +95,6 @@ impl<'a> PlanTrace<'a> {
             source,
             lazy,
             aliased: true,
-            reserved: false,
             refused: None,
         }
     }
@@ -256,7 +253,7 @@ impl<'a> Run<'_, 'a> {
             }
             _ => false,
         };
-        let probe = (!unprobed).then(|| Probe::new(step.is_some_and(CompiledGraph::wants_fields)));
+        let probe = (!unprobed).then(Probe::new);
         if let Some(trace) = self.trace.as_mut() {
             trace.probe = probe.clone();
         }
@@ -519,8 +516,9 @@ impl<'a> Run<'_, 'a> {
                         .pass_through
                         .then(|| trace.input(&event.parents, &rows));
                     let columned = match trace.lazy && rows.len() > 1 {
-                        true => Store::columned(&self.store.shape(seg, own), &rows, total)
-                            .filter(|columned| !(transform.pass_through && columned.nulls)),
+                        true => Store::columned(&self.store.shape(seg, own), &rows, total, |at| {
+                            input.as_ref().is_some_and(|input| input.object(at))
+                        }),
                         false => None,
                     };
                     let touched = graph.template().touched(slot).is_some();
@@ -542,7 +540,6 @@ impl<'a> Run<'_, 'a> {
                             let layer = columned.layer(&rows, total);
                             let facts = match self.facts(
                                 step,
-                                event,
                                 body,
                                 transform.looped,
                                 kernel,
@@ -594,7 +591,6 @@ impl<'a> Run<'_, 'a> {
                             };
                             let facts = match self.facts(
                                 step,
-                                event,
                                 body,
                                 transform.looped,
                                 kernel,
@@ -662,7 +658,6 @@ impl<'a> Run<'_, 'a> {
     fn facts(
         &self,
         step: &crate::compiled::graph::Step,
-        event: &crate::compiled::graph::schedule::Execute,
         body: &Body,
         looped: bool,
         kernel: Option<KernelFacts>,
@@ -673,9 +668,8 @@ impl<'a> Run<'_, 'a> {
         let reason = match (looped, body) {
             (true, _) => match kernel {
                 Some(kernel) => {
-                    let slot = event.node.index() as Slot;
                     let inner = CompiledGraph::loop_body(step);
-                    match kernel.loop_facts(self.graph.template(), slot, rows, inner) {
+                    match kernel.loop_facts(rows, inner) {
                         Ok(facts) => return Ok(facts),
                         Err(reason) => reason,
                     }
@@ -788,11 +782,7 @@ impl<'a> Run<'_, 'a> {
                 return Ok(Facts::Results((results.clone(), leaves)));
             }
             (false, Body::Table(table)) => {
-                let slot = event.node.index() as Slot;
-                let (first, derived) = (table.first_hit(), CompiledGraph::derived_refs(step));
-                let template = self.graph.template();
-                let facts =
-                    kernel.map(|kernel| kernel.table_facts(template, slot, first, derived, count));
+                let facts = kernel.map(|kernel| kernel.table_facts(table.first_hit(), count));
                 match facts {
                     Some(Ok(facts)) => return Ok(facts),
                     Some(Err(reason)) => reason,

@@ -354,7 +354,7 @@ fn a_policy_date_input_is_read_in_the_evaluation_zone() {
         policy_path: Arc::from("policy"),
         input: Variable::from(json!({"c": {"d": "2025-01-01", "s": "2025-01-01"}})),
         goals: Vec::new(),
-        trace: zen_engine::trace::TraceFormat::Off,
+        trace: false,
     };
     for zone in [
         "Europe/Berlin",
@@ -502,10 +502,7 @@ fn a_script_error_names_its_node_on_every_traced_batch_row() {
             .unwrap_err(),
     );
     assert!(single.to_string().contains("node:node:"), "{single}");
-    for trace in [
-        zen_engine::trace::TraceFormat::Legacy,
-        zen_engine::trace::TraceFormat::V1,
-    ] {
+    for trace in [true, true] {
         let options = EvaluationOptions {
             trace,
             ..Default::default()
@@ -570,11 +567,7 @@ fn tracing_keeps_a_table_field_that_reads_the_previous_cell() {
             .with_version(version)
             .create_decision(content.clone())
             .unwrap();
-        for trace in [
-            zen_engine::trace::TraceFormat::Off,
-            zen_engine::trace::TraceFormat::Legacy,
-            zen_engine::trace::TraceFormat::V1,
-        ] {
+        for trace in [false, true, true] {
             let options = EvaluationOptions {
                 trace,
                 ..Default::default()
@@ -639,7 +632,7 @@ fn a_batch_row_reads_node_values_after_a_table_writing_the_root() {
 }
 
 #[test]
-fn a_batch_trace_keeps_the_references_of_a_described_rule() {
+fn a_batch_trace_names_the_matched_row_like_a_single_trace() {
     let graph = graph(json!({
         "id": "node", "name": "node", "type": "decisionTableNode",
         "content": {
@@ -660,32 +653,33 @@ fn a_batch_trace_keeps_the_references_of_a_described_rule() {
         .unwrap();
     let request = Variable::from(json!({"a": 1, "c": 92.3}));
     let options = EvaluationOptions {
-        trace: zen_engine::trace::TraceFormat::V1,
+        trace: true,
         ..Default::default()
     };
-    let references = |response: zen_engine::DecisionGraphResponse| {
-        let document = serde_json::to_value(&response).unwrap()["trace"].to_string();
-        let restored = zen_engine::trace::restore(zen_engine::trace::RestoreArgs {
-            trace: zen_engine::trace::Input::Json(&document),
-            request: zen_engine::trace::Input::Variable(&request),
-            documents: None,
-        })
-        .unwrap();
-        serde_json::to_value(&restored).unwrap()["node"]["traceData"]["reference_map"].clone()
+    let matched = |response: zen_engine::DecisionGraphResponse| {
+        let trace = serde_json::to_value(&response).unwrap()["trace"].clone();
+        let node = trace["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "node")
+            .unwrap()
+            .clone();
+        node["rows"].clone()
     };
-    let single = references(
+    let single = matched(
         runtime
             .block_on(decision.evaluate_with_opts(request.clone(), options))
             .unwrap(),
     );
-    assert_eq!(single, json!({"a": 1, "c": 92.3}));
+    assert_eq!(single, json!([{"index": 0, "id": "r0"}]));
     let rows = vec![request.clone(), request.clone()];
     for (at, row) in runtime
         .block_on(decision.evaluate_batch(&rows, options))
         .into_iter()
         .enumerate()
     {
-        assert_eq!(references(row.unwrap()), single, "batch row {at}");
+        assert_eq!(matched(row.unwrap()), single, "batch row {at}");
     }
 }
 
@@ -1059,11 +1053,7 @@ fn copied_with_children(
         true => &copied,
         false => &want,
     };
-    for trace in [
-        zen_engine::trace::TraceFormat::Off,
-        zen_engine::trace::TraceFormat::Legacy,
-        zen_engine::trace::TraceFormat::V1,
-    ] {
+    for trace in [false, true, true] {
         let options = EvaluationOptions {
             trace,
             ..Default::default()
@@ -1122,10 +1112,7 @@ fn copied_in_columns_on_version_2(graph: &Value, flags: &[i64], want: impl Fn(i6
     let columns = Columns::new(flags.len())
         .column("x", Column::new(Values::I64(flags)))
         .column("obj.k", Column::new(Values::I64(&ks)));
-    for trace in [
-        zen_engine::trace::TraceFormat::Off,
-        zen_engine::trace::TraceFormat::V1,
-    ] {
+    for trace in [false, true] {
         let options = EvaluationOptions {
             trace,
             ..Default::default()
@@ -1482,7 +1469,7 @@ fn responses_serialise_their_trace_in_every_released_mode() {
             .create_decision(content.clone())
             .unwrap();
         let options = EvaluationOptions {
-            trace: zen_engine::trace::TraceFormat::Legacy,
+            trace: true,
             ..Default::default()
         };
         let response = runtime
@@ -1505,16 +1492,27 @@ fn responses_serialise_their_trace_in_every_released_mode() {
         let text: Value = serde_json::from_str(shown("string")["trace"].as_str().unwrap()).unwrap();
         assert_eq!(text, plain["trace"], "{version:?}");
         let reference = shown("reference");
-        assert!(reference["trace"].get("$refs").is_some(), "{version:?}");
-        let restored =
-            Variable::deserialize_ref(serde_json::from_value(reference["trace"].clone()).unwrap())
+        let both =
+            serde_json::from_str::<Value>(shown("referenceString")["trace"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(restored.to_value(), plain["trace"], "{version:?}");
-        let both = Variable::deserialize_ref(
-            serde_json::from_str(shown("referenceString")["trace"].as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(both.to_value(), plain["trace"], "{version:?}");
+        match version {
+            EngineVersion::V1 => {
+                assert!(reference["trace"].get("$refs").is_some());
+                let restored = Variable::deserialize_ref(
+                    serde_json::from_value(reference["trace"].clone()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(restored.to_value(), plain["trace"]);
+                let both =
+                    Variable::deserialize_ref(serde_json::from_value(both).unwrap()).unwrap();
+                assert_eq!(both.to_value(), plain["trace"]);
+            }
+            EngineVersion::V2 => {
+                assert_eq!(plain["trace"]["version"], json!(1));
+                assert_eq!(reference["trace"], plain["trace"]);
+                assert_eq!(both, plain["trace"]);
+            }
+        }
     }
 }
 

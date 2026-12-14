@@ -9,7 +9,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use crate::compiled::host::function::sleep::sleep;
-use crate::compiled::host::function::v2::error::{FunctionError, FunctionResult, ResultExt};
+use crate::compiled::host::function::v2::error::{FunctionError, FunctionResult};
 use crate::compiled::host::function::v2::listener::{RuntimeEvent, RuntimeListener};
 use crate::compiled::host::function::v2::module::console::{Console, Log};
 use crate::compiled::host::function::v2::module::ModuleLoader;
@@ -21,10 +21,9 @@ use rquickjs::{
     async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, IntoJs, Module, Object,
     Persistent, Type, Value,
 };
-use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 use zen_expression::context::EvaluationContext;
-use zen_expression::variable::{ToVariable, Variable};
+use zen_expression::variable::Variable;
 
 pub struct FunctionConfig {
     pub(crate) listeners: Option<Vec<Box<dyn RuntimeListener>>>,
@@ -94,23 +93,8 @@ impl Function {
         .await
     }
 
-    pub fn context(&self) -> &AsyncContext {
-        &self.ctx
-    }
-
     pub fn runtime(&self) -> &AsyncRuntime {
         &self.rt
-    }
-
-    pub fn suggest_module_name<'a>(&self, name: &str, source: &str) -> String {
-        let declarative_name = format!("node:{name}");
-
-        if self.module_loader.has_module(&declarative_name) {
-            let content_hash = create_content_hash(source);
-            format!("node:{name}.{content_hash:x}")
-        } else {
-            declarative_name
-        }
     }
 
     pub async fn register_module(&self, name: &str, source: &str) -> FunctionResult {
@@ -150,34 +134,6 @@ impl Function {
         Ok(module_name)
     }
 
-    pub(crate) async fn call_handler(
-        &self,
-        name: &str,
-        data: Variable,
-        context: &EvaluationContext,
-        deadline: Instant,
-    ) -> FunctionResult<HandlerResponse> {
-        let _entered = self.slot.enter(context.clone());
-        let k: FunctionResult<HandlerResponse> = async_with!(&self.ctx => |ctx| {
-            self.dispatch_event_inner(&ctx, RuntimeEvent::SoftReset).await?;
-
-            let m: rquickjs::Object = bounded(&ctx, Module::import(&ctx, name).catch(&ctx)?.into_future(), deadline).await?;
-            let handler: rquickjs::Function = m.get("handler").catch(&ctx)?;
-
-            let data = self.with_nodes(&ctx, data).catch(&ctx)?;
-            let handler_promise: MaybePromise = handler.call((data, 5)).catch(&ctx)?;
-            let handler_result: JsValue = bounded(&ctx, handler_promise.into_future(), deadline).await?;
-
-            let console = Console::from_context(&ctx).or_throw(&ctx)?;
-            let logs = console.logs.into_inner();
-
-            Ok(HandlerResponse { data: handler_result.0, logs })
-        })
-        .await;
-
-        Ok(k?)
-    }
-
     pub(crate) async fn call_rows(
         &self,
         name: &str,
@@ -186,12 +142,21 @@ impl Function {
         limit: Duration,
         tick: &dyn Fn(),
         context: &EvaluationContext,
-    ) -> Vec<FunctionResult<Variable>> {
+    ) -> Vec<(FunctionResult<Variable>, Vec<Log>)> {
         let _entered = self.slot.enter(context.clone());
         let count = rows.len();
+        let traced = config.2;
+        let failed = |error: &FunctionError, begun: Instant| match traced {
+            true => vec![Log {
+                lines: vec![serde_json::Value::String(error.to_string()).to_string()],
+                ms_since_run: begun.elapsed().as_millis() as usize,
+            }],
+            false => Vec::new(),
+        };
         let current: Rc<RefCell<Variable>> = Rc::new(RefCell::new(Variable::Null));
         let shared = current.clone();
-        let results: FunctionResult<Vec<FunctionResult<Variable>>> = async_with!(&self.ctx => |ctx| {
+        let started = Instant::now();
+        let results: FunctionResult<Vec<(FunctionResult<Variable>, Vec<Log>)>> = async_with!(&self.ctx => |ctx| {
             let settings = Object::new(ctx.clone()).catch(&ctx)?;
             settings.prop("iteration", config.0).catch(&ctx)?;
             settings.prop("maxDepth", config.1).catch(&ctx)?;
@@ -200,17 +165,18 @@ impl Function {
             ctx.globals()
                 .set("__getNodesData", Func::from(move || JsValue(shared.borrow().clone())))
                 .catch(&ctx)?;
+            self.dispatch_event_inner(&ctx, RuntimeEvent::SoftReset).await?;
             let deadline = Instant::now() + limit;
             let m: rquickjs::Object = bounded(&ctx, Module::import(&ctx, name).catch(&ctx)?.into_future(), deadline).await?;
             let handler: rquickjs::Function = m.get("handler").catch(&ctx)?;
             let mut results = Vec::with_capacity(count);
-            self.dispatch_event_inner(&ctx, RuntimeEvent::SoftReset).await?;
-            for (input, nodes) in rows {
+            for (at, (input, nodes)) in rows.into_iter().enumerate() {
                 tick();
-                let deadline = Instant::now() + limit;
+                let begun = Instant::now();
+                let deadline = begun + limit;
                 *current.borrow_mut() = nodes.unwrap_or_default();
                 let result: FunctionResult<Variable> = async {
-                    if config.2 {
+                    if traced && at > 0 {
                         self.dispatch_event_inner(&ctx, RuntimeEvent::SoftReset).await?;
                     }
                     let input = self.with_nodes(&ctx, input).catch(&ctx)?;
@@ -219,7 +185,16 @@ impl Function {
                     Ok(value.0)
                 }
                 .await;
-                results.push(result);
+                let mut logs = match traced {
+                    true => Console::from_context(&ctx)
+                        .map(|console| console.logs.take())
+                        .unwrap_or_default(),
+                    false => Vec::new(),
+                };
+                if let Err(error) = &result {
+                    logs.extend(failed(error, begun));
+                }
+                results.push((result, logs));
             }
             Ok(results)
         })
@@ -227,9 +202,12 @@ impl Function {
         match results {
             Ok(results) => results,
             Err(error) => {
-                let message = error.to_string();
+                let error = FunctionError::Caught(error.to_string());
                 (0..count)
-                    .map(|_| Err(FunctionError::Caught(message.clone())))
+                    .map(|_| {
+                        let logs = failed(&error, started);
+                        (Err(FunctionError::Caught(error.to_string())), logs)
+                    })
                     .collect()
             }
         }
@@ -251,22 +229,6 @@ impl Function {
         };
         JsValueWithNodes::attach(value, &factory)
     }
-
-    pub(crate) async fn extract_logs(&self) -> Vec<Log> {
-        let logs: Option<Vec<Log>> = async_with!(&self.ctx => |ctx| {
-            let console = Console::from_context(&ctx).ok()?;
-            Some(console.logs.into_inner())
-        })
-        .await;
-
-        logs.unwrap_or_default()
-    }
-}
-
-#[derive(Serialize, Deserialize, ToVariable)]
-pub struct HandlerResponse {
-    pub logs: Vec<Log>,
-    pub data: Variable,
 }
 
 async fn bounded<'js, T>(

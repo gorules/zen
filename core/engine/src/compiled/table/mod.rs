@@ -8,7 +8,6 @@ mod strict;
 
 use crate::compiled::bound::{Bound, Outs, Scopes};
 use crate::compiled::leaf::{Array, Bits, Dict, Literal, Store};
-use crate::compiled::trace::record::FieldColumn;
 use cells::{Built, Dollar, Held, OutputCells};
 pub(crate) use dispatch::Dispatch;
 pub(crate) use first::First;
@@ -174,7 +173,6 @@ pub(crate) struct Table {
     rules: usize,
     words: usize,
     columns: Vec<Column>,
-    fields: Vec<Option<Arc<str>>>,
     outputs: Vec<RuleOutputs>,
     collect_columns: Vec<(usize, Arc<str>)>,
     split: Option<Arc<[Arc<str>]>>,
@@ -237,7 +235,6 @@ impl Table {
         let strict = ir.profile.strict();
         let bit = |bits: &mut Vec<u64>, rule: usize| bits[rule / 64] |= 1 << (rule % 64);
         let mut columns = Vec::with_capacity(ir.inputs.len());
-        let mut fields: Vec<Option<Arc<str>>> = Vec::with_capacity(ir.inputs.len());
         let mut ordered = Vec::new();
         let mut plain_sources: Vec<(usize, usize, Term, u64)> = Vec::new();
         for input in ir.inputs.iter() {
@@ -263,7 +260,7 @@ impl Table {
                 false => (compiled, None),
             };
             match compiled {
-                Some((field, program)) => {
+                Some((_, program)) => {
                     let texts: Vec<Option<&str>> = cells
                         .iter()
                         .map(|cell| cell.and_then(Term::source))
@@ -277,7 +274,6 @@ impl Table {
                         cells: Box::new(set),
                         empty,
                     });
-                    fields.push(Some(Arc::from(field)));
                 }
                 None => {
                     if strict {
@@ -333,7 +329,6 @@ impl Table {
                         optimistic,
                         field: rowed,
                     });
-                    fields.push(None);
                 }
             }
         }
@@ -349,7 +344,6 @@ impl Table {
             rules,
             words,
             columns,
-            fields,
             outputs: Vec::new(),
             collect_columns: Vec::new(),
             split: None,
@@ -782,38 +776,6 @@ impl Table {
         }
     }
 
-    fn tapping(bound: &Bound) -> Option<Vec<FieldColumn>> {
-        bound
-            .probe
-            .as_ref()
-            .filter(|probe| probe.wants_fields())
-            .map(|_| Vec::new())
-    }
-
-    fn tap(
-        &self,
-        tapped: &mut Option<Vec<FieldColumn>>,
-        index: usize,
-        column: Option<LaneColumn>,
-        failed: &[bool],
-    ) {
-        if let (Some(tapped), Some(Some(name))) = (tapped.as_mut(), self.fields.get(index)) {
-            tapped.push(FieldColumn {
-                name: name.clone(),
-                values: (0..failed.len())
-                    .map(|row| column.map_or(Variable::Null, |c| c.variable(row)))
-                    .collect(),
-                failed: failed.to_vec(),
-            });
-        }
-    }
-
-    fn tapped(bound: &Bound, tapped: Option<Vec<FieldColumn>>) {
-        if let (Some(tapped), Some(probe)) = (tapped, &bound.probe) {
-            probe.record_fields(tapped);
-        }
-    }
-
     fn candidates<'v>(
         &self,
         runner: &mut LaneRunner,
@@ -830,7 +792,6 @@ impl Table {
         let mut bits = Vec::new();
         let mut deferred = Vec::new();
         let fused = self.fused_truths(runner, bound);
-        let mut tapped = Self::tapping(bound);
         for (index, column) in self.columns.iter().enumerate() {
             match column {
                 Column::Field {
@@ -843,7 +804,6 @@ impl Table {
                     };
                     let (direct, typed, failed) = (value.direct, &value.typed, &value.failed);
                     let column = value.column();
-                    self.tap(&mut tapped, index, column, failed);
                     if let (Some(truths), Some(view), true) = (&fused, direct, self.fuses(index)) {
                         cells.indexed_column(&view, rows, &mut bits, &bound.context);
                         for other in 0..cells.others() {
@@ -1037,7 +997,6 @@ impl Table {
                 }
             }
         }
-        Self::tapped(bound, tapped);
         (all, deferred)
     }
 

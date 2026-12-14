@@ -343,7 +343,7 @@ impl Table {
         let traced = Self::block(decision.evaluate_with_opts(
             context.depth_clone(64),
             EvaluationOptions {
-                trace: zen_engine::trace::TraceFormat::Legacy,
+                trace: true,
                 max_depth: 10,
                 ..crate::support::Clock::options()
             },
@@ -387,8 +387,8 @@ impl Table {
             input: Variable::from(policy_input.clone()),
             goals: Vec::new(),
             trace: match trace {
-                true => zen_engine::trace::TraceFormat::Legacy,
-                false => zen_engine::trace::TraceFormat::Off,
+                true => true,
+                false => false,
             },
         };
         let (compiled, _) = Self::policy_result(

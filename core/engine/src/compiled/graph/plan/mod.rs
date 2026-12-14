@@ -250,7 +250,6 @@ pub(crate) struct SegPlan {
     pub ops: Vec<Op>,
     pub end: SegEnd,
     pub hosted: Vec<Refusal>,
-    pub reserved: bool,
     views: Vec<(NodeIndex, Node)>,
     arrays: Vec<NodeIndex>,
     results: Vec<(NodeIndex, Node)>,
@@ -273,7 +272,6 @@ struct Builder<'g> {
     results: Vec<(NodeIndex, Node)>,
     objects: Vec<(Node, Ref)>,
     hosted: Vec<Refusal>,
-    reserved: bool,
     null: Option<SlotId>,
     nested: Nested,
 }
@@ -779,6 +777,7 @@ impl<'g> Builder<'g> {
         };
         let lane_program = reduced.as_ref().map_or(program, |r| &r.program);
         let lp = lane_program.program();
+        let loose = lp.loose();
         let lane_regs: Vec<_> = match lp.outputs.is_empty() {
             true => vec![lp.out],
             false => lp.outputs.clone(),
@@ -807,6 +806,7 @@ impl<'g> Builder<'g> {
             };
             let shape = match (lp.kinds[reg as usize], source.trim() == "null") {
                 (_, true) => Shape::Null,
+                _ if loose[reg as usize] => Shape::Dyn,
                 (LaneKind::Num, _) => Shape::Num,
                 (LaneKind::Bool, _) => Shape::Bool,
                 (LaneKind::Str, _) => Shape::Text,
@@ -1387,15 +1387,12 @@ impl<'g> Builder<'g> {
         }
     }
 
-    fn unreserved(node: &mut Node) -> bool {
-        let before = node.fields.len();
+    fn unreserved(node: &mut Node) {
         node.fields
             .retain(|(key, _)| !ZEN_RESERVED_PROPERTIES.contains(&key.as_ref()));
-        let mut pruned = node.fields.len() != before;
         for (_, child) in node.fields.iter_mut() {
-            pruned |= Self::unreserved(child);
+            Self::unreserved(child);
         }
-        pruned
     }
 
     fn empties(&mut self, node: &mut Node, empty: &mut Option<(SlotId, M)>) {
@@ -1585,7 +1582,7 @@ impl<'g> Builder<'g> {
                         acc
                     }
                 };
-                self.reserved = Self::unreserved(&mut acc);
+                Self::unreserved(&mut acc);
                 let mut empty = None;
                 for (_, child) in acc.fields.iter_mut() {
                     self.empties(child, &mut empty);
@@ -1667,7 +1664,6 @@ impl<'g> Builder<'g> {
             ops: self.catalog.ops,
             end,
             hosted: self.hosted,
-            reserved: self.reserved,
             views: self.views,
             arrays: self.arrays,
             results: self.results,
@@ -1728,7 +1724,6 @@ impl SegPlan {
             results: self.results.clone(),
             objects: Vec::new(),
             hosted: Vec::new(),
-            reserved: false,
             null: None,
             nested: self.nested.clone(),
         };
@@ -1881,7 +1876,6 @@ impl Plan {
             results: Vec::new(),
             objects: Vec::new(),
             hosted: Vec::new(),
-            reserved: false,
             null: None,
             nested,
         };

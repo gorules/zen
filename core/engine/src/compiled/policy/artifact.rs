@@ -3,7 +3,6 @@ use crate::compiled::policy::validator::InputSchema;
 use crate::compiled::policy::PolicyPlan;
 use crate::compiled::shred::{Shelved, Shredder};
 use crate::policy::evaluator::EvalArtifact;
-use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 use zen_expression::context::EvaluationContext;
@@ -13,7 +12,7 @@ use zen_expression::variable::Variable;
 
 use zen_expression::lane::Bits;
 
-use crate::compiled::trace::{PolicyTrace, TraceFormat, Tracing};
+use crate::compiled::trace::{PolicyTrace, Tracing};
 use crate::policy::blocks::Block;
 use crate::policy::ir::PropertyPath;
 use crate::policy::queries::dependency::{DataModelPaths, WriteScope};
@@ -71,15 +70,8 @@ impl FromIterator<Evaluated> for One {
 }
 
 pub(crate) struct Requirements {
-    order: Vec<Property>,
     goals: Vec<Arc<str>>,
     checks: Arc<[Requirement]>,
-}
-
-#[derive(Clone)]
-pub(crate) struct Property {
-    pub(crate) path: PropertyPath,
-    pub(crate) pointer: Arc<str>,
 }
 
 struct Requirement {
@@ -477,10 +469,10 @@ impl Runtime {
             return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
         }
         Self::check_imports_resolved(db, &req.policy_path)?;
-        let mut req = req.clone();
-        if req.trace != crate::compiled::trace::TraceFormat::V1 {
-            req.trace = crate::compiled::trace::TraceFormat::Legacy;
-        }
+        let req = EvaluateRequest {
+            trace: true,
+            ..req.clone()
+        };
         artifacts.get(db, &req.policy_path).enhanced(&req, context)
     }
 
@@ -491,13 +483,13 @@ impl Runtime {
         goals: &[Arc<str>],
         columns: &'a zen_expression::lane::Columns<'a>,
         context: &EvaluationContext,
-        format: TraceFormat,
+        traced: bool,
     ) -> Result<crate::compiled::ColumnarOutput<'a>, EvaluationError> {
         let probe = EvaluateRequest {
             policy_path: policy_path.clone(),
             input: Variable::Null,
             goals: goals.to_vec(),
-            trace: crate::compiled::trace::TraceFormat::Off,
+            trace: false,
         };
         Self::check_evaluable(db, &probe)?;
         let artifact = artifacts.get(db, policy_path);
@@ -507,9 +499,9 @@ impl Runtime {
             goals,
             columns,
             context,
-            format,
+            traced,
         );
-        if !format.is_on() {
+        if !traced {
             return Ok(output);
         }
         let mut traces = traces.into_iter();
@@ -732,13 +724,13 @@ impl Artifact {
             return std::iter::empty().collect();
         };
         let columns = shelved.columns();
-        let format = |row: usize| requests[row].trace;
+        let traced = |row: usize| requests[row].trace;
         let tracing = requests
             .iter()
-            .any(|request| request.trace.is_on())
+            .any(|request| request.trace)
             .then_some(Tracing {
                 extras,
-                format: &format,
+                traced: &traced,
             });
         let (mut output, rendered) = plan.evaluate_shredded(
             self,
@@ -1093,26 +1085,9 @@ impl Artifact {
     fn requirements(&self) -> &Requirements {
         self.requirements.get_or_init(|| {
             let visible = &self.members;
-            let order: Vec<Property> = self
-                .execution_order
-                .iter()
-                .filter(|path| {
-                    self.eval_graph
-                        .writer_for(path)
-                        .is_some_and(|o| visible.contains(&o.policy_path))
-                })
-                .map(|path| Property {
-                    path: path.clone(),
-                    pointer: crate::compiled::trace::PolicyDocument::pointer(path),
-                })
-                .collect();
             let goals = self.eval_graph.terminal_sinks(visible);
             let checks = self.checks_for(&goals).into();
-            Requirements {
-                order,
-                goals,
-                checks,
-            }
+            Requirements { goals, checks }
         })
     }
 
@@ -1138,19 +1113,6 @@ impl Artifact {
             goals: req.goals.clone(),
             missing,
         })
-    }
-
-    pub(crate) fn trace_order(&self, goals: &[Arc<str>]) -> Cow<'_, [Property]> {
-        let order = &self.requirements().order;
-        if goals.is_empty() {
-            return Cow::Borrowed(order);
-        }
-        let reachable = self.eval_graph.reachable_from(goals);
-        order
-            .iter()
-            .filter(|p| reachable.contains(&p.path))
-            .cloned()
-            .collect()
     }
 
     fn input_missing(&self, input: &Variable, path: &str) -> bool {

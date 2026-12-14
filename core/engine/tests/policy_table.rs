@@ -17,8 +17,8 @@ fn request(input: serde_json::Value, trace: bool) -> EvaluateRequest {
         input: Variable::from(input),
         goals: Vec::new(),
         trace: match trace {
-            true => zen_engine::trace::TraceFormat::Legacy,
-            false => zen_engine::trace::TraceFormat::Off,
+            true => true,
+            false => false,
         },
     }
 }

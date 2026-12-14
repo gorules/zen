@@ -355,6 +355,10 @@ impl<'a> Column<'a> {
                 let code = self.code(row)?;
                 values.valid(code).then(|| values.boolean(code)).flatten()
             }
+            Values::Any(v) => match v.get(row) {
+                Some(Variable::Bool(b)) => Some(*b),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -471,6 +475,10 @@ impl<'a> Column<'a> {
                 let code = self.code(row)?;
                 values.valid(code).then(|| values.text(code)).flatten()
             }
+            Values::Any(v) => match v.get(row) {
+                Some(Variable::String(s)) => Some(s.as_ref()),
+                _ => None,
+            },
             _ => None,
         }
     }

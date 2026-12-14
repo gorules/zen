@@ -3,8 +3,6 @@ use crate::compiled::graph::call::Row;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::{call, schema, CompiledGraph, External, Step};
 use crate::compiled::host::custom::CustomNodeHandler;
-use crate::compiled::host::function::v2::FunctionV2NodeHandler;
-use crate::compiled::host::function::FunctionNodeHandler;
 use crate::compiled::host::graph::graph::DecisionGraph;
 use crate::compiled::host::input::InputNodeHandler;
 use crate::compiled::host::output::OutputNodeHandler;
@@ -20,9 +18,7 @@ use jsonschema::Validator;
 use std::cell::RefCell;
 use std::sync::Arc;
 use zen_expression::Variable;
-use zen_types::decision::{
-    DecisionNode, FunctionNodeContent, InputNodeContent, OutputNodeContent, TransformAttributes,
-};
+use zen_types::decision::{DecisionNode, InputNodeContent, OutputNodeContent, TransformAttributes};
 
 impl CompiledGraph {
     pub(in crate::compiled::graph) async fn validate_input(
@@ -108,13 +104,27 @@ impl CompiledGraph {
         extensions: &NodeHandlerExtensions,
         transforms: bool,
     ) -> (Vec<Result<Variable, NodeError>>, Vec<Fact>) {
-        let fresh = match external {
-            External::Function(FunctionNodeContent::Version2(content)) => {
-                !FunctionV2NodeHandler::pure(content, extensions)
-            }
-            External::Decision(_) => true,
-            External::Function(_) | External::Custom(_) => false,
-        };
+        if let External::Function(content) = external {
+            let config = NodeContextConfig {
+                trace: true,
+                ..Default::default()
+            };
+            return Self::functions(step, content, inputs, nodes, extensions, &config)
+                .await
+                .into_iter()
+                .map(|result| match result {
+                    Ok(response) => {
+                        let fact = NodeRecorder::default().finish(response.trace_data.as_ref());
+                        (Ok(response.output), fact)
+                    }
+                    Err(error) => {
+                        let fact = NodeRecorder::default().finish(error.trace.as_ref());
+                        (Err(error), fact)
+                    }
+                })
+                .unzip();
+        }
+        let fresh = matches!(external, External::Decision(_));
         let mut results = Vec::with_capacity(inputs.len());
         let mut facts = Vec::with_capacity(inputs.len());
         for (i, value) in inputs.iter().enumerate() {
@@ -131,7 +141,6 @@ impl CompiledGraph {
                 trace: Some(RefCell::new(Variable::Null)),
                 config: NodeContextConfig {
                     trace: true,
-                    shared: true,
                     ..Default::default()
                 },
             };
@@ -163,9 +172,7 @@ impl CompiledGraph {
     ) -> NodeResult {
         let node = &step.node;
         match external {
-            External::Function(content) => {
-                DecisionGraph::handle(base, content.clone(), FunctionNodeHandler).await
-            }
+            External::Function(_) => unreachable!("function nodes run in batches"),
             External::Custom(content) => {
                 DecisionGraph::handle(base, content.clone(), CustomNodeHandler).await
             }

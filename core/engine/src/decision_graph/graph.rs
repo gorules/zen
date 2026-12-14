@@ -322,7 +322,7 @@ impl DecisionGraph {
 #[serde(untagged)]
 pub enum EvaluationTrace {
     Graph(HashMap<Arc<str>, DecisionGraphTrace>),
-    Policy(crate::trace::PolicyTrace),
+    Policy(crate::policy::Trace),
     V1(crate::trace::TraceDocument),
 }
 

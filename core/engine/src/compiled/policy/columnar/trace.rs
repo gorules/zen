@@ -2,19 +2,17 @@ use super::by_block::{ByBlock, Chosen};
 use super::{Live, Pass, Units};
 use crate::compiled::core::list::Frame;
 use crate::compiled::leaf::{Bits, Leaf};
-use crate::compiled::policy::artifact::{Artifact, Iteration, Property};
+use crate::compiled::policy::artifact::{Artifact, Iteration};
 use crate::compiled::policy::blocks::{MatchSelection, TableSelection};
 use crate::compiled::policy::schedule::Event;
 use crate::compiled::policy::site::Pick;
 use crate::compiled::policy::{Native, PolicyPlan};
 use crate::compiled::table::Table;
-use crate::compiled::trace::PolicyDocument;
-use crate::compiled::trace::{Evaluation, PolicyTrace, TraceDocument, TraceFormat};
+use crate::compiled::trace::{
+    Evaluation, Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument, Write,
+};
 use crate::compiled::ColumnarOutput;
 use crate::policy::blocks::{BlockKind, DecisionTableIr};
-use crate::workspace::types::{
-    BlockExecution, BlockTrace, ConditionTrace, DecisionTableExtras, Trace, WriteTrace,
-};
 use ahash::{HashMap, HashMapExt};
 use base64::Engine;
 use smallvec::SmallVec;
@@ -91,9 +89,7 @@ pub(super) struct Cx<'c> {
 }
 
 pub(crate) struct Render<'r> {
-    pub(crate) format: &'r dyn Fn(usize) -> TraceFormat,
-    pub(crate) bare: &'r dyn Fn(usize) -> bool,
-    pub(crate) request: &'r dyn Fn(usize) -> Variable,
+    pub(crate) traced: &'r dyn Fn(usize) -> bool,
     pub(crate) evaluation: &'r dyn Fn(usize) -> Evaluation,
 }
 
@@ -103,16 +99,9 @@ pub(crate) struct Rendered {
     pub(crate) traces: SmallVec<[Option<PolicyTrace>; 1]>,
 }
 
-fn engine_version() -> Arc<str> {
-    static VERSION: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    VERSION
-        .get_or_init(|| Arc::from(crate::ENGINE_VERSION))
-        .clone()
-}
-
 struct Executed {
-    trace: BlockTrace,
-    writes: Vec<WriteTrace>,
+    outcome: Outcome,
+    writes: Vec<Write>,
     pick: Option<Pick>,
     shared: Vec<Alias>,
 }
@@ -484,7 +473,6 @@ impl Facts {
     pub(super) fn traces(
         &self,
         cx: &Cx,
-        order: &[Property],
         output: &ColumnarOutput,
         starts: Option<Vec<Option<Variable>>>,
         render: &Render,
@@ -499,7 +487,7 @@ impl Facts {
             })
             .collect();
         let mut replays = starts.unwrap_or_default();
-        let mut executions: SmallVec<[Vec<BlockExecution>; 1]> =
+        let mut executions: SmallVec<[Vec<Execution>; 1]> =
             (0..output.rows).map(|_| Vec::new()).collect();
         let mut commits: SmallVec<[(usize, usize); 16]> = self
             .recorder
@@ -541,42 +529,14 @@ impl Facts {
             .zip(executions)
             .enumerate()
             .map(|(row, (store, executions))| {
-                let store = store.as_ref()?;
-                let bare = (render.bare)(row);
-                let properties = || {
-                    order
-                        .iter()
-                        .filter(|_| !bare)
-                        .filter_map(|property| Some((property, store.dot(&property.path)?)))
-                };
-                match (render.format)(row) {
-                    TraceFormat::Off => None,
-                    TraceFormat::Legacy => Some(PolicyTrace::Legacy(Trace {
-                        engine_version: engine_version(),
-                        properties: properties()
-                            .map(|(property, v)| (property.path.clone(), v.deep_clone()))
-                            .collect(),
-
-                        executions,
-                    })),
-                    TraceFormat::V1 => {
-                        let request = std::cell::OnceCell::new();
-                        let collection = |path: &str| match request
-                            .get_or_init(|| (render.request)(row))
-                            .dot(path)
-                        {
-                            Some(Variable::Array(items)) => Some(items.borrow().len()),
-                            _ => None,
-                        };
-                        let document = PolicyDocument {
-                            executions: &executions,
-                            collection: &collection,
-                            evaluation: &(render.evaluation)(row),
-                        };
-                        let text = document.write(properties());
-                        Some(PolicyTrace::V1(TraceDocument::new(text, None)))
-                    }
-                }
+                store.as_ref()?;
+                (render.traced)(row).then(|| {
+                    let document = PolicyDocument {
+                        executions: &executions,
+                        evaluation: &(render.evaluation)(row),
+                    };
+                    PolicyTrace::V1(TraceDocument::new(document.write()))
+                })
             })
             .collect();
         Rendered { stores, traces }
@@ -589,26 +549,40 @@ impl Facts {
         row: usize,
         store: &Variable,
         mut replay: Option<&mut Variable>,
-        out: &mut Vec<BlockExecution>,
+        out: &mut Vec<Execution>,
     ) {
         let block = commit.block;
         let owner = &cx.plan.blocks.refs[block];
         let iteration = cx.plan.plans[block].iteration.as_ref();
         let mut execution = |instance_path: Option<Arc<str>>, unit: usize, member: bool, index| {
-            let executed = self.block_trace(cx.plan, commit, unit, member);
-            let mut execution = BlockExecution {
-                block_id: cx.plan.blocks.rules[block].id.clone(),
-                policy_path: (owner.policy_path != *cx.entry).then(|| owner.policy_path.clone()),
-                instance_path,
-                trace: executed.trace,
-                operand_values: HashMap::new(),
+            let Executed {
+                outcome,
+                writes,
+                pick,
+                shared,
+            } = self.block_trace(cx.plan, commit, unit, member);
+            let mut execution = Execution {
+                block: cx.plan.blocks.rules[block].id.clone(),
+                policy: (owner.policy_path != *cx.entry).then(|| owner.policy_path.clone()),
+                member: instance_path,
+                outcome,
                 writes: Vec::new(),
                 reads: Vec::new(),
+                operands: Vec::new(),
             };
-            if let Some(replay) = replay.as_deref_mut() {
-                let bound = iteration.map(|iteration| (iteration, index));
-                let facts = (executed.writes, executed.pick, executed.shared);
-                Self::replayed(cx, block, bound, &mut execution, facts, replay);
+            match replay.as_deref_mut() {
+                Some(replay) => {
+                    let bound = iteration.map(|iteration| (iteration, index));
+                    Self::replayed(
+                        cx,
+                        block,
+                        bound,
+                        &mut execution,
+                        (writes, pick, shared),
+                        replay,
+                    );
+                }
+                None => execution.writes = writes,
             }
             out.push(execution);
         };
@@ -638,8 +612,8 @@ impl Facts {
         cx: &Cx,
         block: usize,
         bound: Option<(&Iteration, Option<usize>)>,
-        execution: &mut BlockExecution,
-        (writes, pick, shared): (Vec<WriteTrace>, Option<Pick>, Vec<Alias>),
+        execution: &mut Execution,
+        (writes, pick, shared): (Vec<Write>, Option<Pick>, Vec<Alias>),
         store: &Variable,
     ) {
         let owner = &cx.plan.blocks.refs[block];
@@ -711,10 +685,15 @@ impl Facts {
                     continue;
                 }
                 if let Some(value) = scoped.dot(&read.path) {
-                    execution
-                        .operand_values
-                        .entry(read.path.clone())
-                        .or_insert_with(|| value.deep_clone());
+                    if !execution
+                        .operands
+                        .iter()
+                        .any(|(path, _)| *path == read.path)
+                    {
+                        execution
+                            .operands
+                            .push((read.path.clone(), value.deep_clone()));
+                    }
                 }
             }
         }
@@ -785,11 +764,11 @@ impl Facts {
         let block = commit.block;
         let extras = self.recorder.extras;
         let mut writes = Vec::new();
-        let mut write = |path: &Arc<str>, value: &Variable| {
-            if extras && !path.is_empty() {
-                writes.push(WriteTrace {
+        let mut write = |path: &Arc<str>, value: Variable| {
+            if !path.is_empty() {
+                writes.push(Write {
                     path: path.clone(),
-                    value: value.clone(),
+                    value,
                 });
             }
         };
@@ -797,47 +776,35 @@ impl Facts {
             true => commit.shared(unit),
             false => Vec::new(),
         };
-        let (trace, pick, shared) = match &plan.blocks.rules[block].kind {
+        let (outcome, pick, shared) = match &plan.blocks.rules[block].kind {
             BlockKind::Expression(ir) => {
-                let value = match ir.key.is_empty() || ir.value.is_empty() {
-                    true => Variable::Null,
-                    false => {
-                        let value = commit.written(None, unit).unwrap_or(Variable::Null);
-                        write(&ir.key, &value);
-                        value
-                    }
-                };
-                let trace = BlockTrace::Expression {
-                    property: ir.key.clone(),
-                    value,
-                };
-                (trace, None, shared)
+                if !ir.key.is_empty() && !ir.value.is_empty() {
+                    write(
+                        &ir.key,
+                        commit.written(None, unit).unwrap_or(Variable::Null),
+                    );
+                }
+                (Outcome::Expression, None, shared)
             }
             BlockKind::Assertion(ir) => {
                 let result = !ir.conditions.is_empty()
                     && matches!(commit.written(None, unit), Some(Variable::Bool(true)));
-                write(&ir.output, &Variable::Bool(result));
-                let trace = BlockTrace::Assertion {
-                    result,
-                    conditions: commit
-                        .truths
-                        .iter()
-                        .find_map(|(truths, units)| {
-                            let local = units.binary_search(&unit).ok()?;
-                            Some(
-                                ir.conditions
-                                    .iter()
-                                    .zip(truths)
-                                    .map(|(condition, truth)| ConditionTrace {
-                                        id: condition.id.clone(),
-                                        result: Bits::get(truth, local),
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .unwrap_or_default(),
-                };
-                (trace, None, Vec::new())
+                write(&ir.output, Variable::Bool(result));
+                let conditions = commit
+                    .truths
+                    .iter()
+                    .find_map(|(truths, units)| {
+                        let local = units.binary_search(&unit).ok()?;
+                        Some(
+                            truths
+                                .iter()
+                                .take(ir.conditions.len())
+                                .map(|truth| Bits::get(truth, local))
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or_default();
+                (Outcome::Assertion(conditions), None, Vec::new())
             }
             BlockKind::Match(ir) => {
                 let arms = match member {
@@ -850,35 +817,31 @@ impl Facts {
                     true => ir.arms.len(),
                     false => tried.min(ir.arms.len()),
                 };
-                let matched_arm = matched
-                    .and_then(|arm| ir.arms.get(arm))
-                    .map(|arm| arm.id.clone());
-                let value = commit.written(None, unit).unwrap_or(Variable::Null);
-                write(&ir.key, &value);
-                let trace = BlockTrace::Match {
-                    matched_arm: matched_arm.clone(),
-                    value,
-                    arms: ir.arms[..shown]
-                        .iter()
-                        .enumerate()
-                        .map(|(at, arm)| ConditionTrace {
-                            id: arm.id.clone(),
-                            result: match at < tried {
-                                true => Some(at) == matched,
-                                false => self.late(block, at, unit),
-                            },
-                        })
-                        .collect(),
-                };
-                let pick = extras.then(|| Pick::Match(MatchSelection { matched_arm }));
-                (trace, pick, shared)
+                write(
+                    &ir.key,
+                    commit.written(None, unit).unwrap_or(Variable::Null),
+                );
+                let arms = (0..shown)
+                    .map(|at| match at < tried {
+                        true => Some(at) == matched,
+                        false => self.late(block, at, unit),
+                    })
+                    .collect();
+                let pick = extras.then(|| {
+                    Pick::Match(MatchSelection {
+                        matched_arm: matched
+                            .and_then(|arm| ir.arms.get(arm))
+                            .map(|arm| arm.id.clone()),
+                    })
+                });
+                (Outcome::Match(arms), pick, shared)
             }
             BlockKind::DecisionTable(ir) => {
                 return self.table_trace(plan, commit, ir, unit);
             }
         };
         Executed {
-            trace,
+            outcome,
             writes,
             pick,
             shared,
@@ -895,9 +858,8 @@ impl Facts {
         let block = commit.block;
         let extras = self.recorder.extras;
         let mut matched_rows: Vec<u32> = Vec::new();
-        let mut evaluations: Vec<HashMap<Arc<str>, Variable>> = Vec::new();
         let mut used: Vec<(u32, Arc<str>)> = Vec::new();
-        let mut writes: Vec<WriteTrace> = Vec::new();
+        let mut writes: Vec<Write> = Vec::new();
         let mut written: Vec<Arc<str>> = Vec::new();
         let mut collected: Vec<(Arc<str>, Vec<Variable>)> = ir
             .outputs
@@ -922,7 +884,6 @@ impl Facts {
                     break;
                 }
                 let origin = table.origin(rule);
-                let mut values: HashMap<Arc<str>, Variable> = HashMap::new();
                 for (at, output) in picked.iter().enumerate() {
                     if !output.fills(rule) || (!output.collect && taken[at]) {
                         continue;
@@ -960,45 +921,37 @@ impl Facts {
                     .unwrap_or(Variable::Null);
                     if extras {
                         used.push((origin, output.id.clone()));
-                        match output.collect {
-                            true => {
-                                if let Some((_, list)) =
-                                    collected.iter_mut().find(|(f, _)| *f == field)
-                                {
-                                    list.push(value.clone());
-                                }
-                            }
-                            false => {
-                                writes.push(WriteTrace {
-                                    path: field.clone(),
-                                    value: value.clone(),
-                                });
-                                written.push(field.clone());
+                    }
+                    match output.collect {
+                        true => {
+                            if let Some((_, list)) = collected.iter_mut().find(|(f, _)| *f == field)
+                            {
+                                list.push(value);
                             }
                         }
+                        false => {
+                            written.push(field.clone());
+                            writes.push(Write { path: field, value });
+                        }
                     }
-                    values.insert(field, value);
                 }
                 matched_rows.push(origin);
-                evaluations.push(values);
             }
         }
-        if extras {
-            for output in &ir.outputs {
-                if !output.collect && !output.field.is_empty() && !written.contains(&output.field) {
-                    writes.push(WriteTrace {
-                        path: output.field.clone(),
-                        value: Variable::Null,
-                    });
-                    written.push(output.field.clone());
-                }
+        for output in &ir.outputs {
+            if !output.collect && !output.field.is_empty() && !written.contains(&output.field) {
+                writes.push(Write {
+                    path: output.field.clone(),
+                    value: Variable::Null,
+                });
+                written.push(output.field.clone());
             }
-            writes.extend(collected.into_iter().map(|(path, values)| WriteTrace {
-                path,
-                value: Variable::from_array(values),
-            }));
         }
-        let extra = extras
+        writes.extend(collected.into_iter().map(|(path, values)| Write {
+            path,
+            value: Variable::from_array(values),
+        }));
+        let passes = extras
             .then(|| {
                 self.recorder
                     .passes
@@ -1006,28 +959,23 @@ impl Facts {
                     .rev()
                     .filter(|(b, _, _)| *b == block)
                     .find_map(|(_, units, bytes)| bytes.get(local(units, unit)?))
-                    .map(|bytes| DecisionTableExtras {
-                        input_pass: base64::engine::general_purpose::STANDARD.encode(bytes),
-                    })
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
             })
             .flatten();
-        let trace = BlockTrace::DecisionTable {
-            matched_ids: matched_rows
-                .iter()
-                .map(|&rule| {
-                    ir.rules
-                        .get(rule as usize)
-                        .and_then(|rule| rule.get(crate::policy::blocks::ROW_ID_KEY))
-                        .filter(|id| !id.is_empty())
-                        .cloned()
-                })
-                .collect(),
-            matched_rows,
-            evaluations,
-            extras: extra,
-        };
+        let rows = matched_rows
+            .into_iter()
+            .map(|rule| {
+                let id = ir
+                    .rules
+                    .get(rule as usize)
+                    .and_then(|rule| rule.get(crate::policy::blocks::ROW_ID_KEY))
+                    .filter(|id| !id.is_empty())
+                    .cloned();
+                (rule, id)
+            })
+            .collect();
         Executed {
-            trace,
+            outcome: Outcome::Table { rows, passes },
             writes,
             pick: extras.then(|| Pick::Table(TableSelection::used(used))),
             shared: Vec::new(),

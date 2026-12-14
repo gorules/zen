@@ -1,13 +1,10 @@
-use super::collect::{Fact, Hit, NodeT, RuleT};
+use super::collect::{Fact, NodeT};
 use super::core::{canonical_index, dot_to_ptr, dotted, Seg};
-use super::graph::plain_path;
 use super::value::{from_variable, num_eq, write_num, write_str, Key};
 use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_types::decision::{
-    DecisionNode, DecisionNodeKind, TransformAttributes, TransformExecutionMode,
-};
+use zen_types::decision::{DecisionNode, DecisionNodeKind, TransformAttributes};
 use zen_types::symbol::Symbol;
 use zen_types::variable::{Variable, VariableMap};
 
@@ -105,17 +102,8 @@ pub(crate) fn same_prim(a: &Variable, b: &Variable) -> bool {
 
 fn child(v: &Variable, s: &Seg) -> Option<Variable> {
     match v {
-        Variable::Array(a) => {
-            let i = match s {
-                Seg::I(i) => *i,
-                Seg::K(k) => canonical_index(k)?,
-            };
-            a.borrow().get(i).cloned()
-        }
-        Variable::Object(o) => match s {
-            Seg::K(k) => o.borrow().get_str(k).cloned(),
-            Seg::I(i) => o.borrow().get_str(&i.to_string()).cloned(),
-        },
+        Variable::Array(a) => a.borrow().get(canonical_index(s)?).cloned(),
+        Variable::Object(o) => o.borrow().get_str(s).cloned(),
         _ => None,
     }
 }
@@ -201,7 +189,7 @@ pub(crate) fn place_at(path: &[Seg], value: Variable) -> Variable {
     let mut v = value;
     for s in path.iter().rev() {
         let mut o = VariableMap::with_capacity(1);
-        o.insert((&*s.key()).into(), v);
+        o.insert((&**s).into(), v);
         v = Variable::from_object(o);
     }
     v
@@ -224,73 +212,6 @@ pub(crate) fn build_results(m: &[(Key, Variable)]) -> Variable {
     o
 }
 
-pub(crate) fn derived<'r>(
-    rule: &'r RuleT,
-    scope: Option<&Variable>,
-) -> SmallVec<[(&'r str, Variable); 8]> {
-    let mut derived: SmallVec<[(&str, Variable); 8]> = SmallVec::new();
-    let Some(fields) = &rule.derive else {
-        return derived;
-    };
-    if scope.is_some_and(|scope| !matches!(scope, Variable::Object(_) | Variable::Null)) {
-        return derived;
-    }
-    for f in fields {
-        if f.is_empty() {
-            continue;
-        }
-        let v = match dotted_get(scope, f) {
-            Some(v) => v,
-            None if plain_path(f) => Variable::Null,
-            None => continue,
-        };
-        match derived.iter_mut().find(|(k, _)| *k == &**f) {
-            Some(slot) => slot.1 = v,
-            None => derived.push((&**f, v)),
-        }
-    }
-    derived
-}
-
-pub(crate) fn table_env(node: &DecisionNode, input: &Variable) -> Variable {
-    let (_, attrs) = Kind::of(node);
-    match attrs.and_then(|a| a.input_field.as_deref()) {
-        Some(field) => dotted_or_null(input, field),
-        None => input.clone(),
-    }
-}
-
-pub(crate) fn dotted_or_null(v: &Variable, f: &str) -> Variable {
-    dotted_get(Some(v), f).unwrap_or(Variable::Null)
-}
-
-pub(crate) fn table_scope(
-    node: &DecisionNode,
-    input: &Variable,
-    item: Option<usize>,
-) -> Option<Variable> {
-    let (_, attrs) = Kind::of(node);
-    let scoped = scope_of(input, attrs);
-    match (scoped, looped(attrs), item) {
-        (Some((_, Variable::Array(a))), true, Some(j)) => a.borrow().get(j).cloned(),
-        (_, true, Some(_)) => Some(input.clone()),
-        (Some((_, v)), false, _) => Some(v),
-        _ => Some(input.clone()),
-    }
-}
-
-fn hit_refs(hit: &Hit) -> SmallVec<[(&str, &Variable); 8]> {
-    let mut out: SmallVec<[(&str, &Variable); 8]> = SmallVec::new();
-    for (k, v) in hit.refs.iter().flatten() {
-        match out.iter_mut().find(|(x, _)| *x == &**k) {
-            Some(slot) => slot.1 = v,
-            None => out.push((&**k, v)),
-        }
-    }
-    out.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    out
-}
-
 pub(crate) fn scope_of(
     input: &Variable,
     attrs: Option<&TransformAttributes>,
@@ -303,17 +224,12 @@ pub(crate) fn scope_of(
     Some((dot_to_ptr(field), v))
 }
 
-pub(crate) fn looped(attrs: Option<&TransformAttributes>) -> bool {
-    attrs.is_some_and(|a| matches!(a.execution_mode, TransformExecutionMode::Loop))
-}
-
 pub(crate) fn present(items: &[Fact]) -> impl Iterator<Item = &Fact> {
     items.iter().filter(|f| !matches!(f, Fact::None))
 }
 
 pub(crate) fn empty_fact(fact: &Fact) -> bool {
     match fact {
-        Fact::Hits(h) => h.is_empty(),
         Fact::Items(items) => present(items).next().is_none(),
         _ => false,
     }
@@ -366,69 +282,7 @@ pub(crate) fn write_key(k: &str, out: &mut String) {
     out.push(':');
 }
 
-pub(crate) fn hit_text(
-    rule: &RuleT,
-    hit: &Hit,
-    scope: Option<&Variable>,
-    item: Option<usize>,
-    out: &mut String,
-) -> bool {
-    out.push_str(&rule.head);
-    if hit.refs.is_some() {
-        let derived = derived(rule, scope);
-        let refmap = hit_refs(hit);
-        let differ: SmallVec<[(&str, &Variable); 8]> = refmap
-            .iter()
-            .filter(|(k, v)| {
-                !derived
-                    .iter()
-                    .find(|(f, _)| f == k)
-                    .is_some_and(|(_, d)| veq(d, v))
-            })
-            .cloned()
-            .collect();
-        if !differ.is_empty() {
-            let dollar = differ.iter().any(|(k, _)| k.starts_with('$'));
-            out.push_str(if dollar {
-                ",\"references\":{\"$literal\":{"
-            } else {
-                ",\"references\":{"
-            });
-            for (i, (k, v)) in differ.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_key(k, out);
-                write_clean(v, !dollar, out);
-            }
-            out.push_str(if dollar { "}}" } else { "}" });
-        }
-        let mut absent = false;
-        for (f, _) in derived
-            .iter()
-            .filter(|(f, _)| !refmap.iter().any(|(k, _)| k == f))
-        {
-            out.push_str(if absent {
-                ","
-            } else {
-                ",\"referencesAbsent\":["
-            });
-            absent = true;
-            write_str(f, out);
-        }
-        if absent {
-            out.push(']');
-        }
-    }
-    if let Some(j) = item {
-        out.push_str(",\"item\":");
-        out.push_str(&j.to_string());
-    }
-    out.push('}');
-    true
-}
-
-pub(crate) fn write_clean(v: &Variable, literal: bool, out: &mut String) -> bool {
+pub(crate) fn write_variable(v: &Variable, literal: bool, out: &mut String) -> bool {
     match v {
         Variable::Null => out.push_str("null"),
         Variable::Bool(true) => out.push_str("true"),
@@ -441,37 +295,32 @@ pub(crate) fn write_clean(v: &Variable, literal: bool, out: &mut String) -> bool
                 if i > 0 {
                     out.push(',');
                 }
-                write_clean(x, literal, out);
+                write_variable(x, literal, out);
             }
             out.push(']');
         }
         Variable::Object(o) => {
             let o = o.borrow();
-            let wrap = literal
-                && o.iter()
-                    .any(|(k, _)| k.starts_with('$') && &**k != "$nodes");
+            let wrap = literal && o.iter().any(|(k, _)| k.starts_with('$'));
             if wrap {
                 out.push_str("{\"$literal\":");
             }
             out.push('{');
             let mut first = true;
             each_entry(&o, |k, x| {
-                if &**k == "$nodes" {
-                    return;
-                }
                 if !first {
                     out.push(',');
                 }
                 first = false;
                 write_key(k, out);
-                write_clean(x, literal && !wrap, out);
+                write_variable(x, literal && !wrap, out);
             });
             out.push('}');
             if wrap {
                 out.push('}');
             }
         }
-        Variable::Dynamic(d) => return write_clean(&Variable::from(d.to_value()), literal, out),
+        Variable::Dynamic(d) => return write_variable(&Variable::from(d.to_value()), literal, out),
     }
     true
 }
@@ -482,4 +331,13 @@ pub(crate) fn function_log(fact: &Fact) -> bool {
 
 fn function_td(o: &VariableMap) -> bool {
     o.len() == 1 && matches!(o.get_str("log"), Some(Variable::Array(_)))
+}
+
+pub(crate) fn plain_path(f: &str) -> bool {
+    f.split('.').all(|s| {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    })
 }

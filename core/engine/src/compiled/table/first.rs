@@ -111,12 +111,9 @@ impl Table {
         evaluated: &[Option<Evaluated>],
     ) -> First {
         if let (Some(dispatch), true) = (&self.dispatch, self.literal) {
-            let mut tapped = Self::tapping(bound);
-            if let (Some(keys), Some(chosen)) = (
-                self.keyed(dispatch, bound, evaluated, &mut tapped),
-                &dispatch.chosen,
-            ) {
-                Self::tapped(bound, tapped);
+            if let (Some(keys), Some(chosen)) =
+                (self.keyed(dispatch, bound, evaluated), &dispatch.chosen)
+            {
                 return First {
                     rules: self.outputs.len(),
                     codes: keys

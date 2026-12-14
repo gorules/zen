@@ -23,3 +23,8 @@ globalThis.main = (input) => JSON.stringify({
     output: handler(input, {moment: dayjs, dayjs: dayjs, Big: Big, env: {}}),
     log,
 });
+
+globalThis[Symbol.for('zen.begin')] = () => {
+    globalThis.now = Date.now();
+    log.length = 0;
+};

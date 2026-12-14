@@ -1,6 +1,5 @@
 use crate::compiled::host::definition::{NodeDataType, TraceDataType};
 use crate::compiled::host::extensions::NodeHandlerExtensions;
-use crate::compiled::host::function::v2::function::Function;
 use crate::compiled::host::result::{NodeResponse, NodeResult};
 use crate::compiled::host::validator_cache::Validators;
 use crate::compiled::host::variable_json::{Guards, VariableNode};
@@ -79,10 +78,6 @@ where
             self.trace.as_ref().map(|v| (*v.borrow()).to_variable()),
             error,
         )
-    }
-
-    pub(crate) async fn function_runtime(&self) -> Result<&Function, NodeError> {
-        self.extensions.function_runtime().await.node_context(self)
     }
 
     pub fn validate(&self, schema: &Value, value: &Variable) -> Result<(), NodeError> {
@@ -406,7 +401,6 @@ impl<'a> From<ValidationError<'a>> for ValidationErrorJson {
 pub struct NodeContextConfig {
     pub trace: bool,
     pub validation_salt: u64,
-    pub shared: bool,
 }
 
 impl Default for NodeContextConfig {
@@ -414,7 +408,6 @@ impl Default for NodeContextConfig {
         Self {
             trace: false,
             validation_salt: 0,
-            shared: false,
         }
     }
 }

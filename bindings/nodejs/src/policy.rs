@@ -337,8 +337,7 @@ pub struct PolicyEvaluateRequest {
     #[napi(ts_type = "unknown")]
     pub input: Value,
     pub goals: Option<Vec<String>>,
-    #[napi(ts_type = "boolean | 'v1' | 'legacy'")]
-    pub trace: Option<crate::engine::JsTraceFormat>,
+    pub trace: Option<bool>,
 }
 
 #[napi(object)]
@@ -989,7 +988,7 @@ impl Workspace {
             policy_path: req.policy_path.into(),
             input: req.input.into(),
             goals: goals_to_arc(req.goals),
-            trace: req.trace.unwrap_or_default().0,
+            trace: req.trace.unwrap_or(false),
         };
         Self::eval_to_value(self.inner.evaluate(&inner_req))
     }
@@ -1000,10 +999,7 @@ impl Workspace {
             policy_path: req.policy_path.into(),
             input: req.input.into(),
             goals: goals_to_arc(req.goals),
-            trace: match req.trace.map(|t| t.0) {
-                Some(zen_engine::trace::TraceFormat::V1) => zen_engine::trace::TraceFormat::V1,
-                _ => zen_engine::trace::TraceFormat::Legacy,
-            },
+            trace: true,
         };
         Self::eval_to_value(self.inner.enhance_trace(&inner_req))
     }

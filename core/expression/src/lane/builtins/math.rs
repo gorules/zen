@@ -70,7 +70,7 @@ impl Math {
     pub(crate) const TRUNC: Builtin = Builtin {
         overloads: &[|_, args| {
             Apply::two(args, |a: Decimal, places: Option<Decimal>| {
-                Ok(a.trunc_with_scale(Self::places(places)?))
+                Ok(a.trunc_with_scale(Self::places(places)?.min(Decimal::MAX_SCALE)))
             })
         }],
         fail: |args| Params::fail(args, Self::PLACES),

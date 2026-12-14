@@ -223,6 +223,7 @@ impl Scaled {
     }
 
     pub(crate) fn trunc(m: i64, s: u8, places: u8) -> Option<(i64, u8)> {
+        let places = places.min(Decimal::MAX_SCALE as u8);
         let r = match places >= s {
             true => (
                 m.checked_mul(*Self::POW10.get((places - s) as usize)?)?,
@@ -611,12 +612,15 @@ mod tests {
         for _ in 0..300_000 {
             let (m, s) = (rng.mantissa(), rng.scale());
             let x = Decimal::new(m, s as u32);
-            let places = rng.next(6) as u8;
+            let places = match rng.next(8) {
+                0 => 24 + rng.next(16) as u8,
+                _ => rng.next(6) as u8,
+            };
             if !(x.is_zero() && x.is_sign_negative()) {
                 exact(Scaled::abs(m, s), x.abs(), &format!("abs {x}"));
                 exact(
                     Scaled::trunc(m, s, places),
-                    x.trunc_with_scale(places as u32),
+                    x.trunc_with_scale(u32::from(places).min(Decimal::MAX_SCALE)),
                     &format!("trunc {x} {places}"),
                 );
                 exact(

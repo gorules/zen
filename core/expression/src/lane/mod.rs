@@ -582,6 +582,9 @@ impl LaneProgram {
         let Node::Object(pairs) = parsed.root else {
             return None;
         };
+        if LaneCompiler::assigns(parsed.root) {
+            return None;
+        }
         let mut fields: Vec<(String, String)> = Vec::with_capacity(pairs.len());
         for (key, value) in pairs.iter() {
             let Node::String(key) = key else {

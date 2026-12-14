@@ -1834,6 +1834,15 @@ fn input_fields_with_the_same_text_share_their_first_value() {
 }
 
 #[test]
+fn an_assignment_in_an_object_literal_is_visible_to_later_keys() {
+    same_on_every_path(
+        &expressions(&[("y", "{a: (t = 1; t), b: t, c: (o.k = 2; o.k), d: o.k}")]),
+        &json!({"t": 9, "o": {"k": 5}}),
+        json!({"y": {"a": 1, "b": 1, "c": 2, "d": 2}}),
+    );
+}
+
+#[test]
 fn a_loop_keeps_the_existing_form_of_an_equal_number() {
     let graph = json!({
         "nodes": [

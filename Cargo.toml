@@ -3,8 +3,7 @@ resolver = "2"
 members = [
     "core/*",
     "bindings/*",
-    "benchmark/rust",
-    "tools/zen-diff"
+    "benchmark/rust"
 ]
 
 [workspace.dependencies]
@@ -39,9 +38,3 @@ opt-level = 1
 lto = true
 codegen-units = 1
 strip = "symbols"
-
-[profile.tool]
-inherits = "release"
-lto = false
-codegen-units = 16
-strip = false

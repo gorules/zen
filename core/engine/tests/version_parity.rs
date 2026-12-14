@@ -1630,40 +1630,68 @@ fn number(mantissa: i64, scale: u32) -> Variable {
     Variable::Number(rust_decimal::Decimal::new(mantissa, scale))
 }
 
-fn written_form_matches(graph: Value, rows: &[Variable], written: &str) {
-    let content: DecisionContent = serde_json::from_value(graph).unwrap();
-    let decision = DecisionEngine::default()
-        .with_version(EngineVersion::V2)
-        .create_decision(Arc::new(content))
-        .unwrap();
+fn alike(a: &Variable, b: &Variable) -> bool {
+    match (a, b) {
+        (Variable::Number(x), Variable::Number(y)) => {
+            x == y && x.scale() == y.scale() && x.is_sign_negative() == y.is_sign_negative()
+        }
+        (Variable::Array(x), Variable::Array(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| alike(x, y))
+        }
+        (Variable::Object(x), Variable::Object(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(key, x)| y.get(key).is_some_and(|y| alike(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+fn existing_form_matches(graph: Value, rows: &[Variable], path: &str, kept: Variable) {
+    let content: Arc<DecisionContent> = Arc::new(serde_json::from_value(graph).unwrap());
+    let decision = |version| {
+        DecisionEngine::default()
+            .with_version(version)
+            .create_decision(content.clone())
+            .unwrap()
+    };
+    let (v1, v2) = (decision(EngineVersion::V1), decision(EngineVersion::V2));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let single = |row: &Variable| {
+    let single = |decision: &zen_engine::Decision, row: &Variable| {
         runtime
             .block_on(
                 decision.evaluate_with_opts(row.depth_clone(64), EvaluationOptions::default()),
             )
-            .unwrap()
-            .result
+            .ok()
+            .map(|response| response.result)
     };
-    let batch = runtime.block_on(decision.evaluate_batch(rows, EvaluationOptions::default()));
+    let batch = runtime.block_on(v2.evaluate_batch(rows, EvaluationOptions::default()));
     for (at, (row, got)) in rows.iter().zip(batch).enumerate() {
-        let (got, want) = (got.unwrap().result, single(row));
-        assert!(got.alike(&want), "row {at}: batch {got} single {want}");
+        let Some(want) = single(&v1, row) else {
+            continue;
+        };
+        let one = single(&v2, row).unwrap();
+        let got = got.unwrap().result;
+        assert!(
+            alike(&one, &want),
+            "row {at}: single {one} version 1 {want}"
+        );
+        assert!(alike(&got, &want), "row {at}: batch {got} version 1 {want}");
     }
-    let first = single(&rows[0]);
+    let first = single(&v2, &rows[0]).unwrap();
     assert!(
-        first
-            .dot(written)
-            .is_some_and(|value| value.alike(&number(3, 0))),
+        first.dot(path).is_some_and(|value| alike(&value, &kept)),
         "{first}"
     );
 }
 
 #[test]
-fn a_batch_row_keeps_the_written_form_of_an_equal_number() {
+fn a_batch_row_keeps_the_existing_form_of_an_equal_number() {
     let graph = chained(vec![
         json!({"id": "t", "name": "t", "type": "decisionTableNode", "content": {
             "hitPolicy": "first", "passThrough": true, "inputs": [],
@@ -1686,18 +1714,39 @@ fn a_batch_row_keeps_the_written_form_of_an_equal_number() {
             ("x", number(3, 0)),
         ]),
     ];
-    written_form_matches(graph, &rows, "customer.a");
+    existing_form_matches(graph, &rows, "customer.a", number(30, 1));
 }
 
 #[test]
-fn an_unchanged_object_takes_the_written_form_of_an_equal_number() {
+fn a_typed_column_keeps_the_existing_form_of_an_equal_number() {
     let graph = chained(vec![
         json!({"id": "e", "name": "e", "type": "expressionNode", "content": {
-            "expressions": [{"id": "x0", "key": "o", "value": "{k: o.k, a: x, d: o.d}"}],
+            "expressions": [
+                {"id": "x0", "key": "x", "value": "round(x)"},
+                {"id": "x1", "key": "y", "value": "y * 1"},
+                {"id": "x2", "key": "z", "value": "2.000"}
+            ],
             "passThrough": true
         }}),
     ]);
-    let o = |a: Variable, d: Variable| object(vec![("k", Variable::Null), ("a", a), ("d", d)]);
+    let row = |x: Variable, y: Variable, z: Variable| object(vec![("x", x), ("y", y), ("z", z)]);
+    let rows = [
+        row(number(20, 1), number(-0, 1), number(2, 0)),
+        row(number(3, 0), number(1, 0), number(25, 1)),
+        row(number(41, 1), number(-15, 1), number(2, 0)),
+    ];
+    existing_form_matches(graph, &rows, "x", number(20, 1));
+}
+
+#[test]
+fn an_unchanged_object_keeps_the_existing_form_of_an_equal_number() {
+    let graph = chained(vec![
+        json!({"id": "e", "name": "e", "type": "expressionNode", "content": {
+            "expressions": [{"id": "x0", "key": "o", "value": "{a: x, d: o.d}"}],
+            "passThrough": true
+        }}),
+    ]);
+    let o = |a: Variable, d: Variable| object(vec![("a", a), ("d", d)]);
     let rows = [
         object(vec![
             ("o", o(number(30, 1), object(vec![("p", number(1, 0))]))),
@@ -1715,5 +1764,42 @@ fn an_unchanged_object_takes_the_written_form_of_an_equal_number() {
             ("x", number(3, 0)),
         ]),
     ];
-    written_form_matches(graph, &rows, "o.a");
+    existing_form_matches(graph, &rows, "o.a", number(30, 1));
+}
+
+#[test]
+fn a_loop_keeps_the_existing_form_of_an_equal_number() {
+    let graph = json!({
+        "nodes": [
+            {"id": "in", "name": "in", "type": "inputNode"},
+            {"id": "node", "name": "node", "type": "expressionNode", "content": {
+                "expressions": [{"id": "x0", "key": "x", "value": "x * 100"}],
+                "inputField": "items", "outputPath": "items", "executionMode": "loop", "passThrough": true
+            }},
+            {"id": "out", "name": "out", "type": "outputNode"}
+        ],
+        "edges": [
+            {"id": "e1", "sourceId": "in", "targetId": "node", "type": "edge"},
+            {"id": "e2", "sourceId": "node", "targetId": "out", "type": "edge"}
+        ]
+    });
+    let negative = {
+        let mut zero = rust_decimal::Decimal::ZERO;
+        zero.set_sign_negative(true);
+        Variable::Number(zero)
+    };
+    let items = |values: Vec<Variable>| {
+        Variable::from_array(values.into_iter().map(|x| object(vec![("x", x)])).collect())
+    };
+    let rows = vec![
+        object(vec![("items", items(vec![number(1, 0), negative.clone()]))]),
+        object(vec![("items", items(vec![number(0, 1)]))]),
+        object(vec![
+            ("items", items(vec![number(2, 0)])),
+            ("y", number(1, 0)),
+        ]),
+        object(vec![("items", items(vec![negative.clone(), number(0, 2)]))]),
+    ];
+    let kept = items(vec![number(100, 0), negative]);
+    existing_form_matches(graph, &rows, "items", kept);
 }

@@ -3,6 +3,7 @@ use crate::compiled::graph::plan::view::{Expr, Level, MaskId, Node, Ref, SlotId,
 use crate::compiled::graph::plan::{SegPlan, Source};
 use crate::compiled::leaf::{Bits, Dict, Leaf, Records};
 use crate::compiled::shred::Normalizer;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
@@ -11,6 +12,27 @@ use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
 pub(super) type Shredded<'a> = Option<(Rc<Records<'a>>, Rc<[u64]>)>;
+
+pub(super) struct Restated<'r> {
+    rows: &'r [u64],
+    found: OnceCell<Option<Vec<u64>>>,
+}
+
+impl<'r> Restated<'r> {
+    pub(super) fn new(rows: &'r [u64]) -> Self {
+        Self {
+            rows,
+            found: OnceCell::new(),
+        }
+    }
+
+    fn holds<'a>(&self, a: &Shaped<'a>, b: &Shaped<'a>, row: usize) -> bool {
+        self.found
+            .get_or_init(|| Store::restated(a, b, self.rows))
+            .as_ref()
+            .is_some_and(|rows| Bits::get(rows, row))
+    }
+}
 
 pub(super) struct Shaped<'a> {
     leaf: Option<(Leaf<'a>, Rc<[u64]>)>,
@@ -491,13 +513,21 @@ impl<'a> Store<'a> {
             || shape.obj.as_ref().is_some_and(|o| Bits::get(o, row))
     }
 
+    fn restated(a: &Shaped<'a>, b: &Shaped<'a>, rows: &[u64]) -> Option<Vec<u64>> {
+        let ((x, p), (y, q)) = (a.leaf.as_ref()?, b.leaf.as_ref()?);
+        let mut both = rows.to_vec();
+        Bits::and(&mut both, p);
+        Bits::and(&mut both, q);
+        super::Run::restatements(x, y, &both)
+    }
+
     pub(super) fn merged(
         a: &Shaped<'a>,
         b: &Shaped<'a>,
+        restated: &Restated,
         rr: bool,
         rb: bool,
         ra: bool,
-        same: bool,
         level: Level,
         row: usize,
     ) -> Option<Variable> {
@@ -506,13 +536,6 @@ impl<'a> Store<'a> {
         }
         if rb {
             return Self::exists(b, row).then(|| Self::object(b, row));
-        }
-        if same {
-            let doc = Self::exists(a, row).then(|| Self::object(a, row))?;
-            return Some(match Self::exists(b, row) {
-                true => doc.overlay_value(&Self::object(b, row)),
-                false => doc,
-            });
         }
         if !rr {
             return None;
@@ -534,6 +557,20 @@ impl<'a> Store<'a> {
                     _ => patch,
                 })
             }
+            (Variable::Number(_), true) => Some(match (&a.leaf, restated.holds(a, b, row)) {
+                (Some((leaf, _)), true) => leaf.get(row),
+                _ => patch,
+            }),
+            (Variable::Array(_), true) => Some(
+                a.leaf
+                    .as_ref()
+                    .filter(|(leaf, present)| {
+                        Bits::get(present, row)
+                            && !b.leaf.as_ref().is_some_and(|(other, _)| leaf.same(other))
+                    })
+                    .and_then(|(leaf, _)| leaf.kept(row, &patch))
+                    .unwrap_or(patch),
+            ),
             _ => Some(patch),
         }
     }

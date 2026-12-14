@@ -401,6 +401,8 @@ impl<'a> Run<'_, 'a> {
                         return None;
                     }
                     let (patch, base) = (leaf.column(), item.column());
+                    let (now, was) = (patch.resolved(), base.resolved());
+                    let settles = Self::settles(&was, &now);
                     let mut builder = ColumnBuilder::with_capacity(count);
                     let mut kept = vec![0u64; count.div_ceil(64)];
                     for i in 0..count {
@@ -409,6 +411,10 @@ impl<'a> Run<'_, 'a> {
                             Bits::get(&bits, i),
                             Bits::get(&present, i),
                         ) {
+                            (true, _, true) if settles && Self::restated(&was, i, &now, i) => {
+                                builder.push_cell(&base, i);
+                                Bits::set(&mut kept, i, true);
+                            }
                             (true, _, _) => {
                                 builder.push_cell(&patch, i);
                                 Bits::set(&mut kept, i, true);

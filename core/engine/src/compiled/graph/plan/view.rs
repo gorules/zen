@@ -46,6 +46,10 @@ impl Shape {
     pub fn scalar(self) -> bool {
         matches!(self, Shape::Num | Shape::Bool | Shape::Text | Shape::Null)
     }
+
+    pub fn numeric(self) -> bool {
+        matches!(self, Shape::Num | Shape::Dyn | Shape::Unknown)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -208,7 +212,8 @@ impl Masks {
 pub(crate) trait Slots {
     fn shape(&self, slot: SlotId) -> Shape;
     fn select(&mut self, a: Ref, b: Ref, take: M, present: M) -> SlotId;
-    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 4], present: M, level: Level) -> SlotId;
+    fn settle(&mut self, a: Ref, b: Ref, take: M, rows: M) -> SlotId;
+    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId;
     fn equal(&mut self, a: Node, b: Node, rows: M, nulls: Vec<[Ref; 2]>, out: M);
 }
 
@@ -550,13 +555,7 @@ impl Node {
         if rr != M::None && a_object && b_object && (a_dyn || b_dyn) {
             {
                 let present = masks.produced();
-                let kept = masks.and_not(same, rr);
-                let parts = [
-                    masks.and_not(rr, same),
-                    rb,
-                    masks.or(ra, kept),
-                    masks.and(rr, same),
-                ];
+                let parts = [masks.and_not(rr, same), rb, masks.or(ra, same)];
                 let slot = slots.merge_rows(a.clone(), b.clone(), parts, present, level);
                 return Node {
                     leaf: Some(Ref { slot, present }),
@@ -583,8 +582,29 @@ impl Node {
         };
         let keep = masks.or(ra, untouched);
         let la = masks.and(pa, keep);
+        let settle = match (a.leaf, b.leaf) {
+            (Some(x), Some(y))
+                if x.slot != y.slot
+                    && slots.shape(x.slot).numeric()
+                    && slots.shape(y.slot).numeric() =>
+            {
+                masks.and(set_b, pa)
+            }
+            _ => M::None,
+        };
         let leaf = match (b.leaf, a.leaf, lb, la) {
             (_, _, M::None, M::None) => None,
+            (Some(b), Some(a), lb, la) if settle != M::None => {
+                let present = masks.or(lb, la);
+                let take = match la {
+                    M::None => M::All,
+                    _ => lb,
+                };
+                Some(Ref {
+                    slot: slots.settle(a, b, take, settle),
+                    present,
+                })
+            }
             (Some(b), _, lb, M::None) => Some(Ref {
                 slot: b.slot,
                 present: lb,

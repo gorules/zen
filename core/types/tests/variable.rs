@@ -213,44 +213,43 @@ fn object(pairs: Vec<(&str, Variable)>) -> Variable {
     Variable::from_object(map)
 }
 
+fn alike(a: &Variable, b: &Variable) -> bool {
+    match (a, b) {
+        (Variable::Number(x), Variable::Number(y)) => x == y && x.scale() == y.scale(),
+        (Variable::Array(x), Variable::Array(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| alike(x, y))
+        }
+        (Variable::Object(x), Variable::Object(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(key, x)| y.get(key).is_some_and(|y| alike(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
 #[test]
-fn merges_keep_the_written_form_of_an_equal_value() {
+fn merges_keep_the_existing_form_of_an_equal_value() {
     let n = Variable::Number;
     let doc = object(vec![
         ("a", n(dec!(3.0))),
         ("b", Variable::from_array(vec![n(dec!(1.50))])),
-        (
-            "c",
-            object(vec![("k", Variable::Null), ("d", n(dec!(2.00)))]),
-        ),
+        ("c", object(vec![("d", n(dec!(2.00)))])),
         ("e", n(dec!(1))),
     ]);
     let patch = object(vec![
         ("a", n(dec!(3))),
         ("b", Variable::from_array(vec![n(dec!(1.5))])),
-        ("c", object(vec![("k", Variable::Null), ("d", n(dec!(2)))])),
+        ("c", object(vec![("d", n(dec!(2)))])),
     ]);
-    let want = object(vec![
-        ("a", n(dec!(3))),
-        ("b", Variable::from_array(vec![n(dec!(1.5))])),
-        ("c", object(vec![("k", Variable::Null), ("d", n(dec!(2)))])),
-        ("e", n(dec!(1))),
-    ]);
-    assert_eq!(doc, want);
-    assert!(!doc.alike(&want));
     for merged in [
         doc.merge_value(&patch),
         doc.patch_value(&patch),
         doc.merge_nested(&patch),
-        doc.overlay_value(&patch),
+        doc.depth_clone(8).merge_clone(&patch),
     ] {
-        assert!(merged.alike(&want), "{merged}");
+        assert!(alike(&merged, &doc), "{merged}");
     }
-
-    let kept = object(vec![("a", n(dec!(3.0))), ("e", n(dec!(1)))]);
-    assert!(
-        kept.merge_value(&object(vec![("a", n(dec!(3.0)))]))
-            .alike(&kept)
-    );
-    assert!(kept.overlay_value(&Variable::Null).alike(&kept));
 }

@@ -140,6 +140,13 @@ pub(crate) enum Op {
         take: M,
         out: SlotId,
     },
+    Settle {
+        a: Ref,
+        b: Ref,
+        take: M,
+        rows: M,
+        out: SlotId,
+    },
     Materialize {
         node: Node,
         out: SlotId,
@@ -166,7 +173,7 @@ pub(crate) enum Op {
     MergeRows {
         a: Node,
         b: Node,
-        parts: [M; 4],
+        parts: [M; 3],
         present: M,
         level: Level,
         out: SlotId,
@@ -298,6 +305,14 @@ impl Catalog {
         });
         (self.slots.len() - 1) as SlotId
     }
+
+    fn picked(&self, a: Ref, b: Ref) -> Shape {
+        match (self.shape(a.slot), self.shape(b.slot)) {
+            (x, y) if x == y => x,
+            (Shape::Null, x) | (x, Shape::Null) if x.scalar() => x,
+            _ => Shape::Unknown,
+        }
+    }
 }
 
 impl Slots for Catalog {
@@ -305,7 +320,7 @@ impl Slots for Catalog {
         self.slots[slot as usize].shape
     }
 
-    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 4], present: M, level: Level) -> SlotId {
+    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId {
         let out = self.slot(Shape::Dyn);
         self.ops.push(Op::MergeRows {
             a,
@@ -329,13 +344,20 @@ impl Slots for Catalog {
     }
 
     fn select(&mut self, a: Ref, b: Ref, take: M, _present: M) -> SlotId {
-        let shape = match (self.shape(a.slot), self.shape(b.slot)) {
-            (x, y) if x == y => x,
-            (Shape::Null, x) | (x, Shape::Null) if x.scalar() => x,
-            _ => Shape::Unknown,
-        };
-        let out = self.slot(shape);
+        let out = self.slot(self.picked(a, b));
         self.ops.push(Op::Select { a, b, take, out });
+        out
+    }
+
+    fn settle(&mut self, a: Ref, b: Ref, take: M, rows: M) -> SlotId {
+        let out = self.slot(self.picked(a, b));
+        self.ops.push(Op::Settle {
+            a,
+            b,
+            take,
+            rows,
+            out,
+        });
         out
     }
 }

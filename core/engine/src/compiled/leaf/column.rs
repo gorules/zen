@@ -172,6 +172,17 @@ impl<'a> Leaf<'a> {
         }
     }
 
+    pub fn aliases(&self, other: &Leaf<'a>) -> bool {
+        self.unmasked().same(other.unmasked())
+    }
+
+    fn unmasked(&self) -> &Leaf<'a> {
+        match self {
+            Leaf::Masked(masked) => masked.inner.unmasked(),
+            _ => self,
+        }
+    }
+
     pub fn same(&self, other: &Leaf<'a>) -> bool {
         match (self, other) {
             (Leaf::Scattered(a), Leaf::Scattered(b)) => Rc::ptr_eq(a, b),
@@ -1004,6 +1015,60 @@ impl<'a> Leaf<'a> {
         match column {
             Some(column) => ColumnBuilder::null_at(column, row),
             None => self.null(row),
+        }
+    }
+
+    pub fn kept(&self, row: usize, value: &Variable) -> Option<Variable> {
+        match self {
+            Leaf::Any(values) => {
+                let held = values.get(row)?;
+                (!Self::shares(held, value) && held == value).then(|| held.clone())
+            }
+            Leaf::Picked(_) | Leaf::Stitched(_) => {
+                let (leaf, at) = self.source(row)?;
+                leaf.kept(at, value)
+            }
+            Leaf::Templated(templated) => templated.equals(row, value).then(|| templated.get(row)),
+            Leaf::Records(_) | Leaf::Dated(_) => {
+                let held = self.get(row);
+                (held == *value).then_some(held)
+            }
+            _ => Self::holds(&self.column(), row, value).then(|| self.get(row)),
+        }
+    }
+
+    fn shares(a: &Variable, b: &Variable) -> bool {
+        match (a, b) {
+            (Variable::Array(x), Variable::Array(y)) => Rc::ptr_eq(x, y),
+            (Variable::Object(x), Variable::Object(y)) => Rc::ptr_eq(x, y),
+            _ => false,
+        }
+    }
+
+    fn holds(column: &Column, row: usize, value: &Variable) -> bool {
+        let column = column.resolved();
+        if !column.valid(row) {
+            return matches!(value, Variable::Null);
+        }
+        match (column.values, value) {
+            (Values::Any(values), _) => values
+                .get(row)
+                .map_or(matches!(value, Variable::Null), |held| held == value),
+            (Values::List { child, .. }, Variable::Array(items)) => {
+                let items = items.borrow();
+                let child = child.column();
+                column.range(row).is_some_and(|(start, end)| {
+                    end - start == items.len()
+                        && (start..end)
+                            .zip(items.iter())
+                            .all(|(at, item)| Self::holds(&child, at, item))
+                })
+            }
+            (Values::List { .. }, _) => false,
+            (Values::Struct { .. }, Variable::Object(_)) => column.variable(row) == *value,
+            (Values::Struct { .. }, _) => false,
+            (_, Variable::Number(number)) => column.number(row) == Some(*number),
+            _ => column.variable(row) == *value,
         }
     }
 

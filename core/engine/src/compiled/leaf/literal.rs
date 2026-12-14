@@ -52,6 +52,31 @@ impl Literal {
         }
     }
 
+    pub fn equals(&self, value: &Variable) -> bool {
+        match (self, value) {
+            (Literal::Null, Variable::Null) => true,
+            (Literal::Bool(a), Variable::Bool(b)) => a == b,
+            (Literal::Num(a), Variable::Number(b)) => a == b,
+            (Literal::Str(a), Variable::String(b)) => a.as_ref() == b.as_ref() as &str,
+            (Literal::Array(items), Variable::Array(values)) => {
+                let values = values.borrow();
+                items.len() == values.len()
+                    && items
+                        .iter()
+                        .zip(values.iter())
+                        .all(|(item, value)| item.equals(value))
+            }
+            (Literal::Object(fields), Variable::Object(map)) => {
+                let map = map.borrow();
+                fields.len() == map.len()
+                    && fields.iter().all(|(key, field)| {
+                        map.get_str(key).is_some_and(|value| field.equals(value))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     pub fn deep(&self) -> bool {
         match self {
             Literal::Object(_) => true,

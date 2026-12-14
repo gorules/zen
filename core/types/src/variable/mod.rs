@@ -447,33 +447,6 @@ impl Variable {
         new_self
     }
 
-    pub fn overlay_value(&self, patch: &Variable) -> Variable {
-        let mut new_self = self.shallow_clone();
-        let _ = overlay_by_value(&mut new_self, patch);
-        new_self
-    }
-
-    pub fn alike(&self, other: &Variable) -> bool {
-        match (self, other) {
-            (Variable::Number(a), Variable::Number(b)) => a == b && a.scale() == b.scale(),
-            (Variable::Array(a), Variable::Array(b)) => {
-                RcCell::ptr_eq(a, b) || {
-                    let (a, b) = (a.borrow(), b.borrow());
-                    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.alike(y))
-                }
-            }
-            (Variable::Object(a), Variable::Object(b)) => {
-                RcCell::ptr_eq(a, b) || {
-                    let (a, b) = (a.borrow(), b.borrow());
-                    a.len() == b.len()
-                        && a.iter()
-                            .all(|(key, x)| b.get(key).is_some_and(|y| x.alike(y)))
-                }
-            }
-            _ => self == other,
-        }
-    }
-
     pub fn shallow_clone(&self) -> Self {
         match self {
             Variable::Null => Variable::Null,
@@ -567,11 +540,12 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes
     }
 
     let (Variable::Object(doc_ref), Variable::Object(patch_ref)) = (&*doc, patch) else {
-        if doc.alike(patch) {
-            return false;
+        let new_value = patch.shallow_clone();
+        if *doc != new_value {
+            *doc = new_value;
+            return true;
         }
-        *doc = patch.shallow_clone();
-        return true;
+        return false;
     };
     let same = Rc::ptr_eq(doc_ref, patch_ref);
     let doc_ref = doc_ref.clone();
@@ -590,16 +564,7 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes
         }
     };
     if unchanged {
-        if same
-            || current
-                .iter()
-                .all(|(key, x)| patch.get(key).is_some_and(|y| x.alike(y)))
-        {
-            return false;
-        }
-        drop(current);
-        *doc = Variable::Object(patch_ref.clone());
-        return true;
+        return false;
     }
     match current.merge_cow(&patch, |entry, value| {
         merge_by_value(entry, value, false, false)
@@ -640,43 +605,6 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes
             true
         }
         None => false,
-    }
-}
-
-fn overlay_by_value(doc: &mut Variable, patch: &Variable) -> bool {
-    match (&*doc, patch) {
-        (_, Variable::Null) => false,
-        (Variable::Object(doc_ref), Variable::Object(patch_ref)) => {
-            if RcCell::ptr_eq(doc_ref, patch_ref) {
-                return false;
-            }
-            let doc_ref = doc_ref.clone();
-            let current = doc_ref.borrow();
-            let mut map: Option<VariableMap> = None;
-            for (key, value) in patch_ref.borrow().iter() {
-                let mut entry = current
-                    .get(key)
-                    .map_or(Variable::Null, Variable::shallow_clone);
-                if overlay_by_value(&mut entry, value) {
-                    *map.get_or_insert_with(|| current.clone())
-                        .entry(key.clone())
-                        .or_insert(Variable::Null) = entry;
-                }
-            }
-            drop(current);
-            match map {
-                Some(map) => {
-                    *doc = Variable::from_object(map);
-                    true
-                }
-                None => false,
-            }
-        }
-        _ if doc.alike(patch) => false,
-        _ => {
-            *doc = patch.shallow_clone();
-            true
-        }
     }
 }
 

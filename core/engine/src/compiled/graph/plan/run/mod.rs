@@ -9,7 +9,7 @@ use crate::compiled::leaf::{Bits, Leaf};
 use petgraph::prelude::NodeIndex;
 use std::rc::Rc;
 use std::sync::Arc;
-use store::{Branch, Group, Mark, Pending, Shredded, Store};
+use store::{Branch, Group, Mark, Pending, Restated, Shredded, Store};
 use zen_expression::lane::LaneRunner;
 use zen_expression::Variable;
 
@@ -265,19 +265,20 @@ impl<'a> Run<'_, 'a> {
                 Op::Select { a, b, take, out } => {
                     let (a, b) = (self.store.value(seg, *a), self.store.value(seg, *b));
                     let take = self.store.mask(seg, *take);
-                    if Bits::none(&take)
-                        || Rc::ptr_eq(&take, &self.store.ones)
-                        || *take == *self.store.ones
-                    {
-                        let chosen = match Bits::none(&take) {
-                            true => a,
-                            false => b,
-                        };
-                        self.store.slots[*out as usize] = Some(chosen);
-                        continue;
-                    }
-                    self.store.slots[*out as usize] =
-                        Some(Self::chosen(&a, &b, &take, self.store.rows));
+                    self.store.slots[*out as usize] = Some(self.pick(a, b, take));
+                }
+                Op::Settle {
+                    a,
+                    b,
+                    take,
+                    rows,
+                    out,
+                } => {
+                    let (a, b) = (self.store.value(seg, *a), self.store.value(seg, *b));
+                    let take = self.store.mask(seg, *take);
+                    let rows = self.store.mask(seg, *rows);
+                    let take = Self::settled(&a, &b, take, &rows);
+                    self.store.slots[*out as usize] = Some(self.pick(a, b, take));
                 }
                 Op::Materialize { node, out } => {
                     let shape = self.store.shape(seg, node);
@@ -293,18 +294,19 @@ impl<'a> Run<'_, 'a> {
                     out,
                 } => {
                     let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
-                    let [rr, rb, ra, same] = parts.map(|m| self.store.mask(seg, m));
+                    let [rr, rb, ra] = parts.map(|m| self.store.mask(seg, m));
                     let rows = self.store.rows;
+                    let restated = Restated::new(&rr);
                     let mut bits = vec![0u64; rows.div_ceil(64)];
                     let values: Vec<Variable> = (0..rows)
                         .map(|row| {
                             let value = Store::merged(
                                 &sa,
                                 &sb,
+                                &restated,
                                 Bits::get(&rr, row),
                                 Bits::get(&rb, row),
                                 Bits::get(&ra, row),
-                                Bits::get(&same, row),
                                 *level,
                                 row,
                             );

@@ -148,11 +148,12 @@ impl ColumnarOutput<'_> {
         let present = crate::compiled::output::Layout::presence(&self.columns, self.rows);
         let mut bytes = std::mem::take(out).into_bytes();
         let mut ends = Vec::with_capacity(self.rows);
+        let mut held = zen_expression::Variable::Null;
         let start = bytes.len();
         for row in 0..self.rows {
             match self.errors.get(row).is_some_and(Option::is_some) {
                 true => bytes.extend_from_slice(b"null"),
-                false => layout.write(&self.columns, &cells, &present, row, &mut bytes),
+                false => layout.write(&self.columns, &cells, &present, row, &mut bytes, &mut held),
             }
             if row == 0 {
                 let first = bytes.len() - start;

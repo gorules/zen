@@ -13,7 +13,7 @@ use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
 
 impl<'a> Run<'_, 'a> {
-    fn assemble(store: Store<'a>, clean: bool, nested: bool) -> ColumnarOutput<'a> {
+    fn assemble(store: Store<'a>, clean: bool) -> ColumnarOutput<'a> {
         let rows = store.rows;
         let mut store = store;
         let mut groups = std::mem::take(&mut store.groups);
@@ -204,7 +204,7 @@ impl<'a> Run<'_, 'a> {
                         path,
                         OutputColumn::planned(
                             match clean {
-                                true => CompiledGraph::cleaned(&leaf, nested),
+                                true => CompiledGraph::cleaned(&leaf),
                                 false => leaf,
                             },
                             presence,
@@ -486,8 +486,7 @@ impl Plan {
         } = run;
         CompiledGraph::RUNNER.with_borrow_mut(|slot| *slot = runner);
         let rows = store.rows;
-        let nested = graph.compiled_steps().any(|step| step.nodes);
-        let output = Run::assemble(store, extensions.depth == 0, nested);
+        let output = Run::assemble(store, extensions.depth == 0);
         let output = match (traced, trace) {
             (true, Some(trace)) if trace.refused.is_some() => {
                 if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {

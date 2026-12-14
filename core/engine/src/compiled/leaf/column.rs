@@ -402,6 +402,76 @@ impl<'a> Leaf<'a> {
         }
     }
 
+    pub fn holds_key(&self, keys: &[&str]) -> bool {
+        match self {
+            Leaf::Any(values) => values.iter().any(|value| Self::keyed(value, keys)),
+            Leaf::Typed(_) | Leaf::Input(_) => Self::keyed_values(&self.column().values, keys),
+            Leaf::Masked(masked) => masked.inner.holds_key(keys),
+            Leaf::Scattered(scattered) => scattered.inner.holds_key(keys),
+            Leaf::Picked(picked) => picked.source.holds_key(keys),
+            Leaf::Stitched(stitched) => {
+                stitched.sources.iter().any(|source| source.holds_key(keys))
+            }
+            Leaf::Records(records) => records
+                .fields
+                .iter()
+                .any(|(key, leaf, _)| keys.contains(&key.as_str()) || leaf.holds_key(keys)),
+            Leaf::Dated(dated) => dated.dense().holds_key(keys),
+            Leaf::Templated(templated) => templated
+                .templates
+                .iter()
+                .any(|literal| Self::literal_keyed(literal, keys)),
+        }
+    }
+
+    fn literal_keyed(literal: &Literal, keys: &[&str]) -> bool {
+        match literal {
+            Literal::Object(fields) => fields.iter().any(|(key, child)| {
+                keys.contains(&key.as_ref()) || Self::literal_keyed(child, keys)
+            }),
+            Literal::Array(items) => items.iter().any(|item| Self::literal_keyed(item, keys)),
+            _ => false,
+        }
+    }
+
+    fn keyed(value: &Variable, keys: &[&str]) -> bool {
+        match value {
+            Variable::Object(map) => {
+                let map = map.borrow();
+                keys.iter().any(|key| map.get_str(key).is_some())
+                    || map.iter().any(|(_, child)| Self::keyed(child, keys))
+            }
+            Variable::Array(items) => items.borrow().iter().any(|item| Self::keyed(item, keys)),
+            _ => false,
+        }
+    }
+
+    fn keyed_values(values: &Values, keys: &[&str]) -> bool {
+        match values {
+            Values::Any(values)
+            | Values::Dict {
+                values: Dictionary::Any(values),
+                ..
+            }
+            | Values::List {
+                child: Dictionary::Any(values),
+                ..
+            } => values.iter().any(|value| Self::keyed(value, keys)),
+            Values::Dict {
+                values: Dictionary::Column(column),
+                ..
+            }
+            | Values::List {
+                child: Dictionary::Column(column),
+                ..
+            } => Self::keyed_values(&column.values, keys),
+            Values::Struct { fields, .. } => fields.iter().any(|(name, column)| {
+                keys.contains(name) || Self::keyed_values(&column.values, keys)
+            }),
+            _ => false,
+        }
+    }
+
     fn plain_objects(&self) -> Option<bool> {
         if let Leaf::Dated(dated) = self {
             return dated.dense().plain_objects();

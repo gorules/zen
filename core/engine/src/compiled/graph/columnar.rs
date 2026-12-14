@@ -14,7 +14,7 @@ use crate::decision_graph::cleaner::{VariableCleaner, ZEN_RESERVED_PROPERTIES};
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Columns, Dictionary, Values};
+use zen_expression::lane::Columns;
 use zen_expression::Variable;
 
 #[derive(Default)]
@@ -288,51 +288,8 @@ impl CompiledGraph {
             .collect()
     }
 
-    fn reserved_inside(value: &Variable) -> bool {
-        match value {
-            Variable::Object(map) => {
-                let map = map.borrow();
-                !map.is_empty()
-                    && (ZEN_RESERVED_PROPERTIES
-                        .iter()
-                        .any(|key| map.get_str(key).is_some())
-                        || map.iter().any(|(_, child)| Self::reserved_inside(child)))
-            }
-            Variable::Array(items) => items.borrow().iter().any(Self::reserved_inside),
-            _ => false,
-        }
-    }
-
-    fn arrays(leaf: &Leaf) -> bool {
-        let any = |v: &Variable| matches!(v, Variable::Array(_));
-        match leaf {
-            Leaf::Any(values) => values.iter().any(any),
-            _ => match leaf.column().values {
-                Values::Any(values) => values.iter().any(any),
-                Values::Dict {
-                    values: Dictionary::Any(values),
-                    ..
-                } => values.iter().any(any),
-                _ => false,
-            },
-        }
-    }
-
-    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>, nested: bool) -> Leaf<'a> {
-        if !leaf.objects() && !(nested && Self::arrays(leaf)) {
-            return leaf.clone();
-        }
-        let reserved = match leaf {
-            Leaf::Any(values) => values.iter().any(Self::reserved_inside),
-            _ => match leaf.column().values {
-                Values::Any(values) => values.iter().any(Self::reserved_inside),
-                Values::Dict {
-                    values: Dictionary::Any(values),
-                    ..
-                } => values.iter().any(Self::reserved_inside),
-                _ => (0..leaf.len()).any(|row| Self::reserved_inside(&leaf.get(row))),
-            },
-        };
+    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
+        let reserved = !leaf.scalar() && leaf.holds_key(ZEN_RESERVED_PROPERTIES);
         if !reserved {
             return leaf.clone();
         }

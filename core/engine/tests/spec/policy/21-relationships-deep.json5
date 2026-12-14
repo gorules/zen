@@ -177,6 +177,33 @@
   ],
 }
 
+// A row that fails in several blocks reports the block evaluated first: headcount runs before
+// payroll here, so company b's headcount failure wins over company a's payroll failure in either
+// company order, whatever the batch size or trace setting.
+{
+  name: "a row failing in two member blocks reports the earliest one",
+  policy: {
+    models: {
+      customer: {companies: "company[]"},
+      company: {name: "string", departments: "department[]"},
+      department: {employees: "employee[]"},
+      employee: {salary: "number"},
+    },
+    blocks: [
+      {expression: "company.payroll", value: "sum(flatMap(company.departments, map(#.employees, #.salary)))"},
+      {expression: "company.headcount", value: "sum(map(company.departments, len(#.employees)))"},
+      {expression: "customer.payroll", value: "sum(map(customer.companies, #.payroll))"},
+      {expression: "customer.largest", value: "max(map(customer.companies, #.headcount))"},
+    ],
+  },
+  cases: [
+    [{customer: {companies: [{name: "a", departments: [{employees: [{salary: 1}, null]}, {employees: [{salary: 3}]}]}, {name: "b", departments: null}]}}, "!error: block_id: \"b1\""],
+    [{customer: {companies: [{name: "a", departments: [{employees: [{salary: 1}, null]}, {employees: [{salary: 3}]}]}]}}, "!error: block_id: \"b0\""],
+    [{customer: {companies: [{name: "b", departments: null}]}}, "!error: block_id: \"b1\""],
+    [{customer: {companies: [{name: "b", departments: null}, {name: "a", departments: [{employees: [{salary: 1}, null]}]}]}}, "!error: block_id: \"b1\""],
+  ],
+}
+
 // The same tree with the root block declared before the member blocks: document order does not
 // matter, dependencies do.
 {

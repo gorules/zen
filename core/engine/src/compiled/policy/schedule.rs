@@ -24,6 +24,7 @@ pub(crate) enum End {
 
 pub(crate) struct Segment {
     pub(crate) path: Arc<[Demand]>,
+    pub(crate) start: usize,
     pub(crate) events: Vec<Event>,
     pub(crate) end: End,
 }
@@ -32,6 +33,7 @@ impl Segment {
     pub(crate) fn finished() -> Self {
         Self {
             path: Arc::from([]),
+            start: 0,
             events: Vec::new(),
             end: End::Finish,
         }
@@ -269,7 +271,8 @@ impl Replay<'_> {
             .iter()
             .try_for_each(|root| sim.demand(root))
             .is_ok();
-        let events = sim.events.split_off(sim.start.min(sim.events.len()));
+        let start = sim.start.min(sim.events.len());
+        let events = sim.events.split_off(start);
         let end = match (finished, sim.stopped) {
             (false, Some(block)) => End::Branch {
                 block,
@@ -279,6 +282,7 @@ impl Replay<'_> {
         };
         Segment {
             path: script.into(),
+            start,
             events,
             end,
         }

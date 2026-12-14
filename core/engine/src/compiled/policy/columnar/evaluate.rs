@@ -434,6 +434,7 @@ impl PolicyPlan {
             let runner = &mut runner;
             let mut pass = Pass {
                 plan: self,
+                step: super::Step::Chained(0, Arc::new(Vec::new())),
                 artifact,
                 sheet,
                 runner,

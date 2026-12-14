@@ -181,6 +181,7 @@ struct Rows {
 pub(crate) struct Failures {
     rows: usize,
     slots: Vec<Option<EvaluationError>>,
+    ranks: Vec<u32>,
 }
 
 impl Failures {
@@ -188,6 +189,7 @@ impl Failures {
         Self {
             rows,
             slots: Vec::new(),
+            ranks: Vec::new(),
         }
     }
 
@@ -196,10 +198,20 @@ impl Failures {
     }
 
     pub(crate) fn set(&mut self, row: usize, error: EvaluationError) {
+        self.raise(row, 0, error);
+    }
+
+    pub(crate) fn precedes(&self, row: usize, rank: u32) -> bool {
+        self.is_none(row) || rank < self.ranks[row]
+    }
+
+    pub(crate) fn raise(&mut self, row: usize, rank: u32, error: EvaluationError) {
         if self.slots.is_empty() {
             self.slots.resize_with(self.rows, || None);
+            self.ranks.resize(self.rows, u32::MAX);
         }
         self.slots[row] = Some(error);
+        self.ranks[row] = rank;
     }
 
     pub(crate) fn is_empty(&self) -> bool {

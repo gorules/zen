@@ -295,6 +295,7 @@ impl Fused {
 
 impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn events(&mut self, segment: Arc<Segment>, rows: &mut super::Live) -> Arc<Segment> {
+        let start = segment.start;
         let mut last = segment;
         let mut chained: Option<Vec<Event>> = None;
         while let End::Branch { block, .. } = &last.end {
@@ -307,9 +308,14 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .extend_from_slice(&next.events);
             last = next;
         }
+        let chained = chained.map(Arc::new);
+        self.step = match &chained {
+            Some(events) => super::Step::Chained(start, events.clone()),
+            None => super::Step::Segment(last.clone()),
+        };
         let head = (chained.is_none()).then(|| last.clone());
         let events: &[Event] = match (&chained, &head) {
-            (Some(events), _) => events,
+            (Some(events), _) => events.as_slice(),
             (None, Some(segment)) => &segment.events,
             (None, None) => &[],
         };
@@ -318,8 +324,13 @@ impl<'s, 'a> Pass<'s, 'a> {
         self.walked(events, rows);
         let mut items: smallvec::SmallVec<[Item; 2]> = smallvec::SmallVec::new();
         self.schedule(events, rows, &mut items);
-        for item in &items {
+        let mut floors: Option<smallvec::SmallVec<[u32; 8]>> = None;
+        for (at, item) in items.iter().enumerate() {
             self.prune(rows, &mut seen);
+            if !self.state.failures.is_empty() {
+                let floors = floors.get_or_insert_with(|| self.floors(&items));
+                self.settle(rows, floors[at]);
+            }
             if rows.is_empty() {
                 break;
             }
@@ -334,7 +345,32 @@ impl<'s, 'a> Pass<'s, 'a> {
             }
         }
         self.prune(rows, &mut seen);
+        if !self.state.failures.is_empty() {
+            let end = u32::try_from(start.saturating_add(events.len())).unwrap_or(u32::MAX);
+            self.settle(rows, end);
+        }
         last
+    }
+
+    fn floors(&self, items: &[Item]) -> smallvec::SmallVec<[u32; 8]> {
+        let mut floors: smallvec::SmallVec<[u32; 8]> = items
+            .iter()
+            .map(|item| {
+                item.units
+                    .iter()
+                    .map(|span| self.rank(span.block))
+                    .min()
+                    .unwrap_or(u32::MAX)
+            })
+            .collect();
+        for at in (0..floors.len().saturating_sub(1)).rev() {
+            floors[at] = floors[at].min(floors[at + 1]);
+        }
+        floors
+    }
+
+    fn settle(&self, rows: &mut super::Live, floor: u32) {
+        rows.retain(|row| self.state.failures.precedes(*row, floor));
     }
 
     fn prune(&self, rows: &mut super::Live, seen: &mut Option<usize>) {

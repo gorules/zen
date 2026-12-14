@@ -68,8 +68,14 @@ struct Extent<'p> {
     items: Option<(&'p [u64], usize)>,
 }
 
+enum Step {
+    Segment(Arc<Segment>),
+    Chained(usize, Arc<Vec<Event>>),
+}
+
 struct Pass<'s, 'a> {
     plan: &'s PolicyPlan,
+    step: Step,
     artifact: &'s EvalArtifact,
     sheet: Sheet<'a>,
     runner: &'s mut LaneRunner,
@@ -141,9 +147,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         let block = match event {
             Event::Select(block) | Event::Commit(block) => block,
         };
+        let rank = self.rank(block);
         if let Some(Refused::Unparsed(expression)) = self.plan.flat(block).refused() {
             for &row in positions {
-                if self.state.failures.is_none(row) && !self.fallback.fallen(row) {
+                if self.state.failures.precedes(row, rank) && !self.fallback.fallen(row) {
                     let Err(source) = zen_expression::compile_expression(expression) else {
                         break;
                     };
@@ -153,7 +160,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                         expression: expression.clone(),
                         source,
                     };
-                    self.state.failures.set(row, error.into());
+                    self.state.failures.raise(row, rank, error.into());
                 }
             }
             return;
@@ -168,9 +175,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         ));
         Pass::dropped("unsupported block", positions.len());
         for &row in positions {
-            if self.state.failures.is_none(row) && !self.fallback.fallen(row) {
-                self.state.failures.set(
+            if self.state.failures.precedes(row, rank) && !self.fallback.fallen(row) {
+                self.state.failures.raise(
                     row,
+                    rank,
                     crate::workspace::EvaluationError::Unsupported(reason.clone()),
                 );
             }
@@ -222,18 +230,32 @@ impl<'s, 'a> Pass<'s, 'a> {
     fn faulted(&mut self, row: usize, why: &'static str) {
         if self.state.failures.is_none(row) {
             Pass::dropped(why, 1);
+            self.fall(row, why);
         }
-        self.fall(row, why);
+    }
+
+    fn rank(&self, block: usize) -> u32 {
+        let (start, events) = match &self.step {
+            Step::Segment(segment) => (segment.start, segment.events.as_slice()),
+            Step::Chained(start, events) => (*start, events.as_slice()),
+        };
+        events
+            .iter()
+            .position(
+                |event| matches!(event, Event::Select(at) | Event::Commit(at) if *at == block),
+            )
+            .map_or(u32::MAX, |at| (start + at) as u32)
     }
 
     fn blame(&mut self, block: usize, row: usize, expression: Arc<str>, fault: Fault) {
+        let rank = self.rank(block);
         if matches!(fault, Fault::Vm(VMError::NumberConversionError))
-            || !self.state.failures.is_none(row)
+            || !self.state.failures.precedes(row, rank)
         {
             return;
         }
         let error = self.failure(block, expression, fault);
-        self.state.failures.set(row, error.into());
+        self.state.failures.raise(row, rank, error.into());
     }
 
     fn failure(&self, block: usize, expression: Arc<str>, fault: Fault) -> ExecutionError {

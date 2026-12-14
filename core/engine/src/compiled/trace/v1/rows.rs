@@ -1,7 +1,7 @@
 use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::core::escape_seg;
 use super::native::{
-    build_results, deep_merge, empty_fact, function_log, place_at, prefixed, present, result_rows,
+    build_results, deep_merge, empty_fact, function_log, place_at, present, result_rows,
     row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_variable, Kind, ResultRows,
 };
 use super::value::write_str;
@@ -235,22 +235,16 @@ impl<'t> RowWriter<'t> {
             (Some(a), _) if same_prim(a, b) => return (None, 0, true),
             (Some(Variable::Object(x)), Variable::Object(y)) => {
                 let (x, y) = (x.borrow(), y.borrow());
-                let aligned = prefixed(&x, &y);
-                if aligned.is_none() {
-                    for (k, _) in x.iter() {
-                        if !y.contains_key_str(k) {
-                            escape_seg(k, path);
-                            cost += path.len() + 3;
-                            self.deletes.push(path.clone());
-                            path.truncate(mark);
-                        }
+                for (k, _) in x.iter() {
+                    if !y.contains_key_str(k) {
+                        escape_seg(k, path);
+                        cost += path.len() + 3;
+                        self.deletes.push(path.clone());
+                        path.truncate(mark);
                     }
                 }
-                for (at, (k, v)) in y.iter().enumerate() {
-                    let was = match aligned {
-                        Some(earlier) => earlier.get(at),
-                        None => x.get_str(k),
-                    };
+                for (k, v) in y.iter() {
+                    let was = x.get_str(k);
                     if was.is_some_and(|a| same_prim(a, v)) {
                         lens.push(None);
                         kept = true;

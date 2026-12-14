@@ -244,14 +244,6 @@ struct Reuse {
     off: bool,
 }
 
-#[derive(Default)]
-struct Bodies {
-    texts: super::value::FastMap<Vec<u64>, Box<str>>,
-    hits: u32,
-    misses: u32,
-    off: bool,
-}
-
 enum Body {
     Unknown,
     Rowwise,
@@ -298,38 +290,7 @@ struct Cache<'a> {
     narrow: std::cell::Cell<(u32, u32)>,
     keyer: OnceCell<Option<Keyer>>,
     edits: OnceCell<Option<crate::compiled::graph::data::Edits<'a>>>,
-    bodies: std::cell::RefCell<Bodies>,
     fielded: bool,
-    built: std::cell::RefCell<Option<Built>>,
-}
-
-struct Built {
-    logged: bool,
-    failed: Option<Option<Box<str>>>,
-    head: Rc<str>,
-}
-
-impl Cache<'_> {
-    fn head(
-        &self,
-        logged: bool,
-        failed: Option<Option<&str>>,
-        build: impl FnOnce() -> String,
-    ) -> Rc<str> {
-        let mut built = self.built.borrow_mut();
-        if let Some(known) = built.as_ref().filter(|known| {
-            known.logged == logged && known.failed.as_ref().map(|e| e.as_deref()) == failed
-        }) {
-            return known.head.clone();
-        }
-        let head: Rc<str> = build().into();
-        *built = Some(Built {
-            logged,
-            failed: failed.map(|error| error.map(Box::from)),
-            head: head.clone(),
-        });
-        head
-    }
 }
 
 struct Plan<'a> {
@@ -999,13 +960,7 @@ impl<'a> Traces<'a> {
                         seen.insert(keyer.key(fact, position), ());
                     }
                 }
-                match seen.len() * 4 > count * 3 {
-                    true => {
-                        plan.caches[at].bodies.borrow_mut().off = true;
-                        None
-                    }
-                    false => Some(keyer),
-                }
+                (seen.len() * 4 <= count * 3).then_some(keyer)
             })
             .as_ref()
     }
@@ -1757,10 +1712,8 @@ impl<'a> Traces<'a> {
         let begun = out.len();
         let mut key = plan.keys.borrow_mut();
         let mut reuse = plan.reuse.borrow_mut();
-        let mut codable = failure.is_none()
-            && rows > 1
-            && !reuse.off
-            && self.row_key(plan, row, &walk, &mut key, &mut reuse.key);
+        let mut codable =
+            failure.is_none() && rows > 1 && !reuse.off && self.row_key(plan, row, &mut reuse.key);
         if codable {
             if let Some(text) = reuse.texts.get(&reuse.key) {
                 out.push_str(text);
@@ -1806,18 +1759,8 @@ impl<'a> Traces<'a> {
                         .filter(|(id, _)| node.is_some_and(|n| *id == &*n.id))
                         .map(|(_, message)| message);
                     let fact = row_fact.unwrap_or(&Fact::None);
-                    built = plan.caches[at].head(
-                        super::native::function_log(fact),
-                        failed.then_some(error),
-                        || {
-                            writer.head_of(
-                                event.slot,
-                                fact,
-                                Some(event.ns),
-                                failed.then_some(error),
-                            )
-                        },
-                    );
+                    built =
+                        writer.head_of(event.slot, fact, Some(event.ns), failed.then_some(error));
                     &built
                 }
             };
@@ -1982,26 +1925,6 @@ impl<'a> Traces<'a> {
                     }
                 }
             }
-            let mut bodies = plan.caches[at].bodies.borrow_mut();
-            let mut keyed = !generic
-                && columnar.is_none()
-                && !bodies.off
-                && parent.is_some()
-                && self.keyed(plan, at, position, &walk, &mut key);
-            if keyed {
-                if let Some(text) = bodies.texts.get(key.words.as_slice()) {
-                    out.push_str(text);
-                    bodies.hits += 1;
-                    drop(bodies);
-                    writer.end(event.slot, out);
-                    continue;
-                }
-                bodies.misses += 1;
-                if bodies.misses > 512 && bodies.hits < bodies.misses || bodies.texts.len() > 4096 {
-                    bodies.off = true;
-                    bodies.texts = Default::default();
-                }
-            }
             let encoded = match generic {
                 true => Err("generic"),
                 false => self.structural(
@@ -2022,7 +1945,7 @@ impl<'a> Traces<'a> {
             codable &= !generic
                 && !varied
                 && encoded.is_ok()
-                && (pending.is_some() || keyed || self.constant(event));
+                && (pending.is_some() || self.constant(event));
             if encoded.is_err() {
                 out.truncate(start);
                 writer.retry();
@@ -2045,11 +1968,9 @@ impl<'a> Traces<'a> {
                     },
                     out,
                 );
-                keyed = false;
                 pending = None;
             }
             if varied {
-                keyed = false;
                 if let Some((keyer, code)) = pending.take() {
                     match &mut *keyer.bodies.borrow_mut() {
                         Bodied::Dense(bodies) => bodies[code as usize] = Body::Rowwise,
@@ -2058,9 +1979,6 @@ impl<'a> Traces<'a> {
                         }
                     }
                 }
-            }
-            if keyed && !bodies.off {
-                bodies.texts.insert(key.words.clone(), out[start..].into());
             }
             if let Some((keyer, code)) = pending {
                 let text = match keyer.holes.is_empty() {
@@ -2077,7 +1995,6 @@ impl<'a> Traces<'a> {
                     }
                 }
             }
-            drop(bodies);
             writer.end(event.slot, out);
         }
         writer.finish(out);
@@ -2099,14 +2016,7 @@ impl<'a> Traces<'a> {
         }
     }
 
-    fn row_key(
-        &self,
-        plan: &Plan<'a>,
-        row: usize,
-        walk: &Walk,
-        keys: &mut Keys,
-        out: &mut Vec<u64>,
-    ) -> bool {
+    fn row_key(&self, plan: &Plan<'a>, row: usize, out: &mut Vec<u64>) -> bool {
         out.clear();
         let rows = self.rows();
         let mut ran: SmallVec<[(u32, u32); 16]> = SmallVec::from_elem((ABSENT, 0), self.slots);
@@ -2164,13 +2074,6 @@ impl<'a> Traces<'a> {
                         return false;
                     }
                     out.extend_from_slice(&[1, code]);
-                }
-                None if parent.is_some()
-                    && !plan.caches[at].bodies.borrow().off
-                    && self.keyed(plan, at, position, walk, keys) =>
-                {
-                    out.extend_from_slice(&[2, keys.words.len() as u64]);
-                    out.extend_from_slice(&keys.words);
                 }
                 None => {
                     if !self.constant(event) || !Self::fact_key(&event.facts, position, out) {

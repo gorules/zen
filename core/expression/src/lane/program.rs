@@ -211,6 +211,20 @@ pub enum Op {
         path: Box<[FetchFastTarget]>,
         site: u32,
     },
+    // The binding names only the list prefix. Never alias its column as
+    // the result of the entire expression, even when this is the only op.
+    Indexed {
+        dst: Reg,
+        site: u32,
+        path: Box<[FetchFastTarget]>,
+        at: usize,
+    },
+    SplitAt {
+        dst: Reg,
+        src: Reg,
+        separator: Arc<str>,
+        index: usize,
+    },
     Fetch {
         dst: Reg,
         a: Reg,
@@ -593,6 +607,8 @@ impl Op {
             | Op::Env { dst, .. }
             | Op::RootEnv { dst }
             | Op::Path { dst, .. }
+            | Op::Indexed { dst, .. }
+            | Op::SplitAt { dst, .. }
             | Op::Fetch { dst, .. }
             | Op::Negate { dst, .. }
             | Op::Not { dst, .. }
@@ -645,6 +661,7 @@ impl Op {
             | Op::Env { .. }
             | Op::RootEnv { .. }
             | Op::Path { .. }
+            | Op::Indexed { .. }
             | Op::LoadEq { .. }
             | Op::Fail { .. }
             | Op::Stage { .. }
@@ -675,7 +692,7 @@ impl Op {
             Op::Extreme { items, .. } => items.iter().any(operand),
             Op::Call { args, .. } | Op::Method { args, .. } => args.iter().any(input),
             Op::Branch { cond, .. } | Op::SelectConst { cond, .. } => *cond == reg,
-            Op::Move { src, .. } | Op::Field { src, .. } => *src == reg,
+            Op::Move { src, .. } | Op::Field { src, .. } | Op::SplitAt { src, .. } => *src == reg,
             Op::AssignStep { object, key, value } => *object == reg || *key == reg || *value == reg,
             Op::Closure(c) => c.list == reg || c.imports.iter().any(|(from, _)| *from == reg),
             Op::Switch(switch) => switch.subject == Subject::Reg(reg),
@@ -846,7 +863,11 @@ impl Program {
         self.steps.iter().any(|step| {
             matches!(
                 step.op,
-                Op::Call { .. } | Op::Method { .. } | Op::Closure(_) | Op::LoadCall(_)
+                Op::Call { .. }
+                    | Op::Method { .. }
+                    | Op::Closure(_)
+                    | Op::LoadCall(_)
+                    | Op::SplitAt { .. }
             )
         })
     }
@@ -858,6 +879,7 @@ impl Program {
                     step.op,
                     Op::Env { .. }
                         | Op::Path { .. }
+                        | Op::Indexed { .. }
                         | Op::RootEnv { .. }
                         | Op::LoadEq { .. }
                         | Op::LoadIn { .. }
@@ -902,6 +924,7 @@ impl Program {
         self.steps.iter().any(|step| match &step.op {
             Op::Env { site, .. }
             | Op::Path { site, .. }
+            | Op::Indexed { site, .. }
             | Op::LoadEq { site, .. }
             | Op::LoadIn { site, .. } => unkeyed(*site),
             Op::LoadCall(c) => unkeyed(c.site),
@@ -929,6 +952,7 @@ impl Program {
         match op {
             Op::Env { site, .. }
             | Op::Path { site, .. }
+            | Op::Indexed { site, .. }
             | Op::LoadEq { site, .. }
             | Op::LoadIn { site, .. } => {
                 matches!(bound.get(*site as usize), None | Some(Binding::Row))
@@ -978,7 +1002,9 @@ impl Program {
         for step in &self.steps {
             let ok = match &step.op {
                 Op::Env { key, site, .. } if rowed(*site) => add(Load::Env(key.clone()), roots),
-                Op::Path { path, site, .. } if rowed(*site) => add(Load::Path(path.clone()), roots),
+                Op::Path { path, site, .. } | Op::Indexed { path, site, .. } if rowed(*site) => {
+                    add(Load::Path(path.clone()), roots)
+                }
                 Op::LoadEq { load, site, .. } | Op::LoadIn { load, site, .. } if rowed(*site) => {
                     add(load.clone(), roots)
                 }
@@ -1008,6 +1034,7 @@ impl Program {
         match op {
             Op::Env { site, .. }
             | Op::Path { site, .. }
+            | Op::Indexed { site, .. }
             | Op::LoadEq { site, .. }
             | Op::LoadIn { site, .. } => Some(*site),
             Op::LoadCall(call) => Some(call.site),

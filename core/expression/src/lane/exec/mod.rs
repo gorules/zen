@@ -437,6 +437,18 @@ impl Executor {
             }
             Op::Env { dst, key, site } => Self::env(dst, key, site, active, f, ctx),
             Op::Path { dst, path, site } => Self::path(dst, path, site, active, f, ctx),
+            Op::Indexed {
+                dst,
+                path,
+                at,
+                site,
+            } => match ctx.column(*site) {
+                Some(Some(column)) => {
+                    Self::indexed(*dst, column, &path[*at..], active, f, ctx.base)
+                }
+                Some(None) => f.fill_null(*dst, active),
+                None => Self::path(dst, path, site, active, f, ctx),
+            },
             Op::Field {
                 dst,
                 src,
@@ -919,6 +931,14 @@ impl Executor {
                     let v = ctx.envs.get(f.rows[lane]).materialize();
                     f.set(*dst, lane, v);
                 }
+            }
+            Op::SplitAt {
+                dst,
+                src,
+                separator,
+                index,
+            } => {
+                Self::split_at(*dst, *src, separator, *index, active, f);
             }
             Op::Fetch { dst, a, b } => {
                 for lane in Lanes::of(active) {

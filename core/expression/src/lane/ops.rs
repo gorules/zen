@@ -51,15 +51,11 @@ impl Ops {
         }
     }
 
-    pub(crate) fn step(
-        v: Variable,
-        target: &FetchFastTarget,
-        root: &Scope,
-        env: &Scope,
-    ) -> Variable {
+    pub(crate) fn member(v: Variable, target: &FetchFastTarget) -> Variable {
         match target {
-            FetchFastTarget::Root => root.materialize(),
-            FetchFastTarget::Begin => env.materialize(),
+            FetchFastTarget::Root | FetchFastTarget::Begin => {
+                unreachable!("path prefix in member access")
+            }
             FetchFastTarget::String(key) => match v {
                 Object(obj) => obj.borrow().get_str(key).cloned().unwrap_or(Null),
                 _ => Null,
@@ -91,7 +87,11 @@ impl Ops {
             _ => Null,
         };
 
-        steps.fold(first, |v, p| Self::step(v, p, root, env))
+        steps.fold(first, |v, p| match p {
+            FetchFastTarget::Root => root.materialize(),
+            FetchFastTarget::Begin => env.materialize(),
+            _ => Self::member(v, p),
+        })
     }
 
     pub(crate) fn negate(a: Variable) -> VMResult<Variable> {

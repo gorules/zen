@@ -1,7 +1,8 @@
 use super::frame::Frame;
+use super::CallFault;
 use super::Executor;
-use crate::functions::FunctionKind;
-use crate::lane::builtins::{Text, TextKernel};
+use crate::functions::{FunctionKind, InternalFunction};
+use crate::lane::builtins::{Arg, Text, TextKernel};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
 use crate::lane::program::{Input, Kind, Reg};
@@ -9,6 +10,66 @@ use crate::variable::Variable;
 use zen_types::symbol::Symbol;
 
 impl Executor {
+    pub(super) fn split_at<M: LaneSet>(
+        dst: Reg,
+        src: Reg,
+        separator: &str,
+        index: usize,
+        active: M,
+        f: &mut Frame<M>,
+    ) {
+        fn piece<'a>(text: &'a str, separator: &str, index: usize) -> Option<&'a str> {
+            match separator.as_bytes() {
+                [b] if b.is_ascii() => text.split(*b as char).nth(index),
+                _ => text.split(separator).nth(index),
+            }
+        }
+
+        let typed = if f.kind(src) == Kind::Str {
+            active & f.typed(src)
+        } else {
+            f.none()
+        };
+        // A split piece is a slice of the input, which is already in the frame arena.
+        for lane in Lanes::of(typed) {
+            let text = f.text_at(src, lane);
+            if let Some(part) = piece(text, separator, index) {
+                let offset = part.as_ptr() as usize - text.as_ptr() as usize;
+                let start = f.spans[f.at(src, lane)].0 + offset as u32;
+                let at = f.at(dst, lane);
+                f.spans[at] = (start, start + part.len() as u32);
+                f.boxed[dst as usize].unset(lane);
+            } else {
+                f.set(dst, lane, Variable::Null);
+            }
+        }
+        let rest = active & !typed;
+        if rest.is_empty() {
+            return;
+        }
+        f.box_lists(&[Input::Reg(src)], rest);
+        for lane in Lanes::of(rest) {
+            let arg = f.arg_view(src, lane);
+            // The split builtin accepts strings and textual dates only.
+            let text = match arg {
+                Arg::Str(_) => arg.text(),
+                _ => arg.date().and_then(|_| arg.text()),
+            };
+            let Some(text) = text else {
+                let fault = CallFault::fail(
+                    &FunctionKind::Internal(InternalFunction::Split),
+                    &Text::SPLIT,
+                    &[arg, Arg::Str(separator)],
+                );
+                f.fault(lane, fault);
+                continue;
+            };
+            let result = piece(&text, separator, index)
+                .map_or(Variable::Null, |part| Variable::String(part.into()));
+            f.set(dst, lane, result);
+        }
+    }
+
     pub(super) fn text_call<M: LaneSet>(
         dst: Reg,
         kind: &FunctionKind,

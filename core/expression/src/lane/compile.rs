@@ -227,7 +227,6 @@ pub struct LaneCompiler<'a> {
     pure: NodeFacts,
     assigning: NodeFacts,
     unresolved: bool,
-    indexing: bool,
     draws: ahash::HashMap<usize, Site>,
 }
 
@@ -249,7 +248,6 @@ impl<'a> LaneCompiler<'a> {
             pure: Default::default(),
             assigning: Default::default(),
             unresolved: false,
-            indexing: false,
             draws: Default::default(),
         }
     }
@@ -431,7 +429,6 @@ impl<'a> LaneCompiler<'a> {
         compiler.shared = (!stages.private_locals).then(Vec::new);
         compiler.dollar = (stages.exports == Exports::Dollar).then(Vec::new);
         compiler.named = (stages.exports == Exports::Named).then(Vec::new);
-        compiler.indexing = dynamic || compiler.dollar.is_some();
         let mut outputs = Vec::with_capacity(roots.len());
         for (index, (key, root)) in roots.iter().enumerate() {
             compiler.emit(Op::Stage {
@@ -743,19 +740,39 @@ impl<'a> LaneCompiler<'a> {
         site
     }
 
-    fn indexed(path: &[FetchFastTarget]) -> Option<usize> {
-        let at = path
-            .iter()
-            .position(|p| matches!(p, FetchFastTarget::Number(_)))?;
-        let keyed = Self::path_key(&path[..at]).is_some();
-        let rest = path[at..]
-            .iter()
-            .all(|p| matches!(p, FetchFastTarget::Number(_) | FetchFastTarget::String(_)));
-        (keyed && rest).then_some(at)
+    fn indexed(
+        &mut self,
+        path: Box<[FetchFastTarget]>,
+        at: usize,
+        key: String,
+        known: Option<Kind>,
+    ) -> Reg {
+        // Reuse the item hints collected for map/filter projections. A hint
+        // describes the result, whereas the site binds the list itself.
+        let hint = match &path[at + 1..] {
+            [] => self.hint_key(format!("{key}[]")),
+            [FetchFastTarget::String(field)] if DotPath::plain(field) => {
+                self.hint_key(format!("{key}[].{field}"))
+            }
+            _ => Kind::Dyn,
+        };
+        let dst = self.alloc_kind(known.unwrap_or(hint));
+        let site = self.site(Some(key));
+        self.emit(Op::Indexed {
+            dst,
+            site,
+            path,
+            at,
+        });
+        dst
     }
 
     fn loaded(&mut self, path: Box<[FetchFastTarget]>, known: Option<Kind>) -> Reg {
-        let key = Self::path_key(&path);
+        let key = match Self::path_prefix(&path) {
+            Some((prefix, at)) if at < path.len() => return self.indexed(path, at, prefix, known),
+            Some((key, _)) => Some(key),
+            None => None,
+        };
         let share = self
             .shared
             .as_ref()
@@ -773,10 +790,17 @@ impl<'a> LaneCompiler<'a> {
     }
 
     fn path_key(path: &[FetchFastTarget]) -> Option<String> {
+        let (key, end) = Self::path_prefix(path)?;
+        (end == path.len()).then_some(key)
+    }
+
+    // A numeric subscript ends the bindable part of a dot path.
+    fn path_prefix(path: &[FetchFastTarget]) -> Option<(String, usize)> {
         let mut key = String::new();
-        for p in path {
+        for (i, p) in path.iter().enumerate() {
             match p {
                 FetchFastTarget::Begin => {}
+                FetchFastTarget::Number(_) => return (!key.is_empty()).then_some((key, i)),
                 FetchFastTarget::String(s) if !DotPath::plain(s) => return None,
                 FetchFastTarget::String(s) => {
                     if !key.is_empty() {
@@ -787,7 +811,7 @@ impl<'a> LaneCompiler<'a> {
                 _ => return None,
             }
         }
-        (!key.is_empty()).then_some(key)
+        (!key.is_empty()).then_some((key, path.len()))
     }
 
     fn alloc_kind(&mut self, kind: Kind) -> Reg {
@@ -958,7 +982,12 @@ impl<'a> LaneCompiler<'a> {
             }
             Node::Member { .. } => self
                 .member_fast(node)
-                .filter(|p| !matches!(p.first(), Some(FetchFastTarget::Root)))
+                // Fused loads consume the whole binding. Indexed reads must
+                // project the selected item before a comparison or call.
+                .filter(|p| {
+                    !matches!(p.first(), Some(FetchFastTarget::Root))
+                        && !p.iter().any(|t| matches!(t, FetchFastTarget::Number(_)))
+                })
                 .map(|p| {
                     let key = Self::path_key(&p);
                     (Load::Path(p.into()), key)
@@ -1989,6 +2018,27 @@ impl<'a> LaneCompiler<'a> {
         if let Some(folded) = self.fold(node) {
             return Ok(folded);
         }
+        // A fixed index consumes only one piece. Keep dynamic indices and
+        // delimiters on the ordinary split + fetch path.
+        if let Node::Member {
+            node:
+                Node::FunctionCall {
+                    kind: FunctionKind::Internal(InternalFunction::Split),
+                    arguments: [input, Node::String(separator)],
+                },
+            property: Node::Number(index),
+        } = node
+        {
+            if let Some(index) = index.to_usize() {
+                let src = self.node(input)?;
+                return Ok(self.unary(src, Kind::Str, |dst, src| Op::SplitAt {
+                    dst,
+                    src,
+                    separator: Arc::from(*separator),
+                    index,
+                }));
+            }
+        }
         Ok(match node {
             Node::Null => self.constant(Const::Null),
             Node::Bool(v) => self.constant(Const::Bool(*v)),
@@ -2097,29 +2147,6 @@ impl<'a> LaneCompiler<'a> {
             }
             Node::Parenthesized(v) => self.node(v)?,
             Node::Member { node: n, property } => match self.member_fast(node) {
-                Some(path)
-                    if self.indexing
-                        && Self::path_key(&path).is_none()
-                        && Self::indexed(&path).is_some() =>
-                {
-                    let at = Self::indexed(&path).unwrap_or(path.len());
-                    let (head, tail) = path.split_at(at);
-                    let mut reg = self.loaded(head.into(), None);
-                    for target in tail {
-                        let key = match target {
-                            FetchFastTarget::Number(index) => Const::Number(Decimal::from(*index)),
-                            FetchFastTarget::String(key) => Const::String(key.clone()),
-                            _ => Const::Null,
-                        };
-                        let b = self.constant(key);
-                        self.release(reg);
-                        self.release(b);
-                        let dst = self.alloc();
-                        self.emit(Op::Fetch { dst, a: reg, b });
-                        reg = dst;
-                    }
-                    reg
-                }
                 Some(path) => self.loaded(path.into(), self.node_kind(node)),
                 None => match property {
                     Node::String(key) => {

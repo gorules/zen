@@ -4756,3 +4756,106 @@ fn constant_columns_reuse_buffers_across_block_boundaries() {
         }
     }
 }
+
+#[test]
+fn indexed_columns_preserve_offsets_validity_and_row_fallbacks() {
+    let prices = [10, 20, 30, 40, 50, 60];
+    let fields = [(
+        "price",
+        Column::with_validity(Values::I64(&prices), &[0b101111], 0),
+    )];
+    let items = Column::with_validity(
+        Values::Struct {
+            fields: &fields,
+            len: 6,
+        },
+        &[0b111101],
+        0,
+    );
+    let list = Column::with_validity(
+        Values::List {
+            offsets: &[0, 2, 2, 3, 4, 5, 6],
+            child: (&items).into(),
+        },
+        &[0b1101110],
+        1,
+    );
+    let columns = Columns::new(6).column("items", list);
+    let program = LaneProgram::standard("items[0].price").unwrap();
+    assert_eq!(program.path(), None);
+    assert_eq!(program.program().reads().collect::<Vec<_>>(), ["items"]);
+    assert!(!program.program().needs_rows(&[columns.bind("items")]));
+    Rows::check(
+        &columns,
+        &[
+            "items[0].price ?? 0",
+            "items[1].price",
+            "items[99]",
+            "items[0]",
+            "items[0].missing",
+            "items[0].price == null",
+            "string(items[0].price)",
+            "len(items) > 0 ? items[0].price : 5",
+            "map([0, 1], items[0].price ?? #)",
+        ],
+    );
+    let keys: Vec<i32> = (0..1031).map(|i| i % 8 - 1).collect();
+    let dict = Column::new(Values::Dict {
+        keys: &keys,
+        values: (&list).into(),
+    });
+    Rows::check(
+        &Columns::new(keys.len()).column("a.items", dict),
+        &["a.items[0].price ?? 0"],
+    );
+
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let rows = [
+        json!({"x":[[1, 2]]}),
+        json!({"x":"é!"}),
+        json!({"x":null}),
+        json!({"x": []}),
+    ];
+    for expr in ["x[0][1]", "x[0]", "x[2]", "x = [42]; x[0]"] {
+        diff.check(expr, &rows);
+        diff.columns(expr, &rows);
+    }
+    diff.assert();
+}
+
+#[test]
+fn split_piece_matches_full_split_for_typed_and_mixed_inputs() {
+    let texts: Vec<_> = ["", "a@@b", "@", "你好@😀", "a::b::", "xé", "no match"]
+        .into_iter()
+        .cycle()
+        .take(1031)
+        .collect();
+    let columns = Columns::new(texts.len()).column("s", Column::new(Values::Strs(&texts)));
+    Rows::check(
+        &columns,
+        &[
+            "split(s, '@')[1]",
+            "split(s, '::')[2]",
+            "split(s, '')[1]",
+            "split(s, 'é')[0]",
+            "split(s, '@')[8] ?? 'missing'",
+            "upper(split(s, '@')[0])",
+        ],
+    );
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let rows = [
+        json!({"s":"ab@cd"}),
+        json!({"s":null}),
+        json!({"s":12}),
+        json!({"s":[]}),
+    ];
+    for expr in [
+        "split(s, '@')[1]",
+        "s == null ? 'x' : split(s, '@')[0]",
+        "split(s, '')[0]",
+    ] {
+        diff.check(expr, &rows);
+        diff.columns(expr, &rows);
+    }
+    diff.assert();
+}

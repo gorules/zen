@@ -45,10 +45,9 @@ enum Expr {
 #[derive(Default)]
 struct Capture<'a> {
     nodes: Vec<Expr>,
-    // Most trees are small. Keep pointer identity without allocating a
-    // hash table until a tree outgrows the inline list.
-    first: smallvec::SmallVec<[*const Node<'a>; 16]>,
-    index: Option<ahash::HashMap<*const Node<'a>, Id>>,
+    // The parser produces a tree. Structured terms can substitute one
+    // node at multiple sites and must keep its identity through lowering.
+    shared: Option<ahash::HashMap<*const Node<'a>, Id>>,
 }
 
 impl<'a> Capture<'a> {
@@ -66,12 +65,8 @@ impl<'a> Capture<'a> {
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn save(&mut self, node: &'a Node<'a>) -> Id {
         let ptr = std::ptr::from_ref(node);
-        let known = match &self.index {
-            Some(index) => index.get(&ptr).copied(),
-            None => self.first.iter().position(|&p| p == ptr),
-        };
-        if let Some(id) = known {
-            return id;
+        if let Some(id) = self.shared.as_ref().and_then(|seen| seen.get(&ptr)) {
+            return *id;
         }
         let expr = match node {
             Node::Null => Expr::Null,
@@ -133,13 +128,8 @@ impl<'a> Capture<'a> {
         };
         let id = self.nodes.len();
         self.nodes.push(expr);
-        if let Some(index) = &mut self.index {
-            index.insert(ptr, id);
-        } else {
-            self.first.push(ptr);
-            if self.first.len() == self.first.inline_size() {
-                self.index = Some(self.first.iter().copied().zip(0..).collect());
-            }
+        if let Some(seen) = &mut self.shared {
+            seen.insert(ptr, id);
         }
         id
     }
@@ -240,7 +230,10 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn single(term: Term, root: &Node, label: u64) -> Self {
-        let mut capture = Capture::default();
+        let mut capture = Capture {
+            shared: (!matches!(&term, Term::Text(_) | Term::Unary(_))).then(Default::default),
+            ..Default::default()
+        };
         capture.save(root);
         Self {
             input: Input::Single {
@@ -263,7 +256,10 @@ impl Plan {
     }
 
     pub fn entries(stages: Stages, roots: &[(&str, &Node)], labels: &[u64]) -> Self {
-        let mut capture = Capture::default();
+        let mut capture = Capture {
+            shared: Some(Default::default()),
+            ..Default::default()
+        };
         let roots = roots
             .iter()
             .map(|(name, root)| (Box::from(*name), capture.save(root)))
@@ -374,28 +370,30 @@ impl Plan {
     }
 
     pub fn lower(&self, hints: Option<&Hints>) -> Result<Program, CompilerError> {
-        let arena = Bump::new();
-        let exprs: &[Expr] = match &self.input {
-            Input::Single { nodes, .. } => nodes,
-            Input::Entries { nodes, .. } => nodes,
-        };
-        let mut nodes: Vec<&Node> = Vec::with_capacity(exprs.len());
-        for expr in exprs {
-            nodes.push(arena.alloc(expr.view(&arena, &nodes)));
-        }
-        match &self.input {
-            Input::Single { .. } => LaneCompiler::compile_located(
-                nodes.last().expect("single plan has a root"),
-                hints,
-                self.labels.first().copied().unwrap_or(0),
-            ),
-            Input::Entries { stages, roots, .. } => {
-                let roots: Vec<_> = roots
-                    .iter()
-                    .map(|(key, id)| (key.as_ref(), nodes[*id]))
-                    .collect();
-                LaneCompiler::stages(&roots, *stages, hints, &self.labels)
+        super::with_arena(|arena| {
+            let exprs: &[Expr] = match &self.input {
+                Input::Single { nodes, .. } => nodes,
+                Input::Entries { nodes, .. } => nodes,
+            };
+            let mut nodes: smallvec::SmallVec<[&Node; 16]> =
+                smallvec::SmallVec::with_capacity(exprs.len());
+            for expr in exprs {
+                nodes.push(arena.alloc(expr.view(arena, &nodes)));
             }
-        }
+            match &self.input {
+                Input::Single { .. } => LaneCompiler::compile_located(
+                    nodes.last().expect("single plan has a root"),
+                    hints,
+                    self.labels.first().copied().unwrap_or(0),
+                ),
+                Input::Entries { stages, roots, .. } => {
+                    let roots: Vec<_> = roots
+                        .iter()
+                        .map(|(key, id)| (key.as_ref(), nodes[*id]))
+                        .collect();
+                    LaneCompiler::stages(&roots, *stages, hints, &self.labels)
+                }
+            }
+        })
     }
 }

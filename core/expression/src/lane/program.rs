@@ -772,26 +772,23 @@ impl Program {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.sites = sites;
         self.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let flags: Vec<bool> = self
-            .steps
-            .iter()
-            .enumerate()
-            .map(|(at, step)| match &step.op {
+        // Only closures and nested field reads need a look ahead. Their
+        // decisions depend on later instructions, which are still untouched.
+        for at in 0..self.steps.len() {
+            let flag = match &self.steps[at].op {
                 Op::Closure(c) => {
                     matches!(c.kind, ClosureFunction::Filter) && self.selects(at, c.dst)
                 }
                 Op::Field { dst, .. } => self.fields_only(at, *dst),
-                _ => false,
-            })
-            .collect();
-        for (step, flag) in self.steps.iter_mut().zip(flags) {
-            match &mut step.op {
+                _ => continue,
+            };
+            match &mut self.steps[at].op {
                 Op::Closure(c) => {
                     c.select = flag;
                     c.body.finish(sites);
                 }
                 Op::Field { nested, .. } => *nested = flag,
-                _ => {}
+                _ => unreachable!(),
             }
         }
         self.frames = self.depth() + 1;

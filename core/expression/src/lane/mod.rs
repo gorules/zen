@@ -58,6 +58,21 @@ use std::sync::Arc;
 use compile::Stages;
 use plan::Plan;
 
+/// Reuse the parser and lowering workspace without retaining large arenas
+/// after an unusually large expression. A nested compile gets a fresh arena.
+fn with_arena<T>(run: impl FnOnce(&Bump) -> T) -> T {
+    thread_local! { static ARENA: std::cell::Cell<Bump> = std::cell::Cell::default(); }
+    ARENA.with(|slot| {
+        let mut bump = slot.take();
+        let result = run(&bump);
+        bump.reset();
+        if bump.allocated_bytes() <= 64 * 1024 {
+            slot.set(bump);
+        }
+        result
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct LaneProgram {
     program: Arc<Program>,
@@ -104,18 +119,19 @@ impl LaneProgram {
         hints: Option<&Hints>,
         label: u64,
     ) -> Result<Self, IsolateError> {
-        let bump = Bump::new();
-        let root = term.node(&bump)?;
-        let program = LaneCompiler::compile_located(root, hints, label)?;
-        let constant = match kind {
-            ExpressionKind::Standard => Const::of(root),
-            ExpressionKind::Unary => None,
-        };
-        Ok(Self {
-            program: Arc::new(program),
-            kind,
-            plan: Arc::new(Plan::single(term.clone(), root, label)),
-            constant,
+        with_arena(|bump| {
+            let root = term.node(bump)?;
+            let program = LaneCompiler::compile_located(root, hints, label)?;
+            let constant = match kind {
+                ExpressionKind::Standard => Const::of(root),
+                ExpressionKind::Unary => None,
+            };
+            Ok(Self {
+                program: Arc::new(program),
+                kind,
+                plan: Arc::new(Plan::single(term.clone(), root, label)),
+                constant,
+            })
         })
     }
 
@@ -156,12 +172,13 @@ impl LaneProgram {
     }
 
     pub fn compile_cells(cells: Arc<[Term]>, labels: &[u64]) -> Result<Self, IsolateError> {
-        let bump = Bump::new();
-        let roots = cells
-            .iter()
-            .map(|cell| Ok(("", cell.node(&bump)?)))
-            .collect::<Result<Vec<_>, IsolateError>>()?;
-        Self::entries(&roots, Stages::cells(), labels)
+        with_arena(|bump| {
+            let roots = cells
+                .iter()
+                .map(|cell| Ok(("", cell.node(bump)?)))
+                .collect::<Result<Vec<_>, IsolateError>>()?;
+            Self::entries(&roots, Stages::cells(), labels)
+        })
     }
 
     fn entries(
@@ -299,28 +316,29 @@ impl LaneProgram {
     ) -> Result<Self, IsolateError> {
         use crate::intellisense::scope::IntelliSenseScope;
         use crate::intellisense::type_provider::TypesProvider;
-        let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        let tokens = lexer.tokenize(&bump, source)?;
-        let parser = Parser::try_new(&tokens, &bump)?;
-        let parsed = match kind {
-            ExpressionKind::Standard => parser.standard().parse(),
-            ExpressionKind::Unary => parser.unary().parse(),
-        };
-        parsed.error()?;
-        let scope = IntelliSenseScope {
-            pointer_data: input.shallow_clone(),
-            root_data: input.shallow_clone(),
-            current_data: input.shallow_clone(),
-            ..Default::default()
-        };
-        let types = TypesProvider::generate(parsed.root, scope, false);
-        let program = LaneCompiler::compile_typed(parsed.root, None, Some(&types))?;
-        Ok(Self {
-            plan: Arc::new(Plan::single(Self::term(source, &kind), parsed.root, 0)),
-            program: Arc::new(program),
-            kind,
-            constant: None,
+        with_arena(|bump| {
+            let mut lexer = Lexer::new();
+            let tokens = lexer.tokenize(bump, source)?;
+            let parser = Parser::try_new(&tokens, bump)?;
+            let parsed = match kind {
+                ExpressionKind::Standard => parser.standard().parse(),
+                ExpressionKind::Unary => parser.unary().parse(),
+            };
+            parsed.error()?;
+            let scope = IntelliSenseScope {
+                pointer_data: input.shallow_clone(),
+                root_data: input.shallow_clone(),
+                current_data: input.shallow_clone(),
+                ..Default::default()
+            };
+            let types = TypesProvider::generate(parsed.root, scope, false);
+            let program = LaneCompiler::compile_typed(parsed.root, None, Some(&types))?;
+            Ok(Self {
+                plan: Arc::new(Plan::single(Self::term(source, &kind), parsed.root, 0)),
+                program: Arc::new(program),
+                kind,
+                constant: None,
+            })
         })
     }
 
@@ -336,13 +354,14 @@ impl LaneProgram {
     /// Compile sequential named outputs from structured expressions. Like
     /// `compile_fused`, later expressions can read previous named outputs.
     pub fn compile_fused_terms(entries: Arc<[(String, Term)]>) -> Result<Self, IsolateError> {
-        let bump = Bump::new();
-        let roots = Self::roots(&entries, &bump)?;
-        let program = Self::entries(&roots, Stages::named(&roots, true)?, &[])?;
-        if program.program.draws {
-            return Err(Self::unsupported("a draw"));
-        }
-        Ok(program)
+        with_arena(|bump| {
+            let roots = Self::roots(&entries, bump)?;
+            let program = Self::entries(&roots, Stages::named(&roots, true)?, &[])?;
+            if program.program.draws {
+                return Err(Self::unsupported("a draw"));
+            }
+            Ok(program)
+        })
     }
 
     fn roots<'a>(
@@ -383,15 +402,16 @@ impl LaneProgram {
         chain: bool,
         labels: &[u64],
     ) -> Result<Self, IsolateError> {
-        let bump = Bump::new();
-        let roots = Self::roots(entries, &bump)?;
-        Self::entries(&roots, Stages::outputs(&roots, chain), labels)
+        with_arena(|bump| {
+            let roots = Self::roots(entries, bump)?;
+            Self::entries(&roots, Stages::outputs(&roots, chain), labels)
+        })
     }
 
     pub fn specialize(&self, samples: &[Scope]) -> Result<Self, IsolateError> {
         let mut hints = Hints::default();
         for key in &self.program.keys {
-            let segments: Vec<&str> = key.split('.').collect();
+            let segments: smallvec::SmallVec<[&str; 4]> = key.split('.').collect();
             let mut counts = [0usize; 5];
             for scope in samples {
                 Self::observe(scope.base(), &segments, &mut counts);
@@ -416,23 +436,29 @@ impl LaneProgram {
     }
 
     fn column_hint(columns: &Columns, key: &str) -> Option<Kind> {
-        let segments: Vec<&str> = key.split('.').collect();
+        let segments: smallvec::SmallVec<[&str; 4]> = key.split('.').collect();
+        let mut end = key.len();
         for split in (1..=segments.len()).rev() {
             let last = segments[split - 1];
             let (name, each) = match last.strip_suffix("[]") {
                 Some(name) => (name, true),
                 None => (last, false),
             };
-            let mut path = segments[..split - 1].join(".");
-            if !path.is_empty() {
-                path.push('.');
-            }
-            path.push_str(name);
-            let Some(i) = columns.find(&path) else {
+            let path = &key[..end - (last.len() - name.len())];
+            let Some(i) = columns.find(path) else {
+                end = end.saturating_sub(last.len() + 1);
                 continue;
             };
             let column = &columns[i].1;
             let rest = &segments[split..];
+            // Neither a list nor a struct can vote for a scalar kind.
+            // Avoid materializing up to 256 entire rows just to learn that.
+            if !each
+                && rest.is_empty()
+                && matches!(column.values, Values::List { .. } | Values::Struct { .. })
+            {
+                return None;
+            }
             let items = column.items().filter(|_| each);
             if let (true, Some(child)) = (rest.is_empty(), items) {
                 return match child.kind() {

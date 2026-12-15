@@ -6134,6 +6134,7 @@ dependencies = [
  "csv",
  "humantime",
  "iana-time-zone",
+ "itoa",
  "nohash-hasher",
  "once_cell",
  "recursive",

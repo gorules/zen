@@ -262,22 +262,27 @@ impl Scaled {
     }
 
     pub(crate) fn write(m: i64, s: u8, out: &mut String) {
-        let mut digits = [0u8; 48];
-        let mut n = m.unsigned_abs();
-        let mut len = 0usize;
-        while n > 0 || len <= s as usize {
-            digits[len] = b'0' + (n % 10) as u8;
-            n /= 10;
-            len += 1;
+        let mut buffer = itoa::Buffer::new();
+        if s == 0 {
+            out.push_str(buffer.format(m));
+            return;
         }
         if m < 0 {
             out.push('-');
         }
-        for i in (0..len).rev() {
-            out.push(digits[i] as char);
-            if i == s as usize && s > 0 {
-                out.push('.');
+        let digits = buffer.format(m.unsigned_abs());
+        let places = usize::from(s);
+        if places >= digits.len() {
+            out.push_str("0.");
+            for _ in digits.len()..places {
+                out.push('0');
             }
+            out.push_str(digits);
+        } else {
+            let (whole, fraction) = digits.split_at(digits.len() - places);
+            out.push_str(whole);
+            out.push('.');
+            out.push_str(fraction);
         }
     }
 

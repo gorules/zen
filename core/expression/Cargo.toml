@@ -10,6 +10,7 @@ repository = "https://github.com/gorules/zen.git"
 homepage = "https://gorules.io"
 
 [dependencies]
+itoa = "1"
 smallvec = { version = "1", features = ["union"] }
 anyhow = { workspace = true }
 ahash = { workspace = true }

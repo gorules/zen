@@ -1,5 +1,5 @@
 use crate::lane::date::Date;
-use crate::lane::program::{Kind, Layout};
+use crate::lane::program::{Const, Kind, Layout};
 use crate::lane::scaled::Scaled;
 use crate::lane::Bits;
 use crate::variable::{Variable, VariableMap};
@@ -371,6 +371,34 @@ impl Output {
         }
     }
 
+    /// Fill a freshly reset column without staging literals in each VM block.
+    /// Wide decimals and composite values still use the regular export path.
+    pub(super) fn fill_constant(&mut self, value: &Const) -> bool {
+        match (self.kind, value) {
+            (Kind::Num, Const::Number(n)) => {
+                let Some((mantissa, scale)) = Scaled::parts(n) else {
+                    return false;
+                };
+                self.mant.fill(mantissa);
+                self.scale.fill(scale);
+            }
+            (Kind::Bool, Const::Bool(true)) => {
+                self.bits.fill(u64::MAX);
+                let tail = self.rows % 64;
+                if tail != 0 {
+                    self.bits[self.rows / 64] = (1 << tail) - 1;
+                }
+            }
+            // reset already initialized these values.
+            (Kind::Bool, Const::Bool(false)) | (Kind::Dyn, Const::Null) => {}
+            (Kind::Str, Const::String(text)) if !self.coding => {
+                self.repeat_text(text.as_bytes(), self.rows);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(crate) fn reset_layout(&mut self, layout: &Layout, kinds: &[Kind], rows: usize) {
         match layout {
@@ -694,6 +722,23 @@ impl Output {
 
     pub(crate) fn set_bit(&mut self, at: usize, on: bool) {
         Bits::set(&mut self.bits, at, on);
+    }
+
+    pub(crate) fn repeat_text(&mut self, text: &[u8], n: usize) {
+        debug_assert!(!self.coding);
+        if n == 0 {
+            return;
+        }
+        self.data.reserve(text.len() * n);
+        let origin = self.data.len();
+        self.data.extend_from_slice(text);
+        while self.data.len() - origin < text.len() * n {
+            let have = self.data.len() - origin;
+            let take = have.min(text.len() * n - have);
+            self.data.extend_from_within(origin..origin + take);
+        }
+        self.offsets
+            .extend((1..=n).map(|i| (origin + i * text.len()) as u32));
     }
 
     pub(crate) fn push_text(&mut self, text: &str) {

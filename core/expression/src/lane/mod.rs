@@ -638,12 +638,14 @@ impl LaneProgram {
         if let Some(constant) = &self.constant {
             return Some(constant.variable());
         }
+        self.constant_output().map(Const::variable)
+    }
+
+    fn constant_output(&self) -> Option<&Const> {
         let p = self.program();
         match (p.steps.as_slice(), &p.layout, p.outputs.is_empty()) {
             ([step], None, true) => match step.op {
-                Op::Const { dst, id } if dst == p.out => {
-                    p.consts.get(id as usize).map(Const::variable)
-                }
+                Op::Const { dst, id } if dst == p.out => p.consts.get(id as usize),
                 _ => None,
             },
             _ => None,
@@ -1054,6 +1056,12 @@ impl LaneRunner {
             Some(layout) => out.reset_layout(layout, &p.kinds, columns.rows),
             None => out.reset(p.kinds[p.out as usize], columns.rows),
         }
+        if program
+            .constant_output()
+            .is_some_and(|c| out.fill_constant(c))
+        {
+            return;
+        }
         self.columnar(p, context, columns, |frame, start, n| {
             frame.export(p, out, start, n)
         });
@@ -1078,6 +1086,12 @@ impl LaneRunner {
                 (Some(layout), true) => out.reset_layout(layout, &p.kinds, columns.rows),
                 _ => out.reset(p.kinds[*reg as usize], columns.rows),
             }
+        }
+        if program
+            .constant_output()
+            .is_some_and(|c| outs[0].fill_constant(c))
+        {
+            return;
         }
         self.columnar(p, context, columns, |frame, start, n| {
             frame.export_outputs(p, outs, start, n, &mut failure)

@@ -4708,3 +4708,51 @@ fn lane_regression_invalid_format_and_excess_precision() {
     diff.columns(trunc, &inputs);
     diff.assert();
 }
+
+#[test]
+fn constant_columns_reuse_buffers_across_block_boundaries() {
+    let mut runner = LaneRunner::new();
+    let mut out = Output::new();
+    out.prefer_codes();
+    let mut many = vec![Output::new()];
+    let context = conformance::Spec::context();
+    for rows in [0, 1, 64, 65, 1025, 7] {
+        let columns = Columns::new(rows);
+        for source in [
+            "true",
+            "false",
+            "5.50",
+            "-0.5",
+            "79228162514264337593543950335",
+            "'é'",
+            "''",
+            "null",
+            "[1, 2]",
+        ] {
+            let program = LaneProgram::standard(source)
+                .unwrap()
+                .specialize_columns(&columns)
+                .unwrap();
+            let expected = Isolate::new().run_standard(source).unwrap();
+            runner.evaluate_columns_into(&program, &context, &columns, &mut out);
+            runner.evaluate_columns_many(&program, &context, &columns, &mut many, |_, _, _| {
+                panic!("unexpected failure for {source}")
+            });
+            assert_eq!(many.len(), 1);
+            for result in [&out, &many[0]] {
+                assert_eq!(result.len(), rows);
+                for row in 0..rows {
+                    let got = result.variable(row).unwrap().unwrap();
+                    assert_eq!(got.to_value(), expected.to_value(), "{source}, row {row}");
+                    if let (Variable::Number(a), Variable::Number(b)) = (&got, &expected) {
+                        assert_eq!(a.scale(), b.scale());
+                    }
+                }
+                if source == "true" {
+                    let ones: usize = result.bools().iter().map(|v| v.count_ones() as usize).sum();
+                    assert_eq!(ones, rows);
+                }
+            }
+        }
+    }
+}

@@ -378,15 +378,7 @@ impl<M: LaneSet> Frame<M> {
                             .get(first.0 as usize..first.1 as usize)
                             .unwrap_or_default()
                             .as_bytes();
-                        let origin = out.data.len();
-                        out.data.extend_from_slice(text);
-                        while out.data.len() - origin < text.len() * n {
-                            let have = out.data.len() - origin;
-                            let take = have.min(text.len() * n - have);
-                            out.data.extend_from_within(origin..origin + take);
-                        }
-                        out.offsets
-                            .extend((1..=n).map(|i| (origin + i * text.len()) as u32));
+                        out.repeat_text(text, n);
                         return self.export_rest(out, start, failed, self.none(), reg);
                     }
                 }

@@ -9,6 +9,13 @@ use zen_expression::lane::{Column, Columns, LaneProgram, LaneRunner, Output, Ter
 use zen_expression::variable::VariableType;
 use zen_expression::{ExpressionKind, Isolate, Scope, Variable};
 
+#[test]
+fn object_fields_keep_assignments_and_their_reads_together() {
+    assert!(LaneProgram::object_fields("{a: 1, b: 2}").is_some());
+    assert!(LaneProgram::object_fields("{a: (t = 1; t), b: t}").is_none());
+    assert!(LaneProgram::object_fields("{a: (o.k = 2; o.k), b: o.k}").is_none());
+}
+
 struct Case {
     expression: String,
     input: Value,

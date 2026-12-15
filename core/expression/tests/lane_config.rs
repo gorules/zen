@@ -13,10 +13,7 @@ fn isolate_matches_on_both_engines_when_lane_is_enabled() {
     );
     let expected: Vec<bool> = cases
         .iter()
-        .map(|case| {
-            let stack = case.exact();
-            case.requires_format_error(&stack) || case.verdict(&stack).is_none()
-        })
+        .map(|case| case.verdict(&case.exact()).is_none())
         .collect();
     let lane: Vec<bool> = cases
         .iter()

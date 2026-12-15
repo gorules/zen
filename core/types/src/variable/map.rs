@@ -1,7 +1,7 @@
 use crate::symbol::Symbol;
 use crate::variable::Variable;
 use crate::variable::shape::{Shape, ShapeHint};
-use ahash::{HashMap, HashMapExt};
+use indexmap::IndexMap;
 use smallvec::SmallVec;
 use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
@@ -10,12 +10,15 @@ const INLINE: usize = 8;
 
 const SPILL_AT: usize = 32;
 
+// Both representations must enumerate in insertion order. Expressions can
+// observe it through keys() and values(), including after a spill or removal.
+type Dict = IndexMap<Symbol, Variable, ahash::RandomState>;
 type Values = SmallVec<[Variable; INLINE]>;
 
 #[derive(Clone)]
 enum Repr {
     Shaped { shape: Rc<Shape>, values: Values },
-    Dict(HashMap<Symbol, Variable>),
+    Dict(Dict),
 }
 
 #[derive(Clone)]
@@ -38,7 +41,10 @@ impl VariableMap {
 
     pub fn with_capacity(capacity: usize) -> Self {
         match capacity > SPILL_AT {
-            true => Self(Repr::Dict(HashMap::with_capacity(capacity))),
+            true => Self(Repr::Dict(Dict::with_capacity_and_hasher(
+                capacity,
+                Default::default(),
+            ))),
             false => Self(Repr::Shaped {
                 shape: Shape::root(),
                 values: SmallVec::with_capacity(capacity),
@@ -173,7 +179,7 @@ impl VariableMap {
                 *shape = shape.without(index);
                 Some(values.remove(index))
             }
-            Repr::Dict(map) => map.remove(key),
+            Repr::Dict(map) => map.shift_remove(key),
         }
     }
 
@@ -254,7 +260,7 @@ impl VariableMap {
         let Repr::Shaped { shape, values } = &mut self.0 else {
             return;
         };
-        let mut map = HashMap::with_capacity(values.len() * 2);
+        let mut map = Dict::with_capacity_and_hasher(values.len() * 2, Default::default());
         for (key, value) in shape.keys().iter().zip(values.drain(..)) {
             map.insert(key.clone(), value);
         }
@@ -363,7 +369,7 @@ impl<'a> VacantEntry<'a> {
 
 pub enum Iter<'a> {
     Shaped(std::iter::Zip<std::slice::Iter<'a, Symbol>, std::slice::Iter<'a, Variable>>),
-    Dict(std::collections::hash_map::Iter<'a, Symbol, Variable>),
+    Dict(indexmap::map::Iter<'a, Symbol, Variable>),
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -386,7 +392,7 @@ impl<'a> Iterator for Iter<'a> {
 
 pub enum IterMut<'a> {
     Shaped(std::iter::Zip<std::slice::Iter<'a, Symbol>, std::slice::IterMut<'a, Variable>>),
-    Dict(std::collections::hash_map::IterMut<'a, Symbol, Variable>),
+    Dict(indexmap::map::IterMut<'a, Symbol, Variable>),
 }
 
 impl<'a> Iterator for IterMut<'a> {
@@ -406,7 +412,7 @@ pub enum IntoIter {
         index: usize,
         values: smallvec::IntoIter<[Variable; INLINE]>,
     },
-    Dict(std::collections::hash_map::IntoIter<Symbol, Variable>),
+    Dict(indexmap::map::IntoIter<Symbol, Variable>),
 }
 
 impl Iterator for IntoIter {
@@ -690,8 +696,19 @@ mod tests {
             None
         );
         assert_eq!(map.len(), 41);
-        let owned: Vec<(Symbol, Variable)> = map.into_iter().collect();
-        assert_eq!(owned.len(), 41);
+        map.remove_str("k2");
+        let mut expected = keys;
+        expected.remove(2);
+        expected.push("fresh".into());
+        let copied = map.map_values(Clone::clone);
+        assert!(
+            copied
+                .keys()
+                .map(|k| k.as_str())
+                .eq(expected.iter().map(String::as_str))
+        );
+        let owned: Vec<_> = map.into_iter().map(|(k, _)| k.to_string()).collect();
+        assert_eq!(owned, expected);
     }
 
     #[test]

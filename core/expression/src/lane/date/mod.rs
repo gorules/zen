@@ -774,6 +774,13 @@ mod helper {
         if from < to {
             return -whole_months(b, a);
         }
+        // At either end of the calendar, the second anchor can overflow.
+        // Preserve the stack VM's fallback to the original date in that case.
+        if (b.year() == NaiveDateTime::MIN.year() && b.month() == 1)
+            || (b.year() == NaiveDateTime::MAX.year() && b.month() == 12)
+        {
+            return months_between(a, b) as i64;
+        }
         let months = (b.year() - a.year()) * 12 + b.month() as i32 - a.month() as i32;
         let clock = |at: NaiveDateTime| {
             at.num_seconds_from_midnight() as u64 * 1000 + at.nanosecond() as u64 / 1_000_000

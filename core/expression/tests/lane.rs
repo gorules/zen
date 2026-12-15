@@ -2435,12 +2435,6 @@ impl SpecLane {
         got: Result<Variable, String>,
     ) {
         self.compared += 1;
-        if case.requires_format_error(want) {
-            if let Some(failure) = case.verdict(&got) {
-                self.failures.push(failure);
-            }
-            return;
-        }
         if !Self::same(want, &got) {
             let show = |r: &Result<Variable, String>| match r {
                 Ok(v) => conformance::Spec::render(v),
@@ -4651,4 +4645,66 @@ fn specializing_the_same_program_keeps_nested_expression_semantics() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn lane_regression_ordered_object_enumeration() {
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let input = json!({"x": 1});
+    // Shaped objects keep their usual stack construction order.
+    let small = "keys({a: x, b: 2})";
+    assert_eq!(diff.stack(small, &input).unwrap(), json!(["b", "a"]));
+    diff.check(small, std::slice::from_ref(&input));
+
+    let fields = (0..40)
+        .map(|i| format!("k{i}: x + {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The stack VM inserts literals in reverse, even after the dictionary transition.
+    let keys: Vec<_> = (0..40).rev().map(|i| format!("k{i}")).collect();
+    let values: Vec<_> = (1..=40).rev().collect();
+    let inputs = [input, json!({"x": 3})];
+    for (op, expected) in [("keys", json!(keys)), ("values", json!(values))] {
+        let expr = format!("{op}({{{fields}}})");
+        assert_eq!(diff.stack(&expr, &inputs[0]).unwrap(), expected);
+        diff.check(&expr, &inputs);
+        diff.columns(&expr, &inputs);
+    }
+    diff.assert();
+}
+
+#[test]
+fn lane_regression_calendar_limits() {
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let inputs = [
+        json!({"a":"2024-01-15T00:00:00Z", "b":"2024-12-15T12:00:00Z", "n":260118}),
+        json!({"a":"2024-01-15T12:00:00Z", "b":"2024-01-15T00:00:00Z", "n":-264167}),
+    ];
+    for unit in ["month", "quarter", "year"] {
+        let expr = format!("d(a).diff(d(b).add(n, 'year'), '{unit}')");
+        diff.check(&expr, &inputs);
+        diff.columns(&expr, &inputs);
+    }
+    diff.assert();
+}
+
+#[test]
+fn lane_regression_invalid_format_and_excess_precision() {
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let fmt = "d(s).format(f)";
+    let inputs = [
+        json!({"s":"2024-01-01", "f":"%Q%"}),
+        json!({"s":"2024-02-01", "f":"%Y"}),
+    ];
+    assert!(diff.stack(fmt, &inputs[0]).is_err());
+    diff.check(fmt, &inputs);
+    diff.columns(fmt, &inputs);
+
+    let trunc = "string(trunc(number(s), p))";
+    let tiny = "0.0000000000000000000000000001";
+    let inputs = [json!({"s": tiny, "p":29}), json!({"s":"1.5", "p":100})];
+    assert_eq!(diff.stack(trunc, &inputs[0]).unwrap(), json!(tiny));
+    diff.check(trunc, &inputs);
+    diff.columns(trunc, &inputs);
+    diff.assert();
 }

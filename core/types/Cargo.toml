@@ -10,6 +10,7 @@ homepage = "https://gorules.io"
 
 [dependencies]
 ahash = { workspace = true }
+indexmap = "2"
 serde = { workspace = true, features = ["rc", "derive"] }
 serde_json = { workspace = true, features = [] }
 smallvec = { version = "1", features = ["union"] }

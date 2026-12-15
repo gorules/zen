@@ -15,6 +15,14 @@ use crate::{Expression, ExpressionKind};
 use bumpalo::Bump;
 use zen_types::symbol::Symbol;
 
+#[cfg(feature = "expression-log")]
+type Logger = fn(&str, ExpressionKind, &Scope, Option<crate::context::Instant>);
+
+#[cfg(feature = "expression-log")]
+thread_local! {
+    static LOGGER: std::cell::Cell<Option<Logger>> = const { std::cell::Cell::new(None) };
+}
+
 /// Isolate is a component that encapsulates an isolated environment for executing expressions.
 ///
 /// Rerunning the Isolate allows for efficient memory reuse through an arena allocator.
@@ -36,6 +44,21 @@ pub struct Isolate {
 }
 
 impl Isolate {
+    /// Observe stack VM inputs on this thread before compilation or cache lookup.
+    /// The scope is borrowed live. Serialize it immediately without mutating it.
+    /// Returns the previous logger so callers can restore it after a replay.
+    #[cfg(feature = "expression-log")]
+    pub fn set_expression_logger(logger: Option<Logger>) -> Option<Logger> {
+        LOGGER.with(|slot| slot.replace(logger))
+    }
+
+    #[cfg(feature = "expression-log")]
+    fn log_expression(&self, source: &str, kind: ExpressionKind) {
+        if let Some(log) = LOGGER.with(std::cell::Cell::get) {
+            log(source, kind, &self.scope, self.now);
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             lexer: Lexer::new(),
@@ -173,6 +196,9 @@ impl Isolate {
             return lane.run(source, ExpressionKind::Standard, &self.scope, &context);
         }
 
+        #[cfg(feature = "expression-log")]
+        self.log_expression(source, ExpressionKind::Standard);
+
         let cached = self
             .cache
             .as_ref()
@@ -209,6 +235,9 @@ impl Isolate {
                 .as_bool()
                 .ok_or(IsolateError::ValueCastError);
         }
+
+        #[cfg(feature = "expression-log")]
+        self.log_expression(source, ExpressionKind::Unary);
 
         let cached = self
             .cache

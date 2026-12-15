@@ -44,6 +44,7 @@ toml = "0.8"
 recursive = { workspace = true }
 
 [features]
+expression-log = []
 default = ["regex-deprecated"]
 regex-lite = ["dep:regex-lite"]
 regex-deprecated = ["dep:regex"]

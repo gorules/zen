@@ -1070,3 +1070,46 @@ fn string_index_at_usize_max_returns_null() {
     let result = isolate.run_standard("s[i]").unwrap();
     assert_eq!(result, Variable::Null);
 }
+
+#[cfg(feature = "expression-log")]
+#[test]
+fn expression_log_observes_stack_inputs_before_cache_lookup() {
+    use std::{cell::RefCell, sync::Arc};
+    use zen_expression::context::{instant_from_millis, Instant};
+    use zen_expression::{ExpressionKind, OpcodeCache, Scope};
+
+    thread_local! {
+        static CALLS: RefCell<Vec<(String, ExpressionKind)>> = const { RefCell::new(Vec::new()) };
+    }
+    fn record(source: &str, kind: ExpressionKind, scope: &Scope, now: Option<Instant>) {
+        assert_eq!(scope.base(), &Variable::from(json!({"x": 7})));
+        assert_eq!(scope.local_str("$"), Some(&Variable::from(json!(4))));
+        assert_eq!(now, instant_from_millis(123));
+        CALLS.with_borrow_mut(|calls| calls.push((source.to_owned(), kind)));
+    }
+
+    let mut cache = OpcodeCache::new();
+    let code = Isolate::new().compile_standard("x").unwrap();
+    cache.standard.insert("x".into(), code.bytecode().clone());
+    let mut isolate = Isolate::with_environment(json!({"x": 7}).into())
+        .with_cache(Some(Arc::new(cache)))
+        .with_now(instant_from_millis(123));
+    isolate.set_reference_value(json!(4).into()).unwrap();
+
+    let previous = Isolate::set_expression_logger(Some(record));
+    assert_eq!(isolate.run_standard("x").unwrap(), json!(7).into());
+    assert!(isolate.run_unary("> 1").unwrap());
+    assert!(isolate.run_standard("(").is_err());
+    isolate.with_lane(true).run_standard("x").unwrap();
+    Isolate::set_expression_logger(previous);
+    Isolate::new().run_standard("1").unwrap();
+
+    assert_eq!(
+        CALLS.take(),
+        vec![
+            ("x".into(), ExpressionKind::Standard),
+            ("> 1".into(), ExpressionKind::Unary),
+            ("(".into(), ExpressionKind::Standard),
+        ]
+    );
+}

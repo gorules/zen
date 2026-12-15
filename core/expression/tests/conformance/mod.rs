@@ -83,6 +83,14 @@ impl SpecCase {
         }
     }
 
+    // The stack VM panics on malformed chrono directives. Require the
+    // ordinary row error specified by the fixture on every Lane path.
+    pub fn requires_format_error(&self, stack: &Result<Variable, String>) -> bool {
+        self.file == "standard/08-format.csv"
+            && matches!(self.expected, Expected::Error)
+            && stack.as_ref().is_err_and(|e| e.starts_with(Spec::PANIC))
+    }
+
     pub fn verdict(&self, got: &Result<Variable, String>) -> Option<String> {
         match (&self.expected, got) {
             (Expected::Error, Err(e)) if !e.starts_with(Spec::PANIC) => None,

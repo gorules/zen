@@ -2435,6 +2435,12 @@ impl SpecLane {
         got: Result<Variable, String>,
     ) {
         self.compared += 1;
+        if case.requires_format_error(want) {
+            if let Some(failure) = case.verdict(&got) {
+                self.failures.push(failure);
+            }
+            return;
+        }
         if !Self::same(want, &got) {
             let show = |r: &Result<Variable, String>| match r {
                 Ok(v) => conformance::Spec::render(v),
@@ -4440,4 +4446,209 @@ fn deep_and_wide_on_this_thread() {
     }
     d.assert();
     conformance::Spec::no_fallbacks();
+}
+
+#[test]
+fn lane_switch_includes_the_default_after_255_cases() {
+    let context = conformance::Spec::context();
+    let mut runner = LaneRunner::new();
+    for width in [255, 256, 257] {
+        let mut source = String::new();
+        for i in 0..width {
+            source.push_str(&format!("tier == 'c{i}' ? {i} : "));
+        }
+        source.push_str("999");
+        let program = LaneProgram::standard(&source).unwrap();
+        let last = format!("c{}", width - 1);
+        let values = ["c0", last.as_str(), "other"];
+        let data = values.concat();
+        let offsets = [0, 2, 2 + last.len() as i32, data.len() as i32];
+        let plain = Column::new(Values::Text {
+            offsets: &offsets,
+            data: &data,
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[0, 1, 2],
+            values: (&plain).into(),
+        });
+        let expected = [json!(0), json!(width - 1), json!(999)];
+        for column in [plain, coded] {
+            let columns = Columns::new(3).column("tier", column);
+            let mut got = Vec::new();
+            runner.evaluate_columns(&program, &context, &columns, |_, result| {
+                got.push(result.unwrap().to_value())
+            });
+            assert_eq!(got, expected);
+        }
+        let scopes = values.map(|tier| Scope::new(json!({"tier": tier}).into()));
+        let got: Vec<_> = runner
+            .evaluate(&program, &context, &scopes)
+            .into_iter()
+            .map(|r| r.unwrap().to_value())
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn lane_bad_format_faults_only_the_selected_row() {
+    let context = conformance::Spec::context();
+    let mut runner = LaneRunner::new();
+    let scopes =
+        ["%Y", "%#", "%m"].map(|fmt| Scope::new(json!({"fmt": fmt, "stamp": "2025-06-20"}).into()));
+    for source in [
+        "d(stamp).format(fmt)",
+        "fmt == '%#' ? d(stamp).format('%#') : d(stamp).format(fmt)",
+    ] {
+        let program = LaneProgram::standard(source).unwrap();
+        let got = runner.evaluate(&program, &context, &scopes);
+        assert_eq!(got[0].as_ref().unwrap().to_value(), json!("2025"));
+        assert!(got[1].is_err());
+        assert_eq!(got[2].as_ref().unwrap().to_value(), json!("06"));
+    }
+}
+
+#[test]
+fn fused_terms_preserve_lazy_arms_and_named_reads_after_specialization() {
+    let entries = [
+        ("score".to_owned(), Term::text("x + 1")),
+        (
+            "value".to_owned(),
+            Term::choose(
+                Term::truth(Term::text("score == 0")),
+                Term::text("7"),
+                Term::text("12 / score"),
+            ),
+        ),
+        ("copy".to_owned(), Term::text("value")),
+    ];
+    let generic = LaneProgram::compile_fused_terms(Arc::from(entries)).unwrap();
+    let xs: Vec<_> = [-1_i64, 1, 2].into_iter().cycle().take(65).collect();
+    let columns = Columns::new(xs.len()).column("x", Column::new(Values::I64(&xs)));
+    let mut runner = LaneRunner::new();
+    for program in [&generic, &generic.specialize_columns(&columns).unwrap()] {
+        let mut outs = Vec::new();
+        runner.evaluate_columns_many(
+            program,
+            &conformance::Spec::context(),
+            &columns,
+            &mut outs,
+            |row, _, error| panic!("row {row} failed with {error:?}"),
+        );
+        for row in 0..xs.len() {
+            let expected = Value::from([7, 6, 4][row % 3]);
+            for output in &outs[1..] {
+                assert_eq!(output.variable(row).unwrap().unwrap().to_value(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn assigning_a_local_keeps_internal_fields_bound_to_columns() {
+    let program = LaneProgram::compile_terms(
+        Arc::from([
+            ("local".to_owned(), Term::text("price = 42; price")),
+            ("field".to_owned(), Term::field(0)),
+            ("input".to_owned(), Term::text("price")),
+        ]),
+        &[],
+    )
+    .unwrap();
+    let prices = [3, 4];
+    let values = [10, 20];
+    let columns = Columns::new(2)
+        .column("price", Column::new(Values::I64(&prices)))
+        .column("#0", Column::new(Values::I64(&values)));
+    let scopes = prices.map(|price| Scope::new(Variable::from(json!({"price": price}))));
+    let mut runner = LaneRunner::new();
+    let mut results = Vec::new();
+    runner.evaluate_bound(
+        &program,
+        &conformance::Spec::context(),
+        &scopes,
+        &columns,
+        &|key| columns.bind(key),
+        None,
+        |_, result| {
+            results.push(
+                result
+                    .unwrap()
+                    .iter()
+                    .map(Variable::to_value)
+                    .collect::<Vec<_>>(),
+            )
+        },
+    );
+    assert_eq!(json!(results), json!([[42, 10, 3], [42, 20, 4]]));
+}
+
+#[test]
+fn projected_outputs_keep_source_labels_and_independent_reads() {
+    let entries = [
+        ("alias", "customer . price"),
+        ("fee", "tax ?? 2"),
+        ("net", "price + 3"),
+    ];
+    let program = LaneProgram::compile_many_located(&entries, true, &[21, 42, 63]).unwrap();
+    assert_eq!(program.output_read(0).unwrap().0, "customer.price");
+    assert_eq!(program.output_read(1).unwrap().0, "tax");
+    assert!(program.output_read(2).is_none());
+    let reduced = program.project_outputs(&[1, 2]).unwrap();
+    assert_eq!(reduced.labels(), &[42, 63]);
+    assert!(program.project_outputs(&[2, 1]).is_none());
+    assert!(program.project_outputs(&[3]).is_none());
+    let scopes = [Scope::new(Variable::from(json!({"price": 7})))];
+    let mut runner = LaneRunner::new();
+    for program in [&reduced, &reduced.specialize(&scopes).unwrap()] {
+        let mut out = Vec::new();
+        runner.evaluate_many(
+            program,
+            &conformance::Spec::context(),
+            &scopes,
+            None,
+            |_, result| {
+                out = result.unwrap().unwrap();
+            },
+        );
+        assert_eq!(
+            out.iter().map(Variable::to_value).collect::<Vec<_>>(),
+            [json!(2), json!(10)]
+        );
+    }
+    let dependent = LaneProgram::compile_many(&[("a", "x"), ("b", "$.a + 1")], true).unwrap();
+    assert!(dependent.project_outputs(&[1]).is_none());
+    let named =
+        LaneProgram::compile_fused(&[("a".into(), "x".into()), ("b".into(), "a + 1".into())])
+            .unwrap();
+    assert!(named.project_outputs(&[1]).is_none());
+}
+
+#[test]
+fn specializing_the_same_program_keeps_nested_expression_semantics() {
+    let mut runner = LaneRunner::new();
+    let context = conformance::Spec::context();
+    let row = Scope::new(Variable::from(json!({"n": 4, "items":[1, 3, 5]})));
+    for source in [
+        "map(items, # + n)",
+        "n in [1..5] ? items[0:2] : []",
+        "tmp = n + 1; {copy: tmp, nested: [n, null, true]}",
+        "{total: sum(items), label: `n=${n}`, source: $root.n}",
+    ] {
+        let program = LaneProgram::standard(source).unwrap();
+        let want = runner
+            .evaluate_one(&program, &context, &row)
+            .unwrap()
+            .to_value();
+        let specialized = program.specialize(std::slice::from_ref(&row)).unwrap();
+        let again = specialized.specialize(std::slice::from_ref(&row)).unwrap();
+        assert_eq!(
+            runner
+                .evaluate_one(&again, &context, &row)
+                .unwrap()
+                .to_value(),
+            want,
+            "{source}"
+        );
+    }
 }

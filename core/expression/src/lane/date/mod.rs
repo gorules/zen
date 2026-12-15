@@ -115,13 +115,13 @@ impl Date {
         Self(Some(date_time.with_timezone(&timezone)))
     }
 
-    pub fn format(&self, format: Option<&str>) -> String {
+    pub fn format(&self, format: Option<&str>) -> Result<String, std::fmt::Error> {
         let Some(date_time) = &self.0 else {
-            return self.to_string();
+            return Ok(self.to_string());
         };
 
         match format {
-            None => date_time.to_string(),
+            None => Ok(date_time.to_string()),
             Some(fmt) => Formats::with(fmt, |pattern| pattern.render(date_time, fmt)),
         }
     }
@@ -944,7 +944,7 @@ mod format_tests {
             for format in formats {
                 for _ in 0..2 {
                     assert_eq!(
-                        vm.format(Some(format)),
+                        vm.format(Some(format)).unwrap(),
                         dt.format(format).to_string(),
                         "{date} {format}"
                     );

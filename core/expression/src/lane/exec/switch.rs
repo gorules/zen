@@ -35,9 +35,9 @@ impl Executor {
         active: M,
         f: &mut Frame<M>,
         ctx: &Context,
-        picks: &mut [u8],
+        picks: &mut [usize],
     ) -> M {
-        let fallback = op.cases.len() as u8;
+        let fallback = op.cases.len();
         let width = f.width;
         let Some(Some(column)) = ctx.column(site) else {
             return f.none();
@@ -73,18 +73,18 @@ impl Executor {
                     let mut chosen = fallback;
                     for (case, (n, key, _)) in keys.iter().enumerate().rev() {
                         let hit = (*n == *len) & (*key == *word);
-                        chosen = [chosen, case as u8][hit as usize];
+                        chosen = [chosen, case][hit as usize];
                     }
                     *pick = chosen;
                 }
                 if long {
                     for (lane, (pick, _)) in picks.iter_mut().zip(&entry.lens).enumerate() {
-                        if *pick != fallback && keys[*pick as usize].2.len() > 8 {
+                        if *pick != fallback && keys[*pick].2.len() > 8 {
                             let text = data.get(window[lane] as usize..window[lane + 1] as usize);
                             *pick = keys
                                 .iter()
                                 .position(|(_, _, case)| text == Some(*case))
-                                .map_or(fallback, |at| at as u8);
+                                .unwrap_or(fallback);
                         }
                     }
                 }
@@ -94,7 +94,7 @@ impl Executor {
                 active
             }
             (Values::Dict { keys, values }, _) if values.len() <= 256 => {
-                let codes: Vec<u8> = (0..values.len())
+                let codes: Vec<usize> = (0..values.len())
                     .map(|code| {
                         op.cases
                             .iter()
@@ -105,7 +105,7 @@ impl Executor {
                                     ctx.context,
                                 )
                             })
-                            .map_or(fallback, |at| at as u8)
+                            .unwrap_or(fallback)
                     })
                     .collect();
                 for lane in Lanes::of(active) {
@@ -129,10 +129,10 @@ impl Executor {
         reg: u32,
         active: M,
         f: &mut Frame<M>,
-        picks: &mut [u8],
+        picks: &mut [usize],
         context: &EvaluationContext,
     ) -> M {
-        let fallback = op.cases.len() as u8;
+        let fallback = op.cases.len();
         let typed = match f.kind(reg) {
             Kind::Str => active & !f.boxed[reg as usize],
             _ => f.none(),
@@ -150,7 +150,7 @@ impl Executor {
                         .cases
                         .iter()
                         .position(|case| case.as_ref() == text)
-                        .map_or(fallback, |at| at as u8);
+                        .unwrap_or(fallback);
                     memo[slot] = (span, pick);
                     pick
                 }
@@ -168,12 +168,12 @@ impl Executor {
                         .iter()
                         .position(|case| Ops::equal(value, case, context))
                 })
-                .map_or(fallback, |at| at as u8);
+                .unwrap_or(fallback);
         }
         active
     }
 
-    fn switch_write<M: LaneSet>(op: &SwitchOp, lanes: M, f: &mut Frame<M>, picks: &[u8]) {
+    fn switch_write<M: LaneSet>(op: &SwitchOp, lanes: M, f: &mut Frame<M>, picks: &[usize]) {
         let (d, width) = (op.dst as usize, f.width);
         let base = d * width;
         let values: Vec<Variable> = op
@@ -210,9 +210,10 @@ impl Executor {
                     true => f.spans[base..base + width]
                         .iter_mut()
                         .zip(picks)
-                        .for_each(|(span, pick)| *span = spans[*pick as usize]),
-                    false => Lanes::of(lanes)
-                        .for_each(|lane| f.spans[base + lane] = spans[picks[lane] as usize]),
+                        .for_each(|(span, pick)| *span = spans[*pick]),
+                    false => {
+                        Lanes::of(lanes).for_each(|lane| f.spans[base + lane] = spans[picks[lane]])
+                    }
                 }
                 f.boxed[d] &= !lanes;
             }
@@ -222,9 +223,9 @@ impl Executor {
                         .iter_mut()
                         .zip(f.scales[base..base + width].iter_mut())
                         .zip(picks)
-                        .for_each(|((m, s), pick)| (*m, *s) = parts[*pick as usize]),
+                        .for_each(|((m, s), pick)| (*m, *s) = parts[*pick]),
                     false => Lanes::of(lanes).for_each(|lane| {
-                        let (m, s) = parts[picks[lane] as usize];
+                        let (m, s) = parts[picks[lane]];
                         f.mant[base + lane] = m;
                         f.scales[base + lane] = s;
                     }),
@@ -235,13 +236,13 @@ impl Executor {
             (Kind::Bool, _, _, Some(flags)) => {
                 let mut word = f.none();
                 for lane in Lanes::of(lanes) {
-                    word.put(lane, flags[picks[lane] as usize]);
+                    word.put(lane, flags[picks[lane]]);
                 }
                 f.put_mask(op.dst, lanes, word);
             }
             _ => {
                 for lane in Lanes::of(lanes) {
-                    f.set(op.dst, lane, values[picks[lane] as usize].clone());
+                    f.set(op.dst, lane, values[picks[lane]].clone());
                 }
                 return;
             }
@@ -249,7 +250,7 @@ impl Executor {
         if values.iter().any(|v| matches!(v, Variable::Null)) {
             let mut nulls = lanes;
             for lane in Lanes::of(lanes) {
-                nulls.put(lane, matches!(values[picks[lane] as usize], Variable::Null));
+                nulls.put(lane, matches!(values[picks[lane]], Variable::Null));
             }
             f.fill_null(op.dst, nulls);
         }

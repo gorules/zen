@@ -181,7 +181,9 @@ impl Dates {
         overloads: &[|_, args| {
             Self::run(|| {
                 let this = Self::this(args)?;
-                Ok(this.format(Self::ostr(args, 1)?.as_deref()).into())
+                this.format(Self::ostr(args, 1)?.as_deref())
+                    .map(Into::into)
+                    .map_err(|_| "Invalid date format".to_string())
             })
         }],
         fail: Self::NEVER,

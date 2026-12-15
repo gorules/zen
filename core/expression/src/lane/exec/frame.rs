@@ -60,7 +60,7 @@ pub struct Frame<M: LaneSet = Mask> {
     pub(super) origin: Option<usize>,
     pub(super) prefixes: Vec<Prefixes>,
     pub(super) found: Prefixes,
-    pub(super) picks: Vec<u8>,
+    pub(super) picks: Vec<usize>,
     pub(super) unpacks: Unpacks<M>,
 }
 

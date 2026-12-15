@@ -12,6 +12,7 @@ mod key;
 mod mask;
 mod ops;
 mod output;
+mod plan;
 mod program;
 pub(crate) mod scaled;
 mod session;
@@ -54,21 +55,15 @@ use crate::{ExpressionKind, IsolateError};
 use bumpalo::Bump;
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
-enum Source {
-    Single(Term),
-    Many(Arc<[(String, Term)]>, bool),
-    Cells(Arc<[Term]>),
-    Fused(Arc<[(String, String)]>),
-}
+use compile::Stages;
+use plan::Plan;
 
 #[derive(Debug, Clone)]
 pub struct LaneProgram {
-    program: Program,
+    program: Arc<Program>,
     kind: ExpressionKind,
-    source: Source,
+    plan: Arc<Plan>,
     constant: Option<Const>,
-    labels: Arc<[u64]>,
 }
 
 impl LaneProgram {
@@ -100,7 +95,7 @@ impl LaneProgram {
     }
 
     pub fn labels(&self) -> &[u64] {
-        &self.labels
+        &self.plan.labels
     }
 
     fn single(
@@ -117,33 +112,39 @@ impl LaneProgram {
             ExpressionKind::Unary => None,
         };
         Ok(Self {
-            program,
+            program: Arc::new(program),
             kind,
-            source: Source::Single(term.clone()),
+            plan: Arc::new(Plan::single(term.clone(), root, label)),
             constant,
-            labels: match label {
-                0 => Arc::from([]),
-                label => Arc::from([label]),
-            },
         })
     }
 
     fn recompile(&self, hints: &Hints) -> Result<Self, IsolateError> {
-        match &self.source {
-            Source::Single(term) => Self::single(
-                term,
-                self.kind.clone(),
-                Some(hints),
-                self.labels.first().copied().unwrap_or(0),
-            ),
-            Source::Many(entries, chain) => {
-                Self::compile_many_with(entries.clone(), *chain, Some(hints), &self.labels)
-            }
-            Source::Cells(cells) => {
-                Self::compile_cells_with(cells.clone(), Some(hints), &self.labels)
-            }
-            Source::Fused(entries) => Self::compile_fused_with(entries, Some(hints)),
-        }
+        let program = self.plan.lower(Some(hints))?;
+        Ok(Self {
+            program: Arc::new(program),
+            kind: self.kind.clone(),
+            plan: self.plan.clone(),
+            constant: self.constant.clone(),
+        })
+    }
+
+    /// A direct input path, optionally coalesced with a scalar constant.
+    /// Only independent outputs are eligible for column aliasing.
+    pub fn output_read(&self, index: usize) -> Option<(String, Option<Const>)> {
+        self.plan.read(index)
+    }
+
+    /// Compile a subset of independent outputs, preserving their original labels.
+    pub fn project_outputs(&self, indices: &[usize]) -> Option<Self> {
+        let plan = self.plan.project(indices)?;
+        let program = plan.lower(None).ok()?;
+        Some(Self {
+            program: Arc::new(program),
+            plan: Arc::new(plan),
+            kind: self.kind.clone(),
+            constant: None,
+        })
     }
 
     pub fn source(&self) -> Option<&str> {
@@ -151,43 +152,30 @@ impl LaneProgram {
     }
 
     pub fn single_term(&self) -> Option<&Term> {
-        match &self.source {
-            Source::Single(term) => Some(term),
-            _ => None,
-        }
+        self.plan.term()
     }
 
     pub fn compile_cells(cells: Arc<[Term]>, labels: &[u64]) -> Result<Self, IsolateError> {
-        Self::compile_cells_with(cells, None, labels)
-    }
-
-    fn compile_cells_with(
-        cells: Arc<[Term]>,
-        hints: Option<&Hints>,
-        labels: &[u64],
-    ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
-        let keys: Vec<String> = (0..cells.len()).map(|index| format!("c{index}")).collect();
         let roots = cells
             .iter()
-            .zip(&keys)
-            .map(|(cell, key)| Ok((key.as_str(), cell.node(&bump)?)))
+            .map(|cell| Ok(("", cell.node(&bump)?)))
             .collect::<Result<Vec<_>, IsolateError>>()?;
-        let program = LaneCompiler::compile_isolated(&roots, hints, labels)?;
-        Ok(Self {
-            program,
-            kind: ExpressionKind::Standard,
-            source: Source::Cells(cells),
-            constant: None,
-            labels: Self::kept(labels),
-        })
+        Self::entries(&roots, Stages::cells(), labels)
     }
 
-    fn kept(labels: &[u64]) -> Arc<[u64]> {
-        match labels.iter().any(|&label| label != 0) {
-            true => Arc::from(labels),
-            false => Arc::from([]),
-        }
+    fn entries(
+        roots: &[(&str, &Node)],
+        stages: Stages,
+        labels: &[u64],
+    ) -> Result<Self, IsolateError> {
+        let program = LaneCompiler::stages(roots, stages, None, labels)?;
+        Ok(Self {
+            program: Arc::new(program),
+            kind: ExpressionKind::Standard,
+            plan: Arc::new(Plan::entries(stages, roots, labels)),
+            constant: None,
+        })
     }
 
     fn unsupported(what: &str) -> IsolateError {
@@ -329,43 +317,42 @@ impl LaneProgram {
         let types = TypesProvider::generate(parsed.root, scope, false);
         let program = LaneCompiler::compile_typed(parsed.root, None, Some(&types))?;
         Ok(Self {
-            source: Source::Single(Self::term(source, &kind)),
-            program,
+            plan: Arc::new(Plan::single(Self::term(source, &kind), parsed.root, 0)),
+            program: Arc::new(program),
             kind,
             constant: None,
-            labels: Arc::from([]),
         })
     }
 
     pub fn compile_fused(entries: &[(String, String)]) -> Result<Self, IsolateError> {
-        Self::compile_fused_with(entries, None)
+        Self::compile_fused_terms(
+            entries
+                .iter()
+                .map(|(key, source)| (key.clone(), Term::text(source)))
+                .collect(),
+        )
     }
 
-    fn compile_fused_with(
-        entries: &[(String, String)],
-        hints: Option<&Hints>,
-    ) -> Result<Self, IsolateError> {
+    /// Compile sequential named outputs from structured expressions. Like
+    /// `compile_fused`, later expressions can read previous named outputs.
+    pub fn compile_fused_terms(entries: Arc<[(String, Term)]>) -> Result<Self, IsolateError> {
         let bump = Bump::new();
-        let mut lexer = Lexer::new();
-        let mut roots: Vec<(&str, &Node)> = Vec::with_capacity(entries.len());
-        for (key, source) in entries {
-            let tokens = lexer.tokenize(&bump, source)?;
-            let parsed = Parser::try_new(&tokens, &bump)?.standard().parse();
-            parsed.error()?;
-            roots.push((key, parsed.root));
-        }
-        let mut program = LaneCompiler::compile_named(&roots, hints)?;
-        program.isolated = true;
-        if program.draws {
+        let roots = Self::roots(&entries, &bump)?;
+        let program = Self::entries(&roots, Stages::named(&roots, true)?, &[])?;
+        if program.program.draws {
             return Err(Self::unsupported("a draw"));
         }
-        Ok(Self {
-            program,
-            kind: ExpressionKind::Standard,
-            source: Source::Fused(entries.to_vec().into()),
-            constant: None,
-            labels: Arc::from([]),
-        })
+        Ok(program)
+    }
+
+    fn roots<'a>(
+        entries: &'a [(String, Term)],
+        bump: &'a Bump,
+    ) -> Result<Vec<(&'a str, &'a Node<'a>)>, IsolateError> {
+        entries
+            .iter()
+            .map(|(key, term)| Ok((key.as_str(), term.node(bump)?)))
+            .collect()
     }
 
     pub fn compile_many(entries: &[(&str, &str)], chain: bool) -> Result<Self, IsolateError> {
@@ -377,39 +364,28 @@ impl LaneProgram {
         chain: bool,
         labels: &[u64],
     ) -> Result<Self, IsolateError> {
-        let entries = entries
+        let entries: Vec<_> = entries
             .iter()
             .map(|(key, source)| (key.to_string(), Term::text(source)))
             .collect();
-        Self::compile_many_with(entries, chain, None, labels)
+        Self::compile_outputs(&entries, chain, labels)
     }
 
     pub fn compile_terms(
         entries: Arc<[(String, Term)]>,
         labels: &[u64],
     ) -> Result<Self, IsolateError> {
-        Self::compile_many_with(entries, false, None, labels)
+        Self::compile_outputs(&entries, false, labels)
     }
 
-    fn compile_many_with(
-        entries: Arc<[(String, Term)]>,
+    fn compile_outputs(
+        entries: &[(String, Term)],
         chain: bool,
-        hints: Option<&Hints>,
         labels: &[u64],
     ) -> Result<Self, IsolateError> {
         let bump = Bump::new();
-        let roots = entries
-            .iter()
-            .map(|(key, term)| Ok((key.as_str(), term.node(&bump)?)))
-            .collect::<Result<Vec<_>, IsolateError>>()?;
-        let program = LaneCompiler::compile_many_located(&roots, chain, hints, labels)?;
-        Ok(Self {
-            program,
-            kind: ExpressionKind::Standard,
-            source: Source::Many(entries, chain),
-            constant: None,
-            labels: Self::kept(labels),
-        })
+        let roots = Self::roots(entries, &bump)?;
+        Self::entries(&roots, Stages::outputs(&roots, chain), labels)
     }
 
     pub fn specialize(&self, samples: &[Scope]) -> Result<Self, IsolateError> {
@@ -620,7 +596,7 @@ impl LaneProgram {
     }
 
     pub fn path(&self) -> Option<&str> {
-        let p = &self.program;
+        let p = self.program();
         match (p.steps.as_slice(), &p.layout, p.outputs.is_empty()) {
             ([step], None, true) => match &step.op {
                 Op::Env { dst, site, .. } | Op::Path { dst, site, .. } if *dst == p.out => {
@@ -636,7 +612,7 @@ impl LaneProgram {
         if let Some(constant) = &self.constant {
             return Some(constant.variable());
         }
-        let p = &self.program;
+        let p = self.program();
         match (p.steps.as_slice(), &p.layout, p.outputs.is_empty()) {
             ([step], None, true) => match step.op {
                 Op::Const { dst, id } if dst == p.out => {
@@ -701,7 +677,7 @@ impl LaneRunner {
         context: &EvaluationContext,
         scope: &Scope,
     ) -> Result<Variable, IsolateError> {
-        let p = &program.program;
+        let p = program.program();
         self.frames(p);
         let roots = std::slice::from_ref(scope);
         let mut ctx = Context::new(p, roots, context);
@@ -729,7 +705,7 @@ impl LaneRunner {
         scopes: &[Scope],
         mut sink: impl FnMut(usize, Result<Variable, IsolateError>),
     ) {
-        let p = &program.program;
+        let p = program.program();
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
             let roots = &scopes[start..start + n];
@@ -756,7 +732,7 @@ impl LaneRunner {
         mask: Option<&[bool]>,
         mut sink: impl FnMut(usize, Option<Result<Vec<Variable>, (usize, IsolateError)>>),
     ) {
-        let p = &program.program;
+        let p = program.program();
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
             let roots = &scopes[start..start + n];
@@ -795,6 +771,18 @@ impl LaneRunner {
         }
     }
 
+    fn bindings(p: &Program, bind: &dyn Fn(&str) -> Binding) -> Vec<Binding> {
+        p.site_keys
+            .iter()
+            .map(|key| match key.as_deref() {
+                // Locals can shadow user reads. Compiler-generated field
+                // slots are immutable inputs and never live in row scope.
+                Some(k) if !p.writes_env || Term::field_at(k).is_some() => bind(k),
+                _ => Binding::Row,
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_bound(
         &mut self,
@@ -806,15 +794,8 @@ impl LaneRunner {
         subset: Option<&[usize]>,
         mut sink: impl FnMut(usize, Result<Vec<Variable>, (usize, IsolateError)>),
     ) {
-        let p = &program.program;
-        let bound: Vec<Binding> = p
-            .site_keys
-            .iter()
-            .map(|k| match (p.writes_env, k.as_deref()) {
-                (true, _) | (_, None) => Binding::Row,
-                (false, Some(k)) => bind(k),
-            })
-            .collect();
+        let p = program.program();
+        let bound = Self::bindings(p, bind);
         let total = subset.map_or(scopes.len(), <[usize]>::len);
         match total <= Word::LANES {
             true => {
@@ -857,15 +838,8 @@ impl LaneRunner {
         outs: &mut Vec<Output>,
         failure: impl FnMut(usize, usize, Fault),
     ) {
-        let p = &program.program;
-        let bound: Vec<Binding> = p
-            .site_keys
-            .iter()
-            .map(|k| match (p.writes_env, k.as_deref()) {
-                (true, _) | (_, None) => Binding::Row,
-                (false, Some(k)) => bind(k),
-            })
-            .collect();
+        let p = program.program();
+        let bound = Self::bindings(p, bind);
         self.evaluate_sites(
             program, context, scopes, columns, &bound, subset, outs, failure,
         )
@@ -883,7 +857,7 @@ impl LaneRunner {
         outs: &mut Vec<Output>,
         mut failure: impl FnMut(usize, usize, Fault),
     ) {
-        let p = &program.program;
+        let p = program.program();
         let total = subset.map_or(scopes.len(), <[usize]>::len);
         let regs: smallvec::SmallVec<[Reg; 4]> = match p.outputs.is_empty() {
             true => smallvec::smallvec![p.out],
@@ -1031,7 +1005,7 @@ impl LaneRunner {
         columns: &Columns,
         mut sink: impl FnMut(usize, Result<Variable, IsolateError>),
     ) {
-        let p = &program.program;
+        let p = program.program();
         self.columnar(p, context, columns, |frame, start, n| {
             for lane in 0..n {
                 let result = frame
@@ -1049,7 +1023,7 @@ impl LaneRunner {
         columns: &Columns,
         out: &mut Output,
     ) {
-        let p = &program.program;
+        let p = program.program();
         match &p.layout {
             Some(layout) => out.reset_layout(layout, &p.kinds, columns.rows),
             None => out.reset(p.kinds[p.out as usize], columns.rows),
@@ -1067,7 +1041,7 @@ impl LaneRunner {
         outs: &mut Vec<Output>,
         mut failure: impl FnMut(usize, usize, Fault),
     ) {
-        let p = &program.program;
+        let p = program.program();
         let regs: &[Reg] = match p.outputs.is_empty() {
             true => std::slice::from_ref(&p.out),
             false => &p.outputs,
@@ -1092,14 +1066,7 @@ impl LaneRunner {
         mut chunk: impl FnMut(&mut Frame<Mask>, usize, usize),
     ) {
         self.wide(p);
-        let bound: Vec<Binding> = p
-            .site_keys
-            .iter()
-            .map(|k| match (p.writes_env, k.as_deref()) {
-                (true, _) | (_, None) => Binding::Row,
-                (false, Some(k)) => columns.bind(k),
-            })
-            .collect();
+        let bound = Self::bindings(p, &|key| columns.bind(key));
         let rows = p.needs_rows(&bound);
         let roots = match rows {
             true => p.row_roots(&bound),

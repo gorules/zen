@@ -99,28 +99,36 @@ impl Pattern {
         out.into_boxed_slice()
     }
 
-    pub(crate) fn render(&self, date_time: &DateTime<Tz>, format: &str) -> String {
+    pub(crate) fn render(
+        &self,
+        date_time: &DateTime<Tz>,
+        format: &str,
+    ) -> Result<String, std::fmt::Error> {
         let mut out = String::with_capacity(32);
-        self.write(date_time, format, &mut out);
-        out
+        self.write(date_time, format, &mut out)?;
+        Ok(out)
     }
 
     #[inline]
-    pub(crate) fn write(&self, date_time: &DateTime<Tz>, format: &str, out: &mut String) {
+    pub(crate) fn write(
+        &self,
+        date_time: &DateTime<Tz>,
+        format: &str,
+        out: &mut String,
+    ) -> std::fmt::Result {
         let local = date_time
             .naive_utc()
             .checked_add_offset(date_time.offset().fix());
         match (self, local) {
-            (Pattern::Plain(pieces), Some(local)) => Self::plain(pieces, &local, out),
-            (Pattern::Items(items), _) => {
-                let start = out.len();
-                let written = write!(out, "{}", date_time.format_with_items(items.iter()));
-                if written.is_err() {
-                    out.truncate(start);
-                    out.push_str(&date_time.format(format).to_string());
-                }
+            (Pattern::Plain(pieces), Some(local)) => {
+                Self::plain(pieces, &local, out);
+                Ok(())
             }
-            _ => out.push_str(&date_time.format(format).to_string()),
+            (Pattern::Plain(_), None) => write!(out, "{}", date_time.format(format)),
+            (Pattern::Items(items), _) => {
+                write!(out, "{}", date_time.format_with_items(items.iter()))
+            }
+            (Pattern::Broken, _) => Err(std::fmt::Error),
         }
     }
 
@@ -255,7 +263,7 @@ mod tests {
             let date_time = instant.with_timezone(&tz);
             for (pattern, text) in &patterns {
                 assert_eq!(
-                    pattern.render(&date_time, text),
+                    pattern.render(&date_time, text).unwrap(),
                     date_time.format(text).to_string(),
                     "{text} {date_time:?}"
                 );
@@ -266,7 +274,10 @@ mod tests {
             .unwrap()
             .with_timezone(&Tz::UTC);
         for (pattern, text) in &patterns {
-            assert_eq!(pattern.render(&edge, text), edge.format(text).to_string());
+            assert_eq!(
+                pattern.render(&edge, text).unwrap(),
+                edge.format(text).to_string()
+            );
         }
     }
 }

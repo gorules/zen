@@ -92,6 +92,95 @@ impl Builder {
 
 pub type Hints = ahash::HashMap<String, Kind>;
 
+// How a stage exposes its result is independent of how a later stage
+// handles a fault. In particular table outputs and isolated predicates
+// both have private locals but differ in failure behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exports {
+    None,
+    Dollar,
+    DynamicDollar,
+    Named,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stages {
+    exports: Exports,
+    private_locals: bool,
+    isolated: bool,
+}
+
+impl Stages {
+    pub(super) fn projects_outputs(self) -> bool {
+        !self.isolated
+            && !self.private_locals
+            && matches!(self.exports, Exports::None | Exports::Dollar)
+    }
+
+    pub fn outputs(roots: &[(&str, &Node)], chain: bool) -> Self {
+        let private_locals = roots.iter().any(|(_, n)| LaneCompiler::assigns(n));
+        let exports = if !chain {
+            Exports::None
+        } else if private_locals
+            || Self::nested(roots, false)
+            || !roots.iter().all(|(_, n)| LaneCompiler::dollar_static(n))
+        {
+            Exports::DynamicDollar
+        } else {
+            Exports::Dollar
+        };
+        Self {
+            exports,
+            private_locals,
+            isolated: false,
+        }
+    }
+
+    fn nested(roots: &[(&str, &Node)], named: bool) -> bool {
+        let used = |name: &str| !named || !name.is_empty();
+        roots
+            .iter()
+            .any(|(a, _)| used(a) && roots.iter().any(|(b, _)| used(b) && DotPath::under(b, a)))
+    }
+
+    pub fn cells() -> Self {
+        Self {
+            exports: Exports::None,
+            private_locals: true,
+            isolated: true,
+        }
+    }
+
+    pub fn named(roots: &[(&str, &Node)], isolated: bool) -> Result<Self> {
+        if Self::nested(roots, true) || roots.iter().any(|(_, n)| LaneCompiler::assigns(n)) {
+            return Err(CompilerError::UnexpectedErrorNode);
+        }
+        Ok(Self {
+            exports: Exports::Named,
+            private_locals: false,
+            isolated,
+        })
+    }
+}
+
+#[derive(PartialEq)]
+enum Shared<'a> {
+    Env(&'a str),
+    Path(String),
+    Eq {
+        not: bool,
+        key: String,
+        text: Arc<str>,
+    },
+    Call(&'a Node<'a>),
+}
+
+impl Shared<'_> {
+    fn reads_dollar(&self) -> bool {
+        matches!(self, Self::Env("$")) || matches!(self, Self::Path(k) if k.starts_with('$'))
+    }
+}
+
 pub struct LaneCompiler<'a> {
     stack: Vec<Builder>,
     aliases: Vec<Option<&'a str>>,
@@ -101,7 +190,7 @@ pub struct LaneCompiler<'a> {
     keys: Vec<String>,
     site_keys: Vec<Option<String>>,
     sources: Vec<(String, u32)>,
-    shared: Option<Vec<(String, Reg)>>,
+    shared: Option<Vec<(Shared<'a>, Reg)>>,
     dollar: Option<Vec<(String, Reg)>>,
     named: Option<Vec<(String, Reg)>>,
     folding: bool,
@@ -113,6 +202,28 @@ pub struct LaneCompiler<'a> {
 }
 
 impl<'a> LaneCompiler<'a> {
+    fn new(hints: Option<&'a Hints>, types: Option<&'a TypesProvider>, folding: bool) -> Self {
+        Self {
+            stack: vec![Builder::default()],
+            aliases: Vec::new(),
+            writes_env: false,
+            hints,
+            types,
+            keys: Vec::new(),
+            site_keys: Vec::new(),
+            sources: Vec::new(),
+            shared: None,
+            dollar: None,
+            named: None,
+            folding,
+            pure: Default::default(),
+            assigning: Default::default(),
+            unresolved: false,
+            indexing: false,
+            draws: Default::default(),
+        }
+    }
+
     pub fn compile(root: &'a Node<'a>) -> Result<Program> {
         Self::compile_with(root, None)
     }
@@ -144,25 +255,7 @@ impl<'a> LaneCompiler<'a> {
         folding: bool,
         label: u64,
     ) -> Result<Program> {
-        let mut compiler = LaneCompiler {
-            stack: vec![Builder::default()],
-            aliases: Vec::new(),
-            writes_env: false,
-            hints,
-            types,
-            keys: Vec::new(),
-            site_keys: Vec::new(),
-            sources: Vec::new(),
-            shared: None,
-            dollar: None,
-            named: None,
-            folding,
-            pure: Default::default(),
-            assigning: Default::default(),
-            unresolved: false,
-            indexing: false,
-            draws: Default::default(),
-        };
+        let mut compiler = Self::new(hints, types, folding);
         compiler.number(root, label);
         let (out, layout) = match Self::shaped(root) {
             true => {
@@ -256,19 +349,7 @@ impl<'a> LaneCompiler<'a> {
         hints: Option<&'a Hints>,
         labels: &[u64],
     ) -> Result<Program> {
-        let assigns = roots.iter().any(|(_, n)| Self::assigns(n));
-        let nested = roots
-            .iter()
-            .any(|(a, _)| roots.iter().any(|(b, _)| DotPath::under(b, a)));
-        let resolvable =
-            chain && !assigns && !nested && roots.iter().all(|(_, n)| Self::dollar_static(n));
-        match Self::compile_entries(roots, chain, hints, assigns, resolvable, labels) {
-            Ok(program) => Ok(program),
-            Err(CompilerError::UnexpectedErrorNode) if resolvable => {
-                Self::compile_entries(roots, chain, hints, assigns, false, labels)
-            }
-            Err(e) => Err(e),
-        }
+        Self::stages(roots, Stages::outputs(roots, chain), hints, labels)
     }
 
     pub fn compile_isolated(
@@ -276,50 +357,64 @@ impl<'a> LaneCompiler<'a> {
         hints: Option<&'a Hints>,
         labels: &[u64],
     ) -> Result<Program> {
-        let mut program = Self::compile_entries(roots, false, hints, true, false, labels)?;
-        program.isolated = true;
-        Ok(program)
+        Self::stages(roots, Stages::cells(), hints, labels)
+    }
+
+    pub fn compile_named(
+        roots: &[(&'a str, &'a Node<'a>)],
+        hints: Option<&'a Hints>,
+    ) -> Result<Program> {
+        Self::stages(roots, Stages::named(roots, false)?, hints, &[])
+    }
+
+    pub(super) fn stages(
+        roots: &[(&'a str, &'a Node<'a>)],
+        stages: Stages,
+        hints: Option<&'a Hints>,
+        labels: &[u64],
+    ) -> Result<Program> {
+        match Self::compile_entries(roots, stages, hints, labels) {
+            Err(CompilerError::UnexpectedErrorNode) if stages.exports == Exports::Dollar => {
+                Self::compile_entries(
+                    roots,
+                    Stages {
+                        exports: Exports::DynamicDollar,
+                        ..stages
+                    },
+                    hints,
+                    labels,
+                )
+            }
+            other => other,
+        }
     }
 
     fn compile_entries(
         roots: &[(&'a str, &'a Node<'a>)],
-        chain: bool,
+        stages: Stages,
         hints: Option<&'a Hints>,
-        assigns: bool,
-        resolvable: bool,
         labels: &[u64],
     ) -> Result<Program> {
-        let dynamic = chain && !resolvable;
-        let mut compiler = LaneCompiler {
-            stack: vec![Builder::default()],
-            aliases: Vec::new(),
-            writes_env: dynamic,
-            hints,
-            types: None,
-            keys: Vec::new(),
-            site_keys: Vec::new(),
-            sources: Vec::new(),
-            shared: (!assigns).then(Vec::new),
-            dollar: resolvable.then(Vec::new),
-            named: None,
-            folding: false,
-            pure: Default::default(),
-            assigning: Default::default(),
-            unresolved: false,
-            indexing: chain,
-            draws: Default::default(),
-        };
+        let dynamic = stages.exports == Exports::DynamicDollar;
+        let mut compiler = Self::new(hints, None, false);
+        compiler.writes_env = dynamic;
+        compiler.shared = (!stages.private_locals).then(Vec::new);
+        compiler.dollar = (stages.exports == Exports::Dollar).then(Vec::new);
+        compiler.named = (stages.exports == Exports::Named).then(Vec::new);
+        compiler.indexing = dynamic || compiler.dollar.is_some();
         let mut outputs = Vec::with_capacity(roots.len());
         for (index, (key, root)) in roots.iter().enumerate() {
-            if dynamic && assigns && index > 0 {
-                compiler.emit(Op::Rewind);
-            }
             compiler.emit(Op::Stage {
                 index: index as u32,
             });
+            // Stage revives failed lanes for isolated cells. Rewind afterwards
+            // to discard locals even on those lanes. Only DollarInsert exports.
+            if index > 0 && compiler.writes_env && stages.private_locals {
+                compiler.emit(Op::Rewind);
+            }
             compiler.number(root, labels.get(index).copied().unwrap_or(0));
             let out = compiler.node(root)?;
-            if compiler.unresolved {
+            if compiler.unresolved || (compiler.named.is_some() && compiler.writes_env) {
                 return Err(CompilerError::UnexpectedErrorNode);
             }
             let out = match compiler.top().pinned.contains(&out) {
@@ -336,10 +431,15 @@ impl<'a> LaneCompiler<'a> {
             };
             compiler.top().pinned.push(out);
             outputs.push(out);
-            if let Some(dollar) = compiler.dollar.as_mut() {
-                match dollar.iter_mut().find(|(k, _)| k == key) {
+            let exports = match stages.exports {
+                Exports::Dollar => compiler.dollar.as_mut(),
+                Exports::Named if !key.is_empty() => compiler.named.as_mut(),
+                _ => None,
+            };
+            if let Some(exports) = exports {
+                match exports.iter_mut().find(|(k, _)| k == key) {
                     Some(entry) => entry.1 = out,
-                    None => dollar.push((key.to_string(), out)),
+                    None => exports.push((key.to_string(), out)),
                 }
             }
             if dynamic {
@@ -349,7 +449,7 @@ impl<'a> LaneCompiler<'a> {
                     copy: Self::reads_built(root),
                 });
                 if let Some(shared) = compiler.shared.as_mut() {
-                    shared.retain(|(k, _)| k != "env:$" && !k.starts_with("path:$"));
+                    shared.retain(|(k, _)| !k.reads_dollar());
                 }
             }
         }
@@ -362,86 +462,7 @@ impl<'a> LaneCompiler<'a> {
         builder.program.outputs = outputs;
         builder.program.writes_env = compiler.writes_env;
         builder.program.chain = dynamic;
-        let mut program = builder.seal();
-        program.keys = compiler.keys;
-        let sites = compiler.site_keys.len() as u32;
-        program.site_keys = compiler.site_keys;
-        program.finish(sites);
-        Ok(program)
-    }
-
-    pub fn compile_named(
-        roots: &[(&'a str, &'a Node<'a>)],
-        hints: Option<&'a Hints>,
-    ) -> Result<Program> {
-        let keyed: Vec<&str> = roots
-            .iter()
-            .map(|(k, _)| *k)
-            .filter(|k| !k.is_empty())
-            .collect();
-        let nested = keyed
-            .iter()
-            .any(|a| keyed.iter().any(|b| DotPath::under(b, a)));
-        if nested || roots.iter().any(|(_, n)| Self::assigns(n)) {
-            return Err(CompilerError::UnexpectedErrorNode);
-        }
-        let mut compiler = LaneCompiler {
-            stack: vec![Builder::default()],
-            aliases: Vec::new(),
-            writes_env: false,
-            hints,
-            types: None,
-            keys: Vec::new(),
-            site_keys: Vec::new(),
-            sources: Vec::new(),
-            shared: Some(Vec::new()),
-            dollar: None,
-            named: Some(Vec::new()),
-            folding: false,
-            pure: Default::default(),
-            assigning: Default::default(),
-            unresolved: false,
-            indexing: false,
-            draws: Default::default(),
-        };
-        let mut outputs = Vec::with_capacity(roots.len());
-        for (key, root) in roots {
-            compiler.emit(Op::Stage {
-                index: outputs.len() as u32,
-            });
-            compiler.number(root, 0);
-            let out = compiler.node(root)?;
-            if compiler.unresolved || compiler.writes_env {
-                return Err(CompilerError::UnexpectedErrorNode);
-            }
-            let out = match compiler.top().pinned.contains(&out) {
-                true => {
-                    let kind = compiler.top().kind(out);
-                    let copy = compiler.alloc_kind(kind);
-                    compiler.emit(Op::Move {
-                        dst: copy,
-                        src: out,
-                    });
-                    copy
-                }
-                false => out,
-            };
-            compiler.top().pinned.push(out);
-            outputs.push(out);
-            if let (false, Some(named)) = (key.is_empty(), compiler.named.as_mut()) {
-                match named.iter_mut().find(|(k, _)| k == key) {
-                    Some(entry) => entry.1 = out,
-                    None => named.push((key.to_string(), out)),
-                }
-            }
-        }
-        if outputs.is_empty() {
-            let out = compiler.constant(Const::Null);
-            outputs.push(out);
-        }
-        let mut builder = compiler.stack.pop().unwrap_or_default();
-        builder.program.out = outputs.last().copied().unwrap_or_default();
-        builder.program.outputs = outputs;
+        builder.program.isolated = stages.isolated;
         let mut program = builder.seal();
         program.keys = compiler.keys;
         let sites = compiler.site_keys.len() as u32;
@@ -641,7 +662,7 @@ impl<'a> LaneCompiler<'a> {
         Some(Ok(reg))
     }
 
-    fn cached_load(&mut self, key: &Option<String>) -> Option<Reg> {
+    fn cached_load(&self, key: &Option<Shared<'a>>) -> Option<Reg> {
         let key = key.as_ref()?;
         if self.stack.len() != 1 {
             return None;
@@ -650,7 +671,7 @@ impl<'a> LaneCompiler<'a> {
         shared.iter().find(|(k, _)| k == key).map(|(_, r)| *r)
     }
 
-    fn remember_load(&mut self, key: Option<String>, reg: Reg) {
+    fn remember_load(&mut self, key: Option<Shared<'a>>, reg: Reg) {
         if self.stack.len() != 1 || self.top().mask != 0 {
             return;
         }
@@ -701,7 +722,7 @@ impl<'a> LaneCompiler<'a> {
     }
 
     fn loaded(&mut self, path: &[FetchFastTarget]) -> Reg {
-        let share = Self::path_key(path).map(|k| format!("path:{k}"));
+        let share = Self::path_key(path).map(Shared::Path);
         if let Some(reg) = self.cached_load(&share) {
             return reg;
         }
@@ -1095,9 +1116,11 @@ impl<'a> LaneCompiler<'a> {
         match fused {
             Some((load, key)) => {
                 let memo = match (&key, &value) {
-                    (Some(key), Const::String(text)) if !key.starts_with('$') => {
-                        Some(format!("eq:{not}:{}:{key}:{text}", text.len()))
-                    }
+                    (Some(key), Const::String(text)) if !key.starts_with('$') => Some(Shared::Eq {
+                        not,
+                        key: key.clone(),
+                        text: text.clone(),
+                    }),
                     _ => None,
                 };
                 if let Some(reg) = self.cached_load(&memo) {
@@ -1897,7 +1920,7 @@ impl<'a> LaneCompiler<'a> {
             Node::FunctionCall { .. } | Node::MethodCall { .. }
                 if self.stack.len() == 1 && self.shared.is_some() && self.shareable(node) =>
             {
-                Some(format!("node:{node:?}"))
+                Some(Shared::Call(node))
             }
             _ => None,
         };
@@ -1911,7 +1934,10 @@ impl<'a> LaneCompiler<'a> {
 
     fn shareable(&self, node: &Node) -> bool {
         match node {
-            Node::Null | Node::Bool(_) | Node::Number(_) | Node::String(_) => true,
+            // Decimal equality ignores scale. Preserve expressions that
+            // observe the spelling of scaled values through string conversion.
+            Node::Number(n) => n.scale() == 0 && !n.is_sign_negative(),
+            Node::Null | Node::Bool(_) | Node::String(_) => true,
             Node::Identifier(name) => !name.starts_with('$') && self.named_relation(node).is_none(),
             Node::Member {
                 node: inner,
@@ -2047,7 +2073,7 @@ impl<'a> LaneCompiler<'a> {
             Node::Identifier(v) => match self.lookup_alias(v) {
                 Some(depth) => self.pointer(depth),
                 None => {
-                    let share = Some(format!("env:{v}"));
+                    let share = Some(Shared::Env(v));
                     if let Some(reg) = self.cached_load(&share) {
                         return Ok(reg);
                     }
@@ -2096,7 +2122,7 @@ impl<'a> LaneCompiler<'a> {
                     reg
                 }
                 Some(path) => {
-                    let share = Self::path_key(&path).map(|k| format!("path:{k}"));
+                    let share = Self::path_key(&path).map(Shared::Path);
                     if let Some(reg) = self.cached_load(&share) {
                         return Ok(reg);
                     }

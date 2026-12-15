@@ -689,6 +689,53 @@ impl Op {
 }
 
 impl Program {
+    /// Read sites in instruction order, including dynamic sites without a path.
+    pub fn read_sites(&self) -> impl ExactSizeIterator<Item = Option<&str>> {
+        self.site_keys.iter().map(|key| key.as_deref())
+    }
+
+    pub fn reads(&self) -> impl Iterator<Item = &str> {
+        self.read_sites().flatten()
+    }
+
+    pub fn has_dynamic_scope(&self) -> bool {
+        self.writes_env || self.chain || self.opaque()
+    }
+
+    fn output_registers(&self) -> &[Reg] {
+        if self.outputs.is_empty() {
+            std::slice::from_ref(&self.out)
+        } else {
+            &self.outputs
+        }
+    }
+
+    pub fn output_count(&self) -> usize {
+        self.output_registers().len()
+    }
+
+    pub fn scalar_outputs(&self) -> bool {
+        self.output_registers().iter().all(|&r| {
+            matches!(
+                self.kinds.get(r as usize),
+                Some(Kind::Num | Kind::Bool | Kind::Str)
+            )
+        })
+    }
+
+    /// A coalesced or joined register can hold other values at runtime.
+    /// Expose only kinds guaranteed for all input layouts.
+    pub fn output_kinds(&self) -> impl Iterator<Item = Kind> + '_ {
+        let loose = self.loose();
+        self.output_registers().iter().map(move |&reg| {
+            if loose[reg as usize] {
+                Kind::Dyn
+            } else {
+                self.kinds[reg as usize]
+            }
+        })
+    }
+
     pub fn loose(&self) -> Vec<bool> {
         let mut loose = vec![false; self.kinds.len()];
         let mut changed = true;
@@ -790,6 +837,21 @@ impl Program {
             }
         }
         self.out != reg && !self.outputs.contains(&reg)
+    }
+
+    /// Whether execution depends on the row scope beyond bound column reads.
+    pub fn needs_scope(&self) -> bool {
+        self.has_dynamic_scope() || self.rows
+    }
+
+    /// Calls and closures can make evaluating unused table cells expensive.
+    pub fn has_calls(&self) -> bool {
+        self.steps.iter().any(|step| {
+            matches!(
+                step.op,
+                Op::Call { .. } | Op::Method { .. } | Op::Closure(_) | Op::LoadCall(_)
+            )
+        })
     }
 
     pub fn pure(&self) -> bool {

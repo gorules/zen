@@ -456,8 +456,6 @@ impl LaneProgram {
             };
             let column = &columns[i].1;
             let rest = &segments[split..];
-            // Neither a list nor a struct can vote for a scalar kind.
-            // Avoid materializing up to 256 entire rows just to learn that.
             if !each
                 && rest.is_empty()
                 && matches!(column.values, Values::List { .. } | Values::Struct { .. })
@@ -814,8 +812,6 @@ impl LaneRunner {
         p.site_keys
             .iter()
             .map(|key| match key.as_deref() {
-                // Locals can shadow user reads. Compiler-generated field
-                // slots are immutable inputs and never live in row scope.
                 Some(k) if !p.writes_env || Term::field_at(k).is_some() => bind(k),
                 _ => Binding::Row,
             })

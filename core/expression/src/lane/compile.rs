@@ -253,8 +253,6 @@ impl<'a> LaneCompiler<'a> {
             compiler.emit(Op::Stage {
                 index: index as u32,
             });
-            // Stage revives failed lanes for isolated cells. Rewind afterwards
-            // to discard locals even on those lanes. Only DollarInsert exports.
             if index > 0 && compiler.writes_env && stages.private_locals {
                 compiler.emit(Op::Rewind);
             }
@@ -417,8 +415,6 @@ impl<'a> LaneCompiler<'a> {
         key: String,
         known: Option<Kind>,
     ) -> Reg {
-        // Reuse the item hints collected for map/filter projections. A hint
-        // describes the result, whereas the site binds the list itself.
         let hint = match &path[at + 1..] {
             [] => self.hint_key(format!("{key}[]")),
             [FetchFastTarget::String(field)] if DotPath::plain(field) => {
@@ -464,7 +460,6 @@ impl<'a> LaneCompiler<'a> {
         (end == path.len()).then_some(key)
     }
 
-    // A numeric subscript ends the bindable part of a dot path.
     fn path_prefix(path: &[FetchFastTarget]) -> Option<(String, usize)> {
         let mut key = String::new();
         for (i, p) in path.iter().enumerate() {
@@ -496,8 +491,6 @@ impl<'a> LaneCompiler<'a> {
         if let Some(key) = site_key {
             return self.hint_key(key.to_owned());
         }
-        // Keep the historical type hint for quoted components which cannot
-        // be represented as a plain binding site.
         let mut key = String::new();
         for p in path {
             match p {
@@ -628,8 +621,6 @@ impl<'a> LaneCompiler<'a> {
             Expr::Identifier(v) => Some((Load::Env(v.clone()), Some(v.to_string()))),
             Expr::Member { .. } => self
                 .member_fast(node)
-                // Fused loads consume the whole binding. Indexed reads must
-                // project the selected item before a comparison or call.
                 .filter(|p| {
                     !matches!(p.first(), Some(FetchFastTarget::Root))
                         && !p.iter().any(|t| matches!(t, FetchFastTarget::Number(_)))
@@ -1174,8 +1165,6 @@ impl<'a> LaneCompiler<'a> {
         if let Some(folded) = self.fold(node) {
             return Ok(folded);
         }
-        // A fixed index consumes only one piece. Keep dynamic indices and
-        // delimiters on the ordinary split + fetch path.
         if let Some((input, separator, index)) = self.tree.split_at(node) {
             let src = self.node(input)?;
             return Ok(self.unary(src, Kind::Str, |dst, src| Op::SplitAt {

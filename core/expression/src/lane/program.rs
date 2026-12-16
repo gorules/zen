@@ -221,8 +221,6 @@ pub enum Op {
         path: Box<[FetchFastTarget]>,
         site: u32,
     },
-    // The binding names only the list prefix. Never alias its column as
-    // the result of the entire expression, even when this is the only op.
     Indexed {
         dst: Reg,
         site: u32,
@@ -673,8 +671,6 @@ impl Program {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.sites = sites;
         self.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Only closures and nested field reads need a look ahead. Their
-        // decisions depend on later instructions, which are still untouched.
         for at in 0..self.steps.len() {
             let flag = match &self.steps[at].op {
                 Op::Closure(c) => {

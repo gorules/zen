@@ -80,8 +80,6 @@ impl Effects {
     }
 }
 
-// Including the facts on edges avoids a separate lookup and keeps each
-// child reference the size of a pointer on 64-bit platforms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Id {
     slot: u32,
@@ -231,13 +229,9 @@ struct Capture<'a> {
     aliases: Vec<Option<&'a str>>,
     effects: Effects,
     next_draw: u32,
-    // A substituted term can reference one draw from several scopes.
     shared: Option<Box<Sharing<'a>>>,
 }
 
-// A substitution is a DAG, not a macro expansion. A shared expression
-// can bind to different aliases in different closures, while a shared
-// random site must retain one identity across those scopes.
 #[derive(Default)]
 struct Sharing<'a> {
     nodes: ahash::HashMap<(*const Node<'a>, usize), Id>,
@@ -353,7 +347,6 @@ impl<'a> Capture<'a> {
                 Expr::Root
             }
             Node::TemplateString(items) => {
-                // Interpolation may invoke the string conversion builtin.
                 self.effects.0 |= Effects::FAULT;
                 Expr::TemplateString(self.list(items))
             }
@@ -388,7 +381,6 @@ impl<'a> Capture<'a> {
                         self.effects.0 |= Effects::DYNAMIC_DOLLAR;
                     }
                 } else {
-                    // A runtime subscript can fail conversion to a usable index.
                     self.effects.0 |= Effects::FAULT;
                 }
                 Expr::Member {
@@ -454,8 +446,6 @@ impl<'a> Capture<'a> {
             }
             Node::FunctionCall { kind, arguments } => {
                 let effect = self.call(kind, arguments);
-                // Number in source order before capturing the arguments, even
-                // if optimization later skips a branch or projects an output.
                 let draw = if effect == Effect::Random {
                     let mut next = || {
                         let n = self.next_draw;
@@ -546,9 +536,6 @@ impl<'a> Capture<'a> {
     }
 }
 
-// How a stage exposes its result is independent of how a later stage
-// handles a fault. In particular table outputs and isolated predicates
-// both have private locals but differ in failure behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Exports {
     None,
@@ -759,8 +746,6 @@ impl Plan {
             } => LaneCompiler::stages(tree, roots, *stages, hints, &self.labels),
         }
     }
-    // Projection never renumbers random sites. The planner may remove
-    // independent outputs, but cannot reorder them or change their scope.
     pub fn project(&self, indices: &[usize]) -> Option<Self> {
         let Input::Entries {
             stages,

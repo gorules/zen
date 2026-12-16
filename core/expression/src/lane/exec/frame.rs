@@ -465,9 +465,6 @@ impl<M: LaneSet> Frame<M> {
         self.unpacks.keys.clear();
         self.unpacks.ranges.clear();
         if self.program != program.id || self.capacity < width {
-            // Keep the flat register index for the hot path, but allocate each
-            // typed buffer only through its last register. Width belongs to
-            // this program, never multiply by a previous program's peak.
             let mut end = [0; 6];
             for (reg, kind) in program.kinds.iter().enumerate() {
                 end[*kind as usize] = (reg + 1) * width;
@@ -517,8 +514,6 @@ impl<M: LaneSet> Frame<M> {
                 Self::collect_shapes(layout, &mut self.shapes);
             }
         }
-        // List offsets are local to a block. Reuse their storage without
-        // retaining prior elements. Cached text spans can outlive the block.
         self.items.clear();
         if self.arena.len() > Self::ARENA {
             self.arena.clear();
@@ -730,8 +725,6 @@ impl<M: LaneSet> Frame<M> {
         }
     }
 
-    // Most numbers fit in a scaled i64. Allocate the full-precision buffer
-    // only when a lane needs it, keeping the same index for both formats.
     #[inline]
     fn store_decimal(&mut self, reg: Reg, lane: usize, value: Decimal) {
         let base = self.at(reg, 0);

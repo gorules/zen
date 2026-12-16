@@ -21,8 +21,6 @@ pub(crate) enum Literal<'a> {
 
 impl Effect {
     pub(crate) fn function(kind: &FunctionKind) -> Self {
-        // A new builtin must choose its effect before it can be folded,
-        // shared or assigned a position in the random stream.
         match kind {
             FunctionKind::Internal(function) => {
                 use InternalFunction::*;
@@ -45,7 +43,6 @@ impl Effect {
                     }
                 }
             }
-            // The effects of a closure come from its body.
             FunctionKind::Closure(_) => Self::Pure,
         }
     }

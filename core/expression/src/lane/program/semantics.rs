@@ -7,8 +7,6 @@ use super::{
 use crate::lane::effect::Effect;
 use std::sync::Arc;
 
-// Borrow operands directly. In particular, a closure reads the parent side
-// of its imports. Its child registers live in a different frame.
 enum Inputs<'a> {
     Empty,
     One(Reg),
@@ -20,8 +18,6 @@ enum Inputs<'a> {
     Numeric(&'a Operand, &'a Operand),
     Operands(&'a [Operand]),
     Closure(&'a ClosureOp),
-    // These instructions can pass an exceptional value through to a
-    // register whose preferred storage kind is more specific.
     Forward(Reg),
     Merge(Reg, Reg),
 }
@@ -41,7 +37,6 @@ impl Inputs<'_> {
             Self::Arguments(args) => args.iter().any(|i| matches!(i, Input::Reg(r) if *r == reg)),
             Self::Numeric(a, b) => operand(a) || operand(b),
             Self::Operands(items) => items.iter().any(operand),
-            // With a direct load, list is scratch space, not an input.
             Self::Closure(c) => {
                 (c.source.is_none() && c.list == reg)
                     || c.imports.iter().any(|(from, _)| *from == reg)
@@ -52,7 +47,6 @@ impl Inputs<'_> {
 
 enum Access<'a> {
     Local,
-    // These shortcuts leave unhandled lanes to masked fallback instructions.
     Column(u32),
     Scope,
     Read {
@@ -124,8 +118,6 @@ impl<'a> Semantics<'a> {
 }
 
 impl Op {
-    // Inlining lets each query use only the fields it needs. Nothing is
-    // allocated or added to the instruction stream.
     #[inline(always)]
     fn semantics(&self) -> Semantics<'_> {
         use Inputs::{Empty, One, Pair, Three};
@@ -149,8 +141,6 @@ impl Op {
             Op::LoadIn { dst, a, load, site } => {
                 S::write(*dst, One(*a)).access(Access::load(*site, load))
             }
-            // The load and call share an internal scratch register. It is
-            // produced inside the instruction, never an incoming operand.
             Op::LoadCall(c) => S::write(c.dst, Empty)
                 .access(Access::load(c.site, &c.load))
                 .builtin(Effect::function(&c.kind)),
@@ -265,8 +255,6 @@ impl Program {
         self.calls_match(|effect| effect == Effect::Pure)
     }
 
-    // Closure bodies share the outer program's site indices. A scope
-    // operation needs the full row regardless of the input bindings.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn can_bind(&self, accept: &mut impl FnMut(u32, Option<&Arc<str>>) -> bool) -> bool {
         self.steps.iter().all(|step| {
@@ -315,8 +303,6 @@ impl Program {
         loose
     }
 
-    // Most programs have no exceptions. Keep output queries allocation-free
-    // until the first typed register can receive an untyped value.
     pub(super) fn loose_registers(&self) -> Vec<bool> {
         let mut loose = Vec::new();
         let mut changed = true;
@@ -328,8 +314,6 @@ impl Program {
                 let marked = |reg: Reg| loose.get(reg as usize) == Some(&true);
                 let from = match op.inputs {
                     Inputs::Forward(a) => self.kinds[a as usize] == Kind::Dyn || marked(a),
-                    // A typed merge can have a dynamic register for a null
-                    // literal. Only propagate exceptions from typed arms.
                     Inputs::Merge(a, b) => marked(a) || marked(b),
                     _ => continue,
                 };

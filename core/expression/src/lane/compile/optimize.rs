@@ -197,8 +197,6 @@ impl LaneCompiler<'_> {
     }
 
     fn fold_value(&self, node: Id) -> Option<Const> {
-        // Literal nodes already have a direct instruction. Probing them with
-        // literal() would allocate and immediately discard string constants.
         if self.folding
             || matches!(
                 &self.tree[node],
@@ -226,8 +224,6 @@ impl LaneCompiler<'_> {
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn shareable(&self, node: Id) -> bool {
         match &self.tree[node] {
-            // Decimal equality ignores scale. Preserve expressions that
-            // observe the spelling of scaled values through string conversion.
             Expr::Number(n) => n.scale() == 0 && !n.is_sign_negative(),
             Expr::Null | Expr::Bool(_) | Expr::String(_) => true,
             Expr::Identifier(name) => !name.starts_with('$') && self.linked(node).is_none(),
@@ -273,8 +269,6 @@ impl LaneCompiler<'_> {
 }
 
 impl Tree {
-    // Only compare subtrees admitted by the compiler's sharing policy.
-    // Two equal expressions can have distinct ids after separate parses.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn same_call(&self, a: Id, b: Id) -> bool {
         use Expr::*;

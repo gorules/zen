@@ -389,7 +389,6 @@ impl Output {
                     self.bits[self.rows / 64] = (1 << tail) - 1;
                 }
             }
-            // reset already initialized these values.
             (Kind::Bool, Const::Bool(false)) | (Kind::Dyn, Const::Null) => {}
             (Kind::Str, Const::String(text)) if !self.coding => {
                 self.repeat_text(text.as_bytes(), self.rows);

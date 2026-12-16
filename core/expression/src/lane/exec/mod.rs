@@ -312,7 +312,6 @@ impl Executor {
         Self::execute(program, frames, ctx);
     }
 
-    // The column context already holds the block offset. Local rows always start at zero.
     pub(super) fn run_dense<M: LaneSet>(
         program: &Program,
         frames: &mut [Frame<M>],
@@ -1392,8 +1391,6 @@ impl Executor {
                     f.fail(lane, error.clone());
                 }
             }
-            // The main dispatch always handles these operations. Keep this
-            // exhaustive so a new opcode cannot silently skip execution.
             Op::Branch { .. }
             | Op::Stage { .. }
             | Op::Num { .. }

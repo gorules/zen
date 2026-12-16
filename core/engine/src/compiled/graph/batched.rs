@@ -223,10 +223,13 @@ impl CompiledGraph {
                 let Some(slice) = facts.get(start..end) else {
                     continue;
                 };
-                walked[row] = if looped {
-                    Fact::Items(Rc::from(slice))
-                } else {
-                    slice.first().cloned().unwrap_or_default()
+                // A failed loop reports the first failing call as the
+                // cause. Later siblings may have run in the same kernel,
+                // but their recordings do not belong to the failed result.
+                walked[row] = match outputs[start..end].iter().position(Result::is_err) {
+                    Some(failed) => slice[failed].clone(),
+                    None if looped => Fact::Items(Rc::from(slice)),
+                    None => slice.first().cloned().unwrap_or_default(),
                 };
             }
         }

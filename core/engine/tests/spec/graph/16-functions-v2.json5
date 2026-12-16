@@ -769,8 +769,8 @@ export const handler = async (input) => {
 };"""}],
   },
   cases: [
-    [{v: 1}, {logged: true, v: 1}],
-    [{}, {logged: true}],
+    {input: {v: 1}, output: {logged: true, v: 1}, engines: {modes: ["traced"], intended: true, why: "the release walker throws while tracing a circular log argument. V2 preserves the handler result"}},
+    {input: {}, output: {logged: true}, engines: {modes: ["traced"], intended: true, why: "the release walker throws while tracing a circular log argument. V2 preserves the handler result"}},
   ],
 }
 

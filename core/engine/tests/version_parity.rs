@@ -1305,6 +1305,53 @@ fn writes_are_visible_in_order_but_dollar_reads_take_a_copy() {
 }
 
 #[test]
+fn graph_history_reads_the_replaced_array_in_order() {
+    let graph = expressions(&[
+        ("before", "box.items"),
+        ("alias", "box"),
+        ("alias.items", "[box.items[1], box.items[0]]"),
+        ("after", "box.items"),
+        (
+            "restored",
+            "[$nodes.in.box.items[1], $nodes.in.box.items[0]]",
+        ),
+    ]);
+    let expected = |n: i64| {
+        json!({
+            "before": [null, n],
+            "alias": {"items": [n, null]},
+            "after": [n, null],
+            "restored": [null, n],
+        })
+    };
+    same_on_every_path(&graph, &json!({"box":{"items":[null, 0]}}), expected(0));
+
+    use zen_engine::columns::{Column, Columns, Values};
+    let decision = engine_with(EngineVersion::V2, &[])
+        .create_decision(Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let boxes: Vec<_> = (0..65)
+        .map(|n| Variable::from(json!({"items": [null, n]})))
+        .collect();
+    let columns = Columns::new(boxes.len()).column("box", Column::new(Values::Any(&boxes)));
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let out = runtime.block_on(decision.evaluate_columns(&columns, options));
+        for (i, input) in boxes.iter().enumerate() {
+            assert!(out.errors[i].is_none());
+            assert_eq!(out.row(i).to_value(), expected(i as i64), "row {i}");
+            assert_eq!(input.to_value(), json!({"items": [null, i]}));
+        }
+    }
+}
+
+#[test]
 fn assembling_outputs_does_not_replay_an_earlier_write_over_a_later_one() {
     same_on_every_path(
         &expressions(&[

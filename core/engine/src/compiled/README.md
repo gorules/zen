@@ -2,6 +2,14 @@
 
 `EngineVersion` selects the V1 walker or the V2 compiler. The default remains V1. A caller can select V2 with `.with_version(EngineVersion::V2)`. The shapes of an input and the choice to trace are evaluation details. They must not select a different set of language rules.
 
+The same flag applies to single, batch and native column calls. A bulk caller that previously relied on automatic compilation must now select V2 explicitly. V1 evaluates each row in input order and adapts its results and legacy traces to the requested output. V2 resolves a dynamic policy and its imports once per nonempty batch. A later invocation can see updated documents.
+
+## From input to output
+
+[Input](input.rs) borrows columns, their presence masks, the evaluation context and any original rows. Row adapters can specialize for a single input. A nested graph takes its layout from the current call so that a previous caller cannot change the order of its fields. A null policy request denotes an empty record.
+
+A selection maps compact rows to their original positions. Use that mapping both to pick the evaluation context, including random streams, and to place results, failures and traces. The graph and policy schedules share this contract while keeping their own traversal rules.
+
 ## Where a change belongs
 
 | Concern | Owner |
@@ -43,6 +51,12 @@ input the sheet can keep a nullable leaf in the same run when its enclosing
 record is present throughout. A group carries its original indices through
 evaluation, failure reporting and trace placement.
 
+For irregular native columns, partition the rows by structural presence and
+shape. Project plain fields from the original buffers and gather typed leaves
+only for a subset. Repack complex fields where necessary and preserve an empty
+record even when every child is missing. Overlapping or escaped paths use the
+row adapter so path resolution retains its original order.
+
 A policy member commit is visible to earlier references to that member.
 Invalidate projected lists when a materialized member changes. A committed
 null remains enumerable, even in a condition returning a scalar. An expression
@@ -65,6 +79,13 @@ The read plan expands unconditional dependencies. A `Select` determines which ar
 
 ## Observation and lifetime
 
+The running graph or policy owns an optional typed recorder. Use
+[`self.trace.record(|recorder| …)`](trace/record.rs) to build an event only
+when capture is enabled. Keep trace-only copies and timing inside the enabled
+path. Subdecisions use the same child calls and loop spans with tracing on or
+off. A failed loop reports the first failing child. A host function can still
+observe its trace configuration or the clock.
+
 Tracing consumes the chosen events and values. In a mixed batch, [policy capture](policy/columnar/trace.rs) selects commits and condition results for the requested rows and keeps their original identifiers. Rendering must not rerun a rule or change the result. Keep independent assertions on rule, value and ownership alongside golden comparisons.
 
 [JavaScript reuse](host/function/purity.rs) is conservative. A binding is local only in its lexical scope. Handlers that can carry shared state between calls require fresh execution state. Treat external effects, time and host integrations separately from row isolation.
@@ -73,6 +94,7 @@ Graph layout caches and continuation trees have admission limits. A full budget 
 
 ## Checking a change
 
+* [Compiled API tests](../../tests/compiled_api.rs) cover version routing, dynamic imports and irregular columns. [Subdecision tests](../../tests/columnar_subdecisions.rs) cover child calls with tracing on and off.
 * [Test controls](controls.rs) compare physical paths against the same logical answers. They are thread-local and test-only. Poll the full evaluation future on the same thread.
 * [Version parity](../../tests/version_parity.rs) and [policy parity](../../tests/policy_parity.rs) exercise public entry points. Check equivalent inputs, neighboring failures, repeated calls, trace settings and mask boundaries. Compare arrays in order and distinguish missing from null. A success on only one side is a finding.
 * For warm columns, run the ignored [matrix](../../tests/bench_matrix.rs) with `BENCH_STREAM=1`, select cases with `BENCH_CASE` and choose rows with `BENCH_ROWS`. The timed kernel includes dropping the returned columns. Packing, first execution, full row consumption and trace encoding are separate. Inspect skipped layouts and row errors before comparing times.

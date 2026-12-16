@@ -19,6 +19,7 @@ struct Natives<'js> {
     get_time: Function<'js>,
     set_time: Function<'js>,
     parse: Function<'js>,
+    construct: Function<'js>,
     machine_offset: Function<'js>,
 }
 
@@ -28,6 +29,7 @@ impl<'js> Trace<'js> for Natives<'js> {
         self.get_time.trace(tracer);
         self.set_time.trace(tracer);
         self.parse.trace(tracer);
+        self.construct.trace(tracer);
         self.machine_offset.trace(tracer);
     }
 }
@@ -144,7 +146,14 @@ impl<'js> JsClass<'js> for Pinned<'js> {
                 let text = params
                     .arg(0)
                     .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-                scope.parse(text)?.into_js(ctx)
+                if scope.host_zone() {
+                    scope
+                        .natives
+                        .parse
+                        .call((This(scope.natives.native.clone()), text))
+                } else {
+                    scope.parse(text)?.into_js(ctx)
+                }
             }
         }
     }
@@ -467,7 +476,17 @@ impl<'js> Scope<'_, 'js> {
 }
 
 impl<'js> Scope<'_, 'js> {
+    fn host_zone(&self) -> bool {
+        self.state
+            .slot
+            .current()
+            .is_none_or(|ctx| !ctx.timezone_pinned())
+    }
+
     fn load(&self) -> Result<()> {
+        if self.host_zone() {
+            return Ok(());
+        }
         if self.state.loaded.replace(true) {
             return Ok(());
         }
@@ -494,6 +513,17 @@ impl<'js> Scope<'_, 'js> {
             let date: Object<'js> = native.construct((self.state.slot.now(),))?;
             return self.invoke(date.get("toString")?, date.into_value());
         }
+        // Without an explicit zone, preserve the runtime's native calendar,
+        // coercions and prototype. Only the zero-argument clock is pinned.
+        if params.len() > 0 && self.host_zone() {
+            let args: Vec<_> = (0..params.len()).filter_map(|i| params.arg(i)).collect();
+            let target = if target == function {
+                native.clone().into_value()
+            } else {
+                target
+            };
+            return self.natives.construct.call((native.clone(), args, target));
+        }
         let t = match (params.len(), params.arg(0)) {
             (1, Some(first)) => match first.as_number() {
                 Some(t) => t,
@@ -505,9 +535,9 @@ impl<'js> Scope<'_, 'js> {
         if target == function {
             return native.construct((t,));
         }
-        let reflect: Object<'js> = self.ctx.globals().get("Reflect")?;
-        let construct: Function<'js> = reflect.get("construct")?;
-        construct.call((native.clone(), vec![t], target))
+        self.natives
+            .construct
+            .call((native.clone(), vec![t], target))
     }
 }
 
@@ -518,6 +548,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, slot: &JsSlot) -> Result<()> {
     let natives = Natives {
         get_time: proto.get("getTime")?,
         set_time: proto.get("setTime")?,
+        construct: globals.get::<_, Object>("Reflect")?.get("construct")?,
         machine_offset: proto.get("getTimezoneOffset")?,
         parse: native.get("parse")?,
         native: native.clone(),

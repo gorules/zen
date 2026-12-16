@@ -19,7 +19,7 @@ use rquickjs::prelude::Func;
 use rquickjs::promise::MaybePromise;
 use rquickjs::{
     async_with, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, IntoJs, Module, Object,
-    Persistent, Type, Value,
+    Persistent, Value,
 };
 use std::rc::Rc;
 use zen_expression::context::EvaluationContext;
@@ -238,44 +238,24 @@ async fn bounded<'js, T>(
 ) -> FunctionResult<T> {
     let mut future = pin!(future);
     let mut timer: Option<Pin<Box<dyn Future<Output = ()>>>> = None;
-    let settled = poll_fn(|cx| loop {
+    // Yield to the runtime after registering the promise. It drains JS
+    // microtasks and polls host futures in order before reading the result.
+    let caught = poll_fn(|cx| {
         if let Poll::Ready(result) = future.as_mut().poll(cx) {
-            return Poll::Ready(Ok(result));
+            return Poll::Ready(result.catch(ctx).map_err(FunctionError::from));
         }
-        let Some(timer) = timer.as_mut() else {
-            if ctx.execute_pending_job() {
-                let thrown = ctx.catch();
-                if !matches!(
-                    thrown.type_of(),
-                    Type::Uninitialized | Type::Null | Type::Undefined
-                ) {
-                    return Poll::Ready(Err(Some(thrown)));
-                }
-                continue;
-            }
-            if Waiting::any() {
-                return Poll::Pending;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            timer = Some(Box::pin(sleep(remaining)));
-            continue;
-        };
         if Waiting::any() {
             return Poll::Pending;
         }
-        return match timer.as_mut().poll(cx) {
-            Poll::Ready(()) => Poll::Ready(Err(None)),
+        let timer = timer.get_or_insert_with(|| {
+            Box::pin(sleep(deadline.saturating_duration_since(Instant::now())))
+        });
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(FunctionError::Caught(TIMED_OUT.to_string()))),
             Poll::Pending => Poll::Pending,
-        };
+        }
     })
     .await;
-    let caught = match settled {
-        Ok(result) => result.catch(ctx).map_err(FunctionError::from),
-        Err(Some(thrown)) => Err::<T, _>(ctx.throw(thrown))
-            .catch(ctx)
-            .map_err(FunctionError::from),
-        Err(None) => Err(FunctionError::Caught(TIMED_OUT.to_string())),
-    };
     match caught {
         Err(_) if Instant::now() >= deadline => Err(FunctionError::Caught(TIMED_OUT.to_string())),
         other => other,

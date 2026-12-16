@@ -28,6 +28,7 @@ pub(super) enum Body {
         keys: Arc<[Arc<str>]>,
     },
     Table(Box<Table>),
+    Invalid(Arc<str>),
 }
 
 pub(super) struct Transform {
@@ -78,6 +79,8 @@ pub(super) enum Condition {
 pub(super) struct Slot {
     pub(super) node: Arc<DecisionNode>,
     step: OnceLock<Step>,
+    subdecision: bool,
+    preceding_index: Option<crate::nodes::decision_table::index::TableIndex>,
 }
 
 impl Slot {
@@ -119,7 +122,23 @@ impl Slot {
     }
 
     pub(super) fn step(&self) -> &Step {
-        self.step.get_or_init(|| CompiledGraph::step(&self.node))
+        self.step.get_or_init(|| {
+            let mut step = CompiledGraph::step(&self.node);
+            if let (
+                index,
+                Kind::Node {
+                    body: Body::Table(table),
+                    ..
+                },
+                DecisionNodeKind::DecisionTableNode { content },
+            ) = (&self.preceding_index, &mut step.kind, &self.node.kind)
+            {
+                if self.subdecision {
+                    table.bind_index(content, index.as_ref())
+                }
+            }
+            step
+        })
     }
 }
 
@@ -238,6 +257,7 @@ impl CompiledGraph {
 
         let mut dictionaries = false;
         let mut steps: Vec<Option<Slot>> = Vec::new();
+        let mut tables = ahash::HashMap::default();
         for nid in graph.node_indices() {
             let node = graph[nid].clone();
             dictionaries |= Self::dictionary(&node);
@@ -245,7 +265,18 @@ impl CompiledGraph {
             if steps.len() <= index {
                 steps.resize_with(index + 1, || None);
             }
+            let preceding_index = match &graph[nid].kind {
+                DecisionNodeKind::DecisionTableNode { content } => {
+                    use crate::nodes::decision_table::index::TableIndex;
+                    tables
+                        .insert(node.id.clone(), content)
+                        .and_then(|previous| TableIndex::build(&previous.inputs, &previous.rules))
+                }
+                _ => None,
+            };
             steps[index] = Some(Slot {
+                subdecision: content.subdecision,
+                preceding_index,
                 node,
                 step: OnceLock::new(),
             });
@@ -338,8 +369,17 @@ impl CompiledGraph {
             LaneProgram::compile_object(&refs, &labels)
         } else {
             LaneProgram::compile_many_located(&refs, true, &labels)
-        }
-        .map_err(|e| e.to_string())?;
+        };
+        let program = match program {
+            Ok(program) => program,
+            Err(e) if transform.looped => {
+                return Ok(Kind::Node {
+                    body: Body::Invalid(Arc::from(e.to_string())),
+                    transform: Box::new(transform),
+                })
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let empty: Box<[bool]> = expanded
             .iter()
             .map(|(_, _, fragment)| fragment.trim() == "{}")
@@ -415,10 +455,14 @@ impl CompiledGraph {
             Ok(transform) => transform,
             Err(why) => return Ok(Kind::Fail(Arc::from(why))),
         };
-        let table = Table::compile(TableIr::graph(content).at(node))?;
+        let body = match Table::compile(TableIr::graph(content).at(node)) {
+            Ok(table) => Body::Table(Box::new(table.order_fields(content))),
+            Err(e) if transform.looped => Body::Invalid(Arc::from(e)),
+            Err(e) => return Err(e),
+        };
         sources.extend(extra);
         Ok(Kind::Node {
-            body: Body::Table(Box::new(table)),
+            body,
             transform: Box::new(transform),
         })
     }
@@ -488,7 +532,7 @@ impl CompiledGraph {
                         .program()
                         .reads()
                         .all(|key| Self::rebased(&base, key).is_some()),
-                    Body::Table(_) => false,
+                    Body::Table(_) | Body::Invalid(_) => false,
                 };
                 if !mappable {
                     transform.base = None;
@@ -507,6 +551,7 @@ impl CompiledGraph {
                 match body {
                     Body::Expression { program, .. } => programs.push(program),
                     Body::Table(table) => programs.extend(table.programs()),
+                    Body::Invalid(_) => {}
                 }
                 programs.extend(transform.input_field.iter().map(|(p, _)| p));
             }

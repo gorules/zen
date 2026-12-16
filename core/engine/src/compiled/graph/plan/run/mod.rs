@@ -279,6 +279,15 @@ impl<'a> Run<'_, 'a> {
                 }
                 Op::PrivateInput(slot) => {
                     let input = self.store.leaf(*slot);
+                    if !seg.nested.shared_writes
+                        && !matches!(
+                            input.column().values,
+                            zen_expression::lane::Values::Struct { .. }
+                                | zen_expression::lane::Values::List { .. }
+                        )
+                    {
+                        continue;
+                    }
                     let values = (0..self.store.rows)
                         .map(|row| {
                             let value = input.get(row);
@@ -395,6 +404,7 @@ impl<'a> Run<'_, 'a> {
                     false => self.flattened(refs[0].1, positions),
                 };
                 self.store.groups.push(Group {
+                    materialized: true,
                     positions: positions.cloned(),
                     leaves,
                 });
@@ -415,6 +425,7 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect();
                 self.store.groups.push(Group {
+                    materialized: false,
                     positions: positions.cloned(),
                     leaves,
                 });
@@ -478,8 +489,15 @@ impl<'a> Run<'_, 'a> {
             Op::Table(table) => {
                 self.store.laned += 1;
                 self.table(seg, table, positions);
-                if seg.nested.shared_writes {
-                    for &slot in &table.outs {
+                for &slot in &table.outs {
+                    // Returning an object from a table produces an independent
+                    // value. A pass-through patch can observe this via null deletes.
+                    if seg.nested.shared_writes
+                        || (!matches!(table.mode, super::TableMode::Rows)
+                            && self.store.slots[slot as usize]
+                                .as_ref()
+                                .is_some_and(Leaf::objects))
+                    {
                         self.retain_output(slot, true);
                     }
                 }

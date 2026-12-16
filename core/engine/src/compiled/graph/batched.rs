@@ -193,8 +193,11 @@ impl CompiledGraph {
                         extensions.context.rows(&rows)
                     }
                 };
-                let writes =
-                    looped && Call::compiled(&graph).is_ok_and(|child| child.plan().shared_writes);
+                let writes = looped
+                    && Call::compiled(&graph).is_ok_and(|child| {
+                        child.plan().shared_writes
+                            || super::plan::subgraphs::Subgraphs::wanted(child)
+                    });
                 let mut outputs = Vec::new();
                 for batch in spans.batches(&calls, writes) {
                     let local = if batch.start == 0 {

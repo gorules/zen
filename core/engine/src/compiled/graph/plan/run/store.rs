@@ -109,6 +109,7 @@ pub(super) struct View<'v> {
 pub(super) type Origin<'s, 'a> = Option<(&'s Leaf<'a>, &'s Option<Rc<[u64]>>)>;
 
 pub(super) struct Group<'a> {
+    pub materialized: bool,
     pub positions: Option<Rc<[usize]>>,
     pub leaves: Vec<Flat<'a>>,
 }
@@ -708,7 +709,7 @@ impl<'a> Store<'a> {
     pub(super) fn object(shape: &Shaped<'a>, row: usize) -> Variable {
         if let Some((leaf, present)) = &shape.leaf {
             if Bits::get(present, row) {
-                return leaf.get(row);
+                return leaf.shared(row);
             }
         }
         if !shape.obj.as_ref().is_some_and(|obj| Bits::get(obj, row)) {

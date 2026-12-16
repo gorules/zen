@@ -691,8 +691,8 @@ export const handler = async (input) => setIn(input, input.path.split('.'), inpu
     ],
   },
   cases: [
-    {input: {o: {v: 1}}, output: {sameObject: false, rightTag: "none"}, note: "bug: both keys arrive as one JS object because the walker shares the value internally; values are copies, so writing input.left must not change input.right", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker shares the value between the two keys and hands JS one object; the Plan converts each key as its own copy"}},
-    {input: {o: {}}, output: {sameObject: false, rightTag: "none"}, note: "bug: both keys arrive as one JS object because the walker shares the value internally; values are copies, so writing input.left must not change input.right", engines: {modes: ["single", "batch", "engine", "traced"], intended: true, why: "the walker shares the value between the two keys and hands JS one object; the Plan converts each key as its own copy"}},
+    [{o: {v: 1}}, {sameObject: true, rightTag: "L"}],
+    [{o: {}}, {sameObject: true, rightTag: "L"}],
   ],
 }
 

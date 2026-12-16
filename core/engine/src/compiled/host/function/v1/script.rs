@@ -136,7 +136,7 @@ impl Session {
                 true => format!("{layout};main(({}))", Self::ROW),
                 false => format!("{layout};main({args_str})"),
             };
-            ctx.eval::<(), _>("globalThis[Symbol.for('zen.begin')]();")
+            ctx.eval::<(), _>("this[this.Symbol.for('zen.begin')]();")
                 .map_err(|e| map_js_error(&ctx, e))?;
             ctx.eval::<String, _>(script)
                 .map_err(|e| map_js_error(&ctx, e))

@@ -18,6 +18,32 @@ impl<'a> Run<'_, 'a> {
         let mut store = store;
         let mut groups = std::mem::take(&mut store.groups);
         groups.retain(|group| group.positions.as_ref().is_none_or(|p| !p.is_empty()));
+        // Structural output masks can omit top-level nulls. An ending
+        // that replaced an array with an object has already been reduced,
+        // so its explicit nulls are data. Reconcile only mixed branches.
+        let materialized = groups.iter().any(|g| g.materialized);
+        if materialized && groups.len() > 1 {
+            for group in groups.iter_mut().filter(|g| !g.materialized) {
+                for (path, leaf, mask) in &mut group.leaves {
+                    if path.contains('.') {
+                        continue;
+                    }
+                    let mut bits = vec![0; rows.div_ceil(64)];
+                    let mark = |row| {
+                        if mask.as_ref().is_none_or(|m| Bits::get(m, row))
+                            && !matches!(leaf.get(row), zen_expression::Variable::Null)
+                        {
+                            Bits::set(&mut bits, row, true);
+                        }
+                    };
+                    match &group.positions {
+                        Some(at) => at.iter().copied().for_each(mark),
+                        None => (0..rows).for_each(mark),
+                    }
+                    *mask = Some(bits.into());
+                }
+            }
+        }
         let finish = |leaf: &Leaf<'a>, presence: &Option<Rc<[u64]>>| match presence {
             None => leaf.clone(),
             Some(mask) => Leaf::masked(leaf.clone(), mask),
@@ -26,6 +52,7 @@ impl<'a> Run<'_, 'a> {
             [Group {
                 positions: None,
                 leaves,
+                ..
             }] => leaves
                 .iter()
                 .map(|(path, leaf, presence)| {
@@ -42,7 +69,7 @@ impl<'a> Run<'_, 'a> {
                         .into_iter()
                         .map(|(path, leaf, presence)| {
                             let leaf = finish(&leaf, &presence);
-                            (path, OutputColumn::planned(leaf, presence))
+                            (path, OutputColumn::planned(leaf, presence, materialized))
                         })
                         .collect();
                     if let Some(positions) = group.positions {
@@ -233,6 +260,7 @@ impl<'a> Run<'_, 'a> {
                                 false => leaf,
                             },
                             presence,
+                            materialized,
                         ),
                     )
                 })

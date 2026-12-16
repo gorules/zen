@@ -24,7 +24,9 @@ globalThis.main = (input) => JSON.stringify({
     log,
 });
 
-globalThis[Symbol.for('zen.begin')] = () => {
-    globalThis.now = Date.now();
+const root = globalThis;
+const clock = Date.now;
+root[Symbol.for('zen.begin')] = () => {
+    root.now = clock();
     log.length = 0;
 };

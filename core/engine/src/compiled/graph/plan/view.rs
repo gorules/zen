@@ -65,8 +65,22 @@ pub(crate) struct Ref {
     pub present: M,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Identity(usize);
+
+impl Default for Identity {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct Node {
+    // Two distinct projections can use the same leaf slots. Only an alias
+    // of the original object may elide the nested null-delete operation.
+    pub identity: Identity,
     pub leaf: Option<Ref>,
     pub obj: Option<M>,
     pub fields: Vec<(Arc<str>, Node)>,
@@ -247,13 +261,14 @@ pub(crate) trait Slots {
     fn compact_order(&mut self, width: usize, entries: Vec<(usize, M)>, ranks: Arc<[(usize, M)]>);
     fn select(&mut self, a: Ref, b: Ref, take: M, present: M) -> SlotId;
     fn settle(&mut self, a: Ref, b: Ref, take: M, rows: M) -> SlotId;
-    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId;
     fn equal(&mut self, a: Node, b: Node, rows: M, nulls: Vec<[Ref; 2]>, out: M);
+    fn merge_rows(&mut self, a: Node, b: Node, parts: [M; 3], present: M, level: Level) -> SlotId;
 }
 
 impl Node {
     pub fn root(obj: M) -> Node {
         Node {
+            identity: Default::default(),
             leaf: None,
             obj: Some(obj),
             fields: Vec::new(),
@@ -263,6 +278,7 @@ impl Node {
 
     pub fn leaf(leaf: Ref) -> Node {
         Node {
+            identity: Default::default(),
             leaf: Some(leaf),
             obj: None,
             fields: Vec::new(),
@@ -441,6 +457,7 @@ impl Node {
         let mut current = node;
         while let Some(last) = segments.pop() {
             current = Node {
+                identity: Default::default(),
                 leaf: None,
                 obj: Some(M::All),
                 fields: vec![(Arc::from(last), current)],
@@ -485,6 +502,7 @@ impl Node {
         let left = masks.and(ra, oa);
         let both = masks.or(ob, left);
         node.obj = Some(both);
+        node.identity = a.identity.clone();
         let same = match level {
             Level::Patch => M::None,
             _ => Self::equal(a, b, rr, level, masks, slots),
@@ -502,6 +520,11 @@ impl Node {
         masks: &mut Masks,
         slots: &mut dyn Slots,
     ) -> M {
+        // Only descendants of the same object can still alias after
+        // a pass-through. Equal independent projections are merge patches.
+        if a.identity != b.identity {
+            return M::None;
+        }
         if rows == M::None || a == b {
             return rows;
         }
@@ -647,6 +670,7 @@ impl Node {
                 let parts = [masks.and_not(rr, same), rb, masks.or(ra, same)];
                 let slot = slots.merge_rows(a.clone(), b.clone(), parts, present, level);
                 return Node {
+                    identity: Default::default(),
                     leaf: Some(Ref { slot, present }),
                     obj: None,
                     fields: Vec::new(),
@@ -675,8 +699,8 @@ impl Node {
         let settle = match (a.leaf, b.leaf) {
             (Some(x), Some(y))
                 if x.slot != y.slot
-                    && slots.shape(x.slot).numeric()
-                    && slots.shape(y.slot).numeric() =>
+                    && (slots.shape(x.slot).numeric() || slots.shape(x.slot) == Shape::List)
+                    && (slots.shape(y.slot).numeric() || slots.shape(y.slot) == Shape::List) =>
             {
                 masks.and(set_b, pa)
             }
@@ -745,6 +769,13 @@ impl Node {
             }
         };
         Node {
+            identity: if a.empty() {
+                b.identity.clone()
+            } else if b.empty() || a.identity == b.identity {
+                a.identity.clone()
+            } else {
+                Default::default()
+            },
             leaf,
             obj: (obj != M::None).then_some(obj),
             order: Self::merge_order(a, b, &fields, masks, slots),
@@ -829,6 +860,11 @@ impl Node {
             })
             .collect();
         Node {
+            identity: if a.identity == b.identity {
+                a.identity.clone()
+            } else {
+                Default::default()
+            },
             leaf,
             obj,
             order: Self::merge_order(a, b, &fields, masks, slots),

@@ -28,7 +28,9 @@ impl Prepared {
         if let Some(ready) = self.kept(key, &source) {
             return ready;
         }
-        let ready = Content::loaded(Arc::new(Content::of(&source)), loader).await;
+        let mut nested = Content::of(&source);
+        nested.subdecision = true;
+        let ready = Content::loaded(Arc::new(nested), loader).await;
         if !ready.schemas_failed() {
             if let Ok(mut graphs) = self.graphs.lock() {
                 graphs.insert(

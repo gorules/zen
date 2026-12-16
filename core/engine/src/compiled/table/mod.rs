@@ -3,6 +3,7 @@ mod collect;
 mod dispatch;
 mod first;
 mod fused;
+mod ordered;
 mod profile;
 mod strict;
 
@@ -162,6 +163,7 @@ type Keyed<'k, T> = (Cow<'k, [u64]>, Rc<[T]>);
 type Found<'k> = (Rc<Dict>, Cow<'k, [u64]>, Cow<'k, [u64]>);
 
 pub(crate) struct Table {
+    ordered: Option<Box<ordered::Ordered>>,
     origins: Vec<u32>,
     id: u64,
     profile: Profile,
@@ -335,6 +337,7 @@ impl Table {
             }
         }
         let mut table = Self {
+            ordered: None,
             origins,
             id: Self::next_id(),
             profile: ir.profile,
@@ -1307,6 +1310,9 @@ impl Table {
     }
 
     pub fn evaluate(&self, runner: &mut LaneRunner, bound: &Bound) -> Vec<TableOut> {
+        if let Some(table) = &self.ordered {
+            return self.walk(table, bound);
+        }
         let rows = bound.rows();
         match self.hit {
             Hit::First => {

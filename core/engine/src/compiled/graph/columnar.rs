@@ -460,11 +460,13 @@ impl CompiledGraph {
     ) -> Vec<Result<Variable, Rc<EvaluationError>>> {
         // Shredding a child into fresh fields would sever the references
         // a nested write must share with its parent's pass-through data.
-        let shelved = if self.plan().shared_writes {
-            crate::compiled::shred::Shelved::whole(inputs)
-        } else {
-            crate::compiled::input::nested(inputs)
-        };
+        let shelved =
+            if self.plan().shared_writes || super::plan::subgraphs::Subgraphs::wanted(self)
+                || inputs.iter().any(|input| matches!(input, Variable::Object(o) if o.borrow().iter().any(|(_,v)| matches!(v,Variable::Object(_) | Variable::Array(_))))) {
+                crate::compiled::shred::Shelved::whole(inputs)
+            } else {
+                crate::compiled::input::nested(inputs)
+            };
         let columns = shelved.columns();
         let parents = |row: usize| parents.get(row).cloned().flatten();
         let mut output = Box::pin(self.columns_from(

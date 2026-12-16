@@ -1,8 +1,8 @@
 use crate::symbol::Symbol;
 use crate::variable::map::Entry;
 use crate::variable::ref_ser::RefSerializer;
-use rust_decimal::Decimal;
 use rust_decimal::prelude::Zero;
+use rust_decimal::Decimal;
 use serde_json::Value;
 use std::any::Any;
 use std::cell::RefCell;
@@ -551,18 +551,14 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes
     let doc_ref = doc_ref.clone();
     let current = doc_ref.borrow();
     let patch = patch_ref.borrow();
-    let unchanged = match top_level && deletes {
-        true => {
-            same && !patch
+    // Only a shared receiver is a no-op. A distinct patch with the
+    // same fields still deletes null-valued keys.
+    let unchanged = same
+        && !(top_level
+            && deletes
+            && patch
                 .iter()
-                .any(|(_, value)| matches!(value, Variable::Null))
-        }
-        false => {
-            same || patch.iter().any(|(key, value)| {
-                matches!(value, Variable::Null) && matches!(current.get(key), Some(Variable::Null))
-            }) && *current == *patch
-        }
-    };
+                .any(|(_, value)| matches!(value, Variable::Null)));
     if unchanged {
         return false;
     }

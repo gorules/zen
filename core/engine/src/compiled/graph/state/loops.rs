@@ -43,6 +43,7 @@ impl CompiledGraph {
 
     pub(in crate::compiled::graph) fn draws(body: &Body) -> bool {
         match body {
+            Body::Invalid(_) => false,
             Body::Expression { program, .. } => program.program().draws,
             Body::Table(table) => table.programs().iter().any(|p| p.program().draws),
         }
@@ -82,7 +83,9 @@ impl CompiledGraph {
                 return None
             }
             Body::Expression { program, .. } => vec![program],
+            Body::Table(table) if table.ordered() => return None,
             Body::Table(table) => table.programs(),
+            Body::Invalid(_) => return None,
         };
         let mut keys: Vec<Arc<str>> = Vec::new();
         for program in &programs {
@@ -160,6 +163,7 @@ impl CompiledGraph {
                 let layer = Layer::new(keys.clone(), leaves, None);
                 (Data::record(&rows, layer, None), failures)
             }
+            Body::Invalid(_) => unreachable!("invalid loops have no item projection"),
             Body::Table(table) if table.first_hit() => {
                 let (columns, present, unmatched) = table.columns(table.first(runner, bound));
                 let layer = Layer::new(table.paths().clone(), columns, Some(present));
@@ -289,6 +293,7 @@ impl CompiledGraph {
                 }
                 out
             }
+            Body::Invalid(why) => vec![Err(why.to_string()); inputs.len()],
             Body::Table(table) => table
                 .evaluate(runner, &Bound::plain(scopes, context.clone()).probed(probe))
                 .into_iter()

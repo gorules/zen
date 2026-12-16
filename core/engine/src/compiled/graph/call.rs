@@ -145,10 +145,21 @@ impl Call<'_> {
         let content = compiled.schemas(graph, self.extensions.loader()).await;
         let extensions = self.sub_extensions(&content, context);
         let inputs = std::slice::from_ref(&input);
-        let mut results = Box::pin(compiled.traced_inputs(&content, &extensions, inputs)).await;
-        Ok(match results.is_empty() {
-            true => Err(Box::new(EvaluationError::DepthLimitExceeded)),
-            false => results.swap_remove(0),
-        })
+        Ok(Box::pin(compiled.traced_with(
+            &content,
+            &extensions,
+            inputs,
+            |mut results, batch, performance| {
+                let result = results
+                    .pop()
+                    .ok_or_else(|| Box::new(EvaluationError::DepthLimitExceeded))??;
+                Ok(crate::DecisionGraphResponse {
+                    performance: performance.to_owned(),
+                    result,
+                    trace: batch.map(|b| b.recorded(0).script_trace()),
+                })
+            },
+        ))
+        .await)
     }
 }

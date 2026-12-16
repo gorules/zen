@@ -270,14 +270,24 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    fn arrays(column: &Column) -> bool {
+        match column.values {
+            Values::Any(values) => values.iter().any(|v| matches!(v, Variable::Array(_))),
+            Values::List { .. } => true,
+            Values::Dict { values, .. } => Self::arrays(&values.column()),
+            _ => false,
+        }
+    }
+
     pub(super) fn settles(x: &Column, y: &Column) -> bool {
-        Self::numeric(x)
-            && Self::numeric(y)
-            && match (x.values, y.values) {
-                (Values::I64(_), Values::I64(_)) => false,
-                (Values::Scaled { scale: p, .. }, Values::Scaled { scale: q, .. }) => p != q,
-                _ => true,
-            }
+        (Self::arrays(x) && Self::arrays(y))
+            || Self::numeric(x)
+                && Self::numeric(y)
+                && match (x.values, y.values) {
+                    (Values::I64(_), Values::I64(_)) => false,
+                    (Values::Scaled { scale: p, .. }, Values::Scaled { scale: q, .. }) => p != q,
+                    _ => true,
+                }
     }
 
     fn pairs(x: &Column, y: &Column) -> Option<(usize, Vec<bool>)> {
@@ -298,6 +308,12 @@ impl<'a> Run<'_, 'a> {
     pub(super) fn restated(a: &Column, i: usize, b: &Column, j: usize) -> bool {
         if !a.valid(i) || !b.valid(j) {
             return false;
+        }
+        // An equal list keeps the original elements, including decimal scales.
+        if matches!(a.values, Values::List { .. })
+            || matches!(a.values, Values::Any(v) if matches!(v.get(i), Some(Variable::Array(_))))
+        {
+            return a.variable(i) == b.variable(j);
         }
         match (Self::form(a, i), Self::form(b, j)) {
             (Some((m, s, x)), Some((n, t, y))) => {

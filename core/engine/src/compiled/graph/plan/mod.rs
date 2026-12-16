@@ -397,7 +397,28 @@ impl<'g> Builder<'g> {
     fn input(&mut self, layout: &Layout) -> Result<Node, Refusal> {
         let input = self.input_view(layout)?;
         if !self.nested.shared_writes {
-            return Ok(input);
+            let branches = self.graph.graph.edge_count() >= self.graph.graph.node_count();
+            if branches
+                || self
+                    .graph
+                    .steps
+                    .iter()
+                    .flatten()
+                    .any(|s| matches!(s.node.kind, DecisionNodeKind::FunctionNode { .. }))
+            {
+                for (slot, info) in self.catalog.slots.iter().enumerate() {
+                    if matches!(info.source, Source::Input(_)) && info.shape == Shape::Dyn {
+                        self.catalog.ops.push(Op::PrivateInput(slot as SlotId));
+                    }
+                }
+            }
+            // A fork can send a nested record to a child and also keep
+            // the original. Build that record once for all consumers.
+            return Ok(if branches || Subgraphs::wanted(self.graph) {
+                self.nested(&input)
+            } else {
+                input
+            });
         }
         // The graph owns nested containers for the duration of this run.
         // Typed fields already build one fresh object per row. Only opaque
@@ -420,6 +441,7 @@ impl<'g> Builder<'g> {
                 let slot = (self.catalog.slots.len() - 1) as SlotId;
                 let present = self.masks.validity(slot);
                 return Ok(Node {
+                    identity: Default::default(),
                     leaf: Some(Ref { slot, present }),
                     obj: None,
                     fields: Vec::new(),
@@ -695,6 +717,7 @@ impl<'g> Builder<'g> {
         }
         match input.resolve(&path, &self.catalog) {
             Ok(Resolved::Leaf(leaf)) if self.masks.implied(leaf) => Some(Node {
+                identity: Default::default(),
                 leaf: Some(Ref {
                     slot: leaf.slot,
                     present: M::All,
@@ -916,6 +939,7 @@ impl<'g> Builder<'g> {
         let op = self.lane(node, Program::Expression, program, origin, outs);
         self.catalog.ops.push(Op::Lane(Box::new(op)));
         let leaf = Node {
+            identity: Default::default(),
             leaf: Some(Ref {
                 slot,
                 present: M::All,
@@ -954,14 +978,14 @@ impl<'g> Builder<'g> {
         let mode = match (
             table.first_hit(),
             table.collects(),
-            CompiledGraph::overlapping(&keys),
+            table.ordered() || CompiledGraph::overlapping(&keys),
         ) {
             (true, _, false) => TableMode::First,
             (false, true, false) if !self.nested.shared_writes => TableMode::Collected,
             _ => TableMode::Rows,
         };
         let origin = self.source(node, transform, input, arrayed);
-        let mut scoped = matches!(origin, Origin::Value(_));
+        let mut scoped = table.ordered() || matches!(origin, Origin::Value(_));
         let mut reads: Vec<(Arc<str>, Option<Ref>)> = Vec::new();
         for program in table.programs() {
             let p = program.program();
@@ -1087,6 +1111,7 @@ impl<'g> Builder<'g> {
             })
             .collect();
         Node {
+            identity: view.identity.clone(),
             leaf: view.leaf,
             obj: view.obj,
             order: view.order.clone(),
@@ -1172,7 +1197,8 @@ impl<'g> Builder<'g> {
             .cloned()
             .ok_or(Refusal::Child(ChildRefusal::Unresolved))?;
         let graph = Call::compiled(&child).map_err(|_| Refusal::Child(ChildRefusal::Unresolved))?;
-        if graph.plan().shared_writes || subgraphs.shared_writes(graph) {
+        if self.nested.shared_writes || graph.plan().shared_writes || subgraphs.shared_writes(graph)
+        {
             // The child must see the parent's actual row-owned objects.
             return Err(Refusal::Child(ChildRefusal::Whole));
         }
@@ -1246,6 +1272,7 @@ impl<'g> Builder<'g> {
                     empty: false,
                 });
                 Node {
+                    identity: Default::default(),
                     leaf: Some(Ref { slot, present }),
                     obj: None,
                     fields: Vec::new(),
@@ -1543,6 +1570,7 @@ impl<'g> Builder<'g> {
         // rows here, leaving populated objects in their descendant columns.
         if let Some(leaf) = node.leaf {
             node.leaf = Some(self.column(&Node {
+                identity: Default::default(),
                 leaf: Some(leaf),
                 obj: Some(present),
                 fields: Vec::new(),
@@ -1563,6 +1591,7 @@ impl<'g> Builder<'g> {
         let out = self.slot(Shape::Dyn);
         self.catalog.ops.push(Op::Join { inputs, out, mode });
         Node {
+            identity: Default::default(),
             leaf: Some(Ref {
                 slot: out,
                 present: M::All,
@@ -1619,7 +1648,14 @@ impl<'g> Builder<'g> {
                 Kind::Output if !step.schema => Ok(data.clone()),
                 Kind::Output => Err(Refusal::Host(Hosted::OutputSchema)),
                 Kind::Host(External::Decision(content)) if self.nested.subgraphs.is_some() => {
-                    self.attempt(|b| b.child(event.node, step, content, &data))
+                    // A pass-through child can return an unchanged nested field.
+                    // Both sides of the merge must refer to the same container.
+                    let input = if content.transform_attributes.pass_through {
+                        self.nested(&data)
+                    } else {
+                        data.clone()
+                    };
+                    self.attempt(|b| b.child(event.node, step, content, &input))
                 }
                 Kind::Host(external) => Err(Refusal::Host(external.hosted())),
                 Kind::Fail(message) => {
@@ -1629,6 +1665,10 @@ impl<'g> Builder<'g> {
                     });
                     Ok(data.clone())
                 }
+                Kind::Node {
+                    body: Body::Invalid(_),
+                    transform,
+                } => Ok(self.looped(event.node, step, transform, &data, arrayed)),
                 Kind::Node { transform, .. } if transform.looped => {
                     Ok(self.looped(event.node, step, transform, &data, arrayed))
                 }

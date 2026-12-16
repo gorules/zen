@@ -3,6 +3,7 @@ pub(crate) mod batch;
 pub(crate) mod collect;
 mod format;
 pub(crate) mod record;
+mod script;
 mod v1;
 
 pub(crate) use format::{core, transcode, value};

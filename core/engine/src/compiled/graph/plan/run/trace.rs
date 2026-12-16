@@ -670,6 +670,13 @@ impl<'a> Run<'_, 'a> {
     ) -> Result<Facts<'a>, &'static str> {
         let count = rows.len();
         let reason = match (looped, body) {
+            (true, Body::Invalid(_)) => {
+                // Only rows with no items can reach this successful event.
+                return Ok(Facts::Loop(
+                    vec![(0, 0); count].into(),
+                    Box::new(Facts::None),
+                ));
+            }
             (true, _) => match kernel {
                 Some(kernel) => {
                     let inner = CompiledGraph::loop_body(step);
@@ -680,6 +687,7 @@ impl<'a> Run<'_, 'a> {
                 }
                 None => "evaluated outside the batch kernels",
             },
+            (false, Body::Invalid(_)) => return Err("invalid loop body"),
             (false, Body::Expression { .. }) => {
                 let Some(results) = CompiledGraph::results(step) else {
                     return Err("expression without results");

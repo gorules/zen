@@ -78,36 +78,11 @@ impl<'a> Run<'_, 'a> {
             } else {
                 value.depth_clone(1)
             };
-            values[row] = Self::topped(value);
+            // Ending reduction has already applied null deletions. An object
+            // replacing an array is a value, not an additional merge patch.
+            values[row] = value;
         }
         vec![(Arc::from(""), Leaf::Any(values.into()), None)]
-    }
-
-    fn topped(value: Variable) -> Variable {
-        let Variable::Object(map) = &value else {
-            return value;
-        };
-        let nulls: Vec<Arc<str>> = {
-            let map = map.borrow();
-            match map
-                .iter()
-                .any(|(key, _)| key.is_empty() || key.contains('.'))
-            {
-                true => Vec::new(),
-                false => map
-                    .iter()
-                    .filter(|(_, child)| matches!(child, Variable::Null))
-                    .map(|(key, _)| Arc::from(key.as_str()))
-                    .collect(),
-            }
-        };
-        if !nulls.is_empty() {
-            let mut map = map.borrow_mut();
-            for key in nulls {
-                map.remove_str(&key);
-            }
-        }
-        value
     }
 
     pub(super) fn materialize(&mut self, seg: &SegPlan, view: &Node) -> Leaf<'a> {

@@ -1,7 +1,7 @@
 use crate::compiled::host::function::v2::error::ResultExt;
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use rquickjs::{Ctx, Exception, FromJs, IntoJs, Type, Value as QValue};
-use rust_decimal::prelude::ToPrimitive;
+
 use rust_decimal::Decimal;
 use serde_json::json;
 use zen_expression::variable::{Variable, VariableMap};
@@ -184,40 +184,9 @@ impl JsValueWithNodes {
         "#;
 }
 
-pub(crate) struct JsConverter<'r, 'js> {
-    ctx: &'r Ctx<'js>,
-}
-
-impl<'r, 'js> JsConverter<'r, 'js> {
-    pub fn new(ctx: &'r Ctx<'js>) -> Self {
-        Self { ctx }
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    pub fn convert(&self, var: &Variable) -> rquickjs::Result<QValue<'js>> {
-        match var {
-            Variable::Null => Ok(QValue::new_null(self.ctx.clone())),
-            Variable::Bool(b) => b.into_js(self.ctx),
-            Variable::Number(n) => n.to_f64().into_js(self.ctx),
-            Variable::String(str) => str.into_js(self.ctx),
-            Variable::Array(a) => {
-                let qarr = rquickjs::Array::new(self.ctx.clone())?;
-                for (idx, item) in a.borrow().iter().enumerate() {
-                    qarr.set(idx, self.convert(item)?)?;
-                }
-                Ok(qarr.into_value())
-            }
-            Variable::Object(o) => {
-                let qmap = rquickjs::Object::new(self.ctx.clone())?;
-                for (key, value) in o.borrow().iter() {
-                    qmap.set(key.as_str(), self.convert(value)?)?;
-                }
-                Ok(qmap.into_value())
-            }
-            Variable::Dynamic(d) => d.to_string().into_js(self.ctx),
-        }
-    }
-}
+// Convert a single row with one identity map. Aliases stay observable
+// inside the handler and no JavaScript objects survive into another row.
+use crate::nodes::function::v2::serde::JsConverter;
 
 pub(crate) mod rquickjs_conv {
     use crate::compiled::host::function::v2::error::ResultExt;

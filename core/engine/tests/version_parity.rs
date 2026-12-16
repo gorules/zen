@@ -1510,7 +1510,7 @@ fn a_table_reading_the_whole_root_sees_the_tested_value_under_its_key() {
 }
 
 #[test]
-fn a_value_read_from_an_earlier_node_merges_like_the_same_value_read_directly() {
+fn history_reads_are_detached_but_direct_reads_share_the_original() {
     let graph = |source: &str| {
         chained(vec![
             json!({"id": "n2", "name": "n2", "type": "expressionNode", "content": {"expressions": [
@@ -1524,22 +1524,17 @@ fn a_value_read_from_an_earlier_node_merges_like_the_same_value_read_directly() 
     };
     let want = json!({"a": {"b": {"res": null}}});
     same_on_every_path(&graph("a"), &json!({}), want.clone());
-    same_on_paths_of(
-        &[EngineVersion::V2],
-        &graph("$nodes.n2.a"),
-        &json!({}),
-        want,
-    );
+    same_on_every_path(&graph("$nodes.n2.a"), &json!({}), json!({"a":{"b":{}}}));
     let rows = [json!({}), json!({"x": 1})];
     for source in ["a", "$nodes.n2.a"] {
         batch_rows_match(&graph(source), &rows, |row| {
-            outcomes(EngineVersion::V1, Path::Repeated, &graph("a"), row).remove(0)
+            outcomes(EngineVersion::V1, Path::Repeated, &graph(source), row).remove(0)
         });
     }
 }
 
 #[test]
-fn a_pass_through_writing_a_value_back_keeps_its_nulls_wherever_it_was_read() {
+fn pass_through_null_deletions_follow_the_source_of_the_value() {
     let expression = |id: &str, pass: bool, key: &str, value: &str| {
         json!({"id": id, "name": id, "type": "expressionNode", "content": {
             "passThrough": pass,
@@ -1553,23 +1548,17 @@ fn a_pass_through_writing_a_value_back_keeps_its_nulls_wherever_it_was_read() {
         ])
     };
     let cases = [
-        (written("x"), written("x")),
-        (written("$nodes.n1.x"), written("x")),
-        (
-            chained(vec![expression("n1", true, "a", "$nodes.in.a")]),
-            chained(vec![expression("n1", true, "a", "a")]),
-        ),
-        (
-            chained(vec![expression("n1", true, "obj", "obj")]),
-            chained(vec![expression("n1", true, "obj", "obj")]),
-        ),
+        written("x"),
+        written("$nodes.n1.x"),
+        chained(vec![expression("n1", true, "a", "$nodes.in.a")]),
+        chained(vec![expression("n1", true, "obj", "obj")]),
     ];
     let rows = [
         json!({}),
         json!({"a": {"p": null, "q": 1}, "obj": {"x": {"y": null}, "k": null, "v": 1}}),
     ];
-    for (at, (graph, direct)) in cases.iter().enumerate() {
-        let want = |row: &Value| outcomes(EngineVersion::V1, Path::Repeated, direct, row).remove(0);
+    for (at, graph) in cases.iter().enumerate() {
+        let want = |row: &Value| outcomes(EngineVersion::V1, Path::Repeated, graph, row).remove(0);
         for row in &rows {
             for path in [Path::Repeated, Path::Compiled, Path::Batch] {
                 for got in outcomes(EngineVersion::V2, path, graph, row) {
@@ -2111,4 +2100,58 @@ fn expression_loop_preserves_numbered_field_names() {
             json!({"items":[{"#1":"two","#0":-3,"l":[2,4]}]}),
         ],
     );
+}
+
+#[test]
+fn table_returns_an_independent_object_even_when_it_reads_the_output_path() {
+    let mut g = wide_table(
+        "first",
+        json!([{"id":"i","field":"x"}]),
+        vec![json!({"_id":"r","i":"","o0":"v"})],
+    );
+    g["nodes"][1]["content"]["passThrough"] = json!(true);
+    let row = json!({"v":{"removed":null,"kept":2}});
+    same_as_version_1_without_compile(&g, &row, json!({"v":{"kept":2}}));
+    batch_rows_match_single_rows(&g, &[row, json!({"v":1}), json!({"v":{"removed":4}})]);
+}
+
+#[test]
+fn table_closure_with_a_shadowed_field_compares_against_the_reference() {
+    let g = wide_table(
+        "collect",
+        json!([{"id":"i","field":"a"}]),
+        vec![json!({"_id":"r","i":"some(items as a, a > $)","o0":"'hit'"})],
+    );
+    same_as_version_1_without_compile(&g, &json!({"a":5,"items":[10]}), json!([{"v":"hit"}]));
+}
+
+#[test]
+fn an_equal_array_patch_retains_the_original_decimal_scale() {
+    let g = chained(vec![
+        json!({"id":"a","name":"a","type":"expressionNode","content":{
+          "executionMode":"loop","inputField":"items","outputPath":"res",
+          "expressions":[{"id":"x","key":"v","value":"price * 1.00"}]}}),
+        json!({"id":"b","name":"b","type":"expressionNode","content":{
+          "passThrough":true,"expressions":[{"id":"x","key":"res","value":"map(res, {v: round(#.v, 1)})"}]}}),
+        json!({"id":"c","name":"c","type":"expressionNode","content":{
+          "expressions":[{"id":"x","key":"s","value":"string(res[0].v)"}]}}),
+    ]);
+    same_as_version_1_without_compile(&g, &json!({"items":[{"price":5}]}), json!({"s":"5.00"}));
+}
+
+#[test]
+fn ordered_table_programs_share_only_their_own_row() {
+    let g = wide_table(
+        "first",
+        json!([{"id":"i","field":"n"}]),
+        vec![json!({"_id":"r","i":"","o0":"x = items[0]; x.n = 9; 1"})],
+    );
+    let mut t = g["nodes"][1].clone();
+    t["content"]["passThrough"] = json!(true);
+    let g = chained(vec![
+        t,
+        json!({"id":"read","name":"read","type":"expressionNode","content":{
+        "expressions":[{"id":"x","key":"result","value":"items[0].n"}]}}),
+    ]);
+    same_as_version_1_without_compile(&g, &json!({"items":[{"n":0}]}), json!({"result":9}));
 }

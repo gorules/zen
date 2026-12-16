@@ -421,3 +421,69 @@ async fn observation_keeps_the_child_plan_and_its_row_ownership() {
         assert!(trace.contains("calc"), "{trace}");
     }
 }
+
+#[tokio::test]
+async fn repeated_loop_items_keep_their_trace_when_a_sibling_has_more_fields() {
+    let mut calc = expression(
+        "calc",
+        &[("meta", "{source: 'calc', id: id, ok: id != null}")],
+    );
+    calc["content"]["passThrough"] = json!(true);
+    let decision = Scenario {
+        name: "repeated item layouts",
+        planned: false,
+        max_depth: 10,
+        graph: chain(vec![
+            input("in"),
+            decision(
+                "call",
+                "child",
+                json!({"executionMode":"loop","inputField":"items","outputPath":"items"}),
+            ),
+            output(),
+        ]),
+        children: vec![("child", chain(vec![input("childIn"), calc, output()]))],
+    }
+    .decision(&Counts::default());
+    let repeated = json!({"items":[{},{"id":1},{"id":1,"meta":{"source":"input"}},{"id":1}]});
+    let rows = [
+        repeated.clone(),
+        json!({"items":[]}),
+        json!({"items":[{"id":2}]}),
+        repeated,
+    ]
+    .map(Variable::from);
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    let results = decision.evaluate_batch(&rows, options).await;
+    let node = |i: usize| {
+        let doc = results[i]
+            .as_ref()
+            .unwrap()
+            .trace
+            .as_ref()
+            .unwrap()
+            .as_v1()
+            .unwrap()
+            .to_value();
+        doc["nodes"][1].clone()
+    };
+    let first = node(0);
+    let last = node(3);
+    assert_eq!(first["output"], last["output"]);
+    assert_eq!(
+        first["loop"]["iterationPaths"],
+        last["loop"]["iterationPaths"]
+    );
+    assert_eq!(first["loop"]["path"], last["loop"]["path"]);
+    assert_eq!(
+        results[1].as_ref().unwrap().result.to_value(),
+        json!({"items":[]})
+    );
+    assert_eq!(
+        results[2].as_ref().unwrap().result.to_value()["items"][0]["meta"]["id"],
+        2
+    );
+}

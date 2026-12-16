@@ -1,21 +1,16 @@
 use crate::compiled::content::Content;
-use crate::compiled::graph::call::Row;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::{call, schema, CompiledGraph, External, Step};
-use crate::compiled::host::custom::CustomNodeHandler;
+use crate::compiled::graph::{schema, CompiledGraph, Step};
 use crate::compiled::host::graph::graph::DecisionGraph;
 use crate::compiled::host::input::InputNodeHandler;
 use crate::compiled::host::output::OutputNodeHandler;
 use crate::compiled::host::validator_cache::Validators;
 use crate::compiled::host::variable_json::{Guards, VariableJson, VariableNode};
+use crate::compiled::host::NodeResult;
 use crate::compiled::host::{NodeContextBase, NodeContextConfig, NodeHandlerExtensions};
-use crate::compiled::host::{NodeError, NodeResult};
-use crate::compiled::trace::collect::Fact;
-use crate::compiled::trace::record::NodeRecorder;
 use crate::loader::DynamicLoader;
 use crate::model::DecisionNodeKind;
 use jsonschema::Validator;
-use std::cell::RefCell;
 use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::decision::{DecisionNode, InputNodeContent, OutputNodeContent};
@@ -94,102 +89,6 @@ impl CompiledGraph {
             }
         }
         failures
-    }
-
-    pub(in crate::compiled::graph) async fn hosted_traced(
-        step: &Step,
-        external: &External,
-        inputs: &[Variable],
-        nodes: &[Option<Variable>],
-        extensions: &NodeHandlerExtensions,
-    ) -> (Vec<Result<Variable, NodeError>>, Vec<Fact>) {
-        if let External::Function(content) = external {
-            let config = NodeContextConfig {
-                trace: true,
-                ..Default::default()
-            };
-            return Self::functions(step, content, inputs, nodes, extensions, &config)
-                .await
-                .into_iter()
-                .map(|result| match result {
-                    Ok(response) => {
-                        let fact = NodeRecorder::default().finish(response.trace_data.as_ref());
-                        (Ok(response.output), fact)
-                    }
-                    Err(error) => {
-                        let fact = NodeRecorder::default().finish(error.trace.as_ref());
-                        (Err(error), fact)
-                    }
-                })
-                .unzip();
-        }
-        let fresh = matches!(external, External::Decision(_));
-        let mut results = Vec::with_capacity(inputs.len());
-        let mut facts = Vec::with_capacity(inputs.len());
-        for (i, value) in inputs.iter().enumerate() {
-            let node = &step.node;
-            let base = NodeContextBase {
-                id: node.id.clone(),
-                name: node.name.clone(),
-                input: value.clone(),
-                nodes: nodes.get(i).cloned().flatten(),
-                extensions: match fresh {
-                    true => extensions.row(i),
-                    false => extensions.scoped(extensions.context.at(i)),
-                },
-                trace: Some(RefCell::new(Variable::Null)),
-                config: NodeContextConfig {
-                    trace: true,
-                    ..Default::default()
-                },
-            };
-            let recorder = NodeRecorder::default();
-            let result = Box::pin(Self::dispatch(step, external, base, &recorder)).await;
-            let (result, fact) = match result {
-                Ok(response) => {
-                    let fact = recorder.finish(response.trace_data.as_ref());
-                    (Ok(response.output), fact)
-                }
-                Err(error) => {
-                    let fact = recorder.finish(error.trace.as_ref());
-                    (Err(error), fact)
-                }
-            };
-            results.push(result);
-            facts.push(fact);
-        }
-        (results, facts)
-    }
-
-    async fn dispatch(
-        step: &Step,
-        external: &External,
-        base: NodeContextBase,
-        recorder: &NodeRecorder,
-    ) -> NodeResult {
-        let node = &step.node;
-        match external {
-            External::Function(_) => unreachable!("function nodes run in batches"),
-            External::Custom(content) => {
-                DecisionGraph::handle(base, content.clone(), CustomNodeHandler).await
-            }
-            External::Decision(content) => {
-                let call = call::Call {
-                    node: &node.id,
-                    key: &content.key,
-                    extensions: &base.extensions,
-                };
-                let row = Row {
-                    id: &node.id,
-                    input: base.input.clone(),
-                    nodes: base.nodes.clone(),
-                    programs: Some(step.programs()),
-                    recorder: Some(recorder),
-                    context: base.extensions.context.clone(),
-                };
-                call.node(row, &content.transform_attributes).await
-            }
-        }
     }
 
     pub(in crate::compiled::graph) fn validator(

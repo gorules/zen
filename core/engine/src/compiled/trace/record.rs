@@ -1,5 +1,5 @@
 use super::batch::{Cols, Facts, ResultKeys};
-use super::collect::{Fact, Level};
+use super::collect::Fact;
 use crate::compiled::leaf::Leaf;
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -376,46 +376,15 @@ impl KernelFacts {
     }
 }
 
-pub(crate) type Recording = Level;
-
-#[derive(Default)]
-pub(crate) struct NodeRecorder {
-    fact: RefCell<Fact>,
-}
-
-impl NodeRecorder {
-    pub(crate) fn data(&self, data: Variable) {
-        self.set(Fact::Data(data));
-    }
-
-    pub(crate) fn sub_decision(&self, recording: Recording) {
-        self.set(Fact::Sub(Rc::new(recording)));
-    }
-
-    pub(crate) fn item(&self, data: Option<Variable>) -> Fact {
-        match (self.take(), data) {
-            (Fact::None, Some(data)) => Fact::Data(data),
-            (fact, _) => fact,
-        }
-    }
-
-    pub(crate) fn items(&self, items: Vec<Fact>) {
-        self.set(Fact::Items(items.into()));
-    }
-
-    pub(crate) fn take(&self) -> Fact {
-        std::mem::take(&mut *self.fact.borrow_mut())
-    }
-
-    pub(crate) fn finish(self, data: Option<&Variable>) -> Fact {
-        match (self.fact.into_inner(), data) {
-            (Fact::None, Some(data)) if !matches!(data, Variable::Null) => Fact::Data(data.clone()),
-            (fact, _) => fact,
-        }
-    }
-
-    fn set(&self, fact: Fact) {
-        *self.fact.borrow_mut() = fact;
+/// Capture host data only after the handler has produced its result.
+pub(crate) fn host(result: &crate::compiled::host::NodeResult) -> Fact {
+    let data = match result {
+        Ok(response) => response.trace_data.as_ref(),
+        Err(error) => error.trace.as_ref(),
+    };
+    match data {
+        None | Some(Variable::Null) => Fact::None,
+        Some(value) => Fact::Data(value.clone()),
     }
 }
 

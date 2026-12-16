@@ -305,23 +305,19 @@ impl<'a> Run<'_, 'a> {
                     .host
                     .extensions
                     .scoped(self.host.extensions.context.rows(&at));
-                let mut walked = None;
-                let results = match self.trace.is_some() {
-                    true => {
-                        let (results, facts) = Box::pin(CompiledGraph::hosted_traced(
-                            step, external, &inputs, &nodes, &scoped,
-                        ))
-                        .await;
-                        walked = Some(facts);
-                        results
-                    }
-                    false => {
-                        Box::pin(CompiledGraph::hosted(
-                            step, external, &inputs, &nodes, &scoped,
-                        ))
-                        .await
-                    }
-                };
+                let mut walked = self
+                    .trace
+                    .is_some()
+                    .then(|| Vec::with_capacity(inputs.len()));
+                let results = Box::pin(CompiledGraph::hosted(
+                    step,
+                    external,
+                    &inputs,
+                    &nodes,
+                    &scoped,
+                    walked.as_mut(),
+                ))
+                .await;
                 let values = self.settle(results, &at);
                 if let Some(walked) = walked {
                     let recorded = match external {

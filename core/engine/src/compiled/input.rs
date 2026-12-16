@@ -94,6 +94,17 @@ impl GraphLayouts {
     }
 }
 
+// A child may be called with unrelated shapes at different sites. Carrying
+// absent fields over from a previous call can change its pass-through order
+// and the representation of otherwise identical loop iterations.
+pub(super) fn nested(inputs: &[Variable]) -> Shelved {
+    match inputs {
+        [Variable::Null] => Shelved::whole(inputs),
+        [input] => Shredder::row(input),
+        _ => Shredder::rows(inputs),
+    }
+}
+
 pub(super) fn policy(inputs: &[Variable]) -> Shelved {
     // A null policy request is an empty record. The multi-row shredder
     // already skips null roots, so it can borrow the original slice.

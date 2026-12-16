@@ -438,37 +438,6 @@ impl CompiledGraph {
         .await
     }
 
-    pub(in crate::compiled::graph) async fn traced_child(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        input: Variable,
-        parent: Option<Variable>,
-    ) -> crate::compiled::call::Run {
-        let mut recording =
-            crate::compiled::trace::collect::Level::with_capacity(self.template().clone(), 0);
-        if extensions.depth >= extensions.settings.max_depth {
-            return crate::compiled::call::Run {
-                result: Err(Box::new(EvaluationError::DepthLimitExceeded)),
-                recording,
-            };
-        }
-        let mut walked = Vec::new();
-        let mut results = Box::pin(self.nested_rows(
-            content,
-            extensions,
-            std::slice::from_ref(&input),
-            &[parent],
-            Some(&mut walked),
-        ))
-        .await;
-        if let Some(crate::compiled::trace::collect::Fact::Sub(level)) = walked.pop() {
-            recording = Rc::unwrap_or_clone(level);
-        }
-        let result = results.swap_remove(0).map_err(Self::unshared);
-        crate::compiled::call::Run { result, recording }
-    }
-
     pub(crate) async fn evaluate_rows(
         &self,
         content: &Arc<Content>,
@@ -489,7 +458,7 @@ impl CompiledGraph {
         parents: &[Option<Variable>],
         walked: Option<&mut Vec<crate::compiled::trace::collect::Fact>>,
     ) -> Vec<Result<Variable, Rc<EvaluationError>>> {
-        let shelved = self.layouts.adapt(inputs);
+        let shelved = crate::compiled::input::nested(inputs);
         let columns = shelved.columns();
         let parents = |row: usize| parents.get(row).cloned().flatten();
         let mut output = Box::pin(self.columns_from(

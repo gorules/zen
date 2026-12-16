@@ -5,6 +5,7 @@ use crate::compiled::host::function::v2::FunctionV2NodeHandler;
 use crate::compiled::host::input::dates::DeclaredDates;
 use crate::compiled::host::variable_json::{Guards, VariableNode};
 use crate::compiled::host::{NodeContextConfig, NodeError, NodeHandlerExtensions, NodeResult};
+use crate::compiled::trace::{collect::Fact, record};
 use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::decision::FunctionNodeContent;
@@ -16,27 +17,32 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
+        mut walked: Option<&mut Vec<Fact>>,
     ) -> Vec<Result<Variable, NodeError>> {
-        match external {
+        let responses = match external {
             External::Decision(content) => {
-                Self::nested(step, content, inputs, nodes, extensions).await
+                return Self::nested(step, content, inputs, nodes, extensions, walked).await;
             }
-            External::Function(content) => Self::functions(
-                step,
-                content,
-                inputs,
-                nodes,
-                extensions,
-                &NodeContextConfig::default(),
-            )
-            .await
-            .into_iter()
-            .map(|result| result.map(|response| response.output))
-            .collect(),
+            External::Function(content) => {
+                let config = NodeContextConfig {
+                    trace: walked.is_some(),
+                    ..Default::default()
+                };
+                Self::functions(step, content, inputs, nodes, extensions, &config).await
+            }
             External::Custom(content) => {
                 Self::custom(step, content, inputs.to_vec(), nodes.to_vec(), extensions).await
             }
-        }
+        };
+        responses
+            .into_iter()
+            .map(|response| {
+                if let Some(facts) = walked.as_mut() {
+                    facts.push(record::host(&response));
+                }
+                response.map(|node| node.output)
+            })
+            .collect()
     }
 
     pub(in crate::compiled::graph) async fn functions(

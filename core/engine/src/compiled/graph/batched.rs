@@ -5,7 +5,8 @@ use crate::compiled::content::Content;
 use crate::compiled::core::list::Spans;
 use crate::compiled::exact::Attributes;
 use crate::compiled::host::custom::{CustomDecisionNode, CustomNodeRequest};
-use crate::compiled::host::{NodeError, NodeHandlerExtensions};
+use crate::compiled::host::{NodeError, NodeHandlerExtensions, NodeResult};
+use crate::compiled::trace::collect::Fact;
 use crate::loader::LoaderError;
 use crate::EvaluationError;
 use std::error::Error;
@@ -73,7 +74,7 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
-        walked: Option<&mut Vec<crate::compiled::trace::collect::Fact>>,
+        walked: Option<&mut Vec<Fact>>,
     ) -> Vec<Result<Variable, NodeError>> {
         let fault = |source: Box<dyn Error>| NodeError::new(step.node.id.clone(), source);
         let compiled = match Call::compiled(graph) {
@@ -125,6 +126,7 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
+        walked: Option<&mut Vec<Fact>>,
     ) -> Vec<Result<Variable, NodeError>> {
         let attributes = &content.transform_attributes;
         let looped = matches!(attributes.execution_mode, TransformExecutionMode::Loop);
@@ -142,7 +144,6 @@ impl CompiledGraph {
                         input: input.clone(),
                         nodes: parent.clone(),
                         programs: Some(step.programs()),
-                        recorder: None,
                         context: extensions.context.at(row),
                     };
                     match caller.source(attributes) {
@@ -180,6 +181,7 @@ impl CompiledGraph {
             true => None,
             false => Some(Self::resolve(content, extensions).await),
         };
+        let mut child_facts = walked.as_ref().map(|_| Vec::with_capacity(calls.len()));
         let outputs = match graph {
             None => Vec::new(),
             Some(Ok(graph)) => {
@@ -193,7 +195,13 @@ impl CompiledGraph {
                 };
                 let scoped = extensions.scoped(context);
                 Box::pin(Self::nested_results(
-                    step, content, &graph, &calls, &parents, &scoped, None,
+                    step,
+                    content,
+                    &graph,
+                    &calls,
+                    &parents,
+                    &scoped,
+                    child_facts.as_mut(),
                 ))
                 .await
             }
@@ -207,6 +215,21 @@ impl CompiledGraph {
                 })
                 .collect(),
         };
+        // A failed selector owns no span. An empty list owns an empty
+        // span. Use precisely the offsets that will assemble the outputs.
+        if let (Some(walked), Some(facts)) = (walked, child_facts) {
+            walked.resize(inputs.len(), Fact::None);
+            for &(row, start, end) in spans.ranges() {
+                let Some(slice) = facts.get(start..end) else {
+                    continue;
+                };
+                walked[row] = if looped {
+                    Fact::Items(Rc::from(slice))
+                } else {
+                    slice.first().cloned().unwrap_or_default()
+                };
+            }
+        }
         let mut outputs = outputs.into_iter();
         for &(row, start, end) in spans.ranges() {
             // Drain the entire range on failure so a sibling never receives
@@ -242,7 +265,7 @@ impl CompiledGraph {
         inputs: Vec<Variable>,
         nodes: Vec<Option<Variable>>,
         extensions: &NodeHandlerExtensions,
-    ) -> Vec<Result<Variable, NodeError>> {
+    ) -> Vec<NodeResult> {
         let adapter = extensions.custom_node();
         let node = CustomDecisionNode {
             id: step.node.id.clone(),
@@ -259,12 +282,7 @@ impl CompiledGraph {
                 input: input.clone(),
                 node: node.clone(),
             };
-            results.push(
-                adapter
-                    .handle(request)
-                    .await
-                    .map(|response| response.output),
-            );
+            results.push(adapter.handle(request).await);
             previous = Some(input);
         }
         drop(previous);

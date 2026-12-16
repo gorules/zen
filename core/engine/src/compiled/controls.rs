@@ -63,10 +63,11 @@ fn derived_members_observe_the_same_commit_in_every_schedule() {
             ]}}},
             expr("picked", "filter(items, #.active)"),
             expr("item.cost", "item.price * 3"),
-            expr("total", "sum(map(picked, #.cost ?? 0))")
+            expr("total", "sum(map(picked, #.cost ?? 0))"),
+            expr("first", "picked[0].cost ?? 0")
         ]
     })).unwrap());
-    let goals = [Arc::from("total")];
+    let goals = [Arc::from("total"), Arc::from("first")];
     let inputs: Vec<_> = (0..65)
         .map(|i| {
             Variable::from(json!({"items":[
@@ -102,7 +103,9 @@ fn derived_members_observe_the_same_commit_in_every_schedule() {
                     .unwrap();
                 for (i, before) in original.iter().enumerate() {
                     assert!(out.errors.get(i).and_then(Option::as_ref).is_none());
-                    assert_eq!(out.row(i).to_value()["total"], json!(i * 3));
+                    let result = out.row(i).to_value();
+                    assert_eq!(result["total"], json!(i * 3));
+                    assert_eq!(result["first"], json!(i * 3));
                     assert_eq!(columns.row(i).to_value(), *before);
                 }
                 if trace {

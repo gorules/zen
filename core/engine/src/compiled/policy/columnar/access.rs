@@ -57,11 +57,13 @@ impl Access {
             if path.starts_with('$') || path.contains('[') {
                 return None;
             }
-            // Reading a derived list may observe a member write through a
-            // filter, alias or import. Lane binds the derived path only. The
-            // dependency plan preserves the source, but cannot guarantee
-            // which members are shared, so keep its consumer in order.
-            if p.source_items(path).is_some() && plan.blocks.derived(path) {
+            // A computed path may hold a collection, one indexed item, or
+            // a record copied through an alias. A consumer such as
+            // chosen[0].amount does not enumerate the source, so a list
+            // iteration query alone cannot prove independence. Keep the
+            // commit in order unless the producer's ownership is known.
+            // Adjacent fusion is still available.
+            if plan.blocks.derived(path) {
                 return None;
             }
             reads.push(Self::resolve(path, iteration)?);

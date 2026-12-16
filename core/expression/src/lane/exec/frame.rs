@@ -515,9 +515,11 @@ impl<M: LaneSet> Frame<M> {
                 Self::collect_shapes(layout, &mut self.shapes);
             }
         }
-        if self.arena.len() > Self::ARENA || self.items.len() > Self::ARENA {
+        // List offsets are local to a block. Reuse their storage without
+        // retaining prior elements. Cached text spans can outlive the block.
+        self.items.clear();
+        if self.arena.len() > Self::ARENA {
             self.arena.clear();
-            self.items.clear();
             self.dicts.iter_mut().for_each(Vec::clear);
             self.shared.iter_mut().for_each(Vec::clear);
             self.parked
@@ -1129,6 +1131,36 @@ impl<M: LaneSet> Frame<M> {
 mod tests {
     use super::*;
     use crate::lane::LaneProgram;
+
+    #[test]
+    fn mapped_items_do_not_accumulate_across_blocks() {
+        use crate::context::EvaluationContext;
+        use crate::lane::{Column, Columns, LaneRunner, Output, Values};
+        use serde_json::json;
+
+        let child = Column::new(Values::I64(&[1, 2, 3]));
+        let columns = Columns::new(2).column(
+            "items",
+            Column::new(Values::List {
+                offsets: &[0, 2, 3],
+                child: (&child).into(),
+            }),
+        );
+        let program = LaneProgram::standard("map(items, # * 2)")
+            .unwrap()
+            .specialize_columns(&columns)
+            .unwrap();
+        let mut runner = LaneRunner::new();
+        let mut out = Output::new();
+        let context = EvaluationContext::default();
+        for _ in 0..8 {
+            runner.evaluate_columns_into(&program, &context, &columns, &mut out);
+            assert_eq!(out.variable(0).unwrap().unwrap().to_value(), json!([2, 4]));
+            assert_eq!(out.variable(1).unwrap().unwrap().to_value(), json!([6]));
+            assert_eq!(runner.wide[0].items.len(), 3);
+        }
+    }
+
     #[test]
     fn typed_buffers_follow_the_active_program_and_width() {
         let mut f = Frame::<Mask>::default();

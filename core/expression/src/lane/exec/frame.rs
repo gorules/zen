@@ -271,8 +271,11 @@ impl<M: LaneSet> Frame<M> {
             (true, Kind::Num) => {
                 self.mant[at] = parent.mant[src];
                 self.scales[at] = parent.scales[src];
-                self.nums[at] = parent.nums[src];
-                self.wide[t].put(lane, parent.wide[s].get(p));
+                let wide = parent.wide[s].get(p);
+                if wide {
+                    self.store_decimal(to, lane, parent.nums[src]);
+                }
+                self.wide[t].put(lane, wide);
             }
             (true, Kind::Bool) => self.bits[t].put(lane, parent.bits[s].get(p)),
             (true, Kind::Str) => self.put_text(to, lane, parent.text_at(from, p)),
@@ -482,7 +485,6 @@ impl<M: LaneSet> Frame<M> {
             let numbers = end[Kind::Num as usize];
             grow(&mut self.mant, numbers, 0);
             grow(&mut self.scales, numbers, 0);
-            grow(&mut self.nums, numbers, Decimal::ZERO);
             grow(&mut self.spans, end[Kind::Str as usize], (0, 0));
             grow(&mut self.lists, end[Kind::List as usize], (0, 0));
             grow(&mut self.dates, end[Kind::Date as usize], Date(None));
@@ -728,6 +730,17 @@ impl<M: LaneSet> Frame<M> {
         }
     }
 
+    // Most numbers fit in a scaled i64. Allocate the full-precision buffer
+    // only when a lane needs it, keeping the same index for both formats.
+    #[inline]
+    fn store_decimal(&mut self, reg: Reg, lane: usize, value: Decimal) {
+        let base = self.at(reg, 0);
+        if base + lane >= self.nums.len() {
+            self.nums.resize(base + self.width, Decimal::ZERO);
+        }
+        self.nums[base + lane] = value;
+    }
+
     #[inline]
     pub(super) fn fill_num(&mut self, reg: Reg, active: M, n: Decimal) {
         let base = reg as usize * self.width;
@@ -746,7 +759,7 @@ impl<M: LaneSet> Frame<M> {
                 self.wide[r] &= !active;
             }
             (None, _) => {
-                Lanes::of(active).for_each(|lane| self.nums[base + lane] = n);
+                Lanes::of(active).for_each(|lane| self.store_decimal(reg, lane, n));
                 self.wide[r] |= active;
             }
         }
@@ -772,7 +785,7 @@ impl<M: LaneSet> Frame<M> {
                 self.wide[reg as usize].unset(lane);
             }
             None => {
-                self.nums[at] = n;
+                self.store_decimal(reg, lane, n);
                 self.wide[reg as usize].set(lane);
             }
         }
@@ -902,7 +915,7 @@ impl<M: LaneSet> Frame<M> {
                     self.mant.copy_within(sb..sb + width, db);
                     self.scales.copy_within(sb..sb + width, db);
                     for lane in Lanes::of(self.wide[s]) {
-                        self.nums[db + lane] = self.nums[sb + lane];
+                        self.store_decimal(dst, lane, self.nums[sb + lane]);
                     }
                     self.wide[d] = self.wide[s];
                 }
@@ -939,7 +952,7 @@ impl<M: LaneSet> Frame<M> {
                     }
                 }
                 for lane in Lanes::of(lanes & self.wide[s]) {
-                    self.nums[db + lane] = self.nums[sb + lane];
+                    self.store_decimal(dst, lane, self.nums[sb + lane]);
                 }
                 self.wide[d] = (self.wide[d] & !lanes) | (self.wide[s] & lanes);
             }
@@ -1159,6 +1172,34 @@ mod tests {
             assert_eq!(out.variable(1).unwrap().unwrap().to_value(), json!([6]));
             assert_eq!(runner.wide[0].items.len(), 3);
         }
+    }
+
+    #[test]
+    fn full_precision_storage_follows_wide_values_across_frames() {
+        let plan = LaneProgram::compile_many(&[("a", "1"), ("b", "2")], false).unwrap();
+        let program = plan.program();
+        let (a, b) = (program.outputs[0], program.outputs[1]);
+        let mut parent = Frame::<Mask>::default();
+        let mut child = Frame::<Mask>::default();
+        parent.prepare(program, 512);
+        parent.fill_num(a, Mask::all(512), Decimal::ONE);
+        child.prepare(program, 2);
+        child.import(a, 0, &parent, a, 0);
+        assert!(parent.nums.is_empty() && child.nums.is_empty());
+
+        parent.put_number(a, 511, Decimal::MAX);
+        child.import(a, 1, &parent, a, 511);
+        child.copy_typed(b, a, Mask::all(2));
+        assert_eq!(child.number(b, 0), Decimal::ONE);
+        assert_eq!(child.number(b, 1), Decimal::MAX);
+
+        // Shrink the active width, then write a wide value at the new stride.
+        parent.prepare(program, 1);
+        parent.fill_num(b, Mask::all(1), Decimal::MIN);
+        child.import(a, 0, &parent, b, 0);
+        child.copy_typed(b, a, Mask::all(1));
+        assert_eq!(child.number(b, 0), Decimal::MIN);
+        assert_eq!(child.number(b, 1), Decimal::MAX);
     }
 
     #[test]

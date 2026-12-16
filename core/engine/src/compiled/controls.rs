@@ -112,3 +112,82 @@ fn derived_members_observe_the_same_commit_in_every_schedule() {
         });
     }
 }
+
+#[test]
+fn nested_graphs_keep_their_rows_across_physical_paths() {
+    use crate::loader::MemoryLoader;
+    use crate::model::{DecisionContent, GraphContent};
+    use crate::{Decision, EngineVersion, EvaluationOptions, Variable};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    let graph = |node: Value| -> GraphContent {
+        serde_json::from_value(json!({
+            "nodes":[{"id":"in","name":"in","type":"inputNode"},node,{"id":"out","name":"out","type":"outputNode"}],
+            "edges":[
+                {"id":"left","type":"edge","sourceId":"in","targetId":"op"},
+                {"id":"right","type":"edge","sourceId":"op","targetId":"out"}
+            ]
+        })).unwrap()
+    };
+    let child = graph(
+        json!({"id":"op","name":"op","type":"expressionNode","content":{
+            "executionMode":"loop","inputField":"items","outputPath":"mapped",
+            "expressions":[{"id":"cost","key":"total","value":"qty * 3"}]
+        }}),
+    );
+    let loader = MemoryLoader::default();
+    loader.add("lines", DecisionContent::Graph(Arc::new(child)));
+    let parent =
+        graph(json!({"id":"op","name":"op","type":"decisionNode","content":{"key":"lines"}}));
+    let decision = Decision::from(Arc::new(parent))
+        .with_loader(Arc::new(loader))
+        .with_version(EngineVersion::V2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for size in [1, 63, 64, 65] {
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for row in 0..size {
+            let items = if row % 4 == 2 {
+                vec![]
+            } else {
+                vec![row, 0, row]
+            };
+            let raw: Vec<_> = items.iter().map(|qty| json!({"qty":qty})).collect();
+            let mapped: Vec<_> = items.iter().map(|qty| json!({"total":qty*3})).collect();
+            input.push(Variable::from(json!({"items":raw})));
+            expected.push(json!({"mapped":mapped}));
+        }
+        for settings in [
+            Controls::default(),
+            Controls {
+                row_loops: true,
+                ..Default::default()
+            },
+            Controls {
+                row_children: true,
+                batch_layout: true,
+                ..Default::default()
+            },
+        ] {
+            settings.run(|| {
+                for trace in [false, true] {
+                    let options = EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    };
+                    let results = runtime.block_on(decision.evaluate_batch(&input, options));
+                    assert_eq!(results.len(), size);
+                    for (row, response) in results.into_iter().enumerate() {
+                        let response = response.unwrap();
+                        assert_eq!(response.result.to_value(), expected[row], "row {row}");
+                        assert_eq!(response.trace.is_some(), trace);
+                    }
+                }
+            });
+        }
+    }
+}

@@ -1643,6 +1643,8 @@ mod tests {
     #[test]
     fn plain_handlers_share_a_context() {
         let sources = [
+            // A local shadow in the handler does not expose the top-level function.
+            "const handler = (input) => { const count = 1; return {} }\nconst count = () => 1;",
             "const handler = (input, { moment, env }) => {\n  return { output: input.input * 2 };\n}",
             "const handler = (input, { moment, env }) => {\n  const count = (flag) => Object.values(input?.flag || {}).reduce((acc, curr) => {\n    if (curr === flag) return acc + 1;\n    return acc;\n  }, 0);\n  return { critical: count('critical'), red: count('red') };\n}",
             "const handler = (input, { dayjs, Big }) => {\n  const flags = input.flags || {};\n  let overall = 'green';\n  if (Object.values(flags).some((f) => f === 'red')) {\n    overall = 'red';\n  }\n  return { ...input, overall };\n}",
@@ -1701,7 +1703,7 @@ mod tests {
             "const handler = (input) => ({ f: handler })",
             "class A {}\nconst handler = (input) => ({})",
             "const handler = (input) => { x = 1; return {} }",
-            "const handler = (input) => { const count = 1; return {} }\nconst count = () => 1;",
+            "const count = () => 1; const helper = (count) => count; const handler = () => { count.n = 2; return {}; };",
             "const handler = (input) => ({ v: Object.assign(input, {}) })",
             "const handler = (input) => { Reflect.set(input, 'a', 1); return {} }",
             "const handler = (input) => { const f = () => Math; f().seen = (f().seen || 0) + 1; return { n: f().seen } }",

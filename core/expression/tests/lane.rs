@@ -4293,6 +4293,59 @@ fn lane_switches_over_coded_and_plain_strings() {
 }
 
 #[test]
+fn column_clock_reads_once_per_evaluation_and_respects_pinned_time() {
+    use zen_expression::context::{clock_reads, EvaluationContext, Pinned};
+
+    let columns = Columns::new(1000);
+    let entries = [
+        ("instant", "d().timestamp()"),
+        ("zoned", "d('Europe/Berlin').timestamp()"),
+        ("legacy", "date('now')"),
+    ];
+    let program = LaneProgram::compile_many(&entries, false)
+        .unwrap()
+        .specialize_columns(&columns)
+        .unwrap();
+    assert!(program.program().stable());
+    assert!(!program.program().timeless());
+
+    let mut runner = LaneRunner::new();
+    let mut outputs = Vec::new();
+    for now in [
+        None,
+        Some("2001-02-03T04:05:06.789Z".parse().unwrap()),
+        Some("2025-07-03T23:59:59Z".parse().unwrap()),
+    ] {
+        let before = clock_reads();
+        let context = EvaluationContext::batch(Pinned {
+            now,
+            ..Pinned::default()
+        });
+        runner.evaluate_columns_many(&program, &context, &columns, &mut outputs, |_, _, fault| {
+            panic!("{fault:?}")
+        });
+        assert_eq!(clock_reads() - before, u64::from(now.is_none()));
+
+        let time = context.now();
+        let expected = [
+            time.timestamp_millis(),
+            time.timestamp_millis(),
+            time.timestamp(),
+        ];
+        assert_eq!(outputs.len(), entries.len());
+        for (output, value) in outputs.iter().zip(expected) {
+            assert_eq!(output.len(), columns.rows);
+            for row in 0..columns.rows {
+                assert_eq!(
+                    output.variable(row).unwrap().unwrap(),
+                    Variable::Number(value.into())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn lane_clock_reads_are_not_timeless() {
     let timeless = |source: &str| {
         LaneProgram::compile(source, ExpressionKind::Standard)

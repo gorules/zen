@@ -57,8 +57,10 @@ enum Use {
 struct Walk {
     dialect: Dialect,
     collect: bool,
-    sites: HashMap<String, Vec<Site>>,
-    classes: HashMap<String, Class>,
+    // A local binding is evidence of isolation only inside its scope.
+    // Parser offsets identify the same scopes on both walks.
+    scopes: Vec<BytePos>,
+    bindings: HashMap<Option<BytePos>, HashMap<String, Site>>,
     pure: bool,
 }
 
@@ -628,8 +630,8 @@ impl Walk {
         Walk {
             dialect,
             collect: true,
-            sites: HashMap::new(),
-            classes: HashMap::new(),
+            scopes: Vec::new(),
+            bindings: HashMap::new(),
             pure: true,
         }
     }
@@ -667,7 +669,7 @@ impl Walk {
             return false;
         }
         self.top_level(decls);
-        if !self.classify() {
+        if !self.pure {
             return false;
         }
         self.collect = false;
@@ -710,7 +712,7 @@ impl Walk {
                         };
                         let name = binding.id.sym.as_ref();
                         if name == "handler" {
-                            if !matches!(&**init, Expr::Arrow(_) | Expr::Fn(_)) {
+                            if !matches!(Self::unwrapped(init), Expr::Arrow(_) | Expr::Fn(_)) {
                                 return false;
                             }
                             handlers += 1;
@@ -743,38 +745,46 @@ impl Walk {
         }
     }
 
-    fn classify(&mut self) -> bool {
-        for (name, sites) in &self.sites {
-            let Some(&first) = sites.first() else {
-                return false;
-            };
-            if sites.iter().any(|site| *site != first) {
-                return false;
-            }
-            let class = match first {
-                Site::TopFn => Class::TopFn,
-                Site::TopConst => Class::TopConst,
-                Site::Local => Class::Local,
-                Site::Lib(lib) => Class::Lib(lib),
-            };
-            self.classes.insert(name.clone(), class);
-        }
-        true
-    }
-
     fn class(&self, name: &str) -> Class {
-        match (self.classes.get(name), self.dialect, name) {
-            (Some(class), _, _) => *class,
-            (None, Dialect::Script, "dayjs") => Class::Lib(Lib::Dayjs),
-            (None, Dialect::Script, "Big") => Class::Lib(Lib::Big),
-            (None, _, _) => Class::Global,
+        if !self.collect {
+            for scope in self.scopes.iter().rev().copied().map(Some).chain([None]) {
+                if let Some(site) = self.bindings.get(&scope).and_then(|scope| scope.get(name)) {
+                    return match site {
+                        Site::TopFn => Class::TopFn,
+                        Site::TopConst => Class::TopConst,
+                        Site::Local => Class::Local,
+                        Site::Lib(lib) => Class::Lib(*lib),
+                    };
+                }
+            }
+        }
+        match (self.dialect, name) {
+            (Dialect::Script, "dayjs") => Class::Lib(Lib::Dayjs),
+            (Dialect::Script, "Big") => Class::Lib(Lib::Big),
+            _ => Class::Global,
         }
     }
 
     fn site(&mut self, name: &str, site: Site) {
         if self.collect {
-            self.sites.entry(name.to_string()).or_default().push(site);
+            let scope = self
+                .bindings
+                .entry(self.scopes.last().copied())
+                .or_default();
+            if scope
+                .insert(name.to_string(), site)
+                .is_some_and(|old| old != site)
+            {
+                self.pure = false;
+            }
         }
+    }
+
+    fn unwrapped(mut expr: &Expr) -> &Expr {
+        while let Expr::Paren(inner) = expr {
+            expr = &inner.expr;
+        }
+        expr
     }
 
     fn reject(&mut self) {
@@ -804,7 +814,7 @@ impl Walk {
                         };
                         let name = binding.id.sym.as_ref();
                         let handler = name == "handler";
-                        match &**init {
+                        match Self::unwrapped(init) {
                             Expr::Arrow(arrow) => {
                                 self.site(name, Site::TopFn);
                                 self.arrow(arrow, handler);
@@ -812,7 +822,9 @@ impl Walk {
                             Expr::Fn(function) => {
                                 self.site(name, Site::TopFn);
                                 if let Some(ident) = &function.ident {
-                                    self.site(ident.sym.as_ref(), Site::Local);
+                                    self.scopes.push(function.function.span.lo);
+                                    self.site(ident.sym.as_ref(), Site::TopFn);
+                                    self.scopes.pop();
                                 }
                                 self.function(&function.function, handler);
                             }
@@ -839,11 +851,13 @@ impl Walk {
                 .iter()
                 .all(|param| param.decorators.is_empty()),
         );
+        self.scopes.push(function.span.lo);
         self.params(&params, handler);
         match &function.body {
             Some(body) => self.block(body),
             None => self.reject(),
         }
+        self.scopes.pop();
     }
 
     fn arrow(&mut self, arrow: &ArrowExpr, handler: bool) {
@@ -851,11 +865,13 @@ impl Walk {
             return self.reject();
         }
         let params: Vec<&Pat> = arrow.params.iter().collect();
+        self.scopes.push(arrow.span.lo);
         self.params(&params, handler);
         match &*arrow.body {
             BlockStmtOrExpr::BlockStmt(body) => self.block(body),
             BlockStmtOrExpr::Expr(expr) => self.expr(expr, Use::Value),
         }
+        self.scopes.pop();
     }
 
     fn awaits(&self, asynchronous: bool) -> bool {
@@ -965,9 +981,11 @@ impl Walk {
     }
 
     fn block(&mut self, block: &BlockStmt) {
+        self.scopes.push(block.span.lo);
         for stmt in &block.stmts {
             self.stmt(stmt);
         }
+        self.scopes.pop();
     }
 
     fn var(&mut self, var: &VarDecl) {
@@ -1014,10 +1032,12 @@ impl Walk {
             Stmt::Try(attempt) => {
                 self.block(&attempt.block);
                 if let Some(handler) = &attempt.handler {
+                    self.scopes.push(handler.span.lo);
                     if let Some(param) = &handler.param {
                         self.pat(param);
                     }
                     self.block(&handler.body);
+                    self.scopes.pop();
                 }
                 if let Some(finalizer) = &attempt.finalizer {
                     self.block(finalizer);
@@ -1032,6 +1052,7 @@ impl Walk {
                 self.expr(&looped.test, Use::Consumed);
             }
             Stmt::For(looped) => {
+                self.scopes.push(looped.span.lo);
                 match &looped.init {
                     Some(VarDeclOrExpr::VarDecl(var)) => self.var(var),
                     Some(VarDeclOrExpr::Expr(expr)) => self.expr(expr, Use::Value),
@@ -1044,19 +1065,24 @@ impl Walk {
                     self.expr(update, Use::Value);
                 }
                 self.stmt(&looped.body);
+                self.scopes.pop();
             }
             Stmt::ForIn(looped) => {
+                self.scopes.push(looped.span.lo);
                 self.head(&looped.left);
                 self.expr(&looped.right, Use::Value);
                 self.stmt(&looped.body);
+                self.scopes.pop();
             }
             Stmt::ForOf(looped) => {
                 if looped.is_await {
                     return self.reject();
                 }
+                self.scopes.push(looped.span.lo);
                 self.head(&looped.left);
                 self.expr(&looped.right, Use::Value);
                 self.stmt(&looped.body);
+                self.scopes.pop();
             }
             Stmt::Decl(Decl::Var(var)) => self.var(var),
             Stmt::Decl(Decl::Fn(decl)) => {
@@ -1599,6 +1625,19 @@ mod tests {
             .filter(|name| !Purity::MEMBERS.contains(name) && !Purity::BANNED.contains(name))
             .collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn shared_handlers_cannot_keep_state_through_a_helper_name() {
+        for source in [
+            "const handler = function step(row) { step.count = 1; return row; };",
+            "const read = (log) => log; const handler = row => { log.push(row); return row; };",
+            "const helper = (() => { globalThis.value = 1; }); const handler = row => helper();",
+            "const memo = (function() {}); const handler = row => { memo.n = 1; return row; };",
+        ] {
+            assert!(Purity::layout(source).is_none(), "{source}");
+        }
+        assert!(!Purity::module("const peek = (config) => config; export const handler = row => { config.last = row; return row; };"));
     }
 
     #[test]

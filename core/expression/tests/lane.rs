@@ -4859,3 +4859,109 @@ fn split_piece_matches_full_split_for_typed_and_mixed_inputs() {
     }
     diff.assert();
 }
+
+#[test]
+fn plan_effects_follow_projection_and_ignore_shadowed_input_names() {
+    let program = LaneProgram::compile_many_located(
+        &[
+            ("plain", "amount"),
+            ("random", "ok ? rand(10) : 0"),
+            ("time", "d('now')"),
+            ("local", "map([1,2] as item, item + 1)"),
+        ],
+        false,
+        &[11, 22, 33, 44],
+    )
+    .unwrap();
+    let plain = program.effects(0).unwrap();
+    assert!(plain.reads_environment() && !plain.draws() && !plain.assigns());
+    let draw = program.effects(1).unwrap();
+    assert!(draw.conditional() && draw.draws() && draw.may_fail());
+    assert!(program.effects(2).unwrap().uses_clock());
+    assert!(!program.effects(3).unwrap().reads_environment());
+    assert!(program.effects(4).is_none());
+    let selected = program.project_outputs(&[1, 3]).unwrap();
+    assert_eq!(selected.labels(), &[22, 44]);
+    let row = Scope::new(json!({"ok":false,"item":50}).into());
+    let specialized = selected.specialize(&[row]).unwrap();
+    assert_eq!(specialized.effects(0), Some(draw));
+    assert_eq!(specialized.effects(1), program.effects(3));
+    assert!(specialized.effects(2).is_none());
+    let assigning = LaneProgram::standard("local = $root.amount; local + $").unwrap();
+    let effects = assigning.effects(0).unwrap();
+    assert!(effects.assigns() && effects.reads_dollar() && effects.reads_root());
+}
+
+#[test]
+fn stage_links_bind_previous_outputs_and_preserve_dynamic_fallback() {
+    let rows = [Scope::new(json!({"x":3,"base":-1,"$":{"x":42}}).into())];
+    let program = LaneProgram::compile_many(
+        &[
+            ("base", "x"),
+            ("base", "$.base + 1"),
+            ("missing", "$.unset ?? 8"),
+            ("total", "map([1,2], # + $.base)"),
+        ],
+        true,
+    )
+    .unwrap();
+    let nested = LaneProgram::compile_many(&[("base.x", "x"), ("whole", "$.base")], true).unwrap();
+    let named = LaneProgram::compile_fused(&[
+        ("base.x".into(), "x".into()),
+        ("copy".into(), "base.x + 2".into()),
+    ])
+    .unwrap();
+    let mut runner = LaneRunner::new();
+    for (plan, expected) in [
+        (program, json!([3, 4, 8, [5, 6]])),
+        (nested, json!([3,{"x":3}])),
+        (named, json!([3, 5])),
+    ] {
+        for p in [&plan, &plan.specialize(&rows).unwrap()] {
+            let mut result = None;
+            runner.evaluate_many(p, &conformance::Spec::context(), &rows, None, |_, out| {
+                result = Some(
+                    out.unwrap()
+                        .unwrap()
+                        .iter()
+                        .map(Variable::to_value)
+                        .collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(json!(result.unwrap()), expected);
+        }
+    }
+}
+
+#[test]
+fn pure_calls_share_loads_while_draws_keep_distinct_sites() {
+    use zen_expression::lane::Op;
+    let repeated =
+        LaneProgram::compile_many(&[("a", "len(items)"), ("b", "len(items)")], false).unwrap();
+    let draws =
+        LaneProgram::compile_many_located(&[("a", "rand(20)"), ("b", "rand(20)")], false, &[1, 2])
+            .unwrap();
+    let rows = [Scope::new(json!({"items":[1,2]}).into())];
+    for p in [&repeated, &repeated.specialize(&rows).unwrap()] {
+        assert_eq!(
+            p.program()
+                .steps
+                .iter()
+                .filter(|s| matches!(s.op, Op::LoadCall(_)))
+                .count(),
+            1
+        );
+    }
+    for p in [&draws, &draws.specialize(&rows).unwrap()] {
+        let labels: Vec<_> = p
+            .program()
+            .steps
+            .iter()
+            .filter_map(|s| match &s.op {
+                Op::Call { draw, .. } => Some(draw.label()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, [1, 2]);
+    }
+}

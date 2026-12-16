@@ -600,6 +600,17 @@ pub enum Layout {
     List(Box<[Layout]>),
 }
 
+impl Layout {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn contains(&self, reg: Reg) -> bool {
+        match self {
+            Self::Value(value) => *value == reg,
+            Self::List(items) => items.iter().any(|item| item.contains(reg)),
+            Self::Struct(fields) => fields.iter().any(|(_, value)| value.contains(reg)),
+        }
+    }
+}
+
 impl Op {
     pub(crate) fn dst(&self) -> Option<Reg> {
         match self {
@@ -727,17 +738,27 @@ impl Program {
         }
     }
 
+    // A shaped output is exported directly from the registers in its
+    // layout. There is no final Array or Object instruction reading them.
+    fn exported(&self, reg: Reg) -> bool {
+        match &self.layout {
+            Some(layout) => layout.contains(reg),
+            None => self.output_registers().contains(&reg),
+        }
+    }
+
     pub fn output_count(&self) -> usize {
         self.output_registers().len()
     }
 
     pub fn scalar_outputs(&self) -> bool {
-        self.output_registers().iter().all(|&r| {
-            matches!(
-                self.kinds.get(r as usize),
-                Some(Kind::Num | Kind::Bool | Kind::Str)
-            )
-        })
+        self.layout.is_none()
+            && self.output_registers().iter().all(|&r| {
+                matches!(
+                    self.kinds.get(r as usize),
+                    Some(Kind::Num | Kind::Bool | Kind::Str)
+                )
+            })
     }
 
     /// A coalesced or joined register can hold other values at runtime.
@@ -745,7 +766,7 @@ impl Program {
     pub fn output_kinds(&self) -> impl Iterator<Item = Kind> + '_ {
         let loose = self.loose();
         self.output_registers().iter().map(move |&reg| {
-            if loose[reg as usize] {
+            if self.layout.is_some() || loose[reg as usize] {
                 Kind::Dyn
             } else {
                 self.kinds[reg as usize]
@@ -777,8 +798,7 @@ impl Program {
     }
 
     pub(crate) fn whole(&self, reg: Reg) -> bool {
-        self.out == reg
-            || self.outputs.contains(&reg)
+        self.exported(reg)
             || self.steps.iter().any(|step| {
                 !matches!(&step.op, Op::Field { src, .. } if *src == reg) && step.op.reads(reg)
             })
@@ -825,7 +845,7 @@ impl Program {
                 return true;
             }
         }
-        self.out != reg && !self.outputs.contains(&reg)
+        !self.exported(reg)
     }
 
     fn selects(&self, at: usize, reg: Reg) -> bool {
@@ -850,7 +870,7 @@ impl Program {
                 return true;
             }
         }
-        self.out != reg && !self.outputs.contains(&reg)
+        !self.exported(reg)
     }
 
     /// Whether execution depends on the row scope beyond bound column reads.
@@ -1303,12 +1323,10 @@ impl Program {
                 }
             }
         }
-        let held = |reg: &Reg| loaded.contains(reg);
-        if held(&self.out) || self.outputs.iter().any(held) {
+        if loaded.iter().any(|&reg| self.exported(reg)) {
             return None;
         }
-        let escaped = |reg: &Reg| lists.contains(reg);
-        Some(escaped(&self.out) || self.outputs.iter().any(escaped))
+        Some(lists.iter().any(|&reg| self.exported(reg)))
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]

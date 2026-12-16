@@ -462,17 +462,31 @@ impl<M: LaneSet> Frame<M> {
         self.unpacks.keys.clear();
         self.unpacks.ranges.clear();
         if self.program != program.id || self.capacity < width {
-            let size = program.regs as usize * width.max(self.capacity);
-            if self.regs.len() < size {
-                self.regs.resize(size, Variable::Null);
-                self.mant.resize(size, 0);
-                self.spans.resize(size, (0, 0));
-                self.lists.resize(size, (0, 0));
-                self.scales.resize(size, 0);
-                self.nums.resize(size, Decimal::ZERO);
-                self.dates.resize(size, Date(None));
+            // Keep the flat register index for the hot path, but allocate each
+            // typed buffer only through its last register. Width belongs to
+            // this program, never multiply by a previous program's peak.
+            let mut end = [0; 6];
+            for (reg, kind) in program.kinds.iter().enumerate() {
+                end[*kind as usize] = (reg + 1) * width;
             }
-            self.capacity = width.max(self.capacity);
+            fn grow<T: Clone>(buf: &mut Vec<T>, size: usize, init: T) {
+                if buf.len() < size {
+                    buf.resize(size, init);
+                }
+            }
+            grow(
+                &mut self.regs,
+                program.regs as usize * width,
+                Variable::Null,
+            );
+            let numbers = end[Kind::Num as usize];
+            grow(&mut self.mant, numbers, 0);
+            grow(&mut self.scales, numbers, 0);
+            grow(&mut self.nums, numbers, Decimal::ZERO);
+            grow(&mut self.spans, end[Kind::Str as usize], (0, 0));
+            grow(&mut self.lists, end[Kind::List as usize], (0, 0));
+            grow(&mut self.dates, end[Kind::Date as usize], Date(None));
+            self.capacity = width;
             self.kinds.clear();
             self.kinds.extend_from_slice(&program.kinds);
             self.pinned.clear();
@@ -1108,5 +1122,38 @@ impl<M: LaneSet> Frame<M> {
             Ok(value) => self.write(reg, lane, value.into()),
             Err(fault) => self.fault(lane, fault.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lane::LaneProgram;
+    #[test]
+    fn typed_buffers_follow_the_active_program_and_width() {
+        let mut f = Frame::<Mask>::default();
+        let wide = LaneProgram::standard("x").unwrap();
+        let narrow = LaneProgram::standard(&format!(
+            "[{}]",
+            (0..256)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+        .unwrap();
+        f.prepare(wide.program(), 512);
+        assert_eq!(f.regs.len(), 512);
+        assert!(
+            f.lists.is_empty() && f.dates.is_empty() && f.spans.is_empty() && f.mant.is_empty()
+        );
+        f.prepare(narrow.program(), 1);
+        assert_eq!(narrow.program().regs, 256);
+        assert_eq!(f.regs.len(), 512);
+        assert_eq!(f.mant.len(), 256);
+        f.prepare(narrow.program(), 3);
+        assert_eq!(f.mant.len(), 768);
+        f.prepare(wide.program(), 512);
+        assert_eq!(f.mant.len(), 768);
+        assert!(f.lists.is_empty() && f.dates.is_empty() && f.spans.is_empty());
     }
 }

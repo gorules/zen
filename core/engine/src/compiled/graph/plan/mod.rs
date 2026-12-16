@@ -861,6 +861,22 @@ impl<'g> Builder<'g> {
             };
         }
         let p = program.program();
+        // Returning a record through a conditional, coalesce or alias must
+        // preserve the receiver used by the pass-through merge. Keep scalar
+        // reads and unrelated fields in their original columns.
+        let mut bound = None;
+        if transform.pass_through && input.fields.iter().any(|(_, n)| !n.fields.is_empty()) {
+            for path in p.reads() {
+                let Ok(Resolved::Object(object)) = input.resolve(path, &self.catalog) else {
+                    continue;
+                };
+                let view = bound.get_or_insert_with(|| input.clone());
+                if let Some(field) = view.field_mut(path) {
+                    *field = Node::leaf(self.column(&object));
+                }
+            }
+        }
+        let input = bound.as_ref().unwrap_or(input);
         let origin = self.source(node, transform, input, arrayed);
         let aliasable =
             matches!(origin, Origin::View(_, None)) && !opaque && !p.has_dynamic_scope();
@@ -1124,16 +1140,25 @@ impl<'g> Builder<'g> {
             }
         };
         self.results.push((node, out.clone()));
-        match transform.pass_through && !replaced {
-            true => Node::merge(
-                input,
-                &out,
-                Level::Patch,
-                &mut self.masks,
-                &mut self.catalog,
-            ),
-            false => out,
+        if !transform.pass_through || replaced {
+            return out;
         }
+        // A miss returns the input itself. A sibling may subsequently
+        // join that same receiver, including its explicit null fields.
+        let receiver;
+        let input = if out.leaf.is_some() && input.leaf.is_none() {
+            receiver = Node::leaf(self.whole(input));
+            &receiver
+        } else {
+            input
+        };
+        Node::merge(
+            input,
+            &out,
+            Level::Patch,
+            &mut self.masks,
+            &mut self.catalog,
+        )
     }
 
     fn nested(&mut self, view: &Node) -> Node {
@@ -1771,10 +1796,9 @@ impl<'g> Builder<'g> {
                     }
                 }
             };
-            // A fork into a child and a later join must hand both paths
-            // the same nested values before their projections diverge.
-            let shared_branch = self.nested.subgraphs.is_some()
-                && self.graph.graph.neighbors(event.node).nth(1).is_some();
+            // Materialize nested receivers once before a fork. Both branches
+            // must see the same objects when they rejoin, even on a miss.
+            let shared_branch = self.graph.graph.neighbors(event.node).nth(1).is_some();
             let output = if (self.nested.shared_writes || shared_branch)
                 && !matches!(step.kind, Kind::Input)
             {
@@ -1821,6 +1845,11 @@ impl<'g> Builder<'g> {
                 // for values stored in dynamic columns.
                 if layout.clean {
                     Self::unreserved(&mut acc);
+                }
+                // The empty column path denotes a whole row. A real empty
+                // key must stay inside its object, including its siblings.
+                if acc.fields.iter().any(|(key, _)| key.is_empty()) {
+                    acc = Node::leaf(self.whole(&acc));
                 }
                 let mut empty = None;
                 for (_, child) in acc.fields.iter_mut() {

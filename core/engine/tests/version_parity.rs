@@ -2182,3 +2182,134 @@ fn merging_a_later_ending_updates_a_shared_value_in_an_array() {
         json!({"saved":[{"before":1,"after":2}],"data":{"before":1,"after":2}}),
     );
 }
+
+#[test]
+fn an_object_returned_through_an_alias_is_its_own_receiver() {
+    let g = chained(vec![
+        json!({"id":"copy","name":"copy","type":"expressionNode","content":{
+            "passThrough":true,"expressions":[{"id":"a","key":"x","value":"o"}]}}),
+        json!({"id":"back","name":"back","type":"expressionNode","content":{
+            "passThrough":true,"expressions":[{"id":"b","key":"o","value":"x"}]}}),
+    ]);
+    let row = json!({"o":{"a":null},"x":2});
+    same_on_every_path(&g, &row, json!({"o":{"a":null},"x":{"a":null}}));
+    batch_rows_match_single_rows(&g, &[row, json!({"o":1}), json!({"o":{"a":3}})]);
+}
+
+#[test]
+fn a_conditional_distinguishes_an_alias_from_an_equal_patch() {
+    let mut g = expressions(&[("o", "x > 5 ? o : {a: null}")]);
+    g["nodes"][1]["content"]["passThrough"] = json!(true);
+    let keep = json!({"x":6,"o":{"a":null}});
+    let clear = json!({"x":4,"o":{"a":null}});
+    same_on_every_path(&g, &keep, keep.clone());
+    same_on_every_path(&g, &clear, json!({"x":4,"o":{}}));
+    batch_rows_match_single_rows(&g, &[keep, clear, json!({"x":7,"o":2})]);
+}
+
+#[test]
+fn coalescing_one_branch_preserves_the_shared_record_at_the_join() {
+    let g = joined(
+        vec![
+            json!({"id":"p","name":"p","type":"expressionNode","content":{
+                "expressions":[{"id":"a","key":"box.note","value":"x > 0 ? x : null"}]}}),
+            json!({"id":"q","name":"q","type":"expressionNode","content":{
+                "expressions":[{"id":"b","key":"box","value":"box ?? {}"}]}}),
+        ],
+        &[("in", "p"), ("p", "out"), ("p", "q"), ("q", "out")],
+    );
+    same_on_every_path(&g, &json!({"x":0}), json!({"box":{"note":null}}));
+    copied_in_columns_on_version_2(
+        &g,
+        &[0, 5, -1],
+        |x| json!({"box":{"note":(x > 0).then_some(x)}}),
+    );
+}
+
+#[test]
+fn ordered_table_history_is_available_with_non_object_scopes() {
+    let mut g = graph(
+        json!({"id":"node","name":"node","type":"decisionTableNode","content":{
+            "hitPolicy":"first","inputs":[{"id":"i","field":"n"}],
+            "outputs":[{"id":"r","field":"root"},{"id":"s","field":"original"}],
+            "rules":[{"_id":"row","i":"","r":"$root","s":"$nodes.in"}]
+        }}),
+    );
+    same_on_every_path(&g, &json!([1, 2]), json!({"root":[1,2],"original":[1,2]}));
+    g["nodes"][1]["content"]["inputField"] = json!("o");
+    same_on_every_path(&g, &json!({"o":null}), json!({"original":{"o":null}}));
+    batch_rows_match_single_rows(
+        &g,
+        &[json!({"o":null}), json!({"o":5}), json!({"o":{"n":3}})],
+    );
+}
+
+#[test]
+fn a_pass_through_table_miss_rejoins_the_original_input() {
+    let g = joined(
+        vec![
+            json!({"id":"t","name":"t","type":"decisionTableNode","content":{
+                "hitPolicy":"first","passThrough":true,"inputs":[{"id":"i","field":"x"}],
+                "outputs":[{"id":"r","field":"r"}],"rules":[{"_id":"row","i":"> 2","r":"$root.x"}]}}),
+            json!({"id":"e","name":"e","type":"expressionNode","content":{
+                "expressions":[{"id":"a","key":"seen","value":"keys($root)"}]}}),
+        ],
+        &[("in", "t"), ("in", "e"), ("t", "e"), ("e", "out")],
+    );
+    let row = json!({"x":null});
+    same_on_every_path(&g, &row, json!({"seen":["x","$nodes"]}));
+    batch_rows_match_single_rows(&g, &[row, json!({"x":5}), json!({})]);
+}
+
+#[test]
+fn empty_output_segments_do_not_replace_the_row_at_a_fork() {
+    let g = joined(
+        vec![
+            json!({"id":"p","name":"p","type":"expressionNode","content":{
+                "outputPath":"..","passThrough":true,"expressions":[{"id":"a","key":"w","value":"2"}]}}),
+            json!({"id":"q","name":"q","type":"expressionNode","content":{
+                "expressions":[{"id":"b","key":"y","value":"x"}]}}),
+        ],
+        &[("in", "p"), ("p", "out"), ("p", "q"), ("q", "out")],
+    );
+    same_on_every_path(
+        &g,
+        &json!({"x":1}),
+        json!({"":{"":{"":{"w":2}}},"x":1,"y":1}),
+    );
+}
+
+#[test]
+fn tracing_a_child_with_a_deep_table_output_keeps_the_leaf() {
+    let path = "a.".repeat(256) + "value";
+    let mut child = wide_table(
+        "first",
+        json!([{"id":"i","field":"v"}]),
+        vec![json!({"_id":"r","i":"","o0":"v"})],
+    );
+    child["nodes"][1]["content"]["outputs"][0]["field"] = json!(path);
+    let parent = graph(
+        json!({"id":"node","name":"node","type":"decisionNode","content":{
+            "key":"child","executionMode":"loop","inputField":"items","outputPath":"lo"
+        }}),
+    );
+    let decision = engine_with(EngineVersion::V2, &[("child", child)])
+        .create_decision(Arc::new(serde_json::from_value(parent).unwrap()))
+        .unwrap();
+    let input = Variable::from(json!({"items":[{"v":7}]}));
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let response = runtime
+        .block_on(decision.evaluate_with_opts(input, options))
+        .unwrap();
+    assert!(response.trace.is_some());
+    let row = response.result.dot("lo").unwrap();
+    let items = row.as_array().unwrap();
+    assert_eq!(items.borrow()[0].dot(&path).unwrap().to_value(), json!(7));
+}

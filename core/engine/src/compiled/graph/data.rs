@@ -81,7 +81,14 @@ struct Derived {
 
 impl Derived {
     fn of(segments: &[Segments]) -> Derived {
-        let nest = Nested::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0);
+        // The cached tree is walked recursively for every observed row.
+        // Deep paths use Layer::insert, which walks segments iteratively.
+        const MAX_CACHED_DEPTH: usize = 128;
+        let nest = if segments.iter().all(|path| path.len() <= MAX_CACHED_DEPTH) {
+            Nested::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0)
+        } else {
+            None
+        };
         let mut tops: Vec<(Symbol, Vec<usize>)> = Vec::new();
         for (index, parts) in segments.iter().enumerate() {
             let Some(top) = parts.first() else {

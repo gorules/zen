@@ -377,6 +377,15 @@ impl Node {
         }
     }
 
+    pub fn field_mut(&mut self, path: &str) -> Option<&mut Node> {
+        path.split('.').try_fold(self, |node, segment| {
+            node.fields
+                .iter_mut()
+                .find(|(key, _)| key.as_ref() == segment)
+                .map(|(_, child)| child)
+        })
+    }
+
     pub fn put(&mut self, path: &str, value: Node, obj: M) {
         let (head, rest) = match path.split_once('.') {
             Some((head, rest)) => (head, Some(rest)),

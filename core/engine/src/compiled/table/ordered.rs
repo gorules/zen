@@ -98,7 +98,12 @@ impl Table {
             .enumerate()
             .map(|(row, scope)| {
                 isolate.set_lane_context(bound.context.at(row));
-                isolate.set_environment(scope.materialize());
+                // A null, array or scalar input cannot store history as a field.
+                // Bind locals separately, just as for ordinary graph nodes.
+                isolate.set_environment(scope.base().clone());
+                for (name, value) in scope.locals() {
+                    isolate.set_local(name.clone(), value.clone());
+                }
                 let mut fields = None;
                 let mut arrays = if split {
                     vec![Vec::new(); table.outputs.len()]

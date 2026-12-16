@@ -35,6 +35,19 @@ impl Frame {
         Some((a.min(self.children), b.min(self.children)))
     }
 
+    /// Resolve a child offset without assuming that every row owns an item.
+    pub fn owner(&self, child: usize) -> Option<(usize, usize)> {
+        if child >= self.children {
+            return None;
+        }
+        let row = self
+            .offsets
+            .partition_point(|&o| o as usize <= child)
+            .checked_sub(1)?;
+        let (a, b) = self.range(row)?;
+        (a..b).contains(&child).then(|| (row, child - a))
+    }
+
     pub fn identity(&self, kids: &[usize]) -> bool {
         kids.len() == self.children && kids.iter().enumerate().all(|(i, &k)| i == k)
     }
@@ -197,6 +210,9 @@ mod tests {
         assert_eq!(lists.range(1), None);
         assert_eq!(lists.range(2), Some((2, 5)));
         assert_eq!(lists.range(3), None);
+        assert_eq!(lists.owner(2), Some((2, 0)));
+        assert_eq!(lists.owner(4), Some((2, 2)));
+        assert_eq!(lists.owner(5), None);
         let empty = frame(&[0, 3, 3], None, 3);
         assert_eq!(empty.range(1), Some((3, 3)));
     }

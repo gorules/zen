@@ -51,17 +51,6 @@ impl<'p> Programs<'p> {
     pub(super) fn any(&self, mut test: impl FnMut(&'p LaneProgram) -> bool) -> bool {
         !self.all(|program| !test(program))
     }
-
-    pub(super) fn list(&self) -> SmallVec<[&'p LaneProgram; 4]> {
-        match self {
-            Programs::Native(programs) => programs.clone(),
-            Programs::Table(table) => {
-                let mut programs = SmallVec::new();
-                table.programs_into(&mut programs);
-                programs
-            }
-        }
-    }
 }
 
 type Hoist = (Rc<[usize]>, Rc<[usize]>, Vec<usize>);
@@ -921,7 +910,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         leaf: Leaf<'a>,
         kids: &Rc<[usize]>,
     ) {
-        self.wrote(key, &leaf, kids);
+        self.wrote(key, &leaf, kids, Some(at));
         if let Some(Some(field)) = self.field_of(at, key) {
             self.sheet.entities[at].write(field.clone(), Self::settled(leaf), kids);
             self.sheet.relink(at, &field);
@@ -989,7 +978,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 }
                 self.members_raised(block, &parents, faults, Self::asserted);
                 self.member_fail(&parents, &failing);
-                self.tested(&truths, &kids);
+                self.tested(&truths, &kids, Some(at));
                 let bits = Self::folded(ir, &truths, kids.len());
                 let leaf = Leaf::typed(Array::parts(
                     crate::compiled::leaf::Store::Bool(bits),

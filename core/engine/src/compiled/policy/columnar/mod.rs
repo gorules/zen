@@ -386,7 +386,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn write(&mut self, key: &Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
-        self.wrote(key, &leaf, positions);
+        self.wrote(key, &leaf, positions, None);
         if !key.is_empty() {
             self.sheet.write(key.clone(), leaf, positions);
         }

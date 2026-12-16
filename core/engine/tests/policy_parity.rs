@@ -3513,3 +3513,48 @@ fn validation_errors_are_listed_by_path_whatever_the_key_order() {
         assert_eq!(paths(result), expected);
     }
 }
+
+#[test]
+fn mixed_trace_requests_keep_parent_and_member_positions() {
+    let ws = workspace(
+        &[(
+            PATH,
+            r#"{
+        models: {cart: {lines: "line[]"}, line: {qty: "number"}},
+        blocks: [
+            {expression: "line.cost", value: "line.qty * 2"},
+            {expression: "cart.total", value: "sum(map(cart.lines, #.cost))"}
+        ]
+    }"#,
+        )],
+        EngineVersion::V2,
+    );
+    let requests: Vec<_> = (0..65)
+        .map(|row| {
+            let items: Vec<_> = (0..row % 5).map(|at| json!({"qty": row + at})).collect();
+            EvaluateRequest {
+                trace: matches!(row, 0 | 3 | 64),
+                ..request(Variable::from(json!({"cart":{"lines":items}})))
+            }
+        })
+        .collect();
+    let results = ws.evaluate_batch_pinned(&requests, &options());
+    assert_eq!(results.len(), requests.len());
+    for (i, (req, result)) in requests.iter().zip(results).enumerate() {
+        let result = result.unwrap();
+        let control = ws.evaluate_pinned(req, &options()).unwrap();
+        assert_eq!(result.output, control.output, "row {i}");
+        assert_eq!(result.trace.is_some(), req.trace);
+        if let Some(trace) = result.trace {
+            let doc = trace.as_v1().unwrap().json();
+            let wanted = control.trace.unwrap();
+            assert_eq!(doc, wanted.as_v1().unwrap().json(), "row {i}");
+            let value: Value = serde_json::from_str(doc).unwrap();
+            assert!(value["executions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["block"] == "b1"));
+        }
+    }
+}

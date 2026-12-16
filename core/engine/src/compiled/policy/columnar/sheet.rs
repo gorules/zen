@@ -35,6 +35,7 @@ pub(super) enum Bind {
 pub(super) enum Slot {
     Entry(usize),
     Composed(usize),
+    Reference(usize),
     Listed(usize),
     Under(usize),
     Evaluated(usize),
@@ -188,6 +189,38 @@ impl<'a> Sheet<'a> {
             Ordering::Greater => DotPath::under(a, b).then_some(Ordering::Greater),
             Ordering::Less => DotPath::under(b, a).then_some(Ordering::Less),
         }
+    }
+
+    // A whole reference can escape in a derived collection. Give the
+    // consumer the actual cached member, so later commits are visible in
+    // that collection. Field reads stay on the scalar projected columns.
+    pub(super) fn reference(&self, key: &str) -> Option<usize> {
+        let at = self
+            .links
+            .iter()
+            .position(|link| link.path.as_ref() == key)?;
+        let pool = self.links[at].pool?;
+        (self.entities[pool].active
+            && !self.entries.iter().any(|entry| {
+                !entry.dead && !entry.input && Self::related(&entry.path, key).is_some()
+            }))
+        .then_some(at)
+    }
+
+    pub(super) fn reference_values(&mut self, at: usize) -> (Arc<str>, Leaf<'a>) {
+        let link = &self.links[at];
+        let entity = &mut self.entities[link.pool.expect("bound reference pool")];
+        entity.materialize();
+        let values = (0..self.rows)
+            .map(|row| {
+                if Bits::get(&link.found, row) {
+                    entity.item(link.picks[row])
+                } else {
+                    Variable::Null
+                }
+            })
+            .collect();
+        (link.path.clone(), Leaf::Any(values))
     }
 
     pub(super) fn bind(&self, key: &str, positions: &[usize], shared: bool) -> Bind {

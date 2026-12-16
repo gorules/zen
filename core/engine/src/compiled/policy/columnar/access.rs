@@ -88,3 +88,28 @@ impl Access {
             && !clash(&other.writes, &self.reads)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Access;
+
+    #[test]
+    fn a_member_read_through_its_owner_depends_on_the_owner_write() {
+        let iteration = ("line".into(), "order.lines".into(), Some("order".into()));
+        let read = |key| Access::resolve(key, Some(&iteration)).unwrap();
+        assert_eq!(read("line.quantity").as_ref(), "order.lines.quantity");
+        assert_eq!(read("line.order").as_ref(), "order");
+        assert_eq!(read("line.orderly").as_ref(), "order.lines.orderly");
+        assert!(Access::resolve("line", Some(&iteration)).is_none());
+        let reader = Access {
+            reads: vec![read("line.order.discount.rate")],
+            writes: vec![read("line.amount")],
+        };
+        let writer = Access {
+            reads: Vec::new(),
+            writes: vec!["order.discount".into()],
+        };
+        assert!(!reader.commute(&writer));
+        assert!(!writer.commute(&reader));
+    }
+}

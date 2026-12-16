@@ -525,8 +525,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                         .map(|leaf| leaf.truths(count))
                         .collect();
                     match member {
-                        None => self.tested(&truths, rows),
-                        Some((_, kids)) => self.tested(&truths, kids),
+                        None => self.tested(&truths, rows, None),
+                        Some((entity, kids)) => self.tested(&truths, kids, Some(entity)),
                     }
                     let bits = Self::folded(ir, &truths, count);
                     Leaf::typed(Array::parts(Store::Bool(bits), None, count))
@@ -541,30 +541,5 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some((at, kids)) => self.member_write(at, key, leaf, kids),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Effects;
-
-    #[test]
-    fn a_member_read_through_its_owner_depends_on_the_owner_write() {
-        let iteration = ("line".into(), "order.lines".into(), Some("order".into()));
-        let read = |key| Effects::resolve(key, Some(&iteration)).unwrap();
-        assert_eq!(read("line.quantity").as_ref(), "order.lines.quantity");
-        assert_eq!(read("line.order").as_ref(), "order");
-        assert_eq!(read("line.orderly").as_ref(), "order.lines.orderly");
-        assert!(Effects::resolve("line", Some(&iteration)).is_none());
-        let reader = Effects {
-            reads: vec![read("line.order.discount.rate")],
-            writes: vec![read("line.amount")],
-        };
-        let writer = Effects {
-            reads: Vec::new(),
-            writes: vec!["order.discount".into()],
-        };
-        assert!(!reader.commute(&writer));
-        assert!(!writer.commute(&reader));
     }
 }

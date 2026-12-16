@@ -111,6 +111,11 @@ impl<'s, 'a> Pass<'s, 'a> {
             let slot = match key {
                 None => return Binding::Row,
                 Some(key) if let Some(at) = self.field_column(key) => Slot::Evaluated(at),
+                Some(key)
+                    if let Some(at) = (!scalar).then(|| self.sheet.reference(key)).flatten() =>
+                {
+                    Slot::Reference(at)
+                }
                 Some(key) => match self
                     .sheet
                     .entities
@@ -170,6 +175,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     .instants(Some(positions), || p.dated(&entry.path));
                 Some((entry.path.clone(), leaf))
             }
+            Slot::Reference(at) => Some(self.sheet.reference_values(*at)),
             Slot::Composed(at) if cached => {
                 let entity = &self.sheet.entities[*at];
                 let values: Vec<Variable> = (0..self.sheet.rows)
@@ -271,7 +277,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut columns = Columns::with_capacity(self.sheet.rows, used.len());
         for slot in &used {
             match (slot, cached) {
-                (Slot::Entry(_) | Slot::Under(_) | Slot::Evaluated(_), _)
+                (Slot::Entry(_) | Slot::Under(_) | Slot::Evaluated(_) | Slot::Reference(_), _)
                 | (Slot::Composed(_), true) => {
                     if let Some((path, view)) = next_view.next() {
                         columns = columns.column(path.as_ref(), view.column());

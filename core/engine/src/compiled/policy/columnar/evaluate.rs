@@ -456,7 +456,14 @@ impl PolicyPlan {
                 evaluated: Vec::new(),
                 trace: tracing
                     .as_ref()
-                    .map(|tracing| Recorder::new(tracing.extras, self.blocks.rules.len()))
+                    .map(|tracing| {
+                        Recorder::new(
+                            tracing.extras,
+                            self.blocks.rules.len(),
+                            rows,
+                            tracing.traced,
+                        )
+                    })
                     .map(Box::new),
                 owners: self.owners.get_or_init(|| {
                     self.flats()
@@ -484,6 +491,9 @@ impl PolicyPlan {
                 let starts = facts.extras().then(|| {
                     (0..rows)
                         .map(|row| {
+                            if !(tracing.traced)(row) {
+                                return None;
+                            }
                             artifact
                                 .stored(&request(row), context.timezone(), true, true)
                                 .ok()

@@ -36,7 +36,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             self.fail(positions, &failed);
             truths.push(leaf.truths(positions.len()));
         }
-        self.tested(&truths, positions);
+        self.tested(&truths, positions, None);
         let bits = Self::folded(ir, &truths, positions.len());
         let leaf = Leaf::typed(Array::parts(
             crate::compiled::leaf::Store::Bool(bits),

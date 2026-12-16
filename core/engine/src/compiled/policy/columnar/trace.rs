@@ -21,6 +21,9 @@ use std::sync::Arc;
 use zen_expression::Variable;
 
 pub(super) struct Recorder {
+    // None is the common, fully traced batch. Mixed requests keep the
+    // original row numbers and copy only selected commits out of operators.
+    requested: Option<Vec<u64>>,
     extras: bool,
     walked: SmallVec<[(SmallVec<[Event; 8]>, Live); 1]>,
     commits: Vec<Commit>,
@@ -107,8 +110,17 @@ struct Executed {
 }
 
 impl Recorder {
-    pub(super) fn new(extras: bool, blocks: usize) -> Self {
+    pub(super) fn new(
+        extras: bool,
+        blocks: usize,
+        rows: usize,
+        traced: &dyn Fn(usize) -> bool,
+    ) -> Self {
+        let requested = (0..rows)
+            .find(|&i| !traced(i))
+            .map(|_| Bits::of(rows, traced));
         Self {
+            requested,
             extras,
             walked: SmallVec::new(),
             commits: Vec::with_capacity(blocks),
@@ -116,6 +128,34 @@ impl Recorder {
             arms: Vec::new(),
             passes: Vec::new(),
         }
+    }
+
+    fn selected(&self, rows: &[usize]) -> Live {
+        match &self.requested {
+            None => rows.into(),
+            Some(bits) => rows
+                .iter()
+                .copied()
+                .filter(|&i| Bits::get(bits, i))
+                .collect(),
+        }
+    }
+
+    fn offsets(&self, units: &[usize], frame: Option<&Frame>) -> Option<Live> {
+        let requested = self.requested.as_ref()?;
+        Some(
+            units
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &unit)| {
+                    let row = match frame {
+                        None => unit,
+                        Some(frame) => frame.owner(unit)?.0,
+                    };
+                    Bits::get(requested, row).then_some(index)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -126,7 +166,10 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     pub(super) fn walked(&mut self, events: &[Event], rows: &[usize]) {
         if let Some(recorder) = self.trace.as_mut() {
-            recorder.walked.push((events.into(), rows.into()));
+            let selected = recorder.selected(rows);
+            if !selected.is_empty() {
+                recorder.walked.push((events.into(), selected));
+            }
         }
     }
 
@@ -136,37 +179,52 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         recorder.open = matches!(event, Event::Commit(_));
         if let Event::Commit(block) = event {
+            let rows = recorder.selected(rows);
             recorder.commits.push(Commit {
                 block,
-                rows: rows.into(),
+                rows,
                 writes: SmallVec::new(),
                 truths: Vec::new(),
             });
         }
     }
 
-    pub(super) fn wrote(&mut self, key: &Arc<str>, leaf: &Leaf<'a>, units: &[usize]) {
-        let Some(extras) = self.trace.as_ref().filter(|r| r.open).map(|r| r.extras) else {
+    pub(super) fn wrote(
+        &mut self,
+        key: &Arc<str>,
+        leaf: &Leaf<'a>,
+        units: &[usize],
+        member: Option<usize>,
+    ) {
+        let Some(recorder) = self.trace.as_ref().filter(|r| r.open) else {
             return;
         };
-        let (values, shared) = match extras {
-            true => {
-                let values: Vec<Variable> = (0..units.len()).map(|at| leaf.get(at)).collect();
-                let shared = self.shared(&values);
-                (values.iter().map(Variable::deep_clone).collect(), shared)
-            }
-            false => (
-                (0..units.len())
-                    .map(|at| leaf.get(at).deep_clone())
-                    .collect(),
-                Vec::new(),
-            ),
+        let offsets = recorder.offsets(units, member.map(|at| &self.sheet.entities[at].frame));
+        let units: Live = match &offsets {
+            None => units.into(),
+            Some(indices) => indices.iter().map(|&i| units[i]).collect(),
         };
+        if units.is_empty() {
+            return;
+        }
+        let source = (0..units.len()).map(|i| leaf.get(offsets.as_ref().map_or(i, |at| at[i])));
+        let (values, shared) = if recorder.extras {
+            let values: Vec<_> = source.collect();
+            let shared = self.shared(&values);
+            (values.iter().map(Variable::deep_clone).collect(), shared)
+        } else {
+            (source.map(|value| value.deep_clone()).collect(), Vec::new())
+        };
+        crate::compiled::census::Census::movement(
+            "trace write slots",
+            units.len(),
+            units.len() * std::mem::size_of::<Variable>(),
+        );
         if let Some(commit) = self.trace.as_mut().and_then(|r| r.commits.last_mut()) {
             commit.writes.push(Written {
                 key: key.clone(),
                 values,
-                units: units.into(),
+                units,
                 shared,
             });
         }
@@ -208,11 +266,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .filter_map(|(position, p)| {
                     let &(entity, child) = known.get(&p)?;
                     let entity = &self.sheet.entities[entity];
-                    let offsets = &entity.frame.offsets;
-                    let row = offsets
-                        .partition_point(|&o| o as usize <= child)
-                        .checked_sub(1)?;
-                    Some((position, entity.path.clone(), child - offsets[row] as usize))
+                    let (_, local) = entity.frame.owner(child)?;
+                    Some((position, entity.path.clone(), local))
                 })
                 .collect();
             if !aliases.is_empty() {
@@ -223,9 +278,23 @@ impl<'s, 'a> Pass<'s, 'a> {
         out
     }
 
-    pub(super) fn tested(&mut self, truths: &[Vec<u64>], units: &[usize]) {
-        if let Some(commit) = self.trace.as_mut().and_then(|r| r.commits.last_mut()) {
-            commit.truths.push((truths.to_vec(), units.into()));
+    pub(super) fn tested(&mut self, truths: &[Vec<u64>], units: &[usize], member: Option<usize>) {
+        let Some(recorder) = self.trace.as_mut() else {
+            return;
+        };
+        let offsets = recorder.offsets(units, member.map(|at| &self.sheet.entities[at].frame));
+        if let Some(commit) = recorder.commits.last_mut() {
+            let observed = match offsets {
+                None => (truths.to_vec(), units.into()),
+                Some(indices) => (
+                    truths
+                        .iter()
+                        .map(|bits| Bits::gather(bits, &indices))
+                        .collect(),
+                    indices.iter().map(|&i| units[i]).collect(),
+                ),
+            };
+            commit.truths.push(observed);
         }
     }
 
@@ -479,6 +548,9 @@ impl Facts {
     ) -> Rendered {
         let stores: SmallVec<[Option<Variable>; 1]> = (0..output.rows)
             .map(|row| {
+                if !(render.traced)(row) {
+                    return None;
+                }
                 output
                     .errors
                     .get(row)

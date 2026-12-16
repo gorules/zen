@@ -16,6 +16,23 @@ fn object_fields_keep_assignments_and_their_reads_together() {
     assert!(LaneProgram::object_fields("{a: (o.k = 2; o.k), b: o.k}").is_none());
 }
 
+#[test]
+fn dotted_assignment_detaches_the_local_from_the_input_and_other_lanes() {
+    let original = json!({"items": [{"child": {"n": 1}}]});
+    let shared = Variable::from(original.clone());
+    let scopes = [Scope::new(shared.clone()), Scope::new(shared.clone())];
+    let program = LaneProgram::compile(
+        "x = items[0]; x.child.n = 9; [x.child.n, items[0].child.n]",
+        ExpressionKind::Standard,
+    )
+    .unwrap();
+    let mut runner = LaneRunner::new();
+    for result in runner.evaluate(&program, &conformance::Spec::context(), &scopes) {
+        assert_eq!(result.unwrap().to_value(), json!([9, 1]));
+    }
+    assert_eq!(shared.to_value(), original);
+}
+
 struct Case {
     expression: String,
     input: Value,

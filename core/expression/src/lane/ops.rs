@@ -422,7 +422,9 @@ impl Ops {
             }
         }
 
-        assigned.dot_insert(key.as_ref(), value);
+        // The assignment result can still hold a borrowed input (x = items[0]).
+        // Detach just the written path, as we do for the local scope above.
+        assigned.dot_insert_owned(key.as_ref(), value);
         Ok(())
     }
 

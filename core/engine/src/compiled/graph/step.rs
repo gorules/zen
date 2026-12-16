@@ -446,9 +446,7 @@ impl CompiledGraph {
                 let mappable = match &*body {
                     Body::Expression { program, .. } => program
                         .program()
-                        .site_keys
-                        .iter()
-                        .flatten()
+                        .reads()
                         .all(|key| Self::rebased(&base, key).is_some()),
                     Body::Table(_) => false,
                 };
@@ -492,17 +490,15 @@ impl CompiledGraph {
             .enumerate()
             .flat_map(|(index, p)| {
                 let base = base.as_deref().filter(|_| index < body_programs);
-                p.program().site_keys.iter().map(move |k| {
-                    k.as_deref().map(|key| match base {
+                p.program().read_sites().map(move |k| {
+                    k.map(|key| match base {
                         Some(base) => Self::rebased(base, key).unwrap_or_else(|| Arc::from(key)),
                         None => Arc::from(key),
                     })
                 })
             })
             .collect();
-        let dynamic = programs
-            .iter()
-            .any(|p| p.program().writes_env || p.program().chain || p.program().opaque());
+        let dynamic = programs.iter().any(|p| p.program().has_dynamic_scope());
         let schema = match &node.kind {
             DecisionNodeKind::InputNode { content } => content.schema.is_some(),
             DecisionNodeKind::OutputNode { content } => content.schema.is_some(),

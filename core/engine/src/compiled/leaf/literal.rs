@@ -14,7 +14,7 @@ pub(crate) enum Literal {
 impl Literal {
     pub fn constant(runner: &mut LaneRunner, program: &LaneProgram) -> Option<Literal> {
         let p = program.program();
-        if !p.site_keys.is_empty() || p.opaque() || p.writes_env || p.chain || !p.timeless() {
+        if p.read_sites().len() != 0 || p.has_dynamic_scope() || !p.timeless() {
             return None;
         }
         match runner

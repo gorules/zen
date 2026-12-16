@@ -59,7 +59,7 @@ impl<'c> OutputCells<'c> {
             .clone()
             .or_else(|| {
                 let p = program.program();
-                match p.site_keys.is_empty() && p.timeless() && !p.opaque() {
+                match p.read_sites().len() == 0 && p.timeless() && !p.opaque() {
                     true => LaneRunner::new()
                         .evaluate_one(
                             &program,
@@ -201,9 +201,8 @@ impl Table {
             cells.other(other).is_some_and(|(program, _)| {
                 let p = program.program();
                 !p.opaque()
-                    && p.site_keys.iter().all(|key| {
-                        key.as_deref()
-                            .is_some_and(|key| Self::rebound(bound, dollar, key).is_some())
+                    && p.read_sites().all(|key| {
+                        key.is_some_and(|key| Self::rebound(bound, dollar, key).is_some())
                     })
             })
         })

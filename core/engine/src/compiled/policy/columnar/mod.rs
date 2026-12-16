@@ -113,12 +113,12 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn localize(&self, program: &LaneProgram, scopes: &mut [Scope], units: &[usize]) {
-        for key in program.program().site_keys.iter().flatten() {
+        for key in program.program().reads() {
             let Some(at) = self.field_column(key) else {
                 continue;
             };
             let leaf = &self.evaluated[at].1;
-            let name = Symbol::from(key.as_str());
+            let name = Symbol::from(key);
             for (scope, &unit) in scopes.iter_mut().zip(units) {
                 scope.set_local(name.clone(), leaf.get(unit));
             }

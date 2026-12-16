@@ -516,9 +516,9 @@ impl<'g> Builder<'g> {
     ) -> LaneOp {
         let p = program.program();
         let mut reads: Vec<(Arc<str>, Ref)> = Vec::new();
-        let mut bound = Vec::with_capacity(p.site_keys.len());
-        for key in &p.site_keys {
-            let site = match (key.as_deref(), origin, p.writes_env) {
+        let mut bound = Vec::with_capacity(p.read_sites().len());
+        for key in p.read_sites() {
+            let site = match (key, origin, p.writes_env) {
                 (None, _, _) | (_, Origin::Value(_), _) | (_, _, true) => Site::Row,
                 (Some(key), Origin::View(view, base), false) => {
                     match reads.iter().position(|(k, _)| k.as_ref() == key) {
@@ -725,11 +725,8 @@ impl<'g> Builder<'g> {
         }
         let p = program.program();
         let origin = self.source(node, transform, input, arrayed);
-        let aliasable = matches!(origin, Origin::View(_, None))
-            && !opaque
-            && !p.opaque()
-            && !p.writes_env
-            && !p.chain;
+        let aliasable =
+            matches!(origin, Origin::View(_, None)) && !opaque && !p.has_dynamic_scope();
         let mut aliases: Vec<Option<Node>> = Vec::with_capacity(keys.len());
         for (key, fragment) in keys.iter().zip(fragments.iter()) {
             let root = format!("$.{}", key.split('.').next().unwrap_or_default());
@@ -776,13 +773,7 @@ impl<'g> Builder<'g> {
             true => None,
         };
         let lane_program = reduced.as_ref().map_or(program, |r| &r.program);
-        let lp = lane_program.program();
-        let loose = lp.loose();
-        let lane_regs: Vec<_> = match lp.outputs.is_empty() {
-            true => vec![lp.out],
-            false => lp.outputs.clone(),
-        };
-        let mut lane_regs = lane_regs.into_iter();
+        let mut output_kinds = lane_program.program().output_kinds();
         let mut out = Node::root(M::All);
         let mut outs = Vec::new();
         let mut sources = Vec::new();
@@ -801,12 +792,11 @@ impl<'g> Builder<'g> {
                 out.put(&path, alias, M::All);
                 continue;
             }
-            let Some(reg) = lane_regs.next() else {
+            let Some(kind) = output_kinds.next() else {
                 break;
             };
-            let shape = match (lp.kinds[reg as usize], source.trim() == "null") {
+            let shape = match (kind, source.trim() == "null") {
                 (_, true) => Shape::Null,
-                _ if loose[reg as usize] => Shape::Dyn,
                 (LaneKind::Num, _) => Shape::Num,
                 (LaneKind::Bool, _) => Shape::Bool,
                 (LaneKind::Str, _) => Shape::Text,
@@ -824,6 +814,7 @@ impl<'g> Builder<'g> {
             };
             out.put(&path, value, M::All);
         }
+        drop(output_kinds);
         if let (true, Some(prefix)) = (keys.is_empty(), &transform.output_path) {
             out.put(prefix, Node::root(M::All), M::All);
         }
@@ -902,11 +893,8 @@ impl<'g> Builder<'g> {
         let mut reads: Vec<(Arc<str>, Option<Ref>)> = Vec::new();
         for program in table.programs() {
             let p = program.program();
-            scoped |= p.opaque() || p.writes_env || p.chain;
-            for key in p.site_keys.iter() {
-                let Some(key) = key.as_deref() else {
-                    continue;
-                };
+            scoped |= p.has_dynamic_scope();
+            for key in p.reads() {
                 if key == "$"
                     || zen_expression::lane::Term::field_at(key).is_some()
                     || reads.iter().any(|(k, _)| k.as_ref() == key)

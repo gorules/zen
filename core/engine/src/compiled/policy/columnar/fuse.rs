@@ -66,16 +66,15 @@ impl Unit {
             _ => return Err("split select and commit"),
         };
         let programs = Pass::programs(native);
-        let plain = programs.iter().all(|program| {
-            let p = program.program();
-            !(p.writes_env || p.chain || p.opaque() || p.rows)
-        });
-        if !plain {
+        if programs
+            .iter()
+            .any(|program| program.program().needs_scope())
+        {
             return Err("program needs row scope");
         }
-        let reads = programs.iter().flat_map(|p| p.program().site_keys.iter());
+        let reads = programs.iter().flat_map(|p| p.program().reads());
         Ok(Self {
-            reads: reads.flatten().cloned().collect(),
+            reads: reads.map(str::to_owned).collect(),
             write,
         })
     }
@@ -154,10 +153,10 @@ impl Effects {
         let mut reads: Vec<Arc<str>> = Vec::new();
         for program in programs.list() {
             let p = program.program();
-            if p.writes_env || p.chain || p.opaque() || p.rows {
+            if p.needs_scope() {
                 return None;
             }
-            let mut keys: Vec<&str> = p.site_keys.iter().flatten().map(String::as_str).collect();
+            let mut keys: Vec<&str> = p.reads().collect();
             keys.sort_unstable();
             keys.dedup();
             for key in keys {
@@ -231,8 +230,7 @@ impl Fused {
     fn build(entries: &[(String, String)], sinks: Vec<Sink>) -> Option<Self> {
         let program = LaneProgram::compile_fused(entries).ok()?;
         let p = program.program();
-        (!(p.writes_env || p.chain || p.opaque() || p.rows) && p.outputs.len() == entries.len())
-            .then_some(Self { program, sinks })
+        (!p.needs_scope() && p.output_count() == entries.len()).then_some(Self { program, sinks })
     }
 
     fn siblings(plan: &PolicyPlan, block: usize) -> bool {
@@ -240,14 +238,7 @@ impl Fused {
             return false;
         };
         Pass::block(plan, block).is_some_and(|(programs, _)| {
-            programs.any(|program| {
-                program
-                    .program()
-                    .site_keys
-                    .iter()
-                    .flatten()
-                    .any(|key| *key == **path)
-            })
+            programs.any(|program| program.program().reads().any(|key| key == path.as_ref()))
         })
     }
 

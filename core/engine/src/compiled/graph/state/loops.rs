@@ -84,8 +84,8 @@ impl CompiledGraph {
         let mut keys: Vec<Arc<str>> = Vec::new();
         for program in &programs {
             let unary = matches!(program.kind(), zen_expression::ExpressionKind::Unary);
-            for key in program.program().site_keys.iter() {
-                let key = key.as_deref()?;
+            for key in program.program().read_sites() {
+                let key = key?;
                 match key.starts_with('$') {
                     true if unary && (key == "$" || key.starts_with("$.")) => {}
                     true => return None,

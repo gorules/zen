@@ -717,18 +717,16 @@ impl Table {
     fn chained(field: &LaneProgram) -> bool {
         field
             .program()
-            .site_keys
-            .iter()
-            .flatten()
+            .reads()
             .any(|key| Term::field_at(key).is_some())
     }
 
     fn referenced_keys(&self) -> Vec<Option<Box<str>>> {
         let mut keys: Vec<Option<Box<str>>> = vec![None; self.columns.len()];
         for program in self.programs() {
-            for key in program.program().site_keys.iter().flatten() {
+            for key in program.program().reads() {
                 if let Some(slot) = Term::field_at(key).and_then(|at| keys.get_mut(at)) {
-                    *slot = Some(key.as_str().into());
+                    *slot = Some(key.into());
                 }
             }
         }

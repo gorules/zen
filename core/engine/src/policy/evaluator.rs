@@ -155,7 +155,7 @@ impl EvalArtifact {
                 entry: &req.policy_path,
                 trace: req.trace,
                 extras,
-                record_writes: false,
+                version: crate::EngineVersion::V1,
                 isolate: &isolate,
                 executions: Vec::new(),
             },

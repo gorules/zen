@@ -196,10 +196,14 @@ impl PolicyPlan {
                                 || plan.iteration.as_ref().is_some_and(|(_, path, _)| {
                                     artifact.input_schema.single(path) && DotPath::under(path, key)
                                 })
-                                || plan
-                                    .iteration
-                                    .as_ref()
-                                    .is_some_and(|(name, _, _)| name.as_ref() == key)
+                                || plan.iteration.as_ref().is_some_and(|(name, _, owner)| {
+                                    // A whole owner contains this member. Retain its
+                                    // identity for snapshotting, just like a whole member.
+                                    name.as_ref() == key
+                                        || owner.as_deref().is_some_and(|owner| {
+                                            key == owner || DotPath::tail(key, name) == Some(owner)
+                                        })
+                                })
                         })
                 }) {
                     return true;
@@ -330,7 +334,7 @@ impl PolicyPlan {
                         entry,
                         trace: trace.is_some(),
                         extras: trace.is_some_and(|t| t.extras),
-                        record_writes: true,
+                        version: crate::EngineVersion::V2,
                         isolate: &isolate,
                         executions: Vec::new(),
                     };

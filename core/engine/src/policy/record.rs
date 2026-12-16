@@ -6,10 +6,11 @@ use super::blocks::{
 };
 use super::evaluator::EvalArtifact;
 use crate::workspace::types::{BlockExecution, BlockRef, BlockTrace};
+use crate::EngineVersion;
 use ahash::{HashMap, HashMapExt};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use zen_expression::{Isolate, Variable};
-use zen_types::{rccell::RcCell, symbol::Symbol};
+use zen_types::{rccell::RcCell, symbol::Symbol, variable::VariableMap};
 
 pub(crate) type Iteration = (Arc<str>, Arc<str>, Option<Arc<str>>);
 pub(crate) struct Record<'a> {
@@ -19,7 +20,7 @@ pub(crate) struct Record<'a> {
     pub entry: &'a Arc<str>,
     pub trace: bool,
     pub extras: bool,
-    pub record_writes: bool,
+    pub version: EngineVersion,
     pub isolate: &'a RefCell<Isolate>,
     pub executions: Vec<BlockExecution>,
 }
@@ -196,6 +197,71 @@ impl InstanceSlot {
     }
 }
 
+/// A snapshot must be visible to later table cells in this member, but not
+/// included in the next member's copy of its owner. Save only fields whose
+/// writes would otherwise close a cycle. Ordinary writes stay live.
+pub(crate) struct MemberWrites<'a> {
+    pub(crate) name: &'a str,
+    wrapped: bool,
+    target: &'a Variable,
+    saved: RefCell<Vec<SavedField>>,
+}
+
+struct SavedField {
+    receiver: RcCell<VariableMap>,
+    key: Symbol,
+    value: Option<Variable>,
+}
+
+impl SavedField {
+    fn swap(mut self) -> Self {
+        self.value = match self.value {
+            Some(value) => self.receiver.borrow_mut().insert(self.key.clone(), value),
+            None => self.receiver.borrow_mut().remove(&self.key),
+        };
+        self
+    }
+}
+
+impl MemberWrites<'_> {
+    // A synthetic owner refers to the actual instance behind its scope wrapper.
+    pub(crate) fn reached_by(&self, value: &Variable) -> bool {
+        self.wrapped
+            && matches!(self.target, Variable::Object(o) if value.reaches_any(&[Rc::as_ptr(o).cast()]))
+    }
+
+    pub(crate) fn defer_field(&self, path: &str) {
+        let mut parent = self.target.shallow_clone();
+        let mut fields = path.split('.').peekable();
+        while let Some(field) = fields.next() {
+            let Variable::Object(receiver) = parent else {
+                return;
+            };
+            let value = receiver.borrow().get_str(field).cloned();
+            // Save the leaf or the first missing parent that dot_insert creates.
+            match value {
+                Some(next) if fields.peek().is_some() => parent = next,
+                value => {
+                    self.saved.borrow_mut().push(SavedField {
+                        receiver,
+                        key: Symbol::from(field),
+                        value,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    fn stage(self, pending: &mut Vec<SavedField>) {
+        let start = pending.len();
+        for field in self.saved.into_inner().into_iter().rev() {
+            pending.push(field.swap());
+        }
+        pending[start..].reverse();
+    }
+}
+
 impl Record<'_> {
     fn bind_env(&self, isolate: &RefCell<Isolate>) {
         if let Some(fields) = self.env.as_object() {
@@ -243,6 +309,8 @@ impl Record<'_> {
                 block_id: &rule.id,
                 trace: self.trace,
                 extras: self.extras,
+                version: self.version,
+                member: None,
                 write_log: None,
                 env_mirror: Some(&self.env),
                 isolate: self.isolate,
@@ -285,6 +353,8 @@ impl Record<'_> {
                         block_id: &rule.id,
                         trace: self.trace,
                         extras: self.extras,
+                        version: self.version,
+                        member: None,
                         write_log: None,
                         env_mirror: None,
                         isolate,
@@ -314,7 +384,7 @@ impl Record<'_> {
         let (iter_path, entity_key, single, instances, owner_binding, picks) = match selection {
             Selection::Empty => return Ok(()),
             Selection::One(pick) => {
-                let write_log = (self.trace && (self.extras || self.record_writes))
+                let write_log = (self.trace && (self.extras || self.version == EngineVersion::V2))
                     .then(|| RefCell::new(Vec::new()));
                 let isolate = self.isolate;
                 let env = self.env.shallow_clone();
@@ -324,6 +394,8 @@ impl Record<'_> {
                     block_id: &rule.id,
                     trace: self.trace,
                     extras: self.extras,
+                    version: self.version,
+                    member: None,
                     write_log: write_log.as_ref(),
                     env_mirror: Some(&env),
                     isolate,
@@ -366,11 +438,12 @@ impl Record<'_> {
         isolate
             .borrow_mut()
             .set_environment(phase.scoped.shallow_clone());
+        let mut pending = Vec::new();
         for (idx, instance) in instances.iter().enumerate() {
             let Some(slot) = phase.bind(instance, &owner_binding) else {
                 continue;
             };
-            let write_log = (self.trace && (self.extras || self.record_writes))
+            let write_log = (self.trace && (self.extras || self.version == EngineVersion::V2))
                 .then(|| RefCell::new(Vec::new()));
             let ctx = ExecutionContext {
                 store: &phase.scoped,
@@ -378,6 +451,13 @@ impl Record<'_> {
                 block_id: &rule.id,
                 trace: self.trace,
                 extras: self.extras,
+                version: self.version,
+                member: (self.version == EngineVersion::V2).then(|| MemberWrites {
+                    name: &phase.entity_key,
+                    wrapped: matches!(slot, InstanceSlot::Wrapped { .. }),
+                    target: instance,
+                    saved: RefCell::default(),
+                }),
                 write_log: write_log.as_ref(),
                 env_mirror: None,
                 isolate,
@@ -390,6 +470,9 @@ impl Record<'_> {
                 _ => HashMap::default(),
             };
             slot.write_back(instance);
+            if let Some(member) = ctx.member {
+                member.stage(&mut pending);
+            }
             let bt = result?;
             if self.trace {
                 self.executions.push(BlockExecution {
@@ -405,6 +488,9 @@ impl Record<'_> {
                     reads: self.execution_reads(owner, &picks[idx]),
                 });
             }
+        }
+        for field in pending {
+            field.swap();
         }
         Ok(())
     }

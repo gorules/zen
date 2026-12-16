@@ -3782,6 +3782,127 @@ fn policy_copies_observe_later_writes_to_the_selected_receiver() {
 }
 
 #[test]
+fn v2_policies_snapshot_a_recursive_write_before_inserting_it() {
+    let policy = r#"{
+        models: {c: {a: "number", b: "number?"}},
+        blocks: [
+            {assertion: "c", conditions: ["c.a > 1"]},
+            {expression: "c.y", value: "c"},
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let input = json!({"c":{"a":3,"b":1}});
+    for trace in [false, true] {
+        let req = EvaluateRequest {
+            trace,
+            ..request(input.clone().into())
+        };
+        let out = ws.evaluate_pinned(&req, &options()).unwrap().output;
+        // Check the back edge before trying to serialize a potentially recursive value.
+        assert!(out.dot("c.y.y").is_none());
+        assert_eq!(out.dot("c.y").unwrap().to_value(), input["c"]);
+        assert_eq!(req.input.to_value(), input);
+    }
+}
+
+#[test]
+fn v2_member_snapshots_do_not_include_snapshots_of_earlier_siblings() {
+    let input = json!({"customer":{"n":3,"items":[{"v":1},{"v":7},{"v":5}]}});
+    let rows = vec![input.clone(), json!({"customer":{"n":1,"items":[]}})];
+    for source in ["item", "item.customer"] {
+        let policy = r#"{
+            models: {customer: {n: "number", items: "item[]"}, item: {v: "number"}},
+            blocks: [{expression: "item.saved", value: "SOURCE"}]
+        }"#
+        .replace("SOURCE", source);
+        let ws = workspace(&[(PATH, &policy)], EngineVersion::V2);
+        let mut expected = input.clone();
+        for item in expected["customer"]["items"].as_array_mut().unwrap() {
+            item["saved"] = if source == "item" {
+                json!({"v": item["v"], "customer": input["customer"]})
+            } else {
+                input["customer"].clone()
+            };
+        }
+        for trace in [false, true] {
+            let req = EvaluateRequest {
+                trace,
+                ..request(input.clone().into())
+            };
+            let out = ws.evaluate_pinned(&req, &options()).unwrap().output;
+            assert_eq!(out.to_value(), expected);
+            assert_eq!(req.input.to_value(), input);
+        }
+        let built = Built::nested(&rows)
+            .or_else(|| Built::lists(&rows))
+            .or_else(|| Built::new(&rows))
+            .unwrap();
+        let fields = built.fields();
+        let structs = built.structs(&fields);
+        let columns = built.columns_with(&structs);
+        let out = ws
+            .evaluate_columns_pinned(&Arc::from(PATH), &[], &columns, &options())
+            .unwrap();
+        assert_eq!(out.row(0).to_value(), expected);
+        assert_eq!(out.row(1).to_value(), rows[1]);
+    }
+}
+
+#[test]
+fn member_snapshots_cover_existing_nested_fields_and_explicit_owner_keys() {
+    let input = json!({"customer":{"items":[
+        {"v":1, "saved": {"old": true}},
+        {"v":2, "saved": {}, "customer": null},
+        {"v":3, "saved": {}}
+    ]}});
+    let policy = r#"{
+        models: {customer: {items: "item[]"}, item: {v: "number"}},
+        blocks: [{expression: "item.saved.copy", value: "customer"}]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let req = request(input.clone().into());
+    let out = ws
+        .evaluate_pinned(&req, &options())
+        .unwrap()
+        .output
+        .to_value();
+    for item in out["customer"]["items"].as_array().unwrap() {
+        assert_eq!(item["saved"]["copy"], input["customer"]);
+    }
+    assert_eq!(out["customer"]["items"][0]["saved"]["old"], true);
+    assert_eq!(req.input.to_value(), input);
+}
+
+#[test]
+fn later_table_cells_can_read_the_current_member_snapshot() {
+    let policy = r#"{
+        models: {customer: {n: "number", items: "item[]"}, item: {v: "number"}},
+        blocks: [
+            {table: "copy", inputs: ["item.v"], outputs: ["item.saved", "item.seen"],
+             rules: [["", "item.customer", "item.saved.n + item.v"]]}
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let input = json!({"customer":{"n":2,"items":[{"v":1},{"v":3}]}});
+    let req = request(input.clone().into());
+    let out = ws
+        .evaluate_pinned(&req, &options())
+        .unwrap()
+        .output
+        .to_value();
+    let items = &out["customer"]["items"];
+    assert_eq!(items[0]["seen"], 3);
+    assert_eq!(items[1]["seen"], 5);
+    // Only the recursive edge is delayed. The first member's scalar write
+    // is visible when the second member reads the owner.
+    assert_eq!(items[0]["saved"], input["customer"]);
+    assert_eq!(
+        items[1]["saved"],
+        json!({"n":2,"items":[{"v":1,"seen":3},{"v":3}]})
+    );
+}
+
+#[test]
 fn a_later_parent_table_write_replaces_an_earlier_child() {
     let policy = r#"{
         models: {p: {n: "number"}},

@@ -297,7 +297,7 @@ struct Builder<'g> {
     views: Vec<(NodeIndex, Arc<Node>)>,
     arrays: Vec<NodeIndex>,
     results: Vec<(NodeIndex, Node)>,
-    objects: Vec<(Node, Ref)>,
+    objects: ahash::HashMap<Node, Ref>,
     hosted: Vec<Refusal>,
     null: Option<SlotId>,
     nested: Nested,
@@ -1169,7 +1169,13 @@ impl<'g> Builder<'g> {
             .map(|(key, child)| {
                 let child = match child.fields.is_empty() {
                     true => child.clone(),
-                    false => Node::leaf(self.column(child)),
+                    false => Node {
+                        identity: child.identity.clone(),
+                        leaf: Some(self.column(child)),
+                        obj: None,
+                        fields: Vec::new(),
+                        order: None,
+                    },
                 };
                 (key.clone(), child)
             })
@@ -1185,27 +1191,29 @@ impl<'g> Builder<'g> {
 
     // Materializing a path as a column must preserve its presence. Reading the
     // entire value as an expression instead yields null on missing rows.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn column(&mut self, view: &Node) -> Ref {
         if let Some(leaf) = view.leaf.filter(|leaf| leaf.present == M::All) {
             return leaf;
         }
-        // Equal projections can be separate writable objects (e.g. two
-        // sibling records built from the same scalar columns).
+        // Intern one level at a time. Each nested field already has a
+        // column, so the cache key only needs its identity and slot. Keeping
+        // the original subtree at every level takes quadratic space.
+        let node = self.nested(view);
         if !self.nested.shared_writes {
-            if let Some((_, found)) = self.objects.iter().find(|(n, _)| n == view) {
+            if let Some(found) = self.objects.get(&node) {
                 return *found;
             }
         }
-        let node = self.nested(view);
         let out = self.slot(Shape::Dyn);
-        self.catalog.ops.push(Op::Materialize { node, out });
         let column = Ref {
             slot: out,
             present: view.presence(&mut self.masks),
         };
         if !self.nested.shared_writes {
-            self.objects.push((view.clone(), column));
+            self.objects.insert(node.clone(), column);
         }
+        self.catalog.ops.push(Op::Materialize { node, out });
         column
     }
 
@@ -1478,17 +1486,17 @@ impl<'g> Builder<'g> {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let (slots, ops, objects, results, masks) = (
+        let (slots, ops, results, masks) = (
             self.catalog.slots.len(),
             self.catalog.ops.len(),
-            self.objects.len(),
             self.results.len(),
             self.masks.clone(),
         );
         f(self).inspect_err(|_| {
             self.catalog.slots.truncate(slots);
             self.catalog.ops.truncate(ops);
-            self.objects.truncate(objects);
+            self.objects
+                .retain(|_, column| (column.slot as usize) < slots);
             self.results.truncate(results);
             self.masks = masks;
         })
@@ -2001,7 +2009,7 @@ impl SegPlan {
             views: self.views.clone(),
             arrays: self.arrays.clone(),
             results: Vec::new(),
-            objects: Vec::new(),
+            objects: Default::default(),
             hosted: Vec::new(),
             null: None,
             nested: self.nested.clone(),
@@ -2167,7 +2175,7 @@ impl Plan {
             views: Vec::new(),
             arrays: Vec::new(),
             results: Vec::new(),
-            objects: Vec::new(),
+            objects: Default::default(),
             hosted: Vec::new(),
             null: None,
             nested,

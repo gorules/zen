@@ -806,6 +806,10 @@ impl RowWriter<'_> {
         done
     }
 
+    // A projected output can contain a long dotted path even when the
+    // request itself is shallow. Keep the writer safe at the same depths
+    // as the plan that supplied the value.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn put_value(&self, v: &Variable, out: &mut String) -> bool {
         if out.len() > self.cap.get() && unresolved(false) {
             return true;
@@ -2027,6 +2031,28 @@ impl<'t> RowWriter<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn deeply_nested_trace_values_are_written_through_to_the_leaf() {
+        let template = Template::new([]);
+        let writer = RowWriter::new(&template);
+        let mut out = String::new();
+        const DEPTH: usize = 16_000;
+        // Keep each level alive separately so teardown uses a bounded stack.
+        let mut levels = vec![Variable::Bool(true)];
+        for _ in 0..DEPTH {
+            let outer = Variable::empty_object();
+            outer.dot_insert("a", levels.last().unwrap().clone());
+            levels.push(outer);
+        }
+        assert!(writer.put(levels.last().unwrap(), &mut out));
+        while levels.pop().is_some() {}
+        assert_eq!(
+            out,
+            format!("{}true{}", r#"{"a":"#.repeat(DEPTH), "}".repeat(DEPTH))
+        );
+    }
 
     #[test]
     fn deferred_literals_do_not_replace_the_merge_with_an_empty_input() {

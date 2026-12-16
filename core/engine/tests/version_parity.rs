@@ -2396,3 +2396,27 @@ fn deep_outputs_preserve_the_leaf_when_tracing_single_and_batch() {
         }
     }
 }
+
+#[test]
+fn repeated_object_reads_keep_deep_columns_separate() {
+    let tail = "inner.".repeat(128) + "value";
+    let output = format!("left.{tail}");
+    let other = format!("right.{tail}");
+    let graph = joined(
+        vec![
+            json!({"id":"build","name":"build","type":"expressionNode","content":{
+                "expressions":[
+                    {"id":"a","key":output,"value":"v"},
+                    {"id":"b","key":other,"value":"v+1"}
+                ]
+            }}),
+            json!({"id":"read","name":"read","type":"expressionNode","content":{
+                "expressions":[
+                    {"id":"a","key":"values","value":format!("map([left, right, left], #.{tail})")}
+                ]
+            }}),
+        ],
+        &[("in", "build"), ("build", "read"), ("read", "out")],
+    );
+    same_on_every_path(&graph, &json!({"v":3}), json!({"values":[3,4,3]}));
+}

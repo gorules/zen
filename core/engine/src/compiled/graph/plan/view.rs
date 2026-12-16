@@ -59,7 +59,7 @@ pub(crate) enum Level {
     Nested,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Ref {
     pub slot: SlotId,
     pub present: M,
@@ -85,6 +85,14 @@ impl PartialEq for Identity {
     }
 }
 
+impl Eq for Identity {}
+
+impl std::hash::Hash for Identity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.origin, state);
+    }
+}
+
 impl Default for Identity {
     fn default() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -97,7 +105,7 @@ impl Default for Identity {
     }
 }
 
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Node {
     // Two distinct projections can use the same leaf slots. Only an alias
     // of the original object may elide the nested null-delete operation.

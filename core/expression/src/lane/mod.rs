@@ -1114,8 +1114,6 @@ impl LaneRunner {
         };
         self.wide.iter_mut().for_each(Frame::forget);
         for (start, n) in Executor::blocks(columns.rows, LANES, p.draws, context, |i| i) {
-            self.rows.clear();
-            self.rows.extend(0..n as u32);
             self.scopes.clear();
             if rows {
                 self.scopes.extend((start..start + n).map(|r| {
@@ -1126,7 +1124,7 @@ impl LaneRunner {
                 }));
             }
             let mut ctx = Context::columnar(p, &self.scopes, columns, &bound, start, context);
-            Executor::run(p, &mut self.wide, &mut ctx, &self.rows);
+            Executor::run_dense(p, &mut self.wide, &mut ctx, n);
             chunk(&mut self.wide[0], start, n);
         }
     }

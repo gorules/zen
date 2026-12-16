@@ -457,6 +457,8 @@ impl<M: LaneSet> Frame<M> {
 
     pub(super) fn prepare(&mut self, program: &Program, width: usize) {
         self.park(program.id);
+        self.views.clear();
+        self.rows.clear();
         self.unpacks.keys.clear();
         self.unpacks.ranges.clear();
         if self.program != program.id || self.capacity < width {

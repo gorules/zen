@@ -311,6 +311,22 @@ impl Executor {
         Self::execute(program, frames, ctx);
     }
 
+    // The column context already holds the block offset. Local rows always start at zero.
+    pub(super) fn run_dense<M: LaneSet>(
+        program: &Program,
+        frames: &mut [Frame<M>],
+        ctx: &mut Context,
+        width: usize,
+    ) {
+        let Some(frame) = frames.first_mut() else {
+            return;
+        };
+        frame.prepare(program, width);
+        frame.rows.extend(0..width as u32);
+        frame.dense = true;
+        Self::execute(program, frames, ctx);
+    }
+
     pub fn enter_top<M: LaneSet>(program: &Program, frame: &mut Frame<M>, rows: &[u32]) {
         Self::enter(program, frame, rows, None);
     }
@@ -325,10 +341,7 @@ impl Executor {
         rows: &[u32],
         parent: Option<Parent<M>>,
     ) {
-        let width = rows.len();
-        frame.prepare(program, width);
-        frame.views.clear();
-        frame.rows.clear();
+        frame.prepare(program, rows.len());
         frame.rows.extend_from_slice(rows);
         frame.dense = parent.is_none()
             && rows

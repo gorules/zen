@@ -554,6 +554,10 @@ impl CompiledGraph {
     }
 
     fn single(&self, input: &Variable) -> crate::compiled::shred::Shelved {
+        #[cfg(test)]
+        if crate::compiled::controls::Controls::get().batch_layout {
+            return Shredder::rows(std::slice::from_ref(input));
+        }
         let seen = self
             .seen
             .read()

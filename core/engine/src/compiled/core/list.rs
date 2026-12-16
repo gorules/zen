@@ -103,9 +103,83 @@ impl Kin {
     }
 }
 
+/// Ordered, half-open ranges in the compact child batch. The row number is
+/// always in the original parent batch, even after a switch or a failed row.
+/// An empty range denotes a valid empty list. An absent range was not run.
+pub(crate) struct Spans {
+    ranges: Vec<(usize, usize, usize)>,
+}
+
+impl Spans {
+    pub fn new(rows: usize) -> Self {
+        Self {
+            ranges: Vec::with_capacity(rows),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.last().map_or(0, |span| span.2)
+    }
+
+    pub fn finish_row(&mut self, row: usize, end: usize) {
+        let start = self.len();
+        debug_assert!(start <= end);
+        self.ranges.push((row, start, end));
+    }
+
+    pub fn ranges(&self) -> &[(usize, usize, usize)] {
+        &self.ranges
+    }
+
+    pub fn owner(&self, item: usize) -> Option<(usize, usize)> {
+        let at = self.ranges.partition_point(|span| span.2 <= item);
+        let &(row, start, _) = self.ranges.get(at)?;
+        Some((row, item - start))
+    }
+
+    pub fn items(&self) -> Vec<(usize, usize)> {
+        let mut items = Vec::with_capacity(self.len());
+        for &(row, start, end) in &self.ranges {
+            items.extend((0..end - start).map(|i| (row, i)));
+        }
+        items
+    }
+
+    /// Delay allocating source indices until encountering a gap. Dense
+    /// inputs only need ranges, even with thousands of items per row.
+    pub fn select(
+        rows: &[usize],
+        children: usize,
+        range: impl Fn(usize) -> Option<(usize, usize)>,
+        mut missing: impl FnMut(usize),
+    ) -> (Self, Option<Rc<[usize]>>) {
+        let mut spans = Self::new(rows.len());
+        let mut picks: Option<Vec<usize>> = None;
+        for &row in rows {
+            let Some((start, end)) = range(row) else {
+                missing(row);
+                continue;
+            };
+            let n = spans.len();
+            if start != n && picks.is_none() {
+                picks = Some((0..n).collect());
+            }
+            if let Some(picks) = &mut picks {
+                picks.extend(start..end);
+            }
+            spans.finish_row(row, n + end - start);
+        }
+        let selected = spans.len();
+        if selected != children && picks.is_none() {
+            picks = Some((0..selected).collect());
+        }
+        (spans, picks.map(Into::into))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Frame, Kin};
+    use super::{Frame, Kin, Spans};
     use std::rc::Rc;
 
     fn frame(offsets: &[i32], validity: Option<&[u64]>, children: usize) -> Frame {
@@ -159,5 +233,21 @@ mod tests {
     fn kin_codes_are_parent_rows() {
         let kin = Kin::new(0, Rc::from([0, 1, 2]), Rc::from([0, 0, 1]), true);
         assert_eq!(kin.codes().as_deref(), Some(&[0, 0, 1][..]));
+    }
+
+    #[test]
+    fn selected_spans_preserve_owners_and_local_indices() {
+        let f = frame(&[0, 2, 2, 5, 6], Some(&[0b0111]), 6);
+        let mut missing = Vec::new();
+        let (s, picks) = Spans::select(&[2, 3, 1, 0, 2], 6, |r| f.range(r), |r| missing.push(r));
+        assert_eq!(missing, [3]);
+        assert_eq!(s.ranges(), &[(2, 0, 3), (1, 3, 3), (0, 3, 5), (2, 5, 8)]);
+        assert_eq!(picks.as_deref(), Some(&[2, 3, 4, 0, 1, 2, 3, 4][..]));
+        for (i, owner) in s.items().into_iter().enumerate() {
+            assert_eq!(s.owner(i), Some(owner));
+        }
+        assert_eq!(s.owner(8), None);
+        let (_, dense) = Spans::select(&[0, 1, 2], 5, |r| f.range(r), |_| unreachable!());
+        assert!(dense.is_none());
     }
 }

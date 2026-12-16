@@ -388,7 +388,10 @@ impl<'s, 'a> Pass<'s, 'a> {
             _ => None,
         };
         match group {
-            Some((fused, entity)) => self.fused(&fused, &blocks, entity, rows),
+            Some((fused, entity)) => {
+                Census::movement("fused block rows", blocks.len() * rows.len(), 0);
+                self.fused(&fused, &blocks, entity, rows)
+            }
             None => {
                 for span in &item.units {
                     for event in &events[span.start..span.start + span.len] {
@@ -491,6 +494,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         };
         let effects = |block: usize| self.plan.fusions.effects(self.plan, block);
         if target + 1 < items.len() {
+            #[cfg(test)]
+            if crate::compiled::controls::Controls::get().adjacent_only {
+                return false;
+            }
             let Some(own) = effects(entry.block).filter(|_| self.trace.is_none()) else {
                 return false;
             };
@@ -539,6 +546,10 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn refused(&self, block: usize, len: usize) -> Result<(Option<usize>, &'s Unit), &'static str> {
+        #[cfg(test)]
+        if crate::compiled::controls::Controls::get().separate_blocks {
+            return Err("test: no fusion");
+        }
         let plan = self.plan;
         let unit = plan.fusions.unit(plan, block, len, self.quiet(block))?;
         if self.owners[block].is_some() {

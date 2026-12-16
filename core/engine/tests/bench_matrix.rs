@@ -890,6 +890,12 @@ fn bench_matrix() {
         eprintln!("generated done at {:?}", started.elapsed());
     }
     if support::switches().census {
+        for usage in zen_engine::diagnostics::movement() {
+            println!(
+                "MOVEMENT\t{}\t{}\t{}\t{}",
+                usage.operation, usage.calls, usage.rows, usage.bytes
+            );
+        }
         for (key, calls, rows, ns) in zen_engine::diagnostics::census() {
             println!("CENSUS\t{key}\t{calls}\t{rows}\t{ns}");
         }

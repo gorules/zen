@@ -1023,17 +1023,24 @@ impl<'a> Data<'a> {
     }
 
     pub fn materialized(&self) -> Col {
-        let build = || match &self.origin {
-            Some(origin) => {
-                let before = origin.materialized();
-                (0..self.len())
-                    .map(|row| match origin.nulled(row) {
-                        true => self.materialize_row(row),
-                        false => before[row].clone(),
-                    })
-                    .collect()
+        let build = || {
+            crate::compiled::census::Census::movement(
+                "graph object slots",
+                self.len(),
+                self.len() * std::mem::size_of::<Variable>(),
+            );
+            match &self.origin {
+                Some(origin) => {
+                    let before = origin.materialized();
+                    (0..self.len())
+                        .map(|row| match origin.nulled(row) {
+                            true => self.materialize_row(row),
+                            false => before[row].clone(),
+                        })
+                        .collect()
+                }
+                None => (0..self.len()).map(|r| self.materialize_row(r)).collect(),
             }
-            None => (0..self.len()).map(|r| self.materialize_row(r)).collect(),
         };
         match (self.whole(), &self.whole) {
             (Some(whole), _) => whole.clone(),

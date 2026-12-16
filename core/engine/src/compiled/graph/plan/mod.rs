@@ -1993,6 +1993,25 @@ impl Plan {
                 .segment(graph.root.clone(), &layout, Default::default())
                 .map(Arc::new),
         );
+        if crate::compiled::census::Census::on() {
+            if let Ok(plan) = bound.as_ref() {
+                let bytes = std::mem::size_of::<SegPlan>()
+                    + plan.slots.capacity() * std::mem::size_of::<SlotInfo>()
+                    + plan.ops.capacity() * std::mem::size_of::<Op>()
+                    + std::mem::size_of_val(&*plan.segment.events)
+                    + plan
+                        .segment
+                        .events
+                        .iter()
+                        .map(|e| std::mem::size_of_val(&*e.parents))
+                        .sum::<usize>();
+                crate::compiled::census::Census::movement(
+                    "root plan buffers",
+                    plan.ops.len(),
+                    bytes,
+                );
+            }
+        }
         if let Ok(mut cache) = self.roots.write() {
             cache.retain(|root| root.layout != layout || root.nested != nested);
             if cache.len() >= 16 {

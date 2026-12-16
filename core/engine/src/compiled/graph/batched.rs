@@ -2,6 +2,7 @@ use super::call::Row;
 use super::call::{Call, Load};
 use super::{CompiledGraph, Step};
 use crate::compiled::content::Content;
+use crate::compiled::core::list::Spans;
 use crate::compiled::exact::Attributes;
 use crate::compiled::host::custom::{CustomDecisionNode, CustomNodeRequest};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
@@ -129,8 +130,7 @@ impl CompiledGraph {
         let mut results: Vec<Result<Variable, NodeError>> = Vec::with_capacity(inputs.len());
         let mut calls: Vec<Variable> = Vec::with_capacity(inputs.len());
         let mut parents: Vec<Option<Variable>> = Vec::with_capacity(inputs.len());
-        let mut owners: Vec<(usize, usize)> = Vec::with_capacity(inputs.len());
-        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(inputs.len());
+        let mut spans = Spans::new(inputs.len());
         for (row, input) in inputs.iter().enumerate() {
             let parent = nodes.get(row).cloned().flatten();
             let source = match &attributes.input_field {
@@ -153,18 +153,15 @@ impl CompiledGraph {
                     }
                 }
             };
-            let start = calls.len();
             match (looped, source.as_array()) {
                 (false, _) => {
                     calls.push(source);
                     parents.push(parent);
-                    owners.push((row, 0));
                 }
                 (true, Some(array)) => {
-                    for (index, item) in array.borrow().iter().enumerate() {
+                    for item in array.borrow().iter() {
                         calls.push(item.clone());
                         parents.push(parent.clone());
-                        owners.push((row, index));
                     }
                 }
                 (true, None) => {
@@ -175,7 +172,7 @@ impl CompiledGraph {
                     continue;
                 }
             }
-            spans.push((row, start, calls.len()));
+            spans.finish_row(row, calls.len());
             results.push(Ok(Variable::Null));
         }
         let graph = match calls.is_empty() {
@@ -186,9 +183,10 @@ impl CompiledGraph {
             None => Vec::new(),
             Some(Ok(graph)) => {
                 let context = match looped {
-                    true => extensions.context.items(&owners),
+                    true => extensions.context.items(&spans.items()),
                     false => {
-                        let rows: Vec<usize> = owners.iter().map(|(row, _)| *row).collect();
+                        let rows: Vec<usize> =
+                            spans.ranges().iter().map(|(row, _, _)| *row).collect();
                         extensions.context.rows(&rows)
                     }
                 };
@@ -209,13 +207,14 @@ impl CompiledGraph {
                 .collect(),
         };
         let mut outputs = outputs.into_iter();
-        for (row, start, end) in spans {
-            let produced: Vec<Result<Variable, NodeError>> =
-                outputs.by_ref().take(end - start).collect();
+        for &(row, start, end) in spans.ranges() {
+            // Drain the entire range on failure so a sibling never receives
+            // an unconsumed result belonging to the failed parent.
+            let mut produced = outputs.by_ref().take(end - start);
             let value = match looped {
-                false => produced.into_iter().next().unwrap_or(Ok(Variable::Null)),
+                false => produced.next().unwrap_or(Ok(Variable::Null)),
                 true => produced
-                    .into_iter()
+                    .by_ref()
                     .zip(&calls[start..end])
                     .map(|(result, item)| {
                         result.map(|output| Attributes::item(attributes.pass_through, item, output))
@@ -223,6 +222,7 @@ impl CompiledGraph {
                     .collect::<Result<Vec<Variable>, NodeError>>()
                     .map(Variable::from_array),
             };
+            produced.for_each(drop);
             results[row] = value.map(|value| {
                 Attributes::finish(
                     attributes.output_path.as_deref(),

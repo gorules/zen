@@ -78,6 +78,7 @@ impl<'a> Run<'_, 'a> {
                 }
                 None => {
                     Census::mark("batched");
+                    Census::movement("child fallback", count, 0);
                     self.fallback(seg, op, content, positions, &at).await
                 }
             },
@@ -119,10 +120,16 @@ impl<'a> Run<'_, 'a> {
         op: &ChildOp,
         at: &Rc<[usize]>,
     ) -> Option<ChildInputs<'a>> {
+        #[cfg(test)]
+        if crate::compiled::controls::Controls::get().row_children {
+            return None;
+        }
         let count = at.len();
         let full = count == self.store.rows;
         let root = self.store.mask(seg, op.view.obj.unwrap_or(M::None));
-        if !Bits::full(&root, 0, self.store.rows) {
+        if !Bits::full(&root, 0, self.store.rows)
+            && (full || at.iter().any(|&row| !Bits::get(&root, row)))
+        {
             return None;
         }
         // The planner already bound these slots in child layout order.

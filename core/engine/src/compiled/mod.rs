@@ -1,6 +1,8 @@
 pub(crate) mod bound;
 pub(crate) mod census;
 pub(crate) mod content;
+#[cfg(test)]
+mod controls;
 mod core;
 pub(crate) mod decision;
 pub mod diagnostics;

@@ -201,6 +201,7 @@ impl<'a> Leaf<'a> {
 
     fn spread(scattered: &Scattered<'a>) -> Leaf<'a> {
         let (rows, positions) = (scattered.rows, &scattered.positions);
+        crate::compiled::census::Census::movement("full scatter", rows, 0);
         if let Some(spread) = scattered
             .inner
             .records()
@@ -914,6 +915,7 @@ impl<'a> Leaf<'a> {
     }
 
     pub fn pick(&self, positions: &Rc<[usize]>) -> Leaf<'a> {
+        crate::compiled::census::Census::movement("gather view", positions.len(), 0);
         match self {
             Leaf::Picked(picked) => Leaf::Picked(Rc::new(Picked {
                 source: picked.source.clone(),

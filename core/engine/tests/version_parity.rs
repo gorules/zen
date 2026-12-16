@@ -1936,7 +1936,11 @@ fn a_failing_output_overwritten_by_a_later_output_still_drops_its_rule() {
 fn a_local_date_setter_with_a_non_finite_argument_keeps_the_date() {
     let source = r#"export const handler = async () => {
   const run = (f) => { const d = new Date(1705312800000); const r = f(d); return [String(r), String(d.getTime())]; };
+  let conversions = 0;
+  const invalid = new Date(NaN);
+  const value = invalid.setHours({ valueOf() { conversions++; return 1; } });
   return {
+    invalid: [String(value), String(invalid.getTime()), conversions],
     hours: run(d => d.setHours(undefined)),
     minutes: run(d => d.setMinutes(5, NaN)),
     year: run(d => d.setFullYear(Infinity)),
@@ -1950,7 +1954,10 @@ fn a_local_date_setter_with_a_non_finite_argument_keeps_the_date() {
     same_on_every_path(
         &graph,
         &json!({}),
-        json!({"hours": kept, "minutes": kept, "year": kept, "none": ["NaN", "NaN"]}),
+        json!({
+            "invalid": ["NaN", "NaN", 1],
+            "hours": kept, "minutes": kept, "year": kept, "none": ["NaN", "NaN"]
+        }),
     );
 }
 

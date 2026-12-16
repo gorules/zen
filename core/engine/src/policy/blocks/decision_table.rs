@@ -785,14 +785,6 @@ impl DecisionTableIr {
     }
 
     pub(crate) fn select(&self, cx: &ExecutionContext) -> Result<TableSelection, ExecutionError> {
-        self.select_with_index(cx, false)
-    }
-
-    pub(crate) fn select_with_index(
-        &self,
-        cx: &ExecutionContext,
-        indexed_trace: bool,
-    ) -> Result<TableSelection, ExecutionError> {
         let mut isolate = cx.isolate.borrow_mut();
         let mut col_refs: Vec<Option<Variable>> = vec![None; self.inputs.len()];
 
@@ -812,9 +804,12 @@ impl DecisionTableIr {
         let mut input_bits: Option<Vec<u8>> = cx
             .extras
             .then(|| vec![0u8; self.rules.len() * bytes_per_row]);
+        // Enhanced diagnostics report individual cell outcomes, including
+        // pre-selection errors in rows the ordinary index could skip.
+        // Ordinary tracing does not request these bits and keeps the index.
         let candidates = match input_bits {
-            Some(_) if !indexed_trace => None,
-            _ => self.candidate_rows(&mut isolate, &mut col_refs, cx)?,
+            None => self.candidate_rows(&mut isolate, &mut col_refs, cx)?,
+            Some(_) => None,
         };
 
         for (row_idx, rule) in self.rules.iter().enumerate() {
@@ -830,7 +825,7 @@ impl DecisionTableIr {
                         &mut isolate,
                         &mut col_refs,
                         cx,
-                        satisfied || candidates.as_ref().is_some_and(|c| !c.contains(row_idx)),
+                        satisfied,
                     )?;
                     for (col_idx, &passed) in per_col.iter().enumerate() {
                         if passed {
@@ -839,7 +834,6 @@ impl DecisionTableIr {
                         }
                     }
                     per_col.iter().all(|p| *p)
-                        && candidates.as_ref().is_none_or(|c| c.contains(row_idx))
                 }
                 None => match &candidates {
                     Some(rows) if !rows.contains(row_idx) => false,

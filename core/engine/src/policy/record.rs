@@ -209,9 +209,7 @@ impl Record<'_> {
     fn select_pick(&self, rule: &Block, ctx: &ExecutionContext) -> Result<Pick, ExecutionError> {
         match &rule.kind {
             BlockKind::Match(m) => m.select(ctx).map(Pick::Match),
-            BlockKind::DecisionTable(d) => d
-                .select_with_index(ctx, self.record_writes)
-                .map(Pick::Table),
+            BlockKind::DecisionTable(d) => d.select(ctx).map(Pick::Table),
             BlockKind::Expression(_) | BlockKind::Assertion(_) => Ok(Pick::Unconditional),
         }
     }

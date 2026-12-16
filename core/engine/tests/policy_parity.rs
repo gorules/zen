@@ -948,6 +948,41 @@ fn sparse_rows(count: usize) -> Vec<Value> {
 }
 
 #[test]
+fn indexed_tables_check_skipped_predicates_only_for_enhanced_diagnostics() {
+    let policy = r#"{
+        models: {customer: {m: "number?"}},
+        blocks: [{table: "t", inputs: ["customer.m"], outputs: ["customer.r"], rules: [
+            ["[1..1]", "1"], ["[2..2]", "2"], ["[3..3]", "3"], ["[4..4]", "4"],
+            ["[5..5]", "5"], ["[6..6]", "6"], ["[7..7]", "7"], ["[8..8]", "8"],
+            ["", "0"],
+        ]}],
+    }"#;
+    let policies = [(PATH, policy)];
+    let missing = json!({"customer": {}});
+    let valid = json!({"customer": {"m": 3}});
+    for version in [EngineVersion::V1, EngineVersion::V2] {
+        let ws = workspace(&policies, version);
+        for trace in [false, true] {
+            let mut req = request(missing.clone().into());
+            req.trace = trace;
+            let output = ws.evaluate_pinned(&req, &options()).unwrap().output;
+            assert_eq!(output.to_value()["customer"]["r"], json!(0));
+        }
+        assert!(ws
+            .enhance_trace_pinned(&request(missing.clone().into()), &options())
+            .is_err());
+        let result = ws
+            .enhance_trace_pinned(&request(valid.clone().into()), &options())
+            .unwrap();
+        assert_eq!(result.output.to_value()["customer"]["r"], json!(3));
+    }
+    columns_match_version_one(
+        &policies,
+        vec![missing, valid, json!({"customer": {"m": null}})],
+    );
+}
+
+#[test]
 fn strict_tables_with_empty_output_cells_run_on_columns() {
     laned_like_version_one(&[(PATH, SPARSE_OUTPUTS)], sparse_rows(160));
 }

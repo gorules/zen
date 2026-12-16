@@ -26,6 +26,7 @@ struct Trie {
     path: Arc<str>,
     children: Vec<(Arc<str>, usize)>,
     column: Option<usize>,
+    reordered: bool,
 }
 
 pub(crate) struct Shredder {
@@ -101,6 +102,7 @@ impl Shredder {
                 path: Arc::from(""),
                 children: Vec::new(),
                 column: None,
+                reordered: false,
             }],
             columns: Vec::new(),
             whole: Vec::new(),
@@ -123,6 +125,7 @@ impl Shredder {
             path,
             children: Vec::new(),
             column: None,
+            reordered: false,
         });
         let at = self.nodes.len() - 1;
         self.nodes[node].children.push((Arc::from(key), at));
@@ -148,16 +151,27 @@ impl Shredder {
     }
 
     pub(crate) fn rows(inputs: &[Variable]) -> Shelved {
-        let (shredder, clashing) = Self::scanned(inputs);
-        let clashing = shredder.paths(&clashing);
-        Self::shelved(inputs, shredder, clashing)
-    }
-
-    fn paths(&self, nodes: &[usize]) -> Vec<Arc<str>> {
-        nodes
+        let mut shredder = Self::new(inputs.len());
+        for (row, input) in inputs.iter().enumerate() {
+            if matches!(input, Variable::Null) {
+                return Shelved::whole(inputs);
+            }
+            shredder.kept(input, 0, row);
+        }
+        // Empty roots are implicit only in a field layout. Once a row needs a
+        // whole value, missing root slots must retain the original objects.
+        if let Some(column) = shredder.nodes[0].column {
+            if !Bits::full(&shredder.columns[column].2, 0, inputs.len()) {
+                return Shelved::whole(inputs);
+            }
+        }
+        let clashing = shredder
+            .nodes
             .iter()
-            .map(|&node| self.nodes[node].path.clone())
-            .collect()
+            .filter(|node| node.column.is_some() && !node.children.is_empty())
+            .map(|node| node.path.clone())
+            .collect();
+        Self::shelved(inputs, shredder, clashing)
     }
 
     pub(crate) fn layered(inputs: &[Variable]) -> Shelved {
@@ -177,19 +191,6 @@ impl Shredder {
             })
             .collect();
         Shelved { rows, fields }
-    }
-
-    fn scanned(inputs: &[Variable]) -> (Self, Vec<usize>) {
-        let mut shredder = Self::new(inputs.len());
-        for (row, input) in inputs.iter().enumerate() {
-            shredder.kept(input, 0, row);
-        }
-        let clashing: Vec<usize> = (0..shredder.nodes.len())
-            .filter(|&node| {
-                shredder.nodes[node].column.is_some() && !shredder.nodes[node].children.is_empty()
-            })
-            .collect();
-        (shredder, clashing)
     }
 
     fn field(
@@ -226,6 +227,9 @@ impl Shredder {
                 shredder.kept(input, 0, row);
             }
         }
+        if shredder.nodes.iter().any(|node| node.reordered) && !shredder.order_columns(inputs) {
+            return Shelved::whole(inputs);
+        }
         let fields = shredder
             .columns
             .into_iter()
@@ -237,8 +241,74 @@ impl Shredder {
         Shelved { rows, fields }
     }
 
+    // Sparse rows can introduce a field between two previously seen keys.
+    // Keep typed columns whenever a shared field order exists. Only conflicting
+    // orders (e.g. both [a, b] and [b, a]) require per-row objects.
+    fn order_columns(&mut self, inputs: &[Variable]) -> bool {
+        for node in self.nodes.iter_mut().filter(|node| node.reordered) {
+            let keys: ahash::HashMap<_, _> = node
+                .children
+                .iter()
+                .map(|(key, at)| (key.as_ref(), *at))
+                .collect();
+            let mut order = petgraph::graphmap::DiGraphMap::<usize, ()>::new();
+            for input in inputs {
+                let value = if node.path.is_empty() {
+                    Some(input.clone())
+                } else {
+                    input.dot(&node.path)
+                };
+                let Some(Variable::Object(map)) = value else {
+                    continue;
+                };
+                let mut previous = None;
+                for (key, _) in map.borrow().iter() {
+                    let Some(&at) = keys.get(key.as_str()) else {
+                        return false;
+                    };
+                    order.add_node(at);
+                    if let Some(from) = previous {
+                        order.add_edge(from, at, ());
+                    }
+                    previous = Some(at);
+                }
+            }
+            let Ok(sorted) = petgraph::algo::toposort(&order, None) else {
+                return false;
+            };
+            let positions: ahash::HashMap<_, _> = sorted
+                .into_iter()
+                .enumerate()
+                .map(|(rank, at)| (at, rank))
+                .collect();
+            node.children.sort_by_key(|(_, at)| positions[at]);
+        }
+        let mut stack = vec![0];
+        let mut rank = vec![0; self.columns.len()];
+        let mut next = 0;
+        while let Some(at) = stack.pop() {
+            let node = &self.nodes[at];
+            if let Some(column) = node.column {
+                rank[column] = next;
+                next += 1;
+            }
+            stack.extend(node.children.iter().rev().map(|(_, child)| *child));
+        }
+        for i in 0..rank.len() {
+            while rank[i] != i {
+                let j = rank[i];
+                self.columns.swap(i, j);
+                rank.swap(i, j);
+            }
+        }
+        true
+    }
+
     pub(crate) fn single(input: &Variable, seen: &[Arc<str>]) -> (Shelved, Vec<Arc<str>>) {
-        Self::one(input, seen, true)
+        match input {
+            Variable::Null => (Shelved::whole(std::slice::from_ref(input)), Vec::new()),
+            _ => Self::one(input, seen, true),
+        }
     }
 
     pub(crate) fn row(input: &Variable) -> Shelved {
@@ -295,6 +365,7 @@ impl Shredder {
         let mut added: Vec<(Arc<str>, Variable)> = Vec::new();
         let mut index: Option<ahash::HashMap<&str, usize>> = None;
         let mut cursor = 0;
+        let mut ordered = true;
         let mut path = String::new();
         Self::flat(
             input,
@@ -315,6 +386,7 @@ impl Shredder {
                 };
                 match at {
                     Some(at) => {
+                        ordered &= at >= cursor && added.is_empty();
                         found[at] = Some(value);
                         cursor = at + 1;
                     }
@@ -322,6 +394,12 @@ impl Shredder {
                 }
             },
         );
+        // A learned layout can supply absent columns, but its order must not
+        // change the arrays returned by keys() and values() for this row.
+        let mixed = !added.is_empty() && found.iter().any(Option::is_none);
+        if !ordered || (mixed && (added.len() > 1 || found.iter().any(Option::is_some))) {
+            return (Self::row(input), Vec::new());
+        }
         let mut present: Option<Rc<[u64]>> = None;
         let clashes = |known: &str| added.iter().any(|(path, _)| Self::overlap(known, path));
         let mut leaf = |value: Variable| Self::lone(value, &mut present);
@@ -402,8 +480,14 @@ impl Shredder {
                     self.put(node, row, value.clone());
                     return;
                 }
+                // Trie indices increase in order of first occurrence.
+                let mut previous = 0;
                 for (key, child) in map.iter() {
                     let at = self.child(node, key);
+                    if at < previous {
+                        self.nodes[node].reordered = true;
+                    }
+                    previous = at;
                     self.kept(child, at, row);
                 }
             }

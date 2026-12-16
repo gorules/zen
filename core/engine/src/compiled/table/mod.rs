@@ -12,7 +12,7 @@ use cells::{Built, Dollar, Held, OutputCells};
 pub(crate) use dispatch::Dispatch;
 pub(crate) use first::First;
 use fused::FusedCells;
-use profile::{Empty, Resolve};
+use profile::{Empty, Guard, Guards, Resolve};
 pub(crate) use profile::{Profile, TableIr};
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -181,6 +181,7 @@ pub(crate) struct Table {
     pub draws: bool,
     strict: Option<Box<Strict>>,
     keys: Vec<Option<Box<str>>>,
+    guards: Guards,
 }
 
 enum Part {
@@ -229,7 +230,8 @@ impl Table {
     }
 
     pub fn compile(ir: TableIr) -> Result<Self, String> {
-        let (ir, origins) = Self::reachable(ir.resolved());
+        let (ir, guards) = ir.resolved();
+        let (ir, origins) = Self::reachable(ir);
         let rules = ir.rules.len();
         let words = rules.div_ceil(64).max(1);
         let strict = ir.profile.strict();
@@ -352,6 +354,7 @@ impl Table {
             draws: false,
             strict: None,
             keys: Vec::new(),
+            guards,
         };
         match ir.profile.resolve {
             Resolve::Column => table.strict = Some(Box::new(Strict::compile(&ir, ordered)?)),
@@ -389,12 +392,16 @@ impl Table {
                     ir.cell(rule, output.id).map(|cell| (column, output, cell))
                 })
                 .collect();
+            let mut checks: Vec<(&Term, u64)> = Vec::new();
             for (at, &(column, output, cell)) in written.iter().enumerate() {
                 let shadowed = !output.collect
                     && written[at + 1..].iter().any(|(_, later, _)| {
                         !later.collect && zen_types::path::DotPath::within(output.path, later.path)
                     });
                 if shadowed {
+                    if memo.cell(cell).1.is_none() {
+                        checks.push((cell, ir.label(index, output.id)));
+                    }
                     continue;
                 }
                 let key = format!("o{}", full.len());
@@ -404,6 +411,9 @@ impl Table {
                     collect.push((format!("o{}", collect.len()), cell, label));
                 }
                 paths.push((Arc::from(output.path), output.collect, column));
+            }
+            for (cell, label) in checks {
+                full.push((format!("o{}", full.len()), cell, label));
             }
             let literals = full
                 .iter()
@@ -567,6 +577,10 @@ impl Table {
             programs.extend(strict.cells());
             return;
         }
+        programs.extend(self.guards.steps.iter().filter_map(|guard| match guard {
+            Guard::Test(program) => Some(program.as_ref()),
+            Guard::Bound(_) => None,
+        }));
         for column in &self.columns {
             match column {
                 Column::Field { field, cells, .. } => {
@@ -690,6 +704,8 @@ impl Table {
                 failed,
             });
         }
+        let (before, after) = self.guards.steps.split_at(self.guards.before_fields);
+        self.evaluate_guards(runner, bound, before, &mut evaluated);
         for index in chained {
             let Some(field) = self.columns[index].field() else {
                 continue;
@@ -711,7 +727,44 @@ impl Table {
                 failed,
             });
         }
+        self.evaluate_guards(runner, bound, after, &mut evaluated);
         evaluated
+    }
+
+    fn evaluate_guards<'b>(
+        &self,
+        runner: &mut LaneRunner,
+        bound: &'b Bound,
+        steps: &[Guard],
+        evaluated: &mut Vec<Option<Evaluated<'b>>>,
+    ) {
+        let rows = bound.rows();
+        for step in steps {
+            let bits = match step {
+                Guard::Test(program) => {
+                    let over = self.over(bound, evaluated);
+                    Self::truth_bits(runner, &over, program, None)
+                }
+                Guard::Bound(at) => {
+                    let mut bits = Bits::ones(rows);
+                    if let Some(value) = &evaluated[*at] {
+                        for (row, &failed) in value.failed.iter().enumerate() {
+                            if failed {
+                                Bits::set(&mut bits, row, false);
+                            }
+                        }
+                    } else {
+                        bits.fill(0);
+                    }
+                    bits
+                }
+            };
+            evaluated.push(Some(Evaluated {
+                direct: None,
+                typed: Some(Array::parts(Store::Bool(bits), None, rows)),
+                failed: Vec::new(),
+            }));
+        }
     }
 
     fn chained(field: &LaneProgram) -> bool {
@@ -722,7 +775,8 @@ impl Table {
     }
 
     fn referenced_keys(&self) -> Vec<Option<Box<str>>> {
-        let mut keys: Vec<Option<Box<str>>> = vec![None; self.columns.len()];
+        let mut keys: Vec<Option<Box<str>>> =
+            vec![None; self.columns.len() + self.guards.steps.len()];
         for program in self.programs() {
             for key in program.program().reads() {
                 if let Some(slot) = Term::field_at(key).and_then(|at| keys.get_mut(at)) {
@@ -1344,24 +1398,20 @@ impl Table {
                 self.record_hits(bound, &candidates, Some(&first), exact, &dropped);
                 (0..rows)
                     .map(|row| {
-                        let output = match first.chosen(row) {
-                            Some(rule) => self.built(
-                                self.builder(rule, Some(false)).as_ref(),
-                                rule,
-                                Some(false),
-                                &self.chosen_values(&first, row, rule),
-                            ),
-                            None => Variable::empty_object(),
+                        let Some(rule) = first.chosen(row) else {
+                            return TableOut::Value(Variable::Null);
                         };
-                        for (at, (lists, (_, path))) in
-                            collected.iter_mut().zip(&self.collect_columns).enumerate()
-                        {
-                            if !self.collect_columns[..at].iter().any(|(_, p)| p == path) {
-                                output.dot_insert(
-                                    path,
-                                    Variable::from_array(std::mem::take(&mut lists[row])),
-                                );
-                            }
+                        let output = self.built(
+                            self.builder(rule, Some(false)).as_ref(),
+                            rule,
+                            Some(false),
+                            &self.chosen_values(&first, row, rule),
+                        );
+                        for (lists, (_, path)) in collected.iter_mut().zip(&self.collect_columns) {
+                            output.dot_insert(
+                                path,
+                                Variable::from_array(std::mem::take(&mut lists[row])),
+                            );
                         }
                         TableOut::Value(output)
                     })

@@ -1,22 +1,24 @@
 use super::{Pass, Sheet};
 use crate::compiled::census::Census;
+use crate::compiled::core::special::Shared;
 use crate::compiled::leaf::{Array, Bits, Leaf, Store};
 use crate::compiled::policy::blocks::Operator;
 use crate::compiled::policy::schedule::{End, Event, Segment};
 use crate::compiled::policy::{Native, PolicyPlan};
-use crate::policy::blocks::{AssertionIr, BlockKind, MatchIr};
+use crate::policy::blocks::{AssertionIr, BlockKind};
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
-use zen_expression::lane::LaneProgram;
+use zen_expression::lane::{LaneProgram, Term};
 use zen_types::path::DotPath;
 
-type Lanes = ahash::HashMap<Vec<usize>, Option<Arc<Fused>>>;
+type Lanes = Shared<Vec<usize>, Option<Arc<Fused>>>;
 
 #[derive(Default)]
 pub(crate) struct Fusions {
-    groups: RwLock<Lanes>,
+    // Member fusion has additional sibling-read restrictions.
+    groups: [Lanes; 2],
     effects: RwLock<ahash::HashMap<usize, Option<Arc<Effects>>>>,
     units: OnceLock<Box<[[OnceLock<Result<Unit, &'static str>>; 2]]>>,
 }
@@ -66,15 +68,16 @@ impl Unit {
             _ => return Err("split select and commit"),
         };
         let programs = Pass::programs(native);
-        if programs
-            .iter()
-            .any(|program| program.program().needs_scope())
-        {
+        let plain = programs.iter().all(|program| {
+            let p = program.program();
+            !p.needs_scope()
+        });
+        if !plain {
             return Err("program needs row scope");
         }
-        let reads = programs.iter().flat_map(|p| p.program().reads());
+        let reads = programs.iter().flat_map(|p| p.program().read_sites());
         Ok(Self {
-            reads: reads.map(str::to_owned).collect(),
+            reads: reads.flatten().map(str::to_owned).collect(),
             write,
         })
     }
@@ -113,47 +116,49 @@ impl Fusions {
     }
 
     fn get(&self, plan: &PolicyPlan, blocks: &[usize], member: bool) -> Option<Arc<Fused>> {
-        if let Some(found) = self
-            .groups
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(blocks).cloned())
-        {
-            return found;
-        }
-        let built = Fused::compile(plan, blocks, member).map(Arc::new);
-        match self.groups.write() {
-            Ok(mut cache) => cache.entry(blocks.to_vec()).or_insert(built).clone(),
-            Err(_) => built,
-        }
+        self.groups[usize::from(member)].get_or_build(blocks, || {
+            Fused::compile(plan, blocks, member).map(Arc::new)
+        })
     }
 }
 
 impl Effects {
+    // Member paths live under the collection. An owner link leaves that
+    // collection and points at its parent. Unknown bindings block reordering.
+    fn resolve(key: &str, iteration: Option<&super::super::Iteration>) -> Option<Arc<str>> {
+        let Some((name, path, owner)) = iteration else {
+            return Some(Arc::from(key));
+        };
+        if key == name.as_ref() {
+            return owner.is_none().then(|| path.clone());
+        }
+        let Some(relative) = DotPath::tail(key, name) else {
+            return Some(Arc::from(key));
+        };
+        if let Some(owner) = owner {
+            let (parent, _) = path.rsplit_once('.')?;
+            if parent != owner.as_ref() {
+                return None;
+            }
+            if relative == owner.as_ref() {
+                return Some(Arc::from(parent));
+            }
+            if let Some(rest) = DotPath::tail(relative, owner) {
+                return Some(Arc::from(format!("{parent}.{rest}")));
+            }
+        }
+        Some(Arc::from(format!("{path}.{relative}")))
+    }
+
     fn of(plan: &PolicyPlan, block: usize) -> Option<Self> {
         let (programs, _) = Pass::block(plan, block)?;
         let rule = &plan.rule(block);
-        let iteration = plan.flat(block).iteration.clone();
-        if let Some((_, path, Some(owner))) = &iteration {
-            if path.split('.').next() != Some(owner.as_ref()) {
-                return None;
-            }
-        }
-        let alias = iteration.map(|(name, path, _)| (name, path));
-        let map = |key: &str| -> Arc<str> {
-            match &alias {
-                Some((name, path)) if key == name.as_ref() => path.clone(),
-                Some((name, path)) => match DotPath::tail(key, name) {
-                    Some(rest) => Arc::from(format!("{path}.{rest}")),
-                    None => Arc::from(key),
-                },
-                None => Arc::from(key),
-            }
-        };
+        let iteration = plan.flat(block).iteration.as_ref();
+        let map = |key: &str| Self::resolve(key, iteration);
         let mut reads: Vec<Arc<str>> = Vec::new();
         for program in programs.list() {
             let p = program.program();
-            if p.needs_scope() {
+            if p.needs_scope() || !p.stable() {
                 return None;
             }
             let mut keys: Vec<&str> = p.reads().collect();
@@ -163,7 +168,7 @@ impl Effects {
                 if key.starts_with('$') || key.contains('[') {
                     return None;
                 }
-                match alias
+                match iteration
                     .is_none()
                     .then(|| p.source_items(key))
                     .flatten()
@@ -175,7 +180,7 @@ impl Effects {
                             .iter()
                             .map(|field| Arc::from(format!("{key}.{field}"))),
                     ),
-                    None => reads.push(map(key)),
+                    None => reads.push(map(key)?),
                 }
             }
         }
@@ -184,7 +189,7 @@ impl Effects {
             .write_sites()
             .into_iter()
             .map(|site| map(&site.path))
-            .collect();
+            .collect::<Option<_>>()?;
         let linked: Vec<Arc<str>> = writes
             .iter()
             .flat_map(|write| {
@@ -214,7 +219,7 @@ impl Effects {
 
 impl Fused {
     fn compile(plan: &PolicyPlan, blocks: &[usize], member: bool) -> Option<Self> {
-        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut entries: Vec<(String, Term)> = Vec::new();
         let mut sinks = Vec::with_capacity(blocks.len());
         for &block in blocks {
             if member && Self::siblings(plan, block) {
@@ -224,13 +229,10 @@ impl Fused {
             entries.extend(unit);
             sinks.push(sink);
         }
-        Self::build(&entries, sinks)
-    }
-
-    fn build(entries: &[(String, String)], sinks: Vec<Sink>) -> Option<Self> {
-        let program = LaneProgram::compile_fused(entries).ok()?;
+        let count = entries.len();
+        let program = LaneProgram::compile_fused_terms(entries.into()).ok()?;
         let p = program.program();
-        (!p.needs_scope() && p.output_count() == entries.len()).then_some(Self { program, sinks })
+        (!p.needs_scope() && p.outputs.len() == count).then_some(Self { program, sinks })
     }
 
     fn siblings(plan: &PolicyPlan, block: usize) -> bool {
@@ -242,50 +244,40 @@ impl Fused {
         })
     }
 
-    fn entries(plan: &PolicyPlan, block: usize) -> Option<(Vec<(String, String)>, Sink)> {
+    fn entries(plan: &PolicyPlan, block: usize) -> Option<(Vec<(String, Term)>, Sink)> {
         Some(match plan.flat(block).native()? {
             Native::Expression { key, program } => (
-                vec![(key.to_string(), program.source()?.to_string())],
+                vec![(key.to_string(), program.single_term()?.clone())],
                 Sink::Write(key.clone()),
             ),
             Native::Match { ir, .. } => (
-                vec![(ir.key.to_string(), Self::ternary(ir))],
+                vec![(
+                    ir.key.to_string(),
+                    Native::match_term(ir, |index| {
+                        let value = &ir.arms[index].value;
+                        if value.is_empty() {
+                            Term::text("null")
+                        } else {
+                            Term::Text(value.clone())
+                        }
+                    })?,
+                )],
                 Sink::Write(ir.key.clone()),
             ),
             Native::Assertion { ir, .. } => (
                 ir.conditions
                     .iter()
-                    .map(|c| (String::new(), c.expression.to_string()))
+                    .map(|c| (String::new(), Term::Text(c.expression.clone())))
                     .collect(),
                 Sink::Assert(ir.clone()),
             ),
         })
     }
-
-    fn ternary(ir: &MatchIr) -> String {
-        let mut source = String::new();
-        let mut open = 0usize;
-        let mut tail = String::from("null");
-        for arm in &ir.arms {
-            let value = match arm.value.is_empty() {
-                true => String::from("null"),
-                false => format!("({})", arm.value),
-            };
-            if arm.condition.is_empty() {
-                tail = value;
-                break;
-            }
-            source.push_str(&format!("(({}) == true) ? {value} : (", arm.condition));
-            open += 1;
-        }
-        source.push_str(&tail);
-        source.push_str(&")".repeat(open));
-        source
-    }
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn events(&mut self, segment: Arc<Segment>, rows: &mut super::Live) -> Arc<Segment> {
+        let start = segment.start;
         let mut last = segment;
         let mut chained: Option<Vec<Event>> = None;
         while let End::Branch { block, .. } = &last.end {
@@ -298,9 +290,14 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .extend_from_slice(&next.events);
             last = next;
         }
+        let chained = chained.map(Arc::new);
+        self.step = match &chained {
+            Some(events) => super::Step::Chained(start, events.clone()),
+            None => super::Step::Segment(last.clone()),
+        };
         let head = (chained.is_none()).then(|| last.clone());
         let events: &[Event] = match (&chained, &head) {
-            (Some(events), _) => events,
+            (Some(events), _) => events.as_slice(),
             (None, Some(segment)) => &segment.events,
             (None, None) => &[],
         };
@@ -309,8 +306,13 @@ impl<'s, 'a> Pass<'s, 'a> {
         self.walked(events, rows);
         let mut items: smallvec::SmallVec<[Item; 2]> = smallvec::SmallVec::new();
         self.schedule(events, rows, &mut items);
-        for item in &items {
+        let mut floors: Option<smallvec::SmallVec<[u32; 8]>> = None;
+        for (at, item) in items.iter().enumerate() {
             self.prune(rows, &mut seen);
+            if !self.state.failures.is_empty() {
+                let floors = floors.get_or_insert_with(|| self.floors(&items));
+                self.settle(rows, floors[at]);
+            }
             if rows.is_empty() {
                 break;
             }
@@ -325,7 +327,32 @@ impl<'s, 'a> Pass<'s, 'a> {
             }
         }
         self.prune(rows, &mut seen);
+        if !self.state.failures.is_empty() {
+            let end = u32::try_from(start.saturating_add(events.len())).unwrap_or(u32::MAX);
+            self.settle(rows, end);
+        }
         last
+    }
+
+    fn floors(&self, items: &[Item]) -> smallvec::SmallVec<[u32; 8]> {
+        let mut floors: smallvec::SmallVec<[u32; 8]> = items
+            .iter()
+            .map(|item| {
+                item.units
+                    .iter()
+                    .map(|span| self.rank(span.block))
+                    .min()
+                    .unwrap_or(u32::MAX)
+            })
+            .collect();
+        for at in (0..floors.len().saturating_sub(1)).rev() {
+            floors[at] = floors[at].min(floors[at + 1]);
+        }
+        floors
+    }
+
+    fn settle(&self, rows: &mut super::Live, floor: u32) {
+        rows.retain(|row| self.state.failures.precedes(*row, floor));
     }
 
     fn prune(&self, rows: &mut super::Live, seen: &mut Option<usize>) {
@@ -609,5 +636,30 @@ impl<'s, 'a> Pass<'s, 'a> {
                 Some((at, kids)) => self.member_write(at, key, leaf, kids),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Effects;
+
+    #[test]
+    fn a_member_read_through_its_owner_depends_on_the_owner_write() {
+        let iteration = ("line".into(), "order.lines".into(), Some("order".into()));
+        let read = |key| Effects::resolve(key, Some(&iteration)).unwrap();
+        assert_eq!(read("line.quantity").as_ref(), "order.lines.quantity");
+        assert_eq!(read("line.order").as_ref(), "order");
+        assert_eq!(read("line.orderly").as_ref(), "order.lines.orderly");
+        assert!(Effects::resolve("line", Some(&iteration)).is_none());
+        let reader = Effects {
+            reads: vec![read("line.order.discount.rate")],
+            writes: vec![read("line.amount")],
+        };
+        let writer = Effects {
+            reads: Vec::new(),
+            writes: vec!["order.discount".into()],
+        };
+        assert!(!reader.commute(&writer));
+        assert!(!writer.commute(&reader));
     }
 }

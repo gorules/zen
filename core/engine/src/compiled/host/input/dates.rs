@@ -88,7 +88,7 @@ impl DeclaredDates {
 
     pub(crate) fn at<'s>(schema: &'s Value, path: &str) -> Option<&'s Value> {
         let mut current = schema;
-        for segment in path.split('.') {
+        for segment in path.split('.').filter(|_| !path.is_empty()) {
             if Self::declared(current) {
                 return None;
             }

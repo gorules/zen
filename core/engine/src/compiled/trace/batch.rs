@@ -1654,7 +1654,7 @@ impl<'a> Traces<'a> {
                 Variable::Object(_) | Variable::Array(_) => {}
                 _ => return None,
             }
-            merged = merged.merge_clone(&value);
+            merged = merged.merge_value(&value);
         }
         Some(merged)
     }

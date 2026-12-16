@@ -252,7 +252,7 @@ impl<'a> Layer<'a> {
             }
             Variable::Object(_) => {
                 let merged = match current.get(key) {
-                    Some(existing @ Variable::Object(_)) => existing.clone().merge_clone(value),
+                    Some(existing @ Variable::Object(_)) => existing.merge_nested(value),
                     _ => value.clone(),
                 };
                 current.insert(key.clone(), merged);
@@ -399,7 +399,7 @@ impl<'a> Layer<'a> {
             None => before(),
             Some(Variable::Null) => Some(None),
             Some(value @ Variable::Object(_)) => Some(match before()? {
-                Some(mut existing @ Variable::Object(_)) => Some(existing.merge_clone(&value)),
+                Some(existing @ Variable::Object(_)) => Some(existing.merge_nested(&value)),
                 _ => Some(value),
             }),
             Some(value) => Some(Some(value)),
@@ -967,7 +967,7 @@ impl<'a> Data<'a> {
         let Variable::Object(_) = before else {
             return None;
         };
-        Some(before.clone().merge_clone(&layer.object(row)))
+        Some(before.clone().patch_value(&layer.object(row)))
     }
 
     pub fn partial(&self, path: &str) -> Leaf<'a> {
@@ -1253,7 +1253,7 @@ impl<'a> Data<'a> {
                 let next: Col = (0..count)
                     .map(|row| match &before[row] {
                         value @ Variable::Object(_) => {
-                            value.clone().merge_clone(&layer.object(row))
+                            value.clone().patch_value(&layer.object(row))
                         }
                         _ => layer.object(row),
                     })
@@ -1394,7 +1394,7 @@ impl<'a> Data<'a> {
                     true => (Some(values.clone()), Vec::new(), Vec::new()),
                     false => {
                         let merged: Col = (0..count)
-                            .map(|row| values[row].clone().merge_clone(&layer.object(row)))
+                            .map(|row| values[row].clone().patch_value(&layer.object(row)))
                             .collect();
                         return Data::plain(rows.clone(), merged);
                     }
@@ -1482,8 +1482,8 @@ impl<'a> Data<'a> {
                                 (false, _) => self.resolve(path, row),
                                 (true, value @ Variable::Object(_)) => {
                                     match self.resolve(path, row) {
-                                        mut existing @ Variable::Object(_) => {
-                                            existing.merge_clone(&value)
+                                        existing @ Variable::Object(_) => {
+                                            existing.merge_nested(&value)
                                         }
                                         _ => value,
                                     }

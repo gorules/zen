@@ -63,7 +63,10 @@ impl<'a> Run<'_, 'a> {
             .map(|(_, r)| self.store.value(seg, *r))
             .collect();
         let held: Vec<Option<Rc<Records<'a>>>> = match Records::LANE_VIEW {
-            true => leaves.iter().map(Leaf::records).collect(),
+            true => leaves
+                .iter()
+                .map(|leaf| leaf.records().filter(|r| r.viewable()))
+                .collect(),
             false => Vec::new(),
         };
         let parts: Vec<Option<Vec<(&str, Column)>>> = match held.iter().any(Option::is_some) {

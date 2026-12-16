@@ -618,6 +618,9 @@
   graph: {},
   cases: [
     [{"$nodes": {a: 1}, "$": 1, deep: {"$nodes": 2}}, {$: 1, deep: {}}, "question: the result cleaner deletes user data under a `$nodes` key at any depth, not only the engine map"],
+    [{deep: [{"$nodes": 2, k: 1}, {k: 2}]}, {deep: [{k: 1}, {k: 2}]}],
+    [{deep: {list: [{"$nodes": {a: 1}, k: 1}]}}, {deep: {list: [{k: 1}]}}],
+    [{deep: {inner: {"$nodes": 2, k: 1}}}, {deep: {inner: {k: 1}}}],
   ],
 }
 

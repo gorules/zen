@@ -75,7 +75,7 @@ type Programs = Specialized<(u64, Vec<Option<Kind>>), Option<Rc<LaneProgram>>>;
 
 impl<'a> Bound<'a> {
     thread_local! {
-        static SPECIALIZED: RefCell<Programs> = RefCell::new(Specialized::new(usize::MAX));
+        static SPECIALIZED: RefCell<Programs> = RefCell::new(Specialized::default());
         static BLANK: RefCell<Rc<[Scope]>> = RefCell::new(Rc::from([]));
     }
 

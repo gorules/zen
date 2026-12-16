@@ -1,6 +1,6 @@
 use crate::compiled::census::Census;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::view::{SlotId, M};
+use crate::compiled::graph::plan::view::{Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{JoinMode, Layout, Op, Program, SegEnd, SegPlan};
 use crate::compiled::graph::CompiledGraph;
 use crate::compiled::graph::Host;
@@ -9,7 +9,7 @@ use crate::compiled::leaf::{Bits, Leaf};
 use petgraph::prelude::NodeIndex;
 use std::rc::Rc;
 use std::sync::Arc;
-use store::{Branch, Group, Mark, Pending, Shredded, Store};
+use store::{Branch, Group, Mark, Pending, Restated, Shredded, Store};
 use zen_expression::lane::LaneRunner;
 use zen_expression::Variable;
 
@@ -117,6 +117,92 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    // Each row inserts a field at most once. The output is indexed by
+    // position, then by field, so it is read like any other ordered view.
+    fn compact_order(
+        &mut self,
+        seg: &SegPlan,
+        width: usize,
+        entries: &[(usize, M)],
+        ranks: &[(usize, M)],
+    ) {
+        let mut next = vec![0; self.store.rows];
+        let mut bits = vec![vec![0; self.store.words]; ranks.len()];
+        for &(field, mask) in entries {
+            let rows = self.store.mask(seg, mask);
+            for (word, &active) in rows.iter().enumerate() {
+                Bits::each(active, word * 64, |row| {
+                    let at = next[row] * width + field;
+                    Bits::set(&mut bits[at], row, true);
+                    next[row] += 1;
+                });
+            }
+        }
+        for (&(_, mask), values) in ranks.iter().zip(bits) {
+            self.store.produce(mask, values.into());
+        }
+    }
+
+    fn equal(
+        &mut self,
+        seg: &SegPlan,
+        a: &Node,
+        b: &Node,
+        rows: M,
+        nulls: &[[Ref; 2]],
+        positions: Option<&Rc<[usize]>>,
+    ) -> Vec<u64> {
+        let words = self.store.rows.div_ceil(64);
+        let mut wanted = self.store.mask(seg, rows).to_vec();
+        if let Some(positions) = positions {
+            let mut live = vec![0u64; words];
+            positions
+                .iter()
+                .for_each(|&row| Bits::set(&mut live, row, true));
+            wanted
+                .iter_mut()
+                .zip(&live)
+                .for_each(|(word, live)| *word &= live);
+        }
+        let mut found = vec![0u64; words];
+        if wanted.iter().all(|word| *word == 0) {
+            return found;
+        }
+        let mut null = |side: &Ref, into: &mut [u64]| {
+            let present = self.store.mask(seg, side.present);
+            into.iter_mut()
+                .zip(present.iter())
+                .for_each(|(word, present)| *word &= present);
+            if into.iter().any(|word| *word != 0) {
+                self.store.leaf(side.slot).keep_nulls(into);
+            }
+            into.iter().any(|word| *word != 0)
+        };
+        let mut candidates = vec![0u64; words];
+        for [ours, theirs] in nulls {
+            let mut both = wanted.clone();
+            if null(theirs, &mut both) && null(ours, &mut both) {
+                candidates
+                    .iter_mut()
+                    .zip(&both)
+                    .for_each(|(word, both)| *word |= both);
+            }
+        }
+        if candidates.iter().all(|word| *word == 0) {
+            return found;
+        }
+        let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
+        let eq = Store::equality(&sa, &sb, self.store.rows);
+        for (at, &word) in candidates.iter().enumerate() {
+            Bits::each(word, at * 64, |row| {
+                if Store::equal(&sa, &sb, &eq, row) {
+                    Bits::set(&mut found, row, true);
+                }
+            });
+        }
+        found
+    }
+
     async fn segment(
         &mut self,
         seg: &SegPlan,
@@ -205,19 +291,27 @@ impl<'a> Run<'_, 'a> {
                 Op::Select { a, b, take, out } => {
                     let (a, b) = (self.store.value(seg, *a), self.store.value(seg, *b));
                     let take = self.store.mask(seg, *take);
-                    if Bits::none(&take)
-                        || Rc::ptr_eq(&take, &self.store.ones)
-                        || *take == *self.store.ones
-                    {
-                        let chosen = match Bits::none(&take) {
-                            true => a,
-                            false => b,
-                        };
-                        self.store.slots[*out as usize] = Some(chosen);
-                        continue;
-                    }
-                    self.store.slots[*out as usize] =
-                        Some(Self::chosen(&a, &b, &take, self.store.rows));
+                    self.store.slots[*out as usize] = Some(self.pick(a, b, take));
+                }
+                Op::Settle {
+                    a,
+                    b,
+                    take,
+                    rows,
+                    out,
+                } => {
+                    let (a, b) = (self.store.value(seg, *a), self.store.value(seg, *b));
+                    let take = self.store.mask(seg, *take);
+                    let rows = self.store.mask(seg, *rows);
+                    let take = Self::settled(&a, &b, take, &rows);
+                    self.store.slots[*out as usize] = Some(self.pick(a, b, take));
+                }
+                Op::CompactOrder {
+                    width,
+                    entries,
+                    ranks,
+                } => {
+                    self.compact_order(seg, *width, entries, ranks);
                 }
                 Op::Materialize { node, out } => {
                     let shape = self.store.shape(seg, node);
@@ -229,20 +323,24 @@ impl<'a> Run<'_, 'a> {
                     b,
                     parts,
                     present,
+                    level,
                     out,
                 } => {
                     let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
                     let [rr, rb, ra] = parts.map(|m| self.store.mask(seg, m));
                     let rows = self.store.rows;
+                    let restated = Restated::new(&rr);
                     let mut bits = vec![0u64; rows.div_ceil(64)];
                     let values: Vec<Variable> = (0..rows)
                         .map(|row| {
                             let value = Store::merged(
                                 &sa,
                                 &sb,
+                                &restated,
                                 Bits::get(&rr, row),
                                 Bits::get(&rb, row),
                                 Bits::get(&ra, row),
+                                *level,
                                 row,
                             );
                             if value.is_some() {
@@ -254,6 +352,16 @@ impl<'a> Run<'_, 'a> {
                     self.store.slots[*out as usize] = Some(Leaf::Any(values.into()));
                     self.store.produce(*present, bits.into());
                 }
+                Op::Equal {
+                    a,
+                    b,
+                    rows,
+                    nulls,
+                    out,
+                } => {
+                    let bits = self.equal(seg, a, b, *rows, nulls, positions);
+                    self.store.produce(*out, bits.into());
+                }
                 Op::Null { out } => {
                     self.store.slots[*out as usize] = Some(Leaf::nulls(self.store.rows));
                 }
@@ -262,11 +370,9 @@ impl<'a> Run<'_, 'a> {
                 } => {
                     self.store.slots[*out as usize] = Some(Leaf::nulls(self.store.rows));
                 }
-                Op::Empty {
-                    out, present, bare, ..
-                } => {
+                Op::Empty { out, present, .. } => {
                     let wanted = self.store.mask(seg, *present);
-                    if *bare && wanted.iter().all(|word| *word == 0) {
+                    if Bits::none(&wanted) {
                         self.store.vacant.push(*out);
                     }
                     let values: Vec<Variable> = (0..self.store.rows)

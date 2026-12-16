@@ -97,6 +97,20 @@ pub(crate) struct OutputIr<'t> {
     pub collect: bool,
 }
 
+// A rule can leave a field bound to `$` even when the rule itself misses.
+// These predicates tell us whether the walk reached a later input. They run
+// before the fields or cells that consume them, in dependency order.
+#[derive(Default)]
+pub(super) struct Guards {
+    pub steps: Vec<Guard>,
+    pub before_fields: usize,
+}
+
+pub(super) enum Guard {
+    Test(Box<LaneProgram>),
+    Bound(usize),
+}
+
 pub(crate) struct TableIr<'t> {
     pub profile: Profile,
     pub collect: bool,
@@ -208,8 +222,13 @@ impl<'t> TableIr<'t> {
             Some(value) => value.any(&SourceInfo::draws),
             None => SourceInfo::draws(field),
         };
+        let owner = self
+            .inputs
+            .iter()
+            .find(|other| other.field == input.field)
+            .map_or(input.id, |other| other.id);
         match draws {
-            true => Located::field(self.site, input.id),
+            true => Located::field(self.site, owner),
             false => 0,
         }
     }
@@ -218,7 +237,7 @@ impl<'t> TableIr<'t> {
         self.rules.iter().map(|rule| self.cell(rule, id)).collect()
     }
 
-    pub fn resolved(mut self) -> Self {
+    pub(super) fn resolved(mut self) -> (Self, Guards) {
         self.ids = self
             .raw
             .iter()
@@ -252,16 +271,20 @@ impl<'t> TableIr<'t> {
             .chain(self.outputs.iter().map(|o| (self.inputs.len(), o.id)))
             .collect();
         let strict = self.profile.strict();
-        let mut walk = Walk::new(&self, Refs::Columns);
-        let mut chained = Walk::new(&self, Refs::Chains);
+        let mut guards = Guards::default();
         let mut fields: Vec<(usize, Option<Term>)> = Vec::new();
+        let mut chained = Walk::new(&self, Refs::Chains, &mut guards);
+        for at in 0..self.inputs.len() {
+            if chained.field(at).is_some_and(Walk::reads) {
+                fields.push((at, Some(chained.first(at, self.rules.len()))));
+            }
+        }
+        guards.before_fields = guards.steps.len();
+        let mut walk = Walk::new(&self, Refs::Columns, &mut guards);
         let mut rewritten: Vec<(usize, Arc<str>, Term)> = Vec::new();
         for at in 0..self.inputs.len() {
-            let Some(field) = walk.field(at) else {
+            if walk.field(at).is_none() {
                 continue;
-            };
-            if Walk::reads(field) {
-                fields.push((at, Some(chained.first(at, self.rules.len()))));
             }
             let rowed = (0..self.rules.len()).any(|rule| {
                 walk.filled(rule, at).is_some_and(|cell| {
@@ -309,7 +332,7 @@ impl<'t> TableIr<'t> {
         for (rule, id, term) in rewritten {
             self.rules[rule].insert(id, term);
         }
-        self
+        (self, guards)
     }
 
     pub fn written(&self) -> impl Iterator<Item = &OutputIr<'t>> {
@@ -324,9 +347,11 @@ struct Dollar {
 }
 
 impl Dollar {
-    fn unbound() -> Self {
+    fn unbound(strict: bool) -> Self {
         Self {
-            value: Term::text("null"),
+            // Until a graph field succeeds, keep the normal distinction
+            // between a bare lookup on a scalar and a member path.
+            value: Term::text(if strict { "$root['$']" } else { "$" }),
             merged: Term::Bool(false),
         }
     }
@@ -357,6 +382,9 @@ enum Refs {
 }
 
 struct Walk<'w, 't> {
+    guards: &'w mut Guards,
+    reached: HashMap<(usize, usize), Term>,
+    bound: HashMap<usize, Term>,
     ir: &'w TableIr<'t>,
     refs: Refs,
     carried: Vec<Option<Dollar>>,
@@ -364,8 +392,11 @@ struct Walk<'w, 't> {
 }
 
 impl<'w, 't> Walk<'w, 't> {
-    fn new(ir: &'w TableIr<'t>, refs: Refs) -> Self {
+    fn new(ir: &'w TableIr<'t>, refs: Refs, guards: &'w mut Guards) -> Self {
         Self {
+            guards,
+            reached: HashMap::default(),
+            bound: HashMap::default(),
             ir,
             refs,
             carried: vec![None; ir.rules.len()],
@@ -415,16 +446,28 @@ impl<'w, 't> Walk<'w, 't> {
     }
 
     fn first(&mut self, at: usize, rule: usize) -> Term {
-        let field = Term::text(self.field(at).unwrap_or_default());
+        let text = self.field(at).unwrap_or_default();
+        let field = Term::text(text);
         let rules = self.ir.rules.len();
+        let same: Vec<usize> = (0..self.ir.inputs.len())
+            .filter(|&k| self.field(k) == Some(text))
+            .collect();
         let mut chain = match rule < rules {
             true => self.dollar(rule, at).apply(field.clone()),
             false => Term::text("null"),
         };
-        for earlier in (0..rule.min(rules)).rev() {
-            if self.binds(earlier, at) {
-                let here = self.dollar(earlier, at).apply(field.clone());
-                chain = Self::choose(self.reached(earlier, at), here, chain);
+        let earlier = (0..rule.min(rules))
+            .flat_map(|r| same.iter().map(move |&k| (r, k)))
+            .chain(
+                same.iter()
+                    .filter(|&&k| k < at && rule < rules)
+                    .map(|&k| (rule, k)),
+            )
+            .collect::<Vec<_>>();
+        for (r, k) in earlier.into_iter().rev() {
+            if self.binds(r, k) {
+                let here = self.dollar(r, k).apply(field.clone());
+                chain = Self::choose(self.reached(r, k), here, chain);
             }
         }
         chain
@@ -442,11 +485,25 @@ impl<'w, 't> Walk<'w, 't> {
             return done;
         }
         let value = match rule.checked_sub(1) {
-            None => Dollar::unbound(),
+            None => Dollar::unbound(self.ir.profile.strict()),
             Some(previous) => self.end(previous),
         };
         self.carried[rule] = Some(value.clone());
         value
+    }
+
+    // The walker replaces its previous reference only when evaluating
+    // the field succeeded. A failed comparison still leaves that field set.
+    fn bound(&mut self, at: usize) -> Option<Term> {
+        if self.ir.profile.strict() || self.refs == Refs::Chains {
+            return None;
+        }
+        let slot = self.bound.entry(at).or_insert_with(|| {
+            let slot = Term::field(self.ir.inputs.len() + self.guards.steps.len());
+            self.guards.steps.push(Guard::Bound(at));
+            slot
+        });
+        Some(slot.clone())
     }
 
     fn end(&mut self, rule: usize) -> Dollar {
@@ -456,7 +513,10 @@ impl<'w, 't> Walk<'w, 't> {
                 continue;
             }
             let here = Dollar::bound(self.value(rule, at));
-            let test = self.reached(rule, at);
+            let test = match (self.reached(rule, at), self.bound(at)) {
+                (Some(reached), Some(bound)) => Some(Term::all(vec![reached, bound])),
+                (test, bound) => test.or(bound),
+            };
             chain = Some(match (chain.take(), &test) {
                 (Some(chain), _) => Dollar::choose(test, here, chain),
                 (None, None) => here,
@@ -476,11 +536,17 @@ impl<'w, 't> Walk<'w, 't> {
     }
 
     fn reached(&mut self, rule: usize, at: usize) -> Option<Term> {
+        if let Some(guard) = self.reached.get(&(rule, at)) {
+            return Some(guard.clone());
+        }
         let mut tests = Vec::new();
         for before in 0..at {
             let Some(cell) = self.filled(rule, before) else {
                 continue;
             };
+            if self.binds(rule, before) {
+                tests.extend(self.bound(before));
+            }
             let test = match self.ir.inputs[before].field.is_some() {
                 true if self.binds(rule, before) => self.rooted(rule, before, cell),
                 true => None,
@@ -492,6 +558,22 @@ impl<'w, 't> Walk<'w, 't> {
             };
             tests.push(test.map_or(Term::Bool(false), Term::truth));
         }
-        (!tests.is_empty()).then(|| Term::all(tests))
+        if tests.is_empty() {
+            return None;
+        }
+        let test = Term::all(tests);
+        // A failed comparison is a miss in a graph. Inlining it into a
+        // later output would instead turn that output into an error. Keep
+        // strict policy faults and site-labelled draws in their own program.
+        if self.ir.profile.strict() || test.any(&SourceInfo::draws) {
+            return Some(test);
+        }
+        let Ok(program) = LaneProgram::compile_term(&test, 0) else {
+            return Some(test);
+        };
+        let slot = Term::field(self.ir.inputs.len() + self.guards.steps.len());
+        self.guards.steps.push(Guard::Test(Box::new(program)));
+        self.reached.insert((rule, at), slot.clone());
+        Some(slot)
     }
 }

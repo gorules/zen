@@ -8,7 +8,7 @@ mod schedule;
 pub(crate) mod site;
 pub(crate) mod validator;
 
-use crate::compiled::core::special::Specialized;
+use crate::compiled::core::special::Shared;
 use crate::compiled::leaf::Literal;
 use crate::compiled::pinning::Located;
 use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
@@ -20,8 +20,7 @@ use schedule::{Blocks, Demand, End, Replay, Segment};
 use std::cell::RefCell;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
-use zen_expression::lane::SourceInfo;
-use zen_expression::lane::{LaneProgram, LaneRunner};
+use zen_expression::lane::{LaneProgram, LaneRunner, Term};
 use zen_expression::ExpressionKind;
 
 enum Native {
@@ -76,24 +75,33 @@ impl Native {
         }
     }
 
-    fn pick(ir: &MatchIr) -> Option<Box<LaneProgram>> {
-        if ir.arms.iter().any(|arm| SourceInfo::draws(&arm.condition)) {
+    fn pick(ir: &MatchIr, conditions: &[Option<LaneProgram>]) -> Option<Box<LaneProgram>> {
+        // Keep scoped arms separate. The selector evaluates only the rows
+        // left open by earlier arms, each with its original program and label.
+        if conditions.iter().flatten().any(|condition| {
+            let program = condition.program();
+            program.needs_scope() || !program.stable()
+        }) {
             return None;
         }
-        let mut source = String::new();
-        let mut open = 0usize;
-        let mut tail = String::from("null");
-        for (index, arm) in ir.arms.iter().enumerate() {
-            if arm.condition.is_empty() {
-                tail = index.to_string();
-                break;
-            }
-            source.push_str(&format!("(({}) == true) ? {index} : (", arm.condition));
-            open += 1;
+        let selector = Self::match_term(ir, |index| Term::text(&index.to_string()))?;
+        LaneProgram::compile_term(&selector, 0).ok().map(Box::new)
+    }
+
+    // Both the arm selector and fused value program use first-match order.
+    // Preserve expression boundaries instead of joining source fragments.
+    fn match_term(ir: &MatchIr, value: impl Fn(usize) -> Term) -> Option<Term> {
+        let end = ir.arms.iter().position(|arm| arm.condition.is_empty());
+        let count = end.unwrap_or(ir.arms.len());
+        // Very large matches use the iterative remaining-rows selector.
+        if count > 128 {
+            return None;
         }
-        source.push_str(&tail);
-        source.push_str(&")".repeat(open));
-        LaneProgram::standard(&source).ok().map(Box::new)
+        let tail = end.map_or_else(|| Term::text("null"), &value);
+        Some((0..count).rev().fold(tail, |rest, index| {
+            let condition = Term::Text(ir.arms[index].condition.clone());
+            Term::choose(Term::truth(condition), value(index), rest)
+        }))
     }
 
     fn compile(block: &Block) -> Result<Self, Refused> {
@@ -124,15 +132,16 @@ impl Native {
                     .iter()
                     .map(|value| Literal::constant(&mut runner, value.as_ref()?))
                     .collect();
+                let conditions = ir
+                    .arms
+                    .iter()
+                    .map(|arm| Self::optional(&arm.condition, Located::arm(id, &arm.id)))
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(Native::Match {
                     ir: ir.clone(),
-                    conditions: ir
-                        .arms
-                        .iter()
-                        .map(|arm| Self::optional(&arm.condition, Located::arm(id, &arm.id)))
-                        .collect::<Result<Vec<_>, _>>()?,
+                    pick: Self::pick(ir, &conditions),
+                    conditions,
                     values,
-                    pick: Self::pick(ir),
                     constants,
                 })
             }
@@ -162,7 +171,7 @@ pub(crate) struct PolicyPlan {
     plans: Vec<BlockPlan>,
     roots: Vec<Arc<str>>,
     root: Arc<Segment>,
-    special: std::sync::RwLock<Specialized<(usize, u64), Option<Arc<LaneProgram>>>>,
+    special: Shared<(u64, u64), Option<Arc<LaneProgram>>>,
     safe: std::sync::OnceLock<Vec<Iteration>>,
     quiet: std::sync::OnceLock<Vec<bool>>,
     owners: std::sync::OnceLock<Vec<Option<Arc<str>>>>,
@@ -181,6 +190,7 @@ struct Rows {
 pub(crate) struct Failures {
     rows: usize,
     slots: Vec<Option<EvaluationError>>,
+    ranks: Vec<u32>,
 }
 
 impl Failures {
@@ -188,6 +198,7 @@ impl Failures {
         Self {
             rows,
             slots: Vec::new(),
+            ranks: Vec::new(),
         }
     }
 
@@ -196,10 +207,20 @@ impl Failures {
     }
 
     pub(crate) fn set(&mut self, row: usize, error: EvaluationError) {
+        self.raise(row, 0, error);
+    }
+
+    pub(crate) fn precedes(&self, row: usize, rank: u32) -> bool {
+        self.is_none(row) || rank < self.ranks[row]
+    }
+
+    pub(crate) fn raise(&mut self, row: usize, rank: u32, error: EvaluationError) {
         if self.slots.is_empty() {
             self.slots.resize_with(self.rows, || None);
+            self.ranks.resize(self.rows, u32::MAX);
         }
         self.slots[row] = Some(error);
+        self.ranks[row] = rank;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -216,8 +237,6 @@ impl Failures {
 }
 
 impl PolicyPlan {
-    const SPECIAL: usize = 4096;
-
     thread_local! {
         static RUNNER: RefCell<LaneRunner> = RefCell::new(LaneRunner::new());
     }
@@ -230,7 +249,7 @@ impl PolicyPlan {
                 blocks: &blocks,
                 roots: &roots,
             }
-            .segment(&[]),
+            .segment(&[], Default::default()),
         );
         let plans = blocks
             .rules
@@ -259,7 +278,7 @@ impl PolicyPlan {
             plans,
             roots,
             root,
-            special: std::sync::RwLock::new(Specialized::new(Self::SPECIAL)),
+            special: Shared::default(),
             safe: std::sync::OnceLock::new(),
             quiet: std::sync::OnceLock::new(),
             owners: std::sync::OnceLock::new(),
@@ -297,22 +316,17 @@ impl PolicyPlan {
         program: &LaneProgram,
         columns: &zen_expression::lane::Columns,
     ) -> Option<Arc<LaneProgram>> {
-        let key = (program.program().id as usize, Self::signature(columns));
-        if let Some(found) = self.special.read().ok().and_then(|cache| cache.get(&key)) {
-            return found;
-        }
-        let built = program.specialize_columns(columns).ok().map(Arc::new);
-        if let Ok(mut cache) = self.special.write() {
-            cache.insert(key, built.clone());
-        }
-        built
+        let key = (program.program().id, Self::signature(columns));
+        self.special.get_or_build(&key, || {
+            program.specialize_columns(columns).ok().map(Arc::new)
+        })
     }
 
     fn child(&self, artifact: &EvalArtifact, segment: &Segment, demand: Demand) -> Arc<Segment> {
         let End::Branch { children, .. } = &segment.end else {
             return Arc::new(Segment::finished());
         };
-        children.get(&demand, || {
+        children.get(&demand, |budget| {
             let mut path = segment.path.to_vec();
             path.push(demand.clone());
             Arc::new(
@@ -321,7 +335,7 @@ impl PolicyPlan {
                     blocks: &self.blocks,
                     roots: &self.roots,
                 }
-                .segment(&path),
+                .segment(&path, budget),
             )
         })
     }

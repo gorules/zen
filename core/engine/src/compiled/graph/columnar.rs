@@ -14,7 +14,7 @@ use crate::decision_graph::cleaner::{VariableCleaner, ZEN_RESERVED_PROPERTIES};
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Columns, Dictionary, Values};
+use zen_expression::lane::Columns;
 use zen_expression::Variable;
 
 #[derive(Default)]
@@ -288,51 +288,8 @@ impl CompiledGraph {
             .collect()
     }
 
-    fn reserved_inside(value: &Variable) -> bool {
-        match value {
-            Variable::Object(map) => {
-                let map = map.borrow();
-                !map.is_empty()
-                    && (ZEN_RESERVED_PROPERTIES
-                        .iter()
-                        .any(|key| map.get_str(key).is_some())
-                        || map.iter().any(|(_, child)| Self::reserved_inside(child)))
-            }
-            Variable::Array(items) => items.borrow().iter().any(Self::reserved_inside),
-            _ => false,
-        }
-    }
-
-    fn arrays(leaf: &Leaf) -> bool {
-        let any = |v: &Variable| matches!(v, Variable::Array(_));
-        match leaf {
-            Leaf::Any(values) => values.iter().any(any),
-            _ => match leaf.column().values {
-                Values::Any(values) => values.iter().any(any),
-                Values::Dict {
-                    values: Dictionary::Any(values),
-                    ..
-                } => values.iter().any(any),
-                _ => false,
-            },
-        }
-    }
-
-    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>, nested: bool) -> Leaf<'a> {
-        if !leaf.objects() && !(nested && Self::arrays(leaf)) {
-            return leaf.clone();
-        }
-        let reserved = match leaf {
-            Leaf::Any(values) => values.iter().any(Self::reserved_inside),
-            _ => match leaf.column().values {
-                Values::Any(values) => values.iter().any(Self::reserved_inside),
-                Values::Dict {
-                    values: Dictionary::Any(values),
-                    ..
-                } => values.iter().any(Self::reserved_inside),
-                _ => (0..leaf.len()).any(|row| Self::reserved_inside(&leaf.get(row))),
-            },
-        };
+    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
+        let reserved = !leaf.scalar() && leaf.holds_key(ZEN_RESERVED_PROPERTIES);
         if !reserved {
             return leaf.clone();
         }
@@ -517,9 +474,11 @@ impl CompiledGraph {
             };
         }
         let inputs = std::slice::from_ref(&input);
+        // Traced children execute one row at a time. Use the parent's field
+        // order even when an earlier child call had a sparser layout.
         let shelved = match &input {
             Variable::Null => crate::compiled::shred::Shelved::whole(inputs),
-            _ => self.single(&input),
+            _ => Shredder::row(&input),
         };
         let columns = shelved.columns();
         let parents = |_: usize| parent.clone();
@@ -572,9 +531,6 @@ impl CompiledGraph {
         parents: &[Option<Variable>],
     ) -> Vec<Result<Variable, Rc<EvaluationError>>> {
         let shelved = match inputs {
-            _ if inputs.iter().any(|input| matches!(input, Variable::Null)) => {
-                crate::compiled::shred::Shelved::whole(inputs)
-            }
             [input] => self.single(input),
             _ => Shredder::rows(inputs),
         };

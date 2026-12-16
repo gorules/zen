@@ -4,7 +4,7 @@ use crate::compiled::census::Census;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::plan::view::{Node, Ref, M};
 use crate::compiled::graph::plan::{RowsOp, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Kind};
+use crate::compiled::graph::{CompiledGraph, External, Kind};
 use crate::compiled::host::NodeError;
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Bits, Leaf};
@@ -16,10 +16,32 @@ use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
+// A custom node can return its entire input, including the injected history.
+// Recording that history at each step recursively expands all preceding outputs.
+// Keep the execution value intact and omit only that exact context in the trace.
+fn custom_trace_output(value: &Variable, nodes: Option<&Variable>) -> Variable {
+    let (Variable::Object(output), Some(Variable::Object(context))) = (value, nodes) else {
+        return value.clone();
+    };
+    let output = output.borrow();
+    match output.get_str("$nodes") {
+        Some(Variable::Object(history)) if Rc::ptr_eq(history, context) => {
+            let mut visible = output.clone();
+            visible.remove_str("$nodes");
+            Variable::from_object(visible)
+        }
+        _ => value.clone(),
+    }
+}
+
 impl<'a> Run<'_, 'a> {
     pub(super) fn flattened(&mut self, r: Ref, positions: Option<&Rc<[usize]>>) -> Vec<Flat<'a>> {
         let leaf = self.store.leaf(r.slot);
         let rows = self.store.rows;
+        let leaf = match self.host.extensions.depth {
+            0 => CompiledGraph::cleaned(&leaf),
+            _ => leaf,
+        };
         let mut shredder = Shredder::new(rows);
         let at: Box<dyn Iterator<Item = usize>> = match positions {
             Some(positions) => Box::new(positions.iter().copied()),
@@ -29,11 +51,7 @@ impl<'a> Run<'_, 'a> {
             if !self.store.errors.ok(row) {
                 continue;
             }
-            let value = leaf.get(row);
-            if self.host.extensions.depth == 0 {
-                VariableCleaner::new().clean(&value);
-            }
-            shredder.kept(&value, 0, row);
+            shredder.kept(&leaf.get(row), 0, row);
         }
         shredder.exact_leaves()
     }
@@ -50,11 +68,12 @@ impl<'a> Run<'_, 'a> {
             if !self.store.errors.ok(row) {
                 continue;
             }
-            let value = leaf.get(row);
+            // The trace can still refer to the original child output.
+            let value = leaf.get(row).deep_clone();
             if self.host.extensions.depth == 0 {
                 VariableCleaner::new().clean(&value);
             }
-            values[row] = Self::topped(value.deep_clone());
+            values[row] = Self::topped(value);
         }
         vec![(Arc::from(""), Leaf::Any(values.into()), None)]
     }
@@ -101,28 +120,35 @@ impl<'a> Run<'_, 'a> {
         &mut self,
         seg: &SegPlan,
         node: &Node,
-        prefix: &str,
+        prefix: Option<&str>,
         out: &mut Vec<Layered<'a>>,
     ) -> Option<Vec<u64>> {
+        if node.order.is_some() {
+            return None;
+        }
         match (node.leaf, node.fields.is_empty()) {
             (Some(_), false) => None,
             (Some(r), true) => {
                 let bits = self.store.mask(seg, r.present);
-                out.push((Arc::from(prefix), self.store.leaf(r.slot), bits.clone()));
+                out.push((
+                    Arc::from(prefix.unwrap_or_default()),
+                    self.store.leaf(r.slot),
+                    bits.clone(),
+                ));
                 Some(bits.to_vec())
             }
             (None, empty) => {
                 let mut any = vec![0u64; self.store.words];
                 for (key, child) in &node.fields {
-                    let path = match prefix.is_empty() {
-                        true => key.to_string(),
-                        false => format!("{prefix}.{key}"),
+                    let path = match prefix {
+                        None => key.to_string(),
+                        Some(prefix) => format!("{prefix}.{key}"),
                     };
-                    let bits = self.layer(seg, child, &path, out)?;
+                    let bits = self.layer(seg, child, Some(&path), out)?;
                     any.iter_mut().zip(&bits).for_each(|(a, b)| *a |= b);
                 }
                 let obj = self.store.mask(seg, node.obj.unwrap_or(M::None));
-                let agrees = match (empty, prefix.is_empty()) {
+                let agrees = match (empty, prefix.is_none()) {
                     (_, true) => obj
                         .iter()
                         .zip(self.store.ones.iter())
@@ -142,7 +168,7 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
     ) -> Option<Data<'a>> {
         let mut leaves = Vec::new();
-        self.layer(seg, view, "", &mut leaves)?;
+        self.layer(seg, view, None, &mut leaves)?;
         if leaves.iter().any(|(path, _, _)| path.is_empty()) {
             return None;
         }
@@ -298,7 +324,17 @@ impl<'a> Run<'_, 'a> {
                 };
                 let values = self.settle(results, &at);
                 if let Some(walked) = walked {
-                    let output = Data::plain((0..values.len()).collect(), values.clone().into());
+                    let recorded = match external {
+                        External::Custom(_) => values
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                custom_trace_output(v, nodes.get(i).and_then(Option::as_ref))
+                            })
+                            .collect(),
+                        _ => values.clone().into(),
+                    };
+                    let output = Data::plain((0..values.len()).collect(), recorded);
                     self.hosted_rows(op.node, &at, &output, walked);
                 }
                 values
@@ -336,5 +372,29 @@ impl<'a> Run<'_, 'a> {
             rows,
             Census::elapsed(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_trace_omits_only_the_injected_history() {
+        let history = Variable::empty_object();
+        let output = Variable::empty_object();
+        output.dot_insert("$nodes", history.clone());
+        output.dot_insert("data", Variable::Bool(true));
+
+        let trace = custom_trace_output(&output, Some(&history));
+        assert!(trace.dot("$nodes").is_none());
+        assert_eq!(trace.dot("data"), Some(Variable::Bool(true)));
+        assert!(output.dot("$nodes").is_some());
+
+        // Equal contents alone do not identify a reference to the context.
+        let independent = Variable::empty_object();
+        assert!(custom_trace_output(&output, Some(&independent))
+            .dot("$nodes")
+            .is_some());
     }
 }

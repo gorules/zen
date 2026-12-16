@@ -1,10 +1,10 @@
-use super::store::{Layered, Store};
+use super::store::Store;
 use super::Run;
 use crate::compiled::census::Census;
 use crate::compiled::exact::Attributes;
 use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::view::Shape;
+use crate::compiled::graph::plan::view::{Shape, M};
 use crate::compiled::graph::plan::{ChildOp, Plan, SegPlan};
 use crate::compiled::graph::{CompiledGraph, External, Host, Kind};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
@@ -17,6 +17,11 @@ use zen_expression::lane::Columns;
 use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
+
+struct ChildInputs<'a> {
+    values: Vec<Leaf<'a>>,
+    present: Vec<Rc<[u64]>>,
+}
 
 struct Produced<'a> {
     leaves: Vec<(Leaf<'a>, Rc<[u64]>)>,
@@ -68,7 +73,8 @@ impl<'a> Run<'_, 'a> {
             false => match self.columns(seg, op, &at) {
                 Some(leaves) => {
                     Census::mark("columnar");
-                    self.nested(op, &step.node.id, content, &at, leaves).await
+                    self.nested(seg, op, &step.node.id, content, &at, leaves)
+                        .await
                 }
                 None => {
                     Census::mark("batched");
@@ -107,44 +113,50 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn columns(&mut self, seg: &SegPlan, op: &ChildOp, at: &Rc<[usize]>) -> Option<Vec<Leaf<'a>>> {
-        let mut layered: Vec<Layered<'a>> = Vec::new();
-        self.layer(seg, &op.view, "", &mut layered)?;
-        if layered.len() != op.layout.0.len() {
-            return None;
-        }
+    fn columns(
+        &mut self,
+        seg: &SegPlan,
+        op: &ChildOp,
+        at: &Rc<[usize]>,
+    ) -> Option<ChildInputs<'a>> {
         let count = at.len();
         let full = count == self.store.rows;
-        let mut leaves = Vec::with_capacity(layered.len());
-        for (path, shape) in &op.layout.0 {
-            let (_, leaf, bits) = layered.iter().find(|(p, _, _)| p == path)?;
-            let (leaf, bits): (Leaf<'a>, Rc<[u64]>) = match full {
-                true => (leaf.clone(), bits.clone()),
-                false => (
-                    leaf.pick(at),
-                    Bits::of(count, |i| Bits::get(bits, at[i])).into(),
-                ),
-            };
-            let leaf = match Bits::full(&bits, 0, count) {
-                true => leaf,
-                false => Leaf::masked(leaf, &bits),
-            };
-            let tag = Plan::tag(&leaf.column());
-            if matches!(shape, Shape::Num | Shape::Bool | Shape::Text) && tag != *shape {
+        let root = self.store.mask(seg, op.view.obj.unwrap_or(M::None));
+        if !Bits::full(&root, 0, self.store.rows) {
+            return None;
+        }
+        // The planner already bound these slots in child layout order.
+        let mut values = Vec::with_capacity(op.columns.len());
+        let mut present = Vec::with_capacity(op.columns.len());
+        for ((_, shape), column) in op.layout.columns.iter().zip(&op.columns) {
+            let mut leaf = self.store.leaf(column.slot);
+            let mut bits = self.store.mask(seg, column.present);
+            if !full {
+                leaf = leaf.pick(at);
+                bits = Bits::of(count, |i| Bits::get(&bits, at[i])).into();
+            }
+            if !Bits::full(&bits, 0, count) {
+                leaf = Leaf::masked(leaf, &bits);
+            }
+            if matches!(shape, Shape::Num | Shape::Bool | Shape::Text)
+                && Plan::tag(&leaf.column()) != *shape
+            {
                 return None;
             }
-            leaves.push(leaf);
+            values.push(leaf);
+            present.push(bits);
         }
-        Some(leaves)
+        Some(ChildInputs { values, present })
     }
 
     async fn nested(
         &mut self,
+        seg: &SegPlan,
         op: &ChildOp,
         id: &Arc<str>,
         content: &zen_types::decision::DecisionNodeContent,
         at: &Rc<[usize]>,
-        leaves: Vec<Leaf<'a>>,
+        inputs: ChildInputs<'a>,
     ) -> Produced<'a> {
         let count = at.len();
         let Ok(graph) = Call::compiled(&op.content) else {
@@ -153,8 +165,8 @@ impl<'a> Run<'_, 'a> {
                 failed: Vec::new(),
             };
         };
-        let columns = op.layout.0.iter().zip(&leaves).fold(
-            Columns::with_capacity(count, leaves.len()),
+        let columns = op.layout.columns.iter().zip(&inputs.values).fold(
+            Columns::with_capacity(count, inputs.values.len()),
             |columns, ((path, _), leaf)| columns.deferred(path, leaf.column()),
         );
         let call = Call {
@@ -198,7 +210,16 @@ impl<'a> Run<'_, 'a> {
             }
             Some(Variable::from_object(map))
         };
-        let store = Store::new(&op.root, &columns, Vec::new());
+        let mut store = Store::new(&op.root, &columns, Vec::new(), &inputs.present);
+        for (&parent, &child) in op.order.iter().zip(&op.root.masks.input_order) {
+            let bits = self.store.mask(seg, parent);
+            let bits = if count == self.store.rows {
+                bits
+            } else {
+                Bits::of(count, |i| Bits::get(&bits, at[i])).into()
+            };
+            store.produce(child, bits);
+        }
         let mut run = Run {
             graph,
             layout: &op.layout,

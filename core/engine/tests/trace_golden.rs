@@ -590,6 +590,41 @@ fn batch_rows() {
 }
 
 #[test]
+fn graph_presence_is_stable_with_tracing() {
+    Spec::prepare();
+    for suite in Spec::graph_regressions() {
+        let run = GraphRun::new(&suite).unwrap();
+        let rows: Vec<_> = suite
+            .cases
+            .iter()
+            .cycle()
+            .take(65)
+            .map(|case| case.input.deep_clone())
+            .collect();
+        let batch = Guard::block(run.compiled.evaluate_batch(&rows, options()));
+        assert_eq!(batch.len(), rows.len());
+        for (case, got) in suite.cases.iter().cycle().zip(batch) {
+            let single = Guard::block(
+                run.compiled
+                    .evaluate_with_opts(case.input.deep_clone(), options()),
+            );
+            let trace = document(&single).expect("single trace");
+            assert_eq!(
+                document(&got).as_ref(),
+                Some(&trace),
+                "{}",
+                suite.location(case)
+            );
+            for result in [single, got] {
+                if let Some(error) = suite.verdict(case, &GraphRun::outcome(result)) {
+                    panic!("{error}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn batch_rows_equal_single_row_traces() {
     Spec::prepare();
     big_stack(batch_rows);

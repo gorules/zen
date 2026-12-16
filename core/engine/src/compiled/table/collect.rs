@@ -81,8 +81,10 @@ impl Table {
                 outputs
                     .paths
                     .iter()
-                    .map(|(path, c, _)| match c {
-                        true => self.collect_columns.iter().position(|(_, p)| p == path),
+                    // Two columns may target the same path. Accumulate by
+                    // declaration, then apply their writes in declaration order.
+                    .map(|(_, c, column)| match c {
+                        true => self.collect_columns.iter().position(|(at, _)| at == column),
                         false => None,
                     })
                     .collect()
@@ -256,16 +258,16 @@ impl Table {
                 present.push(mask);
             }
         }
-        let all: Rc<[u64]> = Bits::ones(rows).into();
+        let matched: Rc<[u64]> = Bits::of(rows, |row| !Bits::get(&unmatched, row)).into();
         for leaf in lists_leaves {
             columns.push(leaf);
-            present.push(Mask::Bits(all.clone()));
+            present.push(Mask::Bits(matched.clone()));
         }
         Collected {
             paths,
             columns,
             present,
-            unmatched: vec![0u64; unmatched.len()],
+            unmatched,
         }
     }
 

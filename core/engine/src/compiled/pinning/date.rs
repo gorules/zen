@@ -395,6 +395,14 @@ impl<'js> Scope<'_, 'js> {
     fn set(&self, this: Value<'js>, args: Vec<Value<'js>>, at: usize, count: usize) -> Result<f64> {
         let t = self.time(this.clone())?;
         let zone = self.zone();
+        let given = args.len().min(count);
+        let mut numbers = [f64::NAN; 4];
+        for (i, value) in args.into_iter().take(count).enumerate() {
+            numbers[i] = self.number(value)?;
+        }
+        if numbers[..given].iter().any(|n| !n.is_finite()) {
+            return Ok(f64::NAN);
+        }
         let mut parts = match t.is_nan() {
             true if at != 0 => return Ok(f64::NAN),
             true => [1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
@@ -403,12 +411,10 @@ impl<'js> Scope<'_, 'js> {
                 [f[0], f[1], f[2], f[4], f[5], f[6], f[7]]
             }
         };
-        if args.is_empty() {
+        if given == 0 {
             parts[at] = f64::NAN;
         }
-        for (i, value) in args.into_iter().take(count).enumerate() {
-            parts[at + i] = self.number(value)?;
-        }
+        parts[at..at + given].copy_from_slice(&numbers[..given]);
         let value = from_local(parts.map(f64::trunc), zone);
         self.natives.set_time.call((This(this), value))
     }

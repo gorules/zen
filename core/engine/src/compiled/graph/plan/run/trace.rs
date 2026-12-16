@@ -586,7 +586,7 @@ impl<'a> Run<'_, 'a> {
                                     .materialized()
                                     .iter()
                                     .zip(own.iter())
-                                    .map(|(before, own)| before.clone().merge_clone(own))
+                                    .map(|(before, own)| before.clone().patch_value(own))
                                     .collect(),
                             };
                             let facts = match self.facts(

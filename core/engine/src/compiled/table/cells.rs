@@ -208,6 +208,20 @@ impl Table {
         })
     }
 
+    pub(super) fn truth_bits(
+        runner: &mut LaneRunner,
+        bound: &Bound,
+        program: &LaneProgram,
+        within: Option<&[usize]>,
+    ) -> Vec<u64> {
+        let mut outs = Outs::take();
+        bound.export(runner, program, within, &mut outs, |_, _, _| {});
+        let count = within.map_or(bound.rows(), <[usize]>::len);
+        outs.first_mut()
+            .map(|out| Leaf::typed(Array::from_output(out)).truths(count))
+            .unwrap_or_else(|| vec![0; count.div_ceil(64)])
+    }
+
     pub(super) fn truths(
         runner: &mut LaneRunner,
         bound: &Bound,
@@ -215,15 +229,8 @@ impl Table {
         within: Option<&[usize]>,
         mut sink: impl FnMut(usize, bool),
     ) {
-        let mut outs = Outs::take();
-        bound.export(runner, program, within, &mut outs, |_, _, _| {});
+        let truths = Self::truth_bits(runner, bound, program, within);
         let count = within.map_or(bound.rows(), <[usize]>::len);
-        let Some(truths) = outs
-            .first_mut()
-            .map(|out| Leaf::typed(Array::from_output(out)).truths(count))
-        else {
-            return;
-        };
         match within {
             Some(rows) => rows
                 .iter()

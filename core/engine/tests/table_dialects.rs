@@ -529,9 +529,8 @@ fn d06_column_collect_no_match() {
     );
     table
         .run(json!({"n": 1}))
-        .released(Some("{}"), None)
         .columnar()
-        .expect(r#"{"tags":[]}"#, r#"{"n":1,"a":null,"tags":[]}"#);
+        .expect("{}", r#"{"n":1,"a":null,"tags":[]}"#);
 }
 
 #[test]
@@ -665,9 +664,8 @@ fn d17_two_collect_columns_one_field() {
     );
     table
         .run(json!({"n": 6}))
-        .released(Some(r#"{"v":["a","b"]}"#), None)
         .columnar()
-        .expect(r#"{"v":[1,"a",2,"b"]}"#, r#"{"n":6,"v":[1,"a",2,"b"]}"#);
+        .expect(r#"{"v":["a","b"]}"#, r#"{"n":6,"v":[1,"a",2,"b"]}"#);
 }
 
 #[test]
@@ -824,8 +822,7 @@ fn d29_no_rules() {
     let table = Table::new("first", &[Some("n")], &["a", "v[]"], &[]);
     table
         .run(json!({"n": 6}))
-        .released(Some("{}"), None)
-        .expect(r#"{"v":[]}"#, r#"{"n":6,"a":null,"v":[]}"#);
+        .expect("{}", r#"{"n":6,"a":null,"v":[]}"#);
 }
 
 #[test]
@@ -912,10 +909,7 @@ fn d35_first_collect_first_rule_scalar_error_drops_the_rule() {
 fn d36_first_collect_only_collect_columns_and_no_match() {
     let table = Table::new("first", &[Some("n")], &["v[]"], &[&["> 5", "1"]])
         .with_attributes(json!({"outputPath": "res"}));
-    table
-        .run(json!({"n": 1}))
-        .released(Some("{}"), None)
-        .expect(r#"{"res":{"v":[]}}"#, r#"{"n":1,"v":[]}"#);
+    table.run(json!({"n": 1})).expect("{}", r#"{"n":1,"v":[]}"#);
 }
 
 #[test]

@@ -90,6 +90,13 @@ impl Templated {
         self.template(row).map_or(Variable::Null, Literal::variable)
     }
 
+    pub(super) fn equals(&self, row: usize, value: &Variable) -> bool {
+        match self.template(row) {
+            Some(literal) => literal.equals(value),
+            None => matches!(value, Variable::Null),
+        }
+    }
+
     pub(super) fn mapped<'a>(&self, rows: impl Iterator<Item = usize>) -> Leaf<'a> {
         Templated::leaf(
             rows.map(|row| self.codes.get(row).copied().unwrap_or(-1))

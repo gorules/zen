@@ -13,7 +13,7 @@ pub(crate) struct Listing<'c> {
     pub fields: Vec<(&'c str, &'c [u64], Column<'c>, u8)>,
     pub nulled: Option<&'c [u64]>,
 }
-type Lanes = (Vec<Vec<u64>>, Option<Vec<u64>>);
+type Lanes = (Vec<Vec<u64>>, Option<Vec<u64>>, bool);
 
 #[derive(Debug)]
 pub(crate) struct Records<'a> {
@@ -282,9 +282,10 @@ impl<'a> Records<'a> {
         }
     }
 
-    fn lanes(&self) -> &(Vec<Vec<u64>>, Option<Vec<u64>>) {
+    fn lanes(&self) -> &Lanes {
         self.lanes.get_or_init(|| {
             let count = self.count();
+            let mut exact = true;
             let fields = self
                 .fields
                 .iter()
@@ -292,7 +293,10 @@ impl<'a> Records<'a> {
                     leaf.validity(count)
                         .iter()
                         .zip(present.iter())
-                        .map(|(v, p)| v & p)
+                        .map(|(v, p)| {
+                            exact &= p & !v == 0;
+                            v & p
+                        })
                         .collect()
                 })
                 .collect();
@@ -302,12 +306,16 @@ impl<'a> Records<'a> {
                 Bits::trim(&mut bits, count);
                 bits
             });
-            (fields, alive)
+            (fields, alive, exact)
         })
     }
 
+    pub fn viewable(&self) -> bool {
+        self.lanes().2
+    }
+
     pub fn parts(&self) -> Vec<(&str, Column<'_>)> {
-        let (valid, _) = self.lanes();
+        let (valid, _, _) = self.lanes();
         self.fields
             .iter()
             .zip(valid)
@@ -324,7 +332,7 @@ impl<'a> Records<'a> {
     }
 
     pub fn item<'c>(&'c self, fields: &'c [(&'c str, Column<'c>)]) -> Column<'c> {
-        let (_, alive) = self.lanes();
+        let (_, alive, _) = self.lanes();
         Column {
             values: Values::Struct {
                 fields,
@@ -378,7 +386,7 @@ impl<'a> Records<'a> {
     }
 
     pub fn items(&self) -> Option<Rc<[u64]>> {
-        let (_, alive) = self.lanes();
+        let (_, alive, _) = self.lanes();
         alive.as_deref().map(Rc::from)
     }
 

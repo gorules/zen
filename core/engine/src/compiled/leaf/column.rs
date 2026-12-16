@@ -172,6 +172,17 @@ impl<'a> Leaf<'a> {
         }
     }
 
+    pub fn aliases(&self, other: &Leaf<'a>) -> bool {
+        self.unmasked().same(other.unmasked())
+    }
+
+    fn unmasked(&self) -> &Leaf<'a> {
+        match self {
+            Leaf::Masked(masked) => masked.inner.unmasked(),
+            _ => self,
+        }
+    }
+
     pub fn same(&self, other: &Leaf<'a>) -> bool {
         match (self, other) {
             (Leaf::Scattered(a), Leaf::Scattered(b)) => Rc::ptr_eq(a, b),
@@ -399,6 +410,76 @@ impl<'a> Leaf<'a> {
                 } => values.iter().any(|v| matches!(v, Variable::Object(_))),
                 _ => false,
             },
+        }
+    }
+
+    pub fn holds_key(&self, keys: &[&str]) -> bool {
+        match self {
+            Leaf::Any(values) => values.iter().any(|value| Self::keyed(value, keys)),
+            Leaf::Typed(_) | Leaf::Input(_) => Self::keyed_values(&self.column().values, keys),
+            Leaf::Masked(masked) => masked.inner.holds_key(keys),
+            Leaf::Scattered(scattered) => scattered.inner.holds_key(keys),
+            Leaf::Picked(picked) => picked.source.holds_key(keys),
+            Leaf::Stitched(stitched) => {
+                stitched.sources.iter().any(|source| source.holds_key(keys))
+            }
+            Leaf::Records(records) => records
+                .fields
+                .iter()
+                .any(|(key, leaf, _)| keys.contains(&key.as_str()) || leaf.holds_key(keys)),
+            Leaf::Dated(dated) => dated.dense().holds_key(keys),
+            Leaf::Templated(templated) => templated
+                .templates
+                .iter()
+                .any(|literal| Self::literal_keyed(literal, keys)),
+        }
+    }
+
+    fn literal_keyed(literal: &Literal, keys: &[&str]) -> bool {
+        match literal {
+            Literal::Object(fields) => fields.iter().any(|(key, child)| {
+                keys.contains(&key.as_ref()) || Self::literal_keyed(child, keys)
+            }),
+            Literal::Array(items) => items.iter().any(|item| Self::literal_keyed(item, keys)),
+            _ => false,
+        }
+    }
+
+    fn keyed(value: &Variable, keys: &[&str]) -> bool {
+        match value {
+            Variable::Object(map) => {
+                let map = map.borrow();
+                keys.iter().any(|key| map.get_str(key).is_some())
+                    || map.iter().any(|(_, child)| Self::keyed(child, keys))
+            }
+            Variable::Array(items) => items.borrow().iter().any(|item| Self::keyed(item, keys)),
+            _ => false,
+        }
+    }
+
+    fn keyed_values(values: &Values, keys: &[&str]) -> bool {
+        match values {
+            Values::Any(values)
+            | Values::Dict {
+                values: Dictionary::Any(values),
+                ..
+            }
+            | Values::List {
+                child: Dictionary::Any(values),
+                ..
+            } => values.iter().any(|value| Self::keyed(value, keys)),
+            Values::Dict {
+                values: Dictionary::Column(column),
+                ..
+            }
+            | Values::List {
+                child: Dictionary::Column(column),
+                ..
+            } => Self::keyed_values(&column.values, keys),
+            Values::Struct { fields, .. } => fields.iter().any(|(name, column)| {
+                keys.contains(name) || Self::keyed_values(&column.values, keys)
+            }),
+            _ => false,
         }
     }
 
@@ -895,6 +976,99 @@ impl<'a> Leaf<'a> {
             Leaf::Records(records) => !records.valid(row),
             Leaf::Templated(templated) => templated.template(row).is_none(),
             _ => ColumnBuilder::null_at(&self.column(), row),
+        }
+    }
+
+    pub fn keep_nulls(&self, rows: &mut [u64]) {
+        if let Some((source, positions)) = self.scatter_parts() {
+            let column = source.direct();
+            for (at, &row) in positions.iter().enumerate() {
+                if Bits::get(rows, row) && !source.null_in(column.as_ref(), at) {
+                    Bits::set(rows, row, false);
+                }
+            }
+            return;
+        }
+        let column = self.direct();
+        for at in 0..rows.len() {
+            let mut word = rows[at];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                if !self.null_in(column.as_ref(), at * 64 + bit) {
+                    rows[at] &= !(1u64 << bit);
+                }
+            }
+        }
+    }
+
+    fn direct(&self) -> Option<Column<'_>> {
+        match self {
+            Leaf::Input(_) | Leaf::Typed(_) | Leaf::Masked(_) | Leaf::Scattered(_) => {
+                Some(self.column())
+            }
+            _ => None,
+        }
+    }
+
+    fn null_in(&self, column: Option<&Column>, row: usize) -> bool {
+        match column {
+            Some(column) => ColumnBuilder::null_at(column, row),
+            None => self.null(row),
+        }
+    }
+
+    pub fn kept(&self, row: usize, value: &Variable) -> Option<Variable> {
+        match self {
+            Leaf::Any(values) => {
+                let held = values.get(row)?;
+                (!Self::shares(held, value) && held == value).then(|| held.clone())
+            }
+            Leaf::Picked(_) | Leaf::Stitched(_) => {
+                let (leaf, at) = self.source(row)?;
+                leaf.kept(at, value)
+            }
+            Leaf::Templated(templated) => templated.equals(row, value).then(|| templated.get(row)),
+            Leaf::Records(_) | Leaf::Dated(_) => {
+                let held = self.get(row);
+                (held == *value).then_some(held)
+            }
+            _ => Self::holds(&self.column(), row, value).then(|| self.get(row)),
+        }
+    }
+
+    fn shares(a: &Variable, b: &Variable) -> bool {
+        match (a, b) {
+            (Variable::Array(x), Variable::Array(y)) => Rc::ptr_eq(x, y),
+            (Variable::Object(x), Variable::Object(y)) => Rc::ptr_eq(x, y),
+            _ => false,
+        }
+    }
+
+    fn holds(column: &Column, row: usize, value: &Variable) -> bool {
+        let column = column.resolved();
+        if !column.valid(row) {
+            return matches!(value, Variable::Null);
+        }
+        match (column.values, value) {
+            (Values::Any(values), _) => values
+                .get(row)
+                .map_or(matches!(value, Variable::Null), |held| held == value),
+            (Values::List { child, .. }, Variable::Array(items)) => {
+                let items = items.borrow();
+                let child = child.column();
+                column.range(row).is_some_and(|(start, end)| {
+                    end - start == items.len()
+                        && (start..end)
+                            .zip(items.iter())
+                            .all(|(at, item)| Self::holds(&child, at, item))
+                })
+            }
+            (Values::List { .. }, _) => false,
+            (Values::Struct { .. }, Variable::Object(_)) => column.variable(row) == *value,
+            (Values::Struct { .. }, _) => false,
+            (_, Variable::Number(number)) => column.number(row) == Some(*number),
+            _ => column.variable(row) == *value,
         }
     }
 

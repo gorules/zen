@@ -150,7 +150,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             each(
                 at,
                 column
-                    .number(at)
+                    .valid(at)
+                    .then(|| column.number(at))
+                    .flatten()
                     .and_then(|n| i64::try_from(n).ok())
                     .and_then(|n| usize::try_from(n).ok()),
             )

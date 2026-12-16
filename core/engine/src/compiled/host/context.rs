@@ -90,23 +90,23 @@ where
             return Ok(());
         }
 
-        {
+        let mut errors = {
             let guards = Guards::default();
-            let mut first = None;
-            let mut nullable = false;
-            for error in validator.iter_errors(VariableNode::new(value, &guards)) {
-                if Self::nullable(value, &error.instance_path().to_string()) {
-                    nullable = true;
-                    break;
-                }
-                first.get_or_insert(error);
-            }
-            if !nullable {
-                return match first {
-                    Some(error) => Err(ValidationErrorJson::from(error)).node_context(self),
-                    None => Ok(()),
-                };
-            }
+            let mut errors: Vec<ValidationErrorJson> = validator
+                .iter_errors(VariableNode::new(value, &guards))
+                .map(ValidationErrorJson::from)
+                .collect();
+            errors.sort_by(|a, b| Self::pointer_order(&a.path, &b.path));
+            errors
+        };
+        if !errors
+            .iter()
+            .any(|error| Self::nullable(value, &error.path))
+        {
+            return match errors.is_empty() {
+                true => Ok(()),
+                false => Err(errors.swap_remove(0)).node_context(self),
+            };
         }
 
         let current = value.deep_clone();
@@ -130,11 +130,6 @@ where
             }
         }
 
-        let guards = Guards::default();
-        let mut errors: Vec<ValidationErrorJson> = validator
-            .iter_errors(VariableNode::new(value, &guards))
-            .map(ValidationErrorJson::from)
-            .collect();
         let chosen = errors
             .iter()
             .position(|error| !removed.contains(&error.path))
@@ -142,6 +137,24 @@ where
         match chosen < errors.len() {
             true => Err(errors.swap_remove(chosen)).node_context(self),
             false => Ok(()),
+        }
+    }
+
+    fn pointer_order(a: &str, b: &str) -> std::cmp::Ordering {
+        let (mut x, mut y) = (a.split('/').skip(1), b.split('/').skip(1));
+        loop {
+            let order = match (x.next(), y.next()) {
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (Some(p), Some(q)) => match (p.parse::<u64>(), q.parse::<u64>()) {
+                    (Ok(m), Ok(n)) => m.cmp(&n),
+                    _ => p.cmp(q),
+                },
+            };
+            if order.is_ne() {
+                return order;
+            }
         }
     }
 

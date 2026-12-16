@@ -299,3 +299,53 @@ async fn output_schemas_over_constant_columns_match_row_evaluation() {
         Case::compare(&decision, rows).await;
     }
 }
+
+#[tokio::test]
+async fn schema_errors_do_not_depend_on_request_key_order() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "x": { "type": "number" },
+            "d": { "type": "string", "format": "date" },
+            "items": { "type": "array", "items": { "type": "integer" } }
+        }
+    });
+    let decision = Decision::from(Case::graph(
+        vec![
+            Case::input(schema),
+            Case::expression(&[("seen", "1")]),
+            Case::output(None),
+        ],
+        vec![],
+    ))
+    .latest();
+    let pairs = [
+        (
+            r#"{"x": [1], "d": "42"}"#,
+            r#"{"d": "42", "x": [1]}"#,
+            "/d: ",
+        ),
+        (
+            r#"{"x": "one", "items": [0, 1, "two", 3, 4, 5, 6, 7, 8, 9, "ten"]}"#,
+            r#"{"items": [0, 1, "two", 3, 4, 5, 6, 7, 8, 9, "ten"], "x": "one"}"#,
+            "/items/2: ",
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (first, second, path) in pairs {
+        let mut sources = Vec::new();
+        for request in [first, second] {
+            let input: Variable = serde_json::from_str(request).expect("request");
+            let error = decision
+                .evaluate_with_opts(input, crate::support::Clock::options())
+                .await
+                .expect_err("invalid request");
+            let value = serde_json::to_value(&error).expect("error json");
+            sources.push(value["source"].as_str().unwrap_or_default().to_string());
+            rows.push(serde_json::from_str::<Value>(request).expect("row"));
+        }
+        assert_eq!(sources[0], sources[1], "{first} vs {second}");
+        assert!(sources[0].starts_with(path), "{}", sources[0]);
+    }
+    Case::compare(&decision, rows).await;
+}

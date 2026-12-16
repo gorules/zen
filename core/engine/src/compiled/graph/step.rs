@@ -213,7 +213,7 @@ impl CompiledGraph {
             });
         }
 
-        let root = Arc::new(Replay::new(&graph).segment(&[]));
+        let root = Arc::new(Replay::new(&graph).segment(&[], Default::default()));
         Ok(Self {
             graph,
             steps,
@@ -267,21 +267,20 @@ impl CompiledGraph {
             .map(|e| (e.key.clone(), e.value.clone()))
             .collect();
         sources.extend(entries.iter().map(|(_, v)| v.clone()));
-        let opaque = entries.iter().any(|(_, v)| {
-            v.match_indices('$').any(|(at, _)| {
-                let rest = &v[at + 1..];
-                !rest.starts_with("nodes") && !rest.starts_with('.') && !rest.starts_with('{')
-            })
+        // A reference through $ can observe an earlier output as a whole.
+        // Preserve boundaries for those programs, including computed keys.
+        let opaque = entries.iter().any(|(_, source)| {
+            source.contains('$')
+                && (SourceInfo::reads_dollar(source) || SourceInfo::reads_root(source))
         });
         let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_ref()).collect();
-        let overlapping = Self::overlapping(&keys);
+        let (transform, extra) = Self::transform(node, &content.transform_attributes)?;
+        // Loop traces capture one result per declared expression for each item.
+        // Expanding object fields would break that correspondence.
+        let expandable = !transform.looped && !opaque && !Self::overlapping(&keys);
         let mut expanded: Vec<(Arc<str>, Arc<str>, Arc<str>)> = Vec::with_capacity(entries.len());
         for (key, source) in entries.iter() {
-            let read = format!("$.{}", key.split('.').next().unwrap_or_default());
-            let flat = !opaque
-                && !overlapping
-                && !entries.iter().any(|(_, v)| v.contains(read.as_str()))
-                && !SourceInfo::draws(source);
+            let flat = expandable && !SourceInfo::draws(source);
             match flat {
                 true => Self::expand(key, source, source, &mut expanded),
                 false => expanded.push((key.clone(), source.clone(), source.clone())),
@@ -311,7 +310,6 @@ impl CompiledGraph {
             .into_iter()
             .map(|(key, source, _)| (key, source))
             .collect();
-        let (transform, extra) = Self::transform(node, &content.transform_attributes)?;
         sources.extend(extra);
         Ok(Kind::Node {
             transform: Box::new(transform),

@@ -181,25 +181,50 @@ impl Shredder {
         for (row, input) in inputs.iter().enumerate() {
             shredder.kept(input, 0, row);
         }
-        let mut columns: Vec<Option<_>> = shredder.columns.into_iter().map(Some).collect();
-        let fields = shredder
-            .nodes
+        Shelved {
+            rows,
+            fields: shredder.fields(),
+        }
+    }
+
+    /// Repack only an opaque field. Sibling columns stay native.
+    pub(crate) fn selected<'a>(
+        path: &str,
+        source: Column<'_>,
+        rows: &[usize],
+    ) -> Vec<(Arc<str>, Leaf<'a>)> {
+        let mut shredder = Self::new(rows.len());
+        let node = shredder.path(path);
+        for (local, &row) in rows.iter().enumerate() {
+            shredder.kept(&source.variable(row).deep_clone(), node, local);
+        }
+        shredder.fields()
+    }
+
+    fn path(&mut self, path: &str) -> usize {
+        path.split('.')
+            .fold(0, |parent, key| self.child(parent, key))
+    }
+
+    fn fields<'a>(self) -> Vec<(Arc<str>, Leaf<'a>)> {
+        let rows = self.rows;
+        let mut columns: Vec<Option<_>> = self.columns.into_iter().map(Some).collect();
+        self.nodes
             .iter()
             .filter_map(|node| columns[node.column?].take())
             .map(|(path, values, present)| {
                 let leaf = Self::field(&path, values, present, rows);
                 (path, leaf)
             })
-            .collect();
-        Shelved { rows, fields }
+            .collect()
     }
 
-    fn field(
+    fn field<'a>(
         path: &Arc<str>,
         values: Vec<Variable>,
         present: Vec<u64>,
         rows: usize,
-    ) -> Leaf<'static> {
+    ) -> Leaf<'a> {
         let vacant = values
             .iter()
             .enumerate()
@@ -514,6 +539,32 @@ impl Shredder {
             })
             .collect();
         (shredder.exact(), errors)
+    }
+
+    /// Scatter a policy selection without rebuilding an object for every row.
+    /// Index writes preserve explicit nulls separately from inactive slots.
+    pub(crate) fn scatter(&mut self, output: &crate::ColumnarOutput<'_>, rows: &[usize]) {
+        debug_assert_eq!(rows.len(), output.rows);
+        if output
+            .columns
+            .iter()
+            .any(|(path, _)| path.is_empty() || path.contains(['[', '\\']))
+        {
+            for (at, &row) in rows.iter().enumerate() {
+                if output.errors.get(at).is_none_or(Option::is_none) {
+                    self.kept(&output.row(at), 0, row);
+                }
+            }
+            return;
+        }
+        for (path, field) in &output.columns {
+            let node = self.path(path);
+            for (at, &row) in rows.iter().enumerate() {
+                if field.present(at) && output.errors.get(at).is_none_or(Option::is_none) {
+                    self.kept(&field.get(at), node, row);
+                }
+            }
+        }
     }
 
     pub(crate) fn exact_leaves<'a>(self) -> Vec<Shredded<'a>> {

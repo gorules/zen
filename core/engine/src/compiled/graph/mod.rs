@@ -30,7 +30,7 @@ pub struct CompiledGraph {
     dictionaries: bool,
     plan: OnceLock<plan::Plan>,
     template: OnceLock<Arc<crate::compiled::trace::collect::Template>>,
-    seen: std::sync::RwLock<Arc<[Arc<str>]>>,
+    layouts: super::input::GraphLayouts,
 }
 
 pub struct CompiledPlan(Result<CompiledGraph, Invalid>);

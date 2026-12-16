@@ -418,3 +418,27 @@ impl NodeRecorder {
         *self.fact.borrow_mut() = fact;
     }
 }
+
+/// The scheduler owns its recorder. Building payloads, cloning selections and
+/// sampling the clock all belong inside the closure, after the disabled check.
+pub(crate) trait Observe<T> {
+    fn record(&mut self, event: impl FnOnce(&mut T));
+}
+
+impl<T> Observe<T> for Option<Box<T>> {
+    #[inline]
+    fn record(&mut self, event: impl FnOnce(&mut T)) {
+        if let Some(recorder) = self.as_deref_mut() {
+            event(recorder);
+        }
+    }
+}
+
+#[test]
+fn observation_is_lazy() {
+    let mut trace: Option<Box<usize>> = None;
+    trace.record(|_| panic!("disabled trace evaluated its payload"));
+    trace = Some(Box::new(0));
+    trace.record(|count| *count += 1);
+    assert_eq!(trace.as_deref(), Some(&1));
+}

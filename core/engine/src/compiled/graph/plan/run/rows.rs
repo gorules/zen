@@ -309,7 +309,7 @@ impl<'a> Run<'_, 'a> {
                 let results = match self.trace.is_some() {
                     true => {
                         let (results, facts) = Box::pin(CompiledGraph::hosted_traced(
-                            step, external, &inputs, &nodes, &scoped, true,
+                            step, external, &inputs, &nodes, &scoped,
                         ))
                         .await;
                         walked = Some(facts);

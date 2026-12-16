@@ -225,41 +225,29 @@ impl<'a> Run<'_, 'a> {
                 }
                 return;
             }
-            if self.trace.is_some() && self.traced_op(seg, op, positions) {
-                continue;
-            }
             match op {
-                Op::Lane(lane) => {
-                    if matches!(lane.program, Program::Expression) {
-                        self.store.laned += 1;
+                Op::Lane(_) | Op::Table(_) | Op::Loop { .. } => {
+                    let observed = self.begin_unit(op);
+                    if Census::on() && !matches!(op, Op::Loop { .. }) {
+                        self.timed(seg, op, positions);
+                    } else {
+                        self.unit(seg, op, positions);
                     }
-                    match Census::on() {
-                        true => self.timed(seg, op, positions),
-                        false => self.lane(seg, lane, positions, true),
-                    }
-                }
-                Op::Table(table) => {
-                    self.store.laned += 1;
-                    match Census::on() {
-                        true => self.timed(seg, op, positions),
-                        false => self.table(seg, table, positions),
+                    if let Some((node, start)) = observed {
+                        self.finish_unit(node, start, positions);
                     }
                 }
                 Op::Rows(op) => {
                     Census::begin();
-                    let start = std::time::Instant::now();
+                    let start = self.trace.as_ref().map(|_| std::time::Instant::now());
                     Box::pin(self.rows(seg, op, positions)).await;
-                    self.timed_rows(op.node, start);
+                    if let Some(start) = start {
+                        self.timed_rows(op.node, start);
+                    }
                     if Census::on() {
                         self.counted(op, positions);
                     }
                 }
-                Op::Loop {
-                    node,
-                    list,
-                    out,
-                    nodes,
-                } => self.looped(seg, *node, *list, *out, nodes, positions),
                 Op::Fail { node, message } => self.fail(*node, message, positions),
                 Op::Assemble { keys, from, out } => self.assembled(keys, from, *out, positions),
                 Op::Child(op) => {
@@ -466,11 +454,24 @@ impl<'a> Run<'_, 'a> {
         );
     }
 
+    #[inline]
     fn unit(&mut self, seg: &SegPlan, op: &Op, positions: Option<&Rc<[usize]>>) {
         match op {
-            Op::Lane(lane) => self.lane(seg, lane, positions, true),
-            Op::Table(table) => self.table(seg, table, positions),
-            _ => {}
+            Op::Lane(lane) => {
+                self.store.laned += usize::from(matches!(lane.program, Program::Expression));
+                self.lane(seg, lane, positions, true);
+            }
+            Op::Table(table) => {
+                self.store.laned += 1;
+                self.table(seg, table, positions);
+            }
+            Op::Loop {
+                node,
+                list,
+                out,
+                nodes,
+            } => self.looped(seg, *node, *list, *out, nodes, positions),
+            _ => unreachable!("only kernels are dispatched as units"),
         }
     }
 }

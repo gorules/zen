@@ -18,7 +18,7 @@ use jsonschema::Validator;
 use std::cell::RefCell;
 use std::sync::Arc;
 use zen_expression::Variable;
-use zen_types::decision::{DecisionNode, InputNodeContent, OutputNodeContent, TransformAttributes};
+use zen_types::decision::{DecisionNode, InputNodeContent, OutputNodeContent};
 
 impl CompiledGraph {
     pub(in crate::compiled::graph) async fn validate_input(
@@ -102,7 +102,6 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
-        transforms: bool,
     ) -> (Vec<Result<Variable, NodeError>>, Vec<Fact>) {
         if let External::Function(content) = external {
             let config = NodeContextConfig {
@@ -145,8 +144,7 @@ impl CompiledGraph {
                 },
             };
             let recorder = NodeRecorder::default();
-            let result =
-                Box::pin(Self::dispatch(step, external, base, &recorder, transforms)).await;
+            let result = Box::pin(Self::dispatch(step, external, base, &recorder)).await;
             let (result, fact) = match result {
                 Ok(response) => {
                     let fact = recorder.finish(response.trace_data.as_ref());
@@ -168,7 +166,6 @@ impl CompiledGraph {
         external: &External,
         base: NodeContextBase,
         recorder: &NodeRecorder,
-        transforms: bool,
     ) -> NodeResult {
         let node = &step.node;
         match external {
@@ -190,12 +187,7 @@ impl CompiledGraph {
                     recorder: Some(recorder),
                     context: base.extensions.context.clone(),
                 };
-                let plain = TransformAttributes::default();
-                let attributes = match transforms {
-                    true => &content.transform_attributes,
-                    false => &plain,
-                };
-                call.node(row, attributes).await
+                call.node(row, &content.transform_attributes).await
             }
         }
     }

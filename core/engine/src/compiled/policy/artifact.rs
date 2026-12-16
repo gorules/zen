@@ -1,7 +1,8 @@
+use crate::compiled::input::{self, Input, Selection};
 use crate::compiled::policy::private::{Owned, Privacy, Written};
 use crate::compiled::policy::validator::InputSchema;
 use crate::compiled::policy::PolicyPlan;
-use crate::compiled::shred::{Shelved, Shredder};
+use crate::compiled::shred::Shelved;
 use crate::policy::evaluator::EvalArtifact;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -655,7 +656,7 @@ impl Artifact {
             if let Variable::Object(_) | Variable::Null = request.input {
                 let start = std::time::Instant::now();
                 let inputs = std::slice::from_ref(&request.input);
-                let shelved = Shredder::row(&Self::shape(&request.input));
+                let shelved = input::policy(inputs);
                 let validated = (true, extras);
                 return self.shredded(plan, requests, inputs, &shelved, context, start, validated);
             }
@@ -672,17 +673,9 @@ impl Artifact {
         }
         let start = std::time::Instant::now();
         let inputs: Vec<Variable> = requests.iter().map(|r| r.input.clone()).collect();
-        let shapes: Vec<Variable> = inputs.iter().map(Self::shape).collect();
-        let shelved = Shredder::layered(&shapes);
+        let shelved = input::policy(&inputs);
         let validated = (false, extras);
         self.shredded(plan, requests, &inputs, &shelved, context, start, validated)
-    }
-
-    fn shape(input: &Variable) -> Variable {
-        match input {
-            Variable::Null => Variable::empty_object(),
-            input => input.clone(),
-        }
     }
 
     fn shredded<C: FromIterator<Evaluated>>(
@@ -711,10 +704,7 @@ impl Artifact {
             self,
             &first.policy_path,
             &first.goals,
-            &columns,
-            Some(inputs),
-            Some(shelved),
-            context,
+            Input::rows(&columns, inputs, shelved, context),
             validated,
             tracing,
         );
@@ -809,10 +799,15 @@ impl Artifact {
                 for row in &mut positions {
                     *row = members[*row];
                 }
-                let batch: Vec<_> = positions.iter().map(|&i| requests[i].clone()).collect();
+                let selection = Selection::new(positions, context);
+                let batch: Vec<_> = selection
+                    .rows
+                    .iter()
+                    .map(|&i| requests[i].clone())
+                    .collect();
                 let evaluated: Vec<Evaluated> =
-                    self.columned(&plan, &batch, &context.rows(&positions), false);
-                for (index, result) in positions.into_iter().zip(evaluated) {
+                    self.columned(&plan, &batch, &selection.context, false);
+                for (&index, result) in selection.rows.iter().zip(evaluated) {
                     results[index] = Some(result);
                 }
             }

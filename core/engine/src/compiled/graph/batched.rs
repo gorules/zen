@@ -73,6 +73,7 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
+        walked: Option<&mut Vec<crate::compiled::trace::collect::Fact>>,
     ) -> Vec<Result<Variable, NodeError>> {
         let fault = |source: Box<dyn Error>| NodeError::new(step.node.id.clone(), source);
         let compiled = match Call::compiled(graph) {
@@ -111,7 +112,7 @@ impl CompiledGraph {
         let parents: Vec<Option<Variable>> = (0..inputs.len())
             .map(|row| nodes.get(row).cloned().flatten())
             .collect();
-        Box::pin(compiled.nested_rows(&content, &extensions, inputs, &parents))
+        Box::pin(compiled.nested_rows(&content, &extensions, inputs, &parents, walked))
             .await
             .into_iter()
             .map(|result| result.map_err(|error| fault(error.to_string().into())))
@@ -192,7 +193,7 @@ impl CompiledGraph {
                 };
                 let scoped = extensions.scoped(context);
                 Box::pin(Self::nested_results(
-                    step, content, &graph, &calls, &parents, &scoped,
+                    step, content, &graph, &calls, &parents, &scoped, None,
                 ))
                 .await
             }

@@ -1,14 +1,14 @@
 use super::store::Store;
 use super::Run;
 use crate::compiled::census::Census;
-use crate::compiled::exact::Attributes;
 use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::plan::view::{Shape, M};
 use crate::compiled::graph::plan::{ChildOp, Plan, SegPlan};
-use crate::compiled::graph::{CompiledGraph, External, Host, Kind};
+use crate::compiled::graph::{CompiledGraph, Host};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::compiled::leaf::{Array, Bits, Leaf};
+use crate::compiled::trace::{batch::Traces, collect::Fact};
 use crate::model::DecisionNodeKind;
 use crate::EvaluationError;
 use std::rc::Rc;
@@ -67,9 +67,6 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect(),
             },
-            false if self.trace.is_some() => {
-                self.traced_child(seg, op, positions, &indices()).await
-            }
             false => match self.columns(seg, op, positions) {
                 Some(leaves) => {
                     Census::mark("columnar");
@@ -224,6 +221,14 @@ impl<'a> Run<'_, 'a> {
             };
             store.produce(child, bits);
         }
+        let trace = self.trace.is_some().then(|| {
+            let requests = self.inputs(seg, Some(&op.view), &None, positions).1;
+            let source = super::trace::Source::Rows {
+                requests: requests.into(),
+                shared: true,
+            };
+            Box::new(super::PlanTrace::new(graph.steps.len(), source, false))
+        });
         let mut run = Run {
             graph,
             layout: &op.layout,
@@ -236,15 +241,31 @@ impl<'a> Run<'_, 'a> {
             failures: Vec::new(),
             shreds: Vec::new(),
             parents: Some(&parents),
-            trace: None,
+            trace,
             whole: false,
             nested: true,
         };
         Box::pin(run.walk(op.root.clone())).await;
         let Run {
-            runner, mut store, ..
+            runner,
+            mut store,
+            trace,
+            ..
         } = run;
         self.runner = runner;
+        if let Some(trace) = trace {
+            if let Some(reason) = trace.refused {
+                self.refuse(reason);
+            } else {
+                let mut traces = Traces::new(graph.template().clone(), graph.steps.len(), count);
+                traces.events = trace.events;
+                let walked = (0..count)
+                    .map(|row| Fact::Sub(Rc::new(traces.level(row))))
+                    .collect();
+                let rows = positions.cloned().unwrap_or_else(|| (0..count).collect());
+                self.child_facts(op.node, rows, walked);
+            }
+        }
         let failed = if store.errors.generation() == 0 {
             Vec::new()
         } else {
@@ -299,6 +320,7 @@ impl<'a> Run<'_, 'a> {
             .host
             .extensions
             .scoped(self.host.extensions.context.picked(at.clone()));
+        let mut walked = self.trace.is_some().then(Vec::new);
         let results = Box::pin(CompiledGraph::nested_results(
             step,
             content,
@@ -306,59 +328,12 @@ impl<'a> Run<'_, 'a> {
             &inputs,
             &nodes,
             &scoped,
+            walked.as_mut(),
         ))
         .await;
-        let mut failed = Vec::new();
-        let values: Vec<Option<Variable>> = results
-            .into_iter()
-            .enumerate()
-            .map(|(i, result)| match result {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    failed.push((i, error));
-                    None
-                }
-            })
-            .collect();
-        Produced {
-            leaves: Self::child_keys(op, &values),
-            failed,
+        if let Some(walked) = walked {
+            self.child_facts(op.node, at.clone(), walked);
         }
-    }
-
-    async fn traced_child(
-        &mut self,
-        seg: &SegPlan,
-        op: &ChildOp,
-        positions: Option<&Rc<[usize]>>,
-        at: &Rc<[usize]>,
-    ) -> Produced<'a> {
-        let (_, inputs, nodes) = self.inputs(seg, Some(&op.view), &op.nodes, positions);
-        let Some(step) = self.graph.step_at(op.node) else {
-            return Produced {
-                leaves: Vec::new(),
-                failed: Vec::new(),
-            };
-        };
-        let Kind::Host(external @ External::Decision(content)) = &step.kind else {
-            return Produced {
-                leaves: Vec::new(),
-                failed: Vec::new(),
-            };
-        };
-        let attributes = &content.transform_attributes;
-        let sources = match attributes.pass_through {
-            true => self.inputs(seg, Some(&op.input), &None, positions).1,
-            false => Vec::new(),
-        };
-        let scoped = self
-            .host
-            .extensions
-            .scoped(self.host.extensions.context.picked(at.clone()));
-        let (results, walked) = Box::pin(CompiledGraph::hosted_traced(
-            step, external, &inputs, &nodes, &scoped, false,
-        ))
-        .await;
         let mut failed = Vec::new();
         let values: Vec<Option<Variable>> = results
             .into_iter()
@@ -371,21 +346,6 @@ impl<'a> Run<'_, 'a> {
                 }
             })
             .collect();
-        let finished = values
-            .iter()
-            .enumerate()
-            .map(|(i, value)| match value {
-                None => Variable::Null,
-                Some(value) => Attributes::finish(
-                    attributes.output_path.as_deref(),
-                    attributes.pass_through,
-                    sources.get(i).unwrap_or(&Variable::Null),
-                    value.clone(),
-                ),
-            })
-            .collect();
-        let output = Data::plain((0..values.len()).collect(), finished);
-        self.hosted_rows(op.node, at, &output, walked);
         Produced {
             leaves: Self::child_keys(op, &values),
             failed,

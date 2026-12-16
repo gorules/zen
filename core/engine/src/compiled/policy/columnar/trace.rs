@@ -8,6 +8,7 @@ use crate::compiled::policy::schedule::Event;
 use crate::compiled::policy::site::Pick;
 use crate::compiled::policy::{Native, PolicyPlan};
 use crate::compiled::table::Table;
+use crate::compiled::trace::record::Observe;
 use crate::compiled::trace::{
     Evaluation, Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument, Write,
 };
@@ -165,28 +166,27 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn walked(&mut self, events: &[Event], rows: &[usize]) {
-        if let Some(recorder) = self.trace.as_mut() {
+        self.trace.record(|recorder| {
             let selected = recorder.selected(rows);
             if !selected.is_empty() {
                 recorder.walked.push((events.into(), selected));
             }
-        }
+        });
     }
 
     pub(super) fn recorded(&mut self, event: Event, rows: &[usize]) {
-        let Some(recorder) = self.trace.as_mut() else {
-            return;
-        };
-        recorder.open = matches!(event, Event::Commit(_));
-        if let Event::Commit(block) = event {
-            let rows = recorder.selected(rows);
-            recorder.commits.push(Commit {
-                block,
-                rows,
-                writes: SmallVec::new(),
-                truths: Vec::new(),
-            });
-        }
+        self.trace.record(|recorder| {
+            recorder.open = matches!(event, Event::Commit(_));
+            if let Event::Commit(block) = event {
+                let rows = recorder.selected(rows);
+                recorder.commits.push(Commit {
+                    block,
+                    rows,
+                    writes: SmallVec::new(),
+                    truths: Vec::new(),
+                });
+            }
+        });
     }
 
     pub(super) fn wrote(
@@ -279,23 +279,22 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn tested(&mut self, truths: &[Vec<u64>], units: &[usize], member: Option<usize>) {
-        let Some(recorder) = self.trace.as_mut() else {
-            return;
-        };
-        let offsets = recorder.offsets(units, member.map(|at| &self.sheet.entities[at].frame));
-        if let Some(commit) = recorder.commits.last_mut() {
-            let observed = match offsets {
-                None => (truths.to_vec(), units.into()),
-                Some(indices) => (
-                    truths
-                        .iter()
-                        .map(|bits| Bits::gather(bits, &indices))
-                        .collect(),
-                    indices.iter().map(|&i| units[i]).collect(),
-                ),
-            };
-            commit.truths.push(observed);
-        }
+        self.trace.record(|recorder| {
+            let offsets = recorder.offsets(units, member.map(|at| &self.sheet.entities[at].frame));
+            if let Some(commit) = recorder.commits.last_mut() {
+                let observed = match offsets {
+                    None => (truths.to_vec(), units.into()),
+                    Some(indices) => (
+                        truths
+                            .iter()
+                            .map(|bits| Bits::gather(bits, &indices))
+                            .collect(),
+                        indices.iter().map(|&i| units[i]).collect(),
+                    ),
+                };
+                commit.truths.push(observed);
+            }
+        });
     }
 
     pub(super) fn rows_tested(&mut self, block: usize, positions: &[usize]) {
@@ -507,9 +506,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                 bytes
             })
             .collect();
-        if let Some(recorder) = self.trace.as_mut() {
-            recorder.passes.push((block, units.units.clone(), bytes));
-        }
+        self.trace
+            .record(|recorder| recorder.passes.push((block, units.units.clone(), bytes)));
     }
 
     pub(super) fn facts(&mut self) -> Option<Facts> {

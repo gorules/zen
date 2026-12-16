@@ -324,6 +324,8 @@ impl DecisionEngine {
         }
     }
 
+    /// Uses the selected engine, defaulting to isolated V1 evaluations in input order.
+    /// Select `EngineVersion::V2` for columnar execution.
     pub async fn evaluate_batch<K>(
         &self,
         key: K,
@@ -333,6 +335,16 @@ impl DecisionEngine {
     where
         K: AsRef<str>,
     {
+        if !self.engine.compiled() {
+            let mut results = Vec::with_capacity(contexts.len());
+            for input in contexts {
+                results.push(
+                    self.evaluate_with_opts(key.as_ref(), input.deep_clone(), options)
+                        .await,
+                );
+            }
+            return results;
+        }
         self.caches
             .evaluate_batch_pinned(&self.parts(), key.as_ref(), contexts, options)
             .await

@@ -248,7 +248,7 @@ impl<'a> Run<'_, 'a> {
 }
 
 impl CompiledGraph {
-    fn request_data<'a>(columns: &'a Columns<'a>) -> super::trace::Source<'a> {
+    fn request_data<'a>(columns: &Columns<'a>) -> super::trace::Source<'a> {
         use crate::compiled::graph::data::{Data, Layer};
         use crate::compiled::leaf::Mask;
         use zen_expression::Variable;
@@ -418,12 +418,13 @@ impl Plan {
         graph: &CompiledGraph,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
-        columns: &'a Columns<'a>,
+        input: crate::compiled::input::Input<'a, 'a, '_>,
         admitted: Admitted<'a>,
         traced: bool,
-        given: Option<&[zen_expression::Variable]>,
         parents: Option<super::Parents<'_>>,
     ) -> PlanOutcome<'a> {
+        let columns = input.columns;
+        let given = input.originals;
         let whole = given.is_some();
         let Admitted { failures, dated } = admitted;
         let indexes: Vec<usize> = dated.iter().map(|(index, _)| *index).collect();

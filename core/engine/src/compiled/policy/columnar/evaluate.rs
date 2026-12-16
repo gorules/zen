@@ -3,8 +3,10 @@ use super::trace::{Cx, Recorder, Render, Rendered};
 use super::{ByBlock, Fallback, Pass, Sheet};
 use crate::compiled::census::Census;
 use crate::compiled::diagnostics::Paths;
+use crate::compiled::input::{self, Input, Selection};
 use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
 use crate::compiled::policy::entity::Entity;
+use crate::compiled::policy::layout;
 use crate::compiled::policy::{Failures, PolicyPlan, Rows};
 use crate::compiled::shred::Shred;
 use crate::compiled::trace::{PolicyTrace, Tracing};
@@ -277,7 +279,9 @@ impl PolicyPlan {
         context: &EvaluationContext,
         traced: bool,
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
-        if columns.rows != 0 && super::super::layout::irregular(self, columns) {
+        let resolved = columns.resolved();
+        let columns = resolved.as_ref().unwrap_or(columns);
+        if columns.rows != 0 && layout::irregular(self, columns) {
             return self.evaluate_layouts(artifact, policy_path, goals, columns, context, traced);
         }
         let uniform = |_| traced;
@@ -289,10 +293,7 @@ impl PolicyPlan {
             artifact,
             policy_path,
             goals,
-            columns,
-            None,
-            None,
-            context,
+            Input::native(columns, context),
             false,
             tracing,
         );
@@ -311,50 +312,64 @@ impl PolicyPlan {
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
         use crate::compiled::shred::Shredder;
         let rows = columns.rows;
-        let inputs: Vec<_> = (0..rows).map(|row| columns.row(row)).collect();
-        let groups = super::super::layout::groups(inputs.iter());
-        let mut values = vec![Variable::Null; rows];
+        let fallback = (!layout::projectable(columns)).then(|| {
+            Census::movement(
+                "policy layout rows",
+                rows,
+                rows * std::mem::size_of::<Variable>(),
+            );
+            (0..rows).map(|row| columns.row(row)).collect::<Vec<_>>()
+        });
+        let groups = match &fallback {
+            Some(inputs) => layout::groups(inputs.iter()),
+            None => layout::selections(columns),
+        };
+        let mut shredder = Shredder::new(rows);
         let mut errors = vec![None; rows];
         let mut traces: Vec<_> = (0..if traced { rows } else { 0 }).map(|_| None).collect();
         let mut paths = Paths::default();
         for members in groups {
-            let picked: Vec<_> = members.iter().map(|&row| inputs[row].clone()).collect();
-            let shelved = match picked.as_slice() {
-                [only] => Shredder::row(only),
-                _ => Shredder::layered(&picked),
+            let selection = Selection::new(members, context);
+            let rows = &selection.rows;
+            let (picked, shelved, projected);
+            let group_columns;
+            let input = match &fallback {
+                Some(inputs) => {
+                    picked = rows
+                        .iter()
+                        .map(|&row| inputs[row].clone())
+                        .collect::<Vec<_>>();
+                    shelved = input::policy(&picked);
+                    group_columns = shelved.columns();
+                    Input::rows(&group_columns, &picked, &shelved, &selection.context)
+                }
+                None => {
+                    projected = layout::Projection::new(columns, rows);
+                    group_columns = projected.columns();
+                    Input::native(&group_columns, &selection.context)
+                }
             };
-            let uniform = |_| true;
-            let group_columns = shelved.columns();
             let (mut out, rendered) = self.evaluate_shredded(
                 artifact,
                 policy_path,
                 goals,
-                &group_columns,
-                Some(&picked),
-                Some(&shelved),
-                &context.rows(&members),
+                input,
                 false,
                 traced.then_some(Tracing {
                     extras: false,
-                    traced: &uniform,
+                    traced: &|_| true,
                 }),
             );
+            shredder.scatter(&out, rows);
             paths.laned += out.paths.laned;
             paths.hosted += out.paths.hosted;
             let mut rendered = rendered.traces.into_iter();
-            for (at, row) in members.into_iter().enumerate() {
+            for (at, &row) in rows.iter().enumerate() {
                 errors[row] = out.errors.get_mut(at).and_then(Option::take);
-                if errors[row].is_none() {
-                    values[row] = out.row(at);
-                }
                 if traced {
                     traces[row] = rendered.next().flatten();
                 }
             }
-        }
-        let mut shredder = Shredder::new(rows);
-        for (row, value) in values.iter().enumerate() {
-            shredder.kept(value, 0, row);
         }
         (
             ColumnarOutput {
@@ -368,28 +383,26 @@ impl PolicyPlan {
         )
     }
 
-    pub(crate) fn evaluate_shredded<'a>(
+    pub(in crate::compiled::policy) fn evaluate_shredded<'a>(
         &self,
         artifact: &EvalArtifact,
         policy_path: &Arc<str>,
         goals: &[Arc<str>],
-        columns: &'a Columns<'a>,
-        inputs: Option<&[Variable]>,
-        shelved: Option<&crate::compiled::shred::Shelved>,
-        context: &EvaluationContext,
+        input: Input<'a, '_, '_>,
         validated: bool,
         tracing: Option<Tracing>,
     ) -> (ColumnarOutput<'a>, Rendered) {
-        let resolved = columns.resolved();
-        let columns = resolved.as_ref().unwrap_or(columns);
+        let Input {
+            columns,
+            shelved,
+            context,
+            ..
+        } = input;
         let rows = columns.rows;
-        let rooted = inputs.is_some();
+        let rooted = input.originals.is_some();
         let request = |row: usize| EvaluateRequest {
             policy_path: policy_path.clone(),
-            input: match inputs {
-                Some(inputs) => inputs[row].clone(),
-                None => columns.row(row),
-            },
+            input: input.row(row),
             goals: goals.to_vec(),
             trace: false,
         };

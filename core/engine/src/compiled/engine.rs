@@ -5,7 +5,7 @@ use crate::compiled::policy::artifact::Artifact;
 use crate::compiled::prepared::{Decisions, Policies, Prepared};
 use crate::decision_graph::graph::DecisionGraphResponse;
 use crate::engine::{EvaluationOptions, EvaluationSerializedOptions};
-use crate::loader::{DynamicLoader, LoaderResult};
+use crate::loader::{DynamicLoader, LoaderError, LoaderResult};
 use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::DynamicCustomNode;
 use crate::nodes::function::http_handler::DynamicHttpHandler;
@@ -30,6 +30,49 @@ pub(crate) struct Parts<'e> {
 enum Entry {
     Policy(Arc<Artifact>),
     Graph(Arc<GraphContent>),
+}
+
+// Resolution is per invocation. Root loader errors have a distinct public
+// channel on the serialized API, while import failures are evaluation errors.
+enum ResolutionError {
+    Root(LoaderError),
+    Import(LoaderError),
+    GraphImport(Arc<str>),
+    Invalid(Arc<str>),
+}
+
+impl ResolutionError {
+    fn into_error(self) -> Box<EvaluationError> {
+        Box::new(match self {
+            Self::Root(e) | Self::Import(e) => EvaluationError::LoaderError(e),
+            Self::GraphImport(key) => EvaluationError::ContentKindMismatch {
+                expected: "policy",
+                got: "graph",
+                key,
+            },
+            Self::Invalid(policy_path) => {
+                EvaluationError::Policy(PolicyEvaluationError::CompilationErrors { policy_path })
+            }
+        })
+    }
+
+    fn repeated(&self) -> Self {
+        fn copy(error: &LoaderError) -> LoaderError {
+            match error {
+                LoaderError::NotFound(key) => LoaderError::NotFound(key.clone()),
+                LoaderError::Internal { key, source } => LoaderError::Internal {
+                    key: key.clone(),
+                    source: anyhow::Error::msg(source.to_string()),
+                },
+            }
+        }
+        match self {
+            Self::Root(e) => Self::Root(copy(e)),
+            Self::Import(e) => Self::Import(copy(e)),
+            Self::GraphImport(key) => Self::GraphImport(key.clone()),
+            Self::Invalid(path) => Self::Invalid(path.clone()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -140,6 +183,19 @@ impl Caches {
         self.evaluate_batch(parts, key, contexts, &invocation).await
     }
 
+    async fn resolve(&self, loader: &DynamicLoader, key: &str) -> Result<Entry, ResolutionError> {
+        if let Some(entry) = self.entry(key) {
+            return Ok(entry);
+        }
+        let content = loader.load(key).await.map_err(ResolutionError::Root)?;
+        match content.as_ref() {
+            DecisionContent::Graph(graph) => Ok(Entry::Graph(graph.clone())),
+            DecisionContent::Policy(_) => {
+                self.policy(loader, key, content).await.map(Entry::Policy)
+            }
+        }
+    }
+
     pub(crate) async fn evaluate(
         &self,
         parts: &Parts<'_>,
@@ -147,30 +203,18 @@ impl Caches {
         input: Variable,
         invocation: &Invocation,
     ) -> LoaderResult<Result<DecisionGraphResponse, Box<EvaluationError>>> {
-        if let Some(entry) = self.entry(key) {
-            return Ok(match entry {
-                Entry::Policy(artifact) => artifact
-                    .evaluate_entry(key, input, invocation)
-                    .map(Responses::policy)
-                    .map_err(|e| Box::new(EvaluationError::Policy(e))),
-                Entry::Graph(graph) => {
-                    self.decision(parts, key, &graph)
-                        .evaluate_with_opts(input, invocation)
-                        .await
-                }
-            });
-        }
-        let content = parts.loader.load(key).await?;
-        Ok(match content.as_ref() {
-            DecisionContent::Graph(graph) => {
-                self.decision(parts, key, graph)
+        Ok(match self.resolve(parts.loader, key).await {
+            Ok(Entry::Policy(artifact)) => artifact
+                .evaluate_entry(key, input, invocation)
+                .map(Responses::policy)
+                .map_err(|e| Box::new(EvaluationError::Policy(e))),
+            Ok(Entry::Graph(graph)) => {
+                self.decision(parts, key, &graph)
                     .evaluate_with_opts(input, invocation)
                     .await
             }
-            DecisionContent::Policy(_) => {
-                self.policy(parts.loader, key, content.clone(), input, invocation)
-                    .await
-            }
+            Err(ResolutionError::Root(error)) => return Err(error),
+            Err(error) => Err(error.into_error()),
         })
     }
 
@@ -194,55 +238,43 @@ impl Caches {
         contexts: &[Variable],
         invocation: &Invocation,
     ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
-        if let Some(entry) = self.entry(key) {
-            return match entry {
-                Entry::Policy(artifact) => {
-                    let requests: Vec<EvaluateRequest> = contexts
-                        .iter()
-                        .map(|input| EvaluateRequest {
-                            policy_path: Arc::from(key),
-                            input: input.clone(),
-                            goals: Vec::new(),
-                            trace: invocation.trace,
-                        })
-                        .collect();
-                    artifact
-                        .evaluate_batch(&requests, &invocation.context)
-                        .into_iter()
-                        .map(|result| {
-                            result
-                                .map(Responses::policy)
-                                .map_err(|e| Box::new(EvaluationError::Policy(e)))
-                        })
-                        .collect()
-                }
-                Entry::Graph(graph) => {
-                    self.decision(parts, key, &graph)
-                        .evaluate_batch(contexts, invocation)
-                        .await
-                }
-            };
+        if contexts.is_empty() {
+            return Vec::new();
         }
-        if let Ok(content) = parts.loader.load(key).await {
-            if let DecisionContent::Graph(graph) = content.as_ref() {
-                return self
-                    .decision(parts, key, graph)
+        match self.resolve(parts.loader, key).await {
+            Ok(Entry::Policy(artifact)) => {
+                let path: Arc<str> = Arc::from(key);
+                let requests: Vec<_> = contexts
+                    .iter()
+                    .map(|input| EvaluateRequest {
+                        policy_path: path.clone(),
+                        input: input.clone(),
+                        goals: Vec::new(),
+                        trace: invocation.trace,
+                    })
+                    .collect();
+                artifact
+                    .evaluate_batch(&requests, &invocation.context)
+                    .into_iter()
+                    .map(|result| {
+                        result
+                            .map(Responses::policy)
+                            .map_err(|e| Box::new(EvaluationError::Policy(e)))
+                    })
+                    .collect()
+            }
+            Ok(Entry::Graph(graph)) => {
+                self.decision(parts, key, &graph)
                     .evaluate_batch(contexts, invocation)
-                    .await;
+                    .await
+            }
+            Err(error) => {
+                let mut results = Vec::with_capacity(contexts.len());
+                results.extend((1..contexts.len()).map(|_| Err(error.repeated().into_error())));
+                results.push(Err(error.into_error()));
+                results
             }
         }
-        let mut results = Vec::with_capacity(contexts.len());
-        for (row, input) in contexts.iter().enumerate() {
-            results.push(
-                match Box::pin(self.evaluate(parts, key, input.deep_clone(), &invocation.at(row)))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => Err(Box::<EvaluationError>::from(error)),
-                },
-            );
-        }
-        results
     }
 
     async fn policy(
@@ -250,9 +282,7 @@ impl Caches {
         loader: &DynamicLoader,
         entry_key: &str,
         entry_content: Arc<DecisionContent>,
-        input: Variable,
-        invocation: &Invocation,
-    ) -> Result<DecisionGraphResponse, Box<EvaluationError>> {
+    ) -> Result<Arc<Artifact>, ResolutionError> {
         let entry_path: Arc<str> = Arc::from(entry_key);
         let documents = Self::documents(loader, entry_path.clone(), entry_content).await?;
 
@@ -273,26 +303,14 @@ impl Caches {
                 ))
             })
         });
-        let Some(artifact) = artifact else {
-            return Err(Box::new(EvaluationError::Policy(
-                PolicyEvaluationError::CompilationErrors {
-                    policy_path: entry_path.clone(),
-                },
-            )));
-        };
-
-        let result = artifact
-            .evaluate_entry(&entry_path, input, invocation)
-            .map_err(|e| Box::new(EvaluationError::Policy(e)))?;
-
-        Ok(Responses::policy(result))
+        artifact.ok_or(ResolutionError::Invalid(entry_path))
     }
 
     async fn documents(
         loader: &DynamicLoader,
         entry_path: Arc<str>,
         entry_content: Arc<DecisionContent>,
-    ) -> Result<Vec<(Arc<str>, Arc<PolicyDocument>)>, Box<EvaluationError>> {
+    ) -> Result<Vec<(Arc<str>, Arc<PolicyDocument>)>, ResolutionError> {
         let mut documents: Vec<(Arc<str>, Arc<PolicyDocument>)> = Vec::new();
         let mut enqueued: HashSet<Arc<str>> = HashSet::new();
         let mut queue: VecDeque<(Arc<str>, Arc<DecisionContent>)> = VecDeque::new();
@@ -304,11 +322,7 @@ impl Caches {
             let doc = match content.as_ref() {
                 DecisionContent::Policy(policy) => policy.0.clone(),
                 DecisionContent::Graph(_) => {
-                    return Err(Box::new(EvaluationError::ContentKindMismatch {
-                        expected: "policy",
-                        got: "graph",
-                        key: path,
-                    }));
+                    return Err(ResolutionError::GraphImport(path));
                 }
             };
 
@@ -319,7 +333,7 @@ impl Caches {
                 let next = loader
                     .load(import_path.as_ref())
                     .await
-                    .map_err(Box::<EvaluationError>::from)?;
+                    .map_err(ResolutionError::Import)?;
                 queue.push_back((import_path, next));
             }
 

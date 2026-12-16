@@ -221,7 +221,7 @@ impl CompiledGraph {
             dictionaries,
             plan: OnceLock::new(),
             template: OnceLock::new(),
-            seen: Default::default(),
+            layouts: Default::default(),
         })
     }
 

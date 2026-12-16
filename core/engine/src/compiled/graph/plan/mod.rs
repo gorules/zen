@@ -232,7 +232,6 @@ pub(crate) struct ChildKey {
 
 pub(crate) struct ChildOp {
     pub node: NodeIndex,
-    pub input: Node,
     pub view: Node,
     pub nodes: Option<Vec<(Arc<str>, Ref)>>,
     pub content: Arc<Content>,
@@ -1269,7 +1268,6 @@ impl<'g> Builder<'g> {
         let nodes = self.nodes(step);
         self.catalog.ops.push(Op::Child(Box::new(ChildOp {
             node,
-            input: input.clone(),
             view,
             nodes,
             content: child,

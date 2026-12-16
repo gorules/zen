@@ -137,11 +137,20 @@ impl Decision {
         }
     }
 
+    /// Uses the selected engine, defaulting to isolated V1 evaluations in input order.
+    /// Select `EngineVersion::V2` for columnar execution.
     pub async fn evaluate_batch(
         &self,
         contexts: &[Variable],
         options: EvaluationOptions,
     ) -> Vec<Result<DecisionGraphResponse, Box<EvaluationError>>> {
+        if !self.engine.compiled() {
+            let mut results = Vec::with_capacity(contexts.len());
+            for input in contexts {
+                results.push(self.evaluate_with_opts(input.deep_clone(), options).await);
+            }
+            return results;
+        }
         self.compiled()
             .evaluate_batch_pinned(contexts, options)
             .await
@@ -152,6 +161,13 @@ impl Decision {
         columns: &'a crate::columns::Columns<'a>,
         options: EvaluationOptions,
     ) -> crate::ColumnarOutput<'a> {
+        if !self.engine.compiled() {
+            let mut results = Vec::with_capacity(columns.rows);
+            for row in 0..columns.rows {
+                results.push(self.evaluate_with_opts(columns.row(row), options).await);
+            }
+            return crate::ColumnarOutput::interpreted(results, options.trace);
+        }
         self.compiled()
             .evaluate_columns_pinned(columns, options)
             .await

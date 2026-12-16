@@ -8,7 +8,7 @@ use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::trace::batch::{BatchEvent, Cols, Encoding, Facts, ResultKeys, Value};
 use crate::compiled::trace::collect::{Fact, Slot};
-use crate::compiled::trace::record::{KernelFacts, Probe};
+use crate::compiled::trace::record::{KernelFacts, Observe, Probe};
 use petgraph::prelude::NodeIndex;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -21,7 +21,7 @@ fn hosted_partial(
     trace: &mut Option<Box<PlanTrace<'_>>>,
     node: NodeIndex,
     rows: &[usize],
-) -> Option<(Rc<[Variable]>, Vec<Fact>)> {
+) -> Option<(Option<Rc<[Variable]>>, Vec<Fact>)> {
     let trace = trace.as_mut()?;
     let at = trace.hosted.iter().position(|h| h.node == node)?;
     let hosted = trace.hosted.swap_remove(at);
@@ -30,10 +30,12 @@ fn hosted_partial(
         .iter()
         .map(|row| hosted.at.binary_search(row).ok())
         .collect();
-    let values = picked
-        .iter()
-        .map(|at| at.map_or(Variable::Null, |at| hosted.values[at].clone()))
-        .collect();
+    let values = hosted.values.map(|values| {
+        picked
+            .iter()
+            .map(|at| at.map_or(Variable::Null, |at| values[at].clone()))
+            .collect()
+    });
     let facts = picked
         .iter()
         .map(|at| match (at, walked) {
@@ -47,7 +49,9 @@ fn hosted_partial(
 struct Hosted {
     node: NodeIndex,
     at: Rc<[usize]>,
-    values: Rc<[Variable]>,
+    // A planned child already committed its output into the parent view.
+    // Only opaque hosts need to supply a separate snapshot.
+    values: Option<Rc<[Variable]>>,
     walked: Vec<Fact>,
 }
 pub(super) type Groups = [(Vec<u64>, Option<Rc<[usize]>>)];
@@ -99,7 +103,7 @@ impl<'a> PlanTrace<'a> {
         }
     }
 
-    fn refuse(&mut self, reason: &'static str) {
+    pub(super) fn refuse(&mut self, reason: &'static str) {
         self.refused.get_or_insert(reason);
     }
 
@@ -141,21 +145,6 @@ impl<'a> PlanTrace<'a> {
 }
 
 impl<'a> Run<'_, 'a> {
-    pub(super) fn traced_op(
-        &mut self,
-        seg: &SegPlan,
-        op: &Op,
-        positions: Option<&Rc<[usize]>>,
-    ) -> bool {
-        match op {
-            Op::Lane(_) | Op::Table(_) | Op::Loop { .. } => {
-                self.traced_unit(seg, op, positions);
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn positions(ran: &[usize], rows: &[usize]) -> Option<Vec<usize>> {
         let mut at = ran.iter().enumerate();
         rows.iter()
@@ -163,10 +152,8 @@ impl<'a> Run<'_, 'a> {
             .collect()
     }
 
-    fn refuse(&mut self, reason: &'static str) {
-        if let Some(trace) = self.trace.as_mut() {
-            trace.refuse(reason);
-        }
+    pub(super) fn refuse(&mut self, reason: &'static str) {
+        self.trace.record(|trace| trace.refuse(reason));
     }
 
     pub(super) fn probe(&self) -> Option<Rc<Probe>> {
@@ -209,38 +196,47 @@ impl<'a> Run<'_, 'a> {
         output: &Data<'_>,
         walked: Vec<Fact>,
     ) {
-        if let Some(trace) = self.trace.as_mut() {
+        self.trace.record(|trace| {
             trace.hosted.push(Hosted {
                 node,
                 at: at.into(),
-                values: match trace.aliased {
+                values: Some(match trace.aliased {
                     true => output
                         .materialized()
                         .iter()
                         .map(Variable::deep_clone)
                         .collect(),
                     false => output.materialized(),
-                },
+                }),
                 walked,
             });
-        }
+        });
+    }
+
+    pub(super) fn child_facts(&mut self, node: NodeIndex, at: Rc<[usize]>, walked: Vec<Fact>) {
+        self.trace.record(|trace| {
+            trace.hosted.push(Hosted {
+                node,
+                at,
+                values: None,
+                walked,
+            })
+        });
     }
 
     pub(super) fn timed_rows(&mut self, node: NodeIndex, start: Instant) {
-        if let Some(trace) = self.trace.as_mut() {
-            trace.times.push((node, start.elapsed().as_nanos() as u64));
-        }
+        self.trace
+            .record(|trace| trace.times.push((node, start.elapsed().as_nanos() as u64)));
     }
 
-    fn traced_unit(&mut self, seg: &SegPlan, op: &Op, positions: Option<&Rc<[usize]>>) {
+    #[inline]
+    pub(super) fn begin_unit(&mut self, op: &Op) -> Option<(NodeIndex, Instant)> {
+        let trace = self.trace.as_mut()?;
         let node = match op {
             Op::Lane(lane) => lane.node,
             Op::Table(table) => table.node,
             Op::Loop { node, .. } => *node,
-            _ => {
-                self.unit(seg, op, positions);
-                return;
-            }
+            _ => return None,
         };
         let start = Instant::now();
         let step = self.graph.step_at(node);
@@ -253,31 +249,24 @@ impl<'a> Run<'_, 'a> {
             }
             _ => false,
         };
-        let probe = (!unprobed).then(Probe::new);
-        if let Some(trace) = self.trace.as_mut() {
-            trace.probe = probe.clone();
-        }
-        match op {
-            Op::Lane(lane) => self.lane(seg, lane, positions, true),
-            Op::Table(table) => self.table(seg, table, positions),
-            Op::Loop {
-                node,
-                list,
-                out,
-                nodes,
-            } => self.looped(seg, *node, *list, *out, nodes, positions),
-            _ => {}
-        }
-        let ns = start.elapsed().as_nanos() as u64;
-        if let Some(trace) = self.trace.as_mut() {
-            trace.probe = None;
-            trace.times.push((node, ns));
-            if let Some(probe) = probe {
+        trace.probe = (!unprobed).then(Probe::new);
+        Some((node, start))
+    }
+
+    pub(super) fn finish_unit(
+        &mut self,
+        node: NodeIndex,
+        start: Instant,
+        positions: Option<&Rc<[usize]>>,
+    ) {
+        self.trace.record(|trace| {
+            trace.times.push((node, start.elapsed().as_nanos() as u64));
+            if let Some(probe) = trace.probe.take() {
                 trace
                     .kernels
                     .push((node, positions.cloned(), probe.finish()));
             }
-        }
+        });
     }
 
     fn complete(rows: impl Iterator<Item = bool> + Clone) -> Option<Rc<[bool]>> {
@@ -622,6 +611,18 @@ impl<'a> Run<'_, 'a> {
                         self.refuse("hosted node");
                         return;
                     };
+                    let values = match values {
+                        Some(values) => values,
+                        None => {
+                            let Some((_, view)) =
+                                seg.views.iter().rev().find(|(node, _)| *node == event.node)
+                            else {
+                                self.refuse("child without an output view");
+                                return;
+                            };
+                            self.captured(seg, view, &rows)
+                        }
+                    };
                     let output = Rc::new(Data::plain(rows.clone(), values));
                     (
                         true,
@@ -649,9 +650,7 @@ impl<'a> Run<'_, 'a> {
                 *entry = Some(values);
             }
         }
-        if let Some(trace) = self.trace.as_mut() {
-            trace.settle();
-        }
+        self.trace.record(PlanTrace::settle);
     }
 
     #[allow(clippy::too_many_arguments)]

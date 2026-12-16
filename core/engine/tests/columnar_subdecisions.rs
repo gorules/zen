@@ -369,3 +369,55 @@ async fn columnar_sub_decisions_match_row_evaluation() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[tokio::test]
+async fn observation_keeps_the_child_plan_and_its_row_ownership() {
+    let scenario = Scenario {
+        name: "child with visible parent and output path",
+        graph: chain(vec![
+            input("in"),
+            decision(
+                "call",
+                "child",
+                json!({"passThrough":true,"outputPath":"nested"}),
+            ),
+            output(),
+        ]),
+        children: vec![(
+            "child",
+            chain(vec![
+                input("childIn"),
+                expression("calc", &[("doubled", "x * 2")]),
+                output(),
+            ]),
+        )],
+        planned: true,
+        max_depth: 10,
+    };
+    let decision = scenario.decision(&Counts::default());
+    let xs: Vec<i64> = (0..129).collect();
+    let columns = Columns::new(xs.len()).column("x", Column::new(Values::I64(&xs)));
+    let plain = decision
+        .evaluate_columns(&columns, EvaluationOptions::default())
+        .await;
+    let observed = decision
+        .evaluate_columns(
+            &columns,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(plain.traces().is_none());
+    assert_eq!(plain.paths().laned, observed.paths().laned);
+    assert_eq!(plain.paths().hosted, observed.paths().hosted);
+    for (row, &x) in xs.iter().enumerate() {
+        let expected = json!({"x":x,"nested":{"doubled":x*2}});
+        assert_eq!(plain.row(row).to_value(), expected);
+        assert_eq!(observed.row(row).to_value(), expected);
+        let trace = observed.trace_json(row).unwrap();
+        let _: Value = serde_json::from_str(&trace).unwrap();
+        assert!(trace.contains("calc"), "{trace}");
+    }
+}

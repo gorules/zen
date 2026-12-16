@@ -16,21 +16,54 @@ use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
-// A custom node can return its entire input, including the injected history.
-// Recording that history at each step recursively expands all preceding outputs.
-// Keep the execution value intact and omit only that exact context in the trace.
-fn custom_trace_output(value: &Variable, nodes: Option<&Variable>) -> Variable {
-    let (Variable::Object(output), Some(Variable::Object(context))) = (value, nodes) else {
-        return value.clone();
-    };
-    let output = output.borrow();
-    match output.get_str("$nodes") {
-        Some(Variable::Object(history)) if Rc::ptr_eq(history, context) => {
-            let mut visible = output.clone();
-            visible.remove_str("$nodes");
-            Variable::from_object(visible)
+// A custom host can echo its injected history. A later join or pass-through
+// may return that same object again. Track identity for the duration of the
+// trace without holding the history alive or hiding user-created values.
+type Context = std::cell::RefCell<VariableMap>;
+
+#[derive(Default)]
+pub(super) struct TraceHistory {
+    hidden: ahash::HashMap<*const Context, std::rc::Weak<Context>>,
+}
+
+impl TraceHistory {
+    fn custom(&mut self, value: &Variable, nodes: Option<&Variable>) -> Variable {
+        if let (Variable::Object(output), Some(Variable::Object(context))) = (value, nodes) {
+            if matches!(output.borrow().get_str("$nodes"), Some(Variable::Object(history)) if Rc::ptr_eq(history, context))
+            {
+                // The weak handle prevents reuse of this address until the trace ends.
+                self.hidden
+                    .insert(Rc::as_ptr(context), Rc::downgrade(context));
+            }
         }
-        _ => value.clone(),
+        self.visible(value).unwrap_or_else(|| value.clone())
+    }
+
+    fn visible(&self, value: &Variable) -> Option<Variable> {
+        let Variable::Object(output) = value else {
+            return None;
+        };
+        let output = output.borrow();
+        let Variable::Object(context) = output.get_str("$nodes")? else {
+            return None;
+        };
+        if !self.hidden.contains_key(&Rc::as_ptr(context)) {
+            return None;
+        }
+        let mut visible = output.clone();
+        visible.remove_str("$nodes");
+        Some(Variable::from_object(visible))
+    }
+
+    pub(super) fn project(&self, values: &mut Rc<[Variable]>) {
+        if self.hidden.is_empty() {
+            return;
+        }
+        for index in 0..values.len() {
+            if let Some(visible) = self.visible(&values[index]) {
+                Rc::make_mut(values)[index] = visible;
+            }
+        }
     }
 }
 
@@ -299,13 +332,15 @@ impl<'a> Run<'_, 'a> {
                 ))
                 .await;
                 let values = self.settle(results, &at);
-                if let Some(walked) = walked {
+                if let (Some(walked), Some(trace)) = (walked, self.trace.as_mut()) {
                     let recorded = match external {
                         External::Custom(_) => values
                             .iter()
                             .enumerate()
                             .map(|(i, v)| {
-                                custom_trace_output(v, nodes.get(i).and_then(Option::as_ref))
+                                trace
+                                    .history
+                                    .custom(v, nodes.get(i).and_then(Option::as_ref))
                             })
                             .collect(),
                         _ => values.clone().into(),
@@ -362,15 +397,20 @@ mod tests {
         output.dot_insert("$nodes", history.clone());
         output.dot_insert("data", Variable::Bool(true));
 
-        let trace = custom_trace_output(&output, Some(&history));
+        let mut projection = TraceHistory::default();
+        let trace = projection.custom(&output, Some(&history));
         assert!(trace.dot("$nodes").is_none());
         assert_eq!(trace.dot("data"), Some(Variable::Bool(true)));
         assert!(output.dot("$nodes").is_some());
 
         // Equal contents alone do not identify a reference to the context.
         let independent = Variable::empty_object();
-        assert!(custom_trace_output(&output, Some(&independent))
-            .dot("$nodes")
-            .is_some());
+        let distinct = Variable::empty_object();
+        distinct.dot_insert("$nodes", independent);
+        let mut rows: Rc<[Variable]> = Rc::from([output.clone(), distinct]);
+        projection.project(&mut rows);
+        assert!(rows[0].dot("$nodes").is_none());
+        assert!(rows[1].dot("$nodes").is_some());
+        assert!(output.dot("$nodes").is_some());
     }
 }

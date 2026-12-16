@@ -65,14 +65,35 @@ pub(crate) struct Ref {
     pub present: M,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Identity(usize);
+#[derive(Clone)]
+pub(crate) struct Identity {
+    origin: usize,
+    // Shared plan views only. No row data is retained here.
+    parent: Option<Arc<Node>>,
+    depth: usize,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Identity").field(&self.origin).finish()
+    }
+}
+
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.origin == other.origin
+    }
+}
 
 impl Default for Identity {
     fn default() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        Self {
+            origin: NEXT.fetch_add(1, Ordering::Relaxed),
+            parent: None,
+            depth: 0,
+        }
     }
 }
 
@@ -476,8 +497,16 @@ impl Node {
         current
     }
 
-    pub fn head(&self) -> Node {
-        let mut head = self.clone();
+    pub fn fork(&mut self) {
+        self.identity.depth = self.identity.depth.max(1);
+    }
+
+    pub fn head(self: &Arc<Self>) -> Node {
+        let mut head = (**self).clone();
+        if self.identity.depth > 0 {
+            head.identity.parent = Some(self.clone());
+            head.identity.depth += 1;
+        }
         head.obj = Some(M::All);
         head
     }
@@ -534,7 +563,30 @@ impl Node {
         if a.identity != b.identity {
             return M::None;
         }
-        if rows == M::None || a == b {
+        if rows == M::None {
+            return rows;
+        }
+        // A pass-through keeps its receiver only until the first effective
+        // write. Walk back to the common view, checking only rows with shared
+        // null keys. Comparing the endpoints would also accept a write that
+        // was later undone, or two independent writes of the same value.
+        let (mut a, mut b, mut rows) = (a, b, rows);
+        if level == Level::Join {
+            while !std::ptr::eq(a, b) {
+                if a.identity.depth < b.identity.depth {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let Some(parent) = a.identity.parent.as_deref() else {
+                    break;
+                };
+                rows = Self::equal(a, parent, rows, Level::Nested, masks, slots);
+                if rows == M::None {
+                    return rows;
+                }
+                a = parent;
+            }
+        }
+        if a == b {
             return rows;
         }
         let mut pairs = Vec::new();

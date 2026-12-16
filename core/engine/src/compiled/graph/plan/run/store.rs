@@ -418,6 +418,7 @@ impl<'a> Store<'a> {
         masked
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn shape(&mut self, seg: &SegPlan, node: &Node) -> Shaped<'a> {
         let leaf = node
             .leaf
@@ -454,6 +455,7 @@ impl<'a> Store<'a> {
         }
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn objects(shape: &Shaped<'a>, rows: usize) -> Vec<Variable> {
         let mut columns: Vec<Vec<Variable>> = Vec::with_capacity(shape.fields.len());
         for (at, (_, child)) in shape.fields.iter().enumerate() {
@@ -613,6 +615,7 @@ impl<'a> Store<'a> {
         Bits::get(self.bits(at), row)
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn built(&mut self, seg: &SegPlan, node: &Node, row: usize) -> Option<Variable> {
         if let Some(r) = node.leaf {
             if self.held(seg, r.present, row) {
@@ -706,6 +709,7 @@ impl<'a> Store<'a> {
         }
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn object(shape: &Shaped<'a>, row: usize) -> Variable {
         if let Some((leaf, present)) = &shape.leaf {
             if Bits::get(present, row) {
@@ -843,6 +847,7 @@ impl<'a> Store<'a> {
         Some(out)
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn flatten(
         shape: &Shaped<'a>,
         prefix: &str,

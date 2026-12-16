@@ -202,6 +202,7 @@ pub(crate) struct BatchEvent<'a> {
     pub(crate) parents: SmallVec<[Slot; 4]>,
     pub(crate) rows: Rc<[usize]>,
     pub(crate) input: bool,
+    pub(crate) joined_input: Option<Rc<Data<'a>>>,
     pub(crate) output: Option<Value<'a>>,
     pub(crate) ns: u64,
     pub(crate) facts: Facts<'a>,
@@ -483,10 +484,13 @@ impl<'a> Traces<'a> {
                 .copied()
                 .filter(|p| outputs.get(*p as usize).is_some_and(Option::is_some))
                 .collect();
-            let merged = GraphWalker::merge_values(
-                parents
-                    .iter()
-                    .filter_map(|p| outputs.get(*p as usize)?.as_ref()),
+            let merged = event.input_projection(
+                position,
+                GraphWalker::merge_values(
+                    parents
+                        .iter()
+                        .filter_map(|p| outputs.get(*p as usize)?.as_ref()),
+                ),
             );
             let value = match (&event.output, &event.encoding) {
                 (Some(Value::Data(data)), Encoding::Touched(Some(input))) => data
@@ -522,6 +526,20 @@ impl<'a> Traces<'a> {
 }
 
 impl BatchEvent<'_> {
+    fn input_projection(&self, position: usize, projected: Variable) -> Variable {
+        let Some(joined) = &self.joined_input else {
+            return projected;
+        };
+        // Keep a compact reference to the parent when it is exact. A shared
+        // null field can be lost if the projections were merged as patches.
+        let actual = joined.materialize_row(position);
+        if super::native::veq(&actual, &projected) {
+            projected
+        } else {
+            actual
+        }
+    }
+
     fn container(&self, position: usize) -> bool {
         match &self.output {
             None => true,
@@ -1812,7 +1830,8 @@ impl<'a> Traces<'a> {
             }
             codable &= !explicit;
             if explicit {
-                let input = self.input_value(&mut walk, event, &parents);
+                let input =
+                    event.input_projection(position, self.input_value(&mut walk, event, &parents));
                 let open: SmallVec<[Slot; 8]> = writer.open().iter().copied().collect();
                 let open = self.decoded(&mut walk, &open);
                 let merged = self.decoded(&mut walk, &parents);

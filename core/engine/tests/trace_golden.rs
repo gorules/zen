@@ -1152,3 +1152,45 @@ fn a_trace_reports_only_deletions_applied_by_the_graph() {
         }
     }
 }
+
+#[test]
+fn a_join_trace_preserves_explicit_nulls_shared_by_both_branches() {
+    Spec::prepare();
+    let expression = |id: &str, key: &str, value: &str| {
+        json!({"id":id,"name":id,"type":"expressionNode","content":{
+            "passThrough":true,
+            "expressions":[{"id":"x0","key":key,"value":value}]
+        }})
+    };
+    let graph = json!({
+        "nodes":[
+            {"id":"input","name":"input","type":"inputNode"},
+            expression("A","x","z"),
+            expression("B","x","w"),
+            expression("J","r","string(x)"),
+            {"id":"output","name":"output","type":"outputNode"}
+        ],
+        "edges":[
+            {"id":"e0","sourceId":"input","targetId":"B"},
+            {"id":"e1","sourceId":"input","targetId":"A"},
+            {"id":"e2","sourceId":"B","targetId":"J"},
+            {"id":"e3","sourceId":"A","targetId":"J"},
+            {"id":"e4","sourceId":"J","targetId":"output"}
+        ]
+    });
+    let decision = zen_engine::DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(std::sync::Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let rows = [
+        json!({"o":{"a":1,"b":{"c":1}},"p":1.5,"q":1.5,"s":"x","w":0,"z":-0.0}),
+        json!({"o":{"a":1,"b":{"c":2}},"p":2,"q":2.0,"w":-0.0,"z":0}),
+        json!({"p":null,"q":0}),
+    ];
+    let inputs: Vec<_> = rows.into_iter().map(zen_engine::Variable::from).collect();
+    let batch = Guard::block(decision.evaluate_batch(&inputs, options()));
+    let single = Guard::block(decision.evaluate_with_opts(inputs[2].deep_clone(), options()));
+    assert_eq!(outcome_of(&single), json!({"q":0,"r":"null"}));
+    assert_eq!(outcome_of(&batch[2]), outcome_of(&single));
+    assert_eq!(document(&batch[2]).unwrap(), document(&single).unwrap());
+}

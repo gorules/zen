@@ -2313,3 +2313,86 @@ fn tracing_a_child_with_a_deep_table_output_keeps_the_leaf() {
     let items = row.as_array().unwrap();
     assert_eq!(items.borrow()[0].dot(&path).unwrap().to_value(), json!(7));
 }
+
+#[test]
+fn equal_branch_results_only_share_nulls_when_both_writes_were_no_ops() {
+    let expression = |id: &str, key: &str, value: &str, pass: bool| {
+        json!({"id":id,"name":id,"type":"expressionNode","content":{
+            "passThrough":pass,
+            "expressions":[{"id":"x0","key":key,"value":value}]
+        }})
+    };
+    for (first, value, unchanged) in [
+        ("[2]", "[2]", true),
+        ("null", "null", false),
+        ("2", "2", false),
+        ("[1]", "[2]", false),
+    ] {
+        let graph = joined(
+            vec![
+                expression("start", "items", first, true),
+                expression("a", "items", value, true),
+                expression("b", "items", value, true),
+                expression("j", "n", "1", true),
+                expression("read", "was", "'s' in keys($nodes.j)", false),
+            ],
+            &[
+                ("in", "start"),
+                ("start", "a"),
+                ("in", "b"),
+                ("a", "j"),
+                ("b", "j"),
+                ("j", "read"),
+                ("read", "out"),
+            ],
+        );
+        let rows = [
+            json!({"items":[1],"s":null}),
+            json!({"items":[2],"s":null}),
+            json!({"items":[1],"s":"2"}),
+        ];
+        for (row, was) in rows.iter().zip([false, unchanged, true]) {
+            same_on_every_path(&graph, row, json!({"was":was}));
+        }
+        batch_rows_match_single_rows(&graph, &rows);
+    }
+}
+
+#[test]
+fn deep_outputs_preserve_the_leaf_when_tracing_single_and_batch() {
+    let path = "a.".repeat(512) + "value";
+    let mut table = wide_table(
+        "first",
+        json!([{"id":"i","field":"v"}]),
+        vec![json!({"_id":"r","i":"","o0":"v"})],
+    );
+    table["nodes"][1]["content"]["outputs"][0]["field"] = json!(path);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    for graph in [table, expressions(&[(&path, "v")])] {
+        let decision = DecisionEngine::default()
+            .with_version(EngineVersion::V2)
+            .create_decision(Arc::new(serde_json::from_value(graph).unwrap()))
+            .unwrap();
+        let rows = [
+            Variable::from(json!({"v":7})),
+            Variable::from(json!({"v":9})),
+        ];
+        let single = runtime.block_on(decision.evaluate_with_opts(rows[0].clone(), options));
+        let batch = runtime.block_on(decision.evaluate_batch(&rows, options));
+        for (row, expected) in std::iter::once(&single).chain(batch.iter()).zip([7, 7, 9]) {
+            let response = row.as_ref().unwrap();
+            assert!(response.trace.is_some());
+            assert_eq!(
+                response.result.dot(&path).unwrap().to_value(),
+                json!(expected)
+            );
+        }
+    }
+}

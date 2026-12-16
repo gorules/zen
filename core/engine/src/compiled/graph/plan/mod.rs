@@ -277,6 +277,7 @@ pub(crate) struct SegPlan {
     pub end: SegEnd,
     pub hosted: Vec<Refusal>,
     views: Vec<(NodeIndex, Arc<Node>)>,
+    joins: Vec<(NodeIndex, Node)>,
     arrays: Vec<NodeIndex>,
     results: Vec<(NodeIndex, Node)>,
     nested: Nested,
@@ -1705,6 +1706,7 @@ impl<'g> Builder<'g> {
             }),
             _ => false,
         };
+        let mut joins = Vec::new();
         for event in segment.events.iter() {
             let step = self.graph.step_at(event.node).ok_or(Refusal::MissingStep)?;
             let data = match step.kind {
@@ -1799,15 +1801,25 @@ impl<'g> Builder<'g> {
             // Materialize nested receivers once before a fork. Both branches
             // must see the same objects when they rejoin, even on a miss.
             let shared_branch = self.graph.graph.neighbors(event.node).nth(1).is_some();
-            let output = if (self.nested.shared_writes || shared_branch)
+            let mut output = if (self.nested.shared_writes || shared_branch)
                 && !matches!(step.kind, Kind::Input)
             {
                 self.nested(&output)
             } else {
                 output
             };
+            if shared_branch && output.leaf.is_none() {
+                output.fork();
+            }
             if output.leaf.is_some() && Self::lists(step, arrayed) {
                 self.arrays.push(event.node);
+            }
+            // Reconstructing joins from separate snapshots loses shared
+            // receivers. Keep the plan view for the trace writer.
+            if event.parents.windows(2).any(|pair| pair[0] != pair[1])
+                && matches!(&step.kind, Kind::Node { transform, .. } if transform.pass_through || data.leaf.is_none())
+            {
+                joins.push((event.node, data));
             }
             self.views.push((event.node, Arc::new(output)));
         }
@@ -1926,6 +1938,7 @@ impl<'g> Builder<'g> {
             end,
             hosted: self.hosted,
             views: self.views,
+            joins,
             arrays: self.arrays,
             results: self.results,
             nested: self.nested,

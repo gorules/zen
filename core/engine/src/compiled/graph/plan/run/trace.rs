@@ -79,6 +79,7 @@ pub(crate) struct PlanTrace<'a> {
     kernels: Vec<(NodeIndex, Option<Rc<[usize]>>, KernelFacts)>,
     probe: Option<Rc<Probe>>,
     hosted: Vec<Hosted>,
+    pub(super) history: super::rows::TraceHistory,
     times: Vec<(NodeIndex, u64)>,
     values: Vec<Option<Rc<Data<'a>>>>,
     pub(crate) source: Source<'a>,
@@ -94,6 +95,7 @@ impl<'a> PlanTrace<'a> {
             kernels: Vec::new(),
             probe: None,
             hosted: Vec::new(),
+            history: Default::default(),
             times: Vec::new(),
             values: vec![None; slots],
             source,
@@ -279,15 +281,19 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn captured(&mut self, seg: &SegPlan, node: &Node, rows: &[usize]) -> Rc<[Variable]> {
-        if let [row] = rows {
-            let value = self.store.built(seg, node, *row);
-            return Rc::from([value.unwrap_or(Variable::Null)]);
+        let mut values: Rc<[Variable]> = if let [row] = rows {
+            Rc::from([self.store.built(seg, node, *row).unwrap_or(Variable::Null)])
+        } else {
+            let shape = self.store.shape(seg, node);
+            match rows.len() == self.store.rows {
+                true => Store::objects(&shape, self.store.rows).into(),
+                false => rows.iter().map(|&row| Store::object(&shape, row)).collect(),
+            }
+        };
+        if let Some(trace) = self.trace.as_ref() {
+            trace.history.project(&mut values);
         }
-        let shape = self.store.shape(seg, node);
-        match rows.len() == self.store.rows {
-            true => Store::objects(&shape, self.store.rows).into(),
-            false => rows.iter().map(|&row| Store::object(&shape, row)).collect(),
-        }
+        values
     }
 
     // Keep slot-backed objects shared across all consumers of a fork.
@@ -449,6 +455,7 @@ impl<'a> Run<'_, 'a> {
                     parents: parents.clone(),
                     rows: failing,
                     input: !matches!(step.kind, Kind::Input),
+                    joined_input: None,
                     output: Some(Value::Null),
                     ns,
                     facts,
@@ -458,6 +465,17 @@ impl<'a> Run<'_, 'a> {
             if rows.is_empty() {
                 continue;
             }
+            let joined_input = if event.parents.len() > 1 {
+                seg.joins
+                    .iter()
+                    .find(|(node, _)| *node == event.node)
+                    .map(|(_, view)| Rc::new(self.observed(seg, view, &rows, true)))
+            } else {
+                None
+            };
+            let Some(trace) = self.trace.as_mut() else {
+                return;
+            };
             let fork = graph.graph.neighbors(event.node).nth(1).is_some();
             let (input, values, output, facts, encoding) = match &step.kind {
                 Kind::Input => {
@@ -555,16 +573,25 @@ impl<'a> Run<'_, 'a> {
                         self.refuse("node without an output view");
                         return;
                     };
+                    // A join can preserve a shared null that merging two trace
+                    // projections would delete. Observe the committed record
+                    // and verify its encoding against the reconstructed input.
+                    let joined = transform.pass_through && joined_input.is_some();
                     let lazy = trace.lazy && rows.len() > 1;
-                    let input = transform
-                        .pass_through
-                        .then(|| trace.input(&event.parents, &rows));
+                    let input = transform.pass_through.then(|| {
+                        joined_input
+                            .clone()
+                            .unwrap_or_else(|| trace.input(&event.parents, &rows))
+                    });
                     let columned = match lazy {
                         true => Store::columned(&self.store.shape(seg, own), &rows, total, |at| {
                             input.as_ref().is_some_and(|input| input.object(at))
                         }),
                         false => None,
                     };
+                    // Wrapped writes have a known output path. Keep the
+                    // path-based encoder so nested nulls remain explicit.
+                    let checked_join = joined && transform.output_path.is_none();
                     let touched = graph.template().touched(slot).is_some();
                     let keys = |facts: &Facts| -> Option<Arc<ResultKeys>> {
                         match (facts, transform.pass_through, transform.looped) {
@@ -597,6 +624,7 @@ impl<'a> Run<'_, 'a> {
                                 }
                             };
                             let observe_view = fork
+                                || joined
                                 || (transform.pass_through
                                     && columned.leaves.iter().any(Leaf::objects));
                             let values = Rc::new(if observe_view {
@@ -624,6 +652,7 @@ impl<'a> Run<'_, 'a> {
                             let encoding = match (transform.pass_through, touched, complete) {
                                 (false, _, Some(complete)) => Encoding::Results(complete),
                                 (false, _, None) => Encoding::Checked(false),
+                                (true, true, _) if checked_join => Encoding::Checked(true),
                                 (true, true, _) if observe_view => Encoding::Touched(None),
                                 (true, true, _) => Encoding::Touched(input.clone()),
                                 (true, false, _) => Encoding::Checked(true),
@@ -673,6 +702,7 @@ impl<'a> Run<'_, 'a> {
                             let encoding = match (transform.pass_through, touched, complete) {
                                 (false, _, Some(complete)) => Encoding::Results(complete),
                                 (false, _, None) => Encoding::Checked(false),
+                                (true, true, _) if checked_join => Encoding::Checked(true),
                                 (true, true, _) => Encoding::Touched(None),
                                 (true, false, _) => Encoding::Checked(true),
                             };
@@ -718,6 +748,7 @@ impl<'a> Run<'_, 'a> {
                 parents,
                 rows: rows.clone(),
                 input,
+                joined_input,
                 output: Some(output),
                 ns,
                 facts,
@@ -936,6 +967,7 @@ impl<'a> Run<'_, 'a> {
             parents: parents.iter().map(|p| p.index() as Slot).collect(),
             rows: rows.clone(),
             input: true,
+            joined_input: None,
             output: None,
             ns,
             facts: Facts::Branches(taken),

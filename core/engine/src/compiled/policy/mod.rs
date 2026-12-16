@@ -2,6 +2,7 @@ pub(crate) mod artifact;
 pub(crate) mod blocks;
 mod columnar;
 mod entity;
+mod layout;
 mod private;
 mod rooted;
 mod schedule;

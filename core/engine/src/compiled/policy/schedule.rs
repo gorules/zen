@@ -49,7 +49,7 @@ pub(crate) struct Blocks {
 
 impl Blocks {
     pub(crate) fn new(artifact: &EvalArtifact) -> Self {
-        let mut entries: Vec<(&BlockRef, &Arc<Block>)> = artifact.rule_by_ref.iter().collect();
+        let mut entries: Vec<(&BlockRef, &Arc<Block>)> = artifact.rules().collect();
         entries.sort_by(|(a, _), (b, _)| {
             (a.policy_path.as_ref(), a.block_id.as_ref())
                 .cmp(&(b.policy_path.as_ref(), b.block_id.as_ref()))

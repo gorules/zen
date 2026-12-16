@@ -409,8 +409,18 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .iter()
                 .any(|(w, readable)| match Sheet::related(key, w) {
                     None => false,
-                    Some(Ordering::Equal | Ordering::Greater) => !readable,
-                    Some(Ordering::Less) => true,
+                    // A member commit can be discarded by a null item or
+                    // a non-object parent. Only direct fields of present
+                    // items can be forwarded from the expression register.
+                    Some(Ordering::Equal) => {
+                        !readable
+                            || entity.is_some_and(|at| {
+                                self.sheet.entities[at].items.is_some()
+                                    || w.split_once('.')
+                                        .is_some_and(|(_, field)| field.contains('.'))
+                            })
+                    }
+                    Some(Ordering::Greater | Ordering::Less) => true,
                 })
         });
         let nested = item.written.iter().any(|(w, _)| {

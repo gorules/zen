@@ -3558,3 +3558,116 @@ fn mixed_trace_requests_keep_parent_and_member_positions() {
         }
     }
 }
+
+#[test]
+fn optional_members_are_isolated_across_layouts_and_trace_flags() {
+    let ws = workspace(
+        &[(
+            PATH,
+            r#"{
+            models: {cart: {detail: "detail?"}, detail: {n: "number"}},
+            blocks: [
+                {expression: "detail.twice", value: "detail.n * 2"},
+                {expression: "cart.seen", value: "cart.detail.twice ?? -1"}
+            ]
+        }"#,
+        )],
+        EngineVersion::V2,
+    );
+    let inputs = [
+        json!({"cart": {"detail": {"n": 3}}}),
+        json!({"cart": {}}),
+        json!({"cart": {"detail": null}}),
+        json!({"cart": {"detail": {"n": 8}}}),
+    ];
+    let rows: Vec<_> = (0..65)
+        .map(|i| EvaluateRequest {
+            trace: i % 3 == 0,
+            ..request(inputs[i % inputs.len()].clone().into())
+        })
+        .collect();
+    let carts: Vec<_> = inputs
+        .iter()
+        .cycle()
+        .take(rows.len())
+        .map(|row| Variable::from(row["cart"].clone()))
+        .collect();
+    let columns = Columns::new(rows.len()).column("cart", Column::new(Values::Any(&carts)));
+    let out = ws
+        .evaluate_columns_pinned(&Arc::from(PATH), &[], &columns, &options())
+        .unwrap();
+    for (i, result) in ws
+        .evaluate_batch_pinned(&rows, &options())
+        .into_iter()
+        .enumerate()
+    {
+        let expected = ws.evaluate_pinned(&rows[i], &options()).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.trace.is_some(), rows[i].trace);
+        assert_eq!(result.output, expected.output, "batch row {i}");
+        assert!(out.errors[i].is_none(), "column row {i}");
+        assert_eq!(out.row(i), expected.output, "column row {i}");
+        assert_eq!(
+            expected.output.to_value()["cart"]["seen"],
+            [6, -1, -1, 16][i % 4]
+        );
+    }
+}
+
+#[test]
+fn unrelated_policies_cannot_change_member_planning() {
+    let ws = workspace(
+        &[
+            (
+                PATH,
+                r#"{
+            models: {cart: {lines: "line[]"}, line: {n: "number"}},
+            blocks: [
+                {expression: "line.twice", value: "line.n * 2"},
+                {expression: "cart.total", value: "sum(map(cart.lines, #.twice))"}
+            ]
+        }"#,
+            ),
+            (
+                "other",
+                r#"{
+            models: {cart: {lines: "line[]"}, line: {n: "number"}},
+            blocks: [{expression: "cart.lines.other", value: "1"}]
+        }"#,
+            ),
+        ],
+        EngineVersion::V2,
+    );
+    let req = request(json!({"cart": {"lines": [{"n": 3}, {"n": 4}]}}).into());
+    let result = ws.evaluate_pinned(&req, &options()).unwrap();
+    assert_eq!(result.output.to_value()["cart"]["total"], 14);
+}
+
+#[test]
+fn null_member_parents_prevent_forwarding_uncommitted_match_results() {
+    let ws = workspace(
+        &[(
+            PATH,
+            r#"{
+        models: {cart: {lines: "line[]"}, line: {n: "number"}},
+        blocks: [
+            {match: "line.meta.label", arms: [["line.n > 1", "'big'"], ["", "'small'"]]},
+            {expression: "line.seen", value: "line.meta.label ?? 'unset'"}
+        ]
+    }"#,
+        )],
+        EngineVersion::V2,
+    );
+    let input = json!({"cart": {"lines": [{"n": 2, "meta": null}]}});
+    for trace in [true, false] {
+        let req = EvaluateRequest {
+            trace,
+            ..request(input.clone().into())
+        };
+        let result = ws.evaluate_pinned(&req, &options()).unwrap();
+        assert_eq!(
+            result.output.to_value()["cart"]["lines"][0]["seen"],
+            "unset"
+        );
+    }
+}

@@ -226,6 +226,14 @@ impl InputSchema {
                 .any(|property| matches!(property.kind, PropertyTypeIr::Date))
     }
 
+    pub(crate) fn date_property(&self, path: &str) -> bool {
+        self.has_dates()
+            && matches!(
+                self.dates_at(path),
+                Some(DatesAt::Property(property, _)) if matches!(property.kind, PropertyTypeIr::Date)
+            )
+    }
+
     pub(crate) fn dates_at(&self, path: &str) -> Option<DatesAt> {
         self.dates_along(path.split('.'))
     }

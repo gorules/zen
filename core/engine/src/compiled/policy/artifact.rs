@@ -660,27 +660,12 @@ impl Artifact {
                 return self.shredded(plan, requests, inputs, &shelved, context, start, validated);
             }
         }
-        let missing = || Err(EvaluationError::PolicyNotFound(first.policy_path.clone()));
-        let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
-            (0..requests.len()).map(|_| None).collect();
-        let objects: Vec<usize> = (0..requests.len())
-            .filter(|&row| matches!(requests[row].input, Variable::Object(_) | Variable::Null))
-            .collect();
-        if objects.len() < requests.len() {
-            let picked: Vec<EvaluateRequest> =
-                objects.iter().map(|&row| requests[row].clone()).collect();
-            let rows = context.rows(&objects);
-            let evaluated: Vec<Evaluated> = self.columned(plan, &picked, &rows, extras);
-            Self::placed(&mut results, &objects, evaluated);
-            return results
-                .into_iter()
-                .enumerate()
-                .map(|(row, result)| {
-                    result.unwrap_or_else(|| match objects.contains(&row) {
-                        true => missing(),
-                        false => Err(EvaluationError::InputValidationFailed {
-                            errors: self.input_schema.validate(&requests[row].input),
-                        }),
+        if !matches!(first.input, Variable::Object(_) | Variable::Null) {
+            return requests
+                .iter()
+                .map(|req| {
+                    Err(EvaluationError::InputValidationFailed {
+                        errors: self.input_schema.validate(&req.input),
                     })
                 })
                 .collect();
@@ -697,16 +682,6 @@ impl Artifact {
         match input {
             Variable::Null => Variable::empty_object(),
             input => input.clone(),
-        }
-    }
-
-    fn placed(
-        results: &mut [Option<Result<EvaluationResult, EvaluationError>>],
-        rows: &[usize],
-        evaluated: Vec<Evaluated>,
-    ) {
-        for (&row, result) in rows.iter().zip(evaluated) {
-            results[row] = Some(result);
         }
     }
 
@@ -828,12 +803,18 @@ impl Artifact {
             }
         }
         for (goals, members) in groups {
-            let batch: Vec<EvaluateRequest> =
-                members.iter().map(|&i| requests[i].clone()).collect();
-            let evaluated: Vec<Evaluated> =
-                self.columned(&self.plan(goals), &batch, &context.rows(&members), false);
-            for (index, result) in members.into_iter().zip(evaluated) {
-                results[index] = Some(result);
+            let plan = self.plan(goals);
+            let groups = super::layout::groups(members.iter().map(|&row| &requests[row].input));
+            for mut positions in groups {
+                for row in &mut positions {
+                    *row = members[*row];
+                }
+                let batch: Vec<_> = positions.iter().map(|&i| requests[i].clone()).collect();
+                let evaluated: Vec<Evaluated> =
+                    self.columned(&plan, &batch, &context.rows(&positions), false);
+                for (index, result) in positions.into_iter().zip(evaluated) {
+                    results[index] = Some(result);
+                }
             }
         }
         results.into_iter().flatten().collect()
@@ -1145,10 +1126,18 @@ impl Artifact {
 }
 
 impl Artifact {
+    // The rule index belongs to the entire workspace. Analysis must be
+    // limited to the entry policy and its transitive imports.
+    pub(super) fn rules(&self) -> impl Iterator<Item = (&BlockRef, &Arc<Block>)> {
+        self.rule_by_ref
+            .iter()
+            .filter(|(key, _)| self.members.contains(&key.policy_path))
+    }
+
     fn privacy(&self) -> &Privacy {
         self.privacy.get_or_init(|| {
             let mut root = Written::default();
-            for rule in self.rule_by_ref.values() {
+            for (_, rule) in self.rules() {
                 let paths = rule.write_paths();
                 let Some((_, source, owner)) = self.iteration(rule) else {
                     paths.iter().for_each(|path| root.parents(path));

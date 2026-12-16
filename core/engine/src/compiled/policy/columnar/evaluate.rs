@@ -41,6 +41,11 @@ impl PolicyPlan {
         self.safe(artifact)
             .iter()
             .filter_map(|(name, path, owner)| {
+                // A conflicting imported model may declare the same path as a
+                // scalar date. Follow the schema used for input validation.
+                if artifact.input_schema.date_property(path) {
+                    return None;
+                }
                 let (name, path, owner) = (name.clone(), path.clone(), owner.clone());
                 let listed = sheet
                     .entries
@@ -87,7 +92,7 @@ impl PolicyPlan {
             .collect()
     }
 
-    fn absent(&self, sheet: &Sheet) -> Vec<Arc<str>> {
+    fn absent(&self, artifact: &EvalArtifact, sheet: &Sheet) -> Vec<Arc<str>> {
         let missing = |path: &str| {
             !sheet
                 .entries
@@ -117,7 +122,9 @@ impl PolicyPlan {
         };
         let mut absent: Vec<Arc<str>> = Vec::new();
         for (_, path, _) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
-            if !absent.contains(path) && missing(path) {
+            if !absent.contains(path)
+                && (missing(path) || artifact.input_schema.date_property(path))
+            {
                 absent.push(path.clone());
             }
         }
@@ -270,6 +277,9 @@ impl PolicyPlan {
         context: &EvaluationContext,
         traced: bool,
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
+        if columns.rows != 0 && super::super::layout::irregular(columns) {
+            return self.evaluate_layouts(artifact, policy_path, goals, columns, context, traced);
+        }
         let uniform = |_| traced;
         let tracing = traced.then_some(Tracing {
             extras: false,
@@ -288,6 +298,74 @@ impl PolicyPlan {
         );
         output.errors.resize_with(output.rows, || None);
         (output, rendered.traces.into_vec())
+    }
+
+    fn evaluate_layouts<'a>(
+        &self,
+        artifact: &EvalArtifact,
+        policy_path: &Arc<str>,
+        goals: &[Arc<str>],
+        columns: &Columns,
+        context: &EvaluationContext,
+        traced: bool,
+    ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
+        use crate::compiled::shred::Shredder;
+        let rows = columns.rows;
+        let inputs: Vec<_> = (0..rows).map(|row| columns.row(row)).collect();
+        let groups = super::super::layout::groups(inputs.iter());
+        let mut values = vec![Variable::Null; rows];
+        let mut errors = vec![None; rows];
+        let mut traces: Vec<_> = (0..if traced { rows } else { 0 }).map(|_| None).collect();
+        let mut paths = Paths::default();
+        for members in groups {
+            let picked: Vec<_> = members.iter().map(|&row| inputs[row].clone()).collect();
+            let shelved = match picked.as_slice() {
+                [only] => Shredder::row(only),
+                _ => Shredder::layered(&picked),
+            };
+            let uniform = |_| true;
+            let group_columns = shelved.columns();
+            let (mut out, rendered) = self.evaluate_shredded(
+                artifact,
+                policy_path,
+                goals,
+                &group_columns,
+                Some(&picked),
+                Some(&shelved),
+                &context.rows(&members),
+                false,
+                traced.then_some(Tracing {
+                    extras: false,
+                    traced: &uniform,
+                }),
+            );
+            paths.laned += out.paths.laned;
+            paths.hosted += out.paths.hosted;
+            let mut rendered = rendered.traces.into_iter();
+            for (at, row) in members.into_iter().enumerate() {
+                errors[row] = out.errors.get_mut(at).and_then(Option::take);
+                if errors[row].is_none() {
+                    values[row] = out.row(at);
+                }
+                if traced {
+                    traces[row] = rendered.next().flatten();
+                }
+            }
+        }
+        let mut shredder = Shredder::new(rows);
+        for (row, value) in values.iter().enumerate() {
+            shredder.kept(value, 0, row);
+        }
+        (
+            ColumnarOutput {
+                rows,
+                columns: shredder.exact(),
+                errors,
+                paths,
+                traces: None,
+            },
+            traces,
+        )
     }
 
     pub(crate) fn evaluate_shredded<'a>(
@@ -363,7 +441,7 @@ impl PolicyPlan {
             self.unentitied(artifact, &sheet);
             self.refusals();
         }
-        let absent = self.absent(&sheet);
+        let absent = self.absent(artifact, &sheet);
         sheet.dates(&artifact.input_schema, context.timezone());
         let mut dated: Option<Vec<bool>> = None;
         let sure = match PolicyPlan::unhydrated(artifact) {

@@ -312,7 +312,7 @@ impl Caches {
                 }
             };
 
-            for import_path in &doc.imports {
+            for import_path in crate::policy::ir::Policy::import_paths(&doc) {
                 if !enqueued.insert(import_path.clone()) {
                     continue;
                 }
@@ -320,7 +320,7 @@ impl Caches {
                     .load(import_path.as_ref())
                     .await
                     .map_err(Box::<EvaluationError>::from)?;
-                queue.push_back((import_path.clone(), next));
+                queue.push_back((import_path, next));
             }
 
             documents.push((path, doc));

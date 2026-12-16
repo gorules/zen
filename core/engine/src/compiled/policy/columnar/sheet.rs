@@ -516,8 +516,18 @@ impl<'a> Sheet<'a> {
 
     pub(super) fn single(&mut self, link: &Link, name: &str, leaf: &Leaf<'a>) {
         let picked = leaf.pick(&link.picks);
+        // A computed null is a committed field. Value validity alone
+        // would remove it from references to the pool.
+        let source = link.pool.and_then(|at| {
+            let entity = &self.entities[at];
+            entity.field(name).map(|field| (entity, field))
+        });
         let present = Bits::of(self.rows, |row| {
-            Bits::get(&link.found, row) && picked.valid_at(row)
+            Bits::get(&link.found, row)
+                && match source {
+                    Some((entity, field)) => entity.holds(field, link.picks[row]),
+                    None => picked.valid_at(row),
+                }
         });
         let path = Arc::from([&*link.path, ".", name].concat());
         self.linked(path, picked, present);

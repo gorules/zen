@@ -1,3 +1,4 @@
+use super::access::Access;
 use super::{Pass, Sheet};
 use crate::compiled::census::Census;
 use crate::compiled::core::special::Shared;
@@ -8,10 +9,9 @@ use crate::compiled::policy::{Native, PolicyPlan};
 use crate::policy::blocks::{AssertionIr, BlockKind};
 use std::cmp::Ordering;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use zen_expression::lane::{LaneProgram, Term};
-use zen_types::path::DotPath;
 
 type Lanes = Shared<Vec<usize>, Option<Arc<Fused>>>;
 
@@ -19,13 +19,8 @@ type Lanes = Shared<Vec<usize>, Option<Arc<Fused>>>;
 pub(crate) struct Fusions {
     // Member fusion has additional sibling-read restrictions.
     groups: [Lanes; 2],
-    effects: RwLock<ahash::HashMap<usize, Option<Arc<Effects>>>>,
+    access: OnceLock<Box<[OnceLock<Option<Access>>]>>,
     units: OnceLock<Box<[[OnceLock<Result<Unit, &'static str>>; 2]]>>,
-}
-
-pub(crate) struct Effects {
-    reads: Vec<Arc<str>>,
-    writes: Vec<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +67,9 @@ impl Unit {
             let p = program.program();
             !p.needs_scope()
         });
+        if !programs.iter().all(|p| p.program().stable()) {
+            return Err("observable draw");
+        }
         if !plain {
             return Err("program needs row scope");
         }
@@ -99,121 +97,17 @@ impl Fusions {
             .map_err(|why| *why)
     }
 
-    fn effects(&self, plan: &PolicyPlan, block: usize) -> Option<Arc<Effects>> {
-        if let Some(found) = self
-            .effects
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(&block).cloned())
-        {
-            return found;
-        }
-        let built = Effects::of(plan, block).map(Arc::new);
-        if let Ok(mut cache) = self.effects.write() {
-            cache.insert(block, built.clone());
-        }
-        built
+    fn access(&self, plan: &PolicyPlan, block: usize) -> Option<&Access> {
+        self.access
+            .get_or_init(|| plan.blocks.rules.iter().map(|_| OnceLock::new()).collect())[block]
+            .get_or_init(|| Access::of(plan, block))
+            .as_ref()
     }
 
     fn get(&self, plan: &PolicyPlan, blocks: &[usize], member: bool) -> Option<Arc<Fused>> {
         self.groups[usize::from(member)].get_or_build(blocks, || {
             Fused::compile(plan, blocks, member).map(Arc::new)
         })
-    }
-}
-
-impl Effects {
-    // Member paths live under the collection. An owner link leaves that
-    // collection and points at its parent. Unknown bindings block reordering.
-    fn resolve(key: &str, iteration: Option<&super::super::Iteration>) -> Option<Arc<str>> {
-        let Some((name, path, owner)) = iteration else {
-            return Some(Arc::from(key));
-        };
-        if key == name.as_ref() {
-            return owner.is_none().then(|| path.clone());
-        }
-        let Some(relative) = DotPath::tail(key, name) else {
-            return Some(Arc::from(key));
-        };
-        if let Some(owner) = owner {
-            let (parent, _) = path.rsplit_once('.')?;
-            if parent != owner.as_ref() {
-                return None;
-            }
-            if relative == owner.as_ref() {
-                return Some(Arc::from(parent));
-            }
-            if let Some(rest) = DotPath::tail(relative, owner) {
-                return Some(Arc::from(format!("{parent}.{rest}")));
-            }
-        }
-        Some(Arc::from(format!("{path}.{relative}")))
-    }
-
-    fn of(plan: &PolicyPlan, block: usize) -> Option<Self> {
-        let (programs, _) = Pass::block(plan, block)?;
-        let rule = &plan.rule(block);
-        let iteration = plan.flat(block).iteration.as_ref();
-        let map = |key: &str| Self::resolve(key, iteration);
-        let mut reads: Vec<Arc<str>> = Vec::new();
-        for program in programs.list() {
-            let p = program.program();
-            if p.needs_scope() || !p.stable() {
-                return None;
-            }
-            let mut keys: Vec<&str> = p.reads().collect();
-            keys.sort_unstable();
-            keys.dedup();
-            for key in keys {
-                if key.starts_with('$') || key.contains('[') {
-                    return None;
-                }
-                match iteration
-                    .is_none()
-                    .then(|| p.source_items(key))
-                    .flatten()
-                    .filter(|items| !items.fields.is_empty())
-                {
-                    Some(items) => reads.extend(
-                        items
-                            .fields
-                            .iter()
-                            .map(|field| Arc::from(format!("{key}.{field}"))),
-                    ),
-                    None => reads.push(map(key)?),
-                }
-            }
-        }
-        let mut writes: Vec<Arc<str>> = rule
-            .kind
-            .write_sites()
-            .into_iter()
-            .map(|site| map(&site.path))
-            .collect::<Option<_>>()?;
-        let linked: Vec<Arc<str>> = writes
-            .iter()
-            .flat_map(|write| {
-                plan.links.iter().filter_map(move |(target, path)| {
-                    match write.as_ref() == target.as_ref() {
-                        true => Some(path.clone()),
-                        false => DotPath::tail(write, target)
-                            .map(|rest| Arc::from(format!("{path}.{rest}"))),
-                    }
-                })
-            })
-            .collect();
-        writes.extend(linked);
-        Some(Self { reads, writes })
-    }
-
-    fn commute(&self, other: &Effects) -> bool {
-        let clash = |xs: &[Arc<str>], ys: &[Arc<str>]| {
-            xs.iter()
-                .any(|x| ys.iter().any(|y| Sheet::related(x, y).is_some()))
-        };
-        !clash(&self.writes, &other.reads)
-            && !clash(&self.writes, &other.writes)
-            && !clash(&other.writes, &self.reads)
     }
 }
 
@@ -492,7 +386,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         }) else {
             return false;
         };
-        let effects = |block: usize| self.plan.fusions.effects(self.plan, block);
+        let effects = |block: usize| self.plan.fusions.access(self.plan, block);
         if target + 1 < items.len() {
             #[cfg(test)]
             if crate::compiled::controls::Controls::get().adjacent_only {
@@ -504,7 +398,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             let free = items[target + 1..]
                 .iter()
                 .flat_map(|item| item.units.iter())
-                .all(|other| effects(other.block).is_some_and(|theirs| own.commute(&theirs)));
+                .all(|other| effects(other.block).is_some_and(|theirs| own.commute(theirs)));
             if !free {
                 return false;
             }

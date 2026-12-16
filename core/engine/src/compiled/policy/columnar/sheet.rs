@@ -678,6 +678,63 @@ impl<'a> Sheet<'a> {
         object
     }
 
+    // Merge two selections directly in their compact buffers. Keep the
+    // selection lazy for the next consumer. A present null replaces an old
+    // value, while a missing row preserves it. The second write wins ties.
+    fn sparse_union(
+        &self,
+        old: &Entry<'a>,
+        fresh: &Leaf<'a>,
+    ) -> Option<(Leaf<'a>, Option<Rc<[u64]>>)> {
+        #[cfg(test)]
+        if crate::compiled::controls::Controls::get().dense_writes {
+            return None;
+        }
+        let (left, a) = old.leaf.scatter_parts()?;
+        let (right, b) = fresh.scatter_parts()?;
+        if a.len() + b.len() > self.rows / 2
+            || ![a, b]
+                .iter()
+                .all(|rows| rows.windows(2).all(|p| p[0] < p[1]))
+        {
+            return None;
+        }
+        let capacity = a.len() + b.len();
+        let mut positions = Vec::with_capacity(capacity);
+        let mut builder = ColumnBuilder::with_capacity(capacity);
+        let (left, right) = (left.column(), right.column());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            let row = a
+                .get(i)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .min(b.get(j).copied().unwrap_or(usize::MAX));
+            if b.get(j) == Some(&row) {
+                builder.push_cell(&right, j);
+                j += 1;
+            } else {
+                builder.push_cell(&left, i);
+            }
+            i += usize::from(a.get(i) == Some(&row));
+            positions.push(row);
+        }
+        crate::compiled::census::Census::movement(
+            "sparse write union",
+            positions.len(),
+            std::mem::size_of_val(positions.as_slice()),
+        );
+        let mut mask = vec![0; self.rows.div_ceil(64)];
+        for &row in &positions {
+            Bits::set(&mut mask, row, true);
+        }
+        let values = Leaf::typed(builder.finish());
+        Some((
+            Leaf::scattered(values, positions.into(), self.rows),
+            Some(mask.into()),
+        ))
+    }
+
     pub(super) fn write(&mut self, path: Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
         let present: Option<Rc<[u64]>> = match positions.len() == self.rows {
             true => None,
@@ -706,26 +763,29 @@ impl<'a> Sheet<'a> {
             (Some(at), Some(bits)) => {
                 self.entries[at].dead = true;
                 let old = &self.entries[at];
-                let (fresh, stale) = (leaf.column(), old.leaf.column());
-                let mut builder = ColumnBuilder::with_capacity(self.rows);
-                let mut union = vec![0u64; self.rows.div_ceil(64)];
-                for row in 0..self.rows {
-                    match (Bits::get(bits, row), Self::present(old, row)) {
-                        (true, _) => {
-                            builder.push_cell(&fresh, row);
-                            Bits::set(&mut union, row, true);
+                self.sparse_union(old, &leaf).unwrap_or_else(|| {
+                    crate::compiled::census::Census::movement("dense write union", self.rows, 0);
+                    let (fresh, stale) = (leaf.column(), old.leaf.column());
+                    let mut builder = ColumnBuilder::with_capacity(self.rows);
+                    let mut union = vec![0u64; self.rows.div_ceil(64)];
+                    for row in 0..self.rows {
+                        match (Bits::get(bits, row), Self::present(old, row)) {
+                            (true, _) => {
+                                builder.push_cell(&fresh, row);
+                                Bits::set(&mut union, row, true);
+                            }
+                            (false, true) => {
+                                builder.push_cell(&stale, row);
+                                Bits::set(&mut union, row, true);
+                            }
+                            (false, false) => builder.push_null(),
                         }
-                        (false, true) => {
-                            builder.push_cell(&stale, row);
-                            Bits::set(&mut union, row, true);
-                        }
-                        (false, false) => builder.push_null(),
                     }
-                }
-                let full =
-                    union.iter().map(|w| w.count_ones() as usize).sum::<usize>() == self.rows;
-                let union: Rc<[u64]> = union.into();
-                (Leaf::typed(builder.finish()), (!full).then_some(union))
+                    let full =
+                        union.iter().map(|w| w.count_ones() as usize).sum::<usize>() == self.rows;
+                    let union: Rc<[u64]> = union.into();
+                    (Leaf::typed(builder.finish()), (!full).then_some(union))
+                })
             }
             _ => (leaf, present),
         };
@@ -848,6 +908,57 @@ impl<'a> Sheet<'a> {
                     shredder.kept(&self.object(row), 0, row);
                 }
                 shredder.exact()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiled::controls::Controls;
+
+    #[test]
+    fn sparse_repeated_writes_follow_a_row_model() {
+        for rows in [63, 64, 65, 1024] {
+            for dense_writes in [false, true] {
+                Controls {
+                    dense_writes,
+                    ..Controls::default()
+                }
+                .run(|| {
+                    let inputs = Columns::with_capacity(rows, 0);
+                    let mut sheet = Sheet::new(&inputs, 4, None).unwrap();
+                    let mut expected = vec![None; rows];
+                    for (positions, values) in [
+                        (vec![0, 4, rows - 1], vec![1, 2, 3]),
+                        (vec![4, 7], vec![0, 5]),
+                        (vec![7, rows - 1], vec![6, 0]),
+                    ] {
+                        let cells: Rc<[Variable]> = values
+                            .into_iter()
+                            .map(|v| {
+                                if v == 0 {
+                                    Variable::Null
+                                } else {
+                                    Variable::from(serde_json::json!(v))
+                                }
+                            })
+                            .collect();
+                        for (&i, v) in positions.iter().zip(cells.iter()) {
+                            expected[i] = Some(v.clone());
+                        }
+                        sheet.write(Arc::from("score"), Leaf::Any(cells), &positions);
+                    }
+                    let last = sheet.entries.last().unwrap();
+                    assert_eq!(last.leaf.scatter_parts().is_some(), !dense_writes);
+                    for (i, want) in expected.iter().enumerate() {
+                        assert_eq!(last.holds(i), want.is_some());
+                        if let Some(value) = want {
+                            assert_eq!(&last.leaf.get(i), value);
+                        }
+                    }
+                });
             }
         }
     }

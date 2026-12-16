@@ -9,6 +9,13 @@ use zen_expression::lane::{Column, Columns, LaneProgram, LaneRunner, Output, Ter
 use zen_expression::variable::VariableType;
 use zen_expression::{ExpressionKind, Isolate, Scope, Variable};
 
+#[test]
+fn object_fields_keep_assignments_and_their_reads_together() {
+    assert!(LaneProgram::object_fields("{a: 1, b: 2}").is_some());
+    assert!(LaneProgram::object_fields("{a: (t = 1; t), b: t}").is_none());
+    assert!(LaneProgram::object_fields("{a: (o.k = 2; o.k), b: o.k}").is_none());
+}
+
 struct Case {
     expression: String,
     input: Value,
@@ -4286,6 +4293,59 @@ fn lane_switches_over_coded_and_plain_strings() {
 }
 
 #[test]
+fn column_clock_reads_once_per_evaluation_and_respects_pinned_time() {
+    use zen_expression::context::{clock_reads, EvaluationContext, Pinned};
+
+    let columns = Columns::new(1000);
+    let entries = [
+        ("instant", "d().timestamp()"),
+        ("zoned", "d('Europe/Berlin').timestamp()"),
+        ("legacy", "date('now')"),
+    ];
+    let program = LaneProgram::compile_many(&entries, false)
+        .unwrap()
+        .specialize_columns(&columns)
+        .unwrap();
+    assert!(program.program().stable());
+    assert!(!program.program().timeless());
+
+    let mut runner = LaneRunner::new();
+    let mut outputs = Vec::new();
+    for now in [
+        None,
+        Some("2001-02-03T04:05:06.789Z".parse().unwrap()),
+        Some("2025-07-03T23:59:59Z".parse().unwrap()),
+    ] {
+        let before = clock_reads();
+        let context = EvaluationContext::batch(Pinned {
+            now,
+            ..Pinned::default()
+        });
+        runner.evaluate_columns_many(&program, &context, &columns, &mut outputs, |_, _, fault| {
+            panic!("{fault:?}")
+        });
+        assert_eq!(clock_reads() - before, u64::from(now.is_none()));
+
+        let time = context.now();
+        let expected = [
+            time.timestamp_millis(),
+            time.timestamp_millis(),
+            time.timestamp(),
+        ];
+        assert_eq!(outputs.len(), entries.len());
+        for (output, value) in outputs.iter().zip(expected) {
+            assert_eq!(output.len(), columns.rows);
+            for row in 0..columns.rows {
+                assert_eq!(
+                    output.variable(row).unwrap().unwrap(),
+                    Variable::Number(value.into())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn lane_clock_reads_are_not_timeless() {
     let timeless = |source: &str| {
         LaneProgram::compile(source, ExpressionKind::Standard)
@@ -4433,4 +4493,719 @@ fn deep_and_wide_on_this_thread() {
     }
     d.assert();
     conformance::Spec::no_fallbacks();
+}
+
+#[test]
+fn lane_switch_includes_the_default_after_255_cases() {
+    let context = conformance::Spec::context();
+    let mut runner = LaneRunner::new();
+    for width in [255, 256, 257] {
+        let mut source = String::new();
+        for i in 0..width {
+            source.push_str(&format!("tier == 'c{i}' ? {i} : "));
+        }
+        source.push_str("999");
+        let program = LaneProgram::standard(&source).unwrap();
+        let last = format!("c{}", width - 1);
+        let values = ["c0", last.as_str(), "other"];
+        let data = values.concat();
+        let offsets = [0, 2, 2 + last.len() as i32, data.len() as i32];
+        let plain = Column::new(Values::Text {
+            offsets: &offsets,
+            data: &data,
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[0, 1, 2],
+            values: (&plain).into(),
+        });
+        let expected = [json!(0), json!(width - 1), json!(999)];
+        for column in [plain, coded] {
+            let columns = Columns::new(3).column("tier", column);
+            let mut got = Vec::new();
+            runner.evaluate_columns(&program, &context, &columns, |_, result| {
+                got.push(result.unwrap().to_value())
+            });
+            assert_eq!(got, expected);
+        }
+        let scopes = values.map(|tier| Scope::new(json!({"tier": tier}).into()));
+        let got: Vec<_> = runner
+            .evaluate(&program, &context, &scopes)
+            .into_iter()
+            .map(|r| r.unwrap().to_value())
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn lane_bad_format_faults_only_the_selected_row() {
+    let context = conformance::Spec::context();
+    let mut runner = LaneRunner::new();
+    let scopes =
+        ["%Y", "%#", "%m"].map(|fmt| Scope::new(json!({"fmt": fmt, "stamp": "2025-06-20"}).into()));
+    for source in [
+        "d(stamp).format(fmt)",
+        "fmt == '%#' ? d(stamp).format('%#') : d(stamp).format(fmt)",
+    ] {
+        let program = LaneProgram::standard(source).unwrap();
+        let got = runner.evaluate(&program, &context, &scopes);
+        assert_eq!(got[0].as_ref().unwrap().to_value(), json!("2025"));
+        assert!(got[1].is_err());
+        assert_eq!(got[2].as_ref().unwrap().to_value(), json!("06"));
+    }
+}
+
+#[test]
+fn fused_terms_preserve_lazy_arms_and_named_reads_after_specialization() {
+    let entries = [
+        ("score".to_owned(), Term::text("x + 1")),
+        (
+            "value".to_owned(),
+            Term::choose(
+                Term::truth(Term::text("score == 0")),
+                Term::text("7"),
+                Term::text("12 / score"),
+            ),
+        ),
+        ("copy".to_owned(), Term::text("value")),
+    ];
+    let generic = LaneProgram::compile_fused_terms(Arc::from(entries)).unwrap();
+    let xs: Vec<_> = [-1_i64, 1, 2].into_iter().cycle().take(65).collect();
+    let columns = Columns::new(xs.len()).column("x", Column::new(Values::I64(&xs)));
+    let mut runner = LaneRunner::new();
+    for program in [&generic, &generic.specialize_columns(&columns).unwrap()] {
+        let mut outs = Vec::new();
+        runner.evaluate_columns_many(
+            program,
+            &conformance::Spec::context(),
+            &columns,
+            &mut outs,
+            |row, _, error| panic!("row {row} failed with {error:?}"),
+        );
+        for row in 0..xs.len() {
+            let expected = Value::from([7, 6, 4][row % 3]);
+            for output in &outs[1..] {
+                assert_eq!(output.variable(row).unwrap().unwrap().to_value(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn assigning_a_local_keeps_internal_fields_bound_to_columns() {
+    let program = LaneProgram::compile_terms(
+        Arc::from([
+            ("local".to_owned(), Term::text("price = 42; price")),
+            ("field".to_owned(), Term::field(0)),
+            ("input".to_owned(), Term::text("price")),
+        ]),
+        &[],
+    )
+    .unwrap();
+    let prices = [3, 4];
+    let values = [10, 20];
+    let columns = Columns::new(2)
+        .column("price", Column::new(Values::I64(&prices)))
+        .column("#0", Column::new(Values::I64(&values)));
+    let scopes = prices.map(|price| Scope::new(Variable::from(json!({"price": price}))));
+    let mut runner = LaneRunner::new();
+    let mut results = Vec::new();
+    runner.evaluate_bound(
+        &program,
+        &conformance::Spec::context(),
+        &scopes,
+        &columns,
+        &|key| columns.bind(key),
+        None,
+        |_, result| {
+            results.push(
+                result
+                    .unwrap()
+                    .iter()
+                    .map(Variable::to_value)
+                    .collect::<Vec<_>>(),
+            )
+        },
+    );
+    assert_eq!(json!(results), json!([[42, 10, 3], [42, 20, 4]]));
+}
+
+#[test]
+fn projected_outputs_keep_source_labels_and_independent_reads() {
+    let entries = [
+        ("alias", "customer . price"),
+        ("fee", "tax ?? 2"),
+        ("net", "price + 3"),
+    ];
+    let program = LaneProgram::compile_many_located(&entries, true, &[21, 42, 63]).unwrap();
+    assert_eq!(program.output_read(0).unwrap().0, "customer.price");
+    assert_eq!(program.output_read(1).unwrap().0, "tax");
+    assert!(program.output_read(2).is_none());
+    let reduced = program.project_outputs(&[1, 2]).unwrap();
+    assert_eq!(reduced.labels(), &[42, 63]);
+    assert!(program.project_outputs(&[2, 1]).is_none());
+    assert!(program.project_outputs(&[3]).is_none());
+    let scopes = [Scope::new(Variable::from(json!({"price": 7})))];
+    let mut runner = LaneRunner::new();
+    for program in [&reduced, &reduced.specialize(&scopes).unwrap()] {
+        let mut out = Vec::new();
+        runner.evaluate_many(
+            program,
+            &conformance::Spec::context(),
+            &scopes,
+            None,
+            |_, result| {
+                out = result.unwrap().unwrap();
+            },
+        );
+        assert_eq!(
+            out.iter().map(Variable::to_value).collect::<Vec<_>>(),
+            [json!(2), json!(10)]
+        );
+    }
+    let dependent = LaneProgram::compile_many(&[("a", "x"), ("b", "$.a + 1")], true).unwrap();
+    assert!(dependent.project_outputs(&[1]).is_none());
+    let named =
+        LaneProgram::compile_fused(&[("a".into(), "x".into()), ("b".into(), "a + 1".into())])
+            .unwrap();
+    assert!(named.project_outputs(&[1]).is_none());
+}
+
+#[test]
+fn specializing_the_same_program_keeps_nested_expression_semantics() {
+    let mut runner = LaneRunner::new();
+    let context = conformance::Spec::context();
+    let row = Scope::new(Variable::from(json!({"n": 4, "items":[1, 3, 5]})));
+    for source in [
+        "map(items, # + n)",
+        "n in [1..5] ? items[0:2] : []",
+        "tmp = n + 1; {copy: tmp, nested: [n, null, true]}",
+        "{total: sum(items), label: `n=${n}`, source: $root.n}",
+    ] {
+        let program = LaneProgram::standard(source).unwrap();
+        let want = runner
+            .evaluate_one(&program, &context, &row)
+            .unwrap()
+            .to_value();
+        let specialized = program.specialize(std::slice::from_ref(&row)).unwrap();
+        let again = specialized.specialize(std::slice::from_ref(&row)).unwrap();
+        assert_eq!(
+            runner
+                .evaluate_one(&again, &context, &row)
+                .unwrap()
+                .to_value(),
+            want,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn lane_regression_ordered_object_enumeration() {
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let input = json!({"x": 1});
+    // Shaped objects keep their usual stack construction order.
+    let small = "keys({a: x, b: 2})";
+    assert_eq!(diff.stack(small, &input).unwrap(), json!(["b", "a"]));
+    diff.check(small, std::slice::from_ref(&input));
+
+    let fields = (0..40)
+        .map(|i| format!("k{i}: x + {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The stack VM inserts literals in reverse, even after the dictionary transition.
+    let keys: Vec<_> = (0..40).rev().map(|i| format!("k{i}")).collect();
+    let values: Vec<_> = (1..=40).rev().collect();
+    let inputs = [input, json!({"x": 3})];
+    for (op, expected) in [("keys", json!(keys)), ("values", json!(values))] {
+        let expr = format!("{op}({{{fields}}})");
+        assert_eq!(diff.stack(&expr, &inputs[0]).unwrap(), expected);
+        diff.check(&expr, &inputs);
+        diff.columns(&expr, &inputs);
+    }
+    diff.assert();
+}
+
+#[test]
+fn lane_regression_calendar_limits() {
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let inputs = [
+        json!({"a":"2024-01-15T00:00:00Z", "b":"2024-12-15T12:00:00Z", "n":260118}),
+        json!({"a":"2024-01-15T12:00:00Z", "b":"2024-01-15T00:00:00Z", "n":-264167}),
+    ];
+    for unit in ["month", "quarter", "year"] {
+        let expr = format!("d(a).diff(d(b).add(n, 'year'), '{unit}')");
+        diff.check(&expr, &inputs);
+        diff.columns(&expr, &inputs);
+    }
+    diff.assert();
+}
+
+#[test]
+fn lane_regression_invalid_format_and_excess_precision() {
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let fmt = "d(s).format(f)";
+    let inputs = [
+        json!({"s":"2024-01-01", "f":"%Q%"}),
+        json!({"s":"2024-02-01", "f":"%Y"}),
+    ];
+    assert!(diff.stack(fmt, &inputs[0]).is_err());
+    diff.check(fmt, &inputs);
+    diff.columns(fmt, &inputs);
+
+    let trunc = "string(trunc(number(s), p))";
+    let tiny = "0.0000000000000000000000000001";
+    let inputs = [json!({"s": tiny, "p":29}), json!({"s":"1.5", "p":100})];
+    assert_eq!(diff.stack(trunc, &inputs[0]).unwrap(), json!(tiny));
+    diff.check(trunc, &inputs);
+    diff.columns(trunc, &inputs);
+    diff.assert();
+}
+
+#[test]
+fn constant_columns_reuse_buffers_across_block_boundaries() {
+    let mut runner = LaneRunner::new();
+    let mut out = Output::new();
+    out.prefer_codes();
+    let mut many = vec![Output::new()];
+    let context = conformance::Spec::context();
+    for rows in [0, 1, 64, 65, 1025, 7] {
+        let columns = Columns::new(rows);
+        for source in [
+            "true",
+            "false",
+            "5.50",
+            "-0.5",
+            "79228162514264337593543950335",
+            "'é'",
+            "''",
+            "null",
+            "[1, 2]",
+        ] {
+            let program = LaneProgram::standard(source)
+                .unwrap()
+                .specialize_columns(&columns)
+                .unwrap();
+            let expected = Isolate::new().run_standard(source).unwrap();
+            runner.evaluate_columns_into(&program, &context, &columns, &mut out);
+            runner.evaluate_columns_many(&program, &context, &columns, &mut many, |_, _, _| {
+                panic!("unexpected failure for {source}")
+            });
+            assert_eq!(many.len(), 1);
+            for result in [&out, &many[0]] {
+                assert_eq!(result.len(), rows);
+                for row in 0..rows {
+                    let got = result.variable(row).unwrap().unwrap();
+                    assert_eq!(got.to_value(), expected.to_value(), "{source}, row {row}");
+                    if let (Variable::Number(a), Variable::Number(b)) = (&got, &expected) {
+                        assert_eq!(a.scale(), b.scale());
+                    }
+                }
+                if source == "true" {
+                    let ones: usize = result.bools().iter().map(|v| v.count_ones() as usize).sum();
+                    assert_eq!(ones, rows);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_columns_preserve_offsets_validity_and_row_fallbacks() {
+    let prices = [10, 20, 30, 40, 50, 60];
+    let fields = [(
+        "price",
+        Column::with_validity(Values::I64(&prices), &[0b101111], 0),
+    )];
+    let items = Column::with_validity(
+        Values::Struct {
+            fields: &fields,
+            len: 6,
+        },
+        &[0b111101],
+        0,
+    );
+    let list = Column::with_validity(
+        Values::List {
+            offsets: &[0, 2, 2, 3, 4, 5, 6],
+            child: (&items).into(),
+        },
+        &[0b1101110],
+        1,
+    );
+    let columns = Columns::new(6).column("items", list);
+    let program = LaneProgram::standard("items[0].price").unwrap();
+    assert_eq!(program.path(), None);
+    assert_eq!(program.program().reads().collect::<Vec<_>>(), ["items"]);
+    assert!(!program.program().needs_rows(&[columns.bind("items")]));
+    Rows::check(
+        &columns,
+        &[
+            "items[0].price ?? 0",
+            "items[1].price",
+            "items[99]",
+            "items[0]",
+            "items[0].missing",
+            "items[0].price == null",
+            "string(items[0].price)",
+            "len(items) > 0 ? items[0].price : 5",
+            "map([0, 1], items[0].price ?? #)",
+        ],
+    );
+    let keys: Vec<i32> = (0..1031).map(|i| i % 8 - 1).collect();
+    let dict = Column::new(Values::Dict {
+        keys: &keys,
+        values: (&list).into(),
+    });
+    Rows::check(
+        &Columns::new(keys.len()).column("a.items", dict),
+        &["a.items[0].price ?? 0"],
+    );
+
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let rows = [
+        json!({"x":[[1, 2]]}),
+        json!({"x":"é!"}),
+        json!({"x":null}),
+        json!({"x": []}),
+    ];
+    for expr in ["x[0][1]", "x[0]", "x[2]", "x = [42]; x[0]"] {
+        diff.check(expr, &rows);
+        diff.columns(expr, &rows);
+    }
+    diff.assert();
+}
+
+#[test]
+fn split_piece_matches_full_split_for_typed_and_mixed_inputs() {
+    let texts: Vec<_> = ["", "a@@b", "@", "你好@😀", "a::b::", "xé", "no match"]
+        .into_iter()
+        .cycle()
+        .take(1031)
+        .collect();
+    let columns = Columns::new(texts.len()).column("s", Column::new(Values::Strs(&texts)));
+    Rows::check(
+        &columns,
+        &[
+            "split(s, '@')[1]",
+            "split(s, '::')[2]",
+            "split(s, '')[1]",
+            "split(s, 'é')[0]",
+            "split(s, '@')[8] ?? 'missing'",
+            "upper(split(s, '@')[0])",
+        ],
+    );
+    let mut diff = Differential::new(ExpressionKind::Standard);
+    let rows = [
+        json!({"s":"ab@cd"}),
+        json!({"s":null}),
+        json!({"s":12}),
+        json!({"s":[]}),
+    ];
+    for expr in [
+        "split(s, '@')[1]",
+        "s == null ? 'x' : split(s, '@')[0]",
+        "split(s, '')[0]",
+    ] {
+        diff.check(expr, &rows);
+        diff.columns(expr, &rows);
+    }
+    diff.assert();
+}
+
+#[test]
+fn plan_effects_follow_projection_and_ignore_shadowed_input_names() {
+    let program = LaneProgram::compile_many_located(
+        &[
+            ("plain", "amount"),
+            ("random", "ok ? rand(10) : 0"),
+            ("time", "d('now')"),
+            ("local", "map([1,2] as item, item + 1)"),
+        ],
+        false,
+        &[11, 22, 33, 44],
+    )
+    .unwrap();
+    let plain = program.effects(0).unwrap();
+    assert!(plain.reads_environment() && !plain.draws() && !plain.assigns());
+    let draw = program.effects(1).unwrap();
+    assert!(draw.conditional() && draw.draws() && draw.may_fail());
+    assert!(program.effects(2).unwrap().uses_clock());
+    assert!(!program.effects(3).unwrap().reads_environment());
+    assert!(program.effects(4).is_none());
+    let selected = program.project_outputs(&[1, 3]).unwrap();
+    assert_eq!(selected.labels(), &[22, 44]);
+    let row = Scope::new(json!({"ok":false,"item":50}).into());
+    let specialized = selected.specialize(&[row]).unwrap();
+    assert_eq!(specialized.effects(0), Some(draw));
+    assert_eq!(specialized.effects(1), program.effects(3));
+    assert!(specialized.effects(2).is_none());
+    let assigning = LaneProgram::standard("local = $root.amount; local + $").unwrap();
+    let effects = assigning.effects(0).unwrap();
+    assert!(effects.assigns() && effects.reads_dollar() && effects.reads_root());
+}
+
+#[test]
+fn stage_links_bind_previous_outputs_and_preserve_dynamic_fallback() {
+    let rows = [Scope::new(json!({"x":3,"base":-1,"$":{"x":42}}).into())];
+    let program = LaneProgram::compile_many(
+        &[
+            ("base", "x"),
+            ("base", "$.base + 1"),
+            ("missing", "$.unset ?? 8"),
+            ("total", "map([1,2], # + $.base)"),
+        ],
+        true,
+    )
+    .unwrap();
+    let nested = LaneProgram::compile_many(&[("base.x", "x"), ("whole", "$.base")], true).unwrap();
+    let named = LaneProgram::compile_fused(&[
+        ("base.x".into(), "x".into()),
+        ("copy".into(), "base.x + 2".into()),
+    ])
+    .unwrap();
+    let mut runner = LaneRunner::new();
+    for (plan, expected) in [
+        (program, json!([3, 4, 8, [5, 6]])),
+        (nested, json!([3,{"x":3}])),
+        (named, json!([3, 5])),
+    ] {
+        for p in [&plan, &plan.specialize(&rows).unwrap()] {
+            let mut result = None;
+            runner.evaluate_many(p, &conformance::Spec::context(), &rows, None, |_, out| {
+                result = Some(
+                    out.unwrap()
+                        .unwrap()
+                        .iter()
+                        .map(Variable::to_value)
+                        .collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(json!(result.unwrap()), expected);
+        }
+    }
+}
+
+#[test]
+fn pure_calls_share_loads_while_draws_keep_distinct_sites() {
+    use zen_expression::lane::Op;
+    let repeated =
+        LaneProgram::compile_many(&[("a", "len(items)"), ("b", "len(items)")], false).unwrap();
+    let draws =
+        LaneProgram::compile_many_located(&[("a", "rand(20)"), ("b", "rand(20)")], false, &[1, 2])
+            .unwrap();
+    let rows = [Scope::new(json!({"items":[1,2]}).into())];
+    for p in [&repeated, &repeated.specialize(&rows).unwrap()] {
+        assert_eq!(
+            p.program()
+                .steps
+                .iter()
+                .filter(|s| matches!(s.op, Op::LoadCall(_)))
+                .count(),
+            1
+        );
+    }
+    for p in [&draws, &draws.specialize(&rows).unwrap()] {
+        let labels: Vec<_> = p
+            .program()
+            .steps
+            .iter()
+            .filter_map(|s| match &s.op {
+                Op::Call { draw, .. } => Some(draw.label()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, [1, 2]);
+    }
+}
+
+#[test]
+fn plan_reports_fallible_dynamic_indices_even_in_lazy_arms() {
+    let index = LaneProgram::standard("items[position]").unwrap();
+    assert!(index.effects(0).unwrap().may_fail());
+    let row = Scope::new(json!({"items":[1,2],"position":-1}).into());
+    let mut runner = LaneRunner::new();
+    let context = conformance::Spec::context();
+    assert!(runner.evaluate_one(&index, &context, &row).is_err());
+    let guard = LaneProgram::standard("false ? items[position] : 7").unwrap();
+    assert!(guard.effects(0).unwrap().conditional());
+    assert_eq!(
+        runner
+            .evaluate_one(&guard, &context, &row)
+            .unwrap()
+            .to_value(),
+        json!(7)
+    );
+    assert!(!LaneProgram::standard("customer.name")
+        .unwrap()
+        .effects(0)
+        .unwrap()
+        .may_fail());
+}
+
+#[test]
+fn row_access_follows_bindings_through_nested_closures() {
+    use zen_expression::lane::Binding::{Absent, Column, Row};
+
+    let program =
+        LaneProgram::standard("map(items as item, map(item.values, # + base.fee))").unwrap();
+    let p = program.program();
+    assert!(!p.pure());
+    assert!(!p.opaque());
+    let bound: Vec<_> = p
+        .read_sites()
+        .map(|key| match key {
+            Some("items") => Column(0),
+            Some("base.fee") => Absent,
+            // A field of the closure element does not require the row.
+            None => Row,
+            other => panic!("unexpected read {other:?}"),
+        })
+        .collect();
+    assert!(!p.needs_rows(&bound));
+    assert_eq!(p.row_roots(&bound), Some(vec![]));
+    let mut partial = bound.clone();
+    let fee = p
+        .read_sites()
+        .position(|key| key == Some("base.fee"))
+        .unwrap();
+    partial[fee] = Row;
+    assert!(p.needs_rows(&partial));
+    assert_eq!(p.row_roots(&partial), Some(vec!["base".into()]));
+    assert_eq!(p.row_roots(&[]), Some(vec!["items".into(), "base".into()]));
+}
+
+#[test]
+fn row_access_distinguishes_projected_roots_from_full_scope() {
+    use zen_expression::lane::Binding::{Absent, Row};
+
+    for (source, root) in [
+        ("items[0].price", "items"),
+        ("sum(map(items, #.price))", "items"),
+        ("len(customer.name)", "customer"),
+        (
+            "customer.tier == 'a' ? 1 : customer.tier == 'b' ? 2 : 3",
+            "customer",
+        ),
+        ("customer.age + customer.points", "customer"),
+    ] {
+        let program = LaneProgram::standard(source).unwrap();
+        let p = program.program();
+        assert!(p.needs_rows(&[]), "{source}");
+        assert_eq!(p.row_roots(&[]), Some(vec![root.into()]), "{source}");
+        let absent = vec![Absent; p.read_sites().len()];
+        assert!(!p.needs_rows(&absent), "{source}");
+        assert_eq!(p.row_roots(&absent), Some(vec![]), "{source}");
+    }
+
+    let assignment = LaneProgram::standard("x = 5; x + amount").unwrap();
+    let p = assignment.program();
+    let bound = vec![Absent; p.read_sites().len()];
+    assert!(p.opaque() && p.needs_rows(&bound));
+    assert_eq!(p.row_roots(&bound), None);
+
+    let root = LaneProgram::standard("$root.input").unwrap();
+    assert!(root.program().opaque());
+    assert_eq!(root.program().row_roots(&[Row]), None);
+}
+
+#[test]
+fn copied_outputs_preserve_coalesced_values_and_kinds() {
+    use zen_expression::lane::Kind::{Dyn, Num};
+
+    let chain = LaneProgram::compile_many(
+        &[
+            ("amount", "input ?? 0"),
+            ("copy", "$.amount"),
+            ("result", "flag ? $.copy : 3"),
+        ],
+        true,
+    )
+    .unwrap();
+    let fused = LaneProgram::compile_fused(&[
+        ("amount".into(), "input ?? 0".into()),
+        ("copy".into(), "amount".into()),
+        ("result".into(), "flag ? copy : 3".into()),
+    ])
+    .unwrap();
+    let rows = [
+        Scope::new(json!({"input":"text","flag":true}).into()),
+        Scope::new(json!({"input":null,"flag":true}).into()),
+        Scope::new(json!({"input":7,"flag":false}).into()),
+    ];
+    for plan in [chain, fused] {
+        assert_eq!(
+            plan.program().output_kinds().collect::<Vec<_>>(),
+            [Dyn, Dyn, Dyn]
+        );
+        assert!(!plan.program().scalar_outputs());
+        let numeric = plan.specialize(&rows[2..]).unwrap();
+        assert_eq!(
+            numeric.program().output_kinds().collect::<Vec<_>>(),
+            [Num, Num, Num]
+        );
+        assert!(numeric.program().scalar_outputs());
+        let mut values = Vec::new();
+        LaneRunner::new().evaluate_many(
+            &plan,
+            &conformance::Spec::context(),
+            &rows,
+            None,
+            |_, output| {
+                values.push(
+                    output
+                        .unwrap()
+                        .unwrap()
+                        .iter()
+                        .map(Variable::to_value)
+                        .collect::<Vec<_>>(),
+                );
+            },
+        );
+        assert_eq!(
+            json!(values),
+            json!([["text", "text", "text"], [0, 0, 0], [7, 7, 3]])
+        );
+    }
+}
+
+#[test]
+fn instruction_effects_include_fused_calls_and_nested_closures() {
+    for (source, calls, stable, timeless) in [
+        ("amount + 1", false, true, true),
+        ("upper(name)", true, true, true),
+        ("split(email, '@')[1]", true, true, true),
+        // The literal folds to a constant, while d() reads the clock.
+        ("map(items, d('now'))", true, true, true),
+        ("map(items, d())", true, true, false),
+        (
+            "map(items as item, map(item.values, rand(10)))",
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let plan = LaneProgram::standard(source).unwrap();
+        let program = plan.program();
+        assert_eq!(program.has_calls(), calls, "{source}");
+        assert_eq!(program.stable(), stable, "{source}");
+        assert_eq!(program.timeless(), timeless, "{source}");
+        assert_eq!(program.draws, !stable, "{source}");
+    }
+}
+
+#[test]
+fn structured_output_kinds_do_not_depend_on_the_first_field() {
+    use zen_expression::lane::Kind::{Dyn, List};
+    for (source, kind) in [("{}", Dyn), ("{x: 1}", Dyn), ("[]", List), ("[1]", List)] {
+        let plan = LaneProgram::standard(source).unwrap();
+        let program = plan.program();
+        assert_eq!(program.output_count(), 1, "{source}");
+        assert_eq!(
+            program.output_kinds().collect::<Vec<_>>(),
+            [kind],
+            "{source}"
+        );
+        assert!(!program.scalar_outputs(), "{source}");
+    }
 }

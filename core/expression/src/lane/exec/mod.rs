@@ -12,6 +12,7 @@ use crate::context::EvaluationContext;
 use crate::functions::{FunctionKind, InternalFunction};
 use crate::lane::builtins::{Arg, Builtins, Out};
 use crate::lane::date::{Date, DynamicVariableExt};
+use crate::lane::effect::Effect;
 use crate::lane::interval::{Interval, IntervalData};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -311,6 +312,21 @@ impl Executor {
         Self::execute(program, frames, ctx);
     }
 
+    pub(super) fn run_dense<M: LaneSet>(
+        program: &Program,
+        frames: &mut [Frame<M>],
+        ctx: &mut Context,
+        width: usize,
+    ) {
+        let Some(frame) = frames.first_mut() else {
+            return;
+        };
+        frame.prepare(program, width);
+        frame.rows.extend(0..width as u32);
+        frame.dense = true;
+        Self::execute(program, frames, ctx);
+    }
+
     pub fn enter_top<M: LaneSet>(program: &Program, frame: &mut Frame<M>, rows: &[u32]) {
         Self::enter(program, frame, rows, None);
     }
@@ -325,10 +341,7 @@ impl Executor {
         rows: &[u32],
         parent: Option<Parent<M>>,
     ) {
-        let width = rows.len();
-        frame.prepare(program, width);
-        frame.views.clear();
-        frame.rows.clear();
+        frame.prepare(program, rows.len());
         frame.rows.extend_from_slice(rows);
         frame.dense = parent.is_none()
             && rows
@@ -437,6 +450,18 @@ impl Executor {
             }
             Op::Env { dst, key, site } => Self::env(dst, key, site, active, f, ctx),
             Op::Path { dst, path, site } => Self::path(dst, path, site, active, f, ctx),
+            Op::Indexed {
+                dst,
+                path,
+                at,
+                site,
+            } => match ctx.column(*site) {
+                Some(Some(column)) => {
+                    Self::indexed(*dst, column, &path[*at..], active, f, ctx.base)
+                }
+                Some(None) => f.fill_null(*dst, active),
+                None => Self::path(dst, path, site, active, f, ctx),
+            },
             Op::Field {
                 dst,
                 src,
@@ -920,6 +945,14 @@ impl Executor {
                     f.set(*dst, lane, v);
                 }
             }
+            Op::SplitAt {
+                dst,
+                src,
+                separator,
+                index,
+            } => {
+                Self::split_at(*dst, *src, separator, *index, active, f);
+            }
             Op::Fetch { dst, a, b } => {
                 for lane in Lanes::of(active) {
                     let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
@@ -1173,10 +1206,10 @@ impl Executor {
             }
             Op::Call {
                 dst,
-                kind: kind @ FunctionKind::Internal(InternalFunction::Rand),
+                kind,
                 args,
                 draw,
-            } => {
+            } if Effect::function(kind) == Effect::Random => {
                 let Some(builtin) = Builtins::of(kind) else {
                     return;
                 };
@@ -1358,7 +1391,21 @@ impl Executor {
                     f.fail(lane, error.clone());
                 }
             }
-            _ => {}
+            Op::Branch { .. }
+            | Op::Stage { .. }
+            | Op::Num { .. }
+            | Op::Quotient { .. }
+            | Op::Cmp { .. }
+            | Op::Env { .. }
+            | Op::Path { .. }
+            | Op::Indexed { .. }
+            | Op::Field { .. }
+            | Op::LoadEq { .. }
+            | Op::LoadIn { .. }
+            | Op::Coalesce { .. }
+            | Op::LoadCall(_)
+            | Op::Fold(_)
+            | Op::Switch(_) => unreachable!("instruction handled by the main dispatch"),
         }
     }
 }

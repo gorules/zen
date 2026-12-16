@@ -156,15 +156,17 @@ impl VmDate {
         Self::from(Some(date_time.with_timezone(&timezone)))
     }
 
-    pub fn format(&self, format: Option<&str>) -> String {
+    pub fn format(&self, format: Option<&str>) -> Result<String, std::fmt::Error> {
+        use std::fmt::Write;
         let Some(date_time) = &self.0 else {
-            return self.to_string();
+            return Ok(self.to_string());
         };
-
-        match format {
-            None => date_time.to_string(),
-            Some(fmt) => date_time.format(fmt).to_string(),
-        }
+        let Some(fmt) = format else {
+            return Ok(date_time.to_string());
+        };
+        let mut output = String::new();
+        write!(output, "{}", date_time.format(fmt))?;
+        Ok(output)
     }
 
     pub fn add(&self, duration: Duration) -> Self {

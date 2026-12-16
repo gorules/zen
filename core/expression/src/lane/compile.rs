@@ -1,21 +1,25 @@
+//! Select instructions from a resolved Lane plan. A builder owns the
+//! physical registers and instruction stream of one closure or root.
+mod optimize;
+mod registers;
+
+use super::plan::{Exports, Expr, Id, Link, Mode, Plan, Stages, Tree};
 use crate::compiler::{Compare, CompilerError, FetchFastTarget};
 use crate::context::Site;
 use crate::functions::registry::FunctionRegistry;
 use crate::functions::{ClosureFunction, FunctionKind, InternalFunction, MethodRegistry};
-use crate::intellisense::type_provider::TypesProvider;
-use crate::lane::date::Date;
-use crate::lane::effect::{Effect, Literal};
+use crate::lane::effect::Effect;
 use crate::lane::ops::Ops;
 use crate::lane::program::{
-    Binary, ClosureOp, Const, FoldOp, Input, Kind, Layout, Load, LoadCall, MaskId, NumCmp, NumOp,
-    ObjectKey, Op, Operand, Program, Reg, Step, Subject, SwitchOp, Tally,
+    Binary, ClosureOp, Const, Input, Kind, Layout, Load, LoadCall, MaskId, NumCmp, NumOp,
+    ObjectKey, Op, Operand, Program, Reg, Step, Subject, SwitchOp,
 };
-use crate::lane::scaled::Scaled;
 use crate::lexer::{ArithmeticOperator, ComparisonOperator, LogicalOperator, Operator};
 use crate::parser::Node;
-use crate::variable::{Variable, VariableType};
-use rust_decimal::prelude::ToPrimitive;
+use crate::variable::VariableType;
+use registers::Registers;
 use rust_decimal::Decimal;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use zen_types::path::DotPath;
 
@@ -24,57 +28,16 @@ type Result<T> = std::result::Result<T, CompilerError>;
 #[derive(Default)]
 struct Builder {
     program: Program,
-    free: [Vec<Reg>; 6],
-    pinned: Vec<Reg>,
-    fixed: Vec<Reg>,
-    nulls: Vec<Reg>,
+    registers: Registers,
     mask: MaskId,
     imports: Vec<(Reg, Reg)>,
     element_key: Option<String>,
 }
 
 impl Builder {
-    fn alloc(&mut self, kind: Kind) -> Reg {
-        match self.free[kind as usize].pop() {
-            Some(r) => r,
-            None => self.fresh(kind),
-        }
-    }
-
-    fn fresh(&mut self, kind: Kind) -> Reg {
-        self.program.regs += 1;
-        self.program.kinds.push(kind);
-        self.program.regs - 1
-    }
-
-    fn kind(&self, r: Reg) -> Kind {
-        self.program.kinds[r as usize]
-    }
-
-    fn pin(&mut self, kind: Kind) -> Reg {
-        let r = self.fresh(kind);
-        self.pinned.push(r);
-        self.fixed.push(r);
-        r
-    }
-
     fn seal(mut self) -> Program {
-        self.program.pinned = vec![false; self.program.regs as usize];
-        for r in &self.pinned {
-            self.program.pinned[*r as usize] = true;
-        }
-        self.program.fixed = vec![false; self.program.regs as usize];
-        for r in &self.fixed {
-            self.program.fixed[*r as usize] = true;
-        }
+        self.registers.finish(&mut self.program);
         self.program
-    }
-
-    fn release(&mut self, r: Reg) {
-        let free = &mut self.free[self.program.kinds[r as usize] as usize];
-        if !self.pinned.contains(&r) && !free.contains(&r) {
-            free.push(r);
-        }
     }
 
     fn mask(&mut self) -> MaskId {
@@ -92,79 +55,95 @@ impl Builder {
 
 pub type Hints = ahash::HashMap<String, Kind>;
 
+#[derive(PartialEq)]
+enum Shared<'a> {
+    Env(&'a str),
+    Path(String),
+    Eq {
+        not: bool,
+        key: String,
+        text: Arc<str>,
+    },
+    Call(Id),
+}
+
+impl Shared<'_> {
+    fn reads_dollar(&self) -> bool {
+        matches!(self, Self::Env("$")) || matches!(self, Self::Path(k) if k.starts_with('$'))
+    }
+}
+
 pub struct LaneCompiler<'a> {
-    stack: Vec<Builder>,
-    aliases: Vec<Option<&'a str>>,
+    stack: SmallVec<[Builder; 1]>,
     writes_env: bool,
     hints: Option<&'a Hints>,
-    types: Option<&'a TypesProvider>,
+    tree: &'a Tree,
     keys: Vec<String>,
     site_keys: Vec<Option<String>>,
     sources: Vec<(String, u32)>,
-    shared: Option<Vec<(String, Reg)>>,
-    dollar: Option<Vec<(String, Reg)>>,
-    named: Option<Vec<(String, Reg)>>,
+    shared: Option<Vec<(Shared<'a>, Reg)>>,
+    exports: Exports,
+    outputs: Vec<Reg>,
     folding: bool,
-    pure: ahash::HashMap<usize, bool>,
-    assigning: ahash::HashMap<usize, bool>,
-    unresolved: bool,
-    indexing: bool,
-    draws: ahash::HashMap<usize, Site>,
+    label: u64,
 }
 
 impl<'a> LaneCompiler<'a> {
-    pub fn compile(root: &'a Node<'a>) -> Result<Program> {
-        Self::compile_with(root, None)
-    }
-
-    pub fn compile_with(root: &'a Node<'a>, hints: Option<&'a Hints>) -> Result<Program> {
-        Self::compile_typed(root, hints, None)
-    }
-
-    pub(crate) fn compile_typed(
-        root: &'a Node<'a>,
-        hints: Option<&'a Hints>,
-        types: Option<&'a TypesProvider>,
-    ) -> Result<Program> {
-        Self::build(root, hints, types, false, 0)
-    }
-
-    pub(crate) fn compile_located(
-        root: &'a Node<'a>,
-        hints: Option<&'a Hints>,
-        label: u64,
-    ) -> Result<Program> {
-        Self::build(root, hints, None, false, label)
-    }
-
-    fn build(
-        root: &'a Node<'a>,
-        hints: Option<&'a Hints>,
-        types: Option<&'a TypesProvider>,
-        folding: bool,
-        label: u64,
-    ) -> Result<Program> {
-        let mut compiler = LaneCompiler {
-            stack: vec![Builder::default()],
-            aliases: Vec::new(),
+    fn new(tree: &'a Tree, hints: Option<&'a Hints>, folding: bool) -> Self {
+        Self {
+            stack: smallvec::smallvec![Builder::default()],
             writes_env: false,
             hints,
-            types,
+            tree,
             keys: Vec::new(),
             site_keys: Vec::new(),
             sources: Vec::new(),
             shared: None,
-            dollar: None,
-            named: None,
+            exports: Exports::None,
+            outputs: Vec::new(),
             folding,
-            pure: Default::default(),
-            assigning: Default::default(),
-            unresolved: false,
-            indexing: false,
-            draws: Default::default(),
-        };
-        compiler.number(root, label);
-        let (out, layout) = match Self::shaped(root) {
+            label: 0,
+        }
+    }
+
+    pub fn compile(root: &Node) -> Result<Program> {
+        Self::compile_with(root, None)
+    }
+
+    pub fn compile_with(root: &Node, hints: Option<&Hints>) -> Result<Program> {
+        Plan::compile_node(root, hints)
+    }
+
+    pub fn compile_many(
+        roots: &[(&str, &Node)],
+        chain: bool,
+        hints: Option<&Hints>,
+    ) -> Result<Program> {
+        Plan::entries(Mode::Outputs { chain }, roots, &[])?.lower(hints)
+    }
+
+    pub fn compile_isolated(
+        roots: &[(&str, &Node)],
+        hints: Option<&Hints>,
+        labels: &[u64],
+    ) -> Result<Program> {
+        Plan::entries(Mode::Cells, roots, labels)?.lower(hints)
+    }
+
+    pub fn compile_named(roots: &[(&str, &Node)], hints: Option<&Hints>) -> Result<Program> {
+        Plan::entries(Mode::Named { isolated: false }, roots, &[])?.lower(hints)
+    }
+
+    pub(super) fn build(
+        tree: &'a Tree,
+        root: Id,
+        hints: Option<&'a Hints>,
+        folding: bool,
+        label: u64,
+    ) -> Result<Program> {
+        let mut compiler = Self::new(tree, hints, folding);
+        compiler.label = label;
+        let (out, layout) = match compiler.shaped(root) {
             true => {
                 let layout = compiler.layout(root, &mut Vec::new())?;
                 (Reg::default(), Some(layout))
@@ -183,14 +162,14 @@ impl<'a> LaneCompiler<'a> {
         Ok(program)
     }
 
-    fn shaped(node: &Node) -> bool {
-        match node {
-            Node::Array(_) => true,
-            Node::Object(pairs) => {
+    fn shaped(&self, node: Id) -> bool {
+        match &self.tree[node] {
+            Expr::Array(_) => true,
+            Expr::Object(pairs) => {
                 let keys: Vec<&str> = pairs
                     .iter()
-                    .filter_map(|(k, _)| match k {
-                        Node::String(k) => Some(*k),
+                    .filter_map(|(k, _)| match &self.tree[*k] {
+                        Expr::String(k) => Some(k.as_ref()),
                         _ => None,
                     })
                     .collect();
@@ -202,13 +181,13 @@ impl<'a> LaneCompiler<'a> {
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn layout(&mut self, node: &'a Node<'a>, used: &mut Vec<Reg>) -> Result<Layout> {
-        if !Self::shaped(node) {
+    fn layout(&mut self, node: Id, used: &mut Vec<Reg>) -> Result<Layout> {
+        if !self.shaped(node) {
             let reg = self.node(node)?;
-            let reg = match !self.top().pinned.contains(&reg) && used.contains(&reg) {
+            let reg = match !self.top().registers.retained(reg) && used.contains(&reg) {
                 true => {
-                    let kind = self.top().kind(reg);
-                    let copy = self.top().fresh(kind);
+                    let kind = self.top().registers.kind(reg);
+                    let copy = self.top().registers.fresh(kind);
                     self.emit(Op::Move {
                         dst: copy,
                         src: reg,
@@ -220,21 +199,21 @@ impl<'a> LaneCompiler<'a> {
             used.push(reg);
             return Ok(Layout::Value(reg));
         }
-        match node {
-            Node::Array(items) => Ok(Layout::List(
+        match &self.tree[node] {
+            Expr::Array(items) => Ok(Layout::List(
                 items
                     .iter()
-                    .map(|n| self.layout(n, used))
+                    .map(|n| self.layout(*n, used))
                     .collect::<Result<Vec<_>>>()?
                     .into(),
             )),
-            Node::Object(pairs) => {
+            Expr::Object(pairs) => {
                 let mut fields = Vec::with_capacity(pairs.len());
                 for (key, value) in pairs.iter() {
-                    let Node::String(key) = key else {
+                    let Expr::String(key) = &self.tree[*key] else {
                         return Err(CompilerError::UnexpectedErrorNode);
                     };
-                    fields.push((Arc::from(*key), self.layout(value, used)?));
+                    fields.push((key.clone(), self.layout(*value, used)?));
                 }
                 Ok(Layout::Struct(fields.into()))
             }
@@ -242,89 +221,49 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
-    pub fn compile_many(
-        roots: &[(&'a str, &'a Node<'a>)],
-        chain: bool,
-        hints: Option<&'a Hints>,
-    ) -> Result<Program> {
-        Self::compile_many_located(roots, chain, hints, &[])
-    }
-
-    pub(crate) fn compile_many_located(
-        roots: &[(&'a str, &'a Node<'a>)],
-        chain: bool,
+    pub(super) fn stages(
+        tree: &'a Tree,
+        roots: &'a [(Box<str>, Id)],
+        stages: Stages,
         hints: Option<&'a Hints>,
         labels: &[u64],
     ) -> Result<Program> {
-        let assigns = roots.iter().any(|(_, n)| Self::assigns(n));
-        let nested = roots
-            .iter()
-            .any(|(a, _)| roots.iter().any(|(b, _)| DotPath::under(b, a)));
-        let resolvable =
-            chain && !assigns && !nested && roots.iter().all(|(_, n)| Self::dollar_static(n));
-        match Self::compile_entries(roots, chain, hints, assigns, resolvable, labels) {
-            Ok(program) => Ok(program),
-            Err(CompilerError::UnexpectedErrorNode) if resolvable => {
-                Self::compile_entries(roots, chain, hints, assigns, false, labels)
+        match Self::compile_entries(tree, roots, stages, hints, labels) {
+            Err(CompilerError::UnexpectedErrorNode) if stages.exports == Exports::Dollar => {
+                Self::compile_entries(tree, roots, stages.dynamic(), hints, labels)
             }
-            Err(e) => Err(e),
+            other => other,
         }
-    }
-
-    pub fn compile_isolated(
-        roots: &[(&'a str, &'a Node<'a>)],
-        hints: Option<&'a Hints>,
-        labels: &[u64],
-    ) -> Result<Program> {
-        let mut program = Self::compile_entries(roots, false, hints, true, false, labels)?;
-        program.isolated = true;
-        Ok(program)
     }
 
     fn compile_entries(
-        roots: &[(&'a str, &'a Node<'a>)],
-        chain: bool,
+        tree: &'a Tree,
+        roots: &'a [(Box<str>, Id)],
+        stages: Stages,
         hints: Option<&'a Hints>,
-        assigns: bool,
-        resolvable: bool,
         labels: &[u64],
     ) -> Result<Program> {
-        let dynamic = chain && !resolvable;
-        let mut compiler = LaneCompiler {
-            stack: vec![Builder::default()],
-            aliases: Vec::new(),
-            writes_env: dynamic,
-            hints,
-            types: None,
-            keys: Vec::new(),
-            site_keys: Vec::new(),
-            sources: Vec::new(),
-            shared: (!assigns).then(Vec::new),
-            dollar: resolvable.then(Vec::new),
-            named: None,
-            folding: false,
-            pure: Default::default(),
-            assigning: Default::default(),
-            unresolved: false,
-            indexing: chain,
-            draws: Default::default(),
-        };
-        let mut outputs = Vec::with_capacity(roots.len());
+        let dynamic = stages.exports == Exports::DynamicDollar;
+        let mut compiler = Self::new(tree, hints, false);
+        compiler.writes_env = dynamic;
+        compiler.shared = (!stages.private_locals).then(Vec::new);
+        compiler.exports = stages.exports;
+        compiler.outputs.reserve(roots.len());
         for (index, (key, root)) in roots.iter().enumerate() {
-            if dynamic && assigns && index > 0 {
-                compiler.emit(Op::Rewind);
-            }
             compiler.emit(Op::Stage {
                 index: index as u32,
             });
-            compiler.number(root, labels.get(index).copied().unwrap_or(0));
-            let out = compiler.node(root)?;
-            if compiler.unresolved {
+            if index > 0 && compiler.writes_env && stages.private_locals {
+                compiler.emit(Op::Rewind);
+            }
+            compiler.label = labels.get(index).copied().unwrap_or(0);
+            let out = compiler.node(*root)?;
+            if stages.exports == Exports::Named && compiler.writes_env {
                 return Err(CompilerError::UnexpectedErrorNode);
             }
-            let out = match compiler.top().pinned.contains(&out) {
+            let out = match compiler.top().registers.retained(out) {
                 true => {
-                    let kind = compiler.top().kind(out);
+                    let kind = compiler.top().registers.kind(out);
                     let copy = compiler.alloc_kind(kind);
                     compiler.emit(Op::Move {
                         dst: copy,
@@ -334,34 +273,29 @@ impl<'a> LaneCompiler<'a> {
                 }
                 false => out,
             };
-            compiler.top().pinned.push(out);
-            outputs.push(out);
-            if let Some(dollar) = compiler.dollar.as_mut() {
-                match dollar.iter_mut().find(|(k, _)| k == key) {
-                    Some(entry) => entry.1 = out,
-                    None => dollar.push((key.to_string(), out)),
-                }
-            }
+            compiler.top().registers.retain(out);
+            compiler.outputs.push(out);
             if dynamic {
                 compiler.emit(Op::DollarInsert {
-                    key: Arc::from(*key),
+                    key: Arc::from(key.as_ref()),
                     value: out,
-                    copy: Self::reads_built(root),
+                    copy: root.effects.reads_built(),
                 });
                 if let Some(shared) = compiler.shared.as_mut() {
-                    shared.retain(|(k, _)| k != "env:$" && !k.starts_with("path:$"));
+                    shared.retain(|(k, _)| !k.reads_dollar());
                 }
             }
         }
-        if outputs.is_empty() {
+        if compiler.outputs.is_empty() {
             let out = compiler.constant(Const::Null);
-            outputs.push(out);
+            compiler.outputs.push(out);
         }
         let mut builder = compiler.stack.pop().unwrap_or_default();
-        builder.program.out = outputs.last().copied().unwrap_or_default();
-        builder.program.outputs = outputs;
+        builder.program.out = compiler.outputs.last().copied().unwrap_or_default();
+        builder.program.outputs = compiler.outputs;
         builder.program.writes_env = compiler.writes_env;
         builder.program.chain = dynamic;
+        builder.program.isolated = stages.isolated;
         let mut program = builder.seal();
         program.keys = compiler.keys;
         let sites = compiler.site_keys.len() as u32;
@@ -370,128 +304,24 @@ impl<'a> LaneCompiler<'a> {
         Ok(program)
     }
 
-    pub fn compile_named(
-        roots: &[(&'a str, &'a Node<'a>)],
-        hints: Option<&'a Hints>,
-    ) -> Result<Program> {
-        let keyed: Vec<&str> = roots
-            .iter()
-            .map(|(k, _)| *k)
-            .filter(|k| !k.is_empty())
-            .collect();
-        let nested = keyed
-            .iter()
-            .any(|a| keyed.iter().any(|b| DotPath::under(b, a)));
-        if nested || roots.iter().any(|(_, n)| Self::assigns(n)) {
+    fn linked(&self, node: Id) -> Option<&'a Link> {
+        match self.exports {
+            Exports::Named | Exports::Dollar => self.tree.link(node),
+            _ => None,
+        }
+    }
+
+    fn output_read(&mut self, link: &Link) -> Result<Reg> {
+        let (stage, fields) = match link {
+            Link::Missing => return Ok(self.constant(Const::Null)),
+            Link::Unresolved => return Err(CompilerError::UnexpectedErrorNode),
+            Link::Output { stage, fields } => (*stage, fields),
+        };
+        if self.exports == Exports::Named && self.stack.len() != 1 {
             return Err(CompilerError::UnexpectedErrorNode);
         }
-        let mut compiler = LaneCompiler {
-            stack: vec![Builder::default()],
-            aliases: Vec::new(),
-            writes_env: false,
-            hints,
-            types: None,
-            keys: Vec::new(),
-            site_keys: Vec::new(),
-            sources: Vec::new(),
-            shared: Some(Vec::new()),
-            dollar: None,
-            named: Some(Vec::new()),
-            folding: false,
-            pure: Default::default(),
-            assigning: Default::default(),
-            unresolved: false,
-            indexing: false,
-            draws: Default::default(),
-        };
-        let mut outputs = Vec::with_capacity(roots.len());
-        for (key, root) in roots {
-            compiler.emit(Op::Stage {
-                index: outputs.len() as u32,
-            });
-            compiler.number(root, 0);
-            let out = compiler.node(root)?;
-            if compiler.unresolved || compiler.writes_env {
-                return Err(CompilerError::UnexpectedErrorNode);
-            }
-            let out = match compiler.top().pinned.contains(&out) {
-                true => {
-                    let kind = compiler.top().kind(out);
-                    let copy = compiler.alloc_kind(kind);
-                    compiler.emit(Op::Move {
-                        dst: copy,
-                        src: out,
-                    });
-                    copy
-                }
-                false => out,
-            };
-            compiler.top().pinned.push(out);
-            outputs.push(out);
-            if let (false, Some(named)) = (key.is_empty(), compiler.named.as_mut()) {
-                match named.iter_mut().find(|(k, _)| k == key) {
-                    Some(entry) => entry.1 = out,
-                    None => named.push((key.to_string(), out)),
-                }
-            }
-        }
-        if outputs.is_empty() {
-            let out = compiler.constant(Const::Null);
-            outputs.push(out);
-        }
-        let mut builder = compiler.stack.pop().unwrap_or_default();
-        builder.program.out = outputs.last().copied().unwrap_or_default();
-        builder.program.outputs = outputs;
-        let mut program = builder.seal();
-        program.keys = compiler.keys;
-        let sites = compiler.site_keys.len() as u32;
-        program.site_keys = compiler.site_keys;
-        program.finish(sites);
-        Ok(program)
-    }
-
-    fn named_relation(&self, node: &Node) -> Option<(Reg, Vec<Arc<str>>)> {
-        let named = self.named.as_ref().filter(|n| !n.is_empty())?;
-        let path = match node {
-            Node::Root => return Some((Reg::MAX, Vec::new())),
-            Node::Identifier(_) | Node::Member { .. } => self.member_fast(node)?,
-            _ => return None,
-        };
-        let mut segments: Vec<Arc<str>> = Vec::with_capacity(path.len());
-        let mut opaque = false;
-        for target in &path {
-            match target {
-                FetchFastTarget::Begin => {}
-                FetchFastTarget::String(s) if DotPath::plain(s) => segments.push(s.clone()),
-                FetchFastTarget::Root => return Some((Reg::MAX, Vec::new())),
-                _ => {
-                    opaque = true;
-                    break;
-                }
-            }
-        }
-        if segments.first().is_some_and(|s| s.starts_with('$')) {
-            return Some((Reg::MAX, Vec::new()));
-        }
-        let key = segments.join(".");
-        let (k, reg) = named.iter().find(|(k, _)| DotPath::overlaps(k, &key))?;
-        let inside = DotPath::within(&key, k);
-        match (
-            inside && !opaque && self.stack.len() == 1,
-            k.split('.').count(),
-        ) {
-            (true, depth) => Some((*reg, segments[depth..].to_vec())),
-            (false, _) => Some((Reg::MAX, Vec::new())),
-        }
-    }
-
-    fn resolve_named(&mut self, node: &'a Node<'a>) -> Option<Result<Reg>> {
-        let (mut reg, rest) = self.named_relation(node)?;
-        if reg == Reg::MAX {
-            self.unresolved = true;
-            return Some(Ok(self.constant(Const::Null)));
-        }
-        for key in &rest {
+        let mut reg = self.imported(0, self.outputs[stage]);
+        for key in fields {
             let site = self.site(None);
             let dst = self.alloc();
             self.emit(Op::Field {
@@ -503,161 +333,47 @@ impl<'a> LaneCompiler<'a> {
             });
             reg = dst;
         }
-        Some(Ok(reg))
-    }
-
-    pub(crate) fn reads_built(node: &Node) -> bool {
-        let found = std::cell::Cell::new(false);
-        node.walk(|node| {
-            let reads = match node {
-                Node::Identifier(name) => name.starts_with('$'),
-                Node::Root => true,
-                _ => false,
-            };
-            if reads {
-                found.set(true);
-            }
-        });
-        found.get()
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    pub(crate) fn dollar_static(node: &Node) -> bool {
-        let mut base = node;
-        let mut chain = false;
-        let mut dotted = false;
-        while let Node::Member {
-            node: inner,
-            property: Node::String(segment),
-        } = base
-        {
-            dotted |= !DotPath::plain(segment);
-            base = inner;
-            chain = true;
-        }
-        if chain && matches!(base, Node::Identifier("$")) {
-            return !dotted;
-        }
-        let ok = std::cell::Cell::new(true);
-        match node {
-            Node::Identifier("$") | Node::Root => false,
-            Node::Closure { body, .. } => Self::dollar_static(body),
-            Node::Member { node, property } => {
-                Self::dollar_static(node) && Self::dollar_static(property)
-            }
-            Node::Parenthesized(n) | Node::Unary { node: n, .. } => Self::dollar_static(n),
-            Node::Binary { left, right, .. } | Node::Interval { left, right, .. } => {
-                Self::dollar_static(left) && Self::dollar_static(right)
-            }
-            Node::Conditional {
-                condition,
-                on_true,
-                on_false,
-            } => {
-                Self::dollar_static(condition)
-                    && Self::dollar_static(on_true)
-                    && Self::dollar_static(on_false)
-            }
-            Node::Array(items) | Node::TemplateString(items) => {
-                items.iter().all(|n| Self::dollar_static(n))
-            }
-            Node::Object(pairs) => pairs
-                .iter()
-                .all(|(k, v)| Self::dollar_static(k) && Self::dollar_static(v)),
-            Node::FunctionCall { arguments, .. } => {
-                arguments.iter().all(|n| Self::dollar_static(n))
-            }
-            Node::MethodCall {
-                this, arguments, ..
-            } => Self::dollar_static(this) && arguments.iter().all(|n| Self::dollar_static(n)),
-            Node::Slice { node, to, from } => {
-                Self::dollar_static(node)
-                    && to.is_none_or(|n| Self::dollar_static(n))
-                    && from.is_none_or(|n| Self::dollar_static(n))
-            }
-            Node::Assignments { .. } | Node::Error { .. } => false,
-            _ => ok.get(),
-        }
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn dollar_rooted(node: &Node) -> bool {
-        match node {
-            Node::Member { node, .. } => Self::dollar_rooted(node),
-            Node::Identifier(v) => *v == "$",
-            _ => false,
-        }
-    }
-
-    fn resolve_dollar(&mut self, node: &'a Node<'a>) -> Option<Result<Reg>> {
-        let dollar = self.dollar.as_ref().filter(|d| !d.is_empty())?;
-        let mut segments = Vec::new();
-        let mut base = node;
-        while let Node::Member {
-            node: inner,
-            property: Node::String(p),
-        } = base
-        {
-            segments.push(*p);
-            base = inner;
-        }
-        if !matches!(base, Node::Identifier("$")) || segments.is_empty() {
-            return None;
-        }
-        segments.reverse();
-        let found = (1..=segments.len()).rev().find_map(|i| {
-            let key = segments[..i].join(".");
-            dollar.iter().find(|(k, _)| *k == key).map(|(_, r)| (*r, i))
-        });
-        let Some((reg, used)) = found else {
-            let interior = (1..=segments.len()).any(|i| {
-                let prefix = format!("{}.", segments[..i].join("."));
-                dollar.iter().any(|(k, _)| k.starts_with(&prefix))
-            });
-            if interior {
-                self.unresolved = true;
-            }
-            return Some(Ok(self.constant(Const::Null)));
-        };
-        let mut reg = self.imported(reg);
-        for key in &segments[used..] {
-            let site = self.site(None);
-            let dst = self.alloc();
-            self.emit(Op::Field {
-                dst,
-                src: reg,
-                key: Arc::from(*key),
-                site,
-                nested: false,
-            });
-            reg = dst;
-        }
-        if used == segments.len() {
-            let kind = self.top().kind(reg);
+        if fields.is_empty() && self.exports == Exports::Dollar {
+            let kind = self.kind(reg);
             let dst = self.alloc_kind(kind);
             self.emit(Op::Move { dst, src: reg });
             reg = dst;
         }
-        Some(Ok(reg))
+        Ok(reg)
     }
 
-    fn cached_load(&mut self, key: &Option<String>) -> Option<Reg> {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn dollar_rooted(&self, node: Id) -> bool {
+        match &self.tree[node] {
+            Expr::Member { node, .. } => self.dollar_rooted(*node),
+            Expr::Identifier(v) => v.as_ref() == "$",
+            _ => false,
+        }
+    }
+
+    fn cached_load(&self, key: &Option<Shared<'a>>) -> Option<Reg> {
         let key = key.as_ref()?;
         if self.stack.len() != 1 {
             return None;
         }
         let shared = self.shared.as_ref()?;
-        shared.iter().find(|(k, _)| k == key).map(|(_, r)| *r)
+        shared
+            .iter()
+            .find(|(k, _)| match (k, key) {
+                (Shared::Call(a), Shared::Call(b)) => self.tree.same_call(*a, *b),
+                _ => k == key,
+            })
+            .map(|(_, r)| *r)
     }
 
-    fn remember_load(&mut self, key: Option<String>, reg: Reg) {
+    fn remember_load(&mut self, key: Option<Shared<'a>>, reg: Reg) {
         if self.stack.len() != 1 || self.top().mask != 0 {
             return;
         }
         let (Some(key), true) = (key, self.shared.is_some()) else {
             return;
         };
-        self.top().pinned.push(reg);
+        self.top().registers.retain(reg);
         if let Some(shared) = self.shared.as_mut() {
             shared.push((key, reg));
         }
@@ -669,7 +385,7 @@ impl<'a> LaneCompiler<'a> {
     }
 
     fn alloc(&mut self) -> Reg {
-        self.top().alloc(Kind::Dyn)
+        self.top().registers.alloc(Kind::Dyn)
     }
 
     fn site(&mut self, key: Option<String>) -> u32 {
@@ -678,8 +394,11 @@ impl<'a> LaneCompiler<'a> {
     }
 
     fn source_site(&mut self, key: Option<String>) -> u32 {
-        let (Some(key), true) = (key.clone(), self.shared.is_some()) else {
+        if self.shared.is_none() {
             return self.site(key);
+        }
+        let Some(key) = key else {
+            return self.site(None);
         };
         if let Some((_, site)) = self.sources.iter().find(|(k, _)| *k == key) {
             return *site;
@@ -689,39 +408,64 @@ impl<'a> LaneCompiler<'a> {
         site
     }
 
-    fn indexed(path: &[FetchFastTarget]) -> Option<usize> {
-        let at = path
-            .iter()
-            .position(|p| matches!(p, FetchFastTarget::Number(_)))?;
-        let keyed = Self::path_key(&path[..at]).is_some();
-        let rest = path[at..]
-            .iter()
-            .all(|p| matches!(p, FetchFastTarget::Number(_) | FetchFastTarget::String(_)));
-        (keyed && rest).then_some(at)
+    fn indexed(
+        &mut self,
+        path: Box<[FetchFastTarget]>,
+        at: usize,
+        key: String,
+        known: Option<Kind>,
+    ) -> Reg {
+        let hint = match &path[at + 1..] {
+            [] => self.hint_key(format!("{key}[]")),
+            [FetchFastTarget::String(field)] if DotPath::plain(field) => {
+                self.hint_key(format!("{key}[].{field}"))
+            }
+            _ => Kind::Dyn,
+        };
+        let dst = self.alloc_kind(known.unwrap_or(hint));
+        let site = self.site(Some(key));
+        self.emit(Op::Indexed {
+            dst,
+            site,
+            path,
+            at,
+        });
+        dst
     }
 
-    fn loaded(&mut self, path: &[FetchFastTarget]) -> Reg {
-        let share = Self::path_key(path).map(|k| format!("path:{k}"));
+    fn loaded(&mut self, path: Box<[FetchFastTarget]>, known: Option<Kind>) -> Reg {
+        let key = match Self::path_prefix(&path) {
+            Some((prefix, at)) if at < path.len() => return self.indexed(path, at, prefix, known),
+            Some((key, _)) => Some(key),
+            None => None,
+        };
+        let share = self
+            .shared
+            .as_ref()
+            .and_then(|_| key.clone())
+            .map(Shared::Path);
         if let Some(reg) = self.cached_load(&share) {
             return reg;
         }
-        let kind = self.hint(path);
-        let dst = self.alloc_kind(kind);
-        let site = self.site(Self::path_key(path));
-        self.emit(Op::Path {
-            dst,
-            path: path.into(),
-            site,
-        });
+        let hint = self.path_hint(&path, key.as_deref());
+        let dst = self.alloc_kind(known.unwrap_or(hint));
+        let site = self.site(key);
+        self.emit(Op::Path { dst, path, site });
         self.remember_load(share, dst);
         dst
     }
 
     fn path_key(path: &[FetchFastTarget]) -> Option<String> {
+        let (key, end) = Self::path_prefix(path)?;
+        (end == path.len()).then_some(key)
+    }
+
+    fn path_prefix(path: &[FetchFastTarget]) -> Option<(String, usize)> {
         let mut key = String::new();
-        for p in path {
+        for (i, p) in path.iter().enumerate() {
             match p {
                 FetchFastTarget::Begin => {}
+                FetchFastTarget::Number(_) => return (!key.is_empty()).then_some((key, i)),
                 FetchFastTarget::String(s) if !DotPath::plain(s) => return None,
                 FetchFastTarget::String(s) => {
                     if !key.is_empty() {
@@ -732,18 +476,21 @@ impl<'a> LaneCompiler<'a> {
                 _ => return None,
             }
         }
-        (!key.is_empty()).then_some(key)
+        (!key.is_empty()).then_some((key, path.len()))
     }
 
     fn alloc_kind(&mut self, kind: Kind) -> Reg {
-        self.top().alloc(kind)
+        self.top().registers.alloc(kind)
     }
 
     fn kind(&mut self, r: Reg) -> Kind {
-        self.top().kind(r)
+        self.top().registers.kind(r)
     }
 
-    fn hint(&mut self, path: &[FetchFastTarget]) -> Kind {
+    fn path_hint(&mut self, path: &[FetchFastTarget], site_key: Option<&str>) -> Kind {
+        if let Some(key) = site_key {
+            return self.hint_key(key.to_owned());
+        }
         let mut key = String::new();
         for p in path {
             match p {
@@ -781,37 +528,6 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn type_kind(t: &VariableType) -> Option<Kind> {
-        match t {
-            VariableType::Number => Some(Kind::Num),
-            VariableType::Bool => Some(Kind::Bool),
-            VariableType::String | VariableType::Const(_) | VariableType::Enum(..) => {
-                Some(Kind::Str)
-            }
-            VariableType::Nullable(inner) => Self::type_kind(inner),
-            _ => None,
-        }
-    }
-
-    fn node_kind(&self, node: &Node) -> Option<Kind> {
-        self.types
-            .and_then(|t| t.get_type(node))
-            .and_then(|t| Self::type_kind(&t.kind))
-    }
-
-    fn element_kind(&self, node: &Node) -> Option<Kind> {
-        let info = self.types?.get_type(node)?;
-        match &info.kind {
-            VariableType::Array(inner) => Self::type_kind(inner),
-            VariableType::Nullable(inner) => match inner.as_ref() {
-                VariableType::Array(inner) => Self::type_kind(inner),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     fn pointer_key(&self, depth: u32) -> Option<String> {
         let level = self.stack.len() - 1;
         let target = level.checked_sub(depth as usize).filter(|t| *t >= 1)?;
@@ -819,29 +535,38 @@ impl<'a> LaneCompiler<'a> {
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn node_key(&self, node: &Node) -> Option<String> {
-        match node {
-            Node::Identifier("$") if self.dollar.as_ref().is_some_and(|d| !d.is_empty()) => None,
-            Node::Identifier(v) => match self.lookup_alias(v) {
-                Some(depth) => self.pointer_key(depth),
-                None => Some(v.to_string()),
-            },
-            Node::Pointer => self.pointer_key(0),
-            Node::Parenthesized(inner) => self.node_key(inner),
-            Node::Member {
-                node,
-                property: Node::String(p),
-            } if DotPath::plain(p) => self.node_key(node).map(|k| format!("{k}.{p}")),
-            Node::FunctionCall {
+    fn node_key(&self, node: Id) -> Option<String> {
+        match &self.tree[node] {
+            Expr::Identifier(name)
+                if name.as_ref() == "$"
+                    && self.exports == Exports::Dollar
+                    && !self.outputs.is_empty() =>
+            {
+                None
+            }
+            Expr::Identifier(v) => Some(v.to_string()),
+            Expr::Pointer(depth) => self.pointer_key(*depth),
+            Expr::Parenthesized(inner) => self.node_key(*inner),
+            Expr::Member { node, property } => {
+                let Expr::String(p) = &self.tree[*property] else {
+                    return None;
+                };
+                if !DotPath::plain(p) {
+                    return None;
+                }
+                self.node_key(*node).map(|k| format!("{k}.{p}"))
+            }
+            Expr::FunctionCall {
                 kind: FunctionKind::Closure(ClosureFunction::Filter),
                 arguments,
-            } => arguments.first().and_then(|list| self.node_key(list)),
+                ..
+            } => arguments.first().and_then(|list| self.node_key(*list)),
             _ => None,
         }
     }
 
     fn release(&mut self, r: Reg) {
-        self.top().release(r)
+        self.top().registers.release(r)
     }
 
     fn release_all(&mut self, regs: &[Reg]) {
@@ -875,30 +600,31 @@ impl<'a> LaneCompiler<'a> {
         let kind = value.kind().unwrap_or(Kind::Dyn);
         let id = self.const_id(value);
         let dst = match kind {
-            Kind::Str | Kind::Dyn => self.top().pin(kind),
+            Kind::Str | Kind::Dyn => self.top().registers.pin(kind),
             _ => self.alloc_kind(kind),
         };
         if null {
-            self.top().nulls.push(dst);
+            self.top().registers.mark_null(dst);
         }
         self.emit(Op::Const { dst, id });
         dst
     }
 
-    fn load_of(&self, node: &'a Node<'a>) -> Option<(Load, Option<String>)> {
-        if self.dollar.is_some() && Self::dollar_rooted(node) {
+    fn load_of(&self, node: Id) -> Option<(Load, Option<String>)> {
+        if self.exports == Exports::Dollar && self.dollar_rooted(node) {
             return None;
         }
-        if self.named_relation(node).is_some() {
+        if self.linked(node).is_some() {
             return None;
         }
-        match node {
-            Node::Identifier(v) if self.lookup_alias(v).is_none() => {
-                Some((Load::Env(Arc::from(*v)), Some(v.to_string())))
-            }
-            Node::Member { .. } => self
+        match &self.tree[node] {
+            Expr::Identifier(v) => Some((Load::Env(v.clone()), Some(v.to_string()))),
+            Expr::Member { .. } => self
                 .member_fast(node)
-                .filter(|p| !matches!(p.first(), Some(FetchFastTarget::Root)))
+                .filter(|p| {
+                    !matches!(p.first(), Some(FetchFastTarget::Root))
+                        && !p.iter().any(|t| matches!(t, FetchFastTarget::Number(_)))
+                })
                 .map(|p| {
                     let key = Self::path_key(&p);
                     (Load::Path(p.into()), key)
@@ -940,8 +666,8 @@ impl<'a> LaneCompiler<'a> {
         dst
     }
 
-    fn num_operand(&mut self, node: &'a Node<'a>) -> Result<Operand> {
-        match Const::number(node) {
+    fn num_operand(&mut self, node: Id) -> Result<Operand> {
+        match self.tree.number(node) {
             Some(n) => Ok(Operand::Num(n)),
             None => Ok(Operand::Reg(self.node(node)?)),
         }
@@ -967,7 +693,7 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
-    fn typed_binary(&mut self, op: Binary, left: &'a Node<'a>, right: &'a Node<'a>) -> Result<Reg> {
+    fn typed_binary(&mut self, op: Binary, left: Id, right: Id) -> Result<Reg> {
         let num = match op {
             Binary::Add => Some(NumOp::Add),
             Binary::Subtract => Some(NumOp::Subtract),
@@ -984,15 +710,15 @@ impl<'a> LaneCompiler<'a> {
 
         if let (
             Binary::In,
-            Node::Interval {
+            Expr::Interval {
                 left: lo,
                 right: hi,
                 left_bracket,
                 right_bracket,
             },
-        ) = (op, right)
+        ) = (op, &self.tree[right])
         {
-            if let (Some(lo), Some(hi)) = (Const::number(lo), Const::number(hi)) {
+            if let (Some(lo), Some(hi)) = (self.tree.number(*lo), self.tree.number(*hi)) {
                 let a = self.node(left)?;
                 self.release(a);
                 let dst = self.alloc_kind(Kind::Bool);
@@ -1007,8 +733,8 @@ impl<'a> LaneCompiler<'a> {
                 return Ok(dst);
             }
         }
-        if let (Binary::In, Node::Array(_)) = (op, right) {
-            if let Some(value) = Const::of(right) {
+        if let (Binary::In, Expr::Array(_)) = (op, &self.tree[right]) {
+            if let Some(value) = self.tree.constant(right) {
                 let a = self.node(left)?;
                 let id = self.const_id(value);
                 self.release(a);
@@ -1034,7 +760,7 @@ impl<'a> LaneCompiler<'a> {
         }
 
         if op == Binary::Equal {
-            if let Some(value) = Self::literal(right) {
+            if let Some(value) = self.tree.literal(right) {
                 return self.compare_const(left, value, false);
             }
         }
@@ -1075,19 +801,7 @@ impl<'a> LaneCompiler<'a> {
         Ok(self.binary(op, a, b))
     }
 
-    fn literal(node: &Node) -> Option<Const> {
-        if let Some(n) = Const::number(node) {
-            return Some(Const::Number(n));
-        }
-        match node {
-            Node::Null => Some(Const::Null),
-            Node::Bool(b) => Some(Const::Bool(*b)),
-            Node::String(s) => Some(Const::String(Arc::from(*s))),
-            _ => None,
-        }
-    }
-
-    fn compare_const(&mut self, left: &'a Node<'a>, value: Const, not: bool) -> Result<Reg> {
+    fn compare_const(&mut self, left: Id, value: Const, not: bool) -> Result<Reg> {
         let fused = match value {
             Const::String(_) | Const::Null => self.load_of(left),
             _ => None,
@@ -1095,9 +809,11 @@ impl<'a> LaneCompiler<'a> {
         match fused {
             Some((load, key)) => {
                 let memo = match (&key, &value) {
-                    (Some(key), Const::String(text)) if !key.starts_with('$') => {
-                        Some(format!("eq:{not}:{}:{key}:{text}", text.len()))
-                    }
+                    (Some(key), Const::String(text)) if !key.starts_with('$') => Some(Shared::Eq {
+                        not,
+                        key: key.clone(),
+                        text: text.clone(),
+                    }),
                     _ => None,
                 };
                 if let Some(reg) = self.cached_load(&memo) {
@@ -1137,24 +853,14 @@ impl<'a> LaneCompiler<'a> {
         dst
     }
 
-    fn lookup_alias(&self, name: &str) -> Option<u32> {
-        self.aliases
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, &alias)| {
-                alias.and_then(|a| (a == name).then_some((self.aliases.len() - 1 - index) as u32))
-            })
-    }
-
-    fn imported(&mut self, mut reg: Reg) -> Reg {
-        for j in 1..self.stack.len() {
-            let kind = self.stack[j - 1].kind(reg);
+    fn imported(&mut self, from: usize, mut reg: Reg) -> Reg {
+        for j in from + 1..self.stack.len() {
+            let kind = self.stack[j - 1].registers.kind(reg);
             let builder = &mut self.stack[j];
             reg = match builder.imports.iter().find(|(p, _)| *p == reg) {
                 Some((_, c)) => *c,
                 None => {
-                    let c = builder.pin(kind);
+                    let c = builder.registers.pin(kind);
                     builder.imports.push((reg, c));
                     c
                 }
@@ -1172,53 +878,24 @@ impl<'a> LaneCompiler<'a> {
             ));
         };
 
-        let mut reg = self.stack[target].program.element.unwrap_or_default();
-        for j in target + 1..=level {
-            let kind = self.stack[j - 1].kind(reg);
-            let builder = &mut self.stack[j];
-            reg = match builder.imports.iter().find(|(p, _)| *p == reg) {
-                Some((_, c)) => *c,
-                None => {
-                    let c = builder.pin(kind);
-                    builder.imports.push((reg, c));
-                    c
-                }
-            };
-        }
-        reg
+        self.imported(
+            target,
+            self.stack[target].program.element.unwrap_or_default(),
+        )
     }
 
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn member_fast(&self, node: &'a Node<'a>) -> Option<Vec<FetchFastTarget>> {
-        match node {
-            Node::Root => Some(vec![FetchFastTarget::Root]),
-            Node::Identifier("$") if self.dollar.as_ref().is_some_and(|d| !d.is_empty()) => None,
-            Node::Identifier(v) => self.lookup_alias(v).is_none().then(|| {
-                vec![
-                    FetchFastTarget::Begin,
-                    FetchFastTarget::String(Arc::from(*v)),
-                ]
-            }),
-            Node::Member { node, property } => {
-                let mut path = self.member_fast(node)?;
-                match property {
-                    Node::String(v) => {
-                        path.push(FetchFastTarget::String(Arc::from(*v)));
-                        Some(path)
-                    }
-                    Node::Number(v) => {
-                        path.push(FetchFastTarget::Number(v.to_u32()?));
-                        Some(path)
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
+    fn member_fast(&self, node: Id) -> Option<Vec<FetchFastTarget>> {
+        if self.linked(node).is_some() {
+            return None;
         }
+        self.tree.member_path(
+            node,
+            self.exports == Exports::Dollar && !self.outputs.is_empty(),
+        )
     }
 
-    fn arg(&mut self, node: &'a Node<'a>) -> Result<Input> {
-        Ok(match Self::literal(node) {
+    fn arg(&mut self, node: Id) -> Result<Input> {
+        Ok(match self.tree.literal(node) {
             Some(value) => Input::Const(self.const_id(value)),
             None => Input::Reg(self.node(node)?),
         })
@@ -1232,21 +909,18 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
-    fn load_call(&mut self, kind: &FunctionKind, arguments: &[&'a Node<'a>]) -> Option<Reg> {
+    fn load_call(&mut self, kind: &FunctionKind, arguments: &[Id]) -> Option<Reg> {
         let (first, rest) = arguments.split_first()?;
         let literals: Vec<Const> = rest
             .iter()
-            .map(|a| Self::literal(a))
+            .map(|a| self.tree.literal(*a))
             .collect::<Option<_>>()?;
-        let (loaded, guarded) = match first {
-            Node::Binary {
-                left,
-                operator: Operator::Logical(LogicalOperator::NullishCoalescing),
-                right: Node::Array([]),
-            } => (*left, true),
-            node => (*node, false),
-        };
+        let (loaded, guarded) = self.tree.list_input(*first);
         let (load, key) = self.load_of(loaded)?;
+        let hint = match &load {
+            Load::Env(name) => self.hint_key(name.to_string()),
+            Load::Path(path) => self.path_hint(path, key.as_deref()),
+        };
         let site = self.site(key);
         let args: Box<[u32]> = literals.into_iter().map(|c| self.const_id(c)).collect();
         let returns = FunctionRegistry::get_definition(kind)
@@ -1254,11 +928,7 @@ impl<'a> LaneCompiler<'a> {
             .unwrap_or(Kind::Dyn);
         let memo = self.top().program.memos;
         self.top().program.memos = memo.checked_add(1)?;
-        let loaded = match &load {
-            Load::Env(key) => self.hint(&[FetchFastTarget::String(key.clone())]),
-            Load::Path(path) => self.hint(path),
-        };
-        let scratch = self.alloc_kind(self.node_kind(first).unwrap_or(loaded));
+        let scratch = self.alloc_kind(first.kind.unwrap_or(hint));
         let dst = self.alloc_kind(returns);
         self.release(scratch);
         let call = Op::Call {
@@ -1283,15 +953,10 @@ impl<'a> LaneCompiler<'a> {
         Some(dst)
     }
 
-    fn extreme(
-        &mut self,
-        kind: &FunctionKind,
-        largest: bool,
-        items: &[&'a Node<'a>],
-    ) -> Result<Reg> {
+    fn extreme(&mut self, kind: &FunctionKind, largest: bool, items: &[Id]) -> Result<Reg> {
         let operands = items
             .iter()
-            .map(|n| self.num_operand(n))
+            .map(|n| self.num_operand(*n))
             .collect::<Result<Vec<_>>>()?;
         if operands.iter().all(|o| self.numeric(*o)) {
             operands.iter().for_each(|o| self.release_operand(*o));
@@ -1318,8 +983,7 @@ impl<'a> LaneCompiler<'a> {
     }
 
     fn drawn(&mut self, kind: FunctionKind, args: Vec<Input>, draw: Site) -> Reg {
-        let listed =
-            matches!(args.as_slice(), [Input::Reg(r)] if self.top().kind(*r) == Kind::List);
+        let listed = matches!(args.as_slice(), [Input::Reg(r)] if self.top().registers.kind(*r) == Kind::List);
         self.release_args(&args);
         let returns = match &kind {
             FunctionKind::Internal(InternalFunction::Max | InternalFunction::Min) if listed => {
@@ -1339,323 +1003,72 @@ impl<'a> LaneCompiler<'a> {
         dst
     }
 
-    fn number(&mut self, root: &'a Node<'a>, label: u64) {
-        let mut next = 0u32;
-        Self::visit(root, &mut |node| {
-            if let Node::FunctionCall {
-                kind: FunctionKind::Internal(InternalFunction::Rand),
-                ..
-            } = node
-            {
-                let key = node as *const Node as usize;
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.draws.entry(key) {
-                    entry.insert(Site::new(label, next));
-                    next += 1;
-                }
-            }
-        });
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn visit<'n>(node: &'n Node<'n>, f: &mut dyn FnMut(&'n Node<'n>)) {
-        f(node);
-        match node {
-            Node::Null
-            | Node::Bool(_)
-            | Node::Number(_)
-            | Node::String(_)
-            | Node::Pointer
-            | Node::Identifier(_)
-            | Node::Root => {}
-            Node::Error { node, .. } => node.iter().for_each(|n| Self::visit(n, f)),
-            Node::TemplateString(parts) | Node::Array(parts) => {
-                parts.iter().for_each(|n| Self::visit(n, f))
-            }
-            Node::Object(pairs) => pairs.iter().for_each(|(k, v)| {
-                Self::visit(k, f);
-                Self::visit(v, f);
-            }),
-            Node::Assignments { list, output } => {
-                list.iter().for_each(|(k, v)| {
-                    Self::visit(k, f);
-                    Self::visit(v, f);
-                });
-                output.iter().for_each(|n| Self::visit(n, f));
-            }
-            Node::Closure { body, .. } => Self::visit(body, f),
-            Node::Parenthesized(inner) => Self::visit(inner, f),
-            Node::Member { node, property } => {
-                Self::visit(node, f);
-                Self::visit(property, f);
-            }
-            Node::Slice { node, from, to } => {
-                Self::visit(node, f);
-                from.iter().for_each(|n| Self::visit(n, f));
-                to.iter().for_each(|n| Self::visit(n, f));
-            }
-            Node::Interval { left, right, .. } | Node::Binary { left, right, .. } => {
-                Self::visit(left, f);
-                Self::visit(right, f);
-            }
-            Node::Conditional {
-                condition,
-                on_true,
-                on_false,
-            } => {
-                Self::visit(condition, f);
-                Self::visit(on_true, f);
-                Self::visit(on_false, f);
-            }
-            Node::Unary { node, .. } => Self::visit(node, f),
-            Node::FunctionCall { arguments, .. } => {
-                arguments.iter().for_each(|n| Self::visit(n, f))
-            }
-            Node::MethodCall {
-                this, arguments, ..
-            } => {
-                Self::visit(this, f);
-                arguments.iter().for_each(|n| Self::visit(n, f));
-            }
+    fn unwrap(&self, mut node: Id) -> Id {
+        while let Expr::Parenthesized(inner) = self.tree[node] {
+            node = inner;
         }
+        node
     }
 
-    fn element_field(body: &Program) -> Option<(Arc<str>, Option<(i64, u8)>)> {
-        match body.steps.as_slice() {
-            [Step {
-                op: Op::Field { dst, src, key, .. },
-                ..
-            }] if Some(*src) == body.element && *dst == body.out => Some((key.clone(), None)),
-            [Step {
-                op: Op::Field { dst, src, key, .. },
-                ..
-            }, Step {
-                op: Op::Coalesce { dst: out, a, id },
-                ..
-            }] if Some(*src) == body.element && a == dst && *out == body.out => {
-                match body.consts.get(*id as usize)? {
-                    Const::Number(n) => Some((key.clone(), Some(Scaled::parts(n)?))),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn quotient(&mut self) {
-        let program = &self.top().program;
-        let [.., Step {
-            mask,
-            op:
-                Op::Num {
-                    dst: ratio,
-                    op: NumOp::Divide,
-                    a,
-                    b,
-                },
-        }, Step {
-            mask: rounded,
-            op:
-                Op::Call {
-                    dst,
-                    kind: FunctionKind::Internal(InternalFunction::Round),
-                    args,
-                    ..
-                },
-        }] = program.steps.as_slice()
+    fn equality(&self, node: Id) -> Option<(Id, &'a str)> {
+        let Expr::Binary {
+            left,
+            operator: Operator::Comparison(ComparisonOperator::Equal),
+            right,
+        } = self.tree[self.unwrap(node)]
         else {
-            return;
+            return None;
         };
-        let places = match args.as_ref() {
-            [Input::Reg(r)] if r == ratio => Some(0),
-            [Input::Reg(r), Input::Const(id)] if r == ratio => {
-                match &program.consts[*id as usize] {
-                    Const::Number(n) if n.is_integer() => n.to_u8(),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some(places) = places.filter(|places| *places <= 9 && mask == rounded) else {
-            return;
-        };
-        let (mask, dst, a, b) = (*mask, *dst, *a, *b);
-        let rest = self.top().mask();
-        let steps = &mut self.top().program.steps;
-        let at = steps.len() - 2;
-        steps[at..].iter_mut().for_each(|step| step.mask = rest);
-        steps.insert(
-            at,
-            Step {
-                mask,
-                op: Op::Quotient {
-                    dst,
-                    a,
-                    b,
-                    places,
-                    rest,
-                },
-            },
-        );
-    }
-
-    fn fold_region(&mut self, start: usize, mask: MaskId, function: InternalFunction, dst: Reg) {
-        if self.top().kind(dst) != Kind::Num {
-            return;
-        }
-        let steps = &self.top().program.steps[start..];
-        if steps.iter().any(|step| step.mask != mask) {
-            return;
-        }
-        let plain = |c: &ClosureOp| c.imports.is_empty() && !c.sequential;
-        let found = match steps {
-            [Step {
-                op: Op::Closure(filter),
-                ..
-            }, Step {
-                op: Op::Closure(map),
-                ..
-            }, Step {
-                op: Op::Call { dst: out, args, .. },
-                ..
-            }] if filter.kind == ClosureFunction::Filter
-                && map.kind == ClosureFunction::Map
-                && map.source.is_none()
-                && map.list == filter.dst
-                && !filter.sequential
-                && plain(map)
-                && *out == dst
-                && matches!(args.as_ref(), [Input::Reg(r)] if *r == map.dst) =>
-            {
-                let flag = Self::element_field(&filter.body)
-                    .filter(|(_, default)| default.is_none() && plain(filter));
-                let source = filter
-                    .source
-                    .as_ref()
-                    .zip(flag)
-                    .map(|((_, site), (key, _))| (*site, Some(key), filter.guarded));
-                Self::element_field(&map.body).map(|number| (source, number))
-            }
-            [Step {
-                op: Op::Closure(map),
-                ..
-            }, Step {
-                op: Op::Call { dst: out, args, .. },
-                ..
-            }] if map.kind == ClosureFunction::Map
-                && plain(map)
-                && *out == dst
-                && matches!(args.as_ref(), [Input::Reg(r)] if *r == map.dst) =>
-            {
-                map.source
-                    .as_ref()
-                    .zip(Self::element_field(&map.body))
-                    .map(|((_, site), number)| (Some((*site, None, map.guarded)), number))
-            }
-            _ => None,
-        };
-        let Some((source, (field, default))) = found else {
-            return;
-        };
-        let rest = self.top().mask();
-        let steps = &mut self.top().program.steps;
-        steps[start..].iter_mut().for_each(|step| step.mask = rest);
-        match (source, &mut steps[start].op) {
-            (Some((site, filter, guarded)), _) => {
-                let fold = FoldOp {
-                    dst,
-                    function,
-                    site,
-                    filter,
-                    field,
-                    default,
-                    guarded,
-                    rest,
+        let subject = self.unwrap(left);
+        match &self.tree[self.unwrap(right)] {
+            Expr::String(text) => Some((subject, text)),
+            Expr::Bool(true) => {
+                let Expr::Binary {
+                    left,
+                    operator: Operator::Comparison(ComparisonOperator::Equal),
+                    right,
+                } = self.tree[subject]
+                else {
+                    return None;
                 };
-                let op = Op::Fold(Box::new(fold));
-                steps.insert(start, Step { mask, op });
+                let Expr::String(text) = &self.tree[self.unwrap(right)] else {
+                    return None;
+                };
+                Some((self.unwrap(left), text))
             }
-            (None, Op::Closure(filter)) => {
-                filter.tally = Some(Tally {
-                    dst,
-                    function,
-                    field,
-                    default,
-                    rest,
-                });
-                steps[start].mask = mask;
-            }
-            _ => {}
-        }
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn unwrap(node: &'a Node<'a>) -> &'a Node<'a> {
-        match node {
-            Node::Parenthesized(inner) => Self::unwrap(inner),
-            other => other,
-        }
-    }
-
-    fn equality(node: &'a Node<'a>) -> Option<(&'a Node<'a>, &'a str)> {
-        match Self::unwrap(node) {
-            Node::Binary {
-                left,
-                operator: Operator::Comparison(ComparisonOperator::Equal),
-                right,
-            } => match (Self::unwrap(left), Self::unwrap(right)) {
-                (subject, Node::String(text)) => Some((subject, text)),
-                (inner @ Node::Binary { .. }, Node::Bool(true)) => match Self::unwrap(inner) {
-                    Node::Binary {
-                        left,
-                        operator: Operator::Comparison(ComparisonOperator::Equal),
-                        right,
-                    } => match Self::unwrap(right) {
-                        Node::String(text) => Some((Self::unwrap(left), *text)),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            },
             _ => None,
         }
     }
 
-    fn switch_arms(
-        &self,
-        node: &'a Node<'a>,
-    ) -> Option<(&'a Node<'a>, Vec<(&'a str, Const)>, Const)> {
+    fn switch_arms(&self, node: Id) -> Option<(Id, Vec<(&'a str, Const)>, Const)> {
         let mut arms = Vec::new();
-        let mut subject: Option<(&'a Node<'a>, String)> = None;
+        let mut subject: Option<(Id, String)> = None;
         let mut current = node;
         let fallback = loop {
-            match Self::unwrap(current) {
-                Node::Conditional {
+            match self.tree[self.unwrap(current)] {
+                Expr::Conditional {
                     condition,
                     on_true,
                     on_false,
                 } => {
-                    let (target, text) = Self::equality(condition)?;
+                    let (target, text) = self.equality(condition)?;
                     let key = Self::path_key(&self.member_fast(target)?)?;
                     match &subject {
                         Some((_, k)) if *k != key => return None,
                         Some(_) => {}
                         None => subject = Some((target, key)),
                     }
-                    arms.push((text, Self::literal(Self::unwrap(on_true))?));
+                    arms.push((text, self.tree.literal(self.unwrap(on_true))?));
                     current = on_false;
                 }
-                other => break Self::literal(other)?,
+                _ => break self.tree.literal(self.unwrap(current))?,
             }
         };
         let (target, _) = subject?;
         (arms.len() >= 2).then_some((target, arms, fallback))
     }
 
-    fn switch(&mut self, node: &'a Node<'a>) -> Result<Reg> {
-        let Some((subject, arms, fallback)) = self.switch_arms(node) else {
-            return Err(CompilerError::UnexpectedErrorNode);
-        };
+    fn switch(&mut self, subject: Id, arms: Vec<(&str, Const)>, fallback: Const) -> Result<Reg> {
         let values = arms.iter().map(|(_, value)| value);
         let kind = Kind::shared(values.chain(std::iter::once(&fallback)).map(Const::kind));
         let cases: Box<[Arc<str>]> = arms.iter().map(|(text, _)| Arc::from(*text)).collect();
@@ -1718,186 +1131,22 @@ impl<'a> LaneCompiler<'a> {
     fn merge(&mut self, mask: MaskId, a: Reg, b: Reg) -> Reg {
         self.release(a);
         self.release(b);
-        let kinds = [a, b].map(|r| (!self.top().nulls.contains(&r)).then(|| self.kind(r)));
+        let kinds = [a, b].map(|r| self.top().registers.value_kind(r));
         let dst = self.alloc_kind(Kind::shared(kinds.into_iter()));
         self.emit(Op::Merge { dst, mask, a, b });
         dst
     }
 
-    fn fold(&mut self, node: &'a Node<'a>) -> Option<Reg> {
-        let value = self.fold_value(node)?;
-        Some(self.constant(value))
-    }
-
-    fn fold_value(&mut self, node: &'a Node<'a>) -> Option<Const> {
-        if self.folding || Self::literal(node).is_some() || !self.pure(node) {
-            return None;
-        }
-        let program = Self::build(node, None, None, true, 0).ok()?;
-        Some(match crate::lane::LaneRunner::constant(&program)? {
-            Variable::Null => Const::Null,
-            Variable::Bool(b) => Const::Bool(b),
-            Variable::Number(n) => Const::Number(n),
-            Variable::String(s) => Const::String(Arc::from(s.as_str())),
-            v @ Variable::Dynamic(_) if !Date::sourced(&v) => Const::Date(Date::of(&v)?.0),
-            _ => return None,
-        })
-    }
-
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn pure(&mut self, node: &'a Node<'a>) -> bool {
-        let key = node as *const Node as usize;
-        if let Some(known) = self.pure.get(&key) {
-            return *known;
+    fn node(&mut self, node: Id) -> Result<Reg> {
+        if self.shared.is_none() {
+            return self.node_once(node);
         }
-        let pure = match node {
-            Node::Null | Node::Bool(_) | Node::Number(_) | Node::String(_) => true,
-            Node::Pointer
-            | Node::Identifier(_)
-            | Node::Root
-            | Node::Closure { .. }
-            | Node::Assignments { .. }
-            | Node::Error { .. } => false,
-            Node::Array(items) | Node::TemplateString(items) => items.iter().all(|n| self.pure(n)),
-            Node::Object(pairs) => pairs.iter().all(|(k, v)| self.pure(k) && self.pure(v)),
-            Node::Parenthesized(n) | Node::Unary { node: n, .. } => self.pure(n),
-            Node::Member { node, property } => self.pure(node) && self.pure(property),
-            Node::Slice { node, from, to } => {
-                self.pure(node)
-                    && from.is_none_or(|n| self.pure(n))
-                    && to.is_none_or(|n| self.pure(n))
-            }
-            Node::Interval { left, right, .. } | Node::Binary { left, right, .. } => {
-                self.pure(left) && self.pure(right)
-            }
-            Node::Conditional {
-                condition,
-                on_true,
-                on_false,
-            } => self.pure(condition) && self.pure(on_true) && self.pure(on_false),
-            Node::FunctionCall { kind, arguments } => {
-                Self::pure_call(kind, arguments) && arguments.iter().all(|n| self.pure(n))
-            }
-            Node::MethodCall {
-                kind,
-                this,
-                arguments,
-            } => {
-                let crate::functions::MethodKind::DateMethod(method) = kind;
-                let format = match (method, *arguments) {
-                    (crate::functions::DateMethod::Format, [Node::String(pattern)]) => {
-                        Effect::formats(pattern)
-                    }
-                    (crate::functions::DateMethod::Format, []) => true,
-                    (crate::functions::DateMethod::Format, _) => false,
-                    _ => true,
-                };
-                format
-                    && Effect::method(kind) == Effect::Pure
-                    && self.pure(this)
-                    && arguments.iter().all(|n| self.pure(n))
-            }
-        };
-        self.pure.insert(key, pure);
-        pure
-    }
-
-    fn pure_call(kind: &FunctionKind, arguments: &[&Node]) -> bool {
-        let literals = arguments.iter().map(|node| match node {
-            Node::String(text) => Literal::Text(text),
-            Node::Null | Node::Bool(_) | Node::Number(_) => Literal::Constant,
-            _ => Literal::Computed,
-        });
-        Effect::call(kind, literals) == Effect::Pure
-    }
-
-    pub(crate) fn assigns(node: &Node) -> bool {
-        let found = std::cell::Cell::new(false);
-        let found_ref = &found;
-        node.walk(move |n| {
-            if matches!(n, Node::Assignments { .. }) {
-                found_ref.set(true);
-            }
-        });
-        found.get()
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn has_assignments(&mut self, node: &Node) -> bool {
-        let key = node as *const Node as usize;
-        if let Some(&known) = self.assigning.get(&key) {
-            return known;
-        }
-        let mut found = matches!(node, Node::Assignments { .. });
-        Self::children(node, &mut |child| found |= self.has_assignments(child));
-        self.assigning.insert(key, found);
-        found
-    }
-
-    fn children<'n>(node: &Node<'n>, visit: &mut dyn FnMut(&'n Node<'n>)) {
-        match node {
-            Node::Null
-            | Node::Bool(_)
-            | Node::Number(_)
-            | Node::String(_)
-            | Node::Pointer
-            | Node::Identifier(_)
-            | Node::Root => {}
-            Node::Error { node, .. } => node.iter().for_each(|n| visit(n)),
-            Node::TemplateString(parts) | Node::Array(parts) => parts.iter().for_each(|n| visit(n)),
-            Node::Object(pairs) => pairs.iter().for_each(|(k, v)| {
-                visit(k);
-                visit(v);
-            }),
-            Node::Assignments { list, output } => {
-                list.iter().for_each(|(k, v)| {
-                    visit(k);
-                    visit(v);
-                });
-                output.iter().for_each(|n| visit(n));
-            }
-            Node::Closure { body, .. } => visit(body),
-            Node::Parenthesized(inner) => visit(inner),
-            Node::Member { node, property } => {
-                visit(node);
-                visit(property);
-            }
-            Node::Slice { node, to, from } => {
-                visit(node);
-                to.iter().for_each(|n| visit(n));
-                from.iter().for_each(|n| visit(n));
-            }
-            Node::Interval { left, right, .. } | Node::Binary { left, right, .. } => {
-                visit(left);
-                visit(right);
-            }
-            Node::Unary { node, .. } => visit(node),
-            Node::FunctionCall { arguments, .. } => arguments.iter().for_each(|n| visit(n)),
-            Node::MethodCall {
-                this, arguments, ..
-            } => {
-                visit(this);
-                arguments.iter().for_each(|n| visit(n));
-            }
-            Node::Conditional {
-                on_true,
-                condition,
-                on_false,
-            } => {
-                visit(condition);
-                visit(on_true);
-                visit(on_false);
-            }
-        }
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn node(&mut self, node: &'a Node<'a>) -> Result<Reg> {
-        let common = match node {
-            Node::FunctionCall { .. } | Node::MethodCall { .. }
-                if self.stack.len() == 1 && self.shared.is_some() && self.shareable(node) =>
+        let common = match &self.tree[node] {
+            Expr::FunctionCall { .. } | Expr::MethodCall { .. }
+                if self.stack.len() == 1 && self.shareable(node) =>
             {
-                Some(format!("node:{node:?}"))
+                Some(Shared::Call(node))
             }
             _ => None,
         };
@@ -1909,82 +1158,45 @@ impl<'a> LaneCompiler<'a> {
         Ok(out)
     }
 
-    fn shareable(&self, node: &Node) -> bool {
-        match node {
-            Node::Null | Node::Bool(_) | Node::Number(_) | Node::String(_) => true,
-            Node::Identifier(name) => !name.starts_with('$') && self.named_relation(node).is_none(),
-            Node::Member {
-                node: inner,
-                property,
-            } => {
-                !Self::dollar_rooted(node)
-                    && self.named_relation(node).is_none()
-                    && self.shareable(inner)
-                    && self.shareable(property)
-            }
-            Node::Parenthesized(inner) | Node::Unary { node: inner, .. } => self.shareable(inner),
-            Node::Binary { left, right, .. } => self.shareable(left) && self.shareable(right),
-            Node::Conditional {
-                condition,
-                on_true,
-                on_false,
-            } => self.shareable(condition) && self.shareable(on_true) && self.shareable(on_false),
-            Node::Interval { left, right, .. } => self.shareable(left) && self.shareable(right),
-            Node::FunctionCall {
-                kind: kind @ (FunctionKind::Internal(_) | FunctionKind::Deprecated(_)),
-                arguments,
-            } => {
-                Effect::function(kind) != Effect::Random
-                    && arguments.iter().all(|a| self.shareable(a))
-            }
-            Node::MethodCall {
-                kind,
-                this,
-                arguments,
-            } => {
-                Effect::method(kind) != Effect::Random
-                    && self.shareable(this)
-                    && arguments.iter().all(|a| self.shareable(a))
-            }
-            _ => false,
-        }
-    }
-
-    fn node_once(&mut self, node: &'a Node<'a>) -> Result<Reg> {
-        if self.named.is_some() {
-            if let Some(resolved) = self.resolve_named(node) {
-                return resolved;
-            }
-        }
-        if self.dollar.is_some() {
-            if let Some(resolved) = self.resolve_dollar(node) {
-                return resolved;
-            }
+    fn node_once(&mut self, node: Id) -> Result<Reg> {
+        if let Some(link) = self.linked(node) {
+            return self.output_read(link);
         }
         if let Some(folded) = self.fold(node) {
             return Ok(folded);
         }
-        Ok(match node {
-            Node::Null => self.constant(Const::Null),
-            Node::Bool(v) => self.constant(Const::Bool(*v)),
-            Node::Number(v) => self.constant(Const::Number(*v)),
-            Node::String(v) => self.constant(Const::String(Arc::from(*v))),
-            Node::Pointer => self.pointer(0),
-            Node::Root => {
+        if let Some((input, separator, index)) = self.tree.split_at(node) {
+            let src = self.node(input)?;
+            return Ok(self.unary(src, Kind::Str, |dst, src| Op::SplitAt {
+                dst,
+                src,
+                separator,
+                index,
+            }));
+        }
+        Ok(match &self.tree[node] {
+            Expr::Null => self.constant(Const::Null),
+            Expr::Bool(v) => self.constant(Const::Bool(*v)),
+            Expr::Number(v) => self.constant(Const::Number(*v)),
+            Expr::String(v) => self.constant(Const::String(v.clone())),
+            Expr::Pointer(depth) => self.pointer(*depth),
+            Expr::Root => {
                 let dst = self.alloc();
                 self.emit(Op::RootEnv { dst });
                 dst
             }
-            Node::Array(items) if !items.is_empty() && Const::of(node).is_some() => {
-                let id = self.const_id(Const::of(node).unwrap_or(Const::Null));
-                let dst = self.alloc_kind(Kind::Dyn);
-                self.emit(Op::Const { dst, id });
-                dst
-            }
-            Node::Array(items) => {
+            Expr::Array(items) => {
+                if !items.is_empty() {
+                    if let Some(value) = self.tree.constant(node) {
+                        let id = self.const_id(value);
+                        let dst = self.alloc_kind(Kind::Dyn);
+                        self.emit(Op::Const { dst, id });
+                        return Ok(dst);
+                    }
+                }
                 let regs = items
                     .iter()
-                    .map(|n| self.node(n))
+                    .map(|n| self.node(*n))
                     .collect::<Result<Vec<_>>>()?;
                 self.release_all(&regs);
                 let dst = self.alloc();
@@ -1994,17 +1206,17 @@ impl<'a> LaneCompiler<'a> {
                 });
                 dst
             }
-            Node::Object(pairs) => {
+            Expr::Object(pairs) => {
                 let mut regs = Vec::with_capacity(pairs.len());
                 for (key, value) in pairs.iter() {
-                    let k = match key {
-                        Node::String(k) => ObjectKey::Static(Arc::from(*k)),
+                    let k = match &self.tree[*key] {
+                        Expr::String(k) => ObjectKey::Static(k.clone()),
                         _ => {
-                            let k = self.node(key)?;
+                            let k = self.node(*key)?;
                             ObjectKey::Reg(self.string(k))
                         }
                     };
-                    let v = self.node(value)?;
+                    let v = self.node(*value)?;
                     regs.push((k, v));
                 }
                 regs.iter().for_each(|(k, v)| {
@@ -2020,13 +1232,13 @@ impl<'a> LaneCompiler<'a> {
                 });
                 dst
             }
-            Node::Assignments { list, output } => {
+            Expr::Assignments { list, output } => {
                 self.writes_env = true;
                 let object = self.alloc();
                 self.emit(Op::AssignBegin { dst: object });
                 for (key, value) in list.iter() {
-                    let k = self.node(key)?;
-                    let v = self.node(value)?;
+                    let k = self.node(*key)?;
+                    let v = self.node(*value)?;
                     self.emit(Op::AssignStep {
                         object,
                         key: k,
@@ -2037,104 +1249,57 @@ impl<'a> LaneCompiler<'a> {
                 }
                 match output {
                     Some(output) => {
-                        let out = self.node(output)?;
+                        let out = self.node(*output)?;
                         self.release(object);
                         out
                     }
                     None => object,
                 }
             }
-            Node::Identifier(v) => match self.lookup_alias(v) {
-                Some(depth) => self.pointer(depth),
-                None => {
-                    let share = Some(format!("env:{v}"));
-                    if let Some(reg) = self.cached_load(&share) {
-                        return Ok(reg);
-                    }
-                    let hinted = self.hint(&[FetchFastTarget::String(Arc::from(*v))]);
-                    let kind = self.node_kind(node).unwrap_or(hinted);
-                    let dst = self.alloc_kind(kind);
-                    let site = self.site(Some(v.to_string()));
-                    self.emit(Op::Env {
-                        dst,
-                        key: Arc::from(*v),
-                        site,
-                    });
-                    self.remember_load(share, dst);
-                    dst
+            Expr::Identifier(v) => {
+                let share = Some(Shared::Env(v.as_ref()));
+                if let Some(reg) = self.cached_load(&share) {
+                    return Ok(reg);
                 }
-            },
-            Node::Closure { body, alias } => {
-                self.aliases.push(*alias);
-                let out = self.node(body);
-                self.aliases.pop();
-                out?
+                let hinted = self.hint_key(v.to_string());
+                let kind = node.kind.unwrap_or(hinted);
+                let dst = self.alloc_kind(kind);
+                let site = self.site(Some(v.to_string()));
+                self.emit(Op::Env {
+                    dst,
+                    key: v.clone(),
+                    site,
+                });
+                self.remember_load(share, dst);
+                dst
             }
-            Node::Parenthesized(v) => self.node(v)?,
-            Node::Member { node: n, property } => match self.member_fast(node) {
-                Some(path)
-                    if self.indexing
-                        && Self::path_key(&path).is_none()
-                        && Self::indexed(&path).is_some() =>
-                {
-                    let at = Self::indexed(&path).unwrap_or(path.len());
-                    let (head, tail) = path.split_at(at);
-                    let mut reg = self.loaded(head);
-                    for target in tail {
-                        let key = match target {
-                            FetchFastTarget::Number(index) => Const::Number(Decimal::from(*index)),
-                            FetchFastTarget::String(key) => Const::String(key.clone()),
-                            _ => Const::Null,
-                        };
-                        let b = self.constant(key);
-                        self.release(reg);
-                        self.release(b);
-                        let dst = self.alloc();
-                        self.emit(Op::Fetch { dst, a: reg, b });
-                        reg = dst;
-                    }
-                    reg
-                }
-                Some(path) => {
-                    let share = Self::path_key(&path).map(|k| format!("path:{k}"));
-                    if let Some(reg) = self.cached_load(&share) {
-                        return Ok(reg);
-                    }
-                    let hinted = self.hint(&path);
-                    let kind = self.node_kind(node).unwrap_or(hinted);
-                    let dst = self.alloc_kind(kind);
-                    let site = self.site(Self::path_key(&path));
-                    self.emit(Op::Path {
-                        dst,
-                        path: path.into(),
-                        site,
-                    });
-                    self.remember_load(share, dst);
-                    dst
-                }
-                None => match property {
-                    Node::String(key) => {
+            Expr::Closure(body) => self.node(*body)?,
+            Expr::Parenthesized(v) => self.node(*v)?,
+            Expr::Member { node: n, property } => match self.member_fast(node) {
+                Some(path) => self.loaded(path.into(), node.kind),
+                None => match &self.tree[*property] {
+                    Expr::String(key) => {
                         let hinted = match self.node_key(node) {
                             Some(k) => self.hint_key(k),
                             None => Kind::Dyn,
                         };
-                        let kind = self.node_kind(node).unwrap_or(hinted);
-                        let src = self.node(n)?;
+                        let kind = node.kind.unwrap_or(hinted);
+                        let src = self.node(*n)?;
                         self.release(src);
                         let dst = self.alloc_kind(kind);
                         let site = self.site(None);
                         self.emit(Op::Field {
                             dst,
                             src,
-                            key: Arc::from(*key),
+                            key: key.clone(),
                             site,
                             nested: false,
                         });
                         dst
                     }
                     _ => {
-                        let a = self.node(n)?;
-                        let b = self.node(property)?;
+                        let a = self.node(*n)?;
+                        let b = self.node(*property)?;
                         self.release(a);
                         self.release(b);
                         let dst = self.alloc();
@@ -2143,15 +1308,15 @@ impl<'a> LaneCompiler<'a> {
                     }
                 },
             },
-            Node::TemplateString(parts) => {
+            Expr::TemplateString(parts) => {
                 let mut regs = Vec::with_capacity(parts.len());
                 for part in parts.iter() {
-                    let arg = match part {
-                        Node::String(text) => {
-                            Input::Const(self.const_id(Const::String(Arc::from(*text))))
+                    let arg = match &self.tree[*part] {
+                        Expr::String(text) => {
+                            Input::Const(self.const_id(Const::String(text.clone())))
                         }
                         _ => {
-                            let r = self.node(part)?;
+                            let r = self.node(*part)?;
                             Input::Reg(self.string(r))
                         }
                     };
@@ -2165,10 +1330,10 @@ impl<'a> LaneCompiler<'a> {
                 });
                 dst
             }
-            Node::Slice { node, to, from } => {
-                let a = self.node(node)?;
+            Expr::Slice { node, to, from } => {
+                let a = self.node(*node)?;
                 let to = match to {
-                    Some(t) => self.node(t)?,
+                    Some(t) => self.node(*t)?,
                     None => {
                         let len = self.alloc();
                         self.emit(Op::Len { dst: len, a });
@@ -2177,7 +1342,7 @@ impl<'a> LaneCompiler<'a> {
                     }
                 };
                 let from = match from {
-                    Some(f) => self.node(f)?,
+                    Some(f) => self.node(*f)?,
                     None => self.constant(Const::Number(Decimal::ZERO)),
                 };
                 self.release_all(&[a, to, from]);
@@ -2185,14 +1350,14 @@ impl<'a> LaneCompiler<'a> {
                 self.emit(Op::Slice { dst, a, to, from });
                 dst
             }
-            Node::Interval {
+            Expr::Interval {
                 left,
                 right,
                 left_bracket,
                 right_bracket,
             } => {
-                let a = self.node(left)?;
-                let b = self.node(right)?;
+                let a = self.node(*left)?;
+                let b = self.node(*right)?;
                 self.release_all(&[a, b]);
                 let dst = self.alloc();
                 self.emit(Op::Interval {
@@ -2204,40 +1369,42 @@ impl<'a> LaneCompiler<'a> {
                 });
                 dst
             }
-            Node::Conditional {
-                condition,
-                on_true,
-                on_false,
-            } if Self::literal(on_true).is_some() && Self::literal(on_false).is_some() => {
-                let cond = self.node(condition)?;
-                let (a, b) = (Self::literal(on_true), Self::literal(on_false));
-                let (a, b) = (a.unwrap_or(Const::Null), b.unwrap_or(Const::Null));
-                let kind = Kind::shared([a.kind(), b.kind()].into_iter());
-                let (a, b) = (self.const_id(a), self.const_id(b));
-                self.release(cond);
-                let dst = self.alloc_kind(kind);
-                self.emit(Op::SelectConst { dst, cond, a, b });
-                dst
-            }
-            Node::Conditional { .. } if self.switch_arms(node).is_some() => self.switch(node)?,
-            Node::Conditional {
+            Expr::Conditional {
                 condition,
                 on_true,
                 on_false,
             } => {
-                let cond = self.node(condition)?;
+                if let Some((a, b)) = self
+                    .tree
+                    .literal(*on_true)
+                    .zip(self.tree.literal(*on_false))
+                {
+                    let cond = self.node(*condition)?;
+                    let kind = Kind::shared([a.kind(), b.kind()].into_iter());
+                    let (a, b) = (self.const_id(a), self.const_id(b));
+                    self.release(cond);
+                    let dst = self.alloc_kind(kind);
+                    self.emit(Op::SelectConst { dst, cond, a, b });
+                    return Ok(dst);
+                }
+                if let Some((subject, arms, fallback)) = self.switch_arms(node) {
+                    return self.switch(subject, arms, fallback);
+                }
+                let cond = self.node(*condition)?;
                 let (t, f) = self.branch(cond, "JumpIfFalse");
                 self.release(cond);
-                let a = self.under(t, |c| c.node(on_true))?;
-                let b = self.under(f, |c| c.node(on_false))?;
+                let a = self.under(t, |c| c.node(*on_true))?;
+                let b = self.under(f, |c| c.node(*on_false))?;
                 self.merge(t, a, b)
             }
-            Node::Unary { .. } if Const::number(node).is_some() => {
-                let n = Const::number(node).unwrap_or_default();
-                self.constant(Const::Number(n))
-            }
-            Node::Unary { node, operator } => {
-                let a = self.node(node)?;
+            Expr::Unary {
+                node: inner,
+                operator,
+            } => {
+                if let Some(n) = self.tree.number(node) {
+                    return Ok(self.constant(Const::Number(n)));
+                }
+                let a = self.node(*inner)?;
                 match *operator {
                     Operator::Arithmetic(ArithmeticOperator::Add) => a,
                     Operator::Arithmetic(ArithmeticOperator::Subtract) => {
@@ -2253,12 +1420,16 @@ impl<'a> LaneCompiler<'a> {
                     }
                 }
             }
-            Node::Binary {
+            Expr::Binary {
                 left,
                 right,
                 operator,
-            } => self.binary_node(left, *operator, right)?,
-            Node::FunctionCall { kind, arguments } => match kind {
+            } => self.binary_node(*left, *operator, *right)?,
+            Expr::FunctionCall {
+                kind,
+                arguments,
+                draw,
+            } => match kind {
                 FunctionKind::Internal(_) | FunctionKind::Deprecated(_) => {
                     let function = FunctionRegistry::get_definition(kind).ok_or_else(|| {
                         CompilerError::UnknownFunction {
@@ -2276,23 +1447,19 @@ impl<'a> LaneCompiler<'a> {
                     if let (
                         FunctionKind::Internal(f @ (InternalFunction::Max | InternalFunction::Min)),
                         [node],
-                    ) = (kind, arguments)
+                    ) = (kind, arguments.as_ref())
                     {
-                        if let Node::Array(items) = node {
+                        if let Expr::Array(items) = &self.tree[*node] {
                             if !items.is_empty() {
                                 return self.extreme(kind, *f == InternalFunction::Max, items);
                             }
                         }
                     }
-                    if let FunctionKind::Internal(InternalFunction::Rand) = kind {
-                        let draw = self
-                            .draws
-                            .get(&(node as *const Node as usize))
-                            .copied()
-                            .unwrap_or_default();
+                    if Effect::function(kind) == Effect::Random {
+                        let draw = Site::new(self.label, *draw);
                         let args = arguments
                             .iter()
-                            .map(|a| self.arg(a))
+                            .map(|a| self.arg(*a))
                             .collect::<Result<Vec<_>>>()?;
                         return Ok(self.drawn(kind.clone(), args, draw));
                     }
@@ -2306,27 +1473,32 @@ impl<'a> LaneCompiler<'a> {
                             | InternalFunction::Min
                             | InternalFunction::Max),
                         ),
-                        [Node::FunctionCall {
-                            kind: FunctionKind::Closure(ClosureFunction::Map),
-                            ..
-                        }],
-                    ) = (kind, *arguments)
+                        [item],
+                    ) = (kind, arguments.as_ref())
                     {
-                        let (start, mask) = (self.top().program.steps.len(), self.top().mask);
-                        let args = arguments
-                            .iter()
-                            .map(|a| self.arg(a))
-                            .collect::<Result<Vec<_>>>()?;
-                        let dst = self.call(kind.clone(), args);
-                        self.fold_region(start, mask, *function, dst);
-                        return Ok(dst);
+                        if matches!(
+                            self.tree[*item],
+                            Expr::FunctionCall {
+                                kind: FunctionKind::Closure(ClosureFunction::Map),
+                                ..
+                            }
+                        ) {
+                            let (start, mask) = (self.top().program.steps.len(), self.top().mask);
+                            let args = arguments
+                                .iter()
+                                .map(|a| self.arg(*a))
+                                .collect::<Result<Vec<_>>>()?;
+                            let dst = self.call(kind.clone(), args);
+                            self.top().fold_region(start, mask, *function, dst);
+                            return Ok(dst);
+                        }
                     }
                     let args = arguments
                         .iter()
-                        .map(|a| self.arg(a))
+                        .map(|a| self.arg(*a))
                         .collect::<Result<Vec<_>>>()?;
                     let dst = self.call(kind.clone(), args);
-                    self.quotient();
+                    self.top().quotient();
                     dst
                 }
                 FunctionKind::Closure(closure) => {
@@ -2339,14 +1511,7 @@ impl<'a> LaneCompiler<'a> {
                         })
                     };
                     let list_node = argument(0)?;
-                    let (unguarded, coalesced) = match list_node {
-                        Node::Binary {
-                            left,
-                            operator: Operator::Logical(LogicalOperator::NullishCoalescing),
-                            right: Node::Array([]),
-                        } => (*left, true),
-                        node => (node, false),
-                    };
+                    let (unguarded, coalesced) = self.tree.list_input(list_node);
                     let element_key = self.node_key(unguarded).map(|k| format!("{k}[]"));
                     let guarded = coalesced && self.load_of(unguarded).is_some();
                     let list_node = if guarded { unguarded } else { list_node };
@@ -2358,23 +1523,21 @@ impl<'a> LaneCompiler<'a> {
                         None => self.node(list_node)?,
                     };
                     let body = argument(1)?;
-                    let (body, alias) = match body {
-                        Node::Closure { body, alias } => (*body, *alias),
-                        other => (other, None),
+                    let body = match self.tree[body] {
+                        Expr::Closure(inner) => inner,
+                        _ => body,
                     };
-                    let sequential = self.has_assignments(body);
+                    let sequential = body.effects.assigns();
                     let hinted = match element_key.clone() {
                         Some(key) => self.hint_key(key),
                         None => Kind::Dyn,
                     };
-                    let element_kind = self.element_kind(list_node).unwrap_or(hinted);
+                    let element_kind = list_node.element.unwrap_or(hinted);
                     let mut child = Builder::default();
-                    child.program.element = Some(child.pin(element_kind));
+                    child.program.element = Some(child.registers.pin(element_kind));
                     child.element_key = element_key;
                     self.stack.push(child);
-                    self.aliases.push(alias);
                     let out = self.node(body);
-                    self.aliases.pop();
                     let mut child = self.stack.pop().unwrap_or_default();
                     child.program.out = out?;
                     let imports: Box<[(Reg, Reg)]> = std::mem::take(&mut child.imports).into();
@@ -2404,7 +1567,7 @@ impl<'a> LaneCompiler<'a> {
                     dst
                 }
             },
-            Node::MethodCall {
+            Expr::MethodCall {
                 kind,
                 this,
                 arguments,
@@ -2414,7 +1577,7 @@ impl<'a> LaneCompiler<'a> {
                         name: kind.to_string(),
                     }
                 })?;
-                let this = self.node(this)?;
+                let this = self.node(*this)?;
                 let min = method.required_parameters() - 1;
                 let max = min + method.optional_parameters();
                 if arguments.len() < min || arguments.len() > max {
@@ -2425,7 +1588,7 @@ impl<'a> LaneCompiler<'a> {
                 }
                 let mut args = vec![Input::Reg(this)];
                 for a in arguments.iter() {
-                    args.push(self.arg(a)?);
+                    args.push(self.arg(*a)?);
                 }
                 self.release_args(&args);
                 let dst = self.alloc_kind(Self::returns(&method.return_type()));
@@ -2436,59 +1599,55 @@ impl<'a> LaneCompiler<'a> {
                 });
                 dst
             }
-            Node::Error { .. } => return Err(CompilerError::UnexpectedErrorNode),
+            Expr::Error => return Err(CompilerError::UnexpectedErrorNode),
         })
     }
 
-    fn equalities(
-        &self,
-        left: &'a Node<'a>,
-        right: &'a Node<'a>,
-    ) -> Option<(&'a Node<'a>, Vec<Const>)> {
+    fn equalities(&self, left: Id, right: Id) -> Option<(Id, Vec<Const>)> {
         let mut leaves = Vec::new();
-        Self::or_leaves(left, &mut leaves);
-        Self::or_leaves(right, &mut leaves);
-        let mut subject: Option<(&'a Node<'a>, String)> = None;
+        self.or_leaves(left, &mut leaves);
+        self.or_leaves(right, &mut leaves);
+        let mut subject: Option<(Id, String)> = None;
         let mut values = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            let Node::Binary {
+            let Expr::Binary {
                 left: l,
                 operator: Operator::Comparison(ComparisonOperator::Equal),
                 right: r,
-            } = leaf
+            } = &self.tree[leaf]
             else {
                 return None;
             };
-            let key = self.node_key(l)?;
+            let key = self.node_key(*l)?;
             match &subject {
                 Some((_, k)) if *k != key => return None,
                 Some(_) => {}
                 None => subject = Some((*l, key)),
             }
-            values.push(Self::literal(r)?);
+            values.push(self.tree.literal(*r)?);
         }
         subject.map(|(node, _)| (node, values))
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn or_leaves(node: &'a Node<'a>, out: &mut Vec<&'a Node<'a>>) {
-        match node {
-            Node::Binary {
+    fn or_leaves(&self, node: Id, out: &mut Vec<Id>) {
+        match &self.tree[node] {
+            Expr::Binary {
                 left,
                 operator: Operator::Logical(LogicalOperator::Or),
                 right,
             } => {
-                Self::or_leaves(left, out);
-                Self::or_leaves(right, out);
+                self.or_leaves(*left, out);
+                self.or_leaves(*right, out);
             }
-            Node::Parenthesized(inner) => Self::or_leaves(inner, out),
-            other => out.push(other),
+            Expr::Parenthesized(inner) => self.or_leaves(*inner, out),
+            _ => out.push(node),
         }
     }
 
-    fn operand(&mut self, op: Binary, node: &'a Node<'a>) -> Result<Reg> {
-        match (op, node) {
-            (Binary::In, Node::Array(_)) => match Const::of(node) {
+    fn operand(&mut self, op: Binary, node: Id) -> Result<Reg> {
+        match (op, &self.tree[node]) {
+            (Binary::In, Expr::Array(_)) => match self.tree.constant(node) {
                 Some(value) => Ok(self.constant(value)),
                 None => self.node(node),
             },
@@ -2496,12 +1655,7 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
-    fn binary_node(
-        &mut self,
-        left: &'a Node<'a>,
-        operator: Operator,
-        right: &'a Node<'a>,
-    ) -> Result<Reg> {
+    fn binary_node(&mut self, left: Id, operator: Operator, right: Id) -> Result<Reg> {
         let simple = |op: Binary| Some(op);
         let op = match operator {
             Operator::Comparison(ComparisonOperator::Equal) => simple(Binary::Equal),
@@ -2541,7 +1695,7 @@ impl<'a> LaneCompiler<'a> {
         }
 
         Ok(match operator {
-            Operator::Comparison(ComparisonOperator::NotEqual) => match Self::literal(right) {
+            Operator::Comparison(ComparisonOperator::NotEqual) => match self.tree.literal(right) {
                 Some(value) => self.compare_const(left, value, true)?,
                 None => {
                     let eq = self.typed_binary(Binary::Equal, left, right)?;
@@ -2566,7 +1720,7 @@ impl<'a> LaneCompiler<'a> {
             }
             Operator::Logical(LogicalOperator::NullishCoalescing) => {
                 let a = self.node(left)?;
-                if let Some(value) = Const::of(right) {
+                if let Some(value) = self.tree.constant(right) {
                     let kind = match (&value, self.kind(a)) {
                         (Const::Number(_), Kind::Num | Kind::Dyn) => Kind::Num,
                         (Const::Bool(_), Kind::Bool | Kind::Dyn) => Kind::Bool,

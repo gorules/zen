@@ -6134,6 +6134,7 @@ dependencies = [
  "csv",
  "humantime",
  "iana-time-zone",
+ "itoa",
  "nohash-hasher",
  "once_cell",
  "recursive",
@@ -6236,6 +6237,7 @@ version = "2.1.8"
 dependencies = [
  "ahash 0.8.12",
  "hipstr",
+ "indexmap",
  "nohash-hasher",
  "recursive",
  "rust_decimal",

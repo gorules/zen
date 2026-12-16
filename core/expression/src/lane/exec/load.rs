@@ -527,6 +527,49 @@ impl Executor {
         }
     }
 
+    /// Resolve a list offset and, when possible, the child field once per
+    /// block. Unselected elements and sibling fields need no Variables.
+    #[inline(never)]
+    pub(super) fn indexed<M: LaneSet>(
+        dst: Reg,
+        column: &Column,
+        path: &[FetchFastTarget],
+        active: M,
+        f: &mut Frame<M>,
+        base: usize,
+    ) {
+        let (Some(child), [FetchFastTarget::Number(index), tail @ ..]) = (column.items(), path)
+        else {
+            for lane in Lanes::of(active) {
+                let value = column.variable(base + f.rows[lane] as usize);
+                f.set(dst, lane, path.iter().fold(value, Ops::member));
+            }
+            return;
+        };
+        let (value, rest) = match (child.values, tail) {
+            (Values::Struct { fields, .. }, [FetchFastTarget::String(key), rest @ ..]) => {
+                let mut matches = fields.iter().filter(|(name, _)| *name == key.as_ref());
+                match (matches.next(), matches.next()) {
+                    (Some((_, field)), None) => (*field, rest),
+                    _ => (child, tail),
+                }
+            }
+            _ => (child, tail),
+        };
+        for lane in Lanes::of(active) {
+            let row = base + f.rows[lane] as usize;
+            let item = column.range(row).and_then(|(start, end)| {
+                let n = start.checked_add(*index as usize)?;
+                (n < end && child.valid(n)).then_some(n)
+            });
+            let result = match item {
+                Some(n) => rest.iter().fold(value.variable(n), Ops::member),
+                None => Variable::Null,
+            };
+            f.set(dst, lane, result);
+        }
+    }
+
     #[inline(never)]
     pub(super) fn path<M: LaneSet>(
         dst: &Reg,

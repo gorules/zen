@@ -231,7 +231,12 @@ impl Executor {
                         };
                         let start = f.arena.len();
                         match &date.0 {
-                            Some(date_time) => pattern.write(date_time, &format, &mut f.arena),
+                            Some(date_time) => {
+                                if pattern.write(date_time, &format, &mut f.arena).is_err() {
+                                    f.arena.truncate(start);
+                                    continue;
+                                }
+                            }
                             None => f.arena.push_str("Invalid date"),
                         }
                         match f.arena.len() - start > Frame::<M>::INLINE_TEXT {

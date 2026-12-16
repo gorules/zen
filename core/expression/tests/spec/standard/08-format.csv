@@ -68,14 +68,14 @@ d('2021-01-03').format('%U %W %V %G');;'01 00 53 2020'
 d('0987-06-05').format('%Y %y %C');;'0987 87 09'
 d('1969-12-31 23:59:59').format('%s');;'-1'
 # invalid specifiers are evaluation errors, not panics
-d('2023-10-05').format('%Q');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d('2023-10-05').format('%');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d('2023-10-05').format('%E');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d('2023-10-05').format('%#z');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d('2023-10-05').format('%-');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d('2023-10-05').format('%^A');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d('2023-10-05').format('%#Z');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d('2023-10-05').format('%a%');;!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
+d('2023-10-05').format('%Q');;!error
+d('2023-10-05').format('%');;!error
+d('2023-10-05').format('%E');;!error
+d('2023-10-05').format('%#z');;!error
+d('2023-10-05').format('%-');;!error
+d('2023-10-05').format('%^A');;!error
+d('2023-10-05').format('%#Z');;!error
+d('2023-10-05').format('%a%');;!error
 d('2023-10-05').format(null);;!error
 d('2023-10-05').format(1);;!error
 # format with zones
@@ -110,10 +110,10 @@ d(s).format('%Y-%m-%d');{};'Invalid date'
 d(s).format(f);{s: '2023-10-15 13:45', f: '%H:%M'};'13:45'
 d(s).format(f);{s: '2023-10-15 13:45', f: '%d/%m/%Y'};'15/10/2023'
 d(s).format(f);{s: '2023-10-15 13:45', f: '%A'};'Sunday'
-d(s).format(f);{s: '2023-10-15 13:45', f: '%Q'};!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d(s).format(f);{s: '2023-10-15 13:45', f: '%'};!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d(s).format(f);{s: '2023-10-15 13:45', f: '%-'};!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
-d(s).format(f);{s: '2023-10-15 13:45', f: '%a%'};!error;bug: an unknown format specifier panics inside chrono instead of raising an evaluation error
+d(s).format(f);{s: '2023-10-15 13:45', f: '%Q'};!error
+d(s).format(f);{s: '2023-10-15 13:45', f: '%'};!error
+d(s).format(f);{s: '2023-10-15 13:45', f: '%-'};!error
+d(s).format(f);{s: '2023-10-15 13:45', f: '%a%'};!error
 d(s).format(f);{s: '2023-10-15 13:45', f: null};!error
 d(s, 'Europe/Berlin').format('%H:%M %z');{s: '2025-03-30 01:59'};'01:59 +0100'
 d(s, 'Europe/Berlin').format('%H:%M %z');{s: '2025-03-30 03:00'};'03:00 +0200'

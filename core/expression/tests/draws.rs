@@ -230,3 +230,18 @@ fn sessions_locate_each_evaluation() {
     assert_eq!(alone.run_standard("rand(1000000)").unwrap(), y);
     assert_ne!(x, y);
 }
+
+#[test]
+fn specialization_preserves_shared_and_independent_draw_sites() {
+    use zen_expression::lane::Term;
+
+    // The two references to $ must stay linked across intervening nodes.
+    let term = Term::bind(
+        Term::text("[$, n, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, $, rand(1000000)]"),
+        Term::text("rand(1000000)"),
+        Term::Bool(false),
+    );
+    let program = LaneProgram::compile_term(&term, 17).unwrap();
+    let specialized = program.specialize(&[scope(4)]).unwrap();
+    assert_eq!(run(&program, &seeded(73)), run(&specialized, &seeded(73)));
+}

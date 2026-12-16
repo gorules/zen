@@ -618,7 +618,7 @@ pub(crate) mod imp {
             .transpose()?
             .unwrap_or(0);
 
-        Ok(V::Number(a.trunc_with_scale(dp)))
+        Ok(V::Number(a.trunc_with_scale(dp.min(Decimal::MAX_SCALE))))
     }
 
     pub fn rand(args: Arguments) -> anyhow::Result<V> {

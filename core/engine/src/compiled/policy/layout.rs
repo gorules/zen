@@ -66,11 +66,13 @@ pub(super) fn groups<'a>(inputs: impl Iterator<Item = &'a Variable>) -> Vec<Vec<
 
 // Dense native columns already share a layout. A nullable parent or an
 // opaque container can hide a different set of member paths in each row.
-pub(super) fn irregular(columns: &Columns) -> bool {
-    columns.iter().any(|(path, column)| {
-        path.contains('\\')
+pub(super) fn irregular(plan: &super::PolicyPlan, columns: &Columns) -> bool {
+    let mut nullable = false;
+    let complex = columns.iter().any(|(path, column)| {
+        let validity = Bits::partial(column.validity, columns.rows);
+        nullable |= validity.is_some();
+        path.contains(['\\', '['])
             || path.split('.').any(str::is_empty)
-            || Bits::partial(column.validity, columns.rows).is_some()
             || match column.values {
                 Values::Struct { .. } => true,
                 Values::List {
@@ -83,19 +85,58 @@ pub(super) fn irregular(columns: &Columns) -> bool {
                     }),
                     _ => false,
                 },
-                Values::Any(values) => mixed(&values[..columns.rows.min(values.len())]),
+                Values::Any(values) => mixed(&values[..columns.rows.min(values.len())], validity),
                 _ => false,
             }
-    })
+    });
+    if complex || !nullable {
+        return complex;
+    }
+    // A refused member expression must only fail rows where that
+    // member exists. A whole-column refusal cannot express that mask.
+    if plan
+        .flats()
+        .any(|block| block.iteration.is_some() && block.refused().is_some())
+    {
+        return true;
+    }
+    // A missing leaf is already represented by its validity bit. Only
+    // split when an enclosing record can disappear on some rows.
+    let mut parents = HashMap::<&str, Vec<u64>>::default();
+    for (path, column) in columns.iter() {
+        let Some((parent, _)) = path.rsplit_once('.') else {
+            continue;
+        };
+        let bits = parents
+            .entry(parent)
+            .or_insert_with(|| vec![0; columns.rows.div_ceil(64)]);
+        match column.validity {
+            None => bits.fill(u64::MAX),
+            Some((valid, offset)) => {
+                for (word, source) in bits
+                    .iter_mut()
+                    .zip(Bits::window(valid, offset, columns.rows))
+                {
+                    *word |= source;
+                }
+            }
+        }
+    }
+    parents
+        .values()
+        .any(|bits| !Bits::full(bits, 0, columns.rows))
 }
 
 // Empty lists introduce no fields. Keep them in the same physical run as
 // nonempty lists of a uniform shape, including variable-length list offsets.
-fn mixed(values: &[Variable]) -> bool {
+fn mixed(values: &[Variable], validity: Option<(&[u64], usize)>) -> bool {
     let mut expected = None;
     let mut shape = Layout::default();
     let mut lists = None;
-    for value in values {
+    for (row, value) in values.iter().enumerate() {
+        if validity.is_some_and(|(bits, offset)| !Bits::get(bits, row + offset)) {
+            continue;
+        }
         let list = matches!(value, Variable::Array(_));
         if *lists.get_or_insert(list) != list {
             return true;

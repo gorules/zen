@@ -3671,3 +3671,58 @@ fn null_member_parents_prevent_forwarding_uncommitted_match_results() {
         );
     }
 }
+
+#[test]
+fn a_scalar_condition_can_enumerate_a_committed_null_in_a_pool() {
+    let policy = r#"{
+        models: {cart: {refs: "&part[]"}, part: {id: "string"}},
+        blocks: [
+            {match: "part.tag", arms: [["part.id != 'other'", "null"], ["", "7"]]},
+            {match: "part.quantity", arms: [["true", "4"]]},
+            {table: "read", inputs: [""], outputs: ["cart.seen"], hit: "first",
+             rules: [["'tag' in keys(cart.refs[0])", "1"], ["", "number(cart.refs[0].id)"]]}
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    for trace in [true, false] {
+        let req = EvaluateRequest {
+            goals: vec![
+                "part.tag".into(),
+                "part.quantity".into(),
+                "cart.seen".into(),
+            ],
+            trace,
+            ..request(json!({"cart":{"refs":["8"]},"part":[{"id":"8"}]}).into())
+        };
+        let out = ws
+            .evaluate_pinned(&req, &options())
+            .unwrap()
+            .output
+            .to_value();
+        assert_eq!(out["cart"]["seen"], 1);
+        assert_eq!(out["cart"]["refs"][0].get("tag"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn a_projected_alias_observes_later_member_commits() {
+    let policy = r#"{
+        models: {line: {n: "number"}},
+        globals: {settings: {lines: "line[]"}},
+        blocks: [
+            {expression: "early", value: "lines ?? []"},
+            {expression: "counts", value: "[len(early)]"},
+            {expression: "line.amount", value: "line.n * 2"},
+            {table: "price", inputs: ["line.n"], outputs: ["line.fee"], rules: [["", "line.amount + 1"]]},
+            {expression: "observed", value: "[sum(map(early, #.fee ?? -1)), sum(map(lines, #.fee ?? -1)), counts[0]]"}
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let built = Built::new(&[json!({"lines":[]}), json!({"lines":[{"n":5}]})]).unwrap();
+    let columns = built.columns();
+    let out = ws
+        .evaluate_columns_pinned(&Arc::from(PATH), &["observed".into()], &columns, &options())
+        .unwrap();
+    assert_eq!(out.row(0).to_value()["observed"], json!([0, 0, 0]));
+    assert_eq!(out.row(1).to_value()["observed"], json!([11, 11, 1]));
+}

@@ -31,7 +31,12 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .iter()
                 .position(|e| e.active && e.path.as_ref() == key)
                 .is_some_and(|at| {
-                    (!scalar || !self.sheet.entities[at].flat()) && self.escaping(at, program)
+                    // A scalar result can still enumerate a complete record, e.g.
+                    // keys(refs[0]). A typed struct has only value validity and
+                    // cannot distinguish a committed null from an absent field.
+                    let entity = &self.sheet.entities[at];
+                    (!scalar || !entity.flat() || entity.fields.iter().any(|f| !f.input))
+                        && self.escaping(at, program)
                 })
         });
         if cached {

@@ -277,7 +277,7 @@ impl PolicyPlan {
         context: &EvaluationContext,
         traced: bool,
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
-        if columns.rows != 0 && super::super::layout::irregular(columns) {
+        if columns.rows != 0 && super::super::layout::irregular(self, columns) {
             return self.evaluate_layouts(artifact, policy_path, goals, columns, context, traced);
         }
         let uniform = |_| traced;

@@ -912,6 +912,11 @@ impl<'s, 'a> Pass<'s, 'a> {
     ) {
         self.wrote(key, &leaf, kids, Some(at));
         if let Some(Some(field)) = self.field_of(at, key) {
+            // Lists returned earlier can alias these materialized items.
+            // Their identity is stable but their projected columns are stale.
+            if self.sheet.entities[at].cached() {
+                self.listed.clear();
+            }
             self.sheet.entities[at].write(field.clone(), Self::settled(leaf), kids);
             self.sheet.relink(at, &field);
         }

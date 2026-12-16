@@ -643,7 +643,13 @@ impl CellSet {
         readings.iter().enumerate().any(|(at, (here, there))| {
             readings[at + 1..].iter().any(|(other, elsewhere)| {
                 match (here != there, other != elsewhere) {
-                    (true, true) | (false, false) => here == other,
+                    // A forward zone transition can normalize distinct
+                    // wall times to the same instant, including skipped days.
+                    (true, true) => match (here.0, other.0) {
+                        (Some(a), Some(b)) => a.timestamp().abs_diff(b.timestamp()) <= 86400,
+                        _ => true,
+                    },
+                    (false, false) => here == other,
                     _ => true,
                 }
             })

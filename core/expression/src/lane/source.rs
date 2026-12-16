@@ -212,6 +212,81 @@ impl SourceInfo {
         Self::parses(&out, unary).then_some(out)
     }
 
+    /// Whether an output can contain a reference into its input. An
+    /// aggregate can read an entire list yet return only a scalar.
+    pub fn retains_input(source: &str, projected: impl Fn(&str) -> bool) -> bool {
+        if source.trim().is_empty() || Self::plain(source).is_some() {
+            return false;
+        }
+        let bump = Bump::new();
+        let mut lexer = Lexer::new();
+        let Ok(tokens) = lexer.tokenize(&bump, source) else {
+            return true;
+        };
+        let Ok(parser) = Parser::try_new(&tokens, &bump) else {
+            return true;
+        };
+        let parsed = parser.standard().parse();
+        parsed.error().is_err() || Self::retains_node(parsed.root, &projected)
+    }
+
+    fn retains_node(node: &Node, projected: &impl Fn(&str) -> bool) -> bool {
+        use crate::functions::ClosureFunction;
+        match node {
+            Node::Parenthesized(n) | Node::Closure { body: n, .. } => {
+                Self::retains_node(n, projected)
+            }
+            Node::Object(fields) => fields.iter().any(|(_, v)| match v {
+                Node::Member {
+                    property: Node::String(key),
+                    ..
+                } => projected(key),
+                _ => Self::retains_node(v, projected),
+            }),
+            Node::Array(values) => values.iter().any(|v| Self::retains_node(v, projected)),
+            Node::Conditional {
+                on_true, on_false, ..
+            } => Self::retains_node(on_true, projected) || Self::retains_node(on_false, projected),
+            Node::FunctionCall {
+                kind: FunctionKind::Closure(f),
+                arguments,
+            } => match f {
+                ClosureFunction::Some
+                | ClosureFunction::None
+                | ClosureFunction::One
+                | ClosureFunction::All
+                | ClosureFunction::Count => false,
+                ClosureFunction::Filter => true,
+                ClosureFunction::Map | ClosureFunction::FlatMap => {
+                    arguments.last().is_some_and(|body| match body {
+                        Node::Closure {
+                            body:
+                                Node::Member {
+                                    property: Node::String(key),
+                                    ..
+                                },
+                            ..
+                        } => projected(key),
+                        _ => Self::retains_node(body, projected),
+                    })
+                }
+            },
+            Node::FunctionCall {
+                kind:
+                    FunctionKind::Internal(
+                        InternalFunction::Len
+                        | InternalFunction::Sum
+                        | InternalFunction::Avg
+                        | InternalFunction::Min
+                        | InternalFunction::Max,
+                    ),
+                ..
+            } => false,
+            Node::MethodCall { .. } => false,
+            _ => !Self::scalar_node(node),
+        }
+    }
+
     pub fn scalar(source: &str) -> bool {
         if source.trim().is_empty() {
             return true;

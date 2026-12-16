@@ -7,6 +7,7 @@ mod gate;
 mod lane;
 mod member;
 mod output;
+mod records;
 mod refs;
 mod sheet;
 mod table;
@@ -387,7 +388,20 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     fn write(&mut self, key: &Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
         self.wrote(key, &leaf, positions, None);
-        if !key.is_empty() {
+        if key.is_empty() {
+            return;
+        }
+        // A computed date fallback may be consumed by a dependent policy
+        // even when the declared entity is null. Keep the computed column
+        // available to readers. Materializing the row still preserves null.
+        let schema = &self.artifact.input_schema;
+        if schema.has_dates()
+            && key.split_once('.').is_some_and(|(root, field)| {
+                !field.contains('.') && schema.root(root) && schema.dates_at(root).is_some()
+            })
+        {
+            self.sheet.commit(key.clone(), leaf, positions);
+        } else {
             self.sheet.write(key.clone(), leaf, positions);
         }
     }
@@ -425,11 +439,11 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn event(&mut self, event: Event, positions: &[usize]) {
-        self.recorded(event, positions);
         let plan = self.plan;
         let block = match event {
             Event::Select(block) | Event::Commit(block) => block,
         };
+        self.recorded(event, positions);
         if let Some(owner) = &self.owners[block] {
             if self.absent.contains(owner) {
                 return;

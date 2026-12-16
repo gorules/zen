@@ -58,7 +58,7 @@ impl Artifact {
     }
 }
 
-pub(crate) type Iteration = (Arc<str>, Arc<str>, Option<Arc<str>>);
+pub(crate) use crate::policy::record::Iteration;
 
 type Evaluated = Result<EvaluationResult, EvaluationError>;
 

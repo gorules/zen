@@ -857,7 +857,7 @@ impl<'a> Sheet<'a> {
         self.commit(path, leaf, positions)
     }
 
-    fn commit(&mut self, path: Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
+    pub(super) fn commit(&mut self, path: Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
         let present: Option<Rc<[u64]>> = match positions.len() == self.rows {
             true => None,
             false => {

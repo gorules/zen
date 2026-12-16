@@ -99,7 +99,7 @@ impl Rooted {
             })
     }
 
-    fn programs(plan: &BlockPlan) -> Option<Vec<&LaneProgram>> {
+    pub(super) fn programs(plan: &BlockPlan) -> Option<Vec<&LaneProgram>> {
         match (plan.native(), &plan.table) {
             (Some(native), _) => Some(match native {
                 Native::Expression { program, .. } => vec![program.as_ref()],

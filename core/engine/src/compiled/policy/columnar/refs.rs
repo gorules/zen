@@ -417,6 +417,11 @@ impl PolicyPlan {
                 Some((_, pool)) => pool.clone(),
                 None => {
                     let pool = Self::pool(sheet, columns, &field.target)?;
+                    if pool.entity(sheet).is_some_and(|entity| {
+                        entity.fields.iter().any(|field| field.name.contains('\\'))
+                    }) {
+                        return None;
+                    }
                     pools.push((field.target.clone(), pool.clone()));
                     pool
                 }

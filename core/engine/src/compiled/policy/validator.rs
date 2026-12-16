@@ -176,6 +176,17 @@ impl InputSchema {
         })
     }
 
+    pub(crate) fn rootless(&self) -> bool {
+        self.roots.is_empty()
+            && self.globals.is_empty()
+            && self.ref_targets.is_empty()
+            && !self.entities.is_empty()
+    }
+
+    pub(crate) fn anchor(&self, name: &str) -> bool {
+        self.root(name) || self.globals.contains_key(name) || self.ref_targets.contains(name)
+    }
+
     pub(crate) fn root(&self, name: &str) -> bool {
         self.roots.contains(name)
     }

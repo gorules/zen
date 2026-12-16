@@ -19,7 +19,7 @@ use zen_expression::lane::Columns;
 use zen_expression::Variable;
 
 impl PolicyPlan {
-    fn safe(&self, artifact: &EvalArtifact) -> &[Iteration] {
+    pub(super) fn safe(&self, artifact: &EvalArtifact) -> &[Iteration] {
         self.safe.get_or_init(|| {
             let mut found: Vec<Iteration> = Vec::new();
             for (name, path, owner) in self.flats().filter_map(|plan| plan.iteration.as_ref()) {
@@ -406,6 +406,19 @@ impl PolicyPlan {
             goals: goals.to_vec(),
             trace: false,
         };
+        let records = || {
+            self.records(
+                artifact,
+                policy_path,
+                &request,
+                &input,
+                validated,
+                tracing.as_ref(),
+            )
+        };
+        if self.needs_records(artifact) || columns.iter().any(|(path, _)| path.is_empty()) {
+            return records();
+        }
         let unsupported = |why: &str| -> ColumnarOutput<'a> {
             let reason: Arc<str> = Arc::from(why);
             output(
@@ -429,26 +442,57 @@ impl PolicyPlan {
         let mut errors = Failures::new(rows);
         self.spread(artifact, &mut sheet, columns);
         sheet.entities = self.entities(artifact, &mut sheet, columns);
+        if columns.iter().any(|(key, column)| {
+            use zen_expression::lane::Values;
+            let member = self
+                .plans
+                .iter()
+                .filter_map(|p| p.iteration.as_ref())
+                .any(|(_, path, _)| *key == path.as_ref());
+            if !matches!(column.values, Values::Any(_)) {
+                return member
+                    && !matches!(
+                        column.values,
+                        Values::Struct { .. }
+                            | Values::List {
+                                child: zen_expression::lane::Dictionary::Column(_),
+                                ..
+                            }
+                    )
+                    && !artifact
+                        .reference_fields
+                        .iter()
+                        .any(|f| f.path.as_ref() == *key);
+            }
+            let parent = artifact
+                .reference_fields
+                .iter()
+                .any(|f| zen_types::path::DotPath::under(&f.path, key));
+            (member || parent)
+                && (0..rows).any(|row| {
+                    let invalid = |v: &Variable| {
+                        v.as_object().is_some_and(|o| {
+                            o.borrow()
+                                .keys()
+                                .any(|k| !zen_types::path::DotPath::plain(k.as_ref()))
+                        })
+                    };
+                    let value = column.variable(row);
+                    match &value {
+                        Variable::Array(items) => items.borrow().iter().any(|v| {
+                            invalid(v) || !matches!(v, Variable::Object(_) | Variable::Null)
+                        }),
+                        Variable::Object(_) => invalid(&value),
+                        Variable::Null => false,
+                        _ => member,
+                    }
+                })
+        }) {
+            return records();
+        }
         let unresolved = self.references(artifact, &mut sheet, columns, context.timezone());
         if !artifact.reference_fields.is_empty() && unresolved.is_none() {
-            let reason: Arc<str> = Arc::from("reference fields");
-            let output = output(
-                rows,
-                Vec::new(),
-                (0..rows)
-                    .map(|row| {
-                        let req = request(row);
-                        Some(
-                            match artifact.stored(&req, context.timezone(), false, validated) {
-                                Err(error) => error,
-                                Ok(_) => EvaluationError::Unsupported(reason.clone()),
-                            },
-                        )
-                    })
-                    .collect(),
-                Paths::default(),
-            );
-            return (output, Rendered::default());
+            return records();
         }
         if Census::on() {
             self.unentitied(artifact, &sheet);

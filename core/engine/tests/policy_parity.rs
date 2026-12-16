@@ -3726,3 +3726,77 @@ fn a_projected_alias_observes_later_member_commits() {
     assert_eq!(out.row(0).to_value()["observed"], json!([0, 0, 0]));
     assert_eq!(out.row(1).to_value()["observed"], json!([11, 11, 1]));
 }
+
+#[test]
+fn policy_copies_observe_later_writes_to_the_selected_receiver() {
+    let policy = r#"{
+        models: {cart: {picks: "&product[]"}, product: {id: "string", price: "number"}},
+        blocks: [
+            {expression: "cart.saved", value: "map(cart.picks as p, {pick: p, price: p.price})"},
+            {expression: "product.tax", value: "product.price * 2"},
+        ]
+    }"#;
+    everywhere_matches_version_one(
+        policy,
+        vec![
+            json!({"cart":{"picks":["b","a","b"]},"product":[{"id":"a","price":3},{"id":"b","price":1}]}),
+            json!({"cart":{"picks":[]},"product":[]}),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn a_later_parent_table_write_replaces_an_earlier_child() {
+    let policy = r#"{
+        models: {p: {n: "number"}},
+        blocks: [
+            {table:"patch",inputs:["p.n"],outputs:["p.dst","p.dst.x","p.dst"],rules:[["2","{}","1","{}"]]},
+        ]
+    }"#;
+    everywhere_matches_version_one(
+        policy,
+        vec![json!({"p":{"n":2}}), json!({"p":{"n":1}})],
+        true,
+    );
+}
+
+#[test]
+fn a_date_fallback_remains_readable_without_replacing_a_null_entity() {
+    let policy = r#"{
+        models: {event: {at: "date?"}, report: {id: "string"}},
+        blocks: [
+            {expression: "event.start", value: "event.at ?? d()"},
+            {expression: "event.next", value: "event.start.add(1, 'day')"},
+            {expression: "report.day", value: "event.next.format('%Y-%m-%d')"},
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let rows = [
+        json!({"event":null, "report":{"id":"a"}}),
+        json!({"event":{"at":"2025-04-01"}, "report":{"id":"b"}}),
+        json!({"event":{"at":"invalid"}, "report":{"id":"c"}}),
+    ];
+    let built = Built::new(&rows).unwrap();
+    let columns = built.columns();
+    let output = ws
+        .evaluate_columns_pinned(&Arc::from(PATH), &[], &columns, &options())
+        .unwrap();
+    for (at, day) in ["2025-03-21", "2025-04-02"].iter().enumerate() {
+        assert!(output.errors[at].is_none());
+        let value = output.row(at).to_value();
+        assert_eq!(value["report"]["day"], json!(day));
+        if at == 0 {
+            assert_eq!(value.get("event"), Some(&Value::Null));
+        }
+        for trace in [true, false] {
+            let req = EvaluateRequest {
+                trace,
+                ..request(rows[at].clone().into())
+            };
+            let single = ws.evaluate_pinned(&req, &options()).unwrap();
+            assert_eq!(single.output.to_value(), value);
+        }
+    }
+    assert!(output.errors[2].is_some());
+}

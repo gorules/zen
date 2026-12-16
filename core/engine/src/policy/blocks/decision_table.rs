@@ -785,6 +785,14 @@ impl DecisionTableIr {
     }
 
     pub(crate) fn select(&self, cx: &ExecutionContext) -> Result<TableSelection, ExecutionError> {
+        self.select_with_index(cx, false)
+    }
+
+    pub(crate) fn select_with_index(
+        &self,
+        cx: &ExecutionContext,
+        indexed_trace: bool,
+    ) -> Result<TableSelection, ExecutionError> {
         let mut isolate = cx.isolate.borrow_mut();
         let mut col_refs: Vec<Option<Variable>> = vec![None; self.inputs.len()];
 
@@ -805,8 +813,8 @@ impl DecisionTableIr {
             .extras
             .then(|| vec![0u8; self.rules.len() * bytes_per_row]);
         let candidates = match input_bits {
-            None => self.candidate_rows(&mut isolate, &mut col_refs, cx)?,
-            Some(_) => None,
+            Some(_) if !indexed_trace => None,
+            _ => self.candidate_rows(&mut isolate, &mut col_refs, cx)?,
         };
 
         for (row_idx, rule) in self.rules.iter().enumerate() {
@@ -822,7 +830,7 @@ impl DecisionTableIr {
                         &mut isolate,
                         &mut col_refs,
                         cx,
-                        satisfied,
+                        satisfied || candidates.as_ref().is_some_and(|c| !c.contains(row_idx)),
                     )?;
                     for (col_idx, &passed) in per_col.iter().enumerate() {
                         if passed {
@@ -831,6 +839,7 @@ impl DecisionTableIr {
                         }
                     }
                     per_col.iter().all(|p| *p)
+                        && candidates.as_ref().is_none_or(|c| c.contains(row_idx))
                 }
                 None => match &candidates {
                     Some(rows) if !rows.contains(row_idx) => false,
@@ -931,8 +940,12 @@ impl DecisionTableIr {
                 scalar_written.insert(col.field.clone());
             }
         }
-        for (field, values) in collected {
-            cx.write(&field, Variable::from_array(values));
+        // Commit collected fields once in declaration order. Hash map
+        // iteration would randomly reorder writes in otherwise equal traces.
+        for col in &self.outputs {
+            if let Some(values) = collected.remove(&col.field) {
+                cx.write(&col.field, Variable::from_array(values));
+            }
         }
 
         let extras = selection
@@ -1040,7 +1053,7 @@ impl DecisionTableIr {
             .map(ColumnRef::Output)
     }
 
-    fn table_index(&self) -> Option<&TableIndex> {
+    pub(crate) fn table_index(&self) -> Option<&TableIndex> {
         self.index
             .get_or_init(|| TableIndex::build(&self.inputs, &self.rules))
             .as_ref()

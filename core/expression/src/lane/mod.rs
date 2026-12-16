@@ -1166,6 +1166,7 @@ impl LaneRunner {
 
 #[derive(Debug, Default)]
 pub(crate) struct Backend {
+    pub(crate) owned: bool,
     standard: ahash::HashMap<String, LaneProgram>,
     unary: ahash::HashMap<String, LaneProgram>,
 }
@@ -1191,7 +1192,7 @@ impl Backend {
             programs.insert(source.to_string(), program);
         }
         let program = &programs[source];
-        let mut runner = Self::RUNNER.take();
+        let mut runner = Self::RUNNER.take().with_graph_inputs(self.owned, false);
         let result = runner.evaluate_one(program, context, scope);
         Self::RUNNER.set(runner);
         result

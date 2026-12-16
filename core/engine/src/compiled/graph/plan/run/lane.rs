@@ -165,7 +165,8 @@ impl<'a> Run<'_, 'a> {
                 .collect();
         }
         for (out, (_, source)) in outs.iter_mut().zip(entries.into_iter().flatten()) {
-            if source.contains('$') {
+            if !program.program().chain && source.contains('$') {
+                // A dynamic chain already detached this at DollarInsert.
                 out.detach();
             }
         }
@@ -174,7 +175,10 @@ impl<'a> Run<'_, 'a> {
         for (slot, out) in op.outs.iter().zip(outs.iter_mut()) {
             let array = Array::from_output(out);
             let leaf = match (uniform, &keyed) {
-                (true, _) => match Self::templated(&array, local) {
+                (true, _) => match (!seg.nested.shared_writes)
+                    .then(|| Self::templated(&array, local))
+                    .flatten()
+                {
                     Some(leaf) => leaf,
                     None => array
                         .broadcast(local)

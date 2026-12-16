@@ -101,6 +101,7 @@ enum Exports {
     None,
     Dollar,
     DynamicDollar,
+    Object,
     Named,
 }
 
@@ -142,6 +143,14 @@ impl Stages {
         roots
             .iter()
             .any(|(a, _)| used(a) && roots.iter().any(|(b, _)| used(b) && DotPath::under(b, a)))
+    }
+
+    pub fn object(roots: &[(&str, &Node)]) -> Self {
+        Self {
+            exports: Exports::Object,
+            private_locals: roots.iter().any(|(_, n)| LaneCompiler::assigns(n)),
+            isolated: false,
+        }
     }
 
     pub fn cells() -> Self {
@@ -215,6 +224,7 @@ pub struct LaneCompiler<'a> {
     stack: SmallVec<[Builder; 1]>,
     aliases: Vec<Option<&'a str>>,
     writes_env: bool,
+    shared_writes: bool,
     hints: Option<&'a Hints>,
     types: Option<&'a TypesProvider>,
     keys: Vec<String>,
@@ -236,6 +246,7 @@ impl<'a> LaneCompiler<'a> {
             stack: smallvec::smallvec![Builder::default()],
             aliases: Vec::new(),
             writes_env: false,
+            shared_writes: false,
             hints,
             types,
             keys: Vec::new(),
@@ -296,6 +307,7 @@ impl<'a> LaneCompiler<'a> {
         builder.program.out = out;
         builder.program.layout = layout;
         builder.program.writes_env = compiler.writes_env;
+        builder.program.shared_writes = compiler.shared_writes;
         let mut program = builder.seal();
         program.keys = compiler.keys;
         let sites = compiler.site_keys.len() as u32;
@@ -423,7 +435,7 @@ impl<'a> LaneCompiler<'a> {
         hints: Option<&'a Hints>,
         labels: &[u64],
     ) -> Result<Program> {
-        let dynamic = stages.exports == Exports::DynamicDollar;
+        let dynamic = matches!(stages.exports, Exports::DynamicDollar | Exports::Object);
         let mut compiler = Self::new(hints, None, false);
         compiler.writes_env = dynamic;
         compiler.shared = (!stages.private_locals).then(Vec::new);
@@ -470,13 +482,25 @@ impl<'a> LaneCompiler<'a> {
                 }
             }
             if dynamic {
+                // Only a descendant written AFTER its parent can change an
+                // earlier value. Reads cached before that write may be stale.
+                let through_parent = roots[..index]
+                    .iter()
+                    .any(|(parent, _)| DotPath::under(key, parent));
+                compiler.shared_writes |= through_parent;
+                // Export the object built in source order. Replaying the
+                // writes after evaluation could undo a later alias write.
+                let object = (stages.exports == Exports::Object && index + 1 == roots.len())
+                    .then(|| compiler.top().pin(Kind::Dyn));
+                outputs.extend(object);
                 compiler.emit(Op::DollarInsert {
+                    object,
                     key: Arc::from(*key),
                     value: out,
                     copy: Self::reads_built(root),
                 });
                 if let Some(shared) = compiler.shared.as_mut() {
-                    shared.retain(|(k, _)| !k.reads_dollar());
+                    shared.retain(|(k, _)| !through_parent && !k.reads_dollar());
                 }
             }
         }
@@ -488,7 +512,9 @@ impl<'a> LaneCompiler<'a> {
         builder.program.out = outputs.last().copied().unwrap_or_default();
         builder.program.outputs = outputs;
         builder.program.writes_env = compiler.writes_env;
+        builder.program.shared_writes = compiler.shared_writes;
         builder.program.chain = dynamic;
+        builder.program.assembled = stages.exports == Exports::Object;
         builder.program.isolated = stages.isolated;
         let mut program = builder.seal();
         program.keys = compiler.keys;
@@ -560,6 +586,8 @@ impl<'a> LaneCompiler<'a> {
             let reads = match node {
                 Node::Identifier(name) => name.starts_with('$'),
                 Node::Root => true,
+                // V1 also snapshots a literal key containing '$'.
+                Node::String(key) => key.contains('$'),
                 _ => false,
             };
             if reads {
@@ -2100,6 +2128,7 @@ impl<'a> LaneCompiler<'a> {
                 let object = self.alloc();
                 self.emit(Op::AssignBegin { dst: object });
                 for (key, value) in list.iter() {
+                    self.shared_writes |= !matches!(key, Node::String(name) if !name.contains('.'));
                     let k = self.node(key)?;
                     let v = self.node(value)?;
                     self.emit(Op::AssignStep {

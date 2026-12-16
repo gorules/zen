@@ -1,4 +1,5 @@
 use crate::compiled::bound::Bound;
+use crate::compiled::core::list::Spans;
 use crate::compiled::exact::Failure;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::state::Lane;
@@ -20,6 +21,7 @@ impl CompiledGraph {
         body: &Body,
         inputs: &[Variable],
         nodes: &[Option<Variable>],
+        spans: &Spans,
     ) -> Vec<Result<Variable, String>> {
         let foreign = inputs.iter().any(Self::foreign);
         match Self::item_data(step, body, inputs).filter(|_| nodes.is_empty() && !foreign) {
@@ -35,7 +37,7 @@ impl CompiledGraph {
                 }
                 results
             }
-            None => Self::body(runner, lane, body, inputs, nodes),
+            None => Self::body(runner, lane, body, inputs, nodes, spans),
         }
     }
 
@@ -64,7 +66,8 @@ impl CompiledGraph {
     }
 
     fn scanned_keys(step: &Step, body: &Body) -> Option<Arc<[Arc<str>]>> {
-        if step.root
+        if step.shared_writes
+            || step.root
             || step.dynamic
             || matches!(&step.kind, Kind::Node { transform, .. } if transform.base.is_some())
         {
@@ -211,6 +214,7 @@ impl CompiledGraph {
         body: &Body,
         inputs: &[Variable],
         nodes: &[Option<Variable>],
+        spans: &Spans,
     ) -> Vec<Result<Variable, String>> {
         let Lane { context, probe } = lane;
         let scopes: Vec<Scope> = inputs
@@ -223,42 +227,63 @@ impl CompiledGraph {
                 program,
                 entries,
                 keys,
+                overlapping,
                 ..
             } => {
                 let mut out: Vec<Result<Variable, String>> = vec![Ok(Variable::Null); scopes.len()];
                 let mut results: Option<Vec<Vec<Variable>>> = probe
                     .filter(|_| entries.len() == keys.len())
                     .map(|_| vec![Vec::new(); scopes.len()]);
-                runner.evaluate_many(program, context, &scopes, None, |row, result| {
-                    out[row] = match result {
-                        Some(Ok(values)) => {
-                            let object = Variable::empty_object();
-                            for ((key, source), value) in entries.iter().zip(values) {
-                                let value = match source.contains('$') {
-                                    true => value.deep_clone(),
-                                    false => value,
-                                };
-                                if let Some(values) =
-                                    results.as_mut().and_then(|results| results.get_mut(row))
-                                {
-                                    values.push(value.clone());
+                for batch in spans.batches(inputs, program.program().shared_writes) {
+                    let offset = batch.start;
+                    let local = (offset > 0 && program.program().draws)
+                        .then(|| context.rows(&batch.clone().collect::<Vec<_>>()));
+                    runner.evaluate_many(
+                        program,
+                        local.as_ref().unwrap_or(context),
+                        &scopes[batch],
+                        None,
+                        |at, result| {
+                            let row = offset + at;
+                            out[row] = match result {
+                                Some(Ok(mut values)) if *overlapping => {
+                                    let object = values.pop().expect("assembled graph output");
+                                    if let Some(results) = &mut results {
+                                        results[row] = values;
+                                    }
+                                    Ok(object)
                                 }
-                                object.dot_insert_owned(key, value);
-                            }
-                            Ok(object)
-                        }
-                        Some(Err((stage, _))) => Err(Failure::expression(
-                            entries
-                                .get(stage)
-                                .map(|(_, v)| v.as_ref())
-                                .unwrap_or_default(),
-                        )),
-                        None => {
-                            results = None;
-                            Ok(Variable::Null)
-                        }
-                    };
-                });
+                                Some(Ok(values)) => {
+                                    let object = Variable::empty_object();
+                                    for ((key, source), value) in entries.iter().zip(values) {
+                                        let value = match source.contains('$') {
+                                            true => value.deep_clone(),
+                                            false => value,
+                                        };
+                                        if let Some(values) = results
+                                            .as_mut()
+                                            .and_then(|results| results.get_mut(row))
+                                        {
+                                            values.push(value.clone());
+                                        }
+                                        object.dot_insert_owned(key, value);
+                                    }
+                                    Ok(object)
+                                }
+                                Some(Err((stage, _))) => Err(Failure::expression(
+                                    entries
+                                        .get(stage)
+                                        .map(|(_, v)| v.as_ref())
+                                        .unwrap_or_default(),
+                                )),
+                                None => {
+                                    results = None;
+                                    Ok(Variable::Null)
+                                }
+                            };
+                        },
+                    );
+                }
                 if let (Some(probe), Some(results)) = (probe, results) {
                     probe.record_row_results(keys, results);
                 }

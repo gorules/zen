@@ -41,13 +41,15 @@ impl<'a> Run<'_, 'a> {
         let mut native: Option<(Leaf<'a>, Vec<usize>)> = None;
         let mut head = None;
         let draws = CompiledGraph::draws(body);
-        match leaf.items().filter(|_| !draws) {
+        let row_items =
+            draws || step.shared_writes || (seg.nested.shared_writes && transform.pass_through);
+        match leaf.items().filter(|_| !row_items) {
             Some(items) => {
                 if self.native_loop(step, body, transform.pass_through, &items, None, out, &at) {
                     return;
                 }
             }
-            None if draws => {}
+            None if row_items => {}
             None => {
                 if let Some((records, odd, reordered)) = self.shredded(&leaf, rows) {
                     let (rest, lifted): (Vec<usize>, Vec<usize>) =
@@ -115,6 +117,7 @@ impl<'a> Run<'_, 'a> {
             body,
             &items,
             &scoped,
+            &spans,
         );
         if let Some(probe) = &probe {
             probe.record_spans(spans.ranges());

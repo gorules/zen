@@ -1189,7 +1189,7 @@ fn version_2_copies_an_object_written_into_its_alias_under_an_output_path() {
         let bad = json!({"x": 1, "obj": {"k": 1}});
         let (want, copied) = match pass_through {
             true => (
-                json!({"x": 0, "obj": {"k": 1}, "res": {"a": {"k": 1, "c": 0}}}),
+                json!({"x": 0, "obj": {"k": 1, "c": 0}, "res": {"a": {"k": 1, "c": 0}}}),
                 json!({"x": 1, "obj": {"k": 1}, "res": {"a": {"k": 1, "c": {"k": 1}}}}),
             ),
             false => (
@@ -1271,9 +1271,8 @@ fn version_2_copies_an_object_written_into_its_alias_inside_a_sub_decision() {
 }
 
 #[test]
-fn version_2_writes_through_an_alias_stay_in_the_written_key() {
-    same_on_paths_of(
-        &[EngineVersion::V2],
+fn writes_through_an_alias_are_visible_to_later_reads() {
+    same_on_every_path(
         &expressions(&[
             ("a", "obj"),
             ("a.c", "obj.k"),
@@ -1281,13 +1280,128 @@ fn version_2_writes_through_an_alias_stay_in_the_written_key() {
             ("b", "obj"),
         ]),
         &json!({"obj": {"k": 1}}),
-        json!({"a": {"k": 1, "c": 1, "d": [1, 2]}, "b": {"k": 1}}),
+        json!({"a": {"k": 1, "c": 1, "d": [1, 2]}, "b": {"k": 1, "c": 1, "d": [1, 2]}}),
     );
     same_on_every_path(
         &expressions(&[("a", "obj"), ("a.c", "other"), ("a.e", "1")]),
         &json!({"obj": {"k": 1}, "other": {"j": [0]}}),
         json!({"a": {"k": 1, "c": {"j": [0]}, "e": 1}}),
     );
+}
+
+#[test]
+fn writes_are_visible_in_order_but_dollar_reads_take_a_copy() {
+    same_on_every_path(
+        &expressions(&[
+            ("before", "o.k"),
+            ("a", "o"),
+            ("snapshot", "$.a"),
+            ("a.k", "o.k + 1"),
+            ("after", "o.k"),
+        ]),
+        &json!({"o": {"k": 1}}),
+        json!({"before":1, "snapshot":{"k":1}, "a":{"k":2}, "after":2}),
+    );
+}
+
+#[test]
+fn assembling_outputs_does_not_replay_an_earlier_write_over_a_later_one() {
+    same_on_every_path(
+        &expressions(&[
+            ("a", "o"),
+            ("a.k", "1"),
+            ("z", "t = o; t.k = 2; 0"),
+            ("r", "o.k"),
+        ]),
+        &json!({"o":{"k":0}}),
+        json!({"a":{"k":2}, "z":0, "r":2}),
+    );
+}
+
+#[test]
+fn equal_sibling_records_are_not_aliases() {
+    let program = chained(vec![
+        expressions(&[("box.q", "v"), ("peer.q", "v")])["nodes"][1].clone(),
+        json!({"id":"edit", "name":"edit", "type":"expressionNode", "content":{
+            "expressions":[{"id":"a","key":"a","value":"box"},{"id":"b","key":"a.q","value":"0"},
+                           {"id":"c","key":"peer","value":"peer.q"}]
+        }}),
+    ]);
+    same_on_every_path(&program, &json!({"v":7}), json!({"a":{"q":0},"peer":7}));
+}
+
+#[test]
+fn loop_items_read_earlier_writes_to_a_repeated_object_in_order() {
+    let mut patch = expressions(&[
+        ("before", "base.rate ?? -1"),
+        ("copy", "base"),
+        ("copy.rate", "step"),
+    ]);
+    let content = &mut patch["nodes"][1]["content"];
+    content["inputField"] = json!("[{base:a,step:1},{base:b,step:2},{base:a,step:3}]");
+    content["executionMode"] = json!("loop");
+    content["outputPath"] = json!("out");
+    let rows = vec![json!({"a":{}, "b":{}}); 65];
+    batch_rows_match(&patch, &rows, |_| {
+        json!({"out":[
+            {"before":-1, "copy":{"rate":3}},
+            {"before":-1, "copy":{"rate":2}},
+            {"before":1, "copy":{"rate":3}}
+        ]})
+    });
+}
+
+#[test]
+fn a_table_dictionary_cannot_reuse_a_result_after_a_row_writes_to_it() {
+    let program = chained(vec![
+        json!({"id":"t","name":"t","type":"decisionTableNode","content":{
+            "hitPolicy":"collect", "inputs":[{"id":"k","field":"k"}],
+            "outputs":[{"id":"v","field":"v"}],"rules":[
+                {"_id":"a","k":"'a'","v":"{a:1}"},{"_id":"b","k":"","v":"{a:1}"}
+            ],"passThrough":true,"outputPath":"c"
+        }}),
+        json!({"id":"w","name":"w","type":"expressionNode","content":{
+            "passThrough":true,"expressions":[{"id":"w","key":"w","value":"x=c[0].v; x.a=n; x"}]
+        }}),
+        expressions(&[("seen", "c[0].v.a")])["nodes"][1].clone(),
+    ]);
+    let rows: Vec<_> = (0..65)
+        .map(|n| json!({"k": if n%2==0 {"a"} else {"b"}, "n":n}))
+        .collect();
+    batch_rows_match(&program, &rows, |row| json!({"seen":row["n"]}));
+}
+
+#[test]
+fn shared_writes_are_private_to_one_row_and_one_call() {
+    use zen_engine::columns::{Column, Columns, Values};
+    let graph = expressions(&[
+        ("changed", "v = items[0]; v.k = x; v.k"),
+        ("observed", "items[0].k"),
+    ]);
+    let decision = engine_with(EngineVersion::V2, &[])
+        .create_decision(Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let shared = Variable::from(json!([{"k": -1}]));
+    let xs: Vec<i64> = (0..137).collect();
+    let items = vec![shared.clone(); xs.len()];
+    let columns = Columns::new(xs.len())
+        .column("x", Column::new(Values::I64(&xs)))
+        .column("items", Column::new(Values::Any(&items)));
+    for trace in [false, true, false] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let out = runtime.block_on(decision.evaluate_columns(&columns, options));
+        for (i, x) in xs.iter().enumerate() {
+            assert!(out.errors[i].is_none());
+            assert_eq!(out.row(i).to_value(), json!({"changed":x,"observed":x}));
+        }
+        assert_eq!(shared.to_value(), json!([{"k": -1}]));
+    }
 }
 
 #[test]
@@ -1542,9 +1656,8 @@ fn responses_serialise_their_trace_in_every_released_mode() {
 }
 
 #[test]
-fn version_2_copies_of_one_object_take_their_own_writes() {
-    same_on_paths_of(
-        &[EngineVersion::V2],
+fn two_outputs_sharing_an_object_observe_each_others_writes() {
+    same_on_every_path(
         &expressions(&[
             ("a", "item"),
             ("b", "item"),
@@ -1553,13 +1666,12 @@ fn version_2_copies_of_one_object_take_their_own_writes() {
             ("b.n", "item.n + 1"),
         ]),
         &json!({"item": {"n": 1}}),
-        json!({"a": {"n": 1, "side": "left"}, "b": {"n": 2, "side": "right"}}),
+        json!({"a": {"n": 2, "side": "right"}, "b": {"n": 2, "side": "right"}}),
     );
-    same_on_paths_of(
-        &[EngineVersion::V2],
+    same_on_every_path(
         &expressions(&[("a", "item"), ("b", "item"), ("b.n", "item.n + 1")]),
         &json!({"item": {"n": 1}}),
-        json!({"a": {"n": 1}, "b": {"n": 2}}),
+        json!({"a": {"n": 2}, "b": {"n": 2}}),
     );
 }
 

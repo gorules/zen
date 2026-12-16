@@ -150,6 +150,70 @@ impl Spans {
         Some((row, item - start))
     }
 
+    /// A later item that refers to the same object must observe earlier
+    /// writes. Keep disjoint items in a single batch, including across rows.
+    pub fn batches(
+        &self,
+        items: &[zen_expression::Variable],
+        writes: bool,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let splits = if writes {
+            self.conflicts(items)
+        } else {
+            Vec::new()
+        };
+        let mut start = 0;
+        splits
+            .into_iter()
+            .chain(std::iter::once(items.len()))
+            .map(move |end| std::mem::replace(&mut start, end)..end)
+    }
+
+    fn conflicts(&self, items: &[zen_expression::Variable]) -> Vec<usize> {
+        use zen_expression::Variable;
+        let mut splits = Vec::new();
+        let mut start = 0;
+        let mut seen = ahash::HashMap::default();
+        let mut pending = Vec::new();
+        for &(_, first, end) in self.ranges() {
+            if end - first < 2 {
+                continue;
+            }
+            seen.clear();
+            for at in first..end {
+                pending.push(items[at].clone());
+                while let Some(value) = pending.pop() {
+                    let id = match &value {
+                        Variable::Object(o) => Rc::as_ptr(o).cast::<()>(),
+                        Variable::Array(a) => Rc::as_ptr(a).cast::<()>(),
+                        _ => continue,
+                    };
+                    if let Some(prev) = seen.insert(id, at) {
+                        if prev == at {
+                            continue;
+                        }
+                        if prev >= start {
+                            splits.push(at);
+                            start = at;
+                        }
+                    }
+                    let container =
+                        |v: &&Variable| matches!(v, Variable::Object(_) | Variable::Array(_));
+                    match value {
+                        Variable::Object(o) => {
+                            pending.extend(o.borrow().values().filter(container).cloned())
+                        }
+                        Variable::Array(a) => {
+                            pending.extend(a.borrow().iter().filter(container).cloned())
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        splits
+    }
+
     pub fn items(&self) -> Vec<(usize, usize)> {
         let mut items = Vec::with_capacity(self.len());
         for &(row, start, end) in &self.ranges {

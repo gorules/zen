@@ -390,6 +390,20 @@ impl LaneProgram {
         Self::compile_outputs(&entries, chain, labels)
     }
 
+    /// Compile ordered graph writes. The final output is the assembled
+    /// object, preceded by the individual stage results for tracing.
+    #[doc(hidden)]
+    pub fn compile_object(entries: &[(&str, &str)], labels: &[u64]) -> Result<Self, IsolateError> {
+        with_arena(|bump| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(key, source)| (key.to_string(), Term::text(source)))
+                .collect();
+            let roots = Self::roots(&entries, bump)?;
+            Self::entries(&roots, Stages::object(&roots), labels)
+        })
+    }
+
     pub fn compile_terms(
         entries: Arc<[(String, Term)]>,
         labels: &[u64],
@@ -657,17 +671,32 @@ impl LaneProgram {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct GraphRun {
+    owned: bool,
+    traced: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct LaneRunner {
     frames: Vec<Frame<Word>>,
     wide: Vec<Frame<Mask>>,
     rows: Vec<u32>,
     scopes: Vec<Scope>,
+    graph: GraphRun,
 }
 
 impl LaneRunner {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For graph execution only. The caller supplies row-private scopes
+    /// shared with other nodes. Never use this with borrowed request data.
+    #[doc(hidden)]
+    pub fn with_graph_inputs(mut self, owned: bool, traced: bool) -> Self {
+        self.graph = GraphRun { owned, traced };
+        self
     }
 
     fn frames(&mut self, program: &Program) {
@@ -708,7 +737,7 @@ impl LaneRunner {
         let p = program.program();
         self.frames(p);
         let roots = std::slice::from_ref(scope);
-        let mut ctx = Context::new(p, roots, context);
+        let mut ctx = Context::for_rows(p, roots, context, self.graph);
         Executor::run(p, &mut self.frames, &mut ctx, &[0]);
         self.frames[0]
             .take_result(p, 0)
@@ -739,7 +768,7 @@ impl LaneRunner {
             let roots = &scopes[start..start + n];
             self.rows.clear();
             self.rows.extend(0..n as u32);
-            let mut ctx = Context::new(p, roots, context);
+            let mut ctx = Context::for_rows(p, roots, context, self.graph);
             ctx.first = start;
             Executor::run(p, &mut self.frames, &mut ctx, &self.rows);
             let frame = &mut self.frames[0];
@@ -766,7 +795,7 @@ impl LaneRunner {
             let roots = &scopes[start..start + n];
             self.rows.clear();
             self.rows.extend(0..roots.len() as u32);
-            let mut ctx = Context::new(p, roots, context);
+            let mut ctx = Context::for_rows(p, roots, context, self.graph);
             ctx.first = start;
             let Some((frame, _)) = self.frames.split_first_mut() else {
                 return;
@@ -831,6 +860,7 @@ impl LaneRunner {
                 self.frames.iter_mut().for_each(Frame::forget);
                 let (frames, rows) = (&mut self.frames, &mut self.rows);
                 Self::bound_blocks(
+                    self.graph,
                     p,
                     context,
                     frames,
@@ -848,7 +878,8 @@ impl LaneRunner {
                 self.wide.iter_mut().for_each(Frame::forget);
                 let (frames, rows) = (&mut self.wide, &mut self.rows);
                 Self::bound_blocks(
-                    p, context, frames, rows, scopes, columns, &bound, subset, LANES, &mut sink,
+                    self.graph, p, context, frames, rows, scopes, columns, &bound, subset, LANES,
+                    &mut sink,
                 );
             }
         }
@@ -905,6 +936,7 @@ impl LaneRunner {
                 self.frames.iter_mut().for_each(Frame::forget);
                 let (frames, rows) = (&mut self.frames, &mut self.rows);
                 Self::export_blocks(
+                    self.graph,
                     p,
                     context,
                     frames,
@@ -923,8 +955,8 @@ impl LaneRunner {
                 self.wide.iter_mut().for_each(Frame::forget);
                 let (frames, rows) = (&mut self.wide, &mut self.rows);
                 Self::export_blocks(
-                    p, context, frames, rows, scopes, columns, bound, subset, LANES, outs,
-                    &mut sink,
+                    self.graph, p, context, frames, rows, scopes, columns, bound, subset, LANES,
+                    outs, &mut sink,
                 );
             }
         }
@@ -932,6 +964,7 @@ impl LaneRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn export_blocks<M: LaneSet>(
+        graph: GraphRun,
         p: &Program,
         context: &EvaluationContext,
         frames: &mut [Frame<M>],
@@ -961,7 +994,7 @@ impl LaneRunner {
                     (scopes, 0)
                 }
             };
-            let mut ctx = Context::columnar(p, roots, columns, bound, base, context);
+            let mut ctx = Context::bound(p, roots, columns, bound, base, context, graph);
             Executor::run(p, frames, &mut ctx, rows);
             let Some(frame) = frames.first_mut() else {
                 return;
@@ -972,6 +1005,7 @@ impl LaneRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn bound_blocks<M: LaneSet>(
+        graph: GraphRun,
         p: &Program,
         context: &EvaluationContext,
         frames: &mut [Frame<M>],
@@ -1001,7 +1035,7 @@ impl LaneRunner {
                     (scopes, 0)
                 }
             };
-            let mut ctx = Context::columnar(p, roots, columns, bound, base, context);
+            let mut ctx = Context::bound(p, roots, columns, bound, base, context, graph);
             Executor::run(p, frames, &mut ctx, rows);
             let Some(frame) = frames.first_mut() else {
                 return;

@@ -193,17 +193,33 @@ impl CompiledGraph {
                         extensions.context.rows(&rows)
                     }
                 };
-                let scoped = extensions.scoped(context);
-                Box::pin(Self::nested_results(
-                    step,
-                    content,
-                    &graph,
-                    &calls,
-                    &parents,
-                    &scoped,
-                    child_facts.as_mut(),
-                ))
-                .await
+                let writes =
+                    looped && Call::compiled(&graph).is_ok_and(|child| child.plan().shared_writes);
+                let mut outputs = Vec::new();
+                for batch in spans.batches(&calls, writes) {
+                    let local = if batch.start == 0 {
+                        context.clone()
+                    } else {
+                        context.rows(&batch.clone().collect::<Vec<_>>())
+                    };
+                    let scoped = extensions.scoped(local);
+                    let values = Box::pin(Self::nested_results(
+                        step,
+                        content,
+                        &graph,
+                        &calls[batch.clone()],
+                        &parents[batch],
+                        &scoped,
+                        child_facts.as_mut(),
+                    ))
+                    .await;
+                    if outputs.is_empty() {
+                        outputs = values;
+                    } else {
+                        outputs.extend(values);
+                    }
+                }
+                outputs
             }
             Some(Err(failure)) => calls
                 .iter()

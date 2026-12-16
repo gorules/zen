@@ -401,6 +401,7 @@ pub enum Op {
     },
     Rewind,
     DollarInsert {
+        object: Option<Reg>,
         key: Arc<str>,
         value: Reg,
         copy: bool,
@@ -556,7 +557,10 @@ pub struct Program {
     pub out: Reg,
     pub element: Option<Reg>,
     pub writes_env: bool,
+    /// A write through a local or an earlier output can reach another read.
+    pub shared_writes: bool,
     pub chain: bool,
+    pub(crate) assembled: bool,
     pub frames: usize,
     pub kinds: Vec<Kind>,
     pub sites: u32,
@@ -658,8 +662,8 @@ impl Op {
             | Op::AssignStep { .. }
             | Op::Fail { .. }
             | Op::Stage { .. }
-            | Op::Rewind
-            | Op::DollarInsert { .. } => None,
+            | Op::Rewind => None,
+            Op::DollarInsert { object, .. } => *object,
         }
     }
 

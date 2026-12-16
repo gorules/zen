@@ -465,7 +465,9 @@ impl Plan {
         let mut run = Run {
             graph,
             layout: &layout,
-            runner: CompiledGraph::RUNNER.with_borrow_mut(std::mem::take),
+            runner: CompiledGraph::RUNNER
+                .with_borrow_mut(std::mem::take)
+                .with_graph_inputs(root.nested.shared_writes, traced),
             host: Host {
                 content,
                 extensions,
@@ -475,29 +477,40 @@ impl Plan {
             shreds: Vec::new(),
             parents,
             trace: traced.then(|| {
-                let overlapping = graph.compiled_steps().any(|step| {
-                    matches!(
-                        &step.kind,
-                        Kind::Node {
-                            body: crate::compiled::graph::Body::Expression {
-                                overlapping: true,
+                let overlapping = root.nested.shared_writes
+                    || graph.compiled_steps().any(|step| {
+                        matches!(
+                            &step.kind,
+                            Kind::Node {
+                                body: crate::compiled::graph::Body::Expression {
+                                    overlapping: true,
+                                    ..
+                                },
                                 ..
-                            },
-                            ..
-                        }
-                    )
-                });
+                            }
+                        )
+                    });
                 let hosted_rows = opaque || graph.compiled_steps().any(|step| step.nodes);
                 let lazy = !overlapping && !hosted_rows;
                 let source = match (given, lazy && indexes.is_empty(), indexes.is_empty()) {
                     (Some(given), _, plain) => super::trace::Source::Rows {
-                        requests: given.into(),
+                        requests: if parents.is_some() && root.nested.shared_writes {
+                            // A child writes into the parent's row. Snapshot
+                            // the request before the first child runs.
+                            given
+                                .iter()
+                                .map(zen_expression::Variable::deep_clone)
+                                .collect()
+                        } else {
+                            given.into()
+                        },
                         shared: plain,
                     },
                     (None, true, _) => CompiledGraph::request_data(columns),
                     (None, false, plain) => super::trace::Source::Rows {
                         requests: CompiledGraph::shared_rows(columns),
-                        shared: plain && CompiledGraph::flat_scalars(columns),
+                        shared: plain
+                            && (root.nested.shared_writes || CompiledGraph::flat_scalars(columns)),
                     },
                 };
                 let mut trace = super::PlanTrace::new(graph.steps.len(), source, lazy);

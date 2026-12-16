@@ -1357,7 +1357,12 @@ impl Executor {
                     }
                 }
             }
-            Op::DollarInsert { key, value, copy } => {
+            Op::DollarInsert {
+                key,
+                value,
+                copy,
+                object,
+            } => {
                 for lane in Lanes::of(active) {
                     let row = f.rows[lane];
                     let v = f.value(*value, lane);
@@ -1369,6 +1374,12 @@ impl Executor {
                         }
                         false => v,
                     };
+                    // The result register is only observed by the trace
+                    // for assembled outputs. Keep the live alias in $.
+                    if ctx.snapshot_entries && matches!(v, Variable::Object(_) | Variable::Array(_))
+                    {
+                        f.set(*value, lane, v.deep_clone());
+                    }
                     let Some(root) = ctx.roots.get_mut(row) else {
                         continue;
                     };
@@ -1380,7 +1391,10 @@ impl Executor {
                             created
                         }
                     };
-                    let _ = dollar.dot_insert_owned(key, v);
+                    Ops::insert(&dollar, key, v);
+                    if let Some(dst) = object {
+                        f.set(*dst, lane, dollar.clone());
+                    }
                     if let Some(env) = ctx.envs.get_mut(row) {
                         env.set_local(Variable::dollar_key(), dollar);
                     }

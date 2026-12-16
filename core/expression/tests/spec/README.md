@@ -35,11 +35,9 @@ comments.
 - `cargo test -p zen-expression --test spec`: the stack VM against the spec. A `bug:`
   case that starts passing fails the run, so the note gets removed.
 - `cargo test -p zen-expression --test lane lane_matches_spec` checks row, batch,
-  specialized, typed and columnar execution against the stack VM. Cases marked
-  `bug: [alias-write]` use the specified output for Lane. In those cases the stack
-  VM leaks a local assignment into a shared object. Lane must keep the original
-  object unchanged. A flattened column input must still match the fixture for
-  its expected output to apply.
+  specialized, typed and columnar execution against the stack VM, including
+  writes through aliases. References in a row observe the same nested updates.
+  Reusing a caller's input for another evaluation must leave it unchanged.
 
 Environment knobs:
 - `SPEC_FILE=<substring>`: run only matching files.

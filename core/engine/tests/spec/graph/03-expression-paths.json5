@@ -97,14 +97,15 @@
   ],
 }
 
-// Writing a field into an object copied from the request must not change the request.
+// The suite names are keys in the frozen walker corpus. The row's input
+// and a direct reference to it share nested writes within that evaluation.
 {
   name: "extending a copied request object does not change the request",
   graph: {nodes: [{expression: "calc", passThrough: true, fields: {copy: "inp", "copy.extra": "1"}}]},
   cases: [
-    {input: {inp: {v: 1}}, output: {inp: {v: 1}, copy: {v: 1, extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also adds extra to the passed-through inp", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {inp: {}}, output: {inp: {}, copy: {extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also adds extra to the passed-through inp", engines: {modes: ["single", "batch", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {inp: {extra: 0}}, output: {inp: {extra: 0}, copy: {extra: 1}}, note: "bug: the copy aliases the request object, so writing copy.extra also overwrites the passed-through inp.extra", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
+    [{inp: {v: 1}}, {copy: {extra: 1, v: 1}, inp: {extra: 1, v: 1}}],
+    [{inp: {}}, {copy: {extra: 1}, inp: {extra: 1}}],
+    [{inp: {extra: 0}}, {copy: {extra: 1}, inp: {extra: 1}}],
   ],
 }
 
@@ -118,8 +119,8 @@
     edges: ["input -> writer -> output", "input -> reader -> output"],
   },
   cases: [
-    {input: {inp: {v: 1}}, output: {copy: {v: 1, extra: 1}, seen: {v: 1}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
-    {input: {inp: {v: "x"}}, output: {copy: {v: "x", extra: 1}, seen: {v: "x"}}, note: "bug: the copy aliases the request object, so the sibling branch sees inp.extra through $nodes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan gives the intended result"}},
+    [{inp: {v: 1}}, {copy: {extra: 1, v: 1}, seen: {extra: 1, v: 1}}],
+    [{inp: {v: "x"}}, {copy: {extra: 1, v: "x"}, seen: {extra: 1, v: "x"}}],
   ],
 }
 
@@ -127,8 +128,8 @@
   name: "extending a copied request object without pass-through",
   graph: {nodes: [{expression: "calc", fields: {copy: "inp", "copy.extra": "1", original: "inp"}}]},
   cases: [
-    {input: {inp: {v: 1}}, output: {copy: {v: 1, extra: 1}, original: {v: 1}}, note: "bug: the copy aliases the request object, so a later read of inp sees extra", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {inp: {}}, output: {copy: {extra: 1}, original: {}}, note: "bug: the copy aliases the request object, so a later read of inp sees extra", engines: {modes: ["single", "batch", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
+    [{inp: {v: 1}}, {copy: {extra: 1, v: 1}, original: {extra: 1, v: 1}}],
+    [{inp: {}}, {copy: {extra: 1}, original: {extra: 1}}],
   ],
 }
 

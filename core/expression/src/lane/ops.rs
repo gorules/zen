@@ -393,6 +393,17 @@ impl Ops {
         }
     }
 
+    // Both the local assignment result and the graph's dollar object
+    // are fresh roots. A nested destination can alias the value itself.
+    // Detach that path only when inserting would create a cycle.
+    pub(crate) fn insert(root: &Variable, key: &str, value: Variable) {
+        if key.contains('.') && root.dot_insert_cycles(key, &value) {
+            root.dot_insert_owned(key, value);
+        } else {
+            root.dot_insert(key, value);
+        }
+    }
+
     pub(crate) fn assign(
         env: &mut Scope,
         assigned: &Variable,
@@ -422,9 +433,7 @@ impl Ops {
             }
         }
 
-        // The assignment result can still hold a borrowed input (x = items[0]).
-        // Detach just the written path, as we do for the local scope above.
-        assigned.dot_insert_owned(key.as_ref(), value);
+        Self::insert(assigned, key.as_ref(), value);
         Ok(())
     }
 

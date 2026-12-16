@@ -66,29 +66,6 @@ impl<'a> Run<'_, 'a> {
     }
 
     #[cold]
-    fn assembled(
-        &mut self,
-        keys: &[Arc<str>],
-        from: &[SlotId],
-        out: SlotId,
-        positions: Option<&Rc<[usize]>>,
-    ) {
-        let leaves: Vec<Leaf<'a>> = from.iter().map(|slot| self.store.leaf(*slot)).collect();
-        let mut values = vec![Variable::Null; self.store.rows];
-        let at: Box<dyn Iterator<Item = usize>> = match positions {
-            Some(positions) => Box::new(positions.iter().copied()),
-            None => Box::new(0..self.store.rows),
-        };
-        for row in at {
-            let object = Variable::empty_object();
-            for (key, leaf) in keys.iter().zip(&leaves) {
-                object.dot_insert_owned(key, leaf.get(row));
-            }
-            values[row] = object;
-        }
-        self.store.slots[out as usize] = Some(Leaf::Any(values.into()));
-    }
-
     async fn walk(&mut self, root: Arc<SegPlan>) {
         let mut stack: Vec<Pending> = vec![Pending {
             branch: Branch {
@@ -249,7 +226,6 @@ impl<'a> Run<'_, 'a> {
                     }
                 }
                 Op::Fail { node, message } => self.fail(*node, message, positions),
-                Op::Assemble { keys, from, out } => self.assembled(keys, from, *out, positions),
                 Op::Child(op) => {
                     Census::begin();
                     Box::pin(self.child(seg, op, positions)).await;
@@ -300,6 +276,20 @@ impl<'a> Run<'_, 'a> {
                     ranks,
                 } => {
                     self.compact_order(seg, *width, entries, ranks);
+                }
+                Op::PrivateInput(slot) => {
+                    let input = self.store.leaf(*slot);
+                    let values = (0..self.store.rows)
+                        .map(|row| {
+                            let value = input.get(row);
+                            if self.parents.is_some() {
+                                value
+                            } else {
+                                value.deep_clone()
+                            }
+                        })
+                        .collect();
+                    self.store.slots[*slot as usize] = Some(Leaf::Any(values));
                 }
                 Op::Materialize { node, out } => {
                     let shape = self.store.shape(seg, node);
@@ -454,6 +444,30 @@ impl<'a> Run<'_, 'a> {
         );
     }
 
+    // Dictionaries and record columns can share a template across rows or
+    // rebuild it on each read. Once writable, each row needs a stable value.
+    fn retain_output(&mut self, slot: SlotId, table: bool) {
+        let Some(leaf) = &self.store.slots[slot as usize] else {
+            return;
+        };
+        if leaf.scalar() || (!table && matches!(leaf, Leaf::Any(_))) {
+            return;
+        }
+        // A later write can distinguish formerly equal dictionary entries.
+        self.store.hints.retain(|(source, _, _)| *source != slot);
+        let values = (0..self.store.rows)
+            .map(|row| {
+                let value = leaf.get(row);
+                if table {
+                    value.deep_clone()
+                } else {
+                    value
+                }
+            })
+            .collect();
+        self.store.slots[slot as usize] = Some(Leaf::Any(values));
+    }
+
     #[inline]
     fn unit(&mut self, seg: &SegPlan, op: &Op, positions: Option<&Rc<[usize]>>) {
         match op {
@@ -464,13 +478,23 @@ impl<'a> Run<'_, 'a> {
             Op::Table(table) => {
                 self.store.laned += 1;
                 self.table(seg, table, positions);
+                if seg.nested.shared_writes {
+                    for &slot in &table.outs {
+                        self.retain_output(slot, true);
+                    }
+                }
             }
             Op::Loop {
                 node,
                 list,
                 out,
                 nodes,
-            } => self.looped(seg, *node, *list, *out, nodes, positions),
+            } => {
+                self.looped(seg, *node, *list, *out, nodes, positions);
+                if seg.nested.shared_writes {
+                    self.retain_output(*out, false);
+                }
+            }
             _ => unreachable!("only kernels are dispatched as units"),
         }
     }

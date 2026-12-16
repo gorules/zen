@@ -59,9 +59,17 @@ row adapter so path resolution retains its original order.
 
 A policy member commit is visible to earlier references to that member.
 Invalidate projected lists when a materialized member changes. A committed
-null remains enumerable, even in a condition returning a scalar. An expression
-local has different ownership. A dotted write through a local alias detaches
-the path being changed and leaves the caller's object alone.
+null remains enumerable, even in a condition returning a scalar.
+
+## Graph and expression writes
+
+A dotted write through an expression alias is visible to subsequent reads of
+the same object in that row. The graph plan owns writable containers at the
+input boundary, including when a child decision writes. A standalone expression
+owns its own scope. Neither path should modify another row or the caller's data.
+Overlapping graph outputs use the object assembled by the VM in source order.
+When loop items refer to the same writable object, the later item starts a
+new batch so it can see earlier writes.
 
 ## Nested evaluation
 

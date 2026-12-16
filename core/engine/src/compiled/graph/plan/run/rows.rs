@@ -68,11 +68,16 @@ impl<'a> Run<'_, 'a> {
             if !self.store.errors.ok(row) {
                 continue;
             }
-            // The trace can still refer to the original child output.
-            let value = leaf.get(row).deep_clone();
-            if self.host.extensions.depth == 0 {
-                VariableCleaner::new().clean(&value);
-            }
+            // The cleaner must not change the trace. A child hands its
+            // parent a fresh root with the row's nested aliases intact.
+            let value = leaf.get(row);
+            let value = if self.host.extensions.depth == 0 {
+                let clean = value.deep_clone();
+                VariableCleaner::new().clean(&clean);
+                clean
+            } else {
+                value.depth_clone(1)
+            };
             values[row] = Self::topped(value);
         }
         vec![(Arc::from(""), Leaf::Any(values.into()), None)]

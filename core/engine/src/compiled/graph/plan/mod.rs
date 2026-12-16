@@ -34,6 +34,7 @@ struct Expression<'s> {
 }
 
 pub(crate) struct Plan {
+    pub(super) shared_writes: bool,
     roots: RwLock<Vec<Root>>,
 }
 
@@ -161,6 +162,7 @@ pub(crate) enum Op {
         entries: Vec<(usize, M)>,
         ranks: Arc<[(usize, M)]>,
     },
+    PrivateInput(SlotId),
     Materialize {
         node: Node,
         out: SlotId,
@@ -213,11 +215,6 @@ pub(crate) enum Op {
     Fail {
         node: NodeIndex,
         message: Arc<str>,
-    },
-    Assemble {
-        keys: Arc<[Arc<str>]>,
-        from: Vec<SlotId>,
-        out: SlotId,
     },
     Child(Box<ChildOp>),
 }
@@ -287,6 +284,7 @@ pub(crate) struct SegPlan {
 
 #[derive(Clone, Default)]
 struct Nested {
+    shared_writes: bool,
     subgraphs: Option<Arc<Subgraphs>>,
     stack: Arc<[Arc<str>]>,
 }
@@ -397,6 +395,22 @@ impl<'g> Builder<'g> {
     }
 
     fn input(&mut self, layout: &Layout) -> Result<Node, Refusal> {
+        let input = self.input_view(layout)?;
+        if !self.nested.shared_writes {
+            return Ok(input);
+        }
+        // The graph owns nested containers for the duration of this run.
+        // Typed fields already build one fresh object per row. Only opaque
+        // columns may contain containers borrowed from the caller.
+        for (slot, info) in self.catalog.slots.iter().enumerate() {
+            if matches!(info.source, Source::Input(_)) && info.shape == Shape::Dyn {
+                self.catalog.ops.push(Op::PrivateInput(slot as SlotId));
+            }
+        }
+        Ok(self.nested(&input))
+    }
+
+    fn input_view(&mut self, layout: &Layout) -> Result<Node, Refusal> {
         if let [(path, shape)] = layout.columns.as_slice() {
             if path.is_empty() {
                 self.catalog.slots.push(SlotInfo {
@@ -896,15 +910,11 @@ impl<'g> Builder<'g> {
         arrayed: bool,
     ) -> Node {
         let origin = self.source(node, transform, input, arrayed);
-        let from: Vec<SlotId> = keys.iter().map(|_| self.slot(Shape::Dyn)).collect();
-        let op = self.lane(node, Program::Expression, program, origin, from.clone());
-        self.catalog.ops.push(Op::Lane(Box::new(op)));
+        let mut outs: Vec<SlotId> = keys.iter().map(|_| self.slot(Shape::Dyn)).collect();
         let slot = self.slot(Shape::Dyn);
-        self.catalog.ops.push(Op::Assemble {
-            keys: keys.clone(),
-            from,
-            out: slot,
-        });
+        outs.push(slot);
+        let op = self.lane(node, Program::Expression, program, origin, outs);
+        self.catalog.ops.push(Op::Lane(Box::new(op)));
         let leaf = Node {
             leaf: Some(Ref {
                 slot,
@@ -947,7 +957,7 @@ impl<'g> Builder<'g> {
             CompiledGraph::overlapping(&keys),
         ) {
             (true, _, false) => TableMode::First,
-            (false, true, false) => TableMode::Collected,
+            (false, true, false) if !self.nested.shared_writes => TableMode::Collected,
             _ => TableMode::Rows,
         };
         let origin = self.source(node, transform, input, arrayed);
@@ -1090,8 +1100,12 @@ impl<'g> Builder<'g> {
         if let Some(leaf) = view.leaf.filter(|leaf| leaf.present == M::All) {
             return leaf;
         }
-        if let Some((_, found)) = self.objects.iter().find(|(n, _)| n == view) {
-            return *found;
+        // Equal projections can be separate writable objects (e.g. two
+        // sibling records built from the same scalar columns).
+        if !self.nested.shared_writes {
+            if let Some((_, found)) = self.objects.iter().find(|(n, _)| n == view) {
+                return *found;
+            }
         }
         let node = self.nested(view);
         let out = self.slot(Shape::Dyn);
@@ -1100,7 +1114,9 @@ impl<'g> Builder<'g> {
             slot: out,
             present: view.presence(&mut self.masks),
         };
-        self.objects.push((view.clone(), column));
+        if !self.nested.shared_writes {
+            self.objects.push((view.clone(), column));
+        }
         column
     }
 
@@ -1156,6 +1172,10 @@ impl<'g> Builder<'g> {
             .cloned()
             .ok_or(Refusal::Child(ChildRefusal::Unresolved))?;
         let graph = Call::compiled(&child).map_err(|_| Refusal::Child(ChildRefusal::Unresolved))?;
+        if graph.plan().shared_writes || subgraphs.shared_writes(graph) {
+            // The child must see the parent's actual row-owned objects.
+            return Err(Refusal::Child(ChildRefusal::Whole));
+        }
         if Self::validated(graph, &child) {
             return Err(Refusal::Child(ChildRefusal::Schemas));
         }
@@ -1410,7 +1430,14 @@ impl<'g> Builder<'g> {
             }
         };
         let nodes = self.nodes(step);
-        let out = self.slot(Shape::List);
+        // A pass-through patch keeps the existing array when the values
+        // compare equal. Its identity matters to a subsequent shared write.
+        let shape = if self.nested.shared_writes && transform.pass_through {
+            Shape::Dyn
+        } else {
+            Shape::List
+        };
+        let out = self.slot(shape);
         self.catalog.ops.push(Op::Loop {
             node,
             list,
@@ -1654,6 +1681,11 @@ impl<'g> Builder<'g> {
                     }
                 }
             };
+            let output = if self.nested.shared_writes && !matches!(step.kind, Kind::Input) {
+                self.nested(&output)
+            } else {
+                output
+            };
             if output.leaf.is_some() && Self::lists(step, arrayed) {
                 self.arrays.push(event.node);
             }
@@ -1834,8 +1866,13 @@ impl SegPlan {
 }
 
 impl Plan {
-    pub fn analyze(_graph: &CompiledGraph) -> Plan {
+    pub fn analyze(graph: &CompiledGraph) -> Plan {
         Plan {
+            shared_writes: graph
+                .steps
+                .iter()
+                .flatten()
+                .any(|slot| slot.shared_writes()),
             roots: RwLock::new(Vec::new()),
         }
     }
@@ -1934,6 +1971,7 @@ impl Plan {
         }
         let layout = Arc::new(Self::layout(columns, dated, clean)?);
         let nested = Nested {
+            shared_writes: false,
             subgraphs: subgraphs.cloned(),
             stack: Arc::from([]),
         };
@@ -1958,6 +1996,7 @@ impl Plan {
         }
         let layout = Arc::new(layout);
         let nested = Nested {
+            shared_writes: false,
             subgraphs: Some(subgraphs.clone()),
             stack,
         };
@@ -1970,8 +2009,12 @@ impl Plan {
         graph: &CompiledGraph,
         layout: Arc<Layout>,
         closure: Closure,
-        nested: Nested,
+        mut nested: Nested,
     ) -> Bound {
+        nested.shared_writes = self.shared_writes
+            || closure.iter().any(|(_, child)| {
+                Call::compiled(child).is_ok_and(|graph| graph.plan().shared_writes)
+            });
         let builder = Builder {
             graph,
             masks: Masks::default(),

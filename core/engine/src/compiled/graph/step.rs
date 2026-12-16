@@ -81,6 +81,43 @@ pub(super) struct Slot {
 }
 
 impl Slot {
+    pub(super) fn shared_writes(&self) -> bool {
+        // Avoid compiling ordinary expressions on otherwise lazy branches.
+        let candidate = match &self.node.kind {
+            DecisionNodeKind::ExpressionNode { content } => {
+                content
+                    .expressions
+                    .iter()
+                    .any(|e| e.key.contains('.') || e.value.contains('='))
+                    || content
+                        .transform_attributes
+                        .input_field
+                        .as_deref()
+                        .is_some_and(|s| s.contains('='))
+            }
+            DecisionNodeKind::SwitchNode { content } => {
+                content.statements.iter().any(|s| s.condition.contains('='))
+            }
+            DecisionNodeKind::DecisionTableNode { content } => {
+                content
+                    .transform_attributes
+                    .input_field
+                    .as_deref()
+                    .is_some_and(|s| s.contains('='))
+                    || content
+                        .inputs
+                        .iter()
+                        .any(|i| i.field.as_deref().is_some_and(|s| s.contains('=')))
+                    || content
+                        .rules
+                        .iter()
+                        .any(|r| r.values().any(|s| s.contains('=')))
+            }
+            _ => false,
+        };
+        candidate && self.step().shared_writes
+    }
+
     pub(super) fn step(&self) -> &Step {
         self.step.get_or_init(|| CompiledGraph::step(&self.node))
     }
@@ -92,6 +129,7 @@ pub(super) struct Step {
     pub(super) nodes: bool,
     pub(super) root: bool,
     pub(super) schema: bool,
+    pub(super) shared_writes: bool,
     pub(super) sites: Vec<Option<Arc<str>>>,
     pub(super) dynamic: bool,
     programs: OnceLock<Arc<Programs>>,
@@ -294,10 +332,14 @@ impl CompiledGraph {
             .iter()
             .map(|(key, _, _)| Located::expression(node, key))
             .collect();
-        let program =
-            LaneProgram::compile_many_located(&refs, true, &labels).map_err(|e| e.to_string())?;
         let keys: Vec<&str> = expanded.iter().map(|(key, _, _)| key.as_ref()).collect();
         let overlapping = Self::overlapping(&keys);
+        let program = if overlapping {
+            LaneProgram::compile_object(&refs, &labels)
+        } else {
+            LaneProgram::compile_many_located(&refs, true, &labels)
+        }
+        .map_err(|e| e.to_string())?;
         let empty: Box<[bool]> = expanded
             .iter()
             .map(|(_, _, fragment)| fragment.trim() == "{}")
@@ -513,6 +555,7 @@ impl CompiledGraph {
             }
         };
         Step {
+            shared_writes: programs.iter().any(|p| p.program().shared_writes),
             node: node.clone(),
             programs: OnceLock::new(),
             item_keys: OnceLock::new(),

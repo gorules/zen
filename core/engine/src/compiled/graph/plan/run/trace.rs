@@ -165,7 +165,12 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let Some(Kind::Node {
-            body: Body::Expression { entries, .. },
+            body:
+                Body::Expression {
+                    entries,
+                    overlapping,
+                    ..
+                },
             ..
         }) = self.graph.step_at(op.node).map(|step| &step.kind)
         else {
@@ -175,7 +180,7 @@ impl<'a> Run<'_, 'a> {
             Some(own) => &own.entries,
             None => entries,
         };
-        if kept.len() != leaves.len() {
+        if kept.len() + usize::from(*overlapping) != leaves.len() {
             return;
         }
         let mut kept = kept.iter().zip(leaves).peekable();

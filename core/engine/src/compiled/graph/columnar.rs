@@ -458,7 +458,13 @@ impl CompiledGraph {
         parents: &[Option<Variable>],
         walked: Option<&mut Vec<crate::compiled::trace::collect::Fact>>,
     ) -> Vec<Result<Variable, Rc<EvaluationError>>> {
-        let shelved = crate::compiled::input::nested(inputs);
+        // Shredding a child into fresh fields would sever the references
+        // a nested write must share with its parent's pass-through data.
+        let shelved = if self.plan().shared_writes {
+            crate::compiled::shred::Shelved::whole(inputs)
+        } else {
+            crate::compiled::input::nested(inputs)
+        };
         let columns = shelved.columns();
         let parents = |row: usize| parents.get(row).cloned().flatten();
         let mut output = Box::pin(self.columns_from(

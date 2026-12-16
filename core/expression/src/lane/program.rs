@@ -40,6 +40,15 @@ pub enum Binding {
     Row,
 }
 
+impl Binding {
+    fn resolved(bound: &[Self], site: u32) -> bool {
+        matches!(
+            bound.get(site as usize),
+            Some(Self::Column(_) | Self::Absent)
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Operand {
     Reg(Reg),
@@ -600,7 +609,110 @@ pub enum Layout {
     List(Box<[Layout]>),
 }
 
+// Only reads that may need a row belong in the binding walk. A column-only
+// shortcut leaves unhandled lanes to its own masked fallback instructions.
+enum Access<'a> {
+    Local,
+    Column(u32),
+    Scope,
+    Read {
+        site: u32,
+        root: Option<&'a Arc<str>>,
+    },
+    Closure(&'a ClosureOp),
+}
+
+impl Load {
+    fn path_root(path: &[FetchFastTarget]) -> Option<&Arc<str>> {
+        match path {
+            [FetchFastTarget::Begin, FetchFastTarget::String(key), ..] => Some(key),
+            _ => None,
+        }
+    }
+
+    fn root(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::Env(key) => Some(key),
+            Self::Path(path) => Self::path_root(path),
+        }
+    }
+}
+
 impl Op {
+    // Keep this exhaustive so a new opcode must declare its access to row data.
+    #[inline]
+    fn access(&self) -> Access<'_> {
+        match self {
+            Op::Env { key, site, .. } => Access::Read {
+                site: *site,
+                root: Some(key),
+            },
+            Op::Path { path, site, .. } | Op::Indexed { path, site, .. } => Access::Read {
+                site: *site,
+                root: Load::path_root(path),
+            },
+            Op::LoadEq { load, site, .. } | Op::LoadIn { load, site, .. } => Access::Read {
+                site: *site,
+                root: load.root(),
+            },
+            Op::LoadCall(c) => Access::Read {
+                site: c.site,
+                root: c.load.root(),
+            },
+            Op::Closure(c) => Access::Closure(c),
+            Op::RootEnv { .. }
+            | Op::AssignBegin { .. }
+            | Op::AssignStep { .. }
+            | Op::Rewind
+            | Op::DollarInsert { .. } => Access::Scope,
+            Op::Fold(fold) => Access::Column(fold.site),
+            Op::Switch(switch) => match switch.subject {
+                Subject::Site(site) => Access::Column(site),
+                Subject::Reg(_) => Access::Local,
+            },
+            Op::Const { .. }
+            | Op::SplitAt { .. }
+            | Op::Fetch { .. }
+            | Op::Negate { .. }
+            | Op::Not { .. }
+            | Op::Binary { .. }
+            | Op::Interval { .. }
+            | Op::InRange { .. }
+            | Op::Slice { .. }
+            | Op::Len { .. }
+            | Op::Array { .. }
+            | Op::Object { .. }
+            | Op::Join { .. }
+            | Op::Concat { .. }
+            | Op::Extreme { .. }
+            | Op::Call { .. }
+            | Op::Method { .. }
+            | Op::Branch { .. }
+            | Op::NullBranch { .. }
+            | Op::Merge { .. }
+            | Op::Move { .. }
+            | Op::Fail { .. }
+            | Op::Num { .. }
+            | Op::Cmp { .. }
+            | Op::EqConst { .. }
+            | Op::Field { .. }
+            | Op::EqAny { .. }
+            | Op::InConst { .. }
+            | Op::Coalesce { .. }
+            | Op::SelectConst { .. }
+            | Op::Stage { .. }
+            | Op::Quotient { .. } => Access::Local,
+        }
+    }
+
+    fn site(&self) -> Option<u32> {
+        match self.access() {
+            Access::Read { site, .. } | Access::Column(site) => Some(site),
+            Access::Closure(c) => c.source.as_ref().map(|(_, site)| *site),
+            Access::Local | Access::Scope => None,
+        }
+    }
+
     pub(crate) fn dst(&self) -> Option<Reg> {
         match self {
             Op::Const { dst, .. }
@@ -874,23 +986,10 @@ impl Program {
 
     pub fn pure(&self) -> bool {
         !self.draws
-            && self.steps.iter().all(|step| {
-                !matches!(
-                    step.op,
-                    Op::Env { .. }
-                        | Op::Path { .. }
-                        | Op::Indexed { .. }
-                        | Op::RootEnv { .. }
-                        | Op::LoadEq { .. }
-                        | Op::LoadIn { .. }
-                        | Op::LoadCall(_)
-                        | Op::AssignBegin { .. }
-                        | Op::AssignStep { .. }
-                        | Op::Closure(_)
-                        | Op::Rewind
-                        | Op::DollarInsert { .. }
-                )
-            })
+            && self
+                .steps
+                .iter()
+                .all(|step| matches!(step.op.access(), Access::Local | Access::Column(_)))
     }
 
     pub fn opaque(&self) -> bool {
@@ -918,134 +1017,44 @@ impl Program {
         })
     }
 
+    // A scope operation always needs the full row. Closures share the outer
+    // program's site indices, including reads made inside nested closures.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn opaque_with(&self, keys: &[Option<String>]) -> bool {
-        let unkeyed = |site: u32| keys.get(site as usize).is_none_or(Option::is_none);
-        self.steps.iter().any(|step| match &step.op {
-            Op::Env { site, .. }
-            | Op::Path { site, .. }
-            | Op::Indexed { site, .. }
-            | Op::LoadEq { site, .. }
-            | Op::LoadIn { site, .. } => unkeyed(*site),
-            Op::LoadCall(c) => unkeyed(c.site),
-            Op::RootEnv { .. }
-            | Op::AssignBegin { .. }
-            | Op::AssignStep { .. }
-            | Op::Rewind
-            | Op::DollarInsert { .. } => true,
-            Op::Closure(c) => {
-                c.source.as_ref().is_some_and(|(_, site)| unkeyed(*site))
-                    || c.body.opaque_with(keys)
+    fn can_bind(&self, accept: &mut impl FnMut(u32, Option<&Arc<str>>) -> bool) -> bool {
+        self.steps.iter().all(|step| match step.op.access() {
+            Access::Local | Access::Column(_) => true,
+            Access::Scope => false,
+            Access::Read { site, root } => accept(site, root),
+            Access::Closure(c) => {
+                c.source
+                    .as_ref()
+                    .is_none_or(|(load, site)| accept(*site, load.root()))
+                    && c.body.can_bind(accept)
             }
-            _ => false,
         })
     }
 
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    pub fn needs_rows(&self, bound: &[Binding]) -> bool {
-        self.steps
-            .iter()
-            .any(|step| Self::op_needs_rows(&step.op, bound))
+    fn opaque_with(&self, keys: &[Option<String>]) -> bool {
+        !self.can_bind(&mut |site, _| keys.get(site as usize).is_some_and(Option::is_some))
     }
 
-    fn op_needs_rows(op: &Op, bound: &[Binding]) -> bool {
-        match op {
-            Op::Env { site, .. }
-            | Op::Path { site, .. }
-            | Op::Indexed { site, .. }
-            | Op::LoadEq { site, .. }
-            | Op::LoadIn { site, .. } => {
-                matches!(bound.get(*site as usize), None | Some(Binding::Row))
-            }
-            Op::RootEnv { .. }
-            | Op::AssignBegin { .. }
-            | Op::AssignStep { .. }
-            | Op::Rewind
-            | Op::DollarInsert { .. } => true,
-            Op::Closure(c) => {
-                c.source.as_ref().is_some_and(|(_, site)| {
-                    matches!(bound.get(*site as usize), None | Some(Binding::Row))
-                }) || c.body.needs_rows(bound)
-            }
-            Op::LoadCall(c) => matches!(bound.get(c.site as usize), None | Some(Binding::Row)),
-            _ => false,
-        }
+    pub fn needs_rows(&self, bound: &[Binding]) -> bool {
+        !self.can_bind(&mut |site, _| Binding::resolved(bound, site))
     }
 
     pub fn row_roots(&self, bound: &[Binding]) -> Option<Vec<Arc<str>>> {
         let mut roots = Vec::new();
-        self.collect_roots(bound, &mut roots).then_some(roots)
-    }
-
-    fn root_of(load: &Load) -> Option<Arc<str>> {
-        match load {
-            Load::Env(key) => Some(key.clone()),
-            Load::Path(path) => match path.as_ref() {
-                [FetchFastTarget::Begin, FetchFastTarget::String(key), ..] => Some(key.clone()),
-                _ => None,
-            },
-        }
-    }
-
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn collect_roots(&self, bound: &[Binding], roots: &mut Vec<Arc<str>>) -> bool {
-        let rowed = |site: u32| matches!(bound.get(site as usize), None | Some(Binding::Row));
-        let add = |load: Load, roots: &mut Vec<Arc<str>>| match Self::root_of(&load) {
-            Some(root) => {
-                if !roots.contains(&root) {
-                    roots.push(root);
-                }
-                true
+        self.can_bind(&mut |site, root| {
+            if Binding::resolved(bound, site) {
+                return true;
             }
-            None => false,
-        };
-        for step in &self.steps {
-            let ok = match &step.op {
-                Op::Env { key, site, .. } if rowed(*site) => add(Load::Env(key.clone()), roots),
-                Op::Path { path, site, .. } | Op::Indexed { path, site, .. } if rowed(*site) => {
-                    add(Load::Path(path.clone()), roots)
-                }
-                Op::LoadEq { load, site, .. } | Op::LoadIn { load, site, .. } if rowed(*site) => {
-                    add(load.clone(), roots)
-                }
-                Op::LoadCall(c) if rowed(c.site) => add(c.load.clone(), roots),
-                Op::RootEnv { .. }
-                | Op::AssignBegin { .. }
-                | Op::AssignStep { .. }
-                | Op::Rewind
-                | Op::DollarInsert { .. } => false,
-                Op::Closure(c) => {
-                    let source = match &c.source {
-                        Some((load, site)) if rowed(*site) => add(load.clone(), roots),
-                        _ => true,
-                    };
-                    source && c.body.collect_roots(bound, roots)
-                }
-                _ => true,
-            };
-            if !ok {
-                return false;
+            let Some(root) = root else { return false };
+            if !roots.contains(root) {
+                roots.push(root.clone());
             }
-        }
-        true
-    }
-
-    fn site_of(op: &Op) -> Option<u32> {
-        match op {
-            Op::Env { site, .. }
-            | Op::Path { site, .. }
-            | Op::Indexed { site, .. }
-            | Op::LoadEq { site, .. }
-            | Op::LoadIn { site, .. } => Some(*site),
-            Op::LoadCall(call) => Some(call.site),
-            Op::Closure(c) => c.source.as_ref().map(|(_, site)| *site),
-            Op::Fold(fold) => Some(fold.site),
-            Op::Switch(switch) => match switch.subject {
-                Subject::Site(site) => Some(site),
-                Subject::Reg(_) => None,
-            },
-            _ => None,
-        }
+            true
+        })
+        .then_some(roots)
     }
 
     pub fn dated(&self, key: &str) -> bool {
@@ -1067,7 +1076,9 @@ impl Program {
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn dated_at(&self, key: &str, keys: &[Option<String>]) -> bool {
         self.steps.iter().enumerate().all(|(at, step)| {
-            let source = Self::site_of(&step.op)
+            let source = step
+                .op
+                .site()
                 .and_then(|site| keys.get(site as usize)?.as_deref())
                 .filter(|source| {
                     *source == key || DotPath::under(source, key) || DotPath::under(key, source)
@@ -1141,7 +1152,9 @@ impl Program {
             let escapes = self.collect_fields(key, &self.site_keys, &mut fields, false)?;
             let loaded = self.steps.iter().any(|step| {
                 matches!(step.op, Op::Env { .. } | Op::Path { .. })
-                    && Self::site_of(&step.op)
+                    && step
+                        .op
+                        .site()
                         .and_then(|site| self.site_keys.get(site as usize)?.as_deref())
                         == Some(key)
             });
@@ -1235,7 +1248,7 @@ impl Program {
         let mut loaded: Vec<Reg> = Vec::new();
         for step in &self.steps {
             let op = &step.op;
-            let source = Self::site_of(op).and_then(site_key);
+            let source = op.site().and_then(site_key);
             let raw = match op {
                 Op::Env { .. } | Op::Path { .. } => source == Some(key),
                 Op::Coalesce { a, .. } => loaded.contains(a),
@@ -1317,7 +1330,9 @@ impl Program {
             other == key || DotPath::indexed(other, key) || DotPath::indexed(key, other)
         };
         self.steps.iter().all(|step| {
-            let own = Self::site_of(&step.op)
+            let own = step
+                .op
+                .site()
                 .and_then(|site| keys.get(site as usize).and_then(|k| k.as_deref()))
                 .is_none_or(|k| !related(k));
             let nested = match &step.op {

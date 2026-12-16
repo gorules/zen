@@ -4989,3 +4989,69 @@ fn plan_reports_fallible_dynamic_indices_even_in_lazy_arms() {
         .unwrap()
         .may_fail());
 }
+
+#[test]
+fn row_access_follows_bindings_through_nested_closures() {
+    use zen_expression::lane::Binding::{Absent, Column, Row};
+
+    let program =
+        LaneProgram::standard("map(items as item, map(item.values, # + base.fee))").unwrap();
+    let p = program.program();
+    assert!(!p.pure());
+    assert!(!p.opaque());
+    let bound: Vec<_> = p
+        .read_sites()
+        .map(|key| match key {
+            Some("items") => Column(0),
+            Some("base.fee") => Absent,
+            // A field of the closure element does not require the row.
+            None => Row,
+            other => panic!("unexpected read {other:?}"),
+        })
+        .collect();
+    assert!(!p.needs_rows(&bound));
+    assert_eq!(p.row_roots(&bound), Some(vec![]));
+    let mut partial = bound.clone();
+    let fee = p
+        .read_sites()
+        .position(|key| key == Some("base.fee"))
+        .unwrap();
+    partial[fee] = Row;
+    assert!(p.needs_rows(&partial));
+    assert_eq!(p.row_roots(&partial), Some(vec!["base".into()]));
+    assert_eq!(p.row_roots(&[]), Some(vec!["items".into(), "base".into()]));
+}
+
+#[test]
+fn row_access_distinguishes_projected_roots_from_full_scope() {
+    use zen_expression::lane::Binding::{Absent, Row};
+
+    for (source, root) in [
+        ("items[0].price", "items"),
+        ("sum(map(items, #.price))", "items"),
+        ("len(customer.name)", "customer"),
+        (
+            "customer.tier == 'a' ? 1 : customer.tier == 'b' ? 2 : 3",
+            "customer",
+        ),
+        ("customer.age + customer.points", "customer"),
+    ] {
+        let program = LaneProgram::standard(source).unwrap();
+        let p = program.program();
+        assert!(p.needs_rows(&[]), "{source}");
+        assert_eq!(p.row_roots(&[]), Some(vec![root.into()]), "{source}");
+        let absent = vec![Absent; p.read_sites().len()];
+        assert!(!p.needs_rows(&absent), "{source}");
+        assert_eq!(p.row_roots(&absent), Some(vec![]), "{source}");
+    }
+
+    let assignment = LaneProgram::standard("x = 5; x + amount").unwrap();
+    let p = assignment.program();
+    let bound = vec![Absent; p.read_sites().len()];
+    assert!(p.opaque() && p.needs_rows(&bound));
+    assert_eq!(p.row_roots(&bound), None);
+
+    let root = LaneProgram::standard("$root.input").unwrap();
+    assert!(root.program().opaque());
+    assert_eq!(root.program().row_roots(&[Row]), None);
+}

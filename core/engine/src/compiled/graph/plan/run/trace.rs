@@ -290,6 +290,19 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    // Keep slot-backed objects shared across all consumers of a fork.
+    // Scalar columns can still be read lazily from the committed view.
+    fn observed(&mut self, seg: &SegPlan, view: &Node, rows: &Rc<[usize]>, lazy: bool) -> Data<'a> {
+        if lazy && rows.len() > 1 {
+            let total = self.store.rows;
+            let shape = self.store.shape(seg, view);
+            if let Some(columns) = Store::columned(&shape, rows, total, |_| false) {
+                return Data::record(rows, columns.layer(rows, total), None);
+            }
+        }
+        Data::plain(rows.clone(), self.captured(seg, view, rows))
+    }
+
     fn failed_rows(
         &self,
         seg: &SegPlan,
@@ -445,8 +458,38 @@ impl<'a> Run<'_, 'a> {
             if rows.is_empty() {
                 continue;
             }
+            let fork = graph.graph.neighbors(event.node).nth(1).is_some();
             let (input, values, output, facts, encoding) = match &step.kind {
                 Kind::Input => {
+                    // The request and the input event must share the same
+                    // receivers, including when a switch forks further down.
+                    // Keep the original snapshot for mutable or rebased inputs.
+                    let branches = graph.graph.edge_count() >= graph.graph.node_count();
+                    if branches
+                        && !trace.aliased
+                        && rows.len() == total
+                        && !matches!(trace.source, Source::Rows { shared: false, .. })
+                    {
+                        let Some((_, view)) =
+                            seg.views.iter().rev().find(|(n, _)| *n == event.node)
+                        else {
+                            self.refuse("input without a view");
+                            return;
+                        };
+                        let source = match trace.source {
+                            Source::Derived { .. } => Source::Derived {
+                                data: Rc::new(self.observed(seg, view, &rows, true)),
+                            },
+                            Source::Rows { .. } => Source::Rows {
+                                requests: self.captured(seg, view, &rows),
+                                shared: true,
+                            },
+                        };
+                        self.trace.record(|trace| trace.source = source);
+                    }
+                    let Some(trace) = self.trace.as_ref() else {
+                        return;
+                    };
                     let values = match &trace.source {
                         Source::Derived { data, .. } => match rows.len() == total {
                             true => data.clone(),
@@ -506,10 +549,17 @@ impl<'a> Run<'_, 'a> {
                     let Some(trace) = self.trace.as_ref() else {
                         return;
                     };
+                    let Some((_, committed)) =
+                        seg.views.iter().rev().find(|(n, _)| *n == event.node)
+                    else {
+                        self.refuse("node without an output view");
+                        return;
+                    };
+                    let lazy = trace.lazy && rows.len() > 1;
                     let input = transform
                         .pass_through
                         .then(|| trace.input(&event.parents, &rows));
-                    let columned = match trace.lazy && rows.len() > 1 {
+                    let columned = match lazy {
                         true => Store::columned(&self.store.shape(seg, own), &rows, total, |at| {
                             input.as_ref().is_some_and(|input| input.object(at))
                         }),
@@ -546,9 +596,16 @@ impl<'a> Run<'_, 'a> {
                                     return;
                                 }
                             };
-                            let values = Rc::new(match &input {
-                                None => Data::record(&rows, layer, None),
-                                Some(input) => input.layered(layer),
+                            let observe_view = fork
+                                || (transform.pass_through
+                                    && columned.leaves.iter().any(Leaf::objects));
+                            let values = Rc::new(if observe_view {
+                                self.observed(seg, committed, &rows, true)
+                            } else {
+                                match &input {
+                                    None => Data::record(&rows, layer, None),
+                                    Some(input) => input.layered(layer),
+                                }
                             });
                             let complete = keys(&facts).map(|keys| {
                                 let paths = &keys.paths;
@@ -567,6 +624,7 @@ impl<'a> Run<'_, 'a> {
                             let encoding = match (transform.pass_through, touched, complete) {
                                 (false, _, Some(complete)) => Encoding::Results(complete),
                                 (false, _, None) => Encoding::Checked(false),
+                                (true, true, _) if observe_view => Encoding::Touched(None),
                                 (true, true, _) => Encoding::Touched(input.clone()),
                                 (true, false, _) => Encoding::Checked(true),
                             };
@@ -574,14 +632,28 @@ impl<'a> Run<'_, 'a> {
                         }
                         None => {
                             let own = self.captured(seg, own, &rows);
-                            let values: Rc<[Variable]> = match &input {
-                                None => own.clone(),
-                                Some(input) => input
-                                    .materialized()
-                                    .iter()
-                                    .zip(own.iter())
-                                    .map(|(before, own)| before.clone().patch_value(own))
-                                    .collect(),
+                            // The plan already merged this patch. Reapplying it
+                            // to a trace snapshot would turn shared receivers
+                            // into distinct objects and invent null deletions.
+                            let values = if let Some(input) = &input {
+                                // A miss has no patch. Retain the entire input
+                                // receiver when another branch also holds it.
+                                if own.iter().all(|v| matches!(v, Variable::Null)) {
+                                    input.materialized()
+                                } else {
+                                    let mut values = self.captured(seg, committed, &rows);
+                                    for (row, patch) in own.iter().enumerate() {
+                                        if matches!(patch, Variable::Null) {
+                                            Rc::make_mut(&mut values)[row] =
+                                                input.materialize_row(row);
+                                        }
+                                    }
+                                    values
+                                }
+                            } else if fork {
+                                self.captured(seg, committed, &rows)
+                            } else {
+                                own.clone()
                             };
                             let facts = match self.facts(
                                 step,

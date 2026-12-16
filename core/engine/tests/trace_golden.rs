@@ -1102,3 +1102,53 @@ fn a_batch_row_keeps_its_loop_facts_after_another_branch_fails() {
     assert_eq!(outcome_of(&batch[1]), outcome_of(&alone));
     assert_eq!(document(&batch[1]), document(&alone));
 }
+
+#[test]
+fn a_trace_reports_only_deletions_applied_by_the_graph() {
+    Spec::prepare();
+    let graph = json!({
+        "nodes": [
+            {"id":"in","name":"in","type":"inputNode"},
+            {"id":"e","name":"e","type":"expressionNode","content":{
+                "passThrough":true,
+                "expressions":[{"id":"v","key":"o","value":"x > 5 ? o : {a: null}"}]
+            }},
+            {"id":"out","name":"out","type":"outputNode"}
+        ],
+        "edges": [
+            {"id":"u","sourceId":"in","targetId":"e","type":"edge"},
+            {"id":"v","sourceId":"e","targetId":"out","type":"edge"}
+        ]
+    });
+    let decision = zen_engine::DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(std::sync::Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let rows = [
+        json!({"x":6,"o":{"a":null,"b":2}}),
+        json!({"x":4,"o":{"a":null,"b":2}}),
+        json!({"x":9,"o":1}),
+    ];
+    let inputs: Vec<_> = rows
+        .iter()
+        .cloned()
+        .map(zen_engine::Variable::from)
+        .collect();
+    let batch = Guard::block(decision.evaluate_batch(&inputs, options()));
+    for (at, got) in batch.iter().enumerate() {
+        let single = Guard::block(decision.evaluate_with_opts(inputs[at].deep_clone(), options()));
+        let trace = document(&single).expect("single trace");
+        assert_eq!(document(got).as_ref(), Some(&trace), "row {at}");
+        let deletes = &trace["nodes"][1]["output"]["$delete"];
+        if at == 0 {
+            assert!(deletes.is_null(), "the same object was returned: {trace}");
+        }
+        if at == 1 {
+            assert_eq!(
+                deletes,
+                &json!(["/o/a"]),
+                "an independent patch was applied: {trace}"
+            );
+        }
+    }
+}

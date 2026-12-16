@@ -12,6 +12,7 @@ use crate::context::EvaluationContext;
 use crate::functions::{FunctionKind, InternalFunction};
 use crate::lane::builtins::{Arg, Builtins, Out};
 use crate::lane::date::{Date, DynamicVariableExt};
+use crate::lane::effect::Effect;
 use crate::lane::interval::{Interval, IntervalData};
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
@@ -1206,10 +1207,10 @@ impl Executor {
             }
             Op::Call {
                 dst,
-                kind: kind @ FunctionKind::Internal(InternalFunction::Rand),
+                kind,
                 args,
                 draw,
-            } => {
+            } if Effect::function(kind) == Effect::Random => {
                 let Some(builtin) = Builtins::of(kind) else {
                     return;
                 };
@@ -1391,7 +1392,23 @@ impl Executor {
                     f.fail(lane, error.clone());
                 }
             }
-            _ => {}
+            // The main dispatch always handles these operations. Keep this
+            // exhaustive so a new opcode cannot silently skip execution.
+            Op::Branch { .. }
+            | Op::Stage { .. }
+            | Op::Num { .. }
+            | Op::Quotient { .. }
+            | Op::Cmp { .. }
+            | Op::Env { .. }
+            | Op::Path { .. }
+            | Op::Indexed { .. }
+            | Op::Field { .. }
+            | Op::LoadEq { .. }
+            | Op::LoadIn { .. }
+            | Op::Coalesce { .. }
+            | Op::LoadCall(_)
+            | Op::Fold(_)
+            | Op::Switch(_) => unreachable!("instruction handled by the main dispatch"),
         }
     }
 }

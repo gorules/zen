@@ -8,6 +8,7 @@ use crate::compiler::{Compare, CompilerError, FetchFastTarget};
 use crate::context::Site;
 use crate::functions::registry::FunctionRegistry;
 use crate::functions::{ClosureFunction, FunctionKind, InternalFunction, MethodRegistry};
+use crate::lane::effect::Effect;
 use crate::lane::ops::Ops;
 use crate::lane::program::{
     Binary, ClosureOp, Const, Input, Kind, Layout, Load, LoadCall, MaskId, NumCmp, NumOp,
@@ -1465,7 +1466,7 @@ impl<'a> LaneCompiler<'a> {
                             }
                         }
                     }
-                    if let FunctionKind::Internal(InternalFunction::Rand) = kind {
+                    if Effect::function(kind) == Effect::Random {
                         let draw = Site::new(self.label, *draw);
                         let args = arguments
                             .iter()

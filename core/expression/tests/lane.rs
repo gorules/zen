@@ -5055,3 +5055,104 @@ fn row_access_distinguishes_projected_roots_from_full_scope() {
     assert!(root.program().opaque());
     assert_eq!(root.program().row_roots(&[Row]), None);
 }
+
+#[test]
+fn copied_outputs_preserve_coalesced_values_and_kinds() {
+    use zen_expression::lane::Kind::{Dyn, Num};
+
+    let chain = LaneProgram::compile_many(
+        &[
+            ("amount", "input ?? 0"),
+            ("copy", "$.amount"),
+            ("result", "flag ? $.copy : 3"),
+        ],
+        true,
+    )
+    .unwrap();
+    let fused = LaneProgram::compile_fused(&[
+        ("amount".into(), "input ?? 0".into()),
+        ("copy".into(), "amount".into()),
+        ("result".into(), "flag ? copy : 3".into()),
+    ])
+    .unwrap();
+    let rows = [
+        Scope::new(json!({"input":"text","flag":true}).into()),
+        Scope::new(json!({"input":null,"flag":true}).into()),
+        Scope::new(json!({"input":7,"flag":false}).into()),
+    ];
+    for plan in [chain, fused] {
+        assert_eq!(
+            plan.program().output_kinds().collect::<Vec<_>>(),
+            [Dyn, Dyn, Dyn]
+        );
+        assert!(!plan.program().scalar_outputs());
+        let numeric = plan.specialize(&rows[2..]).unwrap();
+        assert_eq!(
+            numeric.program().output_kinds().collect::<Vec<_>>(),
+            [Num, Num, Num]
+        );
+        assert!(numeric.program().scalar_outputs());
+        let mut values = Vec::new();
+        LaneRunner::new().evaluate_many(
+            &plan,
+            &conformance::Spec::context(),
+            &rows,
+            None,
+            |_, output| {
+                values.push(
+                    output
+                        .unwrap()
+                        .unwrap()
+                        .iter()
+                        .map(Variable::to_value)
+                        .collect::<Vec<_>>(),
+                );
+            },
+        );
+        assert_eq!(
+            json!(values),
+            json!([["text", "text", "text"], [0, 0, 0], [7, 7, 3]])
+        );
+    }
+}
+
+#[test]
+fn instruction_effects_include_fused_calls_and_nested_closures() {
+    for (source, calls, stable, timeless) in [
+        ("amount + 1", false, true, true),
+        ("upper(name)", true, true, true),
+        ("split(email, '@')[1]", true, true, true),
+        // The literal folds to a constant, while d() reads the clock.
+        ("map(items, d('now'))", true, true, true),
+        ("map(items, d())", true, true, false),
+        (
+            "map(items as item, map(item.values, rand(10)))",
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let plan = LaneProgram::standard(source).unwrap();
+        let program = plan.program();
+        assert_eq!(program.has_calls(), calls, "{source}");
+        assert_eq!(program.stable(), stable, "{source}");
+        assert_eq!(program.timeless(), timeless, "{source}");
+        assert_eq!(program.draws, !stable, "{source}");
+    }
+}
+
+#[test]
+fn structured_output_kinds_do_not_depend_on_the_first_field() {
+    use zen_expression::lane::Kind::{Dyn, List};
+    for (source, kind) in [("{}", Dyn), ("{x: 1}", Dyn), ("[]", List), ("[1]", List)] {
+        let plan = LaneProgram::standard(source).unwrap();
+        let program = plan.program();
+        assert_eq!(program.output_count(), 1, "{source}");
+        assert_eq!(
+            program.output_kinds().collect::<Vec<_>>(),
+            [kind],
+            "{source}"
+        );
+        assert!(!program.scalar_outputs(), "{source}");
+    }
+}

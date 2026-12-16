@@ -285,9 +285,10 @@ impl<'a> Capture<'a> {
         id
     }
 
-    fn call(&mut self, kind: &FunctionKind, args: &[&Node]) {
+    fn call(&mut self, kind: &FunctionKind, args: &[&Node]) -> Effect {
         self.effects.0 |= Effects::FAULT;
-        match Effect::function(kind) {
+        let effect = Effect::function(kind);
+        match effect {
             Effect::Random => self.effects.0 |= Effects::DRAW,
             Effect::Clock => {
                 self.effects.0 |= Effects::CLOCK;
@@ -302,6 +303,7 @@ impl<'a> Capture<'a> {
             }
             Effect::Pure => {}
         }
+        effect
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
@@ -451,10 +453,10 @@ impl<'a> Capture<'a> {
                 }
             }
             Node::FunctionCall { kind, arguments } => {
-                self.call(kind, arguments);
+                let effect = self.call(kind, arguments);
                 // Number in source order before capturing the arguments, even
                 // if optimization later skips a branch or projects an output.
-                let draw = if matches!(kind, FunctionKind::Internal(InternalFunction::Rand)) {
+                let draw = if effect == Effect::Random {
                     let mut next = || {
                         let n = self.next_draw;
                         self.next_draw += 1;

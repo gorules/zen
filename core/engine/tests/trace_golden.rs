@@ -1194,3 +1194,45 @@ fn a_join_trace_preserves_explicit_nulls_shared_by_both_branches() {
     assert_eq!(outcome_of(&batch[2]), outcome_of(&single));
     assert_eq!(document(&batch[2]).unwrap(), document(&single).unwrap());
 }
+
+#[test]
+fn column_trace_keeps_an_empty_object_after_deleting_its_last_field() {
+    Spec::prepare();
+    let expression = |id: &str, value: &str| {
+        json!({"id":id,"name":id,"type":"expressionNode","content":{
+            "passThrough":true,
+            "expressions":[{"id":"x0","key":"res.b","value":value}]
+        }})
+    };
+    let graph = json!({
+        "nodes":[
+            {"id":"input","name":"input","type":"inputNode"},
+            expression("write","x"),
+            expression("delete","null"),
+            expression("again","null"),
+            {"id":"output","name":"output","type":"outputNode"}
+        ],
+        "edges":[
+            {"id":"e0","sourceId":"input","targetId":"write"},
+            {"id":"e1","sourceId":"write","targetId":"delete"},
+            {"id":"e2","sourceId":"delete","targetId":"again"},
+            {"id":"e3","sourceId":"again","targetId":"output"}
+        ]
+    });
+    let decision = zen_engine::DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(std::sync::Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let inputs = [json!({"x":1}), json!({"x":2})];
+    let owned = built(&inputs).unwrap();
+    let columns = columns_of(&owned);
+    let output = Guard::block(decision.evaluate_columns(&columns, options()));
+    for (row, input) in inputs.iter().enumerate() {
+        let single = Guard::block(decision.evaluate_with_opts(columns.row(row), options()));
+        let trace = columnar_document(&output, row).map(untimed).unwrap();
+        assert_eq!(output.row(row).to_value(), json!({"x":input["x"],"res":{}}));
+        assert_eq!(trace, document(&single).unwrap());
+        assert_eq!(trace["nodes"][2]["output"]["$delete"], json!(["/res/b"]));
+        assert_eq!(trace["nodes"][3]["output"], json!({"$from":"input"}));
+    }
+}

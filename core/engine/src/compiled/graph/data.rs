@@ -1917,6 +1917,24 @@ impl<'a> Data<'a> {
         }
     }
 
+    // A patch can delete the last leaf of an object without deleting the
+    // object. The leaf index alone then cannot distinguish {} from a missing
+    // parent. Only the affected key needs to be read from the layer history.
+    fn may_hide_empty_object(&self, top: &str) -> bool {
+        let Shape::Patched { base, layers, .. } = &self.shape else {
+            return false;
+        };
+        // Without a base the first layer describes the original record.
+        let patches = layers.iter().skip(usize::from(base.is_none()));
+        patches.filter(|layer| !layer.flat).any(|layer| {
+            layer.under(top).iter().any(|&index| {
+                layer.segments[index].len() > 1
+                    && (0..self.len())
+                        .any(|row| layer.has(index, row) && layer.columns[index].null(row))
+            })
+        })
+    }
+
     pub fn edits(
         &self,
         input: &Data<'a>,
@@ -1960,7 +1978,9 @@ impl<'a> Data<'a> {
                         .any(|(path, _)| DotPath::under(path, &layer.paths[index]))
                 });
                 let kind = match own.as_slice() {
-                    _ if reserved || repeated || deeper => EditKind::Dynamic,
+                    _ if reserved || repeated || deeper || input.may_hide_empty_object(top) => {
+                        EditKind::Dynamic
+                    }
                     [] => EditKind::Dynamic,
                     [index] if layer.paths[*index] == *top => match under.is_empty() {
                         true => EditKind::Flat {

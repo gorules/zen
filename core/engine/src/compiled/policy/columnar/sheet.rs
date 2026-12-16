@@ -93,7 +93,12 @@ impl<'a> Sheet<'a> {
         let spare = writes.min(Self::SPARE) + 2;
         let mut entries = Vec::with_capacity(columns.len() + spare);
         for (at, (path, column)) in columns.iter().enumerate() {
-            if path.is_empty() || path.contains('[') {
+            // Shredding keeps a record whole when a literal key would be
+            // ambiguous as a path. Brackets in a property name are literal.
+            if path.is_empty()
+                && (columns.len() != 1
+                    || (0..rows).any(|r| !matches!(column.variable(r), Variable::Object(_))))
+            {
                 return None;
             }
             let present = Bits::validity(column.validity, rows).map(Rc::from);
@@ -224,10 +229,11 @@ impl<'a> Sheet<'a> {
     }
 
     pub(super) fn bind(&self, key: &str, positions: &[usize], shared: bool) -> Bind {
-        if self
-            .refs
-            .iter()
-            .any(|path| Self::related(path, key).is_some())
+        if self.opaque_root()
+            || self
+                .refs
+                .iter()
+                .any(|path| Self::related(path, key).is_some())
         {
             return Bind::Row;
         }
@@ -264,10 +270,11 @@ impl<'a> Sheet<'a> {
         positions: &[usize],
         raw: impl Fn(&str) -> bool,
     ) -> Option<Vec<(usize, Arc<str>)>> {
-        if self
-            .refs
-            .iter()
-            .any(|path| Self::related(path, key).is_some())
+        if self.opaque_root()
+            || self
+                .refs
+                .iter()
+                .any(|path| Self::related(path, key).is_some())
         {
             return None;
         }
@@ -674,12 +681,22 @@ impl<'a> Sheet<'a> {
         self.built(row, false)
     }
 
+    fn opaque_root(&self) -> bool {
+        self.entries
+            .first()
+            .is_some_and(|e| e.input && e.path.is_empty())
+    }
+
     fn built(&self, row: usize, owned: bool) -> Variable {
-        let object = Variable::empty_object();
+        let object = if self.opaque_root() {
+            self.entries[0].leaf.get(row).depth_clone(usize::MAX)
+        } else {
+            Variable::empty_object()
+        };
         let mut shared: Vec<&str> = Vec::new();
         for index in self.ordered() {
             let entry = &self.entries[index];
-            if entry.dead {
+            if entry.dead || entry.path.is_empty() {
                 continue;
             }
             if let Some(at) = shared
@@ -778,7 +795,69 @@ impl<'a> Sheet<'a> {
         ))
     }
 
+    // dot_insert creates absent parents, but cannot descend into a present
+    // null, scalar or array. A blocked write must not become a readable column.
+    // Ordinary flattened records have no ancestor column to check.
+    pub(super) fn conditional(&self, path: &str) -> bool {
+        path.contains('.')
+            && (self.opaque_root()
+                || self
+                    .entries
+                    .iter()
+                    .any(|entry| !entry.dead && DotPath::under(path, &entry.path)))
+    }
+
+    fn writable(&self, path: &str, row: usize) -> bool {
+        let mut candidates =
+            self.entries.iter().rev().filter(|entry| {
+                !entry.dead && entry.holds(row) && DotPath::under(path, &entry.path)
+            });
+        if !self.opaque_root() {
+            let Some(entry) = candidates.next() else {
+                return true;
+            };
+            if path
+                .rsplit_once('.')
+                .is_some_and(|(parent, _)| parent == entry.path.as_ref())
+            {
+                return matches!(entry.leaf.get(row), Variable::Object(_));
+            }
+        }
+        let mut current = self.view(row);
+        let Some((parent, _)) = path.rsplit_once('.') else {
+            return true;
+        };
+        for part in parent.split('.') {
+            match current.dot(part) {
+                Some(node @ Variable::Object(_)) => current = node,
+                None => return true,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(super) fn write(&mut self, path: Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
+        if self.conditional(&path) {
+            if let Some(first) = positions.iter().position(|&row| !self.writable(&path, row)) {
+                let mut rows = positions[..first].to_vec();
+                let mut values: Vec<_> = (0..first).map(|i| leaf.get(i)).collect();
+                for (i, &row) in positions.iter().enumerate().skip(first + 1) {
+                    if self.writable(&path, row) {
+                        rows.push(row);
+                        values.push(leaf.get(i));
+                    }
+                }
+                if !rows.is_empty() {
+                    self.commit(path, Leaf::Any(values.into()), &rows);
+                }
+                return;
+            }
+        }
+        self.commit(path, leaf, positions)
+    }
+
+    fn commit(&mut self, path: Arc<str>, leaf: Leaf<'a>, positions: &[usize]) {
         let present: Option<Rc<[u64]>> = match positions.len() == self.rows {
             true => None,
             false => {
@@ -902,12 +981,13 @@ impl<'a> Sheet<'a> {
                 .map(|entry| entry.path.as_ref()),
         );
         paths.sort_unstable();
-        let nested = paths.iter().enumerate().any(|(at, path)| {
-            paths[at + 1..]
-                .iter()
-                .take_while(|other| other.starts_with(path))
-                .any(|other| other.len() == path.len() || other.as_bytes()[path.len()] == b'.')
-        });
+        let nested = self.opaque_root()
+            || paths.iter().enumerate().any(|(at, path)| {
+                paths[at + 1..]
+                    .iter()
+                    .take_while(|other| other.starts_with(path))
+                    .any(|other| other.len() == path.len() || other.as_bytes()[path.len()] == b'.')
+            });
         match nested {
             false => {
                 let mut columns = Vec::with_capacity(paths.len());

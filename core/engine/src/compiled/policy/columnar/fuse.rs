@@ -463,6 +463,11 @@ impl<'s, 'a> Pass<'s, 'a> {
                 false => Err("member block unsupported"),
             };
         }
+        // Forwarding the computed register bypasses the commit. A
+        // non-record parent can reject a dotted write for just some rows.
+        if self.sheet.conditional(&unit.write.0) {
+            return Err("conditional parent");
+        }
         let clear = !self
             .sheet
             .entities

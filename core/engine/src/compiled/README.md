@@ -1,0 +1,65 @@
+# Compiled evaluation
+
+`EngineVersion` selects the V1 walker or the V2 compiler. The default remains V1. A caller can select V2 with `.with_version(EngineVersion::V2)`. The shapes of an input and the choice to trace are evaluation details. They must not select a different set of language rules.
+
+## Where a change belongs
+
+| Concern | Owner |
+|---|---|
+| Expression reads, scope, calls, stability and output kinds | Lane program queries in `zen-expression` |
+| A borrowed input, a generated column, a mask or a list | [Leaf storage](leaf/) and [list mappings](core/list.rs) |
+| Traversing the active edges of a graph | [Graph schedule](graph/schedule.rs) |
+| Choosing the policy writers required for a goal | [Policy schedule](policy/schedule.rs) and the artifact's read plans |
+| Evaluating rules | [Table compiler](table/) with a [dialect profile](table/profile.rs) |
+| Specializing programs and remembering continuations | [Specializations](core/special.rs) and [branch admission](core/segments.rs) |
+| Calls into the host | [Host boundary](host/) |
+| Turning execution facts into a document | [Trace formats](trace/) |
+
+Prefer an operation on a selection of columns. When a consumer needs an object, materialize the smallest scope it can observe. Keep the same logical row number through projection, validation, calculation, failure and trace recording. A row adapter can change physical layout without changing those decisions.
+
+## Graphs
+
+The schedule emits steps and their immediate predecessors until a switch requires a choice. Rows with the same choice can share a continuation. The visible history is a prefix of the execution order. Storing each step's entire prefix would retain 499,500 preceding IDs for 1,000 straight-line steps.
+
+[Views](graph/plan/view.rs) describe the object the next node can read. The [store](graph/plan/run/store.rs) supplies values and masks. A nullable column alone cannot distinguish a missing path, an explicit null and a present object with no surviving leaves. Keep structural presence when projecting a child or flattening a record. Field insertion order can affect `keys()` and must survive joins even when serialized object order is irrelevant.
+
+| Event | Required behavior |
+|---|---|
+| Inactive branch or skipped rule | Make no write for that row. |
+| First-hit table miss with pass-through | Preserve the input. A missing write contributes no empty replacement object. |
+| Hit with a null | Record that the cell ran. Apply the enclosing patch or merge rule. A null value by itself is insufficient to infer a miss. |
+| Overlapping paths | Resolve writes in declaration order. Preserve observable failures in a shadowed cell. |
+| Empty object or list | Keep the container's presence independently of its children. |
+| Collect | Keep matched rule order and item positions, including equal values. |
+| Failure | Apply the dialect's failure policy. Propagate a terminal fault to the owning row. |
+
+Keep pass-through patches, joins, nested merges and final reserved-key cleanup distinct. The graph table profile resolves rows and writes objects. The policy profile resolves fields and has stricter error handling. A fast path must implement the corresponding profile.
+
+## Nested evaluation
+
+A `Frame` maps a parent to source offsets and validity. `Kin` carries explicit child and owner indices when a kernel needs them. `Spans` maps compact evaluation ranges to original parent rows. A repeated offset can represent an empty list. An absent range means the row did not participate. A repeated value or ID has no bearing on ownership.
+
+Dense graph loops reuse the source order. A gap requires a gather, and a consumer that needs per-item coordinates can expand the ranges. Use the same mapping for a child result, its error and its trace. See [loops](graph/plan/run/loops.rs) and [decisions](graph/plan/run/child.rs).
+
+## Policies
+
+The read plan expands unconditional dependencies. A `Select` determines which arm or cells apply. Their conditional dependencies become eligible only after that choice. A `Commit` writes the selected units. A read of a reference can observe an update to the target without demanding every writer that could later change that target.
+
+[Access](policy/columnar/access.rs) combines the scheduler's dependencies with owner, member and reference effects to decide which events may cross each other. Overlapping writes and reads preserve their order. Gates, draws, unknown scopes and unresolved member sharing constrain movement. [Fusion](policy/columnar/fuse.rs) checks whether a group can execute together. Adjacent fusion and movement have different preconditions. A rejected optimization leaves the original schedule available on columns.
+
+[Sheet](policy/columnar/sheet.rs) owns field versions and overlapping writes. Merge two small, ordered selections by row, with the later write winning an overlap. Use the dense path for wide or unordered selections. A member's offset belongs to its original parent even if neighboring parents have no items.
+
+## Observation and lifetime
+
+Tracing consumes the chosen events and values. In a mixed batch, [policy capture](policy/columnar/trace.rs) selects commits and condition results for the requested rows and keeps their original identifiers. Rendering must not rerun a rule or change the result. Keep independent assertions on rule, value and ownership alongside golden comparisons.
+
+[JavaScript reuse](host/function/purity.rs) is conservative. A binding is local only in its lexical scope. Handlers that can carry shared state between calls require fresh execution state. Treat external effects, time and host integrations separately from row isolation.
+
+Graph layout caches and continuation trees have admission limits. A full budget still permits evaluation on a miss. Descendants share a branch budget with the root. Specializations rotate between two bounded generations. These limits count entries. Bytes vary with the program and layout.
+
+## Checking a change
+
+* [Test controls](controls.rs) compare physical paths against the same logical answers. They are thread-local and test-only. Poll the full evaluation future on the same thread.
+* [Version parity](../../tests/version_parity.rs) and [policy parity](../../tests/policy_parity.rs) exercise public entry points. Check equivalent inputs, neighboring failures, repeated calls, trace settings and mask boundaries. Compare arrays in order and distinguish missing from null. A success on only one side is a finding.
+* For warm columns, run the ignored [matrix](../../tests/bench_matrix.rs) with `BENCH_STREAM=1`, select cases with `BENCH_CASE` and choose rows with `BENCH_ROWS`. The timed kernel includes dropping the returned columns. Packing, first execution, full row consumption and trace encoding are separate. Inspect skipped layouts and row errors before comparing times.
+* Use separate passes with `BENCH_ALLOC=1`, `BENCH_TRACE=1` or `ZEN_CENSUS=1`. The allocator reports requested bytes and incremental peak live bytes on the calling thread. The census counts work at selected operators. Its byte counts cover the named buffers and exclude heap descendants.

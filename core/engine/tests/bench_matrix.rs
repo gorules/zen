@@ -8,6 +8,8 @@ mod latest;
 mod policies;
 #[path = "support/policy_gen.rs"]
 mod policy_gen;
+#[path = "support/stream.rs"]
+mod stream;
 mod support;
 
 use conformance::run::{GraphRun, PolicyRun};
@@ -134,6 +136,28 @@ impl Matrix {
             return;
         }
         let rows = self.cycled(&job.rows);
+        if std::env::var_os("BENCH_STREAM").is_some() {
+            let options = support::Clock::options();
+            let pack = Instant::now();
+            let packed = Self::columns(&rows, |columns| {
+                let mut report = stream::measure(pack, self.reps, || {
+                    self.runtime
+                        .block_on(job.compiled.evaluate_columns(columns, options.clone()))
+                });
+                report["case"] = json!(job.case);
+                report["corpus"] = json!(job.corpus);
+                writeln!(self.out, "{report}").unwrap();
+            });
+            if !packed {
+                writeln!(
+                    self.out,
+                    "{}",
+                    json!({"case":job.case,"corpus":job.corpus,"skipped":"layout"})
+                )
+                .unwrap();
+            }
+            return;
+        }
         let count = rows.len();
         let fresh = || {
             rows.iter()
@@ -552,6 +576,29 @@ impl Matrix {
             return;
         }
         let rows = self.cycled(&job.rows);
+        if std::env::var_os("BENCH_STREAM").is_some() {
+            let options = support::Clock::options();
+            let pack = Instant::now();
+            let packed = Self::columns(&rows, |columns| {
+                let mut report = stream::measure(pack, self.reps, || {
+                    job.workspace
+                        .evaluate_columns_pinned(&job.path, &job.goals, columns, &options)
+                        .expect("policy columns")
+                });
+                report["case"] = json!(job.case);
+                report["corpus"] = json!(job.corpus);
+                writeln!(self.out, "{report}").unwrap();
+            });
+            if !packed {
+                writeln!(
+                    self.out,
+                    "{}",
+                    json!({"case":job.case,"corpus":job.corpus,"skipped":"layout"})
+                )
+                .unwrap();
+            }
+            return;
+        }
         let count = rows.len();
         let requests = || -> Vec<EvaluateRequest> {
             rows.iter()

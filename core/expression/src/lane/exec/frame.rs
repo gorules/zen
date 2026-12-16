@@ -271,8 +271,11 @@ impl<M: LaneSet> Frame<M> {
             (true, Kind::Num) => {
                 self.mant[at] = parent.mant[src];
                 self.scales[at] = parent.scales[src];
-                self.nums[at] = parent.nums[src];
-                self.wide[t].put(lane, parent.wide[s].get(p));
+                let wide = parent.wide[s].get(p);
+                if wide {
+                    self.store_decimal(to, lane, parent.nums[src]);
+                }
+                self.wide[t].put(lane, wide);
             }
             (true, Kind::Bool) => self.bits[t].put(lane, parent.bits[s].get(p)),
             (true, Kind::Str) => self.put_text(to, lane, parent.text_at(from, p)),
@@ -462,17 +465,27 @@ impl<M: LaneSet> Frame<M> {
         self.unpacks.keys.clear();
         self.unpacks.ranges.clear();
         if self.program != program.id || self.capacity < width {
-            let size = program.regs as usize * width.max(self.capacity);
-            if self.regs.len() < size {
-                self.regs.resize(size, Variable::Null);
-                self.mant.resize(size, 0);
-                self.spans.resize(size, (0, 0));
-                self.lists.resize(size, (0, 0));
-                self.scales.resize(size, 0);
-                self.nums.resize(size, Decimal::ZERO);
-                self.dates.resize(size, Date(None));
+            let mut end = [0; 6];
+            for (reg, kind) in program.kinds.iter().enumerate() {
+                end[*kind as usize] = (reg + 1) * width;
             }
-            self.capacity = width.max(self.capacity);
+            fn grow<T: Clone>(buf: &mut Vec<T>, size: usize, init: T) {
+                if buf.len() < size {
+                    buf.resize(size, init);
+                }
+            }
+            grow(
+                &mut self.regs,
+                program.regs as usize * width,
+                Variable::Null,
+            );
+            let numbers = end[Kind::Num as usize];
+            grow(&mut self.mant, numbers, 0);
+            grow(&mut self.scales, numbers, 0);
+            grow(&mut self.spans, end[Kind::Str as usize], (0, 0));
+            grow(&mut self.lists, end[Kind::List as usize], (0, 0));
+            grow(&mut self.dates, end[Kind::Date as usize], Date(None));
+            self.capacity = width;
             self.kinds.clear();
             self.kinds.extend_from_slice(&program.kinds);
             self.pinned.clear();
@@ -501,9 +514,9 @@ impl<M: LaneSet> Frame<M> {
                 Self::collect_shapes(layout, &mut self.shapes);
             }
         }
-        if self.arena.len() > Self::ARENA || self.items.len() > Self::ARENA {
+        self.items.clear();
+        if self.arena.len() > Self::ARENA {
             self.arena.clear();
-            self.items.clear();
             self.dicts.iter_mut().for_each(Vec::clear);
             self.shared.iter_mut().for_each(Vec::clear);
             self.parked
@@ -713,6 +726,15 @@ impl<M: LaneSet> Frame<M> {
     }
 
     #[inline]
+    fn store_decimal(&mut self, reg: Reg, lane: usize, value: Decimal) {
+        let base = self.at(reg, 0);
+        if base + lane >= self.nums.len() {
+            self.nums.resize(base + self.width, Decimal::ZERO);
+        }
+        self.nums[base + lane] = value;
+    }
+
+    #[inline]
     pub(super) fn fill_num(&mut self, reg: Reg, active: M, n: Decimal) {
         let base = reg as usize * self.width;
         let r = reg as usize;
@@ -730,7 +752,7 @@ impl<M: LaneSet> Frame<M> {
                 self.wide[r] &= !active;
             }
             (None, _) => {
-                Lanes::of(active).for_each(|lane| self.nums[base + lane] = n);
+                Lanes::of(active).for_each(|lane| self.store_decimal(reg, lane, n));
                 self.wide[r] |= active;
             }
         }
@@ -756,7 +778,7 @@ impl<M: LaneSet> Frame<M> {
                 self.wide[reg as usize].unset(lane);
             }
             None => {
-                self.nums[at] = n;
+                self.store_decimal(reg, lane, n);
                 self.wide[reg as usize].set(lane);
             }
         }
@@ -886,7 +908,7 @@ impl<M: LaneSet> Frame<M> {
                     self.mant.copy_within(sb..sb + width, db);
                     self.scales.copy_within(sb..sb + width, db);
                     for lane in Lanes::of(self.wide[s]) {
-                        self.nums[db + lane] = self.nums[sb + lane];
+                        self.store_decimal(dst, lane, self.nums[sb + lane]);
                     }
                     self.wide[d] = self.wide[s];
                 }
@@ -923,7 +945,7 @@ impl<M: LaneSet> Frame<M> {
                     }
                 }
                 for lane in Lanes::of(lanes & self.wide[s]) {
-                    self.nums[db + lane] = self.nums[sb + lane];
+                    self.store_decimal(dst, lane, self.nums[sb + lane]);
                 }
                 self.wide[d] = (self.wide[d] & !lanes) | (self.wide[s] & lanes);
             }
@@ -1108,5 +1130,96 @@ impl<M: LaneSet> Frame<M> {
             Ok(value) => self.write(reg, lane, value.into()),
             Err(fault) => self.fault(lane, fault.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lane::LaneProgram;
+
+    #[test]
+    fn mapped_items_do_not_accumulate_across_blocks() {
+        use crate::context::EvaluationContext;
+        use crate::lane::{Column, Columns, LaneRunner, Output, Values};
+        use serde_json::json;
+
+        let child = Column::new(Values::I64(&[1, 2, 3]));
+        let columns = Columns::new(2).column(
+            "items",
+            Column::new(Values::List {
+                offsets: &[0, 2, 3],
+                child: (&child).into(),
+            }),
+        );
+        let program = LaneProgram::standard("map(items, # * 2)")
+            .unwrap()
+            .specialize_columns(&columns)
+            .unwrap();
+        let mut runner = LaneRunner::new();
+        let mut out = Output::new();
+        let context = EvaluationContext::default();
+        for _ in 0..8 {
+            runner.evaluate_columns_into(&program, &context, &columns, &mut out);
+            assert_eq!(out.variable(0).unwrap().unwrap().to_value(), json!([2, 4]));
+            assert_eq!(out.variable(1).unwrap().unwrap().to_value(), json!([6]));
+            assert_eq!(runner.wide[0].items.len(), 3);
+        }
+    }
+
+    #[test]
+    fn full_precision_storage_follows_wide_values_across_frames() {
+        let plan = LaneProgram::compile_many(&[("a", "1"), ("b", "2")], false).unwrap();
+        let program = plan.program();
+        let (a, b) = (program.outputs[0], program.outputs[1]);
+        let mut parent = Frame::<Mask>::default();
+        let mut child = Frame::<Mask>::default();
+        parent.prepare(program, 512);
+        parent.fill_num(a, Mask::all(512), Decimal::ONE);
+        child.prepare(program, 2);
+        child.import(a, 0, &parent, a, 0);
+        assert!(parent.nums.is_empty() && child.nums.is_empty());
+
+        parent.put_number(a, 511, Decimal::MAX);
+        child.import(a, 1, &parent, a, 511);
+        child.copy_typed(b, a, Mask::all(2));
+        assert_eq!(child.number(b, 0), Decimal::ONE);
+        assert_eq!(child.number(b, 1), Decimal::MAX);
+
+        // Shrink the active width, then write a wide value at the new stride.
+        parent.prepare(program, 1);
+        parent.fill_num(b, Mask::all(1), Decimal::MIN);
+        child.import(a, 0, &parent, b, 0);
+        child.copy_typed(b, a, Mask::all(1));
+        assert_eq!(child.number(b, 0), Decimal::MIN);
+        assert_eq!(child.number(b, 1), Decimal::MAX);
+    }
+
+    #[test]
+    fn typed_buffers_follow_the_active_program_and_width() {
+        let mut f = Frame::<Mask>::default();
+        let wide = LaneProgram::standard("x").unwrap();
+        let narrow = LaneProgram::standard(&format!(
+            "[{}]",
+            (0..256)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+        .unwrap();
+        f.prepare(wide.program(), 512);
+        assert_eq!(f.regs.len(), 512);
+        assert!(
+            f.lists.is_empty() && f.dates.is_empty() && f.spans.is_empty() && f.mant.is_empty()
+        );
+        f.prepare(narrow.program(), 1);
+        assert_eq!(narrow.program().regs, 256);
+        assert_eq!(f.regs.len(), 512);
+        assert_eq!(f.mant.len(), 256);
+        f.prepare(narrow.program(), 3);
+        assert_eq!(f.mant.len(), 768);
+        f.prepare(wide.program(), 512);
+        assert_eq!(f.mant.len(), 768);
+        assert!(f.lists.is_empty() && f.dates.is_empty() && f.spans.is_empty());
     }
 }

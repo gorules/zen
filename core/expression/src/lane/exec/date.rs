@@ -233,7 +233,6 @@ impl Executor {
                         match &date.0 {
                             Some(date_time) => {
                                 if pattern.write(date_time, &format, &mut f.arena).is_err() {
-                                    // Leave this lane for the fallible generic method.
                                     f.arena.truncate(start);
                                     continue;
                                 }

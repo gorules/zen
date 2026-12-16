@@ -55,7 +55,8 @@ use crate::{ExpressionKind, IsolateError};
 use bumpalo::Bump;
 use std::sync::Arc;
 
-use compile::Stages;
+pub use plan::Effects;
+use plan::Mode;
 use plan::Plan;
 
 /// Reuse the parser and lowering workspace without retaining large arenas
@@ -109,6 +110,11 @@ impl LaneProgram {
         }
     }
 
+    /// Properties of the original expression or output before specialization.
+    pub fn effects(&self, index: usize) -> Option<Effects> {
+        self.plan.effects(index)
+    }
+
     pub fn labels(&self) -> &[u64] {
         &self.plan.labels
     }
@@ -121,7 +127,8 @@ impl LaneProgram {
     ) -> Result<Self, IsolateError> {
         with_arena(|bump| {
             let root = term.node(bump)?;
-            let program = LaneCompiler::compile_located(root, hints, label)?;
+            let plan = Plan::single(term.clone(), root, label, None);
+            let program = plan.lower(hints)?;
             let constant = match kind {
                 ExpressionKind::Standard => Const::of(root),
                 ExpressionKind::Unary => None,
@@ -129,7 +136,7 @@ impl LaneProgram {
             Ok(Self {
                 program: Arc::new(program),
                 kind,
-                plan: Arc::new(Plan::single(term.clone(), root, label)),
+                plan: Arc::new(plan),
                 constant,
             })
         })
@@ -177,20 +184,17 @@ impl LaneProgram {
                 .iter()
                 .map(|cell| Ok(("", cell.node(bump)?)))
                 .collect::<Result<Vec<_>, IsolateError>>()?;
-            Self::entries(&roots, Stages::cells(), labels)
+            Self::entries(&roots, Mode::Cells, labels)
         })
     }
 
-    fn entries(
-        roots: &[(&str, &Node)],
-        stages: Stages,
-        labels: &[u64],
-    ) -> Result<Self, IsolateError> {
-        let program = LaneCompiler::stages(roots, stages, None, labels)?;
+    fn entries(roots: &[(&str, &Node)], mode: Mode, labels: &[u64]) -> Result<Self, IsolateError> {
+        let plan = Plan::entries(mode, roots, labels)?;
+        let program = plan.lower(None)?;
         Ok(Self {
             program: Arc::new(program),
             kind: ExpressionKind::Standard,
-            plan: Arc::new(Plan::entries(stages, roots, labels)),
+            plan: Arc::new(plan),
             constant: None,
         })
     }
@@ -332,9 +336,10 @@ impl LaneProgram {
                 ..Default::default()
             };
             let types = TypesProvider::generate(parsed.root, scope, false);
-            let program = LaneCompiler::compile_typed(parsed.root, None, Some(&types))?;
+            let plan = Plan::single(Self::term(source, &kind), parsed.root, 0, Some(&types));
+            let program = plan.lower(None)?;
             Ok(Self {
-                plan: Arc::new(Plan::single(Self::term(source, &kind), parsed.root, 0)),
+                plan: Arc::new(plan),
                 program: Arc::new(program),
                 kind,
                 constant: None,
@@ -356,7 +361,7 @@ impl LaneProgram {
     pub fn compile_fused_terms(entries: Arc<[(String, Term)]>) -> Result<Self, IsolateError> {
         with_arena(|bump| {
             let roots = Self::roots(&entries, bump)?;
-            let program = Self::entries(&roots, Stages::named(&roots, true)?, &[])?;
+            let program = Self::entries(&roots, Mode::Named { isolated: true }, &[])?;
             if program.program.draws {
                 return Err(Self::unsupported("a draw"));
             }
@@ -400,7 +405,7 @@ impl LaneProgram {
                 .map(|(key, source)| (key.to_string(), Term::text(source)))
                 .collect();
             let roots = Self::roots(&entries, bump)?;
-            Self::entries(&roots, Stages::object(&roots), labels)
+            Self::entries(&roots, Mode::Object, labels)
         })
     }
 
@@ -418,7 +423,7 @@ impl LaneProgram {
     ) -> Result<Self, IsolateError> {
         with_arena(|bump| {
             let roots = Self::roots(entries, bump)?;
-            Self::entries(&roots, Stages::outputs(&roots, chain), labels)
+            Self::entries(&roots, Mode::Outputs { chain }, labels)
         })
     }
 
@@ -465,8 +470,6 @@ impl LaneProgram {
             };
             let column = &columns[i].1;
             let rest = &segments[split..];
-            // Neither a list nor a struct can vote for a scalar kind.
-            // Avoid materializing up to 256 entire rows just to learn that.
             if !each
                 && rest.is_empty()
                 && matches!(column.values, Values::List { .. } | Values::Struct { .. })
@@ -598,7 +601,13 @@ impl LaneProgram {
         let Node::Object(pairs) = parsed.root else {
             return None;
         };
-        if LaneCompiler::assigns(parsed.root) {
+        let assigns = std::cell::Cell::new(false);
+        parsed.root.walk(|n| {
+            if matches!(n, Node::Assignments { .. }) {
+                assigns.set(true)
+            }
+        });
+        if assigns.get() {
             return None;
         }
         let mut fields: Vec<(String, String)> = Vec::with_capacity(pairs.len());
@@ -832,8 +841,6 @@ impl LaneRunner {
         p.site_keys
             .iter()
             .map(|key| match key.as_deref() {
-                // Locals can shadow user reads. Compiler-generated field
-                // slots are immutable inputs and never live in row scope.
                 Some(k) if !p.writes_env || Term::field_at(k).is_some() => bind(k),
                 _ => Binding::Row,
             })

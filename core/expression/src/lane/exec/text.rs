@@ -30,7 +30,6 @@ impl Executor {
         } else {
             f.none()
         };
-        // A split piece is a slice of the input, which is already in the frame arena.
         for lane in Lanes::of(typed) {
             let text = f.text_at(src, lane);
             if let Some(part) = piece(text, separator, index) {
@@ -50,7 +49,6 @@ impl Executor {
         f.box_lists(&[Input::Reg(src)], rest);
         for lane in Lanes::of(rest) {
             let arg = f.arg_view(src, lane);
-            // The split builtin accepts strings and textual dates only.
             let text = match arg {
                 Arg::Str(_) => arg.text(),
                 _ => arg.date().and_then(|_| arg.text()),

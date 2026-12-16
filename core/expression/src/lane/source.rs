@@ -1,3 +1,4 @@
+use super::effect::Effect;
 use super::Const;
 use crate::functions::{FunctionKind, InternalFunction};
 use crate::lexer::{ComparisonOperator, Lexer, LogicalOperator, Operator};
@@ -130,10 +131,9 @@ impl SourceInfo {
                     next.env |= *name != "$";
                     next.nodes |= *name == "$nodes";
                 }
-                Node::FunctionCall {
-                    kind: FunctionKind::Internal(InternalFunction::Rand),
-                    ..
-                } => next.rand = true,
+                Node::FunctionCall { kind, .. } if Effect::function(kind) == Effect::Random => {
+                    next.rand = true;
+                }
                 _ => {}
             }
             at.set(next);

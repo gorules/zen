@@ -4313,6 +4313,59 @@ fn lane_switches_over_coded_and_plain_strings() {
 }
 
 #[test]
+fn column_clock_reads_once_per_evaluation_and_respects_pinned_time() {
+    use zen_expression::context::{clock_reads, EvaluationContext, Pinned};
+
+    let columns = Columns::new(1000);
+    let entries = [
+        ("instant", "d().timestamp()"),
+        ("zoned", "d('Europe/Berlin').timestamp()"),
+        ("legacy", "date('now')"),
+    ];
+    let program = LaneProgram::compile_many(&entries, false)
+        .unwrap()
+        .specialize_columns(&columns)
+        .unwrap();
+    assert!(program.program().stable());
+    assert!(!program.program().timeless());
+
+    let mut runner = LaneRunner::new();
+    let mut outputs = Vec::new();
+    for now in [
+        None,
+        Some("2001-02-03T04:05:06.789Z".parse().unwrap()),
+        Some("2025-07-03T23:59:59Z".parse().unwrap()),
+    ] {
+        let before = clock_reads();
+        let context = EvaluationContext::batch(Pinned {
+            now,
+            ..Pinned::default()
+        });
+        runner.evaluate_columns_many(&program, &context, &columns, &mut outputs, |_, _, fault| {
+            panic!("{fault:?}")
+        });
+        assert_eq!(clock_reads() - before, u64::from(now.is_none()));
+
+        let time = context.now();
+        let expected = [
+            time.timestamp_millis(),
+            time.timestamp_millis(),
+            time.timestamp(),
+        ];
+        assert_eq!(outputs.len(), entries.len());
+        for (output, value) in outputs.iter().zip(expected) {
+            assert_eq!(output.len(), columns.rows);
+            for row in 0..columns.rows {
+                assert_eq!(
+                    output.variable(row).unwrap().unwrap(),
+                    Variable::Number(value.into())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn lane_clock_reads_are_not_timeless() {
     let timeless = |source: &str| {
         LaneProgram::compile(source, ExpressionKind::Standard)
@@ -4878,4 +4931,301 @@ fn split_piece_matches_full_split_for_typed_and_mixed_inputs() {
         diff.columns(expr, &rows);
     }
     diff.assert();
+}
+
+#[test]
+fn plan_effects_follow_projection_and_ignore_shadowed_input_names() {
+    let program = LaneProgram::compile_many_located(
+        &[
+            ("plain", "amount"),
+            ("random", "ok ? rand(10) : 0"),
+            ("time", "d('now')"),
+            ("local", "map([1,2] as item, item + 1)"),
+        ],
+        false,
+        &[11, 22, 33, 44],
+    )
+    .unwrap();
+    let plain = program.effects(0).unwrap();
+    assert!(plain.reads_environment() && !plain.draws() && !plain.assigns());
+    let draw = program.effects(1).unwrap();
+    assert!(draw.conditional() && draw.draws() && draw.may_fail());
+    assert!(program.effects(2).unwrap().uses_clock());
+    assert!(!program.effects(3).unwrap().reads_environment());
+    assert!(program.effects(4).is_none());
+    let selected = program.project_outputs(&[1, 3]).unwrap();
+    assert_eq!(selected.labels(), &[22, 44]);
+    let row = Scope::new(json!({"ok":false,"item":50}).into());
+    let specialized = selected.specialize(&[row]).unwrap();
+    assert_eq!(specialized.effects(0), Some(draw));
+    assert_eq!(specialized.effects(1), program.effects(3));
+    assert!(specialized.effects(2).is_none());
+    let assigning = LaneProgram::standard("local = $root.amount; local + $").unwrap();
+    let effects = assigning.effects(0).unwrap();
+    assert!(effects.assigns() && effects.reads_dollar() && effects.reads_root());
+}
+
+#[test]
+fn stage_links_bind_previous_outputs_and_preserve_dynamic_fallback() {
+    let rows = [Scope::new(json!({"x":3,"base":-1,"$":{"x":42}}).into())];
+    let program = LaneProgram::compile_many(
+        &[
+            ("base", "x"),
+            ("base", "$.base + 1"),
+            ("missing", "$.unset ?? 8"),
+            ("total", "map([1,2], # + $.base)"),
+        ],
+        true,
+    )
+    .unwrap();
+    let nested = LaneProgram::compile_many(&[("base.x", "x"), ("whole", "$.base")], true).unwrap();
+    let named = LaneProgram::compile_fused(&[
+        ("base.x".into(), "x".into()),
+        ("copy".into(), "base.x + 2".into()),
+    ])
+    .unwrap();
+    let mut runner = LaneRunner::new();
+    for (plan, expected) in [
+        (program, json!([3, 4, 8, [5, 6]])),
+        (nested, json!([3,{"x":3}])),
+        (named, json!([3, 5])),
+    ] {
+        for p in [&plan, &plan.specialize(&rows).unwrap()] {
+            let mut result = None;
+            runner.evaluate_many(p, &conformance::Spec::context(), &rows, None, |_, out| {
+                result = Some(
+                    out.unwrap()
+                        .unwrap()
+                        .iter()
+                        .map(Variable::to_value)
+                        .collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(json!(result.unwrap()), expected);
+        }
+    }
+}
+
+#[test]
+fn pure_calls_share_loads_while_draws_keep_distinct_sites() {
+    use zen_expression::lane::Op;
+    let repeated =
+        LaneProgram::compile_many(&[("a", "len(items)"), ("b", "len(items)")], false).unwrap();
+    let draws =
+        LaneProgram::compile_many_located(&[("a", "rand(20)"), ("b", "rand(20)")], false, &[1, 2])
+            .unwrap();
+    let rows = [Scope::new(json!({"items":[1,2]}).into())];
+    for p in [&repeated, &repeated.specialize(&rows).unwrap()] {
+        assert_eq!(
+            p.program()
+                .steps
+                .iter()
+                .filter(|s| matches!(s.op, Op::LoadCall(_)))
+                .count(),
+            1
+        );
+    }
+    for p in [&draws, &draws.specialize(&rows).unwrap()] {
+        let labels: Vec<_> = p
+            .program()
+            .steps
+            .iter()
+            .filter_map(|s| match &s.op {
+                Op::Call { draw, .. } => Some(draw.label()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, [1, 2]);
+    }
+}
+
+#[test]
+fn plan_reports_fallible_dynamic_indices_even_in_lazy_arms() {
+    let index = LaneProgram::standard("items[position]").unwrap();
+    assert!(index.effects(0).unwrap().may_fail());
+    let row = Scope::new(json!({"items":[1,2],"position":-1}).into());
+    let mut runner = LaneRunner::new();
+    let context = conformance::Spec::context();
+    assert!(runner.evaluate_one(&index, &context, &row).is_err());
+    let guard = LaneProgram::standard("false ? items[position] : 7").unwrap();
+    assert!(guard.effects(0).unwrap().conditional());
+    assert_eq!(
+        runner
+            .evaluate_one(&guard, &context, &row)
+            .unwrap()
+            .to_value(),
+        json!(7)
+    );
+    assert!(!LaneProgram::standard("customer.name")
+        .unwrap()
+        .effects(0)
+        .unwrap()
+        .may_fail());
+}
+
+#[test]
+fn row_access_follows_bindings_through_nested_closures() {
+    use zen_expression::lane::Binding::{Absent, Column, Row};
+
+    let program =
+        LaneProgram::standard("map(items as item, map(item.values, # + base.fee))").unwrap();
+    let p = program.program();
+    assert!(!p.pure());
+    assert!(!p.opaque());
+    let bound: Vec<_> = p
+        .read_sites()
+        .map(|key| match key {
+            Some("items") => Column(0),
+            Some("base.fee") => Absent,
+            // A field of the closure element does not require the row.
+            None => Row,
+            other => panic!("unexpected read {other:?}"),
+        })
+        .collect();
+    assert!(!p.needs_rows(&bound));
+    assert_eq!(p.row_roots(&bound), Some(vec![]));
+    let mut partial = bound.clone();
+    let fee = p
+        .read_sites()
+        .position(|key| key == Some("base.fee"))
+        .unwrap();
+    partial[fee] = Row;
+    assert!(p.needs_rows(&partial));
+    assert_eq!(p.row_roots(&partial), Some(vec!["base".into()]));
+    assert_eq!(p.row_roots(&[]), Some(vec!["items".into(), "base".into()]));
+}
+
+#[test]
+fn row_access_distinguishes_projected_roots_from_full_scope() {
+    use zen_expression::lane::Binding::{Absent, Row};
+
+    for (source, root) in [
+        ("items[0].price", "items"),
+        ("sum(map(items, #.price))", "items"),
+        ("len(customer.name)", "customer"),
+        (
+            "customer.tier == 'a' ? 1 : customer.tier == 'b' ? 2 : 3",
+            "customer",
+        ),
+        ("customer.age + customer.points", "customer"),
+    ] {
+        let program = LaneProgram::standard(source).unwrap();
+        let p = program.program();
+        assert!(p.needs_rows(&[]), "{source}");
+        assert_eq!(p.row_roots(&[]), Some(vec![root.into()]), "{source}");
+        let absent = vec![Absent; p.read_sites().len()];
+        assert!(!p.needs_rows(&absent), "{source}");
+        assert_eq!(p.row_roots(&absent), Some(vec![]), "{source}");
+    }
+
+    let assignment = LaneProgram::standard("x = 5; x + amount").unwrap();
+    let p = assignment.program();
+    let bound = vec![Absent; p.read_sites().len()];
+    assert!(p.opaque() && p.needs_rows(&bound));
+    assert_eq!(p.row_roots(&bound), None);
+
+    let root = LaneProgram::standard("$root.input").unwrap();
+    assert!(root.program().opaque());
+    assert_eq!(root.program().row_roots(&[Row]), None);
+}
+
+#[test]
+fn copied_outputs_preserve_coalesced_values_and_kinds() {
+    use zen_expression::lane::Kind::{Dyn, Num};
+
+    let chain = LaneProgram::compile_many(
+        &[
+            ("amount", "input ?? 0"),
+            ("copy", "$.amount"),
+            ("result", "flag ? $.copy : 3"),
+        ],
+        true,
+    )
+    .unwrap();
+    let fused = LaneProgram::compile_fused(&[
+        ("amount".into(), "input ?? 0".into()),
+        ("copy".into(), "amount".into()),
+        ("result".into(), "flag ? copy : 3".into()),
+    ])
+    .unwrap();
+    let rows = [
+        Scope::new(json!({"input":"text","flag":true}).into()),
+        Scope::new(json!({"input":null,"flag":true}).into()),
+        Scope::new(json!({"input":7,"flag":false}).into()),
+    ];
+    for plan in [chain, fused] {
+        assert_eq!(
+            plan.program().output_kinds().collect::<Vec<_>>(),
+            [Dyn, Dyn, Dyn]
+        );
+        assert!(!plan.program().scalar_outputs());
+        let numeric = plan.specialize(&rows[2..]).unwrap();
+        assert_eq!(
+            numeric.program().output_kinds().collect::<Vec<_>>(),
+            [Num, Num, Num]
+        );
+        assert!(numeric.program().scalar_outputs());
+        let mut values = Vec::new();
+        LaneRunner::new().evaluate_many(
+            &plan,
+            &conformance::Spec::context(),
+            &rows,
+            None,
+            |_, output| {
+                values.push(
+                    output
+                        .unwrap()
+                        .unwrap()
+                        .iter()
+                        .map(Variable::to_value)
+                        .collect::<Vec<_>>(),
+                );
+            },
+        );
+        assert_eq!(
+            json!(values),
+            json!([["text", "text", "text"], [0, 0, 0], [7, 7, 3]])
+        );
+    }
+}
+
+#[test]
+fn instruction_effects_include_fused_calls_and_nested_closures() {
+    for (source, calls, stable, timeless) in [
+        ("amount + 1", false, true, true),
+        ("upper(name)", true, true, true),
+        ("split(email, '@')[1]", true, true, true),
+        // The literal folds to a constant, while d() reads the clock.
+        ("map(items, d('now'))", true, true, true),
+        ("map(items, d())", true, true, false),
+        (
+            "map(items as item, map(item.values, rand(10)))",
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let plan = LaneProgram::standard(source).unwrap();
+        let program = plan.program();
+        assert_eq!(program.has_calls(), calls, "{source}");
+        assert_eq!(program.stable(), stable, "{source}");
+        assert_eq!(program.timeless(), timeless, "{source}");
+        assert_eq!(program.draws, !stable, "{source}");
+    }
+}
+
+#[test]
+fn structured_output_kinds_do_not_depend_on_the_first_field() {
+    use zen_expression::lane::Kind::{Dyn, List};
+    for (source, kind) in [("{}", Dyn), ("{x: 1}", Dyn), ("[]", List), ("[1]", List)] {
+        let plan = LaneProgram::standard(source).unwrap();
+        let program = plan.program();
+        assert_eq!(program.output_count(), 1, "{source}");
+        assert_eq!(
+            program.output_kinds().collect::<Vec<_>>(),
+            [kind],
+            "{source}"
+        );
+        assert!(!program.scalar_outputs(), "{source}");
+    }
 }

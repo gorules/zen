@@ -22,20 +22,40 @@ pub(crate) enum Literal<'a> {
 impl Effect {
     pub(crate) fn function(kind: &FunctionKind) -> Self {
         match kind {
-            FunctionKind::Internal(InternalFunction::Rand) => Effect::Random,
-            FunctionKind::Internal(InternalFunction::Date) => Effect::Clock,
-            FunctionKind::Deprecated(DeprecatedFunction::Duration) => Effect::Pure,
-            FunctionKind::Deprecated(_) => Effect::Clock,
-            FunctionKind::Internal(_) | FunctionKind::Closure(_) => Effect::Pure,
+            FunctionKind::Internal(function) => {
+                use InternalFunction::*;
+                match function {
+                    Rand => Self::Random,
+                    Date => Self::Clock,
+                    Len | Contains | Flatten | Merge | MergeDeep | Upper | Lower | Trim
+                    | StartsWith | EndsWith | Matches | Extract | FuzzyMatch | Split | Abs
+                    | Sum | Avg | Min | Max | Median | Mode | Floor | Ceil | Round | Trunc
+                    | IsNumeric | String | Number | Bool | Type | Keys | Values => Self::Pure,
+                }
+            }
+            FunctionKind::Deprecated(function) => {
+                use DeprecatedFunction::*;
+                match function {
+                    Duration => Self::Pure,
+                    Date | Time | Year | DayOfWeek | DayOfMonth | DayOfYear | WeekOfYear
+                    | MonthOfYear | MonthString | DateString | WeekdayString | StartOf | EndOf => {
+                        Self::Clock
+                    }
+                }
+            }
+            FunctionKind::Closure(_) => Self::Pure,
         }
     }
 
     pub(crate) fn method(kind: &MethodKind) -> Self {
-        match kind {
-            MethodKind::DateMethod(
-                DateMethod::IsToday | DateMethod::IsYesterday | DateMethod::IsTomorrow,
-            ) => Effect::Clock,
-            MethodKind::DateMethod(_) => Effect::Pure,
+        use DateMethod::*;
+        let MethodKind::DateMethod(method) = kind;
+        match method {
+            IsToday | IsYesterday | IsTomorrow => Self::Clock,
+            Add | Sub | Set | Format | StartOf | EndOf | Diff | Tz | IsSame | IsBefore
+            | IsAfter | IsSameOrBefore | IsSameOrAfter | Second | Minute | Hour | Day
+            | DayOfYear | Week | Weekday | Month | Quarter | Year | Timestamp | OffsetName
+            | IsValid | IsLeapYear => Self::Pure,
         }
     }
 

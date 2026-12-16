@@ -10,8 +10,6 @@ const INLINE: usize = 8;
 
 const SPILL_AT: usize = 32;
 
-// Both representations must enumerate in insertion order. Expressions can
-// observe it through keys() and values(), including after a spill or removal.
 type Dict = IndexMap<Symbol, Variable, ahash::RandomState>;
 type Values = SmallVec<[Variable; INLINE]>;
 

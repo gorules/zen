@@ -164,7 +164,6 @@ impl VmDate {
         let Some(fmt) = format else {
             return Ok(date_time.to_string());
         };
-        // Chrono returns fmt::Error for an invalid directive. Display::to_string panics on it.
         let mut output = String::new();
         write!(output, "{}", date_time.format(fmt))?;
         Ok(output)

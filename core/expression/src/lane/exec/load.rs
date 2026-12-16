@@ -540,7 +540,6 @@ impl Executor {
     ) {
         let (Some(child), [FetchFastTarget::Number(index), tail @ ..]) = (column.items(), path)
         else {
-            // Boxed lists and strings retain their ordinary indexing semantics.
             for lane in Lanes::of(active) {
                 let value = column.variable(base + f.rows[lane] as usize);
                 f.set(dst, lane, path.iter().fold(value, Ops::member));
@@ -552,7 +551,6 @@ impl Executor {
                 let mut matches = fields.iter().filter(|(name, _)| *name == key.as_ref());
                 match (matches.next(), matches.next()) {
                     (Some((_, field)), None) => (*field, rest),
-                    // Duplicate names can depend on per-field validity.
                     _ => (child, tail),
                 }
             }

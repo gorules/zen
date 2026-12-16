@@ -774,8 +774,6 @@ mod helper {
         if from < to {
             return -whole_months(b, a);
         }
-        // At either end of the calendar, the second anchor can overflow.
-        // Preserve the stack VM's fallback to the original date in that case.
         if (b.year() == NaiveDateTime::MIN.year() && b.month() == 1)
             || (b.year() == NaiveDateTime::MAX.year() && b.month() == 12)
         {

@@ -88,6 +88,7 @@ impl Shelved {
 }
 
 pub(crate) struct Shred {
+    pub reordered: bool,
     pub frame: Frame,
     pub fields: Vec<(Arc<str>, Array)>,
     pub hosted: Rc<[usize]>,
@@ -1142,6 +1143,7 @@ impl FieldBuilder {
 }
 
 struct ListBuilder {
+    reordered: bool,
     nulls: bool,
     escape: bool,
     primitive: bool,
@@ -1163,6 +1165,7 @@ impl ListBuilder {
         let mut offsets = Vec::with_capacity(rows + 1);
         offsets.push(0);
         Self {
+            reordered: false,
             voids: voids.then(Vec::new),
             escape: voids,
             nulls,
@@ -1216,6 +1219,7 @@ impl ListBuilder {
             .enumerate()
             .map(|(hint, key)| self.field(hint, key))
             .collect::<Option<Vec<usize>>>()?;
+        self.reordered |= !slots.is_sorted();
         self.shapes.push((shape.clone(), slots));
         Some(self.shapes.len() - 1)
     }
@@ -1256,8 +1260,11 @@ impl ListBuilder {
                 values.len()
             }
             None => {
+                let mut previous = 0;
                 for (hint, (key, value)) in map.iter().enumerate() {
                     let at = self.field(hint, key)?;
+                    self.reordered |= at < previous;
+                    previous = at;
                     match (self.nulls, value) {
                         (true, Variable::Null) => self.fields[at].missing(),
                         _ => self.fields[at].push(value, self.capacity),
@@ -1440,6 +1447,7 @@ impl ListBuilder {
             Rc::from(bits)
         });
         Shred {
+            reordered: self.reordered,
             frame: Frame {
                 offsets: self.offsets.into(),
                 validity,
@@ -1513,6 +1521,7 @@ impl Shred {
             })
             .collect();
         Some(Shred {
+            reordered: false,
             frame: Frame {
                 offsets: Rc::from([0, i32::try_from(len).ok()?]),
                 validity: None,

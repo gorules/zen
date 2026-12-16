@@ -1897,3 +1897,59 @@ fn a_loop_keeps_the_existing_form_of_an_equal_number() {
     let kept = items(vec![number(100, 0), negative]);
     existing_form_matches(graph, &rows, "items", kept);
 }
+
+#[test]
+fn traced_console_does_not_invoke_accessors_or_abort_on_non_json_values() {
+    let source = r#"export const handler = (input) => {
+        let n = 0;
+        const obj = { get x() { n++; return 42; }, toJSON() { n++; return {}; } };
+        const cycle = {};
+        cycle.self = cycle;
+        console.log(obj, cycle, 42n, input);
+        console.log({ get boom() { throw new Error("getter"); } });
+        return {n};
+    };"#;
+    let content: DecisionContent = serde_json::from_value(graph(json!({
+        "id": "node", "name": "node", "type": "functionNode", "content": {"source": source}
+    })))
+    .unwrap();
+    let decision = DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(Arc::new(content))
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for trace in [false, true] {
+        let opts = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let result = runtime
+            .block_on(decision.evaluate_with_opts(json!({}).into(), opts))
+            .unwrap();
+        assert_eq!(result.result.to_value(), json!({"n": 0}));
+    }
+}
+
+#[test]
+fn expression_loop_preserves_numbered_field_names() {
+    let graph = graph(json!({
+        "id":"node","name":"node","type":"expressionNode",
+        "content":{
+            "executionMode":"loop", "inputField":"items", "outputPath":"res",
+            "expressions":[
+                {"id":"x","key":"sum","value":"map(l, # + (#0 ?? 0))"},
+                {"id":"y","key":"tag","value":"#1 ?? 'n'"}
+            ]
+        }
+    }));
+    batch_rows_match_single_rows(
+        &graph,
+        &[
+            json!({"items":[{"#0":10,"l":[1,2]},{"#1":"tag","l":[3]}]}),
+            json!({"items":[{"#1":"two","#0":-3,"l":[2,4]}]}),
+        ],
+    );
+}

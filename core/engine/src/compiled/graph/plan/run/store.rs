@@ -11,7 +11,7 @@ use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
-pub(super) type Shredded<'a> = Option<(Rc<Records<'a>>, Rc<[u64]>)>;
+pub(super) type Shredded<'a> = Option<(Rc<Records<'a>>, Rc<[u64]>, bool)>;
 
 pub(super) struct Restated<'r> {
     rows: &'r [u64],

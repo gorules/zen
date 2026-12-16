@@ -13,7 +13,7 @@ use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
 
 impl<'a> Run<'_, 'a> {
-    fn assemble(store: Store<'a>, clean: bool) -> ColumnarOutput<'a> {
+    fn assemble(store: Store<'a>, clean: bool, nested_rows: bool) -> ColumnarOutput<'a> {
         let rows = store.rows;
         let mut store = store;
         let mut groups = std::mem::take(&mut store.groups);
@@ -32,6 +32,31 @@ impl<'a> Run<'_, 'a> {
                     (path.clone(), finish(leaf, presence), presence.clone())
                 })
                 .collect(),
+            // Materialized subdecision results can be enumerated by the
+            // caller. Each branch must keep its own output order.
+            _ if nested_rows && groups.len() > 1 => {
+                let mut values = vec![zen_expression::Variable::Null; rows];
+                for group in groups {
+                    let columns: Vec<_> = group
+                        .leaves
+                        .into_iter()
+                        .map(|(path, leaf, presence)| {
+                            let leaf = finish(&leaf, &presence);
+                            (path, OutputColumn::planned(leaf, presence))
+                        })
+                        .collect();
+                    if let Some(positions) = group.positions {
+                        for &row in positions.iter() {
+                            values[row] = OutputColumn::row(&columns, row);
+                        }
+                    } else {
+                        for (row, value) in values.iter_mut().enumerate() {
+                            *value = OutputColumn::row(&columns, row);
+                        }
+                    }
+                }
+                vec![(Arc::from(""), Leaf::Any(values.into()), None)]
+            }
             _ => {
                 let mut owner: Vec<Option<(usize, usize)>> = vec![None; rows];
                 let mut reach: Vec<Vec<u64>> = Vec::with_capacity(groups.len());
@@ -492,7 +517,7 @@ impl Plan {
         } = run;
         CompiledGraph::RUNNER.with_borrow_mut(|slot| *slot = runner);
         let rows = store.rows;
-        let output = Run::assemble(store, extensions.depth == 0);
+        let output = Run::assemble(store, extensions.depth == 0, whole && extensions.depth > 0);
         let output = match (traced, trace) {
             (true, Some(trace)) if trace.refused.is_some() => {
                 if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {

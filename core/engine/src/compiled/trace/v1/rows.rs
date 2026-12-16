@@ -1482,7 +1482,9 @@ impl<'t> RowWriter<'t> {
         out.push('}');
         self.used.clear();
         self.used.extend_from_slice(parents);
-        if !shorter(input, out.len() - mark - 9) {
+        // The request-only pass can defer writing a large literal until
+        // sources are available. Its empty buffer is not a shorter input.
+        if !shorter(input, out.len() - mark - 9) || (self.partial && Self::referable(input)) {
             return true;
         }
         let at = out.len();
@@ -2019,5 +2021,23 @@ impl<'t> RowWriter<'t> {
         }
         out.push_str("]}");
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_literals_do_not_replace_the_merge_with_an_empty_input() {
+        let template = Template::new([]);
+        let mut writer = RowWriter::new(&template);
+        let mut out = String::new();
+        writer.request_only();
+        let input = Variable::from(serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(writer.merged_input(r#"{"id":"join""#, &input, &[0, 1, 2, 3], &mut out));
+        out.push('}');
+        let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["input"]["$merge"].as_array().unwrap().len(), 4);
     }
 }

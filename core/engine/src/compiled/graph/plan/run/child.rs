@@ -48,10 +48,8 @@ impl<'a> Run<'_, 'a> {
         let DecisionNodeKind::DecisionNode { content } = &step.node.kind else {
             return;
         };
-        let at: Rc<[usize]> = positions
-            .cloned()
-            .unwrap_or_else(|| (0..self.store.rows).collect());
-        let count = at.len();
+        let count = positions.map_or(self.store.rows, |at| at.len());
+        let indices = || positions.cloned().unwrap_or_else(|| (0..count).collect());
         let produced = match self.host.extensions.depth.saturating_add(1)
             >= self.host.extensions.settings.max_depth
         {
@@ -69,48 +67,50 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect(),
             },
-            false if self.trace.is_some() => self.traced_child(seg, op, positions, &at).await,
-            false => match self.columns(seg, op, &at) {
+            false if self.trace.is_some() => {
+                self.traced_child(seg, op, positions, &indices()).await
+            }
+            false => match self.columns(seg, op, positions) {
                 Some(leaves) => {
                     Census::mark("columnar");
-                    self.nested(seg, op, &step.node.id, content, &at, leaves)
+                    self.nested(seg, op, &step.node.id, content, positions, leaves)
                         .await
                 }
                 None => {
                     Census::mark("batched");
                     Census::movement("child fallback", count, 0);
-                    self.fallback(seg, op, content, positions, &at).await
+                    self.fallback(seg, op, content, positions, &indices()).await
                 }
             },
         };
-        let mut failed = vec![false; count];
+        let mut failures = Vec::with_capacity(produced.failed.len());
         for (i, error) in produced.failed {
-            failed[i] = true;
-            self.store.errors.fault(at[i], error);
+            failures.push(i);
+            self.store
+                .errors
+                .fault(positions.map_or(i, |at| at[i]), error);
         }
-        let mut placed: Vec<(Leaf<'a>, Rc<[u64]>)> = Vec::with_capacity(op.keys.len());
-        for (index, key) in op.keys.iter().enumerate() {
-            let (leaf, bits) = match produced.leaves.get(index) {
-                Some((leaf, bits)) => {
-                    let mut bits = bits.to_vec();
-                    if !key.empty && !key.path.is_empty() && !key.path.contains('.') {
-                        let valued = leaf.valued(count);
-                        bits.iter_mut().zip(&valued).for_each(|(b, v)| *b &= v);
-                    }
-                    for (i, &fail) in failed.iter().enumerate() {
-                        if fail {
-                            Bits::set(&mut bits, i, false);
-                        }
-                    }
-                    (leaf.clone(), Rc::<[u64]>::from(bits))
+        let mut leaves = produced.leaves.into_iter();
+        for key in &op.keys {
+            let (leaf, mut bits) = leaves
+                .next()
+                .unwrap_or_else(|| (Leaf::nulls(count), Rc::from(vec![0u64; count.div_ceil(64)])));
+            if !key.empty && !key.path.is_empty() && !key.path.contains('.') {
+                let valued = leaf.valued(count);
+                Rc::make_mut(&mut bits)
+                    .iter_mut()
+                    .zip(&valued)
+                    .for_each(|(b, v)| *b &= v);
+            }
+            if !failures.is_empty() {
+                let mask = Rc::make_mut(&mut bits);
+                for &i in &failures {
+                    Bits::set(mask, i, false);
                 }
-                None => (Leaf::nulls(count), Rc::from(vec![0u64; count.div_ceil(64)])),
-            };
+            }
             let spread = self.store.spread(&bits, positions);
-            let leaf_at = self.store.place(leaf.clone(), positions);
-            self.store.slots[key.out as usize] = Some(leaf_at);
+            self.store.slots[key.out as usize] = Some(self.store.place(leaf, positions));
             self.store.produce(key.present, spread);
-            placed.push((leaf, bits));
         }
     }
 
@@ -118,17 +118,16 @@ impl<'a> Run<'_, 'a> {
         &mut self,
         seg: &SegPlan,
         op: &ChildOp,
-        at: &Rc<[usize]>,
+        positions: Option<&Rc<[usize]>>,
     ) -> Option<ChildInputs<'a>> {
         #[cfg(test)]
         if crate::compiled::controls::Controls::get().row_children {
             return None;
         }
-        let count = at.len();
-        let full = count == self.store.rows;
+        let count = positions.map_or(self.store.rows, |at| at.len());
         let root = self.store.mask(seg, op.view.obj.unwrap_or(M::None));
         if !Bits::full(&root, 0, self.store.rows)
-            && (full || at.iter().any(|&row| !Bits::get(&root, row)))
+            && positions.is_none_or(|at| at.iter().any(|&row| !Bits::get(&root, row)))
         {
             return None;
         }
@@ -138,7 +137,7 @@ impl<'a> Run<'_, 'a> {
         for ((_, shape), column) in op.layout.columns.iter().zip(&op.columns) {
             let mut leaf = self.store.leaf(column.slot);
             let mut bits = self.store.mask(seg, column.present);
-            if !full {
+            if let Some(at) = positions {
                 leaf = leaf.pick(at);
                 bits = Bits::of(count, |i| Bits::get(&bits, at[i])).into();
             }
@@ -162,10 +161,10 @@ impl<'a> Run<'_, 'a> {
         op: &ChildOp,
         id: &Arc<str>,
         content: &zen_types::decision::DecisionNodeContent,
-        at: &Rc<[usize]>,
+        positions: Option<&Rc<[usize]>>,
         inputs: ChildInputs<'a>,
     ) -> Produced<'a> {
-        let count = at.len();
+        let count = positions.map_or(self.store.rows, |at| at.len());
         let Ok(graph) = Call::compiled(&op.content) else {
             return Produced {
                 leaves: Vec::new(),
@@ -181,12 +180,11 @@ impl<'a> Run<'_, 'a> {
             key: &content.key,
             extensions: self.host.extensions,
         };
+        let context = &self.host.extensions.context;
+        let picked = positions.map(|at| context.picked(at.clone()));
         let extensions = NodeHandlerExtensions {
             function_runtime: Default::default(),
-            ..call.sub_extensions(
-                &op.content,
-                &self.host.extensions.context.picked(at.clone()),
-            )
+            ..call.sub_extensions(&op.content, picked.as_ref().unwrap_or(context))
         };
         let named: Vec<(&Arc<str>, Symbol, Leaf<'a>)> = op
             .nodes
@@ -198,7 +196,7 @@ impl<'a> Run<'_, 'a> {
         let entry = outer.and_then(|_| self.graph.input_name());
         let parents = |row: usize| -> Option<Variable> {
             op.nodes.as_ref()?;
-            let source = *at.get(row)?;
+            let source = positions.map_or(row, |at| at[row]);
             let mut map = VariableMap::with_capacity(named.len());
             for (original, name, leaf) in &named {
                 let value = leaf.get(source);
@@ -220,10 +218,9 @@ impl<'a> Run<'_, 'a> {
         let mut store = Store::new(&op.root, &columns, Vec::new(), &inputs.present);
         for (&parent, &child) in op.order.iter().zip(&op.root.masks.input_order) {
             let bits = self.store.mask(seg, parent);
-            let bits = if count == self.store.rows {
-                bits
-            } else {
-                Bits::of(count, |i| Bits::get(&bits, at[i])).into()
+            let bits = match positions {
+                None => bits,
+                Some(at) => Bits::of(count, |i| Bits::get(&bits, at[i])).into(),
             };
             store.produce(child, bits);
         }
@@ -248,12 +245,16 @@ impl<'a> Run<'_, 'a> {
             runner, mut store, ..
         } = run;
         self.runner = runner;
-        let failed: Vec<(usize, NodeError)> = (0..count)
-            .filter_map(|row| {
-                let error = store.errors.get(row)?;
-                Some((row, NodeError::new(id.clone(), error.to_string())))
-            })
-            .collect();
+        let failed = if store.errors.generation() == 0 {
+            Vec::new()
+        } else {
+            (0..count)
+                .filter_map(|row| {
+                    let error = store.errors.get(row)?;
+                    Some((row, NodeError::new(id.clone(), error.to_string())))
+                })
+                .collect()
+        };
         let mut produced = Vec::with_capacity(op.keys.len());
         for key in &op.keys {
             let leaf = store.leaf(key.child.slot);

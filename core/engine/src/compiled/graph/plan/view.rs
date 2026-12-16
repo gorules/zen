@@ -430,16 +430,8 @@ impl Node {
         match self.resolve(path, slots) {
             Ok(Resolved::Object(_) | Resolved::Absent) => true,
             Ok(Resolved::Leaf(_) | Resolved::Extract(..)) => false,
-            Err(Refusal::ValueOrObject(_)) => path
-                .split('.')
-                .try_fold(self, |node, segment| {
-                    node.fields
-                        .iter()
-                        .find(|(k, _)| k.as_ref() == segment)
-                        .map(|(_, child)| child)
-                })
-                .and_then(|node| node.leaf)
-                .is_some_and(|leaf| slots.shape(leaf.slot).scalar()),
+            // A scalar alternative must still be read as the scope value.
+            // Resolving a child as absent skips the non-object scope error.
             Err(_) => false,
         }
     }

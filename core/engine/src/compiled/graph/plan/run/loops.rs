@@ -43,13 +43,13 @@ impl<'a> Run<'_, 'a> {
         let draws = CompiledGraph::draws(body);
         match leaf.items().filter(|_| !draws) {
             Some(items) => {
-                if self.native_loop(step, body, transform.pass_through, &items, out, &at) {
+                if self.native_loop(step, body, transform.pass_through, &items, None, out, &at) {
                     return;
                 }
             }
             None if draws => {}
             None => {
-                if let Some((records, odd)) = self.shredded(&leaf, rows) {
+                if let Some((records, odd, reordered)) = self.shredded(&leaf, rows) {
                     let (rest, lifted): (Vec<usize>, Vec<usize>) =
                         at.iter().partition(|&&row| Bits::get(&odd, row));
                     if self.native_loop(
@@ -57,6 +57,7 @@ impl<'a> Run<'_, 'a> {
                         body,
                         transform.pass_through,
                         &Items::Records(records),
+                        reordered.then_some(&leaf),
                         out,
                         &lifted,
                     ) {
@@ -194,6 +195,7 @@ impl<'a> Run<'_, 'a> {
                 None,
             )),
             odd.into(),
+            shred.reordered,
         ))
     }
 
@@ -203,6 +205,7 @@ impl<'a> Run<'_, 'a> {
         body: &Body,
         pass_through: bool,
         source: &Items<'a>,
+        original: Option<&Leaf<'a>>,
         out: SlotId,
         at: &[usize],
     ) -> bool {
@@ -329,6 +332,7 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect(),
             ),
+            (true, true) if original.is_some() => None,
             (true, true) => Self::passed(&fields, &output, &paths, count, &scalar),
         };
         let mut offsets = Vec::with_capacity(rows + 1);
@@ -359,11 +363,19 @@ impl<'a> Run<'_, 'a> {
                     if failed[row] {
                         continue;
                     }
+                    // Keep evaluating all items in lanes. Only reconstruction
+                    // needs the original order when list field orders conflict.
+                    let input = original.map(|leaf| leaf.get(row));
+                    let items = input.as_ref().and_then(Variable::as_array);
                     let collected: Vec<Variable> = (start..end)
                         .map(|item| {
                             let value = values.get(item).cloned().unwrap_or(Variable::Null);
                             match pass_through {
-                                true => Records::object(&fields, item).patch_value(&value),
+                                true => items
+                                    .as_ref()
+                                    .and_then(|items| items.borrow().get(item - start).cloned())
+                                    .unwrap_or_else(|| Records::object(&fields, item))
+                                    .patch_value(&value),
                                 false => value,
                             }
                         })

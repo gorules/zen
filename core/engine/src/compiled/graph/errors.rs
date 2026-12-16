@@ -6,6 +6,7 @@ use std::sync::Arc;
 use zen_types::decision::DecisionNode;
 
 pub(crate) struct RowErrors<E> {
+    rows: usize,
     errors: Vec<Option<E>>,
     failed: usize,
 }
@@ -15,13 +16,14 @@ impl<E> RowErrors<E> {
 
     pub fn new(rows: usize) -> Self {
         Self {
-            errors: (0..rows).map(|_| None).collect(),
+            rows,
+            errors: Vec::new(),
             failed: 0,
         }
     }
 
     pub fn ok(&self, row: usize) -> bool {
-        self.errors.get(row).is_some_and(Option::is_none)
+        row < self.rows && self.get(row).is_none()
     }
 
     pub fn get(&self, row: usize) -> Option<&E> {
@@ -33,6 +35,14 @@ impl<E> RowErrors<E> {
     }
 
     pub fn set(&mut self, row: usize, error: E) {
+        if row >= self.rows {
+            return;
+        }
+        // Nested calls generally finish without failures, and only export
+        // individual faults. Allocate a dense error column on first use.
+        if self.errors.is_empty() {
+            self.errors.resize_with(self.rows, || None);
+        }
         if let Some(slot) = self.errors.get_mut(row) {
             if slot.is_none() {
                 self.failed += 1;
@@ -43,6 +53,8 @@ impl<E> RowErrors<E> {
 
     pub fn take(&mut self) -> Vec<Option<E>> {
         self.failed = 0;
+        let rows = std::mem::take(&mut self.rows);
+        self.errors.resize_with(rows, || None);
         std::mem::take(&mut self.errors)
     }
 
@@ -51,7 +63,7 @@ impl<E> RowErrors<E> {
             return positions;
         }
         *seen = self.failed;
-        let rows = self.errors.len();
+        let rows = self.rows;
         let total = positions.as_ref().map_or(rows, |p| p.len());
         let live = match &positions {
             Some(p) => p.iter().filter(|&&row| self.ok(row)).count(),

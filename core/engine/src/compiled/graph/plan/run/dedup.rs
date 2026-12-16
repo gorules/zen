@@ -22,32 +22,32 @@ impl Dedup {
         if leaves.is_empty() || local < 16 {
             return None;
         }
-        let listed: Vec<bool> = leaves.iter().map(|leaf| leaf.records().is_some()).collect();
-        if listed
-            .iter()
-            .enumerate()
-            .any(|(at, &listed)| listed && hints.get(at).is_none_or(Option::is_none))
-        {
-            return None;
+        // Most numeric lanes cannot share results. Reject them before
+        // allocating validity buffers or building a dictionary key.
+        for (at, leaf) in leaves.iter().enumerate() {
+            if hints.get(at).is_none_or(Option::is_none)
+                && (leaf.records().is_some()
+                    || !matches!(
+                        leaf.column().values,
+                        Values::Dict { .. } | Values::Bool { .. }
+                    ))
+            {
+                return None;
+            }
         }
         let held: Vec<Option<Vec<u64>>> = leaves
             .iter()
-            .zip(&listed)
-            .map(|(leaf, &listed)| listed.then(|| leaf.validity(rows)))
+            .map(|leaf| leaf.records().is_some().then(|| leaf.validity(rows)))
             .collect();
-        let columns: Vec<Column> = leaves
-            .iter()
-            .zip(&held)
-            .map(|(leaf, held)| match held {
+        let mut parts: Vec<Part> = Vec::with_capacity(leaves.len());
+        for (at, (leaf, held)) in leaves.iter().zip(&held).enumerate() {
+            let column = match held {
                 Some(bits) => Column {
                     values: Values::Any(&[]),
                     validity: Some((bits.as_slice(), 0)),
                 },
                 None => leaf.column(),
-            })
-            .collect();
-        let mut parts: Vec<Part> = Vec::with_capacity(columns.len());
-        for (at, column) in columns.iter().enumerate() {
+            };
             let hint = hints.get(at).and_then(Option::as_ref);
             parts.push(match (hint, column.values) {
                 (Some((codes, size)), _) => Part::Codes(codes, *size, column.validity),

@@ -3777,8 +3777,17 @@ fn a_date_fallback_remains_readable_without_replacing_a_null_entity() {
         json!({"event":{"at":"2025-04-01"}, "report":{"id":"b"}}),
         json!({"event":{"at":"invalid"}, "report":{"id":"c"}}),
     ];
-    let built = Built::new(&rows).unwrap();
-    let columns = built.columns();
+    // The flattened fixture builder represents a null parent as an
+    // absent path. Use explicit cells to exercise the nullable root.
+    let events = rows
+        .each_ref()
+        .map(|row| Variable::from(row["event"].clone()));
+    let reports = rows
+        .each_ref()
+        .map(|row| Variable::from(row["report"].clone()));
+    let columns = Columns::new(rows.len())
+        .column("event", Column::new(Values::Any(&events)))
+        .column("report", Column::new(Values::Any(&reports)));
     let output = ws
         .evaluate_columns_pinned(&Arc::from(PATH), &[], &columns, &options())
         .unwrap();

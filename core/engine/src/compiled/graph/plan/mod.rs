@@ -397,7 +397,8 @@ impl<'g> Builder<'g> {
     fn input(&mut self, layout: &Layout) -> Result<Node, Refusal> {
         let input = self.input_view(layout)?;
         if !self.nested.shared_writes {
-            let branches = self.graph.graph.edge_count() >= self.graph.graph.node_count();
+            let branches = self.graph.graph.edge_count() >= self.graph.graph.node_count()
+                || matches!(&self.graph.root.end, End::Finish(ends) if ends.len() > 1);
             if branches
                 || self
                     .graph
@@ -679,15 +680,46 @@ impl<'g> Builder<'g> {
         }
     }
 
-    fn coalesce(&mut self, input: &Node, path: &str, fallback: Const) -> Option<Node> {
+    fn coalesce(
+        &mut self,
+        input: &Node,
+        path: &str,
+        fallback: Const,
+        target: &str,
+    ) -> Option<Node> {
         let value = match fallback {
             Const::Number(n) => Literal::Num(n),
             Const::Bool(b) => Literal::Bool(b),
             Const::String(ref s) => Literal::Str(s.clone()),
             _ => return None,
         };
-        let Ok(Resolved::Leaf(leaf)) = input.resolve(path, &self.catalog) else {
-            return None;
+        let leaf = match input.resolve(path, &self.catalog).ok()? {
+            Resolved::Leaf(leaf) => leaf,
+            Resolved::Object(mut object)
+                if path == target && object.leaf.is_none() && !path.contains('$') =>
+            {
+                // Coalescing a present object returns that same receiver. A
+                // missing object alone takes the scalar alternative.
+                let present = self.masks.not(object.obj.unwrap_or(M::None));
+                if present != M::None {
+                    // Only the missing rows need a scalar. Mask the null
+                    // placeholder so its validity cannot shadow the fallback.
+                    let from = Ref {
+                        slot: self.null().slot,
+                        present: M::None,
+                    };
+                    let out = self.slot(match &value {
+                        Literal::Num(_) => Shape::Num,
+                        Literal::Bool(_) => Shape::Bool,
+                        Literal::Str(_) => Shape::Text,
+                        _ => return None,
+                    });
+                    self.catalog.ops.push(Op::Coalesce { from, value, out });
+                    object.leaf = Some(Ref { slot: out, present });
+                }
+                return Some(object);
+            }
+            _ => return None,
         };
         let shape = match (&value, self.catalog.shape(leaf.slot)) {
             (Literal::Num(_), Shape::Num) => Shape::Num,
@@ -710,10 +742,16 @@ impl<'g> Builder<'g> {
         }))
     }
 
-    fn alias(&mut self, input: &Node, program: &LaneProgram, index: usize) -> Option<Node> {
+    fn alias(
+        &mut self,
+        input: &Node,
+        program: &LaneProgram,
+        index: usize,
+        target: &str,
+    ) -> Option<Node> {
         let (path, fallback) = program.output_read(index)?;
         if let Some(value) = fallback {
-            return self.coalesce(input, &path, value);
+            return self.coalesce(input, &path, value, target);
         }
         match input.resolve(&path, &self.catalog) {
             Ok(Resolved::Leaf(leaf)) if self.masks.implied(leaf) => Some(Node {
@@ -829,7 +867,7 @@ impl<'g> Builder<'g> {
         let mut aliases: Vec<_> = (0..keys.len())
             .map(|index| {
                 if aliasable {
-                    self.alias(input, program, index)
+                    self.alias(input, program, index, &keys[index])
                 } else {
                     None
                 }
@@ -1630,9 +1668,25 @@ impl<'g> Builder<'g> {
         layout: &Layout,
         budget: BranchBudget,
     ) -> Result<SegPlan, Refusal> {
+        // A terminal array can replace the entire result. A later no-op
+        // pass-through must then retain the previous object identity, even
+        // for null keys. Bind all such branches to one row-owned receiver.
+        let mixed = match &segment.end {
+            End::Finish(ends) if ends.len() > 1 => ends.iter().any(|&node| {
+                self.graph.step_at(node).is_some_and(|step| {
+                    matches!(&step.kind, Kind::Node { body: Body::Table(table), transform }
+                        if table.collect_hit() && transform.output_path.is_none())
+                })
+            }),
+            _ => false,
+        };
         for event in segment.events.iter() {
             let step = self.graph.step_at(event.node).ok_or(Refusal::MissingStep)?;
             let data = match step.kind {
+                Kind::Input if mixed => {
+                    let input = self.input(layout)?;
+                    Node::leaf(self.whole(&input))
+                }
                 Kind::Input => self.input(layout)?,
                 _ => self.data(&event.parents),
             };
@@ -1648,13 +1702,9 @@ impl<'g> Builder<'g> {
                 Kind::Output if !step.schema => Ok(data.clone()),
                 Kind::Output => Err(Refusal::Host(Hosted::OutputSchema)),
                 Kind::Host(External::Decision(content)) if self.nested.subgraphs.is_some() => {
-                    // A pass-through child can return an unchanged nested field.
-                    // Both sides of the merge must refer to the same container.
-                    let input = if content.transform_attributes.pass_through {
-                        self.nested(&data)
-                    } else {
-                        data.clone()
-                    };
+                    // Children may return an unchanged field at a new path.
+                    // Repeated consumers must share the materialized receiver.
+                    let input = self.nested(&data);
                     self.attempt(|b| b.child(event.node, step, content, &input))
                 }
                 Kind::Host(external) => Err(Refusal::Host(external.hosted())),
@@ -1721,7 +1771,13 @@ impl<'g> Builder<'g> {
                     }
                 }
             };
-            let output = if self.nested.shared_writes && !matches!(step.kind, Kind::Input) {
+            // A fork into a child and a later join must hand both paths
+            // the same nested values before their projections diverge.
+            let shared_branch = self.nested.subgraphs.is_some()
+                && self.graph.graph.neighbors(event.node).nth(1).is_some();
+            let output = if (self.nested.shared_writes || shared_branch)
+                && !matches!(step.kind, Kind::Input)
+            {
                 self.nested(&output)
             } else {
                 output
@@ -1737,7 +1793,14 @@ impl<'g> Builder<'g> {
                     .iter()
                     .filter_map(|ending| self.view(*ending))
                     .collect();
-                let mut acc = match views.iter().any(|view| view.leaf.is_some()) {
+                // History references can leave the same object under two
+                // different paths in the result of an earlier ending.
+                let history = views.len() > 1
+                    && self
+                        .views
+                        .iter()
+                        .any(|(id, _)| self.graph.step_at(*id).is_some_and(|step| step.nodes));
+                let mut acc = match history || views.iter().any(|view| view.leaf.is_some()) {
                     true => self.join(&views, JoinMode::Ending),
                     false => {
                         let mut acc = Node::root(M::All);

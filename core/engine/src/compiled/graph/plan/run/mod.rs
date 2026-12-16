@@ -17,6 +17,7 @@ mod assemble;
 pub(crate) use assemble::PlanOutcome;
 mod child;
 mod dedup;
+mod ending;
 mod fanout;
 mod gather;
 mod lane;
@@ -246,7 +247,7 @@ impl<'a> Run<'_, 'a> {
                         parts.clear();
                         parts.extend(leaves.iter().map(|leaf| leaf.get(row)));
                         values[row] = match mode {
-                            JoinMode::Ending => GraphWalker::merge_ending(parts.iter()),
+                            JoinMode::Ending => ending::merge(&parts),
                             JoinMode::Merge => GraphWalker::merge_values(parts.iter()),
                         };
                     }

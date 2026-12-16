@@ -2155,3 +2155,30 @@ fn ordered_table_programs_share_only_their_own_row() {
     ]);
     same_as_version_1_without_compile(&g, &json!({"items":[{"n":0}]}), json!({"result":9}));
 }
+
+#[test]
+fn coalescing_a_projected_object_preserves_nested_nulls() {
+    let mut g = expressions(&[("o.q", "o.q ?? 'missing'")]);
+    g["nodes"][1]["content"]["passThrough"] = json!(true);
+    let rows = [json!({"o":{"q":{"value":null}}}), json!({"o":{"p":1}})];
+    batch_rows_match_single_rows(&g, &rows);
+    same_as_version_1_without_compile(&g, &rows[0], rows[0].clone());
+}
+
+#[test]
+fn merging_a_later_ending_updates_a_shared_value_in_an_array() {
+    let first = json!({"id":"keep","name":"keep","type":"expressionNode",
+      "content":{"expressions":[{"id":"a","key":"saved","value":"[src]"},{"id":"b","key":"data","value":"src"}]}});
+    let second = json!({"id":"patch","name":"patch","type":"expressionNode",
+      "content":{"expressions":[{"id":"p","key":"data.after","value":"$nodes.in.n"}]}});
+    let g = joined(
+        vec![first, second],
+        &[("in", "keep"), ("in", "patch"), ("patch", "out")],
+    );
+    let row = json!({"src":{"before":1},"n":2});
+    same_as_version_1_without_compile(
+        &g,
+        &row,
+        json!({"saved":[{"before":1,"after":2}],"data":{"before":1,"after":2}}),
+    );
+}

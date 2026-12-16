@@ -614,7 +614,15 @@ impl Node {
             } else {
                 Level::Nested
             };
-            let merged = Self::child(ca, cb, parts, same, nested, masks, slots);
+            // A pair of equal parents can contain independently constructed
+            // children. Do not propagate a parent alias to those children.
+            let inherited = if ca.leaf.is_none() && cb.leaf.is_none() && ca.identity != cb.identity
+            {
+                M::None
+            } else {
+                same
+            };
+            let merged = Self::child(ca, cb, parts, inherited, nested, masks, slots);
             if !merged.empty() {
                 out.push((key.clone(), merged));
             }
@@ -639,6 +647,22 @@ impl Node {
         }
         if a.leaf.is_none() && !a.fields.is_empty() && a.fields == b.fields && a.obj == b.obj {
             match b.leaf {
+                Some(leaf)
+                    if a.identity == b.identity
+                        && leaf.present == masks.not(b.obj())
+                        && matches!(
+                            slots.shape(leaf.slot),
+                            Shape::Num | Shape::Bool | Shape::Text
+                        ) =>
+                {
+                    let mut alias = a.clone();
+                    let present = masks.or(rr, rb);
+                    alias.leaf = Some(Ref {
+                        slot: leaf.slot,
+                        present: masks.and(leaf.present, present),
+                    });
+                    return alias;
+                }
                 Some(leaf) if slots.shape(leaf.slot) == Shape::Null => {
                     let mut same = a.clone();
                     let replaced = masks.and(rb, leaf.present);

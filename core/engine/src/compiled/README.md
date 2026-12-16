@@ -35,6 +35,20 @@ The schedule emits steps and their immediate predecessors until a switch require
 
 Keep pass-through patches, joins, nested merges and final reserved-key cleanup distinct. The graph table profile resolves rows and writes objects. The policy profile resolves fields and has stricter error handling. A fast path must implement the corresponding profile.
 
+## Policy layouts and aliases
+
+[Layout grouping](policy/layout.rs) separates rows whose member paths would
+change the meaning of a read. Dense native columns stay together. On sparse
+input the sheet can keep a nullable leaf in the same run when its enclosing
+record is present throughout. A group carries its original indices through
+evaluation, failure reporting and trace placement.
+
+A policy member commit is visible to earlier references to that member.
+Invalidate projected lists when a materialized member changes. A committed
+null remains enumerable, even in a condition returning a scalar. An expression
+local has different ownership. A dotted write through a local alias detaches
+the path being changed and leaves the caller's object alone.
+
 ## Nested evaluation
 
 A `Frame` maps a parent to source offsets and validity. `Kin` carries explicit child and owner indices when a kernel needs them. `Spans` maps compact evaluation ranges to original parent rows. A repeated offset can represent an empty list. An absent range means the row did not participate. A repeated value or ID has no bearing on ownership.

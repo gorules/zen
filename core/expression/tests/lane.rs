@@ -230,6 +230,15 @@ impl Differential {
     }
 
     fn columns(&mut self, expression: &str, inputs: &[Value]) {
+        self.column_cases(expression, inputs, &[]);
+    }
+
+    fn column_cases(
+        &mut self,
+        expression: &str,
+        inputs: &[Value],
+        cases: &[&conformance::SpecCase],
+    ) {
         let Ok(program) = LaneProgram::compile(expression, self.kind.clone()) else {
             return;
         };
@@ -252,7 +261,19 @@ impl Differential {
             .map(|r| columns.row(r).to_value())
             .collect();
         let expected: Vec<Result<Value, String>> = (0..inputs.len())
-            .map(|r| self.stack_of(expression, Some(columns.row(r))))
+            .map(|r| {
+                // Flattening can drop empty objects. Apply the fixture only
+                // when the columns still represent that exact input.
+                if !cases.is_empty() {
+                    let case = cases[r % cases.len()];
+                    if rows[r] == inputs[r] {
+                        if let Some(value) = SpecLane::isolated_value(case) {
+                            return Ok(value.to_value());
+                        }
+                    }
+                }
+                self.stack_of(expression, Some(columns.row(r)))
+            })
             .collect();
         for program in [
             program.clone(),
@@ -2417,6 +2438,18 @@ struct SpecLane {
 }
 
 impl SpecLane {
+    // The stack VM mutates aliases on these documented cases. The CSV
+    // specifies the independent value Lane must produce in every mode.
+    fn isolated_value(case: &conformance::SpecCase) -> Option<&Variable> {
+        use conformance::{Expected, Note};
+        match (&case.note, &case.expected) {
+            (Note::Bug(note), Expected::Value(value)) if note.starts_with("[alias-write] ") => {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
     fn scope(case: &conformance::SpecCase) -> Scope {
         match &case.input {
             Some(v) => Scope::new(v.depth_clone(64)),
@@ -2487,11 +2520,16 @@ impl SpecLane {
             return true;
         };
         let (kind, expression) = (first.kind.clone(), first.expression.as_str());
-        let want: Vec<Result<Variable, String>> = cases.iter().map(|c| c.exact()).collect();
+        let mut want: Vec<Result<Variable, String>> = cases.iter().map(|c| c.exact()).collect();
         let again: Vec<Result<Variable, String>> = cases.iter().map(|c| c.exact()).collect();
         if want.iter().zip(&again).any(|(a, b)| !Self::same(a, b)) {
             self.unstable += cases.len();
             return false;
+        }
+        for (case, expected) in cases.iter().zip(&mut want) {
+            if let Some(value) = Self::isolated_value(case) {
+                *expected = Ok(value.clone());
+            }
         }
         let program = match LaneProgram::compile(expression, kind.clone()) {
             Ok(p) => p,
@@ -2607,8 +2645,8 @@ fn lane_matches_spec() {
             .map(|c| c.input.as_ref().map_or(Value::Null, |v| v.to_value()))
             .collect();
         match is_unary {
-            true => unary.columns(expression, &inputs),
-            false => standard.columns(expression, &inputs),
+            true => unary.column_cases(expression, &inputs, group),
+            false => standard.column_cases(expression, &inputs, group),
         }
     }
     eprintln!(

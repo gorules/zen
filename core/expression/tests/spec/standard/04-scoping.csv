@@ -148,8 +148,8 @@ map(list as o, count(list, # < o));{list: [3, 1, 2]};[2, 0, 1]
 "map(list as x, (z = x; z)); z";{list: [5, 6]};!error;question: a program cannot begin with a closure call followed by more statements
 # Assignments inside closures must not mutate elements of the input
 "y = map(list, (t = #; t.k = 1; t)); y";{list: [{a: 1}, {a: 2}]};[{a: 1, k: 1}, {a: 2, k: 1}]
-"y = map(list, (t = #; t.k = 1; t)); list";{list: [{a: 1}, {a: 2}]};[{a: 1}, {a: 2}];bug: t.k = 1 writes through t into the input element (the caller's input is mutated)
-"y = map(list, (t = #; t.k = 1; t)); list";{list: [{a: 1}]};[{a: 1}];bug: t.k = 1 writes through t into the input element
+"y = map(list, (t = #; t.k = 1; t)); list";{list: [{a: 1}, {a: 2}]};[{a: 1}, {a: 2}];bug: [alias-write] t.k = 1 writes through t into the input element (the caller's input is mutated)
+"y = map(list, (t = #; t.k = 1; t)); list";{list: [{a: 1}]};[{a: 1}];bug: [alias-write] t.k = 1 writes through t into the input element
 "y = map(list, (t = #; t.k = 1; t)); list";{list: []};[]
 "y = map(list, (t.k = #; t)); y";{list: [1, 2]};[{k: 1}, {k: 2}]
 # Parenthesized sequences outside closures share the program environment

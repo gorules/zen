@@ -61,6 +61,8 @@ impl Effects {
         self.0 & Self::GUARDED != 0
     }
 
+    /// Includes fallible operations in branches and nested closures, even
+    /// when a particular layout can use an infallible fast path.
     pub fn may_fail(self) -> bool {
         self.0 & Self::FAULT != 0
     }
@@ -348,7 +350,11 @@ impl<'a> Capture<'a> {
                 self.effects.0 |= Effects::READ | Effects::ROOT;
                 Expr::Root
             }
-            Node::TemplateString(items) => Expr::TemplateString(self.list(items)),
+            Node::TemplateString(items) => {
+                // Interpolation may invoke the string conversion builtin.
+                self.effects.0 |= Effects::FAULT;
+                Expr::TemplateString(self.list(items))
+            }
             Node::Array(items) => Expr::Array(self.list(items)),
             Node::Object(items) => {
                 if items.iter().any(|(key, _)| !matches!(key, Node::String(_))) {
@@ -379,6 +385,9 @@ impl<'a> Capture<'a> {
                     {
                         self.effects.0 |= Effects::DYNAMIC_DOLLAR;
                     }
+                } else {
+                    // A runtime subscript can fail conversion to a usable index.
+                    self.effects.0 |= Effects::FAULT;
                 }
                 Expr::Member {
                     node: base,

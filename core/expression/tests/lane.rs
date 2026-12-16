@@ -4965,3 +4965,27 @@ fn pure_calls_share_loads_while_draws_keep_distinct_sites() {
         assert_eq!(labels, [1, 2]);
     }
 }
+
+#[test]
+fn plan_reports_fallible_dynamic_indices_even_in_lazy_arms() {
+    let index = LaneProgram::standard("items[position]").unwrap();
+    assert!(index.effects(0).unwrap().may_fail());
+    let row = Scope::new(json!({"items":[1,2],"position":-1}).into());
+    let mut runner = LaneRunner::new();
+    let context = conformance::Spec::context();
+    assert!(runner.evaluate_one(&index, &context, &row).is_err());
+    let guard = LaneProgram::standard("false ? items[position] : 7").unwrap();
+    assert!(guard.effects(0).unwrap().conditional());
+    assert_eq!(
+        runner
+            .evaluate_one(&guard, &context, &row)
+            .unwrap()
+            .to_value(),
+        json!(7)
+    );
+    assert!(!LaneProgram::standard("customer.name")
+        .unwrap()
+        .effects(0)
+        .unwrap()
+        .may_fail());
+}

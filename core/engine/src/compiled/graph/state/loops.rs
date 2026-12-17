@@ -22,6 +22,7 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         spans: &Spans,
+        read_only: bool,
     ) -> Vec<Result<Variable, String>> {
         let foreign = inputs.iter().any(Self::foreign);
         match Self::item_data(step, body, inputs).filter(|_| nodes.is_empty() && !foreign) {
@@ -37,7 +38,7 @@ impl CompiledGraph {
                 }
                 results
             }
-            None => Self::body(runner, lane, body, inputs, nodes, spans),
+            None => Self::body(runner, lane, body, inputs, nodes, spans, read_only),
         }
     }
 
@@ -212,6 +213,27 @@ impl CompiledGraph {
         ))
     }
 
+    // The VM snapshots a whole root before inserting it into $. In a
+    // read-only graph the injected history is immutable, so keep one binding
+    // per parent instead of retaining a copy of the entire list per item.
+    // Never substitute a user-built object that happens to have a $nodes key.
+    fn item_snapshot(value: Variable, source: &str, history: Option<&Variable>) -> Variable {
+        if source.trim() == "$root" {
+            if let (Variable::Object(map), Some(nodes)) = (&value, history) {
+                let mut copy = map.borrow().clone();
+                for (key, child) in copy.iter_mut() {
+                    *child = if key.as_str() == "$nodes" {
+                        nodes.clone()
+                    } else {
+                        child.deep_clone()
+                    };
+                }
+                return Variable::from_object(copy);
+            }
+        }
+        value.deep_clone()
+    }
+
     fn body(
         runner: &mut LaneRunner,
         lane: Lane<'_>,
@@ -219,6 +241,7 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         spans: &Spans,
+        read_only: bool,
     ) -> Vec<Result<Variable, String>> {
         let Lane { context, probe } = lane;
         let scopes: Vec<Scope> = inputs
@@ -261,6 +284,11 @@ impl CompiledGraph {
                                     let object = Variable::empty_object();
                                     for ((key, source), value) in entries.iter().zip(values) {
                                         let value = match source.contains('$') {
+                                            true if read_only => Self::item_snapshot(
+                                                value,
+                                                source,
+                                                nodes.get(row).and_then(Option::as_ref),
+                                            ),
                                             true => value.deep_clone(),
                                             false => value,
                                         };

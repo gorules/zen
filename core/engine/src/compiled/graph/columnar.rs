@@ -318,13 +318,8 @@ impl CompiledGraph {
         if !reserved {
             return leaf.clone();
         }
-        let mut cleaner = VariableCleaner::new();
         let values: Vec<Variable> = (0..leaf.len())
-            .map(|row| {
-                let value = leaf.get(row).deep_clone();
-                cleaner.clean(&value);
-                value
-            })
+            .map(|row| VariableCleaner::snapshot(&leaf.get(row)))
             .collect();
         match leaf.presence(leaf.len()) {
             Some(present) => Leaf::masked(Leaf::Any(values.into()), &present.into()),

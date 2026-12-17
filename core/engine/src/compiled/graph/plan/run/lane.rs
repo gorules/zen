@@ -164,10 +164,12 @@ impl<'a> Run<'_, 'a> {
                 .flat_map(|(at, id)| stages[*id as usize].iter().map(move |&stage| (at, stage)))
                 .collect();
         }
-        for (out, (_, source)) in outs.iter_mut().zip(entries.into_iter().flatten()) {
-            if !program.program().chain && source.contains('$') {
-                // A dynamic chain already detached this at DollarInsert.
-                out.detach();
+        // Dynamic chains already detach at DollarInsert.
+        if !self.share_snapshots && !program.program().chain {
+            for (out, (_, source)) in outs.iter_mut().zip(entries.into_iter().flatten()) {
+                if source.contains('$') {
+                    out.detach();
+                }
             }
         }
         let traced = matches!(op.program, Program::Expression) && self.probe().is_some();

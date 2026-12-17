@@ -34,6 +34,8 @@ struct Run<'r, 'a> {
     graph: &'r CompiledGraph,
     layout: &'r Layout,
     runner: LaneRunner,
+    read_only: bool,
+    share_snapshots: bool,
     host: Host<'r>,
     store: Store<'a>,
     failures: Vec<(usize, usize)>,
@@ -329,6 +331,7 @@ impl<'a> Run<'_, 'a> {
                                 Bits::get(&rb, row),
                                 Bits::get(&ra, row),
                                 *level,
+                                self.read_only,
                                 row,
                             );
                             if value.is_some() {

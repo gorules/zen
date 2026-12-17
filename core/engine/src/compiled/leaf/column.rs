@@ -447,15 +447,13 @@ impl<'a> Leaf<'a> {
     }
 
     fn keyed(value: &Variable, keys: &[&str]) -> bool {
-        match value {
+        crate::compiled::exact::any_nested(value, |v| match v {
             Variable::Object(map) => {
                 let map = map.borrow();
-                keys.iter().any(|key| map.get_str(key).is_some())
-                    || map.iter().any(|(_, child)| Self::keyed(child, keys))
+                keys.iter().any(|key| map.contains_key_str(key))
             }
-            Variable::Array(items) => items.borrow().iter().any(|item| Self::keyed(item, keys)),
             _ => false,
-        }
+        })
     }
 
     fn keyed_values(values: &Values, keys: &[&str]) -> bool {

@@ -118,6 +118,7 @@ impl<'a> Run<'_, 'a> {
             &items,
             &scoped,
             &spans,
+            self.read_only,
         );
         if let Some(probe) = &probe {
             probe.record_spans(spans.ranges());

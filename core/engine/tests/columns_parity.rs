@@ -2301,3 +2301,64 @@ fn a_field_of_an_indexed_mapped_list_reads_the_mapped_value() {
         columns_match_version_one(graph(node), rows.clone());
     }
 }
+
+#[test]
+fn successive_table_fields_observe_the_reference_at_the_reached_cell() {
+    for field in ["$", "$root"] {
+        let mut rules: Vec<_> = (0..8)
+            .map(|i| {
+                json!({
+                    "_id": format!("r{i}"),
+                    "guard": format!("$ != {}", i + 100),
+                    "first": format!("== {}", i - 2),
+                    "second": "$ != null",
+                    "out": format!("'hit{i}'")
+                })
+            })
+            .collect();
+        rules.push(
+            json!({"_id": "other", "guard": "", "first": "", "second": "", "out": "'other'"}),
+        );
+        let decision = graph(json!({
+            "id": "node", "name": "node", "type": "decisionTableNode",
+            "content": {
+                "hitPolicy": "first",
+                "inputs": [{"id": "guard"}, {"id": "first", "field": field}, {"id": "second", "field": field}],
+                "outputs": [{"id": "out", "field": "selected"}],
+                "rules": rules,
+            }
+        }));
+        columns_match_version_one(
+            decision,
+            vec![
+                json!({"$": 3}),
+                json!({"$": -1}),
+                json!({"$": 8}),
+                json!({}),
+            ],
+        );
+    }
+}
+
+#[test]
+fn loop_root_snapshots_do_not_capture_subsequent_outputs_or_other_items() {
+    let decision = graph(json!({
+        "id": "node", "name": "node", "type": "expressionNode",
+        "content": {
+            "executionMode": "loop", "inputField": "items", "outputPath": "results",
+            "expressions": [
+                {"id": "before", "key": "before", "value": "item.n"},
+                {"id": "root", "key": "root", "value": "$root"},
+                {"id": "after", "key": "after", "value": "item.n + 1"}
+            ]
+        }
+    }));
+    columns_match_version_one(
+        decision,
+        vec![
+            json!({"items":[{"item":{"n":1}},{"item":{"n":3}}]}),
+            json!({"items":[]}),
+            json!({"items":[{"item":{"n":5}}]}),
+        ],
+    );
+}

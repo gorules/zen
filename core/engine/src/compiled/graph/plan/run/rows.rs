@@ -105,9 +105,7 @@ impl<'a> Run<'_, 'a> {
             // parent a fresh root with the row's nested aliases intact.
             let value = leaf.get(row);
             let value = if self.host.extensions.depth == 0 {
-                let clean = value.deep_clone();
-                VariableCleaner::new().clean(&clean);
-                clean
+                VariableCleaner::snapshot(&value)
             } else {
                 value.depth_clone(1)
             };

@@ -253,3 +253,27 @@ fn merges_keep_the_existing_form_of_an_equal_value() {
         assert!(alike(&merged, &doc), "{merged}");
     }
 }
+
+#[test]
+fn repeated_pairs_share_only_in_a_read_only_merge() {
+    use zen_types::variable::ValueMerge;
+
+    let base = Variable::from(json!({"keep": 1, "remove": 2}));
+    let patch = Variable::from(json!({"extra": 3, "remove": null}));
+    let pair = |v: &Variable| object(vec![("a", v.clone()), ("b", v.clone())]);
+    let (left, right) = (pair(&base), pair(&patch));
+    for level in [ValueMerge::Join, ValueMerge::Nested, ValueMerge::Patch] {
+        for read_only in [true, false] {
+            let out = level.apply(&left, &right, read_only);
+            assert_eq!(
+                out.to_value(),
+                json!({"a":{"keep":1,"extra":3},"b":{"keep":1,"extra":3}})
+            );
+            let a = out.dot("a").unwrap().as_object().unwrap();
+            let b = out.dot("b").unwrap().as_object().unwrap();
+            assert_eq!(RcCell::ptr_eq(&a, &b), read_only);
+        }
+    }
+    assert_eq!(base.to_value(), json!({"keep": 1, "remove": 2}));
+    assert_eq!(patch.to_value(), json!({"extra": 3, "remove": null}));
+}

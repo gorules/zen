@@ -52,12 +52,7 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Level {
-    Patch,
-    Join,
-    Nested,
-}
+pub(crate) use zen_types::variable::ValueMerge as Level;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Ref {

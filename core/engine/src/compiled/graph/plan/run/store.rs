@@ -564,6 +564,7 @@ impl<'a> Store<'a> {
         rb: bool,
         ra: bool,
         level: Level,
+        read_only: bool,
         row: usize,
     ) -> Option<Variable> {
         if ra {
@@ -584,11 +585,7 @@ impl<'a> Store<'a> {
             (Variable::Object(_), true) => {
                 let doc = Self::object(a, row);
                 Some(match doc {
-                    Variable::Object(_) => match level {
-                        Level::Patch => doc.patch_value(&patch),
-                        Level::Join => doc.merge_value(&patch),
-                        Level::Nested => doc.merge_nested(&patch),
-                    },
+                    Variable::Object(_) => level.apply(&doc, &patch, read_only),
                     _ => patch,
                 })
             }

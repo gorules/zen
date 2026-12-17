@@ -1,8 +1,8 @@
 use crate::symbol::Symbol;
 use crate::variable::map::Entry;
 use crate::variable::ref_ser::RefSerializer;
-use rust_decimal::prelude::Zero;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::Zero;
 use serde_json::Value;
 use std::any::Any;
 use std::cell::RefCell;
@@ -430,21 +430,15 @@ impl Variable {
     }
 
     pub fn merge_value(&self, patch: &Variable) -> Variable {
-        let mut new_self = self.shallow_clone();
-        let _ = merge_by_value(&mut new_self, patch, true, false);
-        new_self
+        ValueMerge::Join.apply(self, patch, false)
     }
 
     pub fn patch_value(&self, patch: &Variable) -> Variable {
-        let mut new_self = self.shallow_clone();
-        let _ = merge_by_value(&mut new_self, patch, true, true);
-        new_self
+        ValueMerge::Patch.apply(self, patch, false)
     }
 
     pub fn merge_nested(&self, patch: &Variable) -> Variable {
-        let mut new_self = self.shallow_clone();
-        let _ = merge_by_value(&mut new_self, patch, false, false);
-        new_self
+        ValueMerge::Nested.apply(self, patch, false)
     }
 
     pub fn shallow_clone(&self) -> Self {
@@ -527,7 +521,59 @@ enum MergeStrategy {
     CloneOnWrite,
 }
 
-fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes: bool) -> bool {
+/// The root uses join or patch semantics. Object members always merge recursively.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ValueMerge {
+    Patch,
+    Join,
+    Nested,
+}
+
+type MergedPairs = ahash::AHashMap<(usize, usize), Option<Variable>>;
+
+impl ValueMerge {
+    /// Only read-only plans may reuse a result for two references to the
+    /// same pair of objects. A later write must see separate receivers.
+    pub fn apply(self, base: &Variable, patch: &Variable, read_only: bool) -> Variable {
+        let mut value = base.shallow_clone();
+        let mut pairs = read_only.then(MergedPairs::default);
+        merge_by_value(&mut value, patch, self, &mut pairs);
+        value
+    }
+}
+
+fn merge_child(doc: &mut Variable, patch: &Variable, pairs: &mut Option<MergedPairs>) -> bool {
+    // Both operands stay alive through this merge. No identities are cached
+    // across rows, mutations or separate merges, including the root operation.
+    let key = match (&*doc, patch) {
+        (Variable::Object(a), Variable::Object(b))
+            if pairs.is_some() && !Rc::ptr_eq(a, b) && Rc::strong_count(b) > 1 =>
+        {
+            (Rc::as_ptr(a) as usize, Rc::as_ptr(b) as usize)
+        }
+        _ => return merge_by_value(doc, patch, ValueMerge::Nested, pairs),
+    };
+    if let Some(result) = pairs.as_ref().and_then(|known| known.get(&key)) {
+        if let Some(value) = result {
+            *doc = value.clone();
+        }
+        return result.is_some();
+    }
+    let changed = merge_by_value(doc, patch, ValueMerge::Nested, pairs);
+    if let Some(known) = pairs {
+        known.insert(key, changed.then(|| doc.clone()));
+    }
+    changed
+}
+
+fn merge_by_value(
+    doc: &mut Variable,
+    patch: &Variable,
+    level: ValueMerge,
+    pairs: &mut Option<MergedPairs>,
+) -> bool {
+    let top_level = level != ValueMerge::Nested;
+
     if top_level {
         match patch {
             Variable::Array(_) => {
@@ -554,17 +600,14 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes
     // Only a shared receiver is a no-op. A distinct patch with the
     // same fields still deletes null-valued keys.
     let unchanged = same
-        && !(top_level
-            && deletes
+        && !(level == ValueMerge::Patch
             && patch
                 .iter()
                 .any(|(_, value)| matches!(value, Variable::Null)));
     if unchanged {
         return false;
     }
-    match current.merge_cow(&patch, |entry, value| {
-        merge_by_value(entry, value, false, false)
-    }) {
+    match current.merge_cow(&patch, |entry, value| merge_child(entry, value, pairs)) {
         Some(Some(map)) => {
             drop(current);
             *doc = Variable::from_object(map);
@@ -586,7 +629,7 @@ fn merge_by_value(doc: &mut Variable, patch: &Variable, top_level: bool, deletes
                 let mut entry = current
                     .get(key)
                     .map_or(Variable::Null, Variable::shallow_clone);
-                if merge_by_value(&mut entry, value, false, false) {
+                if merge_child(&mut entry, value, pairs) {
                     *map.get_or_insert_with(|| current.clone())
                         .entry(key.clone())
                         .or_insert(Variable::Null) = entry;

@@ -486,6 +486,19 @@ impl Plan {
                     | crate::compiled::graph::plan::Op::Child(_)
             )
         });
+        // Host calls can observe aliases, and a merge treats a shared
+        // receiver differently from two equal snapshots (notably for nulls).
+        // Reuse snapshots only when no operation can observe their identity.
+        let read_only = top && !root.nested.shared_writes;
+        let share_snapshots = read_only
+            && !opaque
+            && !root.ops.iter().any(|op| {
+                use crate::compiled::graph::plan::Op;
+                matches!(
+                    op,
+                    Op::MergeRows { .. } | Op::Join { .. } | Op::Equal { .. }
+                )
+            });
         let mut store = Store::new(root, columns, dated, &[]);
         for (row, error) in failures {
             store.errors.set(row, error);
@@ -493,6 +506,8 @@ impl Plan {
         let mut run = Run {
             graph,
             layout: &layout,
+            read_only,
+            share_snapshots,
             runner: CompiledGraph::RUNNER
                 .with_borrow_mut(std::mem::take)
                 .with_graph_inputs(root.nested.shared_writes, traced),

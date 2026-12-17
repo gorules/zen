@@ -233,6 +233,8 @@ impl<'a> Run<'_, 'a> {
             graph,
             layout: &op.layout,
             runner: std::mem::take(&mut self.runner),
+            read_only: self.read_only,
+            share_snapshots: false,
             host: Host {
                 content: &op.content,
                 extensions: &extensions,

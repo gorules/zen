@@ -102,13 +102,16 @@ impl<'a> Run<'_, 'a> {
         if host.depth.saturating_add(1) >= host.settings.max_depth {
             return None;
         }
+        // A parent schema does not follow the list into the child.
+        // Normalize before choosing between fields and whole items.
+        let input = crate::compiled::shred::Normalizer::child(list.clone());
         let ItemColumns {
             spans,
             fields,
             layout,
         } = self
-            .item_columns(list, at)
-            .or_else(|| Self::whole_items(list, at))?;
+            .item_columns(&input, at)
+            .or_else(|| Self::whole_items(&input, at))?;
         let nested = &seg.nested;
         let stack = nested
             .stack
@@ -128,12 +131,11 @@ impl<'a> Run<'_, 'a> {
         })
     }
 
-    fn item_columns(&mut self, list: &Leaf<'a>, at: &[usize]) -> Option<ItemColumns<'a>> {
-        let input = crate::compiled::shred::Normalizer::child(list.clone());
+    fn item_columns(&mut self, input: &Leaf<'a>, at: &[usize]) -> Option<ItemColumns<'a>> {
         let source = match input.items() {
             Some(source) => source,
             None => {
-                let (items, odd, reordered) = self.shredded(&input, self.store.rows)?;
+                let (items, odd, reordered) = self.shredded(input, self.store.rows)?;
                 if reordered || at.iter().any(|&row| Bits::get(&odd, row)) {
                     return None;
                 }

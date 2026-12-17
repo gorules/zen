@@ -122,7 +122,7 @@ async fn mixed_items() {
         DecisionContent::Graph(graph(
             "expressionNode",
             json!({
-                "expressions":[{"id":"kind","key":"kind","value":"type($root)"}]
+                "expressions":[{"id":"kind","key":"kind","value":"type($nodes.in)"}]
             }),
         )),
     );

@@ -349,3 +349,62 @@ async fn schema_errors_do_not_depend_on_request_key_order() {
     }
     Case::compare(&decision, rows).await;
 }
+
+#[tokio::test]
+async fn looped_child_sees_original_text_for_parent_date_items() {
+    use zen_expression::lane::{Column, Columns, Values};
+    let loader = MemoryLoader::default();
+    let child = Case::graph(
+        vec![
+            json!({"id":"in","name":"item","type":"inputNode"}),
+            Case::expression(&[("kind", "type($nodes.item)"), ("value", "$nodes.item")]),
+            Case::output(None),
+        ],
+        vec![],
+    );
+    loader.add("child", DecisionContent::Graph(Arc::new(child)));
+    let schema = json!({"type":"object","properties":{"days":{"type":"array",
+        "items":{"type":"string","format":"date"}}}});
+    let parent = Case::graph(
+        vec![
+            Case::input(schema),
+            json!({"id":"call","name":"call","type":"decisionNode","content":{
+                "key":"child","inputField":"days","outputPath":"items","executionMode":"loop"
+            }}),
+            Case::output(None),
+        ],
+        vec![],
+    );
+    let decision = Decision::from(Arc::new(parent))
+        .with_loader(Arc::new(loader))
+        .compiled_engine();
+    let lists = [
+        Variable::from(json!(["2024-01-31", "2024-02-29"])),
+        Variable::empty_array(),
+    ];
+    let input = Columns::new(2).column("days", Column::new(Values::Any(&lists)));
+    for trace in [false, true] {
+        let result = decision
+            .evaluate_columns(
+                &input,
+                zen_engine::EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            result.errors.iter().all(Option::is_none),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            result.row(0).to_value(),
+            json!({"items":[
+                {"kind":"string","value":"2024-01-31"},
+                {"kind":"string","value":"2024-02-29"}
+            ]})
+        );
+        assert_eq!(result.row(1).to_value(), json!({"items":[]}));
+    }
+}

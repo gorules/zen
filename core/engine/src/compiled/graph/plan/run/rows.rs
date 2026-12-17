@@ -9,7 +9,6 @@ use crate::compiled::host::NodeError;
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::shred::Shredder;
-use crate::decision_graph::cleaner::VariableCleaner;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
@@ -105,7 +104,7 @@ impl<'a> Run<'_, 'a> {
             // parent a fresh root with the row's nested aliases intact.
             let value = leaf.get(row);
             let value = if self.host.extensions.depth == 0 {
-                VariableCleaner::snapshot(&value)
+                crate::compiled::graph::snapshot::snapshot(&value)
             } else {
                 value.depth_clone(1)
             };

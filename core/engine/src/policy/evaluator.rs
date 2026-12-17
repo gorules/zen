@@ -1,14 +1,19 @@
-use super::record::Record;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
+use zen_types::symbol::Symbol;
 
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use zen_expression::variable::Variable;
+use zen_types::rccell::RcCell;
 
 use zen_expression::{Isolate, OpcodeCache};
 
-use crate::policy::blocks::{Block, BlockReadPlan, ExecutionError, PropertyRead};
+use crate::policy::blocks::{
+    Block, BlockKind, BlockReadPlan, ExecutionContext, ExecutionError, MatchSelection,
+    PropertyRead, TableSelection,
+};
 use crate::policy::ir::PropertyPath;
 use crate::policy::queries::dependency::{DataModelPaths, EvalGraph, WriteScope};
 use crate::policy::queries::path::PathClassifier;
@@ -17,7 +22,7 @@ use crate::policy::refs::RefPoolIndex;
 use crate::policy::validator::InputSchema;
 use crate::workspace::db::Db;
 use crate::workspace::types::{
-    BlockRef, EvaluateRequest, EvaluationError, EvaluationResult, Trace,
+    BlockExecution, BlockRef, BlockTrace, EvaluateRequest, EvaluationError, EvaluationResult, Trace,
 };
 
 pub(crate) struct EvalArtifact {
@@ -142,32 +147,13 @@ impl EvalArtifact {
         } else {
             req.goals.clone()
         };
-        let isolate = RefCell::new(
-            Isolate::new()
-                .with_cache(Some(self.opcode_cache.clone()))
-                .with_now(now),
-        );
-        let mut driver = Driver {
-            record: Record {
-                artifact: self,
-                store: &store,
-                env: store.depth_clone(1),
-                entry: &req.policy_path,
-                trace: req.trace,
-                extras,
-                version: crate::EngineVersion::V1,
-                isolate: &isolate,
-                executions: Vec::new(),
-            },
-            ran: HashSet::new(),
-            in_progress: HashSet::new(),
-        };
+        let mut driver = Driver::new(self, &store, &req.policy_path, req.trace, extras, now);
         let outcome = roots.iter().try_for_each(|root| driver.demand(root));
 
         let trace = req.trace.then(|| Trace {
             engine_version: Arc::from(crate::ENGINE_VERSION),
             properties: store.snapshot(&order_to_run),
-            executions: driver.record.executions,
+            executions: driver.executions,
         });
 
         if let Err(error) = outcome {
@@ -280,12 +266,195 @@ impl EvalArtifact {
     }
 }
 
-struct Driver<'a> {
-    record: Record<'a>,
+pub(crate) struct Driver<'a> {
+    artifact: &'a EvalArtifact,
+    store: &'a Variable,
+    env: Variable,
+    entry: &'a Arc<str>,
+    trace: bool,
+    extras: bool,
+    isolate: Rc<RefCell<Isolate>>,
     ran: HashSet<BlockRef>,
     in_progress: HashSet<BlockRef>,
+    executions: Vec<BlockExecution>,
 }
+
+pub(crate) enum Pick {
+    Unconditional,
+    Match(MatchSelection),
+    Table(TableSelection),
+}
+
+impl Pick {
+    pub(crate) fn collect_reads(&self, plan: &BlockReadPlan, out: &mut Vec<Arc<str>>) {
+        match self {
+            Pick::Match(selection) => {
+                if let Some(arm_id) = &selection.matched_arm {
+                    if let Some(reads) = plan.match_arm_reads(arm_id) {
+                        out.extend(reads.iter().cloned());
+                    }
+                }
+            }
+            Pick::Table(selection) => {
+                for (row_idx, col_id) in &selection.used_cells {
+                    out.extend(plan.cell_reads(*row_idx, col_id));
+                }
+            }
+            Pick::Unconditional => {}
+        }
+    }
+}
+
+pub(crate) struct PhaseScope {
+    pub(crate) scoped: Variable,
+    pub(crate) entity_key: Rc<str>,
+}
+
+impl PhaseScope {
+    pub(crate) fn new(store: &Variable, entity_key: Rc<str>) -> Self {
+        Self {
+            scoped: store.depth_clone(1),
+            entity_key,
+        }
+    }
+
+    pub(crate) fn bind(
+        &self,
+        instance: &Variable,
+        owner_binding: &Option<(String, Variable)>,
+    ) -> Option<InstanceSlot> {
+        let scoped_fields = self.scoped.as_object()?;
+
+        let needs_owner = match (owner_binding, instance.as_object()) {
+            (Some((name, _)), Some(fields)) => {
+                !fields.borrow().contains_key(&Symbol::from(name.as_str()))
+            }
+            _ => false,
+        };
+
+        let (bound, slot) = if needs_owner {
+            let wrapper = instance.depth_clone(1);
+            let synthetic_owner = match (owner_binding, wrapper.as_object()) {
+                (Some((name, owner_var)), Some(wrapper_fields)) => {
+                    let key = Symbol::from(name.as_str());
+                    let injected = owner_var.shallow_clone();
+                    wrapper_fields
+                        .borrow_mut()
+                        .insert(key.clone(), injected.shallow_clone());
+                    Some((key, injected))
+                }
+                _ => None,
+            };
+            let bound = wrapper.shallow_clone();
+            (
+                bound,
+                InstanceSlot::Wrapped {
+                    wrapper,
+                    synthetic_owner,
+                },
+            )
+        } else {
+            (instance.shallow_clone(), InstanceSlot::Direct)
+        };
+
+        {
+            let mut fields = scoped_fields.borrow_mut();
+            fields.remove(&Variable::dollar_key());
+            fields.insert(Symbol::from(self.entity_key.as_ref()), bound);
+        }
+        Some(slot)
+    }
+}
+
+pub(crate) enum InstanceSlot {
+    Direct,
+    Wrapped {
+        wrapper: Variable,
+        synthetic_owner: Option<(Symbol, Variable)>,
+    },
+}
+
+impl InstanceSlot {
+    pub(crate) fn write_back(&self, instance: &Variable) {
+        let Self::Wrapped {
+            wrapper,
+            synthetic_owner,
+        } = self
+        else {
+            return;
+        };
+        let (Some(written), Some(target)) = (wrapper.as_object(), instance.as_object()) else {
+            return;
+        };
+        let written = written.borrow();
+        let mut target = target.borrow_mut();
+        for (key, value) in written.iter() {
+            if Self::is_injected_owner(synthetic_owner, key.clone(), value) {
+                continue;
+            }
+            target.insert(key.clone(), value.shallow_clone());
+        }
+    }
+
+    fn is_injected_owner(
+        synthetic_owner: &Option<(Symbol, Variable)>,
+        key: Symbol,
+        value: &Variable,
+    ) -> bool {
+        match synthetic_owner {
+            Some((owner_key, injected)) if owner_key.as_str() == key.as_str() => {
+                Self::same_ref(value, injected)
+            }
+            _ => false,
+        }
+    }
+
+    fn same_ref(a: &Variable, b: &Variable) -> bool {
+        match (a, b) {
+            (Variable::Object(x), Variable::Object(y)) => RcCell::ptr_eq(x, y),
+            (Variable::Array(x), Variable::Array(y)) => RcCell::ptr_eq(x, y),
+            (Variable::String(x), Variable::String(y)) => x == y,
+            _ => a == b,
+        }
+    }
+}
+
 impl<'a> Driver<'a> {
+    fn new(
+        artifact: &'a EvalArtifact,
+        store: &'a Variable,
+        entry: &'a Arc<str>,
+        trace: bool,
+        extras: bool,
+        now: Option<zen_expression::context::Instant>,
+    ) -> Self {
+        Self {
+            isolate: Rc::new(RefCell::new(
+                Isolate::new()
+                    .with_cache(Some(artifact.opcode_cache.clone()))
+                    .with_now(now),
+            )),
+            artifact,
+            store,
+            env: store.depth_clone(1),
+            entry,
+            trace,
+            extras,
+            ran: HashSet::new(),
+            in_progress: HashSet::new(),
+            executions: Vec::new(),
+        }
+    }
+
+    fn bind_env(&self, isolate: &RefCell<Isolate>) {
+        if let Some(fields) = self.env.as_object() {
+            fields.borrow_mut().remove(&Variable::dollar_key());
+        }
+        isolate
+            .borrow_mut()
+            .set_environment(self.env.shallow_clone());
+    }
+
     fn demand(&mut self, prop: &str) -> Result<(), EvaluationError> {
         self.writers_of_longest_prefix(prop)
             .iter()
@@ -293,7 +462,7 @@ impl<'a> Driver<'a> {
     }
 
     fn writers_of_longest_prefix(&self, prop: &str) -> &'a [BlockRef] {
-        let graph = &self.record.artifact.eval_graph;
+        let graph = &self.artifact.eval_graph;
         let direct = graph.demand_writers_for(prop);
         if !direct.is_empty() {
             return direct;
@@ -322,7 +491,7 @@ impl<'a> Driver<'a> {
     }
 
     fn run_block_inner(&mut self, owner: &BlockRef) -> Result<(), EvaluationError> {
-        let artifact = self.record.artifact;
+        let artifact = self.artifact;
         let Some(rule) = artifact.rule_by_ref.get(owner) else {
             return Ok(());
         };
@@ -342,11 +511,252 @@ impl<'a> Driver<'a> {
             _ => None,
         };
 
-        let selection = self.record.select(owner, &rule, iterated.as_ref())?;
-        for path in selection.reads(artifact.read_plans.get(owner)) {
-            self.demand(&path)?;
+        match iterated {
+            Some((entity, path, src_owner)) => {
+                self.run_iterated(owner, &rule, entity.as_ref(), &path, src_owner.as_deref())
+            }
+            None => self.run_singleton(owner, &rule),
         }
-        Ok(self.record.commit(owner, &rule, selection)?)
+    }
+
+    pub(crate) fn select_pick(
+        rule: &Block,
+        ctx: &ExecutionContext,
+    ) -> Result<Pick, ExecutionError> {
+        match &rule.kind {
+            BlockKind::Match(m) => m.select(ctx).map(Pick::Match),
+            BlockKind::DecisionTable(d) => d.select(ctx).map(Pick::Table),
+            BlockKind::Expression(_) | BlockKind::Assertion(_) => Ok(Pick::Unconditional),
+        }
+    }
+
+    pub(crate) fn commit_pick(
+        rule: &Block,
+        ctx: &ExecutionContext,
+        pick: &Pick,
+    ) -> Result<BlockTrace, ExecutionError> {
+        match (&rule.kind, pick) {
+            (BlockKind::Match(m), Pick::Match(selection)) => m.commit(ctx, selection),
+            (BlockKind::DecisionTable(d), Pick::Table(selection)) => d.commit(ctx, selection),
+            _ => rule.execute(ctx),
+        }
+    }
+
+    fn run_singleton(&mut self, owner: &BlockRef, rule: &Block) -> Result<(), EvaluationError> {
+        let artifact = self.artifact;
+        let write_log = (self.trace && self.extras).then(|| RefCell::new(Vec::new()));
+        let isolate = Rc::clone(&self.isolate);
+        let env = self.env.shallow_clone();
+        let ctx = ExecutionContext {
+            writes: None,
+            store: self.store,
+            policy_path: &owner.policy_path,
+            block_id: &rule.id,
+            trace: self.trace,
+            extras: self.extras,
+            write_log: write_log.as_ref(),
+            env_mirror: Some(&env),
+            isolate: &isolate,
+        };
+
+        if matches!(rule.kind, BlockKind::Match(_) | BlockKind::DecisionTable(_)) {
+            self.bind_env(&isolate);
+        }
+        let pick = Self::select_pick(rule, &ctx)?;
+        let mut demanded: Vec<Arc<str>> = Vec::new();
+        if let Some(plan) = artifact.read_plans.get(owner) {
+            pick.collect_reads(plan, &mut demanded);
+        }
+        for path in &demanded {
+            self.demand(path)?;
+        }
+        self.bind_env(&isolate);
+        let bt = Self::commit_pick(rule, &ctx, &pick)?;
+
+        if self.trace {
+            let trace_policy_path =
+                (&owner.policy_path != self.entry).then(|| owner.policy_path.clone());
+            let operand_values =
+                Block::operand_values(self.extras, self.reads_for(owner), self.store);
+            self.executions.push(BlockExecution {
+                block_id: rule.id.clone(),
+                policy_path: trace_policy_path,
+                instance_path: None,
+                trace: bt,
+                operand_values,
+                writes: write_log.map(RefCell::into_inner).unwrap_or_default(),
+                reads: self.execution_reads(owner, &pick),
+            });
+        }
+        Ok(())
+    }
+
+    fn run_iterated(
+        &mut self,
+        owner: &BlockRef,
+        rule: &Block,
+        entity: &str,
+        iter_path: &Arc<str>,
+        owner_name: Option<&str>,
+    ) -> Result<(), EvaluationError> {
+        let Some(target) = self.store.dot(iter_path.as_ref()) else {
+            return Ok(());
+        };
+        let single = target.as_object().is_some();
+        let instances: Vec<Variable> = match target.as_array() {
+            Some(arr) => arr.borrow().iter().map(|v| v.shallow_clone()).collect(),
+            None if single => vec![target.shallow_clone()],
+            None => return Ok(()),
+        };
+        let owner_binding = owner_name.and_then(|name| {
+            let owner_path = iter_path.rsplit_once('.').map(|(o, _)| o)?;
+            self.store
+                .dot(owner_path)
+                .map(|var| (name.to_string(), var))
+        });
+        let entity_key: Rc<str> = Rc::from(entity);
+        let artifact = self.artifact;
+
+        let picks: Vec<Pick> =
+            if matches!(rule.kind, BlockKind::Match(_) | BlockKind::DecisionTable(_)) {
+                let phase = PhaseScope::new(self.store, entity_key.clone());
+                let isolate = Rc::clone(&self.isolate);
+                isolate
+                    .borrow_mut()
+                    .set_environment(phase.scoped.shallow_clone());
+                let mut picks = Vec::with_capacity(instances.len());
+                for instance in &instances {
+                    let Some(_slot) = phase.bind(instance, &owner_binding) else {
+                        picks.push(Pick::Unconditional);
+                        continue;
+                    };
+                    let ctx = ExecutionContext {
+                        writes: None,
+                        store: &phase.scoped,
+                        policy_path: &owner.policy_path,
+                        block_id: &rule.id,
+                        trace: self.trace,
+                        extras: self.extras,
+                        write_log: None,
+                        env_mirror: None,
+                        isolate: &isolate,
+                    };
+                    picks.push(Self::select_pick(rule, &ctx)?);
+                }
+                picks
+            } else {
+                instances.iter().map(|_| Pick::Unconditional).collect()
+            };
+
+        let mut demanded: Vec<Arc<str>> = Vec::new();
+        if let Some(plan) = artifact.read_plans.get(owner) {
+            for pick in &picks {
+                pick.collect_reads(plan, &mut demanded);
+            }
+        }
+        demanded.sort();
+        demanded.dedup();
+        for path in &demanded {
+            self.demand(path)?;
+        }
+
+        let trace_policy_path =
+            (&owner.policy_path != self.entry).then(|| owner.policy_path.clone());
+        let phase = PhaseScope::new(self.store, entity_key);
+        let isolate = Rc::clone(&self.isolate);
+        isolate
+            .borrow_mut()
+            .set_environment(phase.scoped.shallow_clone());
+        for (idx, instance) in instances.iter().enumerate() {
+            let Some(slot) = phase.bind(instance, &owner_binding) else {
+                continue;
+            };
+            let write_log = (self.trace && self.extras).then(|| RefCell::new(Vec::new()));
+            let ctx = ExecutionContext {
+                writes: None,
+                store: &phase.scoped,
+                policy_path: &owner.policy_path,
+                block_id: &rule.id,
+                trace: self.trace,
+                extras: self.extras,
+                write_log: write_log.as_ref(),
+                env_mirror: None,
+                isolate: &isolate,
+            };
+            let result = Self::commit_pick(rule, &ctx, &picks[idx]);
+            let operand_values = match (&result, self.trace) {
+                (Ok(_), true) => {
+                    Block::operand_values(self.extras, self.reads_for(owner), &phase.scoped)
+                }
+                _ => HashMap::default(),
+            };
+            slot.write_back(instance);
+            let bt = result?;
+            if self.trace {
+                self.executions.push(BlockExecution {
+                    block_id: rule.id.clone(),
+                    policy_path: trace_policy_path.clone(),
+                    instance_path: Some(match single {
+                        true => iter_path.clone(),
+                        false => format!("{iter_path}.{idx}").into(),
+                    }),
+                    trace: bt,
+                    operand_values,
+                    writes: write_log.map(RefCell::into_inner).unwrap_or_default(),
+                    reads: self.execution_reads(owner, &picks[idx]),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn reads_for(&self, owner: &BlockRef) -> &[PropertyRead] {
+        if self.extras {
+            self.artifact
+                .reads
+                .get(owner)
+                .map(|r| r.as_ref())
+                .unwrap_or(&[])
+        } else {
+            &[]
+        }
+    }
+
+    fn execution_reads(&self, owner: &BlockRef, pick: &Pick) -> Vec<Arc<str>> {
+        if !self.extras {
+            return Vec::new();
+        }
+        let Some(plan) = self.artifact.read_plans.get(owner) else {
+            return Vec::new();
+        };
+        let mut reads: Vec<Arc<str>> = plan.unconditional.to_vec();
+        pick.collect_reads(plan, &mut reads);
+        reads.sort();
+        reads.dedup();
+        reads
+    }
+}
+
+impl Block {
+    pub(crate) fn operand_values(
+        extras: bool,
+        reads: &[PropertyRead],
+        store: &Variable,
+    ) -> HashMap<Arc<str>, Variable> {
+        let mut out: HashMap<Arc<str>, Variable> = HashMap::new();
+        if !extras {
+            return out;
+        }
+        for read in reads {
+            if read.via_alias || read.unresolved {
+                continue;
+            }
+            if let Some(value) = store.dot(&read.path) {
+                out.entry(read.path.clone())
+                    .or_insert_with(|| value.deep_clone());
+            }
+        }
+        out
     }
 }
 

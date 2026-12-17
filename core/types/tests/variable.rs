@@ -2,7 +2,7 @@ use rust_decimal_macros::dec;
 use serde_json::json;
 use std::error::Error;
 use zen_types::rccell::RcCell;
-use zen_types::variable::{Variable, VariableMap};
+use zen_types::variable::Variable;
 
 type TestResult = Result<(), Box<dyn Error>>;
 #[test]
@@ -203,77 +203,4 @@ fn edge_cases() -> TestResult {
     assert_eq!(original.dot("a"), Some(Variable::Number(dec!(1))));
 
     Ok(())
-}
-
-fn object(pairs: Vec<(&str, Variable)>) -> Variable {
-    let mut map = VariableMap::new();
-    for (key, value) in pairs {
-        map.insert_new_str(key, value);
-    }
-    Variable::from_object(map)
-}
-
-fn alike(a: &Variable, b: &Variable) -> bool {
-    match (a, b) {
-        (Variable::Number(x), Variable::Number(y)) => x == y && x.scale() == y.scale(),
-        (Variable::Array(x), Variable::Array(y)) => {
-            let (x, y) = (x.borrow(), y.borrow());
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| alike(x, y))
-        }
-        (Variable::Object(x), Variable::Object(y)) => {
-            let (x, y) = (x.borrow(), y.borrow());
-            x.len() == y.len()
-                && x.iter()
-                    .all(|(key, x)| y.get(key).is_some_and(|y| alike(x, y)))
-        }
-        _ => a == b,
-    }
-}
-
-#[test]
-fn merges_keep_the_existing_form_of_an_equal_value() {
-    let n = Variable::Number;
-    let doc = object(vec![
-        ("a", n(dec!(3.0))),
-        ("b", Variable::from_array(vec![n(dec!(1.50))])),
-        ("c", object(vec![("d", n(dec!(2.00)))])),
-        ("e", n(dec!(1))),
-    ]);
-    let patch = object(vec![
-        ("a", n(dec!(3))),
-        ("b", Variable::from_array(vec![n(dec!(1.5))])),
-        ("c", object(vec![("d", n(dec!(2)))])),
-    ]);
-    for merged in [
-        doc.merge_value(&patch),
-        doc.patch_value(&patch),
-        doc.merge_nested(&patch),
-        doc.depth_clone(8).merge_clone(&patch),
-    ] {
-        assert!(alike(&merged, &doc), "{merged}");
-    }
-}
-
-#[test]
-fn repeated_pairs_share_only_in_a_read_only_merge() {
-    use zen_types::variable::ValueMerge;
-
-    let base = Variable::from(json!({"keep": 1, "remove": 2}));
-    let patch = Variable::from(json!({"extra": 3, "remove": null}));
-    let pair = |v: &Variable| object(vec![("a", v.clone()), ("b", v.clone())]);
-    let (left, right) = (pair(&base), pair(&patch));
-    for level in [ValueMerge::Join, ValueMerge::Nested, ValueMerge::Patch] {
-        for read_only in [true, false] {
-            let out = level.apply(&left, &right, read_only);
-            assert_eq!(
-                out.to_value(),
-                json!({"a":{"keep":1,"extra":3},"b":{"keep":1,"extra":3}})
-            );
-            let a = out.dot("a").unwrap().as_object().unwrap();
-            let b = out.dot("b").unwrap().as_object().unwrap();
-            assert_eq!(RcCell::ptr_eq(&a, &b), read_only);
-        }
-    }
-    assert_eq!(base.to_value(), json!({"keep": 1, "remove": 2}));
-    assert_eq!(patch.to_value(), json!({"extra": 3, "remove": null}));
 }

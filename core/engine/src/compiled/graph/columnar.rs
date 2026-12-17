@@ -11,7 +11,7 @@ use crate::compiled::leaf::Leaf;
 use crate::compiled::leaf::Mask;
 use crate::compiled::output::OutputColumn;
 use crate::compiled::shred::{Normalizer, Shredder};
-use crate::decision_graph::cleaner::{VariableCleaner, ZEN_RESERVED_PROPERTIES};
+use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -319,7 +319,7 @@ impl CompiledGraph {
             return leaf.clone();
         }
         let values: Vec<Variable> = (0..leaf.len())
-            .map(|row| VariableCleaner::snapshot(&leaf.get(row)))
+            .map(|row| crate::compiled::graph::snapshot::snapshot(&leaf.get(row)))
             .collect();
         match leaf.presence(leaf.len()) {
             Some(present) => Leaf::masked(Leaf::Any(values.into()), &present.into()),

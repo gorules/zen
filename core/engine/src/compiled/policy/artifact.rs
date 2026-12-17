@@ -58,7 +58,7 @@ impl Artifact {
     }
 }
 
-pub(crate) use crate::policy::record::Iteration;
+pub(crate) use super::record::Iteration;
 
 type Evaluated = Result<EvaluationResult, EvaluationError>;
 

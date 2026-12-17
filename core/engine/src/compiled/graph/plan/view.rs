@@ -52,7 +52,7 @@ impl Shape {
     }
 }
 
-pub(crate) use zen_types::variable::ValueMerge as Level;
+pub(crate) use crate::compiled::merge::ValueMerge as Level;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Ref {

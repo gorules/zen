@@ -1,6 +1,7 @@
 mod batched;
 pub(crate) mod call;
 mod plan;
+mod snapshot;
 mod state;
 mod step;
 pub use columnar::ColumnarOutput;

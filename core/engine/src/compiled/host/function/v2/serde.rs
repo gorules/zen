@@ -2,9 +2,11 @@ use crate::compiled::host::function::v2::error::ResultExt;
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use rquickjs::{Ctx, Exception, FromJs, IntoJs, Type, Value as QValue};
 
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde_json::json;
 use zen_expression::variable::{Variable, VariableMap};
+use zen_types::rccell::RcCell;
 
 #[derive(Debug)]
 pub(crate) struct JsValue(pub(crate) Variable);
@@ -127,8 +129,7 @@ impl JsValue {
 
 impl<'js> IntoJs<'js> for JsValue {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<QValue<'js>> {
-        let converter = JsConverter::new(ctx);
-        converter.convert(&self.0)
+        JsInput::default().convert(ctx, &self.0)
     }
 }
 
@@ -186,7 +187,47 @@ impl JsValueWithNodes {
 
 // Convert a single row with one identity map. Aliases stay observable
 // inside the handler and no JavaScript objects survive into another row.
-use crate::nodes::function::v2::serde::JsConverter;
+#[derive(Default)]
+struct JsInput<'js> {
+    objects: nohash_hasher::IntMap<usize, QValue<'js>>,
+}
+
+impl<'js> JsInput<'js> {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn convert(&mut self, ctx: &Ctx<'js>, value: &Variable) -> rquickjs::Result<QValue<'js>> {
+        let key = match value {
+            Variable::Null => return Ok(QValue::new_null(ctx.clone())),
+            Variable::Bool(b) => return b.into_js(ctx),
+            Variable::Number(n) => return n.to_f64().into_js(ctx),
+            Variable::String(s) => return s.into_js(ctx),
+            Variable::Dynamic(d) => return d.to_string().into_js(ctx),
+            Variable::Array(items) => RcCell::as_ptr(items).cast::<()>() as usize,
+            Variable::Object(fields) => RcCell::as_ptr(fields).cast::<()>() as usize,
+        };
+        if let Some(cached) = self.objects.get(&key) {
+            return Ok(cached.clone());
+        }
+        let converted = match value {
+            Variable::Array(items) => {
+                let array = rquickjs::Array::new(ctx.clone())?;
+                for (at, item) in items.borrow().iter().enumerate() {
+                    array.set(at, self.convert(ctx, item)?)?;
+                }
+                array.into_value()
+            }
+            Variable::Object(fields) => {
+                let object = rquickjs::Object::new(ctx.clone())?;
+                for (name, item) in fields.borrow().iter() {
+                    object.set(name.as_str(), self.convert(ctx, item)?)?;
+                }
+                object.into_value()
+            }
+            _ => unreachable!(),
+        };
+        self.objects.insert(key, converted.clone());
+        Ok(converted)
+    }
+}
 
 pub(crate) mod rquickjs_conv {
     use crate::compiled::host::function::v2::error::ResultExt;

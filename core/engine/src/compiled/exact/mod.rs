@@ -1,3 +1,4 @@
+use crate::compiled::merge::Merge;
 use zen_expression::Variable;
 
 /// Search a read-only value once per shared container. Decision inputs can

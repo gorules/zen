@@ -2,6 +2,7 @@
 //! already held elsewhere in the result is observable at both paths.
 //! Keep the input, sibling rows and recorded node values immutable.
 use crate::compiled::host::graph::walker::GraphWalker;
+use crate::compiled::merge::Merge;
 use std::rc::Rc;
 use zen_expression::Variable;
 
@@ -14,7 +15,7 @@ pub(super) fn merge(parts: &[Variable]) -> Variable {
     let mut current = Variable::empty_object();
     let mut changes = Changes::default();
     for part in parts {
-        let next = current.merge_value(part);
+        let next = current.join_value(part);
         changed_children(&current, &next, &mut changes);
         current = if changes.is_empty() {
             next

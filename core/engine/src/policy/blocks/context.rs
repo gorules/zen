@@ -13,7 +13,6 @@ use crate::analysis::table::{HitMode, VerifyInput, VerifyOutput, VerifyTable};
 use crate::policy::ir::PropertyPath;
 use crate::policy::queries::dependency::{DataModelPaths, PathPrefix};
 use crate::policy::queries::scope::VariableTypeScope;
-use crate::policy::record::MemberWrites;
 use crate::workspace::db::AnalysisPass;
 use crate::workspace::types::{
     CursorTarget, Diagnostic, DiagnosticArgs, DiagnosticCode, DiagnosticLocation, ExpressionKind,
@@ -517,8 +516,7 @@ pub struct AnalysisSummary {
 }
 
 pub struct ExecutionContext<'a> {
-    pub version: crate::EngineVersion,
-    pub member: Option<MemberWrites<'a>>,
+    pub(crate) writes: Option<&'a dyn super::BlockWrites>,
     pub store: &'a Variable,
     pub policy_path: &'a Arc<str>,
     pub block_id: &'a Arc<str>,
@@ -546,32 +544,12 @@ impl ExecutionContext<'_> {
                 value: value.deep_clone(),
             });
         }
-        let value = self.prepare_write(path, value);
+        let value = match self.writes {
+            Some(writes) => writes.prepare(self.store, path, value),
+            None => value,
+        };
         self.store.dot_insert(path, value);
         self.mirror_top_level(path);
-    }
-
-    fn prepare_write(&self, path: &str, value: Variable) -> Variable {
-        if self.version == crate::EngineVersion::V1
-            || !matches!(value, Variable::Object(_) | Variable::Array(_))
-        {
-            return value;
-        }
-        // Retain aliases unless inserting the value would reach the receiver
-        // through the visible scope or through the member behind its wrapper.
-        let member = self
-            .member
-            .as_ref()
-            .and_then(|m| zen_types::path::DotPath::tail(path, m.name).map(|field| (m, field)));
-        if !self.store.dot_insert_cycles(path, &value)
-            && !member.is_some_and(|(m, _)| m.reached_by(&value))
-        {
-            return value;
-        }
-        if let Some((member, field)) = member {
-            member.defer_field(field);
-        }
-        value.deep_clone()
     }
 
     fn mirror_top_level(&self, path: &str) {

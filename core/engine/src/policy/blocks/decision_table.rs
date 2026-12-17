@@ -804,9 +804,6 @@ impl DecisionTableIr {
         let mut input_bits: Option<Vec<u8>> = cx
             .extras
             .then(|| vec![0u8; self.rules.len() * bytes_per_row]);
-        // Enhanced diagnostics report individual cell outcomes, including
-        // pre-selection errors in rows the ordinary index could skip.
-        // Ordinary tracing does not request these bits and keeps the index.
         let candidates = match input_bits {
             None => self.candidate_rows(&mut isolate, &mut col_refs, cx)?,
             Some(_) => None,
@@ -934,11 +931,11 @@ impl DecisionTableIr {
                 scalar_written.insert(col.field.clone());
             }
         }
-        // Commit collected fields once in declaration order. Hash map
-        // iteration would randomly reorder writes in otherwise equal traces.
-        for col in &self.outputs {
-            if let Some(values) = collected.remove(&col.field) {
-                cx.write(&col.field, Variable::from_array(values));
+        if let Some(writes) = cx.writes {
+            writes.collected(cx, self, collected);
+        } else {
+            for (field, values) in collected {
+                cx.write(&field, Variable::from_array(values));
             }
         }
 

@@ -8,6 +8,7 @@ use crate::compiled::graph::plan::SegPlan;
 use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Bits, ColumnBuilder, Field, Items, Leaf, Records};
+use crate::compiled::merge::Merge;
 use crate::compiled::shred::Shred;
 use std::rc::Rc;
 use std::sync::Arc;

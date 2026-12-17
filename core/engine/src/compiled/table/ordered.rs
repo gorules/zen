@@ -3,12 +3,77 @@
 //! successful field lookup is cached. A later rule can retry after a miss.
 use super::{Bound, Table, TableIr, TableOut};
 use crate::nodes::decision_table::{index::TableIndex, DecisionTableNodeHandler};
+use ahash::HashMap;
+use fixedbitset::FixedBitSet;
 use smallvec::SmallVec;
+use std::sync::Arc;
 use zen_expression::{lane::SourceInfo, Isolate, Variable};
 use zen_types::decision::{DecisionTableContent, DecisionTableHitPolicy};
 pub(super) struct Ordered {
     content: DecisionTableContent,
     index: Option<TableIndex>,
+}
+
+impl Ordered {
+    fn candidates(&self, isolate: &mut Isolate) -> Option<FixedBitSet> {
+        let index = self.index.as_ref()?;
+        let mut rows: Option<FixedBitSet> = None;
+        // Visit every indexed field in input order, even if no rows remain.
+        // The last reference is observable by subsequent cells through $.
+        for (column, input) in index.columns.iter().zip(self.content.inputs.iter()) {
+            let (Some(column), Some(field)) =
+                (column, input.field.as_deref().filter(|f| !f.is_empty()))
+            else {
+                continue;
+            };
+            isolate.set_reference(field).ok()?;
+            let value = isolate.get_reference(field)?;
+            if matches!(value, Variable::Dynamic(_)) {
+                return None;
+            }
+            let mut matches = column.fallback.clone();
+            if let Some(hit) = column.rows_for(&value) {
+                matches.union_with(hit);
+            }
+            match &mut rows {
+                None => rows = Some(matches),
+                Some(rows) => rows.intersect_with(&matches),
+            }
+        }
+        rows
+    }
+
+    fn outputs(
+        &self,
+        rule: &HashMap<Arc<str>, Arc<str>>,
+        isolate: &mut Isolate,
+        include_scalars: bool,
+        split: bool,
+    ) -> Option<(Option<Variable>, Vec<(usize, Variable)>)> {
+        let scalars = include_scalars.then(Variable::empty_object);
+        let mut collects = Vec::new();
+        for (column_idx, output) in self.content.outputs.iter().enumerate() {
+            let (path, collect) = output.write_path();
+            let collect = split && collect;
+            if path.is_empty() || (!collect && !include_scalars) {
+                continue;
+            }
+            let Some(rule_value) = rule.get(&output.id) else {
+                continue;
+            };
+            if rule_value.is_empty() {
+                continue;
+            }
+
+            let value = isolate.run_standard(rule_value).ok()?.deep_clone();
+            if collect {
+                collects.push((column_idx, value));
+            } else if let Some(scalars) = &scalars {
+                scalars.dot_insert(path, value);
+            }
+        }
+        Some((scalars, collects))
+    }
 }
 
 impl Table {
@@ -113,9 +178,7 @@ impl Table {
                     Vec::new()
                 };
                 let mut outputs = Vec::new();
-                let candidates = ordered.index.as_ref().and_then(|ix| {
-                    DecisionTableNodeHandler::candidate_rows(ix, &table.inputs, &mut isolate)
-                });
+                let candidates = ordered.candidates(&mut isolate);
                 let indexer = candidates.as_ref().and(ordered.index.as_ref());
                 for (index, rule) in table.rules.iter().enumerate() {
                     if candidates.as_ref().is_some_and(|c| !c.contains(index)) {
@@ -127,13 +190,9 @@ impl Table {
                     }) {
                         continue;
                     }
-                    let Some((scalar, items)) = DecisionTableNodeHandler::read_outputs(
-                        table,
-                        rule,
-                        &mut isolate,
-                        fields.is_none(),
-                        split,
-                    ) else {
+                    let Some((scalar, items)) =
+                        ordered.outputs(rule, &mut isolate, fields.is_none(), split)
+                    else {
                         continue;
                     };
                     if let Some(hits) = hits.as_mut() {

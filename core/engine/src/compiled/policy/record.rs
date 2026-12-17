@@ -1,13 +1,12 @@
 //! A block operating on an object store. Selection retains its original
 //! receivers while the scheduler evaluates any conditional dependencies.
-use super::blocks::{
-    Block, BlockKind, BlockReadPlan, ExecutionContext, ExecutionError, MatchSelection,
-    PropertyRead, TableSelection,
+use crate::policy::blocks::{
+    Block, BlockKind, BlockReadPlan, BlockWrites, DecisionTableIr, ExecutionContext,
+    ExecutionError, PropertyRead,
 };
-use super::evaluator::EvalArtifact;
-use crate::workspace::types::{BlockExecution, BlockRef, BlockTrace};
-use crate::EngineVersion;
-use ahash::{HashMap, HashMapExt};
+use crate::policy::evaluator::{Driver, EvalArtifact, InstanceSlot, PhaseScope, Pick};
+use crate::workspace::types::{BlockExecution, BlockRef};
+use ahash::HashMap;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use zen_expression::{Isolate, Variable};
 use zen_types::{rccell::RcCell, symbol::Symbol, variable::VariableMap};
@@ -20,7 +19,6 @@ pub(crate) struct Record<'a> {
     pub entry: &'a Arc<str>,
     pub trace: bool,
     pub extras: bool,
-    pub version: EngineVersion,
     pub isolate: &'a RefCell<Isolate>,
     pub executions: Vec<BlockExecution>,
 }
@@ -57,142 +55,42 @@ impl Selection {
         demanded
     }
 }
-pub(crate) enum Pick {
-    Unconditional,
-    Match(MatchSelection),
-    Table(TableSelection),
-}
 
-impl Pick {
-    fn collect_reads(&self, plan: &BlockReadPlan, out: &mut Vec<Arc<str>>) {
-        match self {
-            Pick::Match(selection) => {
-                if let Some(arm_id) = &selection.matched_arm {
-                    if let Some(reads) = plan.match_arm_reads(arm_id) {
-                        out.extend(reads.iter().cloned());
-                    }
-                }
-            }
-            Pick::Table(selection) => {
-                for (row_idx, col_id) in &selection.used_cells {
-                    out.extend(plan.cell_reads(*row_idx, col_id));
-                }
-            }
-            Pick::Unconditional => {}
+struct Writes<'a>(Option<MemberWrites<'a>>);
+
+impl BlockWrites for Writes<'_> {
+    fn prepare(&self, store: &Variable, path: &str, value: Variable) -> Variable {
+        if !matches!(value, Variable::Object(_) | Variable::Array(_)) {
+            return value;
         }
-    }
-}
-
-struct PhaseScope {
-    scoped: Variable,
-    entity_key: Rc<str>,
-}
-
-impl PhaseScope {
-    fn new(store: &Variable, entity_key: Rc<str>) -> Self {
-        Self {
-            scoped: store.depth_clone(1),
-            entity_key,
-        }
-    }
-
-    fn bind(
-        &self,
-        instance: &Variable,
-        owner_binding: &Option<(String, Variable)>,
-    ) -> Option<InstanceSlot> {
-        let scoped_fields = self.scoped.as_object()?;
-
-        let needs_owner = match (owner_binding, instance.as_object()) {
-            (Some((name, _)), Some(fields)) => {
-                !fields.borrow().contains_key(&Symbol::from(name.as_str()))
-            }
-            _ => false,
-        };
-
-        let (bound, slot) = if needs_owner {
-            let wrapper = instance.depth_clone(1);
-            let synthetic_owner = match (owner_binding, wrapper.as_object()) {
-                (Some((name, owner_var)), Some(wrapper_fields)) => {
-                    let key = Symbol::from(name.as_str());
-                    let injected = owner_var.shallow_clone();
-                    wrapper_fields
-                        .borrow_mut()
-                        .insert(key.clone(), injected.shallow_clone());
-                    Some((key, injected))
-                }
-                _ => None,
-            };
-            let bound = wrapper.shallow_clone();
-            (
-                bound,
-                InstanceSlot::Wrapped {
-                    wrapper,
-                    synthetic_owner,
-                },
-            )
-        } else {
-            (instance.shallow_clone(), InstanceSlot::Direct)
-        };
-
+        // Retain aliases unless inserting the value would reach the receiver
+        // through the visible scope or through the member behind its wrapper.
+        let member = self
+            .0
+            .as_ref()
+            .and_then(|m| zen_types::path::DotPath::tail(path, m.name).map(|field| (m, field)));
+        if !store.dot_insert_cycles(path, &value)
+            && !member.is_some_and(|(m, _)| m.reached_by(&value))
         {
-            let mut fields = scoped_fields.borrow_mut();
-            fields.remove(&Variable::dollar_key());
-            fields.insert(Symbol::from(self.entity_key.as_ref()), bound);
+            return value;
         }
-        Some(slot)
+        if let Some((member, field)) = member {
+            member.defer_field(field);
+        }
+        value.deep_clone()
     }
-}
 
-enum InstanceSlot {
-    Direct,
-    Wrapped {
-        wrapper: Variable,
-        synthetic_owner: Option<(Symbol, Variable)>,
-    },
-}
-
-impl InstanceSlot {
-    fn write_back(&self, instance: &Variable) {
-        let Self::Wrapped {
-            wrapper,
-            synthetic_owner,
-        } = self
-        else {
-            return;
-        };
-        let (Some(written), Some(target)) = (wrapper.as_object(), instance.as_object()) else {
-            return;
-        };
-        let written = written.borrow();
-        let mut target = target.borrow_mut();
-        for (key, value) in written.iter() {
-            if Self::is_injected_owner(synthetic_owner, key.clone(), value) {
-                continue;
+    fn collected(
+        &self,
+        ctx: &ExecutionContext,
+        table: &DecisionTableIr,
+        mut fields: HashMap<Arc<str>, Vec<Variable>>,
+    ) {
+        // Apply each collection once in declaration order, including in traces.
+        for col in &table.outputs {
+            if let Some(values) = fields.remove(&col.field) {
+                ctx.write(&col.field, Variable::from_array(values));
             }
-            target.insert(key.clone(), value.shallow_clone());
-        }
-    }
-
-    fn is_injected_owner(
-        synthetic_owner: &Option<(Symbol, Variable)>,
-        key: Symbol,
-        value: &Variable,
-    ) -> bool {
-        match synthetic_owner {
-            Some((owner_key, injected)) if owner_key.as_str() == key.as_str() => {
-                Self::same_ref(value, injected)
-            }
-            _ => false,
-        }
-    }
-
-    fn same_ref(a: &Variable, b: &Variable) -> bool {
-        match (a, b) {
-            (Variable::Object(x), Variable::Object(y)) => RcCell::ptr_eq(x, y),
-            (Variable::Array(x), Variable::Array(y)) => RcCell::ptr_eq(x, y),
-            (Variable::String(x), Variable::String(y)) => x == y,
-            _ => a == b,
         }
     }
 }
@@ -200,8 +98,8 @@ impl InstanceSlot {
 /// A snapshot must be visible to later table cells in this member, but not
 /// included in the next member's copy of its owner. Save only fields whose
 /// writes would otherwise close a cycle. Ordinary writes stay live.
-pub(crate) struct MemberWrites<'a> {
-    pub(crate) name: &'a str,
+struct MemberWrites<'a> {
+    name: &'a str,
     wrapped: bool,
     target: &'a Variable,
     saved: RefCell<Vec<SavedField>>,
@@ -225,12 +123,12 @@ impl SavedField {
 
 impl MemberWrites<'_> {
     // A synthetic owner refers to the actual instance behind its scope wrapper.
-    pub(crate) fn reached_by(&self, value: &Variable) -> bool {
+    fn reached_by(&self, value: &Variable) -> bool {
         self.wrapped
             && matches!(self.target, Variable::Object(o) if value.reaches_any(&[Rc::as_ptr(o).cast()]))
     }
 
-    pub(crate) fn defer_field(&self, path: &str) {
+    fn defer_field(&self, path: &str) {
         let mut parent = self.target.shallow_clone();
         let mut fields = path.split('.').peekable();
         while let Some(field) = fields.next() {
@@ -272,26 +170,6 @@ impl Record<'_> {
             .set_environment(self.env.shallow_clone());
     }
 
-    fn select_pick(&self, rule: &Block, ctx: &ExecutionContext) -> Result<Pick, ExecutionError> {
-        match &rule.kind {
-            BlockKind::Match(m) => m.select(ctx).map(Pick::Match),
-            BlockKind::DecisionTable(d) => d.select(ctx).map(Pick::Table),
-            BlockKind::Expression(_) | BlockKind::Assertion(_) => Ok(Pick::Unconditional),
-        }
-    }
-
-    fn commit_pick(
-        rule: &Block,
-        ctx: &ExecutionContext,
-        pick: &Pick,
-    ) -> Result<BlockTrace, ExecutionError> {
-        match (&rule.kind, pick) {
-            (BlockKind::Match(m), Pick::Match(selection)) => m.commit(ctx, selection),
-            (BlockKind::DecisionTable(d), Pick::Table(selection)) => d.commit(ctx, selection),
-            _ => rule.execute(ctx),
-        }
-    }
-
     pub(crate) fn select(
         &self,
         owner: &BlockRef,
@@ -309,13 +187,12 @@ impl Record<'_> {
                 block_id: &rule.id,
                 trace: self.trace,
                 extras: self.extras,
-                version: self.version,
-                member: None,
+                writes: None,
                 write_log: None,
                 env_mirror: Some(&self.env),
                 isolate: self.isolate,
             };
-            return self.select_pick(rule, &ctx).map(Selection::One);
+            return Driver::select_pick(rule, &ctx).map(Selection::One);
         };
         let Some(target) = self.store.dot(iter_path.as_ref()) else {
             return Ok(Selection::Empty);
@@ -353,13 +230,12 @@ impl Record<'_> {
                         block_id: &rule.id,
                         trace: self.trace,
                         extras: self.extras,
-                        version: self.version,
-                        member: None,
+                        writes: None,
                         write_log: None,
                         env_mirror: None,
                         isolate,
                     };
-                    picks.push(self.select_pick(rule, &ctx)?);
+                    picks.push(Driver::select_pick(rule, &ctx)?);
                 }
                 picks
             } else {
@@ -384,8 +260,7 @@ impl Record<'_> {
         let (iter_path, entity_key, single, instances, owner_binding, picks) = match selection {
             Selection::Empty => return Ok(()),
             Selection::One(pick) => {
-                let write_log = (self.trace && (self.extras || self.version == EngineVersion::V2))
-                    .then(|| RefCell::new(Vec::new()));
+                let write_log = self.trace.then(|| RefCell::new(Vec::new()));
                 let isolate = self.isolate;
                 let env = self.env.shallow_clone();
                 let ctx = ExecutionContext {
@@ -394,15 +269,14 @@ impl Record<'_> {
                     block_id: &rule.id,
                     trace: self.trace,
                     extras: self.extras,
-                    version: self.version,
-                    member: None,
+                    writes: Some(&Writes(None)),
                     write_log: write_log.as_ref(),
                     env_mirror: Some(&env),
                     isolate,
                 };
 
                 self.bind_env(isolate);
-                let bt = Self::commit_pick(rule, &ctx, &pick)?;
+                let bt = Driver::commit_pick(rule, &ctx, &pick)?;
 
                 if self.trace {
                     let trace_policy_path =
@@ -443,26 +317,25 @@ impl Record<'_> {
             let Some(slot) = phase.bind(instance, &owner_binding) else {
                 continue;
             };
-            let write_log = (self.trace && (self.extras || self.version == EngineVersion::V2))
-                .then(|| RefCell::new(Vec::new()));
+            let write_log = self.trace.then(|| RefCell::new(Vec::new()));
+            let writes = Writes(Some(MemberWrites {
+                name: &phase.entity_key,
+                wrapped: matches!(slot, InstanceSlot::Wrapped { .. }),
+                target: instance,
+                saved: RefCell::default(),
+            }));
             let ctx = ExecutionContext {
                 store: &phase.scoped,
                 policy_path: &owner.policy_path,
                 block_id: &rule.id,
                 trace: self.trace,
                 extras: self.extras,
-                version: self.version,
-                member: (self.version == EngineVersion::V2).then(|| MemberWrites {
-                    name: &phase.entity_key,
-                    wrapped: matches!(slot, InstanceSlot::Wrapped { .. }),
-                    target: instance,
-                    saved: RefCell::default(),
-                }),
+                writes: Some(&writes),
                 write_log: write_log.as_ref(),
                 env_mirror: None,
                 isolate,
             };
-            let result = Self::commit_pick(rule, &ctx, &picks[idx]);
+            let result = Driver::commit_pick(rule, &ctx, &picks[idx]);
             let operand_values = match (&result, self.trace) {
                 (Ok(_), true) => {
                     Block::operand_values(self.extras, self.reads_for(owner), &phase.scoped)
@@ -470,7 +343,7 @@ impl Record<'_> {
                 _ => HashMap::default(),
             };
             slot.write_back(instance);
-            if let Some(member) = ctx.member {
+            if let Some(member) = writes.0 {
                 member.stage(&mut pending);
             }
             let bt = result?;
@@ -519,28 +392,5 @@ impl Record<'_> {
         reads.sort();
         reads.dedup();
         reads
-    }
-}
-
-impl Block {
-    fn operand_values(
-        extras: bool,
-        reads: &[PropertyRead],
-        store: &Variable,
-    ) -> HashMap<Arc<str>, Variable> {
-        let mut out: HashMap<Arc<str>, Variable> = HashMap::new();
-        if !extras {
-            return out;
-        }
-        for read in reads {
-            if read.via_alias || read.unresolved {
-                continue;
-            }
-            if let Some(value) = store.dot(&read.path) {
-                out.entry(read.path.clone())
-                    .or_insert_with(|| value.deep_clone());
-            }
-        }
-        out
     }
 }

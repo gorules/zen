@@ -2,6 +2,7 @@ use super::collect::{Fact, Level, Record, Slot, Template};
 use super::rows::RowWriter;
 use crate::compiled::graph::data::{Data, Keys, Layer};
 use crate::compiled::host::graph::walker::GraphWalker;
+use crate::compiled::merge::Merge;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -1672,7 +1673,7 @@ impl<'a> Traces<'a> {
                 Variable::Object(_) | Variable::Array(_) => {}
                 _ => return None,
             }
-            merged = merged.merge_value(&value);
+            merged = merged.join_value(&value);
         }
         Some(merged)
     }

@@ -178,7 +178,7 @@ impl DecisionTableNodeHandler {
         ctx.extensions.dt_indexes.as_ref()?.get(&ctx.id)
     }
 
-    pub(crate) fn candidate_rows(
+    fn candidate_rows(
         index: &TableIndex,
         inputs: &[DecisionTableInputField],
         isolate: &mut Isolate,
@@ -330,21 +330,10 @@ impl DecisionTableNodeHandler {
         isolate: &mut Isolate,
         include_scalars: bool,
     ) -> Option<(Option<Variable>, Vec<(usize, Variable)>)> {
-        Self::read_outputs(&ctx.node, rule, isolate, include_scalars, true)
-    }
-
-    pub(crate) fn read_outputs(
-        table: &DecisionTableContent,
-        rule: &HashMap<Arc<str>, Arc<str>>,
-        isolate: &mut Isolate,
-        include_scalars: bool,
-        split: bool,
-    ) -> Option<(Option<Variable>, Vec<(usize, Variable)>)> {
         let scalars = include_scalars.then(Variable::empty_object);
         let mut collects = Vec::new();
-        for (column_idx, output) in table.outputs.iter().enumerate() {
+        for (column_idx, output) in ctx.node.outputs.iter().enumerate() {
             let (path, collect) = output.write_path();
-            let collect = split && collect;
             if path.is_empty() || (!collect && !include_scalars) {
                 continue;
             }
@@ -421,9 +410,23 @@ impl DecisionTableNodeHandler {
             return None;
         }
 
-        let (Some(outputs), _) = Self::read_outputs(&ctx.node, rule, isolate, true, false)? else {
-            return None;
-        };
+        let outputs = Variable::empty_object();
+        for output in ctx.node.outputs.iter() {
+            let (path, _) = output.write_path();
+            if path.is_empty() {
+                continue;
+            }
+            let Some(rule_value) = rule.get(&output.id) else {
+                continue;
+            };
+            if rule_value.is_empty() {
+                continue;
+            }
+
+            let res = isolate.run_standard(rule_value).ok()?;
+            outputs.dot_insert(path, res.deep_clone());
+        }
+
         if !ctx.config.trace {
             return Some(RowResult::Output(outputs));
         }

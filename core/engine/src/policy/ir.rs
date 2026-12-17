@@ -41,13 +41,6 @@ pub struct ParsedPolicy {
 }
 
 impl Policy {
-    pub(crate) fn import_paths(doc: &PolicyDocument) -> impl Iterator<Item = Arc<str>> + '_ {
-        doc.imports
-            .iter()
-            .map(|p| p.trimmed())
-            .filter(|p| !p.is_empty())
-    }
-
     pub fn parse(path: &Arc<str>, doc: &PolicyDocument) -> ParsedPolicy {
         let mut diagnostics = Vec::new();
         let mut rules = Vec::new();
@@ -88,7 +81,12 @@ impl Policy {
             }
         }
 
-        let imports = Self::import_paths(doc).collect();
+        let imports: Vec<Arc<str>> = doc
+            .imports
+            .iter()
+            .map(|p| p.trimmed())
+            .filter(|p| !p.is_empty())
+            .collect();
 
         ParsedPolicy {
             policy: Arc::new(Policy {

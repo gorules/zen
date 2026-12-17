@@ -6,12 +6,12 @@ use super::{End, Event, PolicyPlan, Sheet};
 use crate::compiled::diagnostics::Paths;
 use crate::compiled::input::Input;
 use crate::compiled::policy::artifact::Artifact;
+use crate::compiled::policy::record::{Record, Selection};
 use crate::compiled::shred::Shredder;
 use crate::compiled::trace::{
     Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument, Tracing, Write,
 };
 use crate::compiled::ColumnarOutput;
-use crate::policy::record::{Record, Selection};
 use crate::workspace::types::{BlockExecution, BlockTrace, EvaluateRequest, EvaluationError};
 use std::{cell::RefCell, sync::Arc};
 use zen_expression::{Isolate, Variable};
@@ -334,7 +334,6 @@ impl PolicyPlan {
                         entry,
                         trace: trace.is_some(),
                         extras: trace.is_some_and(|t| t.extras),
-                        version: crate::EngineVersion::V2,
                         isolate: &isolate,
                         executions: Vec::new(),
                     };

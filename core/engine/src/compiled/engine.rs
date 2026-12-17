@@ -326,7 +326,13 @@ impl Caches {
                 }
             };
 
-            for import_path in crate::policy::ir::Policy::import_paths(&doc) {
+            use crate::policy::ArcStrTrim;
+            for import_path in doc
+                .imports
+                .iter()
+                .map(ArcStrTrim::trimmed)
+                .filter(|p| !p.is_empty())
+            {
                 if !enqueued.insert(import_path.clone()) {
                     continue;
                 }

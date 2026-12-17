@@ -162,7 +162,6 @@ impl<'r, 'js> JsConverter<'r, 'js> {
         self.convert_with_cache(var)
     }
 
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn convert_with_cache(&mut self, var: &Variable) -> rquickjs::Result<QValue<'js>> {
         match var {
             Variable::Null => Ok(QValue::new_null(self.ctx.clone())),

@@ -728,7 +728,11 @@ impl Walk {
     }
 
     fn declarable(&self, name: &str) -> bool {
-        self.dialect == Dialect::Module || name == "handler" || !Purity::RESERVED.contains(&name)
+        // The legacy row reset reads these globals after the script ran.
+        // A top-level lexical binding would shadow them on the next row.
+        self.dialect == Dialect::Module
+            || name == "handler"
+            || (!matches!(name, "Date" | "globalThis") && !Purity::RESERVED.contains(&name))
     }
 
     fn inert(expr: &Expr) -> bool {
@@ -1659,6 +1663,10 @@ mod tests {
 
     #[test]
     fn shared_state_keeps_a_fresh_context() {
+        for name in ["Date", "globalThis"] {
+            let script = format!("const {name} = 1; const handler = row => row;");
+            assert!(Purity::layout(&script).is_none());
+        }
         let sources = [
             "let count = 0;\nconst handler = () => ({ n: ++count });",
             "const cache = {};\nconst handler = (input) => { cache.x = 1; return {}; };",

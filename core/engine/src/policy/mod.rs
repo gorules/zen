@@ -8,7 +8,6 @@ pub(crate) mod ir;
 pub(crate) mod linter;
 pub(crate) mod queries;
 pub(crate) mod raw;
-pub(crate) mod record;
 pub(crate) mod refs;
 pub(crate) mod runtime;
 pub(crate) mod validator;

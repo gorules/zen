@@ -4,6 +4,7 @@ mod columnar;
 mod entity;
 mod layout;
 mod private;
+mod record;
 mod rooted;
 mod schedule;
 pub(crate) mod site;

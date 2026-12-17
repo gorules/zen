@@ -228,16 +228,15 @@ impl<'a> Run<'_, 'a> {
             store.produce(child, bits);
         }
         let trace = self.trace.is_some().then(|| {
-            let source = match self.columnar(seg, &op.view, positions) {
-                Some(data) => super::trace::Source::Derived {
-                    data: Rc::new(data),
-                },
-                None => super::trace::Source::Rows {
-                    requests: self.inputs(seg, Some(&op.view), &None, positions).1.into(),
-                    shared: true,
-                },
+            // The parent consumes every nested trace immediately. Build the
+            // selected inputs once, in child order, without a second gather.
+            let shape = self.store.shape(seg, &op.view);
+            let requests = Store::objects(&shape, count, positions.map(|p| &**p));
+            let source = super::trace::Source::Rows {
+                requests: requests.into(),
+                shared: true,
             };
-            Box::new(super::PlanTrace::new(graph.steps.len(), source, true))
+            Box::new(super::PlanTrace::new(graph.steps.len(), source, false))
         });
         let (mut store, walked) = self
             .invoke(Invocation {

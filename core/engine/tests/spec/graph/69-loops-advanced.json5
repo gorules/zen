@@ -497,6 +497,27 @@
 }
 
 {
+  name: "child input schema with a date format: a request with a non-object item leaves the others' dates intact",
+  decisions: {
+    child: {
+      nodes: [
+        {input: "in", schema: {type: "object", required: ["due"], properties: {due: {type: "string", format: "date"}}}},
+        {expression: "e", fields: {overdue: "due < d('2025-03-20')", year: "due.year()"}},
+      ],
+    },
+  },
+  graph: {
+    nodes: [
+      {decision: "each", key: "child", inputField: "items", outputPath: "out", executionMode: "loop"},
+    ],
+  },
+  cases: [
+    [{items: [1000]}, "!error: NodeError"],
+    [{items: [{due: "2025-03-01"}, {due: "2025-04-01"}]}, {out: [{overdue: true, year: 2025}, {overdue: false, year: 2025}]}],
+  ],
+}
+
+{
   name: "child output schema rejects one item's result",
   decisions: {
     child: {

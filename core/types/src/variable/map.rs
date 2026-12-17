@@ -493,7 +493,9 @@ impl PartialEq for VariableMap {
 }
 
 impl VariableMap {
-    pub(crate) fn merge_cow(
+    /// Try a shape-preserving merge with the caller's nested merge semantics.
+    #[doc(hidden)]
+    pub fn merge_cow(
         &self,
         patch: &VariableMap,
         mut merge: impl FnMut(&mut Variable, &Variable) -> bool,

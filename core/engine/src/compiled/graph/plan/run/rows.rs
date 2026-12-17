@@ -4,22 +4,76 @@ use crate::compiled::census::Census;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::plan::view::{Node, Ref, M};
 use crate::compiled::graph::plan::{RowsOp, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Kind};
+use crate::compiled::graph::{CompiledGraph, External, Kind};
 use crate::compiled::host::NodeError;
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::shred::Shredder;
-use crate::decision_graph::cleaner::VariableCleaner;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
+// A custom host can echo its injected history. A later join or pass-through
+// may return that same object again. Track identity for the duration of the
+// trace without holding the history alive or hiding user-created values.
+type Context = std::cell::RefCell<VariableMap>;
+
+#[derive(Default)]
+pub(super) struct TraceHistory {
+    hidden: ahash::HashMap<*const Context, std::rc::Weak<Context>>,
+}
+
+impl TraceHistory {
+    fn custom(&mut self, value: &Variable, nodes: Option<&Variable>) -> Variable {
+        if let (Variable::Object(output), Some(Variable::Object(context))) = (value, nodes) {
+            if matches!(output.borrow().get_str("$nodes"), Some(Variable::Object(history)) if Rc::ptr_eq(history, context))
+            {
+                // The weak handle prevents reuse of this address until the trace ends.
+                self.hidden
+                    .insert(Rc::as_ptr(context), Rc::downgrade(context));
+            }
+        }
+        self.visible(value).unwrap_or_else(|| value.clone())
+    }
+
+    fn visible(&self, value: &Variable) -> Option<Variable> {
+        let Variable::Object(output) = value else {
+            return None;
+        };
+        let output = output.borrow();
+        let Variable::Object(context) = output.get_str("$nodes")? else {
+            return None;
+        };
+        if !self.hidden.contains_key(&Rc::as_ptr(context)) {
+            return None;
+        }
+        let mut visible = output.clone();
+        visible.remove_str("$nodes");
+        Some(Variable::from_object(visible))
+    }
+
+    pub(super) fn project(&self, values: &mut Rc<[Variable]>) {
+        if self.hidden.is_empty() {
+            return;
+        }
+        for index in 0..values.len() {
+            if let Some(visible) = self.visible(&values[index]) {
+                Rc::make_mut(values)[index] = visible;
+            }
+        }
+    }
+}
+
 impl<'a> Run<'_, 'a> {
     pub(super) fn flattened(&mut self, r: Ref, positions: Option<&Rc<[usize]>>) -> Vec<Flat<'a>> {
         let leaf = self.store.leaf(r.slot);
         let rows = self.store.rows;
+        let leaf = match self.host.extensions.depth {
+            0 => CompiledGraph::cleaned(&leaf),
+            _ => leaf,
+        };
         let mut shredder = Shredder::new(rows);
         let at: Box<dyn Iterator<Item = usize>> = match positions {
             Some(positions) => Box::new(positions.iter().copied()),
@@ -29,11 +83,7 @@ impl<'a> Run<'_, 'a> {
             if !self.store.errors.ok(row) {
                 continue;
             }
-            let value = leaf.get(row);
-            if self.host.extensions.depth == 0 {
-                VariableCleaner::new().clean(&value);
-            }
-            shredder.kept(&value, 0, row);
+            shredder.kept(&leaf.get(row), 0, row);
         }
         shredder.exact_leaves()
     }
@@ -50,40 +100,19 @@ impl<'a> Run<'_, 'a> {
             if !self.store.errors.ok(row) {
                 continue;
             }
+            // The cleaner must not change the trace. A child hands its
+            // parent a fresh root with the row's nested aliases intact.
             let value = leaf.get(row);
-            if self.host.extensions.depth == 0 {
-                VariableCleaner::new().clean(&value);
-            }
-            values[row] = Self::topped(value.deep_clone());
+            let value = if self.host.extensions.depth == 0 {
+                crate::compiled::graph::snapshot::snapshot(&value)
+            } else {
+                value.depth_clone(1)
+            };
+            // Ending reduction has already applied null deletions. An object
+            // replacing an array is a value, not an additional merge patch.
+            values[row] = value;
         }
         vec![(Arc::from(""), Leaf::Any(values.into()), None)]
-    }
-
-    fn topped(value: Variable) -> Variable {
-        let Variable::Object(map) = &value else {
-            return value;
-        };
-        let nulls: Vec<Arc<str>> = {
-            let map = map.borrow();
-            match map
-                .iter()
-                .any(|(key, _)| key.is_empty() || key.contains('.'))
-            {
-                true => Vec::new(),
-                false => map
-                    .iter()
-                    .filter(|(_, child)| matches!(child, Variable::Null))
-                    .map(|(key, _)| Arc::from(key.as_str()))
-                    .collect(),
-            }
-        };
-        if !nulls.is_empty() {
-            let mut map = map.borrow_mut();
-            for key in nulls {
-                map.remove_str(&key);
-            }
-        }
-        value
     }
 
     pub(super) fn materialize(&mut self, seg: &SegPlan, view: &Node) -> Leaf<'a> {
@@ -101,28 +130,35 @@ impl<'a> Run<'_, 'a> {
         &mut self,
         seg: &SegPlan,
         node: &Node,
-        prefix: &str,
+        prefix: Option<&str>,
         out: &mut Vec<Layered<'a>>,
     ) -> Option<Vec<u64>> {
+        if node.order.is_some() {
+            return None;
+        }
         match (node.leaf, node.fields.is_empty()) {
             (Some(_), false) => None,
             (Some(r), true) => {
                 let bits = self.store.mask(seg, r.present);
-                out.push((Arc::from(prefix), self.store.leaf(r.slot), bits.clone()));
+                out.push((
+                    Arc::from(prefix.unwrap_or_default()),
+                    self.store.leaf(r.slot),
+                    bits.clone(),
+                ));
                 Some(bits.to_vec())
             }
             (None, empty) => {
                 let mut any = vec![0u64; self.store.words];
                 for (key, child) in &node.fields {
-                    let path = match prefix.is_empty() {
-                        true => key.to_string(),
-                        false => format!("{prefix}.{key}"),
+                    let path = match prefix {
+                        None => key.to_string(),
+                        Some(prefix) => format!("{prefix}.{key}"),
                     };
-                    let bits = self.layer(seg, child, &path, out)?;
+                    let bits = self.layer(seg, child, Some(&path), out)?;
                     any.iter_mut().zip(&bits).for_each(|(a, b)| *a |= b);
                 }
                 let obj = self.store.mask(seg, node.obj.unwrap_or(M::None));
-                let agrees = match (empty, prefix.is_empty()) {
+                let agrees = match (empty, prefix.is_none()) {
                     (_, true) => obj
                         .iter()
                         .zip(self.store.ones.iter())
@@ -142,7 +178,7 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
     ) -> Option<Data<'a>> {
         let mut leaves = Vec::new();
-        self.layer(seg, view, "", &mut leaves)?;
+        self.layer(seg, view, None, &mut leaves)?;
         if leaves.iter().any(|(path, _, _)| path.is_empty()) {
             return None;
         }
@@ -279,26 +315,34 @@ impl<'a> Run<'_, 'a> {
                     .host
                     .extensions
                     .scoped(self.host.extensions.context.rows(&at));
-                let mut walked = None;
-                let results = match self.trace.is_some() {
-                    true => {
-                        let (results, facts) = Box::pin(CompiledGraph::hosted_traced(
-                            step, external, &inputs, &nodes, &scoped, true,
-                        ))
-                        .await;
-                        walked = Some(facts);
-                        results
-                    }
-                    false => {
-                        Box::pin(CompiledGraph::hosted(
-                            step, external, &inputs, &nodes, &scoped,
-                        ))
-                        .await
-                    }
-                };
+                let mut walked = self
+                    .trace
+                    .is_some()
+                    .then(|| Vec::with_capacity(inputs.len()));
+                let results = Box::pin(CompiledGraph::hosted(
+                    step,
+                    external,
+                    &inputs,
+                    &nodes,
+                    &scoped,
+                    walked.as_mut(),
+                ))
+                .await;
                 let values = self.settle(results, &at);
-                if let Some(walked) = walked {
-                    let output = Data::plain((0..values.len()).collect(), values.clone().into());
+                if let (Some(walked), Some(trace)) = (walked, self.trace.as_mut()) {
+                    let recorded = match external {
+                        External::Custom(_) => values
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                trace
+                                    .history
+                                    .custom(v, nodes.get(i).and_then(Option::as_ref))
+                            })
+                            .collect(),
+                        _ => values.clone().into(),
+                    };
+                    let output = Data::plain((0..values.len()).collect(), recorded);
                     self.hosted_rows(op.node, &at, &output, walked);
                 }
                 values
@@ -336,5 +380,34 @@ impl<'a> Run<'_, 'a> {
             rows,
             Census::elapsed(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_trace_omits_only_the_injected_history() {
+        let history = Variable::empty_object();
+        let output = Variable::empty_object();
+        output.dot_insert("$nodes", history.clone());
+        output.dot_insert("data", Variable::Bool(true));
+
+        let mut projection = TraceHistory::default();
+        let trace = projection.custom(&output, Some(&history));
+        assert!(trace.dot("$nodes").is_none());
+        assert_eq!(trace.dot("data"), Some(Variable::Bool(true)));
+        assert!(output.dot("$nodes").is_some());
+
+        // Equal contents alone do not identify a reference to the context.
+        let independent = Variable::empty_object();
+        let distinct = Variable::empty_object();
+        distinct.dot_insert("$nodes", independent);
+        let mut rows: Rc<[Variable]> = Rc::from([output.clone(), distinct]);
+        projection.project(&mut rows);
+        assert!(rows[0].dot("$nodes").is_none());
+        assert!(rows[1].dot("$nodes").is_some());
+        assert!(output.dot("$nodes").is_some());
     }
 }

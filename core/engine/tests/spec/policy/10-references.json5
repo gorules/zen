@@ -266,7 +266,6 @@
       input: {customer: {products: ["p1", "p2"]}, product: [{id: "p1", price: 5}, {id: "p2", price: 1}]},
       output: {customer: {products: [{id: "p1", price: 5, gross: 10}, {id: "p2", price: 1, gross: 2}], gross: [10, 2]}, product: [{id: "p1", price: 5, gross: 10}, {id: "p2", price: 1, gross: 2}]},
       note: "bug: customer.gross runs before product.gross (reads of referenced members' computed properties are not dependencies) and maps to [null, null]",
-      engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release engine orders the blocks by name; V2 runs the pool's member blocks before a block that reads the reference list"},
     },
     [
       {customer: {products: []}, product: [{id: "p1", price: 5}]},

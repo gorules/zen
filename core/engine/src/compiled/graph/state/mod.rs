@@ -49,10 +49,10 @@ impl CompiledGraph {
         let End::Switch { children, .. } = &segment.end else {
             return self.root.clone();
         };
-        children.get(&outcome, || {
+        children.get(&outcome, |budget| {
             let mut path = segment.path.to_vec();
             path.push(outcome.clone());
-            Arc::new(Replay::new(&self.graph).segment(&path))
+            Arc::new(Replay::new(&self.graph).segment(&path, budget))
         })
     }
 

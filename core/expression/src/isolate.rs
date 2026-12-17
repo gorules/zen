@@ -40,6 +40,7 @@ pub struct Isolate {
     references: HashMap<String, Variable>,
     cache: Option<Arc<OpcodeCache>>,
     lane: Option<crate::lane::Backend>,
+    lane_context: Option<crate::context::EvaluationContext>,
     now: Option<crate::context::Instant>,
 }
 
@@ -71,6 +72,7 @@ impl Isolate {
             references: Default::default(),
             cache: None,
             lane: None,
+            lane_context: None,
             now: None,
         }
     }
@@ -95,6 +97,17 @@ impl Isolate {
     pub fn set_now(&mut self, now: Option<crate::context::Instant>) {
         self.now = now;
         self.vm.set_now(now);
+    }
+
+    /// Evaluate against row-private inputs. Shared writes stay visible to
+    /// later blocks using the same object in this record.
+    pub fn with_owned_lane(mut self) -> Self {
+        self.lane.get_or_insert_with(Default::default).owned = true;
+        self
+    }
+
+    pub fn set_lane_context(&mut self, context: crate::context::EvaluationContext) {
+        self.lane_context = Some(context);
     }
 
     pub fn with_lane(mut self, lane: bool) -> Self {
@@ -192,7 +205,10 @@ impl Isolate {
 
     pub fn run_standard(&mut self, source: &str) -> Result<Variable, IsolateError> {
         if let Some(lane) = &mut self.lane {
-            let context = Self::pinned(self.now);
+            let context = self
+                .lane_context
+                .clone()
+                .unwrap_or_else(|| Self::pinned(self.now));
             return lane.run(source, ExpressionKind::Standard, &self.scope, &context);
         }
 
@@ -229,7 +245,10 @@ impl Isolate {
 
     pub fn run_unary(&mut self, source: &str) -> Result<bool, IsolateError> {
         if let Some(lane) = &mut self.lane {
-            let context = Self::pinned(self.now);
+            let context = self
+                .lane_context
+                .clone()
+                .unwrap_or_else(|| Self::pinned(self.now));
             return lane
                 .run(source, ExpressionKind::Unary, &self.scope, &context)?
                 .as_bool()

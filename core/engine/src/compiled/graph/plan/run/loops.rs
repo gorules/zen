@@ -1,6 +1,6 @@
 use super::store::Shredded;
 use super::Run;
-use crate::compiled::core::list::Kin;
+use crate::compiled::core::list::Spans;
 use crate::compiled::graph::data::Shape as DataShape;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::plan::view::{Ref, SlotId};
@@ -8,6 +8,7 @@ use crate::compiled::graph::plan::SegPlan;
 use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::Mask;
 use crate::compiled::leaf::{Bits, ColumnBuilder, Field, Items, Leaf, Records};
+use crate::compiled::merge::Merge;
 use crate::compiled::shred::Shred;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -41,15 +42,17 @@ impl<'a> Run<'_, 'a> {
         let mut native: Option<(Leaf<'a>, Vec<usize>)> = None;
         let mut head = None;
         let draws = CompiledGraph::draws(body);
-        match leaf.items().filter(|_| !draws) {
+        let row_items =
+            draws || step.shared_writes || (seg.nested.shared_writes && transform.pass_through);
+        match leaf.items().filter(|_| !row_items) {
             Some(items) => {
-                if self.native_loop(step, body, transform.pass_through, &items, out, &at) {
+                if self.native_loop(step, body, transform.pass_through, &items, None, out, &at) {
                     return;
                 }
             }
-            None if draws => {}
+            None if row_items => {}
             None => {
-                if let Some((records, odd)) = self.shredded(&leaf, rows) {
+                if let Some((records, odd, reordered)) = self.shredded(&leaf, rows) {
                     let (rest, lifted): (Vec<usize>, Vec<usize>) =
                         at.iter().partition(|&&row| Bits::get(&odd, row));
                     if self.native_loop(
@@ -57,6 +60,7 @@ impl<'a> Run<'_, 'a> {
                         body,
                         transform.pass_through,
                         &Items::Records(records),
+                        reordered.then_some(&leaf),
                         out,
                         &lifted,
                     ) {
@@ -81,20 +85,15 @@ impl<'a> Run<'_, 'a> {
         };
         let mut items: Vec<Variable> = Vec::new();
         let mut scoped: Vec<Option<Variable>> = Vec::new();
-        let mut owners: Vec<(usize, usize)> = Vec::new();
-        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(at.len());
+        let mut spans = Spans::new(at.len());
         for (i, &row) in at.iter().enumerate() {
             match leaf.get(row).as_array() {
                 Some(array) => {
-                    let start = items.len();
                     items.extend(array.borrow().iter().cloned());
                     if let Some(object) = objects.get(i) {
                         scoped.resize(items.len(), object.clone());
                     }
-                    if draws {
-                        owners.extend((0..items.len() - start).map(|index| (row, index)));
-                    }
-                    spans.push((row, start, items.len()));
+                    spans.finish_row(row, items.len());
                 }
                 None => self
                     .store
@@ -103,10 +102,15 @@ impl<'a> Run<'_, 'a> {
             }
         }
         let context = match draws {
-            true => self.host.extensions.context.items(&owners),
+            true => self.host.extensions.context.items(&spans.items()),
             false => self.host.extensions.context.clone(),
         };
         let probe = self.probe();
+        crate::compiled::census::Census::movement(
+            "loop object slots",
+            items.len(),
+            std::mem::size_of_val(items.as_slice()),
+        );
         let produced = CompiledGraph::items(
             &mut self.runner,
             crate::compiled::graph::state::Lane::new(&context, probe.as_ref()),
@@ -114,15 +118,17 @@ impl<'a> Run<'_, 'a> {
             body,
             &items,
             &scoped,
+            &spans,
+            self.read_only,
         );
         if let Some(probe) = &probe {
-            probe.record_spans(&spans);
+            probe.record_spans(spans.ranges());
             if let Some(head) = head {
                 probe.restore(head.joined(probe.finish()));
             }
         }
         let mut values = vec![Variable::Null; rows];
-        for (row, start, end) in spans {
+        for &(row, start, end) in spans.ranges() {
             let mut collected = Vec::with_capacity(end - start);
             let mut failure = None;
             for (item, output) in items[start..end].iter().zip(&produced[start..end]) {
@@ -194,6 +200,7 @@ impl<'a> Run<'_, 'a> {
                 None,
             )),
             odd.into(),
+            shred.reordered,
         ))
     }
 
@@ -203,6 +210,7 @@ impl<'a> Run<'_, 'a> {
         body: &Body,
         pass_through: bool,
         source: &Items<'a>,
+        original: Option<&Leaf<'a>>,
         out: SlotId,
         at: &[usize],
     ) -> bool {
@@ -226,25 +234,28 @@ impl<'a> Run<'_, 'a> {
         if !flat {
             return false;
         }
+        #[cfg(test)]
+        if crate::compiled::controls::Controls::get().row_loops {
+            return false;
+        }
         let rows = self.store.rows;
-        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(at.len());
-        let mut missing: Vec<usize> = Vec::new();
-        let (picked, owner) = Kin::gather(
+        let mut missing = Vec::new();
+        let (spans, picks) = Spans::select(
             at,
-            0,
+            source.count(),
             |row| source.range(row),
-            |row, span| match span {
-                Some((start, end)) => spans.push((row, start, end)),
-                None => missing.push(row),
-            },
+            |row| missing.push(row),
         );
-        let count = picked.len();
-        let identity = count == source.count() && picked.iter().enumerate().all(|(i, p)| i == *p);
-        let picks: Rc<[usize]> = picked.into();
+        let count = spans.len();
+        crate::compiled::census::Census::movement(
+            "loop selection",
+            count,
+            picks.as_deref().map_or(0, std::mem::size_of_val),
+        );
         let local = |leaf: &Leaf<'a>, present: &Rc<[u64]>| -> (Leaf<'a>, Rc<[u64]>) {
-            match identity {
-                true => (leaf.clone(), present.clone()),
-                false => (leaf.pick(&picks), Bits::gather(present, &picks).into()),
+            match &picks {
+                None => (leaf.clone(), present.clone()),
+                Some(picks) => (leaf.pick(picks), Bits::gather(present, picks).into()),
             }
         };
         let fields: Vec<Field<'a>> = fields
@@ -282,7 +293,7 @@ impl<'a> Run<'_, 'a> {
             &data,
         );
         if let Some(probe) = &probe {
-            probe.record_spans(&spans);
+            probe.record_spans(spans.ranges());
         }
         let paths: Vec<(Arc<str>, Leaf<'a>)> = output.leaves().to_vec();
         let shaped = matches!(output.shape, DataShape::Patched { base: None, .. })
@@ -302,7 +313,7 @@ impl<'a> Run<'_, 'a> {
         let mut failures = failures;
         failures.sort_by_key(|(item, _)| *item);
         for (item, message) in failures {
-            let Some(&row) = owner.get(item) else {
+            let Some((row, _)) = spans.owner(item) else {
                 continue;
             };
             if !failed[row] {
@@ -326,11 +337,12 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect(),
             ),
+            (true, true) if original.is_some() => None,
             (true, true) => Self::passed(&fields, &output, &paths, count, &scalar),
         };
         let mut offsets = Vec::with_capacity(rows + 1);
         let mut valid = vec![0u64; rows.div_ceil(64)];
-        let mut next = spans.iter().peekable();
+        let mut next = spans.ranges().iter().peekable();
         let mut total = 0i32;
         offsets.push(0);
         for (row, &fault) in failed.iter().enumerate() {
@@ -352,15 +364,23 @@ impl<'a> Run<'_, 'a> {
             None => {
                 let values = output.materialized();
                 let mut arrays = vec![Variable::Null; rows];
-                for &(row, start, end) in &spans {
+                for &(row, start, end) in spans.ranges() {
                     if failed[row] {
                         continue;
                     }
+                    // Keep evaluating all items in lanes. Only reconstruction
+                    // needs the original order when list field orders conflict.
+                    let input = original.map(|leaf| leaf.get(row));
+                    let items = input.as_ref().and_then(Variable::as_array);
                     let collected: Vec<Variable> = (start..end)
                         .map(|item| {
                             let value = values.get(item).cloned().unwrap_or(Variable::Null);
                             match pass_through {
-                                true => Records::object(&fields, item).merge_clone(&value),
+                                true => items
+                                    .as_ref()
+                                    .and_then(|items| items.borrow().get(item - start).cloned())
+                                    .unwrap_or_else(|| Records::object(&fields, item))
+                                    .patch_value(&value),
                                 false => value,
                             }
                         })
@@ -401,6 +421,8 @@ impl<'a> Run<'_, 'a> {
                         return None;
                     }
                     let (patch, base) = (leaf.column(), item.column());
+                    let (now, was) = (patch.resolved(), base.resolved());
+                    let settles = Self::settles(&was, &now);
                     let mut builder = ColumnBuilder::with_capacity(count);
                     let mut kept = vec![0u64; count.div_ceil(64)];
                     for i in 0..count {
@@ -409,6 +431,10 @@ impl<'a> Run<'_, 'a> {
                             Bits::get(&bits, i),
                             Bits::get(&present, i),
                         ) {
+                            (true, _, true) if settles && Self::restated(&was, i, &now, i) => {
+                                builder.push_cell(&base, i);
+                                Bits::set(&mut kept, i, true);
+                            }
                             (true, _, _) => {
                                 builder.push_cell(&patch, i);
                                 Bits::set(&mut kept, i, true);

@@ -197,16 +197,16 @@ expression (string);input (json 5);output (json 5);note
 "x.y = 1; z = x; x.w = 2; z";{};{y: 1}
 "b = list; list = map(list, 0); b";{list: [1, 2]};[1, 2]
 "f = map(list, #); list = [9]; f";{list: [1, 2]};[1, 2]
-"b = a; b.c = 1; a";{a: {x: 1}};{x: 1};bug: b.c = 1 mutates the object shared with a (and the caller's input) in place
-"b = a; b.c = 1; a";{a: {}};{};bug: b.c = 1 mutates the object shared with a (and the caller's input) in place
-"b = a; b.x = 2; a.x";{a: {x: 1}};1;bug: b.x = 2 overwrites a.x through the shared reference
-"b = a; b.c = 1; $root";{a: {x: 1}};{a: {x: 1}, b: {c: 1, x: 1}};bug: b.c = 1 leaks into a through the shared reference
+"b = a; b.c = 1; a";{a: {x: 1}};{x: 1};bug: [alias-write] b.c = 1 mutates the object shared with a (and the caller's input) in place
+"b = a; b.c = 1; a";{a: {}};{};bug: [alias-write] b.c = 1 mutates the object shared with a (and the caller's input) in place
+"b = a; b.x = 2; a.x";{a: {x: 1}};1;bug: [alias-write] b.x = 2 overwrites a.x through the shared reference
+"b = a; b.c = 1; $root";{a: {x: 1}};{a: {x: 1}, b: {c: 1, x: 1}};bug: [alias-write] b.c = 1 leaks into a through the shared reference
 "b = a; b.c = 1";{a: {x: 1}};{b: {c: 1, x: 1}}
-"b = a.x; b.z = 2; a";{a: {x: {y: 1}}};{x: {y: 1}};bug: b.z = 2 mutates the nested input object a.x in place
-"c = {v: 1}; d = c; d.v = 2; c.v";{};1;bug: d.v = 2 mutates c through the shared reference
-"c = {v: 1}; d = c; c.v = 2; d.v";{};1;bug: c.v = 2 mutates d through the shared reference (the reverse direction on input a does not)
-"x.y = 1; z = x; z.w = 2; x";{};{y: 1};bug: z.w = 2 mutates x through the shared reference while x.w = 2 does not reach z
-"x.y = 1; z = x; z.w = 2; $root";{};{x: {y: 1}, z: {w: 2, y: 1}};bug: z.w = 2 leaks into x through the shared reference
+"b = a.x; b.z = 2; a";{a: {x: {y: 1}}};{x: {y: 1}};bug: [alias-write] b.z = 2 mutates the nested input object a.x in place
+"c = {v: 1}; d = c; d.v = 2; c.v";{};1;bug: [alias-write] d.v = 2 mutates c through the shared reference
+"c = {v: 1}; d = c; c.v = 2; d.v";{};1;bug: [alias-write] c.v = 2 mutates d through the shared reference (the reverse direction on input a does not)
+"x.y = 1; z = x; z.w = 2; x";{};{y: 1};bug: [alias-write] z.w = 2 mutates x through the shared reference while x.w = 2 does not reach z
+"x.y = 1; z = x; z.w = 2; $root";{};{x: {y: 1}, z: {w: 2, y: 1}};bug: [alias-write] z.w = 2 leaks into x through the shared reference
 # Parenthesized statement sequences
 "(t = 1; t + 1)";{};2
 "(t = 1; t + 1) * 10";{};20

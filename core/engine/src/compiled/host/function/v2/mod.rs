@@ -21,6 +21,31 @@ pub(crate) mod module;
 pub(crate) mod serde;
 pub(crate) mod strip;
 
+// Remember declarations, never JS runtimes or values, across isolated
+// handlers. Visibility follows the executed branches of each input row.
+#[derive(Default, Debug)]
+pub(crate) struct Modules(Vec<(Arc<str>, Arc<str>, Visibility)>);
+
+#[derive(Debug)]
+enum Visibility {
+    Direct(usize),
+    Selected(ahash::HashSet<zen_expression::context::Stream>),
+}
+
+impl Visibility {
+    fn contains(&self, stream: zen_expression::context::Stream) -> bool {
+        use zen_expression::context::Stream;
+        match self {
+            Self::Direct(count) => match stream {
+                Stream::Root => true,
+                Stream::Row(i) => (i as usize) < *count,
+                Stream::Item(_) => false,
+            },
+            Self::Selected(rows) => rows.contains(&stream),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FunctionV2NodeHandler;
 
@@ -41,7 +66,20 @@ impl FunctionV2NodeHandler {
         rows: Vec<(Variable, Option<Variable>)>,
     ) -> Vec<NodeResult> {
         let source = Self::source(content, extensions);
-        if Purity::module(source.as_ref()) {
+        if !rows.is_empty() {
+            let mut modules = extensions.modules.borrow_mut();
+            let seen = if extensions.context.is_direct() {
+                Visibility::Direct(rows.len())
+            } else {
+                Visibility::Selected(
+                    (0..rows.len())
+                        .map(|at| extensions.context.request_stream(at))
+                        .collect(),
+                )
+            };
+            modules.0.push((id.clone(), source.clone(), seen));
+        }
+        if !source.contains("node:") && Purity::module(source.as_ref()) {
             return Self::run(id, &source, extensions, config, rows).await;
         }
         let mut results = Vec::with_capacity(rows.len());
@@ -78,6 +116,24 @@ impl FunctionV2NodeHandler {
                     .collect();
             }
         };
+        if source.contains("node:") {
+            let stream = extensions.context.request_stream(0);
+            let prior: Vec<_> = extensions
+                .modules
+                .borrow()
+                .0
+                .iter()
+                .filter(|(name, _, seen)| name != id && seen.contains(stream))
+                .map(|(name, text, _)| (name.clone(), text.clone()))
+                .collect();
+            for (name, text) in prior {
+                if let Err(error) = function.shared_module(&name, &text).await {
+                    return (0..count)
+                        .map(|_| Err(failed(FunctionError::Caught(error.to_string()))))
+                        .collect();
+                }
+            }
+        }
         let module_name = match function.shared_module(id.deref(), source.as_ref()).await {
             Ok(name) => name,
             Err(error) => {

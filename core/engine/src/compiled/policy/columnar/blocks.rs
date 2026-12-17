@@ -36,7 +36,7 @@ impl<'s, 'a> Pass<'s, 'a> {
             self.fail(positions, &failed);
             truths.push(leaf.truths(positions.len()));
         }
-        self.tested(&truths, positions);
+        self.tested(&truths, positions, None);
         let bits = Self::folded(ir, &truths, positions.len());
         let leaf = Leaf::typed(Array::parts(
             crate::compiled::leaf::Store::Bool(bits),
@@ -150,7 +150,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             each(
                 at,
                 column
-                    .number(at)
+                    .valid(at)
+                    .then(|| column.number(at))
+                    .flatten()
                     .and_then(|n| i64::try_from(n).ok())
                     .and_then(|n| usize::try_from(n).ok()),
             )

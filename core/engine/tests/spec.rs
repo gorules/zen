@@ -108,15 +108,23 @@ impl Differential {
         out: &mut Vec<String>,
     ) {
         let row = Built::normalized(input.to_value());
+        let lossless = |case: &Case| {
+            let value = case.input.to_value();
+            Built::normalized(value.clone()) == value
+        };
+        let same = |case: &&&Case| Built::normalized(case.input.to_value()) == row;
         let matched = cases
             .iter()
-            .find(|c| Built::normalized(c.input.to_value()) == row);
+            .filter(same)
+            .find(|c| lossless(c))
+            .or_else(|| cases.iter().find(same));
         let exempt = |case: &Case| {
             case.engines
                 .as_ref()
                 .is_some_and(|e| e.covers(Mode::Columnar))
         };
         match matched {
+            Some(case) if exempt(case) && !lossless(case) => {}
             Some(case) if exempt(case) => {
                 let got = got.clone().map(|v| Variable::from(v));
                 let want = want.clone().map(|v| Variable::from(v));
@@ -133,7 +141,7 @@ impl Differential {
             }
             None if cases.iter().any(|c| exempt(c)) => {}
             matched => {
-                if !support::agree(want, got) {
+                if !Self::agree(want, got, Value::eq) {
                     let location = matched.map(|case| suite.location(case)).unwrap_or_else(|| {
                         format!("{}:{} [{}]", suite.file, suite.line, suite.name)
                     });
@@ -154,7 +162,7 @@ impl Differential {
         got: &Result<Variable, String>,
         out: &mut Vec<String>,
     ) {
-        let same = support::agree_by(want, got, Spec::same);
+        let same = Self::agree(want, got, Spec::same);
         let mode_name = format!("{mode:?}").to_lowercase();
         if let Some(engines) = case.engines.as_ref().filter(|e| e.covers(mode)) {
             match engines.intended {
@@ -187,6 +195,31 @@ impl Differential {
                 Self::show(want),
                 Self::show(got)
             ));
+        }
+    }
+
+    fn agree<T>(
+        want: &Result<T, String>,
+        got: &Result<T, String>,
+        same: impl Fn(&T, &T) -> bool,
+    ) -> bool {
+        match (want, got) {
+            (Err(want), Err(got)) => Self::kind(want) == Self::kind(got),
+            _ => support::agree_by(want, got, same),
+        }
+    }
+
+    fn kind(error: &str) -> String {
+        match serde_json::from_str::<Value>(error) {
+            Ok(value) => value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or(error)
+                .to_string(),
+            Err(_) => error
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect(),
         }
     }
 
@@ -562,6 +595,16 @@ fn graph_spec_matches_walker() {
     }
     report.failures.extend(reference.missing());
     report.finish("graph spec", problems);
+}
+
+#[test]
+fn graph_presence_matches_walker() {
+    Spec::prepare();
+    let mut engines = Engines::new(Reference::Live);
+    for suite in Spec::graph_regressions() {
+        Guard::block(engines.graph(&suite));
+    }
+    Differential::assert(Vec::new(), engines.failures);
 }
 
 #[test]

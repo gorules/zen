@@ -207,6 +207,7 @@ impl CompiledDecision {
     fn extensions(&self, content: &Content, invocation: &Invocation) -> NodeHandlerExtensions {
         NodeHandlerExtensions {
             function_runtime: Default::default(),
+            modules: Default::default(),
             loader: self.loader.clone(),
             custom_node: self.adapter.clone(),
             http_handler: self.http_handler.clone(),

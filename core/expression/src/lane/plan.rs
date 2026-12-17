@@ -314,7 +314,13 @@ impl<'a> Capture<'a> {
             Node::Null => Expr::Null,
             Node::Bool(v) => Expr::Bool(*v),
             Node::Number(v) => Expr::Number(*v),
-            Node::String(v) => Expr::String((*v).into()),
+            Node::String(v) => {
+                // Graph writes also snapshot literal keys containing '$' in V1.
+                if v.contains('$') {
+                    self.effects.0 |= Effects::BUILT;
+                }
+                Expr::String((*v).into())
+            }
             Node::Identifier(name) => {
                 if let Some(depth) = self
                     .aliases
@@ -541,6 +547,7 @@ pub(super) enum Exports {
     None,
     Dollar,
     DynamicDollar,
+    Object,
     Named,
 }
 
@@ -591,6 +598,7 @@ impl Stages {
                 }
                 (Exports::Named, isolated)
             }
+            Mode::Object => (Exports::Object, false),
             Mode::Outputs { chain } => {
                 let exports = if !chain {
                     Exports::None
@@ -622,6 +630,7 @@ impl Stages {
 pub(super) enum Mode {
     Cells,
     Outputs { chain: bool },
+    Object,
     Named { isolated: bool },
 }
 

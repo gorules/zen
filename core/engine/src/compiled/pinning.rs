@@ -46,13 +46,6 @@ impl Invocation {
         Self::new(options, batch(options))
     }
 
-    pub(crate) fn at(&self, row: usize) -> Self {
-        Self {
-            context: self.context.at(row),
-            ..self.clone()
-        }
-    }
-
     pub(crate) fn untraced(&self) -> Self {
         Self {
             trace: false,

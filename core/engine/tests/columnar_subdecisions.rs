@@ -369,3 +369,121 @@ async fn columnar_sub_decisions_match_row_evaluation() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[tokio::test]
+async fn observation_keeps_the_child_plan_and_its_row_ownership() {
+    let scenario = Scenario {
+        name: "child with visible parent and output path",
+        graph: chain(vec![
+            input("in"),
+            decision(
+                "call",
+                "child",
+                json!({"passThrough":true,"outputPath":"nested"}),
+            ),
+            output(),
+        ]),
+        children: vec![(
+            "child",
+            chain(vec![
+                input("childIn"),
+                expression("calc", &[("doubled", "x * 2")]),
+                output(),
+            ]),
+        )],
+        planned: true,
+        max_depth: 10,
+    };
+    let decision = scenario.decision(&Counts::default());
+    let xs: Vec<i64> = (0..129).collect();
+    let columns = Columns::new(xs.len()).column("x", Column::new(Values::I64(&xs)));
+    let plain = decision
+        .evaluate_columns(&columns, EvaluationOptions::default())
+        .await;
+    let observed = decision
+        .evaluate_columns(
+            &columns,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(plain.traces().is_none());
+    assert_eq!(plain.paths().laned, observed.paths().laned);
+    assert_eq!(plain.paths().hosted, observed.paths().hosted);
+    for (row, &x) in xs.iter().enumerate() {
+        let expected = json!({"x":x,"nested":{"doubled":x*2}});
+        assert_eq!(plain.row(row).to_value(), expected);
+        assert_eq!(observed.row(row).to_value(), expected);
+        let trace = observed.trace_json(row).unwrap();
+        let _: Value = serde_json::from_str(&trace).unwrap();
+        assert!(trace.contains("calc"), "{trace}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_loop_items_keep_their_trace_when_a_sibling_has_more_fields() {
+    let mut calc = expression(
+        "calc",
+        &[("meta", "{source: 'calc', id: id, ok: id != null}")],
+    );
+    calc["content"]["passThrough"] = json!(true);
+    let decision = Scenario {
+        name: "repeated item layouts",
+        planned: false,
+        max_depth: 10,
+        graph: chain(vec![
+            input("in"),
+            decision(
+                "call",
+                "child",
+                json!({"executionMode":"loop","inputField":"items","outputPath":"items"}),
+            ),
+            output(),
+        ]),
+        children: vec![("child", chain(vec![input("childIn"), calc, output()]))],
+    }
+    .decision(&Counts::default());
+    let repeated = json!({"items":[{},{"id":1},{"id":1,"meta":{"source":"input"}},{"id":1}]});
+    let rows = [
+        repeated.clone(),
+        json!({"items":[]}),
+        json!({"items":[{"id":2}]}),
+        repeated,
+    ]
+    .map(Variable::from);
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    let results = decision.evaluate_batch(&rows, options).await;
+    let node = |i: usize| {
+        let doc = results[i]
+            .as_ref()
+            .unwrap()
+            .trace
+            .as_ref()
+            .unwrap()
+            .as_v1()
+            .unwrap()
+            .to_value();
+        doc["nodes"][1].clone()
+    };
+    let first = node(0);
+    let last = node(3);
+    assert_eq!(first["output"], last["output"]);
+    assert_eq!(
+        first["loop"]["iterationPaths"],
+        last["loop"]["iterationPaths"]
+    );
+    assert_eq!(first["loop"]["path"], last["loop"]["path"]);
+    assert_eq!(
+        results[1].as_ref().unwrap().result.to_value(),
+        json!({"items":[]})
+    );
+    assert_eq!(
+        results[2].as_ref().unwrap().result.to_value()["items"][0]["meta"]["id"],
+        2
+    );
+}

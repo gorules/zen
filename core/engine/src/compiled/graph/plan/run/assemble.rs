@@ -13,11 +13,37 @@ use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
 
 impl<'a> Run<'_, 'a> {
-    fn assemble(store: Store<'a>, clean: bool, nested: bool) -> ColumnarOutput<'a> {
+    fn assemble(store: Store<'a>, clean: bool, nested_rows: bool) -> ColumnarOutput<'a> {
         let rows = store.rows;
         let mut store = store;
         let mut groups = std::mem::take(&mut store.groups);
         groups.retain(|group| group.positions.as_ref().is_none_or(|p| !p.is_empty()));
+        // Structural output masks can omit top-level nulls. An ending
+        // that replaced an array with an object has already been reduced,
+        // so its explicit nulls are data. Reconcile only mixed branches.
+        let materialized = groups.iter().any(|g| g.materialized);
+        if materialized && groups.len() > 1 {
+            for group in groups.iter_mut().filter(|g| !g.materialized) {
+                for (path, leaf, mask) in &mut group.leaves {
+                    if path.contains('.') {
+                        continue;
+                    }
+                    let mut bits = vec![0; rows.div_ceil(64)];
+                    let mark = |row| {
+                        if mask.as_ref().is_none_or(|m| Bits::get(m, row))
+                            && !matches!(leaf.get(row), zen_expression::Variable::Null)
+                        {
+                            Bits::set(&mut bits, row, true);
+                        }
+                    };
+                    match &group.positions {
+                        Some(at) => at.iter().copied().for_each(mark),
+                        None => (0..rows).for_each(mark),
+                    }
+                    *mask = Some(bits.into());
+                }
+            }
+        }
         let finish = |leaf: &Leaf<'a>, presence: &Option<Rc<[u64]>>| match presence {
             None => leaf.clone(),
             Some(mask) => Leaf::masked(leaf.clone(), mask),
@@ -26,12 +52,38 @@ impl<'a> Run<'_, 'a> {
             [Group {
                 positions: None,
                 leaves,
+                ..
             }] => leaves
                 .iter()
                 .map(|(path, leaf, presence)| {
                     (path.clone(), finish(leaf, presence), presence.clone())
                 })
                 .collect(),
+            // Materialized subdecision results can be enumerated by the
+            // caller. Each branch must keep its own output order.
+            _ if nested_rows && groups.len() > 1 => {
+                let mut values = vec![zen_expression::Variable::Null; rows];
+                for group in groups {
+                    let columns: Vec<_> = group
+                        .leaves
+                        .into_iter()
+                        .map(|(path, leaf, presence)| {
+                            let leaf = finish(&leaf, &presence);
+                            (path, OutputColumn::planned(leaf, presence, materialized))
+                        })
+                        .collect();
+                    if let Some(positions) = group.positions {
+                        for &row in positions.iter() {
+                            values[row] = OutputColumn::row(&columns, row);
+                        }
+                    } else {
+                        for (row, value) in values.iter_mut().enumerate() {
+                            *value = OutputColumn::row(&columns, row);
+                        }
+                    }
+                }
+                vec![(Arc::from(""), Leaf::Any(values.into()), None)]
+            }
             _ => {
                 let mut owner: Vec<Option<(usize, usize)>> = vec![None; rows];
                 let mut reach: Vec<Vec<u64>> = Vec::with_capacity(groups.len());
@@ -204,10 +256,11 @@ impl<'a> Run<'_, 'a> {
                         path,
                         OutputColumn::planned(
                             match clean {
-                                true => CompiledGraph::cleaned(&leaf, nested),
+                                true => CompiledGraph::cleaned(&leaf),
                                 false => leaf,
                             },
                             presence,
+                            materialized,
                         ),
                     )
                 })
@@ -223,7 +276,7 @@ impl<'a> Run<'_, 'a> {
 }
 
 impl CompiledGraph {
-    fn request_data<'a>(columns: &'a Columns<'a>) -> super::trace::Source<'a> {
+    fn request_data<'a>(columns: &Columns<'a>) -> super::trace::Source<'a> {
         use crate::compiled::graph::data::{Data, Layer};
         use crate::compiled::leaf::Mask;
         use zen_expression::Variable;
@@ -393,12 +446,13 @@ impl Plan {
         graph: &CompiledGraph,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
-        columns: &'a Columns<'a>,
+        input: crate::compiled::input::Input<'a, 'a, '_>,
         admitted: Admitted<'a>,
         traced: bool,
-        given: Option<&[zen_expression::Variable]>,
         parents: Option<super::Parents<'_>>,
     ) -> PlanOutcome<'a> {
+        let columns = input.columns;
+        let given = input.originals;
         let whole = given.is_some();
         let Admitted { failures, dated } = admitted;
         let indexes: Vec<usize> = dated.iter().map(|(index, _)| *index).collect();
@@ -408,7 +462,13 @@ impl Plan {
             )),
             false => None,
         };
-        let Some((layout, root)) = self.root(graph, columns, subgraphs.as_ref(), &indexes) else {
+        let Some((layout, root)) = self.root(
+            graph,
+            columns,
+            subgraphs.as_ref(),
+            &indexes,
+            extensions.depth == 0,
+        ) else {
             return PlanOutcome::Refused(Arc::from("overlapping input columns"));
         };
         let root = match root.as_ref() {
@@ -426,14 +486,31 @@ impl Plan {
                     | crate::compiled::graph::plan::Op::Child(_)
             )
         });
-        let mut store = Store::new(root, columns, dated);
+        // Host calls can observe aliases, and a merge treats a shared
+        // receiver differently from two equal snapshots (notably for nulls).
+        // Reuse snapshots only when no operation can observe their identity.
+        let read_only = top && !root.nested.shared_writes;
+        let share_snapshots = read_only
+            && !opaque
+            && !root.ops.iter().any(|op| {
+                use crate::compiled::graph::plan::Op;
+                matches!(
+                    op,
+                    Op::MergeRows { .. } | Op::Join { .. } | Op::Equal { .. }
+                )
+            });
+        let mut store = Store::new(root, columns, dated, &[]);
         for (row, error) in failures {
             store.errors.set(row, error);
         }
         let mut run = Run {
             graph,
             layout: &layout,
-            runner: CompiledGraph::RUNNER.with_borrow_mut(std::mem::take),
+            read_only,
+            share_snapshots,
+            runner: CompiledGraph::RUNNER
+                .with_borrow_mut(std::mem::take)
+                .with_graph_inputs(root.nested.shared_writes, traced),
             host: Host {
                 content,
                 extensions,
@@ -443,29 +520,40 @@ impl Plan {
             shreds: Vec::new(),
             parents,
             trace: traced.then(|| {
-                let overlapping = graph.compiled_steps().any(|step| {
-                    matches!(
-                        &step.kind,
-                        Kind::Node {
-                            body: crate::compiled::graph::Body::Expression {
-                                overlapping: true,
+                let overlapping = root.nested.shared_writes
+                    || graph.compiled_steps().any(|step| {
+                        matches!(
+                            &step.kind,
+                            Kind::Node {
+                                body: crate::compiled::graph::Body::Expression {
+                                    overlapping: true,
+                                    ..
+                                },
                                 ..
-                            },
-                            ..
-                        }
-                    )
-                });
+                            }
+                        )
+                    });
                 let hosted_rows = opaque || graph.compiled_steps().any(|step| step.nodes);
                 let lazy = !overlapping && !hosted_rows;
                 let source = match (given, lazy && indexes.is_empty(), indexes.is_empty()) {
                     (Some(given), _, plain) => super::trace::Source::Rows {
-                        requests: given.into(),
+                        requests: if parents.is_some() && root.nested.shared_writes {
+                            // A child writes into the parent's row. Snapshot
+                            // the request before the first child runs.
+                            given
+                                .iter()
+                                .map(zen_expression::Variable::deep_clone)
+                                .collect()
+                        } else {
+                            given.into()
+                        },
                         shared: plain,
                     },
                     (None, true, _) => CompiledGraph::request_data(columns),
                     (None, false, plain) => super::trace::Source::Rows {
                         requests: CompiledGraph::shared_rows(columns),
-                        shared: plain && CompiledGraph::flat_scalars(columns),
+                        shared: plain
+                            && (root.nested.shared_writes || CompiledGraph::flat_scalars(columns)),
                     },
                 };
                 let mut trace = super::PlanTrace::new(graph.steps.len(), source, lazy);
@@ -486,8 +574,7 @@ impl Plan {
         } = run;
         CompiledGraph::RUNNER.with_borrow_mut(|slot| *slot = runner);
         let rows = store.rows;
-        let nested = graph.compiled_steps().any(|step| step.nodes);
-        let output = Run::assemble(store, extensions.depth == 0, nested);
+        let output = Run::assemble(store, extensions.depth == 0, whole && extensions.depth > 0);
         let output = match (traced, trace) {
             (true, Some(trace)) if trace.refused.is_some() => {
                 if std::env::var("ZEN_TRACE_COLUMNAR_DEBUG").is_ok_and(|v| v != "0") {

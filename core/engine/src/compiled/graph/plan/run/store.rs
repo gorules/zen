@@ -1,8 +1,9 @@
 use crate::compiled::graph::errors::SharedErrors;
-use crate::compiled::graph::plan::view::{Expr, MaskId, Node, Ref, SlotId, M};
+use crate::compiled::graph::plan::view::{Expr, Level, MaskId, Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{SegPlan, Source};
 use crate::compiled::leaf::{Bits, Dict, Leaf, Records};
 use crate::compiled::shred::Normalizer;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
@@ -10,13 +11,41 @@ use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
-pub(super) type Shredded<'a> = Option<(Rc<Records<'a>>, Rc<[u64]>)>;
+pub(super) type Shredded<'a> = Option<(Rc<Records<'a>>, Rc<[u64]>, bool)>;
+
+pub(super) struct Restated<'r> {
+    rows: &'r [u64],
+    found: OnceCell<Option<Vec<u64>>>,
+}
+
+impl<'r> Restated<'r> {
+    pub(super) fn new(rows: &'r [u64]) -> Self {
+        Self {
+            rows,
+            found: OnceCell::new(),
+        }
+    }
+
+    fn holds<'a>(&self, a: &Shaped<'a>, b: &Shaped<'a>, row: usize) -> bool {
+        self.found
+            .get_or_init(|| Store::restated(a, b, self.rows))
+            .as_ref()
+            .is_some_and(|rows| Bits::get(rows, row))
+    }
+}
 
 pub(super) struct Shaped<'a> {
     leaf: Option<(Leaf<'a>, Rc<[u64]>)>,
     obj: Option<Rc<[u64]>>,
     fields: Vec<(Symbol, Shaped<'a>)>,
     same: Vec<Option<usize>>,
+    order: Vec<(usize, Rc<[u64]>)>,
+}
+
+pub(super) struct Equality {
+    valued: (Option<Vec<u64>>, Option<Vec<u64>>),
+    pairs: Vec<(usize, usize, Equality)>,
+    only: (Vec<usize>, Vec<usize>),
 }
 
 struct Shared<'a> {
@@ -80,6 +109,7 @@ pub(super) struct View<'v> {
 pub(super) type Origin<'s, 'a> = Option<(&'s Leaf<'a>, &'s Option<Rc<[u64]>>)>;
 
 pub(super) struct Group<'a> {
+    pub materialized: bool,
     pub positions: Option<Rc<[usize]>>,
     pub leaves: Vec<Flat<'a>>,
 }
@@ -105,6 +135,9 @@ pub(crate) struct Store<'a> {
     pub(super) rows: usize,
     pub(super) words: usize,
     input: &'a Columns<'a>,
+    // A child may receive a present null from a typed parent slot. Its physical
+    // validity describes non-null values, not which paths the parent supplied.
+    input_presence: &'a [Rc<[u64]>],
     pub(super) slots: Vec<Option<Leaf<'a>>>,
     inputs: Vec<Option<(Column<'a>, std::cell::OnceCell<Leaf<'a>>)>>,
     arena: Vec<u64>,
@@ -142,6 +175,7 @@ impl<'a> Store<'a> {
         seg: &SegPlan,
         input: &'a Columns<'a>,
         dated: Vec<(usize, Leaf<'a>)>,
+        input_presence: &'a [Rc<[u64]>],
     ) -> Self {
         let rows = input.rows;
         let words = rows.div_ceil(64);
@@ -157,7 +191,7 @@ impl<'a> Store<'a> {
                     }
                     (*column, leaf)
                 }),
-                Source::Op => None,
+                Source::Op | Source::Patched(_) => None,
             })
             .collect();
         let (mut arena, mut offsets) = Self::POOL.with_borrow_mut(std::mem::take);
@@ -171,6 +205,7 @@ impl<'a> Store<'a> {
             rows,
             words,
             input,
+            input_presence,
             slots,
             inputs,
             arena,
@@ -265,10 +300,15 @@ impl<'a> Store<'a> {
         else {
             return false;
         };
-        self.input
-            .get(*index)
-            .and_then(|(_, column)| column.resolved_validity())
+        self.input_mask(*index)
             .is_some_and(|(bits, offset)| Bits::range(bits, offset, offset + self.rows, false))
+    }
+
+    fn input_mask(&self, index: usize) -> Option<(&'a [u64], usize)> {
+        match self.input_presence.get(index) {
+            Some(bits) => Some((bits, 0)),
+            None => self.input.get(index)?.1.resolved_validity(),
+        }
     }
 
     fn region(&mut self, seg: &SegPlan, m: M) -> usize {
@@ -298,17 +338,11 @@ impl<'a> Store<'a> {
         let words = self.words;
         let at = match seg.masks.exprs[id as usize] {
             Expr::Validity(slot) => match seg.slots[slot as usize].source {
-                Source::Input(index) => {
-                    match self
-                        .input
-                        .get(index)
-                        .and_then(|(_, c)| c.resolved_validity())
-                    {
-                        Some((bits, offset)) => self.push(&Bits::window(bits, offset, self.rows)),
-                        None => Self::ONES,
-                    }
-                }
-                Source::Op => {
+                Source::Input(index) => match self.input_mask(index) {
+                    Some((bits, offset)) => self.push(&Bits::window(bits, offset, self.rows)),
+                    None => Self::ONES,
+                },
+                Source::Op | Source::Patched(_) => {
                     let bits = self.leaf(slot).validity(self.rows);
                     self.push(&bits)
                 }
@@ -384,6 +418,7 @@ impl<'a> Store<'a> {
         masked
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn shape(&mut self, seg: &SegPlan, node: &Node) -> Shaped<'a> {
         let leaf = node
             .leaf
@@ -405,7 +440,14 @@ impl<'a> Store<'a> {
                     .position(|(_, other)| other == child),
             })
             .collect();
+        let order = node
+            .order
+            .iter()
+            .flat_map(|entries| entries.iter())
+            .map(|&(at, m)| (at, self.mask(seg, m)))
+            .collect();
         Shaped {
+            order,
             leaf,
             obj,
             fields,
@@ -413,6 +455,7 @@ impl<'a> Store<'a> {
         }
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn objects(shape: &Shaped<'a>, rows: usize) -> Vec<Variable> {
         let mut columns: Vec<Vec<Variable>> = Vec::with_capacity(shape.fields.len());
         for (at, (_, child)) in shape.fields.iter().enumerate() {
@@ -428,7 +471,7 @@ impl<'a> Store<'a> {
             };
             columns.push(column);
         }
-        let full = match rows > 1 {
+        let full = match rows > 1 && shape.order.is_empty() {
             true => {
                 let mut map = VariableMap::with_capacity(shape.fields.len());
                 shape.fields.iter().for_each(|(key, _)| {
@@ -465,14 +508,12 @@ impl<'a> Store<'a> {
                     )),
                     _ => {
                         let mut map = VariableMap::with_capacity(shape.fields.len());
-                        for ((key, child), column) in shape.fields.iter().zip(columns.iter_mut()) {
-                            if Self::exists(child, row) {
-                                map.insert(
-                                    key.clone(),
-                                    std::mem::replace(&mut column[row], Variable::Null),
-                                );
-                            }
-                        }
+                        Self::for_fields(shape, row, |at, key, _| {
+                            map.insert(
+                                key.clone(),
+                                std::mem::replace(&mut columns[at][row], Variable::Null),
+                            );
+                        });
                         Variable::from_object(map)
                     }
                 }
@@ -480,17 +521,50 @@ impl<'a> Store<'a> {
             .collect()
     }
 
+    fn for_fields(
+        shape: &Shaped<'a>,
+        row: usize,
+        mut visit: impl FnMut(usize, &Symbol, &Shaped<'a>),
+    ) {
+        let mut field = |at: usize| {
+            let (key, child) = &shape.fields[at];
+            if Self::exists(child, row) {
+                visit(at, key, child);
+            }
+        };
+        if shape.order.is_empty() {
+            (0..shape.fields.len()).for_each(field);
+        } else {
+            for (at, rows) in &shape.order {
+                if Bits::get(rows, row) {
+                    field(*at);
+                }
+            }
+        }
+    }
+
     fn exists(shape: &Shaped<'a>, row: usize) -> bool {
         shape.leaf.as_ref().is_some_and(|(_, p)| Bits::get(p, row))
             || shape.obj.as_ref().is_some_and(|o| Bits::get(o, row))
     }
 
+    fn restated(a: &Shaped<'a>, b: &Shaped<'a>, rows: &[u64]) -> Option<Vec<u64>> {
+        let ((x, p), (y, q)) = (a.leaf.as_ref()?, b.leaf.as_ref()?);
+        let mut both = rows.to_vec();
+        Bits::and(&mut both, p);
+        Bits::and(&mut both, q);
+        super::Run::restatements(x, y, &both)
+    }
+
     pub(super) fn merged(
         a: &Shaped<'a>,
         b: &Shaped<'a>,
+        restated: &Restated,
         rr: bool,
         rb: bool,
         ra: bool,
+        level: Level,
+        read_only: bool,
         row: usize,
     ) -> Option<Variable> {
         if ra {
@@ -509,12 +583,26 @@ impl<'a> Store<'a> {
         match (&patch, Self::exists(a, row)) {
             (Variable::Null, _) => None,
             (Variable::Object(_), true) => {
-                let mut doc = Self::object(a, row);
+                let doc = Self::object(a, row);
                 Some(match doc {
-                    Variable::Object(_) => doc.merge_clone(&patch),
+                    Variable::Object(_) => level.apply(&doc, &patch, read_only),
                     _ => patch,
                 })
             }
+            (Variable::Number(_), true) => Some(match (&a.leaf, restated.holds(a, b, row)) {
+                (Some((leaf, _)), true) => leaf.get(row),
+                _ => patch,
+            }),
+            (Variable::Array(_), true) => Some(
+                a.leaf
+                    .as_ref()
+                    .filter(|(leaf, present)| {
+                        Bits::get(present, row)
+                            && !b.leaf.as_ref().is_some_and(|(other, _)| leaf.same(other))
+                    })
+                    .and_then(|(leaf, _)| leaf.kept(row, &patch))
+                    .unwrap_or(patch),
+            ),
             _ => Some(patch),
         }
     }
@@ -524,6 +612,7 @@ impl<'a> Store<'a> {
         Bits::get(self.bits(at), row)
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn built(&mut self, seg: &SegPlan, node: &Node, row: usize) -> Option<Variable> {
         if let Some(r) = node.leaf {
             if self.held(seg, r.present, row) {
@@ -532,6 +621,9 @@ impl<'a> Store<'a> {
         }
         if !self.held(seg, node.obj?, row) {
             return None;
+        }
+        if node.order.is_some() {
+            return Some(Self::object(&self.shape(seg, node), row));
         }
         let mut map = VariableMap::with_capacity(node.fields.len());
         for (key, child) in &node.fields {
@@ -542,23 +634,92 @@ impl<'a> Store<'a> {
         Some(Variable::from_object(map))
     }
 
+    pub(super) fn equality(a: &Shaped<'a>, b: &Shaped<'a>, rows: usize) -> Equality {
+        let valued = |shape: &Shaped<'a>| shape.leaf.as_ref().map(|(leaf, _)| leaf.valued(rows));
+        let mut pairs = Vec::new();
+        let mut only = (Vec::new(), Vec::new());
+        for (at, (key, x)) in a.fields.iter().enumerate() {
+            match b.fields.iter().position(|(other, _)| other == key) {
+                Some(to) => pairs.push((at, to, Self::equality(x, &b.fields[to].1, rows))),
+                None => only.0.push(at),
+            }
+        }
+        for (at, (key, _)) in b.fields.iter().enumerate() {
+            if !a.fields.iter().any(|(other, _)| other == key) {
+                only.1.push(at);
+            }
+        }
+        Equality {
+            valued: (valued(a), valued(b)),
+            pairs,
+            only,
+        }
+    }
+
+    fn slot<'s>(
+        shape: &'s Shaped<'a>,
+        valued: Option<&Vec<u64>>,
+        row: usize,
+    ) -> Option<(&'s Leaf<'a>, bool)> {
+        shape
+            .leaf
+            .as_ref()
+            .filter(|(_, present)| Bits::get(present, row))
+            .map(|(leaf, _)| (leaf, valued.is_some_and(|bits| Bits::get(bits, row))))
+    }
+
+    pub(super) fn equal(a: &Shaped<'a>, b: &Shaped<'a>, eq: &Equality, row: usize) -> bool {
+        let obj = |shape: &Shaped<'a>| shape.obj.as_ref().is_some_and(|obj| Bits::get(obj, row));
+        match (
+            Self::slot(a, eq.valued.0.as_ref(), row),
+            Self::slot(b, eq.valued.1.as_ref(), row),
+        ) {
+            (Some((_, false)), Some((_, false))) => true,
+            (Some((_, false)), Some(_)) | (Some(_), Some((_, false))) => false,
+            (Some((x, true)), Some((y, true))) => x.get(row) == y.get(row),
+            (Some((_, false)), None) | (None, Some((_, false))) => false,
+            (Some((x, true)), None) => obj(b) && x.get(row) == Self::object(b, row),
+            (None, Some((y, true))) => obj(a) && Self::object(a, row) == y.get(row),
+            (None, None) => match (obj(a), obj(b)) {
+                (false, false) => true,
+                (true, true) => {
+                    eq.only
+                        .0
+                        .iter()
+                        .all(|&at| !Self::exists(&a.fields[at].1, row))
+                        && eq
+                            .only
+                            .1
+                            .iter()
+                            .all(|&at| !Self::exists(&b.fields[at].1, row))
+                        && eq.pairs.iter().all(|(x, y, eq)| {
+                            let (x, y) = (&a.fields[*x].1, &b.fields[*y].1);
+                            match (Self::exists(x, row), Self::exists(y, row)) {
+                                (false, false) => true,
+                                (true, true) => Self::equal(x, y, eq, row),
+                                _ => false,
+                            }
+                        })
+                }
+                _ => false,
+            },
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn object(shape: &Shaped<'a>, row: usize) -> Variable {
         if let Some((leaf, present)) = &shape.leaf {
             if Bits::get(present, row) {
-                return leaf.get(row);
+                return leaf.shared(row);
             }
         }
         if !shape.obj.as_ref().is_some_and(|obj| Bits::get(obj, row)) {
             return Variable::Null;
         }
         let mut map = VariableMap::with_capacity(shape.fields.len());
-        for (key, child) in &shape.fields {
-            let present = child.leaf.as_ref().is_some_and(|(_, p)| Bits::get(p, row))
-                || child.obj.as_ref().is_some_and(|o| Bits::get(o, row));
-            if present {
-                map.insert(key.clone(), Self::object(child, row));
-            }
-        }
+        Self::for_fields(shape, row, |_, key, child| {
+            map.insert(key.clone(), Self::object(child, row));
+        });
         Variable::from_object(map)
     }
 
@@ -683,6 +844,7 @@ impl<'a> Store<'a> {
         Some(out)
     }
 
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn flatten(
         shape: &Shaped<'a>,
         prefix: &str,
@@ -697,7 +859,7 @@ impl<'a> Store<'a> {
             if key.contains('.') {
                 return None;
             }
-            let path: Arc<str> = match prefix.is_empty() {
+            let path: Arc<str> = match root {
                 true => Arc::from(key.as_ref()),
                 false => Arc::from(format!("{prefix}.{key}")),
             };

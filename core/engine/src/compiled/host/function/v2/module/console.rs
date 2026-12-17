@@ -74,25 +74,23 @@ impl Console {
             return Ok(());
         }
 
-        let step1 = args
+        let format: rquickjs::Function = ctx.eval(include_str!("log.js"))?;
+        let lines = args
             .0
             .into_iter()
-            .map(|arg| ctx.json_stringify(arg))
-            .collect::<Result<Vec<Option<rquickjs::String<'js>>>, _>>()?;
-
-        let step2 = step1
-            .into_iter()
-            .map(|s| s.map(|i| i.to_string()).transpose())
-            .collect::<Result<Vec<Option<String>>, _>>()?;
-
-        let step3 = step2
-            .into_iter()
-            .map(|s| s.unwrap_or_default())
-            .collect::<Vec<String>>();
+            .map(|arg| {
+                format.call::<_, String>((arg,)).unwrap_or_else(|error| {
+                    if error.is_exception() {
+                        let _ = ctx.catch();
+                    }
+                    r#""[Unserializable]""#.to_owned()
+                })
+            })
+            .collect();
 
         let mut logs = self.logs.borrow_mut();
         logs.push(Log {
-            lines: step3,
+            lines,
             ms_since_run: self.created_at.elapsed().as_millis() as usize,
         });
 

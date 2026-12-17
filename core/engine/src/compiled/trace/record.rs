@@ -1,5 +1,5 @@
 use super::batch::{Cols, Facts, ResultKeys};
-use super::collect::{Fact, Level};
+use super::collect::Fact;
 use crate::compiled::leaf::Leaf;
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -376,45 +376,38 @@ impl KernelFacts {
     }
 }
 
-pub(crate) type Recording = Level;
-
-#[derive(Default)]
-pub(crate) struct NodeRecorder {
-    fact: RefCell<Fact>,
+/// Capture host data only after the handler has produced its result.
+pub(crate) fn host(result: &crate::compiled::host::NodeResult) -> Fact {
+    let data = match result {
+        Ok(response) => response.trace_data.as_ref(),
+        Err(error) => error.trace.as_ref(),
+    };
+    match data {
+        None | Some(Variable::Null) => Fact::None,
+        Some(value) => Fact::Data(value.clone()),
+    }
 }
 
-impl NodeRecorder {
-    pub(crate) fn data(&self, data: Variable) {
-        self.set(Fact::Data(data));
-    }
+/// The scheduler owns its recorder. Building payloads, cloning selections and
+/// sampling the clock all belong inside the closure, after the disabled check.
+pub(crate) trait Observe<T> {
+    fn record(&mut self, event: impl FnOnce(&mut T));
+}
 
-    pub(crate) fn sub_decision(&self, recording: Recording) {
-        self.set(Fact::Sub(Rc::new(recording)));
-    }
-
-    pub(crate) fn item(&self, data: Option<Variable>) -> Fact {
-        match (self.take(), data) {
-            (Fact::None, Some(data)) => Fact::Data(data),
-            (fact, _) => fact,
+impl<T> Observe<T> for Option<Box<T>> {
+    #[inline]
+    fn record(&mut self, event: impl FnOnce(&mut T)) {
+        if let Some(recorder) = self.as_deref_mut() {
+            event(recorder);
         }
     }
+}
 
-    pub(crate) fn items(&self, items: Vec<Fact>) {
-        self.set(Fact::Items(items.into()));
-    }
-
-    pub(crate) fn take(&self) -> Fact {
-        std::mem::take(&mut *self.fact.borrow_mut())
-    }
-
-    pub(crate) fn finish(self, data: Option<&Variable>) -> Fact {
-        match (self.fact.into_inner(), data) {
-            (Fact::None, Some(data)) if !matches!(data, Variable::Null) => Fact::Data(data.clone()),
-            (fact, _) => fact,
-        }
-    }
-
-    fn set(&self, fact: Fact) {
-        *self.fact.borrow_mut() = fact;
-    }
+#[test]
+fn observation_is_lazy() {
+    let mut trace: Option<Box<usize>> = None;
+    trace.record(|_| panic!("disabled trace evaluated its payload"));
+    trace = Some(Box::new(0));
+    trace.record(|count| *count += 1);
+    assert_eq!(trace.as_deref(), Some(&1));
 }

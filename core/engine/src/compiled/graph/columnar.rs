@@ -5,16 +5,17 @@ use crate::compiled::graph::plan::PlanOutcome;
 use crate::compiled::graph::CompiledGraph;
 use crate::compiled::host::input::dates::DeclaredDates;
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
+use crate::compiled::input::Input;
 use crate::compiled::leaf::Bits;
 use crate::compiled::leaf::Leaf;
 use crate::compiled::leaf::Mask;
 use crate::compiled::output::OutputColumn;
 use crate::compiled::shred::{Normalizer, Shredder};
-use crate::decision_graph::cleaner::{VariableCleaner, ZEN_RESERVED_PROPERTIES};
+use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Columns, Dictionary, Values};
+use zen_expression::lane::Columns;
 use zen_expression::Variable;
 
 #[derive(Default)]
@@ -115,6 +116,25 @@ impl<'a> ColumnarOutput<'a> {
 }
 
 impl ColumnarOutput<'_> {
+    pub(crate) fn interpreted(
+        results: Vec<Result<crate::DecisionGraphResponse, Box<EvaluationError>>>,
+        traced: bool,
+    ) -> Self {
+        if !traced {
+            return Self::from_results(results);
+        }
+        let documents = results
+            .iter()
+            .map(|result| {
+                let trace = result.as_ref().ok()?.trace.as_ref()?;
+                serde_json::to_string(trace)
+                    .ok()
+                    .map(crate::trace::TraceDocument::new)
+            })
+            .collect();
+        Self::from_results(results).rendered(Rendered { documents })
+    }
+
     pub(crate) fn from_results(
         results: Vec<Result<crate::DecisionGraphResponse, Box<EvaluationError>>>,
     ) -> Self {
@@ -223,9 +243,14 @@ impl CompiledGraph {
         &self,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
-        columns: &Columns<'_>,
-        given: Option<&[Variable]>,
+        input: Input<'_, '_, '_>,
     ) -> Admitted<'a> {
+        let Input {
+            columns,
+            originals: given,
+            context,
+            ..
+        } = input;
         let Some(step) = self.input_step() else {
             return Admitted::default();
         };
@@ -258,7 +283,7 @@ impl CompiledGraph {
                 })
                 .collect(),
             dated: validator
-                .map(|(_, schema)| Self::dated(&schema, columns, extensions.context.timezone()))
+                .map(|(_, schema)| Self::dated(&schema, columns, context.timezone()))
                 .unwrap_or_default(),
         }
     }
@@ -288,61 +313,13 @@ impl CompiledGraph {
             .collect()
     }
 
-    fn reserved_inside(value: &Variable) -> bool {
-        match value {
-            Variable::Object(map) => {
-                let map = map.borrow();
-                !map.is_empty()
-                    && (ZEN_RESERVED_PROPERTIES
-                        .iter()
-                        .any(|key| map.get_str(key).is_some())
-                        || map.iter().any(|(_, child)| Self::reserved_inside(child)))
-            }
-            Variable::Array(items) => items.borrow().iter().any(Self::reserved_inside),
-            _ => false,
-        }
-    }
-
-    fn arrays(leaf: &Leaf) -> bool {
-        let any = |v: &Variable| matches!(v, Variable::Array(_));
-        match leaf {
-            Leaf::Any(values) => values.iter().any(any),
-            _ => match leaf.column().values {
-                Values::Any(values) => values.iter().any(any),
-                Values::Dict {
-                    values: Dictionary::Any(values),
-                    ..
-                } => values.iter().any(any),
-                _ => false,
-            },
-        }
-    }
-
-    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>, nested: bool) -> Leaf<'a> {
-        if !leaf.objects() && !(nested && Self::arrays(leaf)) {
-            return leaf.clone();
-        }
-        let reserved = match leaf {
-            Leaf::Any(values) => values.iter().any(Self::reserved_inside),
-            _ => match leaf.column().values {
-                Values::Any(values) => values.iter().any(Self::reserved_inside),
-                Values::Dict {
-                    values: Dictionary::Any(values),
-                    ..
-                } => values.iter().any(Self::reserved_inside),
-                _ => (0..leaf.len()).any(|row| Self::reserved_inside(&leaf.get(row))),
-            },
-        };
+    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
+        let reserved = !leaf.scalar() && leaf.holds_key(ZEN_RESERVED_PROPERTIES);
         if !reserved {
             return leaf.clone();
         }
-        let mut cleaner = VariableCleaner::new();
         let values: Vec<Variable> = (0..leaf.len())
-            .map(|row| {
-                let value = leaf.get(row).deep_clone();
-                cleaner.clean(&value);
-                value
-            })
+            .map(|row| crate::compiled::graph::snapshot::snapshot(&leaf.get(row)))
             .collect();
         match leaf.presence(leaf.len()) {
             Some(present) => Leaf::masked(Leaf::Any(values.into()), &present.into()),
@@ -356,40 +333,14 @@ impl CompiledGraph {
         extensions: &NodeHandlerExtensions,
         columns: &'a Columns<'a>,
     ) -> ColumnarOutput<'a> {
-        if extensions.depth >= extensions.settings.max_depth {
-            return ColumnarOutput::from_results(
-                (0..columns.rows)
-                    .map(|_| Err(Box::new(EvaluationError::DepthLimitExceeded)))
-                    .collect(),
-            );
-        }
-        if Self::clashing(columns) {
-            let inputs = Self::originals(columns, None, None);
-            return Box::pin(self.traced_with(
-                content,
-                extensions,
-                &inputs,
-                |results, batch, _| {
-                    let output = ColumnarOutput::from_results(Self::responses(results, ""));
-                    match batch {
-                        Some(batch) => output.rendered(Rendered::of(batch)),
-                        None => output,
-                    }
-                },
-            ))
-            .await;
-        }
-        let admitted = self.planned_input(content, extensions, columns, None).await;
-        match Box::pin(self.plan().evaluate(
-            self, content, extensions, columns, admitted, true, None, None,
-        ))
+        self.columns_from(
+            content,
+            extensions,
+            Input::native(columns, &extensions.context),
+            None,
+            true,
+        )
         .await
-        {
-            PlanOutcome::Done(output) => output,
-            PlanOutcome::Refused(reason) => {
-                ColumnarOutput::from_results(Self::refused(&reason, columns.rows))
-            }
-        }
     }
 
     fn refused<T>(reason: &str, rows: usize) -> Vec<Result<T, Box<EvaluationError>>> {
@@ -439,31 +390,12 @@ impl CompiledGraph {
             return finish(results, None, "");
         }
         let start = std::time::Instant::now();
-        let shelved = match inputs {
-            [input] => self.single(input),
-            _ => Shredder::rows(inputs),
-        };
+        let shelved = self.layouts.adapt(inputs);
         let columns = shelved.columns();
-        let admitted = self
-            .planned_input(content, extensions, &columns, Some(inputs))
+        let input = Input::rows(&columns, inputs, &shelved, &extensions.context);
+        let mut output = self
+            .columns_from(content, extensions, input, None, true)
             .await;
-        let mut output = match Box::pin(self.plan().evaluate(
-            self,
-            content,
-            extensions,
-            &columns,
-            admitted,
-            true,
-            Some(inputs),
-            None,
-        ))
-        .await
-        {
-            PlanOutcome::Done(output) => output,
-            PlanOutcome::Refused(reason) => {
-                return finish(Self::refused(&reason, inputs.len()), None, "")
-            }
-        };
         let traces = output.traces.take();
         let results = (0..inputs.len())
             .map(|row| match output.errors.get(row).cloned().flatten() {
@@ -501,57 +433,6 @@ impl CompiledGraph {
         .await
     }
 
-    pub(in crate::compiled::graph) async fn traced_child(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        input: Variable,
-        parent: Option<Variable>,
-    ) -> crate::compiled::call::Run {
-        let mut recording =
-            crate::compiled::trace::collect::Level::with_capacity(self.template().clone(), 0);
-        if extensions.depth >= extensions.settings.max_depth {
-            return crate::compiled::call::Run {
-                result: Err(Box::new(EvaluationError::DepthLimitExceeded)),
-                recording,
-            };
-        }
-        let inputs = std::slice::from_ref(&input);
-        let shelved = match &input {
-            Variable::Null => crate::compiled::shred::Shelved::whole(inputs),
-            _ => self.single(&input),
-        };
-        let columns = shelved.columns();
-        let parents = |_: usize| parent.clone();
-        let admitted = self
-            .planned_input(content, extensions, &columns, Some(inputs))
-            .await;
-        let result = match Box::pin(self.plan().evaluate(
-            self,
-            content,
-            extensions,
-            &columns,
-            admitted,
-            true,
-            Some(inputs),
-            Some(&parents),
-        ))
-        .await
-        {
-            PlanOutcome::Done(mut output) => {
-                if let Some(Traced::Columns(batch)) = output.traces.take() {
-                    recording = batch.recorded(0);
-                }
-                match output.errors.first().cloned().flatten() {
-                    Some(error) => Err(Self::unshared(error)),
-                    None => Ok(output.row(0)),
-                }
-            }
-            PlanOutcome::Refused(reason) => Self::refused(&reason, 1).remove(0),
-        };
-        crate::compiled::call::Run { result, recording }
-    }
-
     pub(crate) async fn evaluate_rows(
         &self,
         content: &Arc<Content>,
@@ -559,7 +440,7 @@ impl CompiledGraph {
         inputs: &[Variable],
     ) -> Vec<Result<crate::DecisionGraphResponse, Box<EvaluationError>>> {
         let start = std::time::Instant::now();
-        let shelved = Shredder::rows(inputs);
+        let shelved = self.layouts.adapt(inputs);
         self.shelved(content, extensions, shelved, inputs, start)
             .await
     }
@@ -570,24 +451,32 @@ impl CompiledGraph {
         extensions: &NodeHandlerExtensions,
         inputs: &[Variable],
         parents: &[Option<Variable>],
+        walked: Option<&mut Vec<crate::compiled::trace::collect::Fact>>,
     ) -> Vec<Result<Variable, Rc<EvaluationError>>> {
-        let shelved = match inputs {
-            _ if inputs.iter().any(|input| matches!(input, Variable::Null)) => {
+        // Shredding a child into fresh fields would sever the references
+        // a nested write must share with its parent's pass-through data.
+        let shelved =
+            if self.plan().shared_writes || super::plan::subgraphs::Subgraphs::wanted(self)
+                || inputs.iter().any(|input| matches!(input, Variable::Object(o) if o.borrow().iter().any(|(_,v)| matches!(v,Variable::Object(_) | Variable::Array(_))))) {
                 crate::compiled::shred::Shelved::whole(inputs)
-            }
-            [input] => self.single(input),
-            _ => Shredder::rows(inputs),
-        };
+            } else {
+                crate::compiled::input::nested(inputs)
+            };
         let columns = shelved.columns();
         let parents = |row: usize| parents.get(row).cloned().flatten();
         let mut output = Box::pin(self.columns_from(
             content,
             extensions,
-            &columns,
-            Some(inputs),
+            Input::rows(&columns, inputs, &shelved, &extensions.context),
             Some(&parents),
+            walked.is_some(),
         ))
         .await;
+        if let (Some(walked), Some(Traced::Columns(batch))) = (walked, output.traces.take()) {
+            walked.extend((0..inputs.len()).map(|row| {
+                crate::compiled::trace::collect::Fact::Sub(Rc::new(batch.recorded(row)))
+            }));
+        }
         let errors = std::mem::take(&mut output.errors);
         (0..inputs.len())
             .map(|row| match errors.get(row).cloned().flatten() {
@@ -595,23 +484,6 @@ impl CompiledGraph {
                 None => Ok(output.row(row)),
             })
             .collect()
-    }
-
-    fn single(&self, input: &Variable) -> crate::compiled::shred::Shelved {
-        let seen = self
-            .seen
-            .read()
-            .map(|seen| seen.clone())
-            .unwrap_or_default();
-        let (shelved, fresh) = Shredder::single(input, &seen);
-        if !fresh.is_empty() && seen.len() + fresh.len() <= Self::SEEN {
-            if let Ok(mut guard) = self.seen.write() {
-                if guard.len() == seen.len() {
-                    *guard = seen.iter().chain(&fresh).cloned().collect();
-                }
-            }
-        }
-        shelved
     }
 
     async fn shelved(
@@ -624,7 +496,13 @@ impl CompiledGraph {
     ) -> Vec<Result<crate::DecisionGraphResponse, Box<EvaluationError>>> {
         let columns = shelved.columns();
         let mut output = self
-            .columns_from(content, extensions, &columns, Some(inputs), None)
+            .columns_from(
+                content,
+                extensions,
+                Input::rows(&columns, inputs, &shelved, &extensions.context),
+                None,
+                false,
+            )
             .await;
         let values: Vec<Option<Variable>> = (0..inputs.len())
             .map(|row| {
@@ -662,8 +540,6 @@ impl CompiledGraph {
             .collect()
     }
 
-    const SEEN: usize = 512;
-
     pub(crate) async fn evaluate_row(
         &self,
         content: &Arc<Content>,
@@ -671,7 +547,7 @@ impl CompiledGraph {
         input: Variable,
     ) -> Result<crate::DecisionGraphResponse, Box<EvaluationError>> {
         let start = std::time::Instant::now();
-        let shelved = self.single(&input);
+        let shelved = self.layouts.adapt(std::slice::from_ref(&input));
         self.shelved(
             content,
             extensions,
@@ -720,36 +596,25 @@ impl CompiledGraph {
         extensions: &NodeHandlerExtensions,
         columns: &'a Columns<'a>,
     ) -> ColumnarOutput<'a> {
-        self.columns_from(content, extensions, columns, None, None)
-            .await
-    }
-
-    fn originals(
-        columns: &Columns<'_>,
-        given: Option<&[Variable]>,
-        rows: Option<&[usize]>,
-    ) -> Vec<Variable> {
-        match (given, rows) {
-            (Some(given), Some(rows)) => rows.iter().map(|&row| given[row].deep_clone()).collect(),
-            (Some(given), None) => given.iter().map(Variable::deep_clone).collect(),
-            (None, rows) => {
-                let all = Self::input_data(columns).materialized();
-                match rows {
-                    Some(rows) => rows.iter().map(|&row| all[row].clone()).collect(),
-                    None => all.to_vec(),
-                }
-            }
-        }
+        self.columns_from(
+            content,
+            extensions,
+            Input::native(columns, &extensions.context),
+            None,
+            false,
+        )
+        .await
     }
 
     async fn columns_from<'a>(
         &self,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
-        columns: &'a Columns<'a>,
-        inputs_given: Option<&[Variable]>,
+        input: Input<'a, 'a, '_>,
         parents: Option<crate::compiled::graph::plan::Parents<'_>>,
+        traced: bool,
     ) -> ColumnarOutput<'a> {
+        let columns = input.columns;
         if extensions.depth >= extensions.settings.max_depth {
             return ColumnarOutput::from_results(
                 (0..columns.rows)
@@ -757,25 +622,32 @@ impl CompiledGraph {
                     .collect(),
             );
         }
-        if inputs_given.is_none() && Self::clashing(columns) {
-            let inputs = Self::originals(columns, None, None);
+        if input.originals.is_none() && crate::compiled::input::clashing(columns) {
+            let inputs = Self::input_data(columns).materialized();
+            if traced {
+                return Box::pin(self.traced_with(
+                    content,
+                    extensions,
+                    &inputs,
+                    |results, batch, _| {
+                        let output = ColumnarOutput::from_results(Self::responses(results, ""));
+                        match batch {
+                            Some(batch) => output.rendered(Rendered::of(batch)),
+                            None => output,
+                        }
+                    },
+                ))
+                .await;
+            }
             return ColumnarOutput::from_results(
                 Box::pin(self.evaluate_rows(content, extensions, &inputs)).await,
             );
         }
-        let admitted = self
-            .planned_input(content, extensions, columns, inputs_given)
-            .await;
-        match Box::pin(self.plan().evaluate(
-            self,
-            content,
-            extensions,
-            columns,
-            admitted,
-            false,
-            inputs_given,
-            parents,
-        ))
+        let admitted = self.planned_input(content, extensions, input).await;
+        match Box::pin(
+            self.plan()
+                .evaluate(self, content, extensions, input, admitted, traced, parents),
+        )
         .await
         {
             PlanOutcome::Done(output) => output,
@@ -783,19 +655,5 @@ impl CompiledGraph {
                 ColumnarOutput::from_results(Self::refused(&reason, columns.rows))
             }
         }
-    }
-
-    fn clashing(columns: &Columns<'_>) -> bool {
-        let mut paths: Vec<&str> = columns.iter().map(|(path, _)| *path).collect();
-        if paths.len() > 1 && paths.iter().any(|path| path.is_empty()) {
-            return true;
-        }
-        paths.sort_unstable();
-        paths.windows(2).any(|pair| {
-            pair[0] == pair[1]
-                || pair[1]
-                    .strip_prefix(pair[0])
-                    .is_some_and(|rest| rest.starts_with('.'))
-        })
     }
 }

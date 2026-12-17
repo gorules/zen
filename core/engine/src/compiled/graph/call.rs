@@ -1,21 +1,18 @@
 use super::CompiledGraph;
 use crate::compiled::content::Content;
-use crate::compiled::host::{NodeError, NodeHandlerExtensions, NodeResponse, NodeResult};
+use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::compiled::pinning::Located;
-use crate::compiled::trace::collect::{Fact, Level};
-use crate::compiled::trace::record::NodeRecorder;
 
 use crate::loader::LoaderError;
 use crate::EvaluationError;
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::error::Error;
-use std::future::Future;
 use std::ops::Deref;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{Programs, Session};
 use zen_expression::Variable;
-use zen_types::decision::{TransformAttributes, TransformExecutionMode};
+use zen_types::decision::TransformAttributes;
 
 #[derive(Clone)]
 pub(crate) struct Row<'a> {
@@ -23,7 +20,6 @@ pub(crate) struct Row<'a> {
     pub(crate) input: Variable,
     pub(crate) nodes: Option<Variable>,
     pub(crate) programs: Option<&'a Arc<Programs>>,
-    pub(crate) recorder: Option<&'a NodeRecorder>,
     pub(crate) context: EvaluationContext,
 }
 
@@ -36,16 +32,6 @@ impl Row<'_> {
             session.set_local(Variable::nodes_key(), nodes.clone());
         }
         session
-    }
-
-    pub(crate) fn traced(&self) -> bool {
-        self.recorder.is_some()
-    }
-
-    pub(crate) fn record(&self, record: impl FnOnce(&NodeRecorder)) {
-        if let Some(recorder) = self.recorder {
-            record(recorder);
-        }
     }
 
     pub(crate) fn error(&self, source: impl Into<Box<dyn Error>>) -> NodeError {
@@ -64,73 +50,12 @@ impl Row<'_> {
             }
         }
     }
-
-    pub(crate) async fn transform<F, Fut>(
-        &self,
-        attributes: &TransformAttributes,
-        evaluate: F,
-    ) -> NodeResult
-    where
-        F: Fn(Variable, EvaluationContext) -> Fut,
-        Fut: Future<Output = NodeResult>,
-    {
-        let input = self.source(attributes)?;
-        let output = match attributes.execution_mode {
-            TransformExecutionMode::Single => {
-                let response = evaluate(input, self.context.clone()).await?;
-                if let Some(td) = response.trace_data {
-                    self.record(|recorder| recorder.data(td));
-                }
-                response.output
-            }
-            TransformExecutionMode::Loop => {
-                let input_array_ref = input
-                    .as_array()
-                    .ok_or_else(|| self.error("Expected an array".to_string()))?;
-                let input_array = input_array_ref.borrow().clone();
-                let mut items: Option<Vec<Fact>> =
-                    self.traced().then(|| Vec::with_capacity(input_array.len()));
-                let mut output_array = Vec::with_capacity(input_array.len());
-                for (index, input) in input_array.iter().enumerate() {
-                    let response =
-                        Box::pin(evaluate(input.clone(), self.context.item(index))).await?;
-                    if let (Some(items), Some(recorder)) = (items.as_mut(), self.recorder) {
-                        items.push(recorder.item(response.trace_data));
-                    }
-                    output_array.push(crate::compiled::exact::Attributes::item(
-                        attributes.pass_through,
-                        input,
-                        response.output,
-                    ));
-                }
-                if let Some(items) = items {
-                    self.record(|recorder| recorder.items(items));
-                }
-                Variable::from_array(output_array)
-            }
-        };
-        let output = crate::compiled::exact::Attributes::finish(
-            attributes.output_path.as_deref(),
-            attributes.pass_through,
-            &self.input,
-            output,
-        );
-        Ok(NodeResponse {
-            output,
-            trace_data: None,
-        })
-    }
 }
 
 pub(crate) struct Call<'a> {
     pub(crate) node: &'a str,
     pub(crate) key: &'a str,
     pub(crate) extensions: &'a NodeHandlerExtensions,
-}
-
-pub(crate) struct Run {
-    pub(crate) result: Result<Variable, Box<EvaluationError>>,
-    pub(crate) recording: Level,
 }
 
 pub(crate) enum Load {
@@ -200,6 +125,7 @@ impl Call<'_> {
             &extensions,
             std::slice::from_ref(&input),
             &[parent],
+            None,
         ))
         .await;
         match results.into_iter().next() {
@@ -219,74 +145,21 @@ impl Call<'_> {
         let content = compiled.schemas(graph, self.extensions.loader()).await;
         let extensions = self.sub_extensions(&content, context);
         let inputs = std::slice::from_ref(&input);
-        let mut results = Box::pin(compiled.traced_inputs(&content, &extensions, inputs)).await;
-        Ok(match results.is_empty() {
-            true => Err(Box::new(EvaluationError::DepthLimitExceeded)),
-            false => results.swap_remove(0),
-        })
-    }
-
-    pub(crate) async fn traced(
-        &self,
-        graph: &Arc<Content>,
-        input: Variable,
-        parent: Option<Variable>,
-        context: &EvaluationContext,
-    ) -> Result<Run, Box<dyn Error>> {
-        let compiled = Self::compiled(graph)?;
-        let content = compiled.schemas(graph, self.extensions.loader()).await;
-        let extensions = self.sub_extensions(&content, context);
-        Ok(Box::pin(compiled.traced_child(&content, &extensions, input, parent)).await)
-    }
-
-    pub(crate) async fn node(&self, row: Row<'_>, attributes: &TransformAttributes) -> NodeResult {
-        let loaded: RefCell<Option<Arc<Content>>> = RefCell::new(None);
-        let loaded = &loaded;
-        let id = row.id;
-        let nodes = &row.nodes;
-        let traced = row.traced();
-        let sink = &row;
-        row.transform(attributes, |input, context| async move {
-            let fault = |source: Box<dyn Error>| NodeError::new(id.clone(), source);
-            let cached = loaded.borrow().clone();
-            let graph = match cached {
-                Some(graph) => graph,
-                None => match self.load().await {
-                    Err(error) => return Err(fault(error.into())),
-                    Ok(Load::Kind(kind)) => return Err(fault(Self::kind(self.key, kind))),
-                    Ok(Load::Graph(graph)) => {
-                        *loaded.borrow_mut() = Some(graph.clone());
-                        graph
-                    }
-                },
-            };
-            if !traced {
-                let output = self
-                    .run(&graph, input, nodes.clone(), &context)
-                    .await
-                    .map_err(fault)?;
-                return Ok(NodeResponse {
-                    output,
-                    trace_data: None,
-                });
-            }
-            match self.traced(&graph, input, nodes.clone(), &context).await {
-                Err(source) => Err(fault(source)),
-                Ok(run) => {
-                    let failed = matches!(&run.result, Err(e) if !matches!(**e, EvaluationError::NodeError { .. }));
-                    if !failed {
-                        sink.record(|recorder| recorder.sub_decision(run.recording));
-                    }
-                    match run.result {
-                        Ok(output) => Ok(NodeResponse {
-                            output,
-                            trace_data: None,
-                        }),
-                        Err(error) => Err(fault(error.to_string().into())),
-                    }
-                }
-            }
-        })
-        .await
+        Ok(Box::pin(compiled.traced_with(
+            &content,
+            &extensions,
+            inputs,
+            |mut results, batch, performance| {
+                let result = results
+                    .pop()
+                    .ok_or_else(|| Box::new(EvaluationError::DepthLimitExceeded))??;
+                Ok(crate::DecisionGraphResponse {
+                    performance: performance.to_owned(),
+                    result,
+                    trace: batch.map(|b| b.recorded(0).script_trace()),
+                })
+            },
+        ))
+        .await)
     }
 }

@@ -63,7 +63,10 @@ impl<'a> Run<'_, 'a> {
             .map(|(_, r)| self.store.value(seg, *r))
             .collect();
         let held: Vec<Option<Rc<Records<'a>>>> = match Records::LANE_VIEW {
-            true => leaves.iter().map(Leaf::records).collect(),
+            true => leaves
+                .iter()
+                .map(|leaf| leaf.records().filter(|r| r.viewable()))
+                .collect(),
             false => Vec::new(),
         };
         let parts: Vec<Option<Vec<(&str, Column)>>> = match held.iter().any(Option::is_some) {
@@ -161,9 +164,12 @@ impl<'a> Run<'_, 'a> {
                 .flat_map(|(at, id)| stages[*id as usize].iter().map(move |&stage| (at, stage)))
                 .collect();
         }
-        for (out, (_, source)) in outs.iter_mut().zip(entries.into_iter().flatten()) {
-            if source.contains('$') {
-                out.detach();
+        // Dynamic chains already detach at DollarInsert.
+        if !self.share_snapshots && !program.program().chain {
+            for (out, (_, source)) in outs.iter_mut().zip(entries.into_iter().flatten()) {
+                if source.contains('$') {
+                    out.detach();
+                }
             }
         }
         let traced = matches!(op.program, Program::Expression) && self.probe().is_some();
@@ -171,7 +177,10 @@ impl<'a> Run<'_, 'a> {
         for (slot, out) in op.outs.iter().zip(outs.iter_mut()) {
             let array = Array::from_output(out);
             let leaf = match (uniform, &keyed) {
-                (true, _) => match Self::templated(&array, local) {
+                (true, _) => match (!seg.nested.shared_writes)
+                    .then(|| Self::templated(&array, local))
+                    .flatten()
+                {
                     Some(leaf) => leaf,
                     None => array
                         .broadcast(local)

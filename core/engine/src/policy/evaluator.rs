@@ -266,7 +266,7 @@ impl EvalArtifact {
     }
 }
 
-struct Driver<'a> {
+pub(crate) struct Driver<'a> {
     artifact: &'a EvalArtifact,
     store: &'a Variable,
     env: Variable,
@@ -279,14 +279,14 @@ struct Driver<'a> {
     executions: Vec<BlockExecution>,
 }
 
-enum Pick {
+pub(crate) enum Pick {
     Unconditional,
     Match(MatchSelection),
     Table(TableSelection),
 }
 
 impl Pick {
-    fn collect_reads(&self, plan: &BlockReadPlan, out: &mut Vec<Arc<str>>) {
+    pub(crate) fn collect_reads(&self, plan: &BlockReadPlan, out: &mut Vec<Arc<str>>) {
         match self {
             Pick::Match(selection) => {
                 if let Some(arm_id) = &selection.matched_arm {
@@ -305,20 +305,20 @@ impl Pick {
     }
 }
 
-struct PhaseScope {
-    scoped: Variable,
-    entity_key: Rc<str>,
+pub(crate) struct PhaseScope {
+    pub(crate) scoped: Variable,
+    pub(crate) entity_key: Rc<str>,
 }
 
 impl PhaseScope {
-    fn new(store: &Variable, entity_key: Rc<str>) -> Self {
+    pub(crate) fn new(store: &Variable, entity_key: Rc<str>) -> Self {
         Self {
             scoped: store.depth_clone(1),
             entity_key,
         }
     }
 
-    fn bind(
+    pub(crate) fn bind(
         &self,
         instance: &Variable,
         owner_binding: &Option<(String, Variable)>,
@@ -366,7 +366,7 @@ impl PhaseScope {
     }
 }
 
-enum InstanceSlot {
+pub(crate) enum InstanceSlot {
     Direct,
     Wrapped {
         wrapper: Variable,
@@ -375,7 +375,7 @@ enum InstanceSlot {
 }
 
 impl InstanceSlot {
-    fn write_back(&self, instance: &Variable) {
+    pub(crate) fn write_back(&self, instance: &Variable) {
         let Self::Wrapped {
             wrapper,
             synthetic_owner,
@@ -519,7 +519,10 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn select_pick(rule: &Block, ctx: &ExecutionContext) -> Result<Pick, ExecutionError> {
+    pub(crate) fn select_pick(
+        rule: &Block,
+        ctx: &ExecutionContext,
+    ) -> Result<Pick, ExecutionError> {
         match &rule.kind {
             BlockKind::Match(m) => m.select(ctx).map(Pick::Match),
             BlockKind::DecisionTable(d) => d.select(ctx).map(Pick::Table),
@@ -527,7 +530,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn commit_pick(
+    pub(crate) fn commit_pick(
         rule: &Block,
         ctx: &ExecutionContext,
         pick: &Pick,
@@ -545,6 +548,7 @@ impl<'a> Driver<'a> {
         let isolate = Rc::clone(&self.isolate);
         let env = self.env.shallow_clone();
         let ctx = ExecutionContext {
+            writes: None,
             store: self.store,
             policy_path: &owner.policy_path,
             block_id: &rule.id,
@@ -627,6 +631,7 @@ impl<'a> Driver<'a> {
                         continue;
                     };
                     let ctx = ExecutionContext {
+                        writes: None,
                         store: &phase.scoped,
                         policy_path: &owner.policy_path,
                         block_id: &rule.id,
@@ -668,6 +673,7 @@ impl<'a> Driver<'a> {
             };
             let write_log = (self.trace && self.extras).then(|| RefCell::new(Vec::new()));
             let ctx = ExecutionContext {
+                writes: None,
                 store: &phase.scoped,
                 policy_path: &owner.policy_path,
                 block_id: &rule.id,
@@ -732,7 +738,7 @@ impl<'a> Driver<'a> {
 }
 
 impl Block {
-    fn operand_values(
+    pub(crate) fn operand_values(
         extras: bool,
         reads: &[PropertyRead],
         store: &Variable,

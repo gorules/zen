@@ -1,6 +1,8 @@
 pub(crate) mod bound;
 pub(crate) mod census;
 pub(crate) mod content;
+#[cfg(test)]
+mod controls;
 mod core;
 pub(crate) mod decision;
 pub mod diagnostics;
@@ -8,7 +10,9 @@ pub(crate) mod engine;
 pub(crate) mod exact;
 mod graph;
 pub(crate) mod host;
+mod input;
 mod leaf;
+mod merge;
 mod output;
 pub(crate) mod pinning;
 pub(crate) mod policy;

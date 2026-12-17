@@ -25,22 +25,27 @@ impl<'s, 'a> Pass<'s, 'a> {
     ) -> (Leaves<'a>, Failed) {
         let p = program.program();
         let scalar = Self::scalar(program);
-        let cached = p.site_keys.iter().flatten().any(|key| {
+        let cached = p.reads().any(|key| {
             self.sheet
                 .entities
                 .iter()
-                .position(|e| e.active && e.path.as_ref() == key.as_str())
+                .position(|e| e.active && e.path.as_ref() == key)
                 .is_some_and(|at| {
-                    (!scalar || !self.sheet.entities[at].flat()) && self.escaping(at, program)
+                    // A scalar result can still enumerate a complete record, e.g.
+                    // keys(refs[0]). A typed struct has only value validity and
+                    // cannot distinguish a committed null from an absent field.
+                    let entity = &self.sheet.entities[at];
+                    (!scalar || !entity.flat() || entity.fields.iter().any(|f| !f.input))
+                        && self.escaping(at, program)
                 })
         });
         if cached {
-            for key in p.site_keys.iter().flatten() {
+            for key in p.reads() {
                 if let Some(entity) = self
                     .sheet
                     .entities
                     .iter_mut()
-                    .find(|e| e.active && e.path.as_ref() == key.as_str())
+                    .find(|e| e.active && e.path.as_ref() == key)
                 {
                     if !entity.cached() && crate::compiled::census::Census::on() {
                         crate::compiled::census::Census::record(
@@ -55,7 +60,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
         self.faults.clear();
         let mut failed: Failed = smallvec![false; positions.len()];
-        if p.writes_env || p.chain || p.opaque() || p.rows {
+        if p.needs_scope() {
             if crate::compiled::census::Census::on() {
                 crate::compiled::census::Census::record(
                     "policy rows | scope per row".into(),
@@ -85,10 +90,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             return (smallvec![Leaf::Any(values.into())], failed);
         }
         let shredded: SmallVec<[(usize, usize); 2]> = p
-            .site_keys
-            .iter()
+            .read_sites()
             .filter_map(|key| {
-                let key = key.as_deref().filter(|key| p.itemized(key))?;
+                let key = key.filter(|key| p.itemized(key))?;
                 if self
                     .sheet
                     .entities
@@ -108,10 +112,15 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut chains: Vec<(Arc<str>, Vec<(usize, Arc<str>)>)> = Vec::new();
         let mut rows = false;
         let mut bound: SmallVec<[Binding; 8]> = SmallVec::new();
-        bound.extend(p.site_keys.iter().map(|key| {
-            let slot = match key.as_deref() {
+        bound.extend(p.read_sites().map(|key| {
+            let slot = match key {
                 None => return Binding::Row,
                 Some(key) if let Some(at) = self.field_column(key) => Slot::Evaluated(at),
+                Some(key)
+                    if let Some(at) = (!scalar).then(|| self.sheet.reference(key)).flatten() =>
+                {
+                    Slot::Reference(at)
+                }
                 Some(key) => match self
                     .sheet
                     .entities
@@ -171,6 +180,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     .instants(Some(positions), || p.dated(&entry.path));
                 Some((entry.path.clone(), leaf))
             }
+            Slot::Reference(at) => Some(self.sheet.reference_values(*at)),
             Slot::Composed(at) if cached => {
                 let entity = &self.sheet.entities[*at];
                 let values: Vec<Variable> = (0..self.sheet.rows)
@@ -272,7 +282,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut columns = Columns::with_capacity(self.sheet.rows, used.len());
         for slot in &used {
             match (slot, cached) {
-                (Slot::Entry(_) | Slot::Under(_) | Slot::Evaluated(_), _)
+                (Slot::Entry(_) | Slot::Under(_) | Slot::Evaluated(_) | Slot::Reference(_), _)
                 | (Slot::Composed(_), true) => {
                     if let Some((path, view)) = next_view.next() {
                         columns = columns.column(path.as_ref(), view.column());
@@ -401,7 +411,7 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     pub(super) fn prefer_codes(program: &LaneProgram, outs: &mut Outs) {
         let p = program.program();
-        outs.resize_with(p.outputs.len().max(1), zen_expression::lane::Output::new);
+        outs.resize_with(p.output_count(), zen_expression::lane::Output::new);
         outs.iter_mut()
             .for_each(zen_expression::lane::Output::prefer_codes);
     }

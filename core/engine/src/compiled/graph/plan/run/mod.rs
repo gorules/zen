@@ -1,6 +1,6 @@
 use crate::compiled::census::Census;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::plan::view::{SlotId, M};
+use crate::compiled::graph::plan::view::{Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{JoinMode, Layout, Op, Program, SegEnd, SegPlan};
 use crate::compiled::graph::CompiledGraph;
 use crate::compiled::graph::Host;
@@ -9,7 +9,7 @@ use crate::compiled::leaf::{Bits, Leaf};
 use petgraph::prelude::NodeIndex;
 use std::rc::Rc;
 use std::sync::Arc;
-use store::{Branch, Group, Mark, Pending, Shredded, Store};
+use store::{Branch, Group, Mark, Pending, Restated, Shredded, Store};
 use zen_expression::lane::LaneRunner;
 use zen_expression::Variable;
 
@@ -17,6 +17,7 @@ mod assemble;
 pub(crate) use assemble::PlanOutcome;
 mod child;
 mod dedup;
+mod ending;
 mod fanout;
 mod gather;
 mod lane;
@@ -33,6 +34,8 @@ struct Run<'r, 'a> {
     graph: &'r CompiledGraph,
     layout: &'r Layout,
     runner: LaneRunner,
+    read_only: bool,
+    share_snapshots: bool,
     host: Host<'r>,
     store: Store<'a>,
     failures: Vec<(usize, usize)>,
@@ -66,29 +69,6 @@ impl<'a> Run<'_, 'a> {
     }
 
     #[cold]
-    fn assembled(
-        &mut self,
-        keys: &[Arc<str>],
-        from: &[SlotId],
-        out: SlotId,
-        positions: Option<&Rc<[usize]>>,
-    ) {
-        let leaves: Vec<Leaf<'a>> = from.iter().map(|slot| self.store.leaf(*slot)).collect();
-        let mut values = vec![Variable::Null; self.store.rows];
-        let at: Box<dyn Iterator<Item = usize>> = match positions {
-            Some(positions) => Box::new(positions.iter().copied()),
-            None => Box::new(0..self.store.rows),
-        };
-        for row in at {
-            let object = Variable::empty_object();
-            for (key, leaf) in keys.iter().zip(&leaves) {
-                object.dot_insert_owned(key, leaf.get(row));
-            }
-            values[row] = object;
-        }
-        self.store.slots[out as usize] = Some(Leaf::Any(values.into()));
-    }
-
     async fn walk(&mut self, root: Arc<SegPlan>) {
         let mut stack: Vec<Pending> = vec![Pending {
             branch: Branch {
@@ -117,6 +97,92 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
+    // Each row inserts a field at most once. The output is indexed by
+    // position, then by field, so it is read like any other ordered view.
+    fn compact_order(
+        &mut self,
+        seg: &SegPlan,
+        width: usize,
+        entries: &[(usize, M)],
+        ranks: &[(usize, M)],
+    ) {
+        let mut next = vec![0; self.store.rows];
+        let mut bits = vec![vec![0; self.store.words]; ranks.len()];
+        for &(field, mask) in entries {
+            let rows = self.store.mask(seg, mask);
+            for (word, &active) in rows.iter().enumerate() {
+                Bits::each(active, word * 64, |row| {
+                    let at = next[row] * width + field;
+                    Bits::set(&mut bits[at], row, true);
+                    next[row] += 1;
+                });
+            }
+        }
+        for (&(_, mask), values) in ranks.iter().zip(bits) {
+            self.store.produce(mask, values.into());
+        }
+    }
+
+    fn equal(
+        &mut self,
+        seg: &SegPlan,
+        a: &Node,
+        b: &Node,
+        rows: M,
+        nulls: &[[Ref; 2]],
+        positions: Option<&Rc<[usize]>>,
+    ) -> Vec<u64> {
+        let words = self.store.rows.div_ceil(64);
+        let mut wanted = self.store.mask(seg, rows).to_vec();
+        if let Some(positions) = positions {
+            let mut live = vec![0u64; words];
+            positions
+                .iter()
+                .for_each(|&row| Bits::set(&mut live, row, true));
+            wanted
+                .iter_mut()
+                .zip(&live)
+                .for_each(|(word, live)| *word &= live);
+        }
+        let mut found = vec![0u64; words];
+        if wanted.iter().all(|word| *word == 0) {
+            return found;
+        }
+        let mut null = |side: &Ref, into: &mut [u64]| {
+            let present = self.store.mask(seg, side.present);
+            into.iter_mut()
+                .zip(present.iter())
+                .for_each(|(word, present)| *word &= present);
+            if into.iter().any(|word| *word != 0) {
+                self.store.leaf(side.slot).keep_nulls(into);
+            }
+            into.iter().any(|word| *word != 0)
+        };
+        let mut candidates = vec![0u64; words];
+        for [ours, theirs] in nulls {
+            let mut both = wanted.clone();
+            if null(theirs, &mut both) && null(ours, &mut both) {
+                candidates
+                    .iter_mut()
+                    .zip(&both)
+                    .for_each(|(word, both)| *word |= both);
+            }
+        }
+        if candidates.iter().all(|word| *word == 0) {
+            return found;
+        }
+        let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
+        let eq = Store::equality(&sa, &sb, self.store.rows);
+        for (at, &word) in candidates.iter().enumerate() {
+            Bits::each(word, at * 64, |row| {
+                if Store::equal(&sa, &sb, &eq, row) {
+                    Bits::set(&mut found, row, true);
+                }
+            });
+        }
+        found
+    }
+
     async fn segment(
         &mut self,
         seg: &SegPlan,
@@ -139,43 +205,30 @@ impl<'a> Run<'_, 'a> {
                 }
                 return;
             }
-            if self.trace.is_some() && self.traced_op(seg, op, positions) {
-                continue;
-            }
             match op {
-                Op::Lane(lane) => {
-                    if matches!(lane.program, Program::Expression) {
-                        self.store.laned += 1;
+                Op::Lane(_) | Op::Table(_) | Op::Loop { .. } => {
+                    let observed = self.begin_unit(op);
+                    if Census::on() && !matches!(op, Op::Loop { .. }) {
+                        self.timed(seg, op, positions);
+                    } else {
+                        self.unit(seg, op, positions);
                     }
-                    match Census::on() {
-                        true => self.timed(seg, op, positions),
-                        false => self.lane(seg, lane, positions, true),
-                    }
-                }
-                Op::Table(table) => {
-                    self.store.laned += 1;
-                    match Census::on() {
-                        true => self.timed(seg, op, positions),
-                        false => self.table(seg, table, positions),
+                    if let Some((node, start)) = observed {
+                        self.finish_unit(node, start, positions);
                     }
                 }
                 Op::Rows(op) => {
                     Census::begin();
-                    let start = std::time::Instant::now();
+                    let start = self.trace.as_ref().map(|_| std::time::Instant::now());
                     Box::pin(self.rows(seg, op, positions)).await;
-                    self.timed_rows(op.node, start);
+                    if let Some(start) = start {
+                        self.timed_rows(op.node, start);
+                    }
                     if Census::on() {
                         self.counted(op, positions);
                     }
                 }
-                Op::Loop {
-                    node,
-                    list,
-                    out,
-                    nodes,
-                } => self.looped(seg, *node, *list, *out, nodes, positions),
                 Op::Fail { node, message } => self.fail(*node, message, positions),
-                Op::Assemble { keys, from, out } => self.assembled(keys, from, *out, positions),
                 Op::Child(op) => {
                     Census::begin();
                     Box::pin(self.child(seg, op, positions)).await;
@@ -196,7 +249,7 @@ impl<'a> Run<'_, 'a> {
                         parts.clear();
                         parts.extend(leaves.iter().map(|leaf| leaf.get(row)));
                         values[row] = match mode {
-                            JoinMode::Ending => GraphWalker::merge_ending(parts.iter()),
+                            JoinMode::Ending => ending::merge(&parts),
                             JoinMode::Merge => GraphWalker::merge_values(parts.iter()),
                         };
                     }
@@ -205,19 +258,50 @@ impl<'a> Run<'_, 'a> {
                 Op::Select { a, b, take, out } => {
                     let (a, b) = (self.store.value(seg, *a), self.store.value(seg, *b));
                     let take = self.store.mask(seg, *take);
-                    if Bits::none(&take)
-                        || Rc::ptr_eq(&take, &self.store.ones)
-                        || *take == *self.store.ones
+                    self.store.slots[*out as usize] = Some(self.pick(a, b, take));
+                }
+                Op::Settle {
+                    a,
+                    b,
+                    take,
+                    rows,
+                    out,
+                } => {
+                    let (a, b) = (self.store.value(seg, *a), self.store.value(seg, *b));
+                    let take = self.store.mask(seg, *take);
+                    let rows = self.store.mask(seg, *rows);
+                    let take = Self::settled(&a, &b, take, &rows);
+                    self.store.slots[*out as usize] = Some(self.pick(a, b, take));
+                }
+                Op::CompactOrder {
+                    width,
+                    entries,
+                    ranks,
+                } => {
+                    self.compact_order(seg, *width, entries, ranks);
+                }
+                Op::PrivateInput(slot) => {
+                    let input = self.store.leaf(*slot);
+                    if !seg.nested.shared_writes
+                        && !matches!(
+                            input.column().values,
+                            zen_expression::lane::Values::Struct { .. }
+                                | zen_expression::lane::Values::List { .. }
+                        )
                     {
-                        let chosen = match Bits::none(&take) {
-                            true => a,
-                            false => b,
-                        };
-                        self.store.slots[*out as usize] = Some(chosen);
                         continue;
                     }
-                    self.store.slots[*out as usize] =
-                        Some(Self::chosen(&a, &b, &take, self.store.rows));
+                    let values = (0..self.store.rows)
+                        .map(|row| {
+                            let value = input.get(row);
+                            if self.parents.is_some() {
+                                value
+                            } else {
+                                value.deep_clone()
+                            }
+                        })
+                        .collect();
+                    self.store.slots[*slot as usize] = Some(Leaf::Any(values));
                 }
                 Op::Materialize { node, out } => {
                     let shape = self.store.shape(seg, node);
@@ -229,20 +313,25 @@ impl<'a> Run<'_, 'a> {
                     b,
                     parts,
                     present,
+                    level,
                     out,
                 } => {
                     let (sa, sb) = (self.store.shape(seg, a), self.store.shape(seg, b));
                     let [rr, rb, ra] = parts.map(|m| self.store.mask(seg, m));
                     let rows = self.store.rows;
+                    let restated = Restated::new(&rr);
                     let mut bits = vec![0u64; rows.div_ceil(64)];
                     let values: Vec<Variable> = (0..rows)
                         .map(|row| {
                             let value = Store::merged(
                                 &sa,
                                 &sb,
+                                &restated,
                                 Bits::get(&rr, row),
                                 Bits::get(&rb, row),
                                 Bits::get(&ra, row),
+                                *level,
+                                self.read_only,
                                 row,
                             );
                             if value.is_some() {
@@ -254,6 +343,16 @@ impl<'a> Run<'_, 'a> {
                     self.store.slots[*out as usize] = Some(Leaf::Any(values.into()));
                     self.store.produce(*present, bits.into());
                 }
+                Op::Equal {
+                    a,
+                    b,
+                    rows,
+                    nulls,
+                    out,
+                } => {
+                    let bits = self.equal(seg, a, b, *rows, nulls, positions);
+                    self.store.produce(*out, bits.into());
+                }
                 Op::Null { out } => {
                     self.store.slots[*out as usize] = Some(Leaf::nulls(self.store.rows));
                 }
@@ -262,11 +361,9 @@ impl<'a> Run<'_, 'a> {
                 } => {
                     self.store.slots[*out as usize] = Some(Leaf::nulls(self.store.rows));
                 }
-                Op::Empty {
-                    out, present, bare, ..
-                } => {
+                Op::Empty { out, present, .. } => {
                     let wanted = self.store.mask(seg, *present);
-                    if *bare && wanted.iter().all(|word| *word == 0) {
+                    if Bits::none(&wanted) {
                         self.store.vacant.push(*out);
                     }
                     let values: Vec<Variable> = (0..self.store.rows)
@@ -311,6 +408,7 @@ impl<'a> Run<'_, 'a> {
                     false => self.flattened(refs[0].1, positions),
                 };
                 self.store.groups.push(Group {
+                    materialized: true,
                     positions: positions.cloned(),
                     leaves,
                 });
@@ -331,6 +429,7 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect();
                 self.store.groups.push(Group {
+                    materialized: false,
                     positions: positions.cloned(),
                     leaves,
                 });
@@ -360,11 +459,65 @@ impl<'a> Run<'_, 'a> {
         );
     }
 
+    // Dictionaries and record columns can share a template across rows or
+    // rebuild it on each read. Once writable, each row needs a stable value.
+    fn retain_output(&mut self, slot: SlotId, table: bool) {
+        let Some(leaf) = &self.store.slots[slot as usize] else {
+            return;
+        };
+        if leaf.scalar() || (!table && matches!(leaf, Leaf::Any(_))) {
+            return;
+        }
+        // A later write can distinguish formerly equal dictionary entries.
+        self.store.hints.retain(|(source, _, _)| *source != slot);
+        let values = (0..self.store.rows)
+            .map(|row| {
+                let value = leaf.get(row);
+                if table {
+                    value.deep_clone()
+                } else {
+                    value
+                }
+            })
+            .collect();
+        self.store.slots[slot as usize] = Some(Leaf::Any(values));
+    }
+
+    #[inline]
     fn unit(&mut self, seg: &SegPlan, op: &Op, positions: Option<&Rc<[usize]>>) {
         match op {
-            Op::Lane(lane) => self.lane(seg, lane, positions, true),
-            Op::Table(table) => self.table(seg, table, positions),
-            _ => {}
+            Op::Lane(lane) => {
+                self.store.laned += usize::from(matches!(lane.program, Program::Expression));
+                self.lane(seg, lane, positions, true);
+            }
+            Op::Table(table) => {
+                self.store.laned += 1;
+                self.table(seg, table, positions);
+                for &slot in &table.outs {
+                    // Returning an object from a table produces an independent
+                    // value. A pass-through patch can observe this via null deletes.
+                    if seg.nested.shared_writes
+                        || (!matches!(table.mode, super::TableMode::Rows)
+                            && self.store.slots[slot as usize]
+                                .as_ref()
+                                .is_some_and(Leaf::objects))
+                    {
+                        self.retain_output(slot, true);
+                    }
+                }
+            }
+            Op::Loop {
+                node,
+                list,
+                out,
+                nodes,
+            } => {
+                self.looped(seg, *node, *list, *out, nodes, positions);
+                if seg.nested.shared_writes {
+                    self.retain_output(*out, false);
+                }
+            }
+            _ => unreachable!("only kernels are dispatched as units"),
         }
     }
 }

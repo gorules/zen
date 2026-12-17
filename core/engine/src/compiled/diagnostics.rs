@@ -51,3 +51,17 @@ pub fn evaluation_diagnostics(
 ) -> Vec<crate::workspace::Diagnostic> {
     workspace.evaluation_diagnostics(entry)
 }
+
+/// Aggregate physical work since the previous call. Counts cover selected
+/// operators. Bytes describe the specified buffers, excluding heap descendants.
+pub fn movement() -> Vec<Movement> {
+    crate::compiled::census::Census::take_movement()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Movement {
+    pub operation: &'static str,
+    pub calls: u64,
+    pub rows: u64,
+    pub bytes: u64,
+}

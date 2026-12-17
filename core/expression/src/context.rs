@@ -424,6 +424,7 @@ struct Shared {
     now: OnceCell<Instant>,
     stamp: OnceCell<Arc<str>>,
     timezone: Tz,
+    timezone_pinned: bool,
     batch: bool,
     streams: RefCell<Streams>,
 }
@@ -441,6 +442,7 @@ impl Shared {
             now: pinned.now.map_or_else(OnceCell::new, OnceCell::from),
             stamp: OnceCell::new(),
             timezone: pinned.timezone.unwrap_or_else(system_timezone),
+            timezone_pinned: pinned.timezone.is_some(),
             batch,
             streams: RefCell::new(streams),
         }
@@ -629,6 +631,10 @@ impl EvaluationContext {
         self.shared.zone()
     }
 
+    pub fn timezone_pinned(&self) -> bool {
+        self.shared.timezone_pinned
+    }
+
     pub fn timezone(&self) -> Tz {
         self.shared.timezone
     }
@@ -639,6 +645,18 @@ impl EvaluationContext {
 
     pub fn stream(&self, row: usize) -> Stream {
         self.rows.pick(&self.shared, row).resolve(&self.shared)
+    }
+
+    /// The outer request owning this row, including nested loop items.
+    pub fn request_stream(&self, row: usize) -> Stream {
+        let mut stream = self.stream(row);
+        while let Stream::Item(_) = stream {
+            let Some(parent) = self.shared.streams.borrow().parent(stream) else {
+                break;
+            };
+            stream = parent;
+        }
+        stream
     }
 
     pub fn is_direct(&self) -> bool {
@@ -733,6 +751,7 @@ impl EvaluationContext {
             now: self.shared.now.clone(),
             stamp: self.shared.stamp.clone(),
             timezone: self.shared.timezone,
+            timezone_pinned: self.shared.timezone_pinned,
             batch: self.shared.batch,
             streams: RefCell::new(streams.rewound()),
         };

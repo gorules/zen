@@ -1,5 +1,6 @@
 use crate::compiled::host::graph::walker::GraphWalker;
 use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf, Mask};
+use crate::compiled::merge::Merge;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -81,7 +82,14 @@ struct Derived {
 
 impl Derived {
     fn of(segments: &[Segments]) -> Derived {
-        let nest = Nested::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0);
+        // The cached tree is walked recursively for every observed row.
+        // Deep paths use Layer::insert, which walks segments iteratively.
+        const MAX_CACHED_DEPTH: usize = 128;
+        let nest = if segments.iter().all(|path| path.len() <= MAX_CACHED_DEPTH) {
+            Nested::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0)
+        } else {
+            None
+        };
         let mut tops: Vec<(Symbol, Vec<usize>)> = Vec::new();
         for (index, parts) in segments.iter().enumerate() {
             let Some(top) = parts.first() else {
@@ -252,7 +260,7 @@ impl<'a> Layer<'a> {
             }
             Variable::Object(_) => {
                 let merged = match current.get(key) {
-                    Some(existing @ Variable::Object(_)) => existing.clone().merge_clone(value),
+                    Some(existing @ Variable::Object(_)) => existing.merge_nested(value),
                     _ => value.clone(),
                 };
                 current.insert(key.clone(), merged);
@@ -399,7 +407,7 @@ impl<'a> Layer<'a> {
             None => before(),
             Some(Variable::Null) => Some(None),
             Some(value @ Variable::Object(_)) => Some(match before()? {
-                Some(mut existing @ Variable::Object(_)) => Some(existing.merge_clone(&value)),
+                Some(existing @ Variable::Object(_)) => Some(existing.merge_nested(&value)),
                 _ => Some(value),
             }),
             Some(value) => Some(Some(value)),
@@ -967,7 +975,7 @@ impl<'a> Data<'a> {
         let Variable::Object(_) = before else {
             return None;
         };
-        Some(before.clone().merge_clone(&layer.object(row)))
+        Some(before.clone().patch_value(&layer.object(row)))
     }
 
     pub fn partial(&self, path: &str) -> Leaf<'a> {
@@ -1023,17 +1031,24 @@ impl<'a> Data<'a> {
     }
 
     pub fn materialized(&self) -> Col {
-        let build = || match &self.origin {
-            Some(origin) => {
-                let before = origin.materialized();
-                (0..self.len())
-                    .map(|row| match origin.nulled(row) {
-                        true => self.materialize_row(row),
-                        false => before[row].clone(),
-                    })
-                    .collect()
+        let build = || {
+            crate::compiled::census::Census::movement(
+                "graph object slots",
+                self.len(),
+                self.len() * std::mem::size_of::<Variable>(),
+            );
+            match &self.origin {
+                Some(origin) => {
+                    let before = origin.materialized();
+                    (0..self.len())
+                        .map(|row| match origin.nulled(row) {
+                            true => self.materialize_row(row),
+                            false => before[row].clone(),
+                        })
+                        .collect()
+                }
+                None => (0..self.len()).map(|r| self.materialize_row(r)).collect(),
             }
-            None => (0..self.len()).map(|r| self.materialize_row(r)).collect(),
         };
         match (self.whole(), &self.whole) {
             (Some(whole), _) => whole.clone(),
@@ -1253,7 +1268,7 @@ impl<'a> Data<'a> {
                 let next: Col = (0..count)
                     .map(|row| match &before[row] {
                         value @ Variable::Object(_) => {
-                            value.clone().merge_clone(&layer.object(row))
+                            value.clone().patch_value(&layer.object(row))
                         }
                         _ => layer.object(row),
                     })
@@ -1394,7 +1409,7 @@ impl<'a> Data<'a> {
                     true => (Some(values.clone()), Vec::new(), Vec::new()),
                     false => {
                         let merged: Col = (0..count)
-                            .map(|row| values[row].clone().merge_clone(&layer.object(row)))
+                            .map(|row| values[row].clone().patch_value(&layer.object(row)))
                             .collect();
                         return Data::plain(rows.clone(), merged);
                     }
@@ -1482,8 +1497,8 @@ impl<'a> Data<'a> {
                                 (false, _) => self.resolve(path, row),
                                 (true, value @ Variable::Object(_)) => {
                                     match self.resolve(path, row) {
-                                        mut existing @ Variable::Object(_) => {
-                                            existing.merge_clone(&value)
+                                        existing @ Variable::Object(_) => {
+                                            existing.merge_nested(&value)
                                         }
                                         _ => value,
                                     }
@@ -1903,6 +1918,24 @@ impl<'a> Data<'a> {
         }
     }
 
+    // A patch can delete the last leaf of an object without deleting the
+    // object. The leaf index alone then cannot distinguish {} from a missing
+    // parent. Only the affected key needs to be read from the layer history.
+    fn may_hide_empty_object(&self, top: &str) -> bool {
+        let Shape::Patched { base, layers, .. } = &self.shape else {
+            return false;
+        };
+        // Without a base the first layer describes the original record.
+        let patches = layers.iter().skip(usize::from(base.is_none()));
+        patches.filter(|layer| !layer.flat).any(|layer| {
+            layer.under(top).iter().any(|&index| {
+                layer.segments[index].len() > 1
+                    && (0..self.len())
+                        .any(|row| layer.has(index, row) && layer.columns[index].null(row))
+            })
+        })
+    }
+
     pub fn edits(
         &self,
         input: &Data<'a>,
@@ -1946,7 +1979,9 @@ impl<'a> Data<'a> {
                         .any(|(path, _)| DotPath::under(path, &layer.paths[index]))
                 });
                 let kind = match own.as_slice() {
-                    _ if reserved || repeated || deeper => EditKind::Dynamic,
+                    _ if reserved || repeated || deeper || input.may_hide_empty_object(top) => {
+                        EditKind::Dynamic
+                    }
                     [] => EditKind::Dynamic,
                     [index] if layer.paths[*index] == *top => match under.is_empty() {
                         true => EditKind::Flat {

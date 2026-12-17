@@ -336,7 +336,7 @@
     [{n: 5, v: "x"}, {k: 2, t: "array", tags: ["x"]}],
     [{n: 5, v: null}, {k: 2, t: "array", tags: [null]}],
     [{n: 5}, {k: 2, t: "array", tags: [null]}],
-    {input: {n: 0}, output: {k: "dflt", t: "array", tags: []}, note: "bug: the walker leaves out an empty `[]` collect column instead of writing [] (#7)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release walker leaves out empty collect columns; compiled gives the intended result"}},
+    [{n: 0}, {k: "dflt", t: "null"}],
   ],
 }
 
@@ -543,6 +543,23 @@
     [{items: [{v: ""}, {v: 0}, {v: false}]}, {keyed: 3, n: 3, nulls: 0}],
     [{items: []}, {keyed: 0, n: 0, nulls: 0}],
     [{items: [null]}, {keyed: 1, n: 1, nulls: 1}],
+  ],
+}
+
+{
+  name: "loop: a field copied from a key some items lack stays as null in closures",
+  graph: {
+    nodes: [
+      {expression: "p", inputField: "items", outputPath: "out", executionMode: "loop", fields: {k: "v"}},
+      {expression: "obs", fields: {
+        keyed: "len(filter(out, 'k' in keys(#)))",
+        keys: "map(out, keys(#))",
+      }},
+    ],
+  },
+  cases: [
+    [{items: [{v: 1}, {}]}, {keyed: 2, keys: [["k"], ["k"]]}],
+    [{items: [{v: 1}, {v: 2}, {w: 3}]}, {keyed: 3, keys: [["k"], ["k"], ["k"]]}],
   ],
 }
 

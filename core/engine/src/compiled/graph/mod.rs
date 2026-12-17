@@ -1,6 +1,7 @@
 mod batched;
 pub(crate) mod call;
 mod plan;
+mod snapshot;
 mod state;
 mod step;
 pub use columnar::ColumnarOutput;
@@ -30,7 +31,7 @@ pub struct CompiledGraph {
     dictionaries: bool,
     plan: OnceLock<plan::Plan>,
     template: OnceLock<Arc<crate::compiled::trace::collect::Template>>,
-    seen: std::sync::RwLock<Arc<[Arc<str>]>>,
+    layouts: super::input::GraphLayouts,
 }
 
 pub struct CompiledPlan(Result<CompiledGraph, Invalid>);

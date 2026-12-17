@@ -335,7 +335,12 @@ async fn policy_batches_leave_the_callers_contexts_unchanged() {
     let lazy = DecisionEngine::default().with_loader(loader.clone());
     let compiled = DecisionEngine::default().with_loader(loader);
     compiled.compile();
-    for engine in [lazy, compiled] {
+    for engine in [
+        lazy.clone(),
+        compiled.clone(),
+        lazy.compiled_engine(),
+        compiled.compiled_engine(),
+    ] {
         let contexts = shared_customer_contexts();
         let results = engine
             .evaluate_batch("policy", &contexts, EvaluationOptions::default())
@@ -364,4 +369,221 @@ async fn policy_batches_leave_the_callers_contexts_unchanged() {
         .map(|r| r.expect("evaluates").output.to_value())
         .collect();
     assert_untouched(&contexts, results);
+}
+
+#[tokio::test]
+async fn dynamic_policy_resolves_imports_once_per_batch_even_on_failure() {
+    use std::sync::Mutex;
+    use zen_engine::{loader::LoaderError, EngineVersion, EvaluationError};
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let engine = DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .with_closure_loader(move |key| {
+            let mut calls = seen.lock().unwrap();
+            calls.push(key.clone());
+            let mut policy = customer_policy();
+            policy["imports"] = json!(["common"]);
+            let response = match key.as_str() {
+                "policy" => Ok(Arc::new(document(policy))),
+                "common" if calls.len() == 2 => Ok(Arc::new(document(dictionary_policy(
+                    &[],
+                    "tiers",
+                    &[("a", "A")],
+                )))),
+                _ => Err(LoaderError::NotFound(key)),
+            };
+            async move { response }
+        });
+    let inputs = shared_customer_contexts();
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    assert!(engine
+        .evaluate_batch("policy", &[], options)
+        .await
+        .is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    let results = engine.evaluate_batch("policy", &inputs, options).await;
+    assert_eq!(calls.lock().unwrap().as_slice(), ["policy", "common"]);
+    assert_eq!(results.len(), inputs.len());
+    assert_untouched(
+        &inputs,
+        results
+            .into_iter()
+            .map(|result| {
+                let response = result.unwrap();
+                assert!(response.trace.is_some());
+                response.result.to_value()
+            })
+            .collect(),
+    );
+    let results = engine.evaluate_batch("policy", &inputs, options).await;
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["policy", "common", "policy", "common"]
+    );
+    assert_eq!(results.len(), inputs.len());
+    for result in results {
+        assert!(
+            matches!(*result.unwrap_err(), EvaluationError::LoaderError(LoaderError::NotFound(ref key)) if key == "common")
+        );
+    }
+}
+
+#[tokio::test]
+async fn version_controls_engine_decision_and_workspace_bulk_calls() {
+    use zen_engine::{
+        columns::{Column, Columns, Values},
+        policy::EvaluateRequest,
+        EngineVersion,
+    };
+    let graph = document(json!({
+        "nodes": [graph_node("in", "inputNode",json!({})),
+            graph_node("calc", "expressionNode",json!({"expressions":[{"id":"e","key":"score","value":"customer.score * 2"}]})),
+            graph_node("out", "outputNode",json!({}))],
+        "edges":[edge("e1","in","calc"),edge("e2","calc","out")]
+    }));
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add("graph", graph.clone());
+    let mut engine = DecisionEngine::default().with_loader(loader);
+    let mut workspace = zen_engine::Workspace::new();
+    workspace.set_policy("policy", serde_json::from_value(customer_policy()).unwrap());
+    let path = Arc::from("policy");
+    let inputs = shared_customer_contexts();
+    let options = EvaluationOptions {
+        trace: true,
+        ..Default::default()
+    };
+    let columns = Columns::new(3).column("customer.score", Column::new(Values::I64(&[20, 20, 20])));
+    for version in [EngineVersion::V1, EngineVersion::V2, EngineVersion::V1] {
+        engine.set_version(version);
+        workspace.set_version(version);
+        let legacy = version == EngineVersion::V1;
+        let decision = engine.create_decision(Arc::new(graph.clone())).unwrap();
+        for results in [
+            engine.evaluate_batch("graph", &inputs, options).await,
+            decision.evaluate_batch(&inputs, options).await,
+        ] {
+            for result in results {
+                let response = result.unwrap();
+                assert_eq!(response.result.to_value()["score"], 40);
+                assert_eq!(response.trace.unwrap().as_graph().is_some(), legacy);
+            }
+        }
+        let requests = inputs
+            .iter()
+            .map(|input| EvaluateRequest {
+                input: input.clone(),
+                policy_path: Arc::from("policy"),
+                goals: Vec::new(),
+                trace: true,
+            })
+            .collect::<Vec<_>>();
+        for result in workspace.evaluate_batch(&requests) {
+            assert_eq!(result.unwrap().trace.unwrap().as_legacy().is_some(), legacy);
+        }
+        let graph_out = decision.evaluate_columns(&columns, options).await;
+        let policy_out = workspace
+            .evaluate_columns_pinned(&path, &[], &columns, &options)
+            .unwrap();
+        for row in 0..3 {
+            assert_eq!(graph_out.row(row).to_value()["score"], 40);
+            assert_eq!(policy_out.row(row).to_value()["customer"]["base"], 40);
+            let trace: Value = serde_json::from_str(&graph_out.trace_json(row).unwrap()).unwrap();
+            assert_eq!(trace.get("calc").is_some(), legacy);
+            let trace: Value = serde_json::from_str(&policy_out.trace_json(row).unwrap()).unwrap();
+            assert!(trace["executions"].is_array());
+            assert_eq!(trace.get("engineVersion").is_some(), legacy);
+            assert_eq!(trace.get("kind").is_some(), !legacy);
+        }
+    }
+}
+
+#[test]
+fn projected_policy_groups_keep_presence_order_errors_and_trace_ownership() {
+    use zen_engine::{
+        columns::{Column, Columns, Values},
+        policy::EvaluateRequest,
+        EngineVersion,
+    };
+    let n = 131;
+    let mut workspace = zen_engine::Workspace::new().with_version(EngineVersion::V2);
+    let mut policy = customer_policy();
+    policy["blocks"].as_array_mut().unwrap().push(json!({
+        "id":"draw","type":"expression","props":{"data":{"key":"customer.draw","value":"rand(1000000)"}}
+    }));
+    workspace.set_policy("policy", serde_json::from_value(policy).unwrap());
+    let path: Arc<str> = Arc::from("policy");
+    let scores: Vec<_> = (0..n as i64).collect();
+    let mut present = vec![u64::MAX; 3];
+    present[1] &= !(1 << 3);
+    let fields = [(
+        "score",
+        Column::with_validity(Values::I64(&scores), &present, 3),
+    )];
+    let extra: Vec<_> = (0..n)
+        .map(|i| {
+            Variable::from(match i % 4 {
+                0 => Value::Null,
+                1 => json!({}),
+                2 => json!({"a":[2,1,2]}),
+                _ => json!({"b":i}),
+            })
+        })
+        .collect();
+    let mask = [0xdddddddddddddddd; 3];
+    let columns = Columns::new(n)
+        .column(
+            "customer",
+            Column::new(Values::Struct {
+                fields: &fields,
+                len: n,
+            }),
+        )
+        .column(
+            "other.value",
+            Column::with_validity(Values::Any(&extra), &mask, 1),
+        );
+    let options = EvaluationOptions {
+        trace: true,
+        seed: Some(42),
+        ..Default::default()
+    };
+    let requests: Vec<_> = (0..n)
+        .map(|row| EvaluateRequest {
+            policy_path: path.clone(),
+            goals: Vec::new(),
+            input: columns.row(row),
+            trace: true,
+        })
+        .collect();
+    let expected = workspace.evaluate_batch_pinned(&requests, &options);
+    let result = workspace
+        .evaluate_columns_pinned(&path, &[], &columns, &options)
+        .unwrap();
+    let mut encoded = String::new();
+    result.write_rows(&mut encoded);
+    let encoded: Vec<Value> = encoded
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (row, reference) in expected.into_iter().enumerate() {
+        assert_eq!(reference.is_err(), row == 64, "row {row}");
+        assert_eq!(
+            result.errors[row].is_some(),
+            reference.is_err(),
+            "row {row}"
+        );
+        if let Ok(reference) = reference {
+            let value = reference.output.to_value();
+            assert_eq!(result.row(row).to_value(), value, "row {row}");
+            assert_eq!(encoded[row], value, "serialized row {row}");
+            let trace = result.traces().unwrap().document(row).unwrap().to_value();
+            let expected = reference.trace.unwrap().as_v1().unwrap().to_value();
+            assert_eq!(trace["executions"], expected["executions"], "row {row}");
+        }
+        assert_eq!(columns.row(row).to_value(), requests[row].input.to_value());
+    }
 }

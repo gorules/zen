@@ -16,6 +16,23 @@ fn object_fields_keep_assignments_and_their_reads_together() {
     assert!(LaneProgram::object_fields("{a: (o.k = 2; o.k), b: o.k}").is_none());
 }
 
+#[test]
+fn dotted_assignment_shares_within_a_row_but_never_with_the_caller_or_other_lanes() {
+    let original = json!({"items": [{"child": {"n": 1}}]});
+    let shared = Variable::from(original.clone());
+    let scopes = [Scope::new(shared.clone()), Scope::new(shared.clone())];
+    let program = LaneProgram::compile(
+        "x = items[0]; x.child.n = 9; [x.child.n, items[0].child.n]",
+        ExpressionKind::Standard,
+    )
+    .unwrap();
+    let mut runner = LaneRunner::new();
+    for result in runner.evaluate(&program, &conformance::Spec::context(), &scopes) {
+        assert_eq!(result.unwrap().to_value(), json!([9, 9]));
+    }
+    assert_eq!(shared.to_value(), original);
+}
+
 struct Case {
     expression: String,
     input: Value,
@@ -3931,6 +3948,9 @@ fn lane_struct_lists_match_the_stack_vm() {
         "map(accounts, #.balance)",
         "map(accounts, #.active)",
         "filter(accounts, (#.balance ?? 0) > 100)",
+        "[filter(accounts, true)]",
+        "{kept: [filter(accounts, #.active)]}",
+        "[cap, {kept: filter(accounts, (#.balance ?? 0) > 100)}]",
         "map(accounts, #)",
         "accounts[0].balance",
         "map(accounts, #.meta.score)",

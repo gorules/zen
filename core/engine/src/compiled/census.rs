@@ -67,3 +67,37 @@ impl Census {
         }
     }
 }
+
+use super::diagnostics::Movement;
+
+impl Census {
+    fn volumes() -> &'static Mutex<BTreeMap<&'static str, Movement>> {
+        static VOLUMES: OnceLock<Mutex<BTreeMap<&'static str, Movement>>> = OnceLock::new();
+        VOLUMES.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    #[inline]
+    pub fn movement(operation: &'static str, rows: usize, bytes: usize) {
+        if Self::on() {
+            Self::accumulate(operation, rows, bytes);
+        }
+    }
+
+    #[cold]
+    fn accumulate(operation: &'static str, rows: usize, bytes: usize) {
+        if let Ok(mut volumes) = Self::volumes().lock() {
+            let tally = volumes.entry(operation).or_default();
+            tally.operation = operation;
+            tally.calls += 1;
+            tally.rows += rows as u64;
+            tally.bytes += bytes as u64;
+        }
+    }
+
+    pub fn take_movement() -> Vec<Movement> {
+        Self::volumes()
+            .lock()
+            .map(|mut map| std::mem::take(&mut *map).into_values().collect())
+            .unwrap_or_default()
+    }
+}

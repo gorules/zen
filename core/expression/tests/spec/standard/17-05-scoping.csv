@@ -285,24 +285,24 @@ expression (string);input (json 5);output (json 5);note
 "y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); y";{list: [{v: 0}]};[{v: 0, pos: false}]
 "y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); y";{list: []};[]
 "y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); y";{list: [{}]};[{pos: false}]
-"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); list";{list: [{v: 1}, {v: -1}]};[{v: 1}, {v: -1}];bug: a dotted assignment on a closure local writes through into the input element
-"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); list";{list: [{v: 0}]};[{v: 0}];bug: a dotted assignment on a closure local writes through into the input element
+"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); list";{list: [{v: 1}, {v: -1}]};[{v: 1}, {v: -1}];bug: [alias-write] a dotted assignment on a closure local writes through into the input element
+"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); list";{list: [{v: 0}]};[{v: 0}];bug: [alias-write] a dotted assignment on a closure local writes through into the input element
 "y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); list";{list: []};[]
-"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); list";{list: [{}]};[{}];bug: a dotted assignment on a closure local writes through into the input element
-"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); map(list, #.pos)";{list: [{v: 1}, {v: -1}]};[null, null];bug: a dotted assignment on a closure local writes through into the input element
-"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); map(list, #.pos)";{list: [{v: 0}]};[null];bug: a dotted assignment on a closure local writes through into the input element
+"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); list";{list: [{}]};[{}];bug: [alias-write] a dotted assignment on a closure local writes through into the input element
+"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); map(list, #.pos)";{list: [{v: 1}, {v: -1}]};[null, null];bug: [alias-write] a dotted assignment on a closure local writes through into the input element
+"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); map(list, #.pos)";{list: [{v: 0}]};[null];bug: [alias-write] a dotted assignment on a closure local writes through into the input element
 "y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); map(list, #.pos)";{list: []};[]
-"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); map(list, #.pos)";{list: [{}]};[null];bug: a dotted assignment on a closure local writes through into the input element
+"y = map(list, (t = #; t.pos = (t.v ?? 0) > 0; t)); map(list, #.pos)";{list: [{}]};[null];bug: [alias-write] a dotted assignment on a closure local writes through into the input element
 # Top-level aliases of input objects must not write through
-"out = order; out.total = sum(order.lines ?? []); order";{order: {id: 1, lines: [1, 2]}};{id: 1, lines: [1, 2]};bug: a dotted assignment through an alias mutates the shared input object in place
-"out = order; out.total = sum(order.lines ?? []); order";{order: {}};{};bug: a dotted assignment through an alias mutates the shared input object in place
-"out = order; out.total = sum(order.lines ?? []); order";{order: {total: 5}};{total: 5};bug: a dotted assignment through an alias mutates the shared input object in place
+"out = order; out.total = sum(order.lines ?? []); order";{order: {id: 1, lines: [1, 2]}};{id: 1, lines: [1, 2]};bug: [alias-write] a dotted assignment through an alias mutates the shared input object in place
+"out = order; out.total = sum(order.lines ?? []); order";{order: {}};{};bug: [alias-write] a dotted assignment through an alias mutates the shared input object in place
+"out = order; out.total = sum(order.lines ?? []); order";{order: {total: 5}};{total: 5};bug: [alias-write] a dotted assignment through an alias mutates the shared input object in place
 "out = order; out.total = sum(order.lines ?? []); out";{order: {id: 1, lines: [1, 2]}};{id: 1, lines: [1, 2], total: 3}
 "out = order; out.total = sum(order.lines ?? []); out";{order: {}};{total: 0}
 "out = order; out.total = sum(order.lines ?? []); out";{order: {total: 5}};{total: 0}
-"out = order; out.total = sum(order.lines ?? []); order.total";{order: {id: 1, lines: [1, 2]}};null;bug: a dotted assignment through an alias mutates the shared input object in place
-"out = order; out.total = sum(order.lines ?? []); order.total";{order: {}};null;bug: a dotted assignment through an alias mutates the shared input object in place
-"out = order; out.total = sum(order.lines ?? []); order.total";{order: {total: 5}};5;bug: a dotted assignment through an alias mutates the shared input object in place
+"out = order; out.total = sum(order.lines ?? []); order.total";{order: {id: 1, lines: [1, 2]}};null;bug: [alias-write] a dotted assignment through an alias mutates the shared input object in place
+"out = order; out.total = sum(order.lines ?? []); order.total";{order: {}};null;bug: [alias-write] a dotted assignment through an alias mutates the shared input object in place
+"out = order; out.total = sum(order.lines ?? []); order.total";{order: {total: 5}};5;bug: [alias-write] a dotted assignment through an alias mutates the shared input object in place
 "out = order; out.total = sum(order.lines ?? [])";{order: {id: 1, lines: [1, 2]}};{out: {id: 1, lines: [1, 2], total: 3}}
 "out = order; out.total = sum(order.lines ?? [])";{order: {}};{out: {total: 0}}
 "out = order; out.total = sum(order.lines ?? [])";{order: {total: 5}};{out: {total: 0}}

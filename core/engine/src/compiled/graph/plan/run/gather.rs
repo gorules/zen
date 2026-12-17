@@ -1,8 +1,10 @@
 use super::store::View;
 use super::Run;
 use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal, Store as Buffer};
+use rust_decimal::Decimal;
 use std::rc::Rc;
-use zen_expression::lane::{Column, Dictionary, Values};
+use zen_expression::lane::{Column, Dictionary, Kind, Values};
+use zen_expression::Variable;
 
 impl<'a> Run<'_, 'a> {
     pub(super) fn coded_gather<'v>(
@@ -197,6 +199,158 @@ impl<'a> Run<'_, 'a> {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn pick(&self, a: Leaf<'a>, b: Leaf<'a>, take: Rc<[u64]>) -> Leaf<'a> {
+        if Bits::none(&take) {
+            return a;
+        }
+        if Rc::ptr_eq(&take, &self.store.ones) || *take == *self.store.ones {
+            return b;
+        }
+        Self::chosen(&a, &b, &take, self.store.rows)
+    }
+
+    pub(super) fn settled(a: &Leaf<'a>, b: &Leaf<'a>, take: Rc<[u64]>, rows: &[u64]) -> Rc<[u64]> {
+        let mut rows = rows.to_vec();
+        Bits::and(&mut rows, &take);
+        let Some(restated) = Self::restatements(a, b, &rows) else {
+            return take;
+        };
+        let mut kept = take.to_vec();
+        for row in Bits::rows(&restated) {
+            Bits::set(&mut kept, row, false);
+        }
+        Rc::from(kept)
+    }
+
+    pub(super) fn restatements(a: &Leaf<'a>, b: &Leaf<'a>, rows: &[u64]) -> Option<Vec<u64>> {
+        if Bits::none(rows) || a.aliases(b) {
+            return None;
+        }
+        let (x, y) = (a.column().resolved(), b.column().resolved());
+        if !Self::settles(&x, &y) {
+            return None;
+        }
+        let pairs = Self::pairs(&x, &y);
+        if pairs
+            .as_ref()
+            .is_some_and(|(_, cells)| !cells.contains(&true))
+        {
+            return None;
+        }
+        let restated = |row: usize| match &pairs {
+            Some((width, cells)) => {
+                x.valid(row)
+                    && y.valid(row)
+                    && x.code(row)
+                        .zip(y.code(row))
+                        .and_then(|(c, d)| cells.get(c * width + d))
+                        .is_some_and(|cell| *cell)
+            }
+            None => Self::restated(&x, row, &y, row),
+        };
+        let mut found: Option<Vec<u64>> = None;
+        for row in Bits::rows(rows) {
+            if restated(row) {
+                Bits::set(found.get_or_insert_with(|| vec![0; rows.len()]), row, true);
+            }
+        }
+        found
+    }
+
+    fn numeric(column: &Column) -> bool {
+        match column.values {
+            Values::Any(values) => values
+                .iter()
+                .any(|value| matches!(value, Variable::Number(_))),
+            Values::Struct { .. } | Values::List { .. } => false,
+            Values::Dict { values, .. } => Self::numeric(&values.column()),
+            _ => column.kind() == Kind::Num,
+        }
+    }
+
+    fn arrays(column: &Column) -> bool {
+        match column.values {
+            Values::Any(values) => values.iter().any(|v| matches!(v, Variable::Array(_))),
+            Values::List { .. } => true,
+            Values::Dict { values, .. } => Self::arrays(&values.column()),
+            _ => false,
+        }
+    }
+
+    pub(super) fn settles(x: &Column, y: &Column) -> bool {
+        (Self::arrays(x) && Self::arrays(y))
+            || Self::numeric(x)
+                && Self::numeric(y)
+                && match (x.values, y.values) {
+                    (Values::I64(_), Values::I64(_)) => false,
+                    (Values::Scaled { scale: p, .. }, Values::Scaled { scale: q, .. }) => p != q,
+                    _ => true,
+                }
+    }
+
+    fn pairs(x: &Column, y: &Column) -> Option<(usize, Vec<bool>)> {
+        let (Values::Dict { values: p, .. }, Values::Dict { values: q, .. }) = (x.values, y.values)
+        else {
+            return None;
+        };
+        let (p, q) = (p.column(), q.column());
+        let (n, m) = (p.len(), q.len());
+        (n * m <= 256).then(|| {
+            let cells = (0..n * m)
+                .map(|k| Self::restated(&p, k / m, &q, k % m))
+                .collect();
+            (m, cells)
+        })
+    }
+
+    pub(super) fn restated(a: &Column, i: usize, b: &Column, j: usize) -> bool {
+        if !a.valid(i) || !b.valid(j) {
+            return false;
+        }
+        // An equal list keeps the original elements, including decimal scales.
+        if matches!(a.values, Values::List { .. })
+            || matches!(a.values, Values::Any(v) if matches!(v.get(i), Some(Variable::Array(_))))
+        {
+            return a.variable(i) == b.variable(j);
+        }
+        match (Self::form(a, i), Self::form(b, j)) {
+            (Some((m, s, x)), Some((n, t, y))) => {
+                (s != t || x != y) && Self::same_number((m, s), (n, t))
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn form(column: &Column, row: usize) -> Option<(i128, u32, bool)> {
+        let decimal = |d: &Decimal| (d.mantissa(), d.scale(), d.is_sign_negative());
+        match column.values {
+            Values::Scaled { mant, scale } => {
+                let m = *mant.get(row)?;
+                Some((m.into(), (*scale.get(row)?).into(), m < 0))
+            }
+            Values::I64(values) => values.get(row).map(|n| ((*n).into(), 0, *n < 0)),
+            Values::Dec(values) => values.get(row).map(decimal),
+            Values::Any(values) => match values.get(row)? {
+                Variable::Number(n) => Some(decimal(n)),
+                _ => None,
+            },
+            _ => column.number(row).as_ref().map(decimal),
+        }
+    }
+
+    fn same_number((m, s): (i128, u32), (n, t): (i128, u32)) -> bool {
+        let (low, high, gap) = match s.cmp(&t) {
+            std::cmp::Ordering::Less => (m, n, t - s),
+            std::cmp::Ordering::Greater => (n, m, s - t),
+            std::cmp::Ordering::Equal => return m == n,
+        };
+        10i128
+            .checked_pow(gap)
+            .and_then(|factor| low.checked_mul(factor))
+            .is_some_and(|value| value == high)
     }
 
     pub(super) fn chosen(a: &Leaf<'a>, b: &Leaf<'a>, take: &[u64], rows: usize) -> Leaf<'a> {

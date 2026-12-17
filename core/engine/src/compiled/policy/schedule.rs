@@ -1,10 +1,9 @@
-use crate::compiled::core::segments::Children;
+use crate::compiled::core::segments::{BranchBudget, Children};
 use crate::compiled::policy::artifact::Artifact as EvalArtifact;
 use crate::policy::blocks::{Block, BlockKind, BlockReadPlan, ConditionalReads};
 use crate::workspace::types::BlockRef;
 use ahash::{HashMap, HashSet};
 use std::sync::Arc;
-use zen_types::path::DotPath;
 
 pub(crate) type Demand = Arc<[Arc<str>]>;
 
@@ -24,6 +23,7 @@ pub(crate) enum End {
 
 pub(crate) struct Segment {
     pub(crate) path: Arc<[Demand]>,
+    pub(crate) start: usize,
     pub(crate) events: Vec<Event>,
     pub(crate) end: End,
 }
@@ -32,6 +32,7 @@ impl Segment {
     pub(crate) fn finished() -> Self {
         Self {
             path: Arc::from([]),
+            start: 0,
             events: Vec::new(),
             end: End::Finish,
         }
@@ -42,18 +43,13 @@ pub(crate) struct Blocks {
     pub(crate) refs: Vec<BlockRef>,
     pub(crate) rules: Vec<Arc<Block>>,
     index: HashMap<BlockRef, usize>,
-    pools: Vec<Pool>,
-}
-
-struct Pool {
-    path: Arc<str>,
-    target: Arc<str>,
-    writers: Vec<(Arc<str>, BlockRef)>,
+    pub(super) dependencies: Vec<Demand>,
+    derived: HashSet<Arc<str>>,
 }
 
 impl Blocks {
-    pub(crate) fn new(artifact: &EvalArtifact, roots: &[Arc<str>]) -> Self {
-        let mut entries: Vec<(&BlockRef, &Arc<Block>)> = artifact.rule_by_ref.iter().collect();
+    pub(crate) fn new(artifact: &EvalArtifact) -> Self {
+        let mut entries: Vec<(&BlockRef, &Arc<Block>)> = artifact.rules().collect();
         entries.sort_by(|(a, _), (b, _)| {
             (a.policy_path.as_ref(), a.block_id.as_ref())
                 .cmp(&(b.policy_path.as_ref(), b.block_id.as_ref()))
@@ -65,64 +61,42 @@ impl Blocks {
             .enumerate()
             .map(|(i, r)| (r.clone(), i))
             .collect();
-        let pools = Self::pools(artifact, roots);
+        // Share the exact same alias-expanded paths with the scheduler
+        // and the optimizer. Conditional reads stay on Select until chosen.
+        let dependencies = refs
+            .iter()
+            .map(|r| {
+                artifact
+                    .read_plans
+                    .get(r)
+                    .map_or_else(|| Arc::from([]), |plan| plan.unconditional.clone())
+            })
+            .collect();
+        let derived = artifact
+            .eval_graph
+            .writers()
+            .map(|(path, _)| path.clone())
+            .collect();
         Self {
             refs,
             rules,
             index,
-            pools,
+            dependencies,
+            derived,
         }
     }
 
-    fn pools(artifact: &EvalArtifact, roots: &[Arc<str>]) -> Vec<Pool> {
-        let mut settled: HashSet<&BlockRef> = HashSet::default();
-        let mut paths: Vec<&Arc<str>> = roots.iter().collect();
-        while let Some(path) = paths.pop() {
-            for writer in artifact.writers_of_longest_prefix(path) {
-                if settled.insert(writer) {
-                    if let Some(plan) = artifact.read_plans.get(writer) {
-                        paths.extend(plan.unconditional.iter());
-                    }
-                }
+    pub(super) fn derived(&self, path: &str) -> bool {
+        let mut key = path;
+        loop {
+            if self.derived.contains(key) {
+                return true;
+            }
+            match key.rsplit_once('.') {
+                Some((parent, _)) => key = parent,
+                None => return false,
             }
         }
-        artifact
-            .reference_fields
-            .iter()
-            .map(|field| {
-                let mut writers: Vec<(Arc<str>, BlockRef)> = artifact
-                    .eval_graph
-                    .writers()
-                    .filter(|(path, writer)| {
-                        DotPath::within(path, &field.target) && settled.contains(writer)
-                    })
-                    .map(|(path, writer)| (path.clone(), writer.clone()))
-                    .collect();
-                writers.sort_by(|a, b| a.0.cmp(&b.0));
-                Pool {
-                    path: field.path.clone(),
-                    target: field.target.clone(),
-                    writers,
-                }
-            })
-            .collect()
-    }
-
-    fn writers<'a>(&'a self, artifact: &'a EvalArtifact, prop: &str) -> Vec<&'a BlockRef> {
-        let mut writers: Vec<&BlockRef> = artifact.writers_of_longest_prefix(prop).iter().collect();
-        for pool in &self.pools {
-            let target: Arc<str> = match DotPath::tail(prop, &pool.path) {
-                Some(rest) => Arc::from(format!("{}.{rest}", pool.target)),
-                None if DotPath::within(&pool.path, prop) => pool.target.clone(),
-                None => continue,
-            };
-            for (path, writer) in &pool.writers {
-                if DotPath::overlaps(path, &target) && !writers.contains(&writer) {
-                    writers.push(writer);
-                }
-            }
-        }
-        writers
     }
 
     pub(crate) fn idle(
@@ -134,7 +108,7 @@ impl Blocks {
         let mut demanded: Option<Vec<&BlockRef>> = None;
         let mut quiet = |paths: &[Arc<str>]| {
             paths.iter().all(|path| {
-                let writers = self.writers(artifact, path);
+                let writers = artifact.writers_of_longest_prefix(path);
                 if writers.is_empty() {
                     return true;
                 }
@@ -159,7 +133,7 @@ impl Blocks {
         let mut seen: Vec<&BlockRef> = Vec::new();
         let mut paths: Vec<&Arc<str>> = plan.unconditional.iter().collect();
         while let Some(path) = paths.pop() {
-            for writer in self.writers(artifact, path) {
+            for writer in artifact.writers_of_longest_prefix(path) {
                 if seen.contains(&writer) {
                     continue;
                 }
@@ -193,8 +167,8 @@ struct Sim<'a> {
 
 impl Sim<'_> {
     fn demand(&mut self, prop: &str) -> Result<(), Stop> {
-        let (artifact, blocks) = (self.artifact, self.blocks);
-        for owner in blocks.writers(artifact, prop) {
+        let artifact = self.artifact;
+        for owner in artifact.writers_of_longest_prefix(prop) {
             self.run_block(owner)?;
         }
         Ok(())
@@ -217,10 +191,8 @@ impl Sim<'_> {
 
     fn inner(&mut self, owner: &BlockRef, block: usize) -> Result<(), Stop> {
         let plan = self.artifact.read_plans.get(owner);
-        if let Some(plan) = plan {
-            for path in plan.unconditional.iter() {
-                self.demand(path)?;
-            }
+        for path in self.blocks.dependencies[block].iter() {
+            self.demand(path)?;
         }
         let rule = &self.blocks.rules[block];
         if Blocks::selects(rule) {
@@ -252,7 +224,7 @@ pub(crate) struct Replay<'a> {
 }
 
 impl Replay<'_> {
-    pub(crate) fn segment(&self, script: &[Demand]) -> Segment {
+    pub(crate) fn segment(&self, script: &[Demand], budget: BranchBudget) -> Segment {
         let mut sim = Sim {
             artifact: self.artifact,
             blocks: self.blocks,
@@ -269,16 +241,18 @@ impl Replay<'_> {
             .iter()
             .try_for_each(|root| sim.demand(root))
             .is_ok();
-        let events = sim.events.split_off(sim.start.min(sim.events.len()));
+        let start = sim.start.min(sim.events.len());
+        let events = sim.events.split_off(start);
         let end = match (finished, sim.stopped) {
             (false, Some(block)) => End::Branch {
                 block,
-                children: Children::new(),
+                children: Children::new(budget),
             },
             _ => End::Finish,
         };
         Segment {
             path: script.into(),
+            start,
             events,
             end,
         }

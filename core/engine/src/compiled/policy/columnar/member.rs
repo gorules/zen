@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::Fault;
-use zen_expression::lane::{Binding, Column, Columns, Dictionary, Kind, LaneProgram, Values};
+use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneProgram, Values};
 use zen_expression::vm::VMError;
 use zen_expression::{Scope, Variable};
 use zen_types::path::DotPath;
@@ -50,17 +50,6 @@ impl<'p> Programs<'p> {
 
     pub(super) fn any(&self, mut test: impl FnMut(&'p LaneProgram) -> bool) -> bool {
         !self.all(|program| !test(program))
-    }
-
-    pub(super) fn list(&self) -> SmallVec<[&'p LaneProgram; 4]> {
-        match self {
-            Programs::Native(programs) => programs.clone(),
-            Programs::Table(table) => {
-                let mut programs = SmallVec::new();
-                table.programs_into(&mut programs);
-                programs
-            }
-        }
     }
 }
 
@@ -344,7 +333,7 @@ impl<'s, 'a> Pass<'s, 'a> {
 
     fn scoped(program: &LaneProgram) -> bool {
         let p = program.program();
-        p.writes_env || p.chain || p.opaque() || p.rows
+        p.needs_scope()
     }
 
     fn visible(&self, at: usize, program: &LaneProgram) -> bool {
@@ -357,8 +346,10 @@ impl<'s, 'a> Pass<'s, 'a> {
         let seen =
             |path: &str| path != &*entity.path && Sheet::related(path, &entity.path).is_some();
         Self::scoped(program)
-            || program.program().site_keys.iter().flatten().any(|key| {
-                match DotPath::tail(key, &entity.name) {
+            || program
+                .program()
+                .reads()
+                .any(|key| match DotPath::tail(key, &entity.name) {
                     Some(field) => owner.is_some_and(|owner| {
                         DotPath::within(field, owner)
                             && match DotPath::tail(field, owner).filter(|rest| !rest.is_empty()) {
@@ -367,10 +358,9 @@ impl<'s, 'a> Pass<'s, 'a> {
                                 None => true,
                             }
                     }),
-                    None if **key == *entity.name => owner.is_some(),
+                    None if key == entity.name.as_ref() => owner.is_some(),
                     None => key.starts_with('$') || seen(key),
-                }
-            })
+                })
     }
 
     pub(super) fn phases(&self, at: usize, kids: &[usize], parents: &[usize]) -> Vec<Scope> {
@@ -420,10 +410,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                 self.visible(at, program)
                     || program
                         .program()
-                        .site_keys
-                        .iter()
-                        .flatten()
-                        .any(|key| **key == *entity.path)
+                        .reads()
+                        .any(|key| key == entity.path.as_ref())
                         && !Self::siblings(program, &entity.path, &entity.name, &keys)
             })
         })
@@ -501,26 +489,16 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn scalar(program: &LaneProgram) -> bool {
-        let p = program.program();
-        let regs = match p.outputs.is_empty() {
-            true => std::slice::from_ref(&p.out),
-            false => p.outputs.as_slice(),
-        };
-        regs.iter().all(|r| {
-            matches!(
-                p.kinds.get(*r as usize),
-                Some(Kind::Num | Kind::Bool | Kind::Str)
-            )
-        })
+        program.program().scalar_outputs()
     }
 
     fn liftable(&self, at: usize, program: &LaneProgram, parents: &Rc<[usize]>) -> bool {
         let p = program.program();
         !p.draws
             && Self::scalar(program)
-            && p.site_keys.iter().all(|key| {
+            && p.read_sites().all(|key| {
                 matches!(
-                    self.site(at, key.as_deref(), parents),
+                    self.site(at, key, parents),
                     Member::Root(_)
                         | Member::Under(_)
                         | Member::List(_)
@@ -627,10 +605,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             return (smallvec::smallvec![Leaf::Any(values.into())], failed);
         }
         let nested: SmallVec<[(usize, usize); 1]> = p
-            .site_keys
-            .iter()
+            .read_sites()
             .filter_map(|key| {
-                let key = key.as_deref().filter(|key| p.itemized(key))?;
+                let key = key.filter(|key| p.itemized(key))?;
                 let Member::Field(field) = self.site(at, Some(key), parents) else {
                     return None;
                 };
@@ -644,12 +621,12 @@ impl<'s, 'a> Pass<'s, 'a> {
         let identity = self.identity(at, kids);
         let mut scoped = false;
         let mut bound: smallvec::SmallVec<[Binding; 8]> = smallvec::SmallVec::new();
-        bound.extend(p.site_keys.iter().map(|key| {
-            let name: &str = key.as_deref().unwrap_or("");
+        bound.extend(p.read_sites().map(|key| {
+            let name: &str = key.unwrap_or("");
             if let Some(position) = views.iter().position(|(k, _)| *k == name) {
                 return Binding::Column(position);
             }
-            let leaf = match self.site(at, key.as_deref(), parents) {
+            let leaf = match self.site(at, key, parents) {
                 Member::Field(field) => match nested.iter().find(|(f, _)| *f == field) {
                     Some(&(_, listed)) => {
                         let entity = self.listed[listed].entity.as_ref();
@@ -933,8 +910,13 @@ impl<'s, 'a> Pass<'s, 'a> {
         leaf: Leaf<'a>,
         kids: &Rc<[usize]>,
     ) {
-        self.wrote(key, &leaf, kids);
+        self.wrote(key, &leaf, kids, Some(at));
         if let Some(Some(field)) = self.field_of(at, key) {
+            // Lists returned earlier can alias these materialized items.
+            // Their identity is stable but their projected columns are stale.
+            if self.sheet.entities[at].cached() {
+                self.listed.clear();
+            }
             self.sheet.entities[at].write(field.clone(), Self::settled(leaf), kids);
             self.sheet.relink(at, &field);
         }
@@ -1001,7 +983,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 }
                 self.members_raised(block, &parents, faults, Self::asserted);
                 self.member_fail(&parents, &failing);
-                self.tested(&truths, &kids);
+                self.tested(&truths, &kids, Some(at));
                 let bits = Self::folded(ir, &truths, kids.len());
                 let leaf = Leaf::typed(Array::parts(
                     crate::compiled::leaf::Store::Bool(bits),

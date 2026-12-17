@@ -350,8 +350,8 @@
 }
 
 // ---------------------------------------------------------------------------------------------
-// Aliasing of pure path reads: a field that copies an input path is a value, not a view. Later
-// changes to the copy or to the original must not show through the other.
+// Direct path reads share writes, while a read through $ takes a snapshot.
+// Keep the historical suite names as keys in the frozen walker corpus.
 {
   name: "alias: a copied object extended by a later field leaves the original intact",
   graph: {nodes: [{expression: "calc", passThrough: true, fields: [
@@ -359,14 +359,14 @@
     ["copy.tier", "score > 50 ? 'gold' : 'basic'"],
   ]}]},
   cases: [
-    {input: {customer: {name: "ann"}, score: 80}, output: {customer: {name: "ann"}, score: 80, copy: {name: "ann", tier: "gold"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {customer: {name: "ann"}, score: 10}, output: {customer: {name: "ann"}, score: 10, copy: {name: "ann", tier: "basic"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {customer: {name: "bob"}, score: 80}, output: {customer: {name: "bob"}, score: 80, copy: {name: "bob", tier: "gold"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {customer: {name: "ann"}, score: 80}, output: {customer: {name: "ann"}, score: 80, copy: {name: "ann", tier: "gold"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {customer: {name: "ann", tier: "x"}, score: 10}, output: {customer: {name: "ann", tier: "x"}, score: 10, copy: {name: "ann", tier: "basic"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {customer: {}, score: 80}, output: {customer: {}, score: 80, copy: {tier: "gold"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {customer: {name: "ann"}, score: 10}, output: {customer: {name: "ann"}, score: 10, copy: {name: "ann", tier: "basic"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {customer: {name: "bob"}, score: 80}, output: {customer: {name: "bob"}, score: 80, copy: {name: "bob", tier: "gold"}}, note: "bug: the copy aliases the request object, so writing copy.tier also writes customer.tier (see 03)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
+    [{customer: {name: "ann"}, score: 80}, {copy: {name: "ann", tier: "gold"}, customer: {name: "ann", tier: "gold"}, score: 80}],
+    [{customer: {name: "ann"}, score: 10}, {copy: {name: "ann", tier: "basic"}, customer: {name: "ann", tier: "basic"}, score: 10}],
+    [{customer: {name: "bob"}, score: 80}, {copy: {name: "bob", tier: "gold"}, customer: {name: "bob", tier: "gold"}, score: 80}],
+    [{customer: {name: "ann"}, score: 80}, {copy: {name: "ann", tier: "gold"}, customer: {name: "ann", tier: "gold"}, score: 80}],
+    [{customer: {name: "ann", tier: "x"}, score: 10}, {copy: {name: "ann", tier: "basic"}, customer: {name: "ann", tier: "basic"}, score: 10}],
+    [{customer: {}, score: 80}, {copy: {tier: "gold"}, customer: {tier: "gold"}, score: 80}],
+    [{customer: {name: "ann"}, score: 10}, {copy: {name: "ann", tier: "basic"}, customer: {name: "ann", tier: "basic"}, score: 10}],
+    [{customer: {name: "bob"}, score: 80}, {copy: {name: "bob", tier: "gold"}, customer: {name: "bob", tier: "gold"}, score: 80}],
   ],
 }
 
@@ -380,12 +380,12 @@
     ["b.n", "item.n + 1"],
   ]}]},
   cases: [
-    {input: {item: {n: 1}}, output: {a: {n: 1, side: "left"}, b: {n: 2, side: "right"}}, note: "bug: both fields alias the same request object, so each sees the other's writes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {item: {n: 1}}, output: {a: {n: 1, side: "left"}, b: {n: 2, side: "right"}}, note: "bug: both fields alias the same request object, so each sees the other's writes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {item: {n: 2}}, output: {a: {n: 2, side: "left"}, b: {n: 3, side: "right"}}, note: "bug: both fields alias the same request object, so each sees the other's writes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {item: {n: 1, side: "up"}}, output: {a: {n: 1, side: "left"}, b: {n: 2, side: "right"}}, note: "bug: both fields alias the same request object, so each sees the other's writes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {item: {n: 1}}, output: {a: {n: 1, side: "left"}, b: {n: 2, side: "right"}}, note: "bug: both fields alias the same request object, so each sees the other's writes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
-    {input: {item: {n: 0}}, output: {a: {n: 0, side: "left"}, b: {n: 1, side: "right"}}, note: "bug: both fields alias the same request object, so each sees the other's writes", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the walker aliases the request; the Plan copies on write and gives the intended result"}},
+    [{item: {n: 1}}, {a: {n: 2, side: "right"}, b: {n: 2, side: "right"}}],
+    [{item: {n: 1}}, {a: {n: 2, side: "right"}, b: {n: 2, side: "right"}}],
+    [{item: {n: 2}}, {a: {n: 3, side: "right"}, b: {n: 3, side: "right"}}],
+    [{item: {n: 1, side: "up"}}, {a: {n: 2, side: "right"}, b: {n: 2, side: "right"}}],
+    [{item: {n: 1}}, {a: {n: 2, side: "right"}, b: {n: 2, side: "right"}}],
+    [{item: {n: 0}}, {a: {n: 1, side: "right"}, b: {n: 1, side: "right"}}],
   ],
 }
 

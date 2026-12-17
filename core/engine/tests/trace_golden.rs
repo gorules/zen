@@ -590,6 +590,41 @@ fn batch_rows() {
 }
 
 #[test]
+fn graph_presence_is_stable_with_tracing() {
+    Spec::prepare();
+    for suite in Spec::graph_regressions() {
+        let run = GraphRun::new(&suite).unwrap();
+        let rows: Vec<_> = suite
+            .cases
+            .iter()
+            .cycle()
+            .take(65)
+            .map(|case| case.input.deep_clone())
+            .collect();
+        let batch = Guard::block(run.compiled.evaluate_batch(&rows, options()));
+        assert_eq!(batch.len(), rows.len());
+        for (case, got) in suite.cases.iter().cycle().zip(batch) {
+            let single = Guard::block(
+                run.compiled
+                    .evaluate_with_opts(case.input.deep_clone(), options()),
+            );
+            let trace = document(&single).expect("single trace");
+            assert_eq!(
+                document(&got).as_ref(),
+                Some(&trace),
+                "{}",
+                suite.location(case)
+            );
+            for result in [single, got] {
+                if let Some(error) = suite.verdict(case, &GraphRun::outcome(result)) {
+                    panic!("{error}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn batch_rows_equal_single_row_traces() {
     Spec::prepare();
     big_stack(batch_rows);
@@ -1066,4 +1101,138 @@ fn a_batch_row_keeps_its_loop_facts_after_another_branch_fails() {
     let alone = Guard::block(decision.evaluate_with_opts(passing, options));
     assert_eq!(outcome_of(&batch[1]), outcome_of(&alone));
     assert_eq!(document(&batch[1]), document(&alone));
+}
+
+#[test]
+fn a_trace_reports_only_deletions_applied_by_the_graph() {
+    Spec::prepare();
+    let graph = json!({
+        "nodes": [
+            {"id":"in","name":"in","type":"inputNode"},
+            {"id":"e","name":"e","type":"expressionNode","content":{
+                "passThrough":true,
+                "expressions":[{"id":"v","key":"o","value":"x > 5 ? o : {a: null}"}]
+            }},
+            {"id":"out","name":"out","type":"outputNode"}
+        ],
+        "edges": [
+            {"id":"u","sourceId":"in","targetId":"e","type":"edge"},
+            {"id":"v","sourceId":"e","targetId":"out","type":"edge"}
+        ]
+    });
+    let decision = zen_engine::DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(std::sync::Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let rows = [
+        json!({"x":6,"o":{"a":null,"b":2}}),
+        json!({"x":4,"o":{"a":null,"b":2}}),
+        json!({"x":9,"o":1}),
+    ];
+    let inputs: Vec<_> = rows
+        .iter()
+        .cloned()
+        .map(zen_engine::Variable::from)
+        .collect();
+    let batch = Guard::block(decision.evaluate_batch(&inputs, options()));
+    for (at, got) in batch.iter().enumerate() {
+        let single = Guard::block(decision.evaluate_with_opts(inputs[at].deep_clone(), options()));
+        let trace = document(&single).expect("single trace");
+        assert_eq!(document(got).as_ref(), Some(&trace), "row {at}");
+        let deletes = &trace["nodes"][1]["output"]["$delete"];
+        if at == 0 {
+            assert!(deletes.is_null(), "the same object was returned: {trace}");
+        }
+        if at == 1 {
+            assert_eq!(
+                deletes,
+                &json!(["/o/a"]),
+                "an independent patch was applied: {trace}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_join_trace_preserves_explicit_nulls_shared_by_both_branches() {
+    Spec::prepare();
+    let expression = |id: &str, key: &str, value: &str| {
+        json!({"id":id,"name":id,"type":"expressionNode","content":{
+            "passThrough":true,
+            "expressions":[{"id":"x0","key":key,"value":value}]
+        }})
+    };
+    let graph = json!({
+        "nodes":[
+            {"id":"input","name":"input","type":"inputNode"},
+            expression("A","x","z"),
+            expression("B","x","w"),
+            expression("J","r","string(x)"),
+            {"id":"output","name":"output","type":"outputNode"}
+        ],
+        "edges":[
+            {"id":"e0","sourceId":"input","targetId":"B"},
+            {"id":"e1","sourceId":"input","targetId":"A"},
+            {"id":"e2","sourceId":"B","targetId":"J"},
+            {"id":"e3","sourceId":"A","targetId":"J"},
+            {"id":"e4","sourceId":"J","targetId":"output"}
+        ]
+    });
+    let decision = zen_engine::DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(std::sync::Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let rows = [
+        json!({"o":{"a":1,"b":{"c":1}},"p":1.5,"q":1.5,"s":"x","w":0,"z":-0.0}),
+        json!({"o":{"a":1,"b":{"c":2}},"p":2,"q":2.0,"w":-0.0,"z":0}),
+        json!({"p":null,"q":0}),
+    ];
+    let inputs: Vec<_> = rows.into_iter().map(zen_engine::Variable::from).collect();
+    let batch = Guard::block(decision.evaluate_batch(&inputs, options()));
+    let single = Guard::block(decision.evaluate_with_opts(inputs[2].deep_clone(), options()));
+    assert_eq!(outcome_of(&single), json!({"q":0,"r":"null"}));
+    assert_eq!(outcome_of(&batch[2]), outcome_of(&single));
+    assert_eq!(document(&batch[2]).unwrap(), document(&single).unwrap());
+}
+
+#[test]
+fn column_trace_keeps_an_empty_object_after_deleting_its_last_field() {
+    Spec::prepare();
+    let expression = |id: &str, value: &str| {
+        json!({"id":id,"name":id,"type":"expressionNode","content":{
+            "passThrough":true,
+            "expressions":[{"id":"x0","key":"res.b","value":value}]
+        }})
+    };
+    let graph = json!({
+        "nodes":[
+            {"id":"input","name":"input","type":"inputNode"},
+            expression("write","x"),
+            expression("delete","null"),
+            expression("again","null"),
+            {"id":"output","name":"output","type":"outputNode"}
+        ],
+        "edges":[
+            {"id":"e0","sourceId":"input","targetId":"write"},
+            {"id":"e1","sourceId":"write","targetId":"delete"},
+            {"id":"e2","sourceId":"delete","targetId":"again"},
+            {"id":"e3","sourceId":"again","targetId":"output"}
+        ]
+    });
+    let decision = zen_engine::DecisionEngine::default()
+        .with_version(EngineVersion::V2)
+        .create_decision(std::sync::Arc::new(serde_json::from_value(graph).unwrap()))
+        .unwrap();
+    let inputs = [json!({"x":1}), json!({"x":2})];
+    let owned = built(&inputs).unwrap();
+    let columns = columns_of(&owned);
+    let output = Guard::block(decision.evaluate_columns(&columns, options()));
+    for (row, input) in inputs.iter().enumerate() {
+        let single = Guard::block(decision.evaluate_with_opts(columns.row(row), options()));
+        let trace = columnar_document(&output, row).map(untimed).unwrap();
+        assert_eq!(output.row(row).to_value(), json!({"x":input["x"],"res":{}}));
+        assert_eq!(trace, document(&single).unwrap());
+        assert_eq!(trace["nodes"][2]["output"]["$delete"], json!(["/res/b"]));
+        assert_eq!(trace["nodes"][3]["output"], json!({"$from":"input"}));
+    }
 }

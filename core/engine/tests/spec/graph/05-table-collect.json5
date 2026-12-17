@@ -3,7 +3,7 @@
 // A collect table evaluates every rule and returns an array with one object per matching rule,
 // in rule order. No match gives an empty array. A first-hit table whose output field ends in
 // `[]` keeps first-hit semantics for its plain columns and gathers that column's value from
-// every matching rule into an array; with no matching rule the `[]` columns are empty arrays.
+// every matching rule into an array; with no matching rule the table makes no writes.
 
 // --- Collect basics -------------------------------------------------------------------------
 
@@ -435,7 +435,7 @@
     [{score: 95}, {tags: ["excellent", "pass", "attempted"]}],
     [{score: 60}, {tags: ["pass", "attempted"]}],
     [{score: 1}, {tags: ["attempted"]}],
-    {input: {score: 0}, output: {tags: []}, note: "bug: the walker leaves out an empty `[]` collect column instead of writing [] (#7)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release walker leaves out empty collect columns; compiled gives the intended result"}},
+    [{score: 0}, {}],
   ],
 }
 
@@ -454,7 +454,7 @@
     [{score: 95}, {grade: "A", tags: ["excellent", "pass", "attempted"]}],
     [{score: 60}, {grade: "C", tags: ["pass", "attempted"]}],
     [{score: 5}, {grade: "F", tags: ["attempted"]}],
-    {input: {score: -5}, output: {tags: []}, note: "bug: the walker leaves out an empty `[]` collect column instead of writing [] (#7)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release walker leaves out empty collect columns; compiled gives the intended result"}},
+    [{score: -5}, {}],
   ],
 }
 
@@ -473,7 +473,7 @@
     [{x: 11}, {first: "big", notes: ["over five", "positive"]}],
     [{x: 6}, {first: "mid", notes: ["over five", "positive"]}],
     [{x: 1}, {notes: ["positive"]}],
-    {input: {x: 0}, output: {notes: []}, note: "bug: the walker leaves out an empty `[]` collect column instead of writing [] (#7)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release walker leaves out empty collect columns; compiled gives the intended result"}},
+    [{x: 0}, {}],
   ],
 }
 
@@ -490,7 +490,7 @@
   cases: [
     [{x: 6}, {notes: ["big"]}],
     [{x: 1}, {notes: []}],
-    {input: {x: 0}, output: {notes: []}, note: "bug: the walker leaves out an empty `[]` collect column instead of writing [] (#7)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release walker leaves out empty collect columns; compiled gives the intended result"}},
+    [{x: 0}, {}],
   ],
 }
 
@@ -525,7 +525,7 @@
     [{x: 20}, {codes: ["C1", "C2"], levels: [3, 1]}],
     [{x: 6}, {codes: ["C2"], levels: [1]}],
     [{x: 1}, {codes: [], levels: [1]}],
-    {input: {x: -1}, output: {codes: [], levels: []}, note: "bug: the walker leaves out an empty `[]` collect column instead of writing [] (#7)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release walker leaves out empty collect columns; compiled gives the intended result"}},
+    [{x: -1}, {}],
   ],
 }
 
@@ -594,7 +594,7 @@
   cases: [
     [{x: 6}, {x: 6, tags: ["p", "big"]}],
     [{x: 6, tags: ["old"]}, {x: 6, tags: ["p", "big"]}],
-    {input: {x: 0, tags: ["old"]}, output: {tags: [], x: 0}, note: "bug: the walker leaves out an empty `[]` collect column instead of writing [] (#7)", engines: {modes: ["single", "batch", "columnar", "engine", "traced"], intended: true, why: "the release walker leaves out empty collect columns; compiled gives the intended result"}},
+    [{x: 0, tags: ["old"]}, {tags: ["old"], x: 0}],
   ],
 }
 

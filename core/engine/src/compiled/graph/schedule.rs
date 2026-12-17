@@ -1,4 +1,4 @@
-use crate::compiled::core::segments::Children;
+use crate::compiled::core::segments::{BranchBudget, Children};
 use crate::compiled::host::graph::walker::{
     GraphWalker, NodeData, StableDiDecisionGraph, WalkStep,
 };
@@ -9,12 +9,11 @@ use std::sync::Arc;
 
 pub(crate) type Outcome = Arc<[Arc<str>]>;
 
-type Pending = (NodeIndex, Box<[NodeIndex]>, Box<[NodeIndex]>);
+type Pending = (NodeIndex, Box<[NodeIndex]>);
 
 pub(crate) struct Execute {
     pub node: NodeIndex,
     pub parents: Box<[NodeIndex]>,
-    pub visible: Box<[NodeIndex]>,
 }
 
 pub(crate) enum End {
@@ -22,7 +21,6 @@ pub(crate) enum End {
     Switch {
         node: NodeIndex,
         parents: Box<[NodeIndex]>,
-        visible: Box<[NodeIndex]>,
         children: Children<Outcome, Arc<Segment>>,
     },
 }
@@ -42,10 +40,9 @@ impl<'a> Replay<'a> {
         Self { graph }
     }
 
-    pub fn segment(&self, path: &[Outcome]) -> Segment {
+    pub fn segment(&self, path: &[Outcome], budget: BranchBudget) -> Segment {
         let mut graph = self.graph.clone();
         let mut walker = GraphWalker::new(&graph);
-        let mut executed: Vec<NodeIndex> = Vec::new();
         let mut events: Vec<Execute> = Vec::new();
         let mut consumed = 0usize;
         let mut pending: Option<Pending> = None;
@@ -59,11 +56,7 @@ impl<'a> Replay<'a> {
                         Some(outcome.iter().cloned().collect())
                     }
                     None => {
-                        pending = Some((
-                            nid,
-                            g.neighbors_directed(nid, Incoming).collect(),
-                            executed.clone().into_boxed_slice(),
-                        ));
+                        pending = Some((nid, g.neighbors_directed(nid, Incoming).collect()));
                         None
                     }
                 }
@@ -71,15 +64,14 @@ impl<'a> Replay<'a> {
             let nid = match step {
                 WalkStep::Node(nid) => nid,
                 WalkStep::Pending => {
-                    let (node, parents, visible) = pending.take().unwrap_or_default();
+                    let (node, parents) = pending.take().unwrap_or_default();
                     return Segment {
                         path: path.into(),
                         events: events.into_boxed_slice(),
                         end: End::Switch {
                             node,
                             parents,
-                            visible,
-                            children: Children::new(),
+                            children: Children::new(budget),
                         },
                     };
                 }
@@ -95,10 +87,8 @@ impl<'a> Replay<'a> {
                 events.push(Execute {
                     node: nid,
                     parents: graph.neighbors_directed(nid, Incoming).collect(),
-                    visible: executed.clone().into_boxed_slice(),
                 });
             }
-            executed.push(nid);
             walker.set_node_data(nid, NodeData);
             if matches!(node.kind, DecisionNodeKind::OutputNode { .. }) {
                 break;

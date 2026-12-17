@@ -8,7 +8,7 @@ use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::trace::batch::{BatchEvent, Cols, Encoding, Facts, ResultKeys, Value};
 use crate::compiled::trace::collect::{Fact, Slot};
-use crate::compiled::trace::record::{KernelFacts, Probe};
+use crate::compiled::trace::record::{KernelFacts, Observe, Probe};
 use petgraph::prelude::NodeIndex;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -21,7 +21,7 @@ fn hosted_partial(
     trace: &mut Option<Box<PlanTrace<'_>>>,
     node: NodeIndex,
     rows: &[usize],
-) -> Option<(Rc<[Variable]>, Vec<Fact>)> {
+) -> Option<(Option<Rc<[Variable]>>, Vec<Fact>)> {
     let trace = trace.as_mut()?;
     let at = trace.hosted.iter().position(|h| h.node == node)?;
     let hosted = trace.hosted.swap_remove(at);
@@ -30,10 +30,12 @@ fn hosted_partial(
         .iter()
         .map(|row| hosted.at.binary_search(row).ok())
         .collect();
-    let values = picked
-        .iter()
-        .map(|at| at.map_or(Variable::Null, |at| hosted.values[at].clone()))
-        .collect();
+    let values = hosted.values.map(|values| {
+        picked
+            .iter()
+            .map(|at| at.map_or(Variable::Null, |at| values[at].clone()))
+            .collect()
+    });
     let facts = picked
         .iter()
         .map(|at| match (at, walked) {
@@ -47,7 +49,9 @@ fn hosted_partial(
 struct Hosted {
     node: NodeIndex,
     at: Rc<[usize]>,
-    values: Rc<[Variable]>,
+    // A planned child already committed its output into the parent view.
+    // Only opaque hosts need to supply a separate snapshot.
+    values: Option<Rc<[Variable]>>,
     walked: Vec<Fact>,
 }
 pub(super) type Groups = [(Vec<u64>, Option<Rc<[usize]>>)];
@@ -75,6 +79,7 @@ pub(crate) struct PlanTrace<'a> {
     kernels: Vec<(NodeIndex, Option<Rc<[usize]>>, KernelFacts)>,
     probe: Option<Rc<Probe>>,
     hosted: Vec<Hosted>,
+    pub(super) history: super::rows::TraceHistory,
     times: Vec<(NodeIndex, u64)>,
     values: Vec<Option<Rc<Data<'a>>>>,
     pub(crate) source: Source<'a>,
@@ -90,6 +95,7 @@ impl<'a> PlanTrace<'a> {
             kernels: Vec::new(),
             probe: None,
             hosted: Vec::new(),
+            history: Default::default(),
             times: Vec::new(),
             values: vec![None; slots],
             source,
@@ -99,7 +105,7 @@ impl<'a> PlanTrace<'a> {
         }
     }
 
-    fn refuse(&mut self, reason: &'static str) {
+    pub(super) fn refuse(&mut self, reason: &'static str) {
         self.refused.get_or_insert(reason);
     }
 
@@ -141,21 +147,6 @@ impl<'a> PlanTrace<'a> {
 }
 
 impl<'a> Run<'_, 'a> {
-    pub(super) fn traced_op(
-        &mut self,
-        seg: &SegPlan,
-        op: &Op,
-        positions: Option<&Rc<[usize]>>,
-    ) -> bool {
-        match op {
-            Op::Lane(_) | Op::Table(_) | Op::Loop { .. } => {
-                self.traced_unit(seg, op, positions);
-                true
-            }
-            _ => false,
-        }
-    }
-
     fn positions(ran: &[usize], rows: &[usize]) -> Option<Vec<usize>> {
         let mut at = ran.iter().enumerate();
         rows.iter()
@@ -163,10 +154,8 @@ impl<'a> Run<'_, 'a> {
             .collect()
     }
 
-    fn refuse(&mut self, reason: &'static str) {
-        if let Some(trace) = self.trace.as_mut() {
-            trace.refuse(reason);
-        }
+    pub(super) fn refuse(&mut self, reason: &'static str) {
+        self.trace.record(|trace| trace.refuse(reason));
     }
 
     pub(super) fn probe(&self) -> Option<Rc<Probe>> {
@@ -178,7 +167,12 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let Some(Kind::Node {
-            body: Body::Expression { entries, .. },
+            body:
+                Body::Expression {
+                    entries,
+                    overlapping,
+                    ..
+                },
             ..
         }) = self.graph.step_at(op.node).map(|step| &step.kind)
         else {
@@ -188,7 +182,7 @@ impl<'a> Run<'_, 'a> {
             Some(own) => &own.entries,
             None => entries,
         };
-        if kept.len() != leaves.len() {
+        if kept.len() + usize::from(*overlapping) != leaves.len() {
             return;
         }
         let mut kept = kept.iter().zip(leaves).peekable();
@@ -209,38 +203,47 @@ impl<'a> Run<'_, 'a> {
         output: &Data<'_>,
         walked: Vec<Fact>,
     ) {
-        if let Some(trace) = self.trace.as_mut() {
+        self.trace.record(|trace| {
             trace.hosted.push(Hosted {
                 node,
                 at: at.into(),
-                values: match trace.aliased {
+                values: Some(match trace.aliased {
                     true => output
                         .materialized()
                         .iter()
                         .map(Variable::deep_clone)
                         .collect(),
                     false => output.materialized(),
-                },
+                }),
                 walked,
             });
-        }
+        });
+    }
+
+    pub(super) fn child_facts(&mut self, node: NodeIndex, at: Rc<[usize]>, walked: Vec<Fact>) {
+        self.trace.record(|trace| {
+            trace.hosted.push(Hosted {
+                node,
+                at,
+                values: None,
+                walked,
+            })
+        });
     }
 
     pub(super) fn timed_rows(&mut self, node: NodeIndex, start: Instant) {
-        if let Some(trace) = self.trace.as_mut() {
-            trace.times.push((node, start.elapsed().as_nanos() as u64));
-        }
+        self.trace
+            .record(|trace| trace.times.push((node, start.elapsed().as_nanos() as u64)));
     }
 
-    fn traced_unit(&mut self, seg: &SegPlan, op: &Op, positions: Option<&Rc<[usize]>>) {
+    #[inline]
+    pub(super) fn begin_unit(&mut self, op: &Op) -> Option<(NodeIndex, Instant)> {
+        let trace = self.trace.as_mut()?;
         let node = match op {
             Op::Lane(lane) => lane.node,
             Op::Table(table) => table.node,
             Op::Loop { node, .. } => *node,
-            _ => {
-                self.unit(seg, op, positions);
-                return;
-            }
+            _ => return None,
         };
         let start = Instant::now();
         let step = self.graph.step_at(node);
@@ -253,31 +256,24 @@ impl<'a> Run<'_, 'a> {
             }
             _ => false,
         };
-        let probe = (!unprobed).then(Probe::new);
-        if let Some(trace) = self.trace.as_mut() {
-            trace.probe = probe.clone();
-        }
-        match op {
-            Op::Lane(lane) => self.lane(seg, lane, positions, true),
-            Op::Table(table) => self.table(seg, table, positions),
-            Op::Loop {
-                node,
-                list,
-                out,
-                nodes,
-            } => self.looped(seg, *node, *list, *out, nodes, positions),
-            _ => {}
-        }
-        let ns = start.elapsed().as_nanos() as u64;
-        if let Some(trace) = self.trace.as_mut() {
-            trace.probe = None;
-            trace.times.push((node, ns));
-            if let Some(probe) = probe {
+        trace.probe = (!unprobed).then(Probe::new);
+        Some((node, start))
+    }
+
+    pub(super) fn finish_unit(
+        &mut self,
+        node: NodeIndex,
+        start: Instant,
+        positions: Option<&Rc<[usize]>>,
+    ) {
+        self.trace.record(|trace| {
+            trace.times.push((node, start.elapsed().as_nanos() as u64));
+            if let Some(probe) = trace.probe.take() {
                 trace
                     .kernels
                     .push((node, positions.cloned(), probe.finish()));
             }
-        }
+        });
     }
 
     fn complete(rows: impl Iterator<Item = bool> + Clone) -> Option<Rc<[bool]>> {
@@ -285,15 +281,32 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn captured(&mut self, seg: &SegPlan, node: &Node, rows: &[usize]) -> Rc<[Variable]> {
-        if let [row] = rows {
-            let value = self.store.built(seg, node, *row);
-            return Rc::from([value.unwrap_or(Variable::Null)]);
+        let mut values: Rc<[Variable]> = if let [row] = rows {
+            Rc::from([self.store.built(seg, node, *row).unwrap_or(Variable::Null)])
+        } else {
+            let shape = self.store.shape(seg, node);
+            match rows.len() == self.store.rows {
+                true => Store::objects(&shape, self.store.rows).into(),
+                false => rows.iter().map(|&row| Store::object(&shape, row)).collect(),
+            }
+        };
+        if let Some(trace) = self.trace.as_ref() {
+            trace.history.project(&mut values);
         }
-        let shape = self.store.shape(seg, node);
-        match rows.len() == self.store.rows {
-            true => Store::objects(&shape, self.store.rows).into(),
-            false => rows.iter().map(|&row| Store::object(&shape, row)).collect(),
+        values
+    }
+
+    // Keep slot-backed objects shared across all consumers of a fork.
+    // Scalar columns can still be read lazily from the committed view.
+    fn observed(&mut self, seg: &SegPlan, view: &Node, rows: &Rc<[usize]>, lazy: bool) -> Data<'a> {
+        if lazy && rows.len() > 1 {
+            let total = self.store.rows;
+            let shape = self.store.shape(seg, view);
+            if let Some(columns) = Store::columned(&shape, rows, total, |_| false) {
+                return Data::record(rows, columns.layer(rows, total), None);
+            }
         }
+        Data::plain(rows.clone(), self.captured(seg, view, rows))
     }
 
     fn failed_rows(
@@ -442,6 +455,7 @@ impl<'a> Run<'_, 'a> {
                     parents: parents.clone(),
                     rows: failing,
                     input: !matches!(step.kind, Kind::Input),
+                    joined_input: None,
                     output: Some(Value::Null),
                     ns,
                     facts,
@@ -451,8 +465,49 @@ impl<'a> Run<'_, 'a> {
             if rows.is_empty() {
                 continue;
             }
+            let joined_input = if event.parents.len() > 1 {
+                seg.joins
+                    .iter()
+                    .find(|(node, _)| *node == event.node)
+                    .map(|(_, view)| Rc::new(self.observed(seg, view, &rows, true)))
+            } else {
+                None
+            };
+            let Some(trace) = self.trace.as_mut() else {
+                return;
+            };
+            let fork = graph.graph.neighbors(event.node).nth(1).is_some();
             let (input, values, output, facts, encoding) = match &step.kind {
                 Kind::Input => {
+                    // The request and the input event must share the same
+                    // receivers, including when a switch forks further down.
+                    // Keep the original snapshot for mutable or rebased inputs.
+                    let branches = graph.graph.edge_count() >= graph.graph.node_count();
+                    if branches
+                        && !trace.aliased
+                        && rows.len() == total
+                        && !matches!(trace.source, Source::Rows { shared: false, .. })
+                    {
+                        let Some((_, view)) =
+                            seg.views.iter().rev().find(|(n, _)| *n == event.node)
+                        else {
+                            self.refuse("input without a view");
+                            return;
+                        };
+                        let source = match trace.source {
+                            Source::Derived { .. } => Source::Derived {
+                                data: Rc::new(self.observed(seg, view, &rows, true)),
+                            },
+                            Source::Rows { .. } => Source::Rows {
+                                requests: self.captured(seg, view, &rows),
+                                shared: true,
+                            },
+                        };
+                        self.trace.record(|trace| trace.source = source);
+                    }
+                    let Some(trace) = self.trace.as_ref() else {
+                        return;
+                    };
                     let values = match &trace.source {
                         Source::Derived { data, .. } => match rows.len() == total {
                             true => data.clone(),
@@ -512,15 +567,31 @@ impl<'a> Run<'_, 'a> {
                     let Some(trace) = self.trace.as_ref() else {
                         return;
                     };
-                    let input = transform
-                        .pass_through
-                        .then(|| trace.input(&event.parents, &rows));
-                    let columned = match trace.lazy && rows.len() > 1 {
+                    let Some((_, committed)) =
+                        seg.views.iter().rev().find(|(n, _)| *n == event.node)
+                    else {
+                        self.refuse("node without an output view");
+                        return;
+                    };
+                    // A join can preserve a shared null that merging two trace
+                    // projections would delete. Observe the committed record
+                    // and verify its encoding against the reconstructed input.
+                    let joined = transform.pass_through && joined_input.is_some();
+                    let lazy = trace.lazy && rows.len() > 1;
+                    let input = transform.pass_through.then(|| {
+                        joined_input
+                            .clone()
+                            .unwrap_or_else(|| trace.input(&event.parents, &rows))
+                    });
+                    let columned = match lazy {
                         true => Store::columned(&self.store.shape(seg, own), &rows, total, |at| {
                             input.as_ref().is_some_and(|input| input.object(at))
                         }),
                         false => None,
                     };
+                    // Wrapped writes have a known output path. Keep the
+                    // path-based encoder so nested nulls remain explicit.
+                    let checked_join = joined && transform.output_path.is_none();
                     let touched = graph.template().touched(slot).is_some();
                     let keys = |facts: &Facts| -> Option<Arc<ResultKeys>> {
                         match (facts, transform.pass_through, transform.looped) {
@@ -552,9 +623,17 @@ impl<'a> Run<'_, 'a> {
                                     return;
                                 }
                             };
-                            let values = Rc::new(match &input {
-                                None => Data::record(&rows, layer, None),
-                                Some(input) => input.layered(layer),
+                            let observe_view = fork
+                                || joined
+                                || (transform.pass_through
+                                    && columned.leaves.iter().any(Leaf::objects));
+                            let values = Rc::new(if observe_view {
+                                self.observed(seg, committed, &rows, true)
+                            } else {
+                                match &input {
+                                    None => Data::record(&rows, layer, None),
+                                    Some(input) => input.layered(layer),
+                                }
                             });
                             let complete = keys(&facts).map(|keys| {
                                 let paths = &keys.paths;
@@ -573,6 +652,8 @@ impl<'a> Run<'_, 'a> {
                             let encoding = match (transform.pass_through, touched, complete) {
                                 (false, _, Some(complete)) => Encoding::Results(complete),
                                 (false, _, None) => Encoding::Checked(false),
+                                (true, true, _) if checked_join => Encoding::Checked(true),
+                                (true, true, _) if observe_view => Encoding::Touched(None),
                                 (true, true, _) => Encoding::Touched(input.clone()),
                                 (true, false, _) => Encoding::Checked(true),
                             };
@@ -580,14 +661,28 @@ impl<'a> Run<'_, 'a> {
                         }
                         None => {
                             let own = self.captured(seg, own, &rows);
-                            let values: Rc<[Variable]> = match &input {
-                                None => own.clone(),
-                                Some(input) => input
-                                    .materialized()
-                                    .iter()
-                                    .zip(own.iter())
-                                    .map(|(before, own)| before.clone().merge_clone(own))
-                                    .collect(),
+                            // The plan already merged this patch. Reapplying it
+                            // to a trace snapshot would turn shared receivers
+                            // into distinct objects and invent null deletions.
+                            let values = if let Some(input) = &input {
+                                // A miss has no patch. Retain the entire input
+                                // receiver when another branch also holds it.
+                                if own.iter().all(|v| matches!(v, Variable::Null)) {
+                                    input.materialized()
+                                } else {
+                                    let mut values = self.captured(seg, committed, &rows);
+                                    for (row, patch) in own.iter().enumerate() {
+                                        if matches!(patch, Variable::Null) {
+                                            Rc::make_mut(&mut values)[row] =
+                                                input.materialize_row(row);
+                                        }
+                                    }
+                                    values
+                                }
+                            } else if fork {
+                                self.captured(seg, committed, &rows)
+                            } else {
+                                own.clone()
                             };
                             let facts = match self.facts(
                                 step,
@@ -607,6 +702,7 @@ impl<'a> Run<'_, 'a> {
                             let encoding = match (transform.pass_through, touched, complete) {
                                 (false, _, Some(complete)) => Encoding::Results(complete),
                                 (false, _, None) => Encoding::Checked(false),
+                                (true, true, _) if checked_join => Encoding::Checked(true),
                                 (true, true, _) => Encoding::Touched(None),
                                 (true, false, _) => Encoding::Checked(true),
                             };
@@ -621,6 +717,18 @@ impl<'a> Run<'_, 'a> {
                     else {
                         self.refuse("hosted node");
                         return;
+                    };
+                    let values = match values {
+                        Some(values) => values,
+                        None => {
+                            let Some((_, view)) =
+                                seg.views.iter().rev().find(|(node, _)| *node == event.node)
+                            else {
+                                self.refuse("child without an output view");
+                                return;
+                            };
+                            self.captured(seg, view, &rows)
+                        }
                     };
                     let output = Rc::new(Data::plain(rows.clone(), values));
                     (
@@ -640,6 +748,7 @@ impl<'a> Run<'_, 'a> {
                 parents,
                 rows: rows.clone(),
                 input,
+                joined_input,
                 output: Some(output),
                 ns,
                 facts,
@@ -649,9 +758,7 @@ impl<'a> Run<'_, 'a> {
                 *entry = Some(values);
             }
         }
-        if let Some(trace) = self.trace.as_mut() {
-            trace.settle();
-        }
+        self.trace.record(PlanTrace::settle);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -666,6 +773,13 @@ impl<'a> Run<'_, 'a> {
     ) -> Result<Facts<'a>, &'static str> {
         let count = rows.len();
         let reason = match (looped, body) {
+            (true, Body::Invalid(_)) => {
+                // Only rows with no items can reach this successful event.
+                return Ok(Facts::Loop(
+                    vec![(0, 0); count].into(),
+                    Box::new(Facts::None),
+                ));
+            }
             (true, _) => match kernel {
                 Some(kernel) => {
                     let inner = CompiledGraph::loop_body(step);
@@ -676,6 +790,7 @@ impl<'a> Run<'_, 'a> {
                 }
                 None => "evaluated outside the batch kernels",
             },
+            (false, Body::Invalid(_)) => return Err("invalid loop body"),
             (false, Body::Expression { .. }) => {
                 let Some(results) = CompiledGraph::results(step) else {
                     return Err("expression without results");
@@ -852,6 +967,7 @@ impl<'a> Run<'_, 'a> {
             parents: parents.iter().map(|p| p.index() as Slot).collect(),
             rows: rows.clone(),
             input: true,
+            joined_input: None,
             output: None,
             ns,
             facts: Facts::Branches(taken),

@@ -146,6 +146,18 @@ impl Workspace {
         requests: &[EvaluateRequest],
         options: &crate::EvaluationOptions,
     ) -> Vec<Result<EvaluationResult, EvaluationError>> {
+        if !self.engine.compiled() {
+            return requests
+                .iter()
+                .map(|req| {
+                    let isolated = EvaluateRequest {
+                        input: req.input.deep_clone(),
+                        ..req.clone()
+                    };
+                    self.evaluate_with_driver(&isolated, options.now)
+                })
+                .collect();
+        }
         crate::compiled::policy::artifact::Runtime::evaluate_batch(
             &self.db,
             &self.compiled,
@@ -170,6 +182,24 @@ impl Workspace {
         columns: &'a crate::columns::Columns<'a>,
         options: &crate::EvaluationOptions,
     ) -> Result<crate::ColumnarOutput<'a>, EvaluationError> {
+        if !self.engine.compiled() {
+            let mut request = EvaluateRequest {
+                policy_path: policy_path.clone(),
+                goals: goals.to_vec(),
+                input: zen_expression::Variable::Null,
+                trace: options.trace,
+            };
+            crate::compiled::policy::artifact::Runtime::check_evaluable(&self.db, &request)?;
+            let results = (0..columns.rows)
+                .map(|row| {
+                    request.input = columns.row(row);
+                    self.evaluate_with_driver(&request, options.now)
+                        .map(crate::DecisionGraphResponse::from)
+                        .map_err(|e| Box::new(crate::EvaluationError::Policy(e)))
+                })
+                .collect();
+            return Ok(crate::ColumnarOutput::interpreted(results, options.trace));
+        }
         crate::compiled::policy::artifact::Runtime::evaluate_columns(
             &self.db,
             &self.compiled,

@@ -516,6 +516,7 @@ pub struct AnalysisSummary {
 }
 
 pub struct ExecutionContext<'a> {
+    pub(crate) writes: Option<&'a dyn super::BlockWrites>,
     pub store: &'a Variable,
     pub policy_path: &'a Arc<str>,
     pub block_id: &'a Arc<str>,
@@ -543,6 +544,10 @@ impl ExecutionContext<'_> {
                 value: value.deep_clone(),
             });
         }
+        let value = match self.writes {
+            Some(writes) => writes.prepare(self.store, path, value),
+            None => value,
+        };
         self.store.dot_insert(path, value);
         self.mirror_top_level(path);
     }

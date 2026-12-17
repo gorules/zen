@@ -88,8 +88,8 @@ impl Rooted {
     fn plain(program: &LaneProgram, path: &str, owner: Option<&str>) -> bool {
         let p = program.program();
         let owned = owner.map(|owner| format!("{path}.{owner}"));
-        !(p.writes_env || p.chain || p.opaque() || p.rows)
-            && p.site_keys.iter().flatten().all(|key| {
+        !p.needs_scope()
+            && p.reads().all(|key| {
                 key != path
                     && !key.starts_with('$')
                     && !key.contains('[')
@@ -99,7 +99,7 @@ impl Rooted {
             })
     }
 
-    fn programs(plan: &BlockPlan) -> Option<Vec<&LaneProgram>> {
+    pub(super) fn programs(plan: &BlockPlan) -> Option<Vec<&LaneProgram>> {
         match (plan.native(), &plan.table) {
             (Some(native), _) => Some(match native {
                 Native::Expression { program, .. } => vec![program.as_ref()],

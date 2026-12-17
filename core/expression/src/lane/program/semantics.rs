@@ -194,7 +194,10 @@ impl Op {
             Op::AssignStep { object, key, value } => {
                 S::control(Three(*object, *key, *value)).access(Access::Scope)
             }
-            Op::DollarInsert { value, .. } => S::control(One(*value)).access(Access::Scope),
+            Op::DollarInsert { value, object, .. } => S {
+                dst: *object,
+                ..S::control(One(*value)).access(Access::Scope)
+            },
             Op::Rewind => S::control(Empty).access(Access::Scope),
             Op::Fail { .. } | Op::Stage { .. } => S::control(Empty),
         }

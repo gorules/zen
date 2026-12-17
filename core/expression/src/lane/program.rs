@@ -409,6 +409,7 @@ pub enum Op {
     },
     Rewind,
     DollarInsert {
+        object: Option<Reg>,
         key: Arc<str>,
         value: Reg,
         copy: bool,
@@ -564,7 +565,10 @@ pub struct Program {
     pub out: Reg,
     pub element: Option<Reg>,
     pub writes_env: bool,
+    /// A write through a local or an earlier output can reach another read.
+    pub shared_writes: bool,
     pub chain: bool,
+    pub(crate) assembled: bool,
     pub frames: usize,
     pub kinds: Vec<Kind>,
     pub sites: u32,
@@ -608,6 +612,17 @@ pub enum Layout {
     List(Box<[Layout]>),
 }
 
+impl Layout {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn contains(&self, reg: Reg) -> bool {
+        match self {
+            Self::Value(value) => *value == reg,
+            Self::List(items) => items.iter().any(|item| item.contains(reg)),
+            Self::Struct(fields) => fields.iter().any(|(_, value)| value.contains(reg)),
+        }
+    }
+}
+
 impl Program {
     /// Read sites in instruction order, including dynamic sites without a path.
     pub fn read_sites(&self) -> impl ExactSizeIterator<Item = Option<&str>> {
@@ -627,6 +642,15 @@ impl Program {
             std::slice::from_ref(&self.out)
         } else {
             &self.outputs
+        }
+    }
+
+    // A shaped output is exported directly from the registers in its
+    // layout. There is no final Array or Object instruction reading them.
+    fn exported(&self, reg: Reg) -> bool {
+        match &self.layout {
+            Some(layout) => layout.contains(reg),
+            None => self.output_registers().contains(&reg),
         }
     }
 
@@ -659,8 +683,7 @@ impl Program {
     }
 
     pub(crate) fn whole(&self, reg: Reg) -> bool {
-        self.out == reg
-            || self.outputs.contains(&reg)
+        self.exported(reg)
             || self.steps.iter().any(|step| {
                 !matches!(&step.op, Op::Field { src, .. } if *src == reg) && step.op.reads(reg)
             })
@@ -705,7 +728,7 @@ impl Program {
                 return true;
             }
         }
-        self.out != reg && !self.outputs.contains(&reg)
+        !self.exported(reg)
     }
 
     fn selects(&self, at: usize, reg: Reg) -> bool {
@@ -730,7 +753,7 @@ impl Program {
                 return true;
             }
         }
-        self.out != reg && !self.outputs.contains(&reg)
+        !self.exported(reg)
     }
 
     /// Whether execution depends on the row scope beyond bound column reads.
@@ -1001,12 +1024,10 @@ impl Program {
                 }
             }
         }
-        let held = |reg: &Reg| loaded.contains(reg);
-        if held(&self.out) || self.outputs.iter().any(held) {
+        if loaded.iter().any(|&reg| self.exported(reg)) {
             return None;
         }
-        let escaped = |reg: &Reg| lists.contains(reg);
-        Some(escaped(&self.out) || self.outputs.iter().any(escaped))
+        Some(lists.iter().any(|&reg| self.exported(reg)))
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]

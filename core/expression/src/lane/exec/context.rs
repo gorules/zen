@@ -34,12 +34,37 @@ pub struct Context<'a> {
     pub bound: &'a [Binding],
     pub base: usize,
     pub first: usize,
+    pub(super) snapshot_entries: bool,
     pub(super) views: Vec<(u64, Reg, Column<'a>)>,
     pub(super) texts: Vec<(*const u8, Option<&'a str>)>,
 }
 
 impl<'a> Context<'a> {
     pub fn new(program: &Program, roots: &'a [Scope], context: &'a EvaluationContext) -> Self {
+        Self::for_rows(program, roots, context, Default::default())
+    }
+
+    pub(crate) fn for_rows(
+        program: &Program,
+        roots: &'a [Scope],
+        context: &'a EvaluationContext,
+        graph: crate::lane::GraphRun,
+    ) -> Self {
+        if program.shared_writes && !graph.owned {
+            // A standalone evaluation borrows scopes, sometimes the very
+            // same scope for multiple lanes. Share roots only within a row.
+            let private: Vec<_> = roots
+                .iter()
+                .map(|scope| {
+                    let mut owned = Scope::new(scope.base().deep_clone());
+                    for (key, value) in scope.locals() {
+                        owned.set_local(key.clone(), value.deep_clone());
+                    }
+                    owned
+                })
+                .collect();
+            return Self::from_envs(Envs::Owned(private.clone()), Envs::Owned(private), context);
+        }
         let envs = match program.writes_env {
             true => Envs::Owned(roots.to_vec()),
             false => Envs::Shared(roots),
@@ -48,6 +73,12 @@ impl<'a> Context<'a> {
             true => Envs::Owned(roots.to_vec()),
             false => Envs::Shared(roots),
         };
+        let mut ctx = Self::from_envs(roots, envs, context);
+        ctx.snapshot_entries = graph.traced && program.assembled;
+        ctx
+    }
+
+    fn from_envs(roots: Envs<'a>, envs: Envs<'a>, context: &'a EvaluationContext) -> Self {
         Self {
             context,
             roots,
@@ -56,6 +87,7 @@ impl<'a> Context<'a> {
             bound: &[],
             base: 0,
             first: 0,
+            snapshot_entries: false,
             views: Vec::new(),
             texts: Vec::new(),
         }
@@ -69,7 +101,27 @@ impl<'a> Context<'a> {
         base: usize,
         context: &'a EvaluationContext,
     ) -> Self {
-        let mut ctx = Self::new(program, roots, context);
+        Self::bound(
+            program,
+            roots,
+            columns,
+            bound,
+            base,
+            context,
+            Default::default(),
+        )
+    }
+
+    pub(crate) fn bound(
+        program: &Program,
+        roots: &'a [Scope],
+        columns: &'a Columns<'a>,
+        bound: &'a [Binding],
+        base: usize,
+        context: &'a EvaluationContext,
+        graph: crate::lane::GraphRun,
+    ) -> Self {
+        let mut ctx = Self::for_rows(program, roots, context, graph);
         ctx.columns = Some(columns);
         ctx.bound = bound;
         ctx.base = base;

@@ -310,6 +310,12 @@ impl Default for Output {
 
 impl Output {
     pub fn detach(&mut self) {
+        // Projected lists and records store their objects in child outputs.
+        match &mut self.shape {
+            Shape::Scalar => {}
+            Shape::List(child) => child.detach(),
+            Shape::Struct(fields) => fields.iter_mut().for_each(|(_, field)| field.detach()),
+        }
         let container =
             |value: &Variable| matches!(value, Variable::Object(_) | Variable::Array(_));
         for value in self.values.iter_mut().filter(|value| container(value)) {

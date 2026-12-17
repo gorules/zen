@@ -1,4 +1,5 @@
 use crate::compiled::bound::Bound;
+use crate::compiled::core::list::Spans;
 use crate::compiled::exact::Failure;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::state::Lane;
@@ -20,6 +21,8 @@ impl CompiledGraph {
         body: &Body,
         inputs: &[Variable],
         nodes: &[Option<Variable>],
+        spans: &Spans,
+        read_only: bool,
     ) -> Vec<Result<Variable, String>> {
         let foreign = inputs.iter().any(Self::foreign);
         match Self::item_data(step, body, inputs).filter(|_| nodes.is_empty() && !foreign) {
@@ -35,12 +38,13 @@ impl CompiledGraph {
                 }
                 results
             }
-            None => Self::body(runner, lane, body, inputs, nodes),
+            None => Self::body(runner, lane, body, inputs, nodes, spans, read_only),
         }
     }
 
     pub(in crate::compiled::graph) fn draws(body: &Body) -> bool {
         match body {
+            Body::Invalid(_) => false,
             Body::Expression { program, .. } => program.program().draws,
             Body::Table(table) => table.programs().iter().any(|p| p.program().draws),
         }
@@ -64,7 +68,8 @@ impl CompiledGraph {
     }
 
     fn scanned_keys(step: &Step, body: &Body) -> Option<Arc<[Arc<str>]>> {
-        if step.root
+        if step.shared_writes
+            || step.root
             || step.dynamic
             || matches!(&step.kind, Kind::Node { transform, .. } if transform.base.is_some())
         {
@@ -79,17 +84,21 @@ impl CompiledGraph {
                 return None
             }
             Body::Expression { program, .. } => vec![program],
+            Body::Table(table) if table.ordered() => return None,
             Body::Table(table) => table.programs(),
+            Body::Invalid(_) => return None,
         };
         let mut keys: Vec<Arc<str>> = Vec::new();
         for program in &programs {
             let unary = matches!(program.kind(), zen_expression::ExpressionKind::Unary);
-            for key in program.program().site_keys.iter() {
-                let key = key.as_deref()?;
+            for key in program.program().read_sites() {
+                let key = key?;
                 match key.starts_with('$') {
                     true if unary && (key == "$" || key.starts_with("$.")) => {}
                     true => return None,
-                    false if zen_expression::lane::Term::field_at(key).is_some() => {}
+                    false
+                        if matches!(body, Body::Table(_))
+                            && zen_expression::lane::Term::field_at(key).is_some() => {}
                     false if !keys.iter().any(|k| k.as_ref() == key) => keys.push(Arc::from(key)),
                     false => {}
                 }
@@ -155,6 +164,7 @@ impl CompiledGraph {
                 let layer = Layer::new(keys.clone(), leaves, None);
                 (Data::record(&rows, layer, None), failures)
             }
+            Body::Invalid(_) => unreachable!("invalid loops have no item projection"),
             Body::Table(table) if table.first_hit() => {
                 let (columns, present, unmatched) = table.columns(table.first(runner, bound));
                 let layer = Layer::new(table.paths().clone(), columns, Some(present));
@@ -203,12 +213,35 @@ impl CompiledGraph {
         ))
     }
 
+    // The VM snapshots a whole root before inserting it into $. In a
+    // read-only graph the injected history is immutable, so keep one binding
+    // per parent instead of retaining a copy of the entire list per item.
+    // Never substitute a user-built object that happens to have a $nodes key.
+    fn item_snapshot(value: Variable, source: &str, history: Option<&Variable>) -> Variable {
+        if source.trim() == "$root" {
+            if let (Variable::Object(map), Some(nodes)) = (&value, history) {
+                let mut copy = map.borrow().clone();
+                for (key, child) in copy.iter_mut() {
+                    *child = if key.as_str() == "$nodes" {
+                        nodes.clone()
+                    } else {
+                        child.deep_clone()
+                    };
+                }
+                return Variable::from_object(copy);
+            }
+        }
+        value.deep_clone()
+    }
+
     fn body(
         runner: &mut LaneRunner,
         lane: Lane<'_>,
         body: &Body,
         inputs: &[Variable],
         nodes: &[Option<Variable>],
+        spans: &Spans,
+        read_only: bool,
     ) -> Vec<Result<Variable, String>> {
         let Lane { context, probe } = lane;
         let scopes: Vec<Scope> = inputs
@@ -221,47 +254,74 @@ impl CompiledGraph {
                 program,
                 entries,
                 keys,
+                overlapping,
                 ..
             } => {
                 let mut out: Vec<Result<Variable, String>> = vec![Ok(Variable::Null); scopes.len()];
                 let mut results: Option<Vec<Vec<Variable>>> = probe
                     .filter(|_| entries.len() == keys.len())
                     .map(|_| vec![Vec::new(); scopes.len()]);
-                runner.evaluate_many(program, context, &scopes, None, |row, result| {
-                    out[row] = match result {
-                        Some(Ok(values)) => {
-                            let object = Variable::empty_object();
-                            for ((key, source), value) in entries.iter().zip(values) {
-                                let value = match source.contains('$') {
-                                    true => value.deep_clone(),
-                                    false => value,
-                                };
-                                if let Some(values) =
-                                    results.as_mut().and_then(|results| results.get_mut(row))
-                                {
-                                    values.push(value.clone());
+                for batch in spans.batches(inputs, program.program().shared_writes) {
+                    let offset = batch.start;
+                    let local = (offset > 0 && program.program().draws)
+                        .then(|| context.rows(&batch.clone().collect::<Vec<_>>()));
+                    runner.evaluate_many(
+                        program,
+                        local.as_ref().unwrap_or(context),
+                        &scopes[batch],
+                        None,
+                        |at, result| {
+                            let row = offset + at;
+                            out[row] = match result {
+                                Some(Ok(mut values)) if *overlapping => {
+                                    let object = values.pop().expect("assembled graph output");
+                                    if let Some(results) = &mut results {
+                                        results[row] = values;
+                                    }
+                                    Ok(object)
                                 }
-                                object.dot_insert_owned(key, value);
-                            }
-                            Ok(object)
-                        }
-                        Some(Err((stage, _))) => Err(Failure::expression(
-                            entries
-                                .get(stage)
-                                .map(|(_, v)| v.as_ref())
-                                .unwrap_or_default(),
-                        )),
-                        None => {
-                            results = None;
-                            Ok(Variable::Null)
-                        }
-                    };
-                });
+                                Some(Ok(values)) => {
+                                    let object = Variable::empty_object();
+                                    for ((key, source), value) in entries.iter().zip(values) {
+                                        let value = match source.contains('$') {
+                                            true if read_only => Self::item_snapshot(
+                                                value,
+                                                source,
+                                                nodes.get(row).and_then(Option::as_ref),
+                                            ),
+                                            true => value.deep_clone(),
+                                            false => value,
+                                        };
+                                        if let Some(values) = results
+                                            .as_mut()
+                                            .and_then(|results| results.get_mut(row))
+                                        {
+                                            values.push(value.clone());
+                                        }
+                                        object.dot_insert_owned(key, value);
+                                    }
+                                    Ok(object)
+                                }
+                                Some(Err((stage, _))) => Err(Failure::expression(
+                                    entries
+                                        .get(stage)
+                                        .map(|(_, v)| v.as_ref())
+                                        .unwrap_or_default(),
+                                )),
+                                None => {
+                                    results = None;
+                                    Ok(Variable::Null)
+                                }
+                            };
+                        },
+                    );
+                }
                 if let (Some(probe), Some(results)) = (probe, results) {
                     probe.record_row_results(keys, results);
                 }
                 out
             }
+            Body::Invalid(why) => vec![Err(why.to_string()); inputs.len()],
             Body::Table(table) => table
                 .evaluate(runner, &Bound::plain(scopes, context.clone()).probed(probe))
                 .into_iter()

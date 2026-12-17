@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Content {
+    pub(crate) subdecision: bool,
     graph: GraphContent,
     pub(crate) compiled_plan: Option<Arc<CompiledPlan>>,
     pub(crate) schema_failures: Option<Arc<HashMap<Arc<str>, Arc<str>>>>,
@@ -33,6 +34,7 @@ impl Content {
         let mut graph = graph.clone();
         graph.dt_indexes = None;
         Self {
+            subdecision: false,
             graph,
             compiled_plan: None,
             schema_failures: None,

@@ -59,7 +59,7 @@ impl<'c> OutputCells<'c> {
             .clone()
             .or_else(|| {
                 let p = program.program();
-                match p.site_keys.is_empty() && p.timeless() && !p.opaque() {
+                match p.read_sites().len() == 0 && p.timeless() && !p.opaque() {
                     true => LaneRunner::new()
                         .evaluate_one(
                             &program,
@@ -201,12 +201,25 @@ impl Table {
             cells.other(other).is_some_and(|(program, _)| {
                 let p = program.program();
                 !p.opaque()
-                    && p.site_keys.iter().all(|key| {
-                        key.as_deref()
-                            .is_some_and(|key| Self::rebound(bound, dollar, key).is_some())
+                    && p.read_sites().all(|key| {
+                        key.is_some_and(|key| Self::rebound(bound, dollar, key).is_some())
                     })
             })
         })
+    }
+
+    pub(super) fn truth_bits(
+        runner: &mut LaneRunner,
+        bound: &Bound,
+        program: &LaneProgram,
+        within: Option<&[usize]>,
+    ) -> Vec<u64> {
+        let mut outs = Outs::take();
+        bound.export(runner, program, within, &mut outs, |_, _, _| {});
+        let count = within.map_or(bound.rows(), <[usize]>::len);
+        outs.first_mut()
+            .map(|out| Leaf::typed(Array::from_output(out)).truths(count))
+            .unwrap_or_else(|| vec![0; count.div_ceil(64)])
     }
 
     pub(super) fn truths(
@@ -216,15 +229,8 @@ impl Table {
         within: Option<&[usize]>,
         mut sink: impl FnMut(usize, bool),
     ) {
-        let mut outs = Outs::take();
-        bound.export(runner, program, within, &mut outs, |_, _, _| {});
+        let truths = Self::truth_bits(runner, bound, program, within);
         let count = within.map_or(bound.rows(), <[usize]>::len);
-        let Some(truths) = outs
-            .first_mut()
-            .map(|out| Leaf::typed(Array::from_output(out)).truths(count))
-        else {
-            return;
-        };
         match within {
             Some(rows) => rows
                 .iter()

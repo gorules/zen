@@ -39,6 +39,7 @@ impl Default for Settings {
 
 #[derive(Debug, Clone)]
 pub struct NodeHandlerExtensions {
+    pub(crate) modules: std::rc::Rc<std::cell::RefCell<super::function::v2::Modules>>,
     pub(crate) function_runtime: Arc<tokio::sync::OnceCell<Function>>,
     pub(crate) validator_cache: Arc<OnceCell<ValidatorCache>>,
     pub(crate) loader: DynamicLoader,
@@ -56,6 +57,7 @@ impl Default for NodeHandlerExtensions {
         Self {
             function_runtime: Default::default(),
             validator_cache: Default::default(),
+            modules: Default::default(),
 
             loader: Arc::new(NoopLoader::default()),
             custom_node: Arc::new(NoopCustomNode::default()),

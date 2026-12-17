@@ -76,6 +76,7 @@ impl Shared<'_> {
 pub struct LaneCompiler<'a> {
     stack: SmallVec<[Builder; 1]>,
     writes_env: bool,
+    shared_writes: bool,
     hints: Option<&'a Hints>,
     tree: &'a Tree,
     keys: Vec<String>,
@@ -93,6 +94,7 @@ impl<'a> LaneCompiler<'a> {
         Self {
             stack: smallvec::smallvec![Builder::default()],
             writes_env: false,
+            shared_writes: false,
             hints,
             tree,
             keys: Vec::new(),
@@ -154,6 +156,7 @@ impl<'a> LaneCompiler<'a> {
         builder.program.out = out;
         builder.program.layout = layout;
         builder.program.writes_env = compiler.writes_env;
+        builder.program.shared_writes = compiler.shared_writes;
         let mut program = builder.seal();
         program.keys = compiler.keys;
         let sites = compiler.site_keys.len() as u32;
@@ -243,7 +246,7 @@ impl<'a> LaneCompiler<'a> {
         hints: Option<&'a Hints>,
         labels: &[u64],
     ) -> Result<Program> {
-        let dynamic = stages.exports == Exports::DynamicDollar;
+        let dynamic = matches!(stages.exports, Exports::DynamicDollar | Exports::Object);
         let mut compiler = Self::new(tree, hints, false);
         compiler.writes_env = dynamic;
         compiler.shared = (!stages.private_locals).then(Vec::new);
@@ -276,13 +279,25 @@ impl<'a> LaneCompiler<'a> {
             compiler.top().registers.retain(out);
             compiler.outputs.push(out);
             if dynamic {
+                // Only a descendant written AFTER its parent can change an
+                // earlier value. Reads cached before that write may be stale.
+                let through_parent = roots[..index]
+                    .iter()
+                    .any(|(parent, _)| DotPath::under(key, parent));
+                compiler.shared_writes |= through_parent;
+                // Export the object built in source order. Replaying the
+                // writes after evaluation could undo a later alias write.
+                let object = (stages.exports == Exports::Object && index + 1 == roots.len())
+                    .then(|| compiler.top().registers.pin(Kind::Dyn));
+                compiler.outputs.extend(object);
                 compiler.emit(Op::DollarInsert {
+                    object,
                     key: Arc::from(key.as_ref()),
                     value: out,
                     copy: root.effects.reads_built(),
                 });
                 if let Some(shared) = compiler.shared.as_mut() {
-                    shared.retain(|(k, _)| !k.reads_dollar());
+                    shared.retain(|(k, _)| !through_parent && !k.reads_dollar());
                 }
             }
         }
@@ -294,7 +309,9 @@ impl<'a> LaneCompiler<'a> {
         builder.program.out = compiler.outputs.last().copied().unwrap_or_default();
         builder.program.outputs = compiler.outputs;
         builder.program.writes_env = compiler.writes_env;
+        builder.program.shared_writes = compiler.shared_writes;
         builder.program.chain = dynamic;
+        builder.program.assembled = stages.exports == Exports::Object;
         builder.program.isolated = stages.isolated;
         let mut program = builder.seal();
         program.keys = compiler.keys;
@@ -1237,6 +1254,8 @@ impl<'a> LaneCompiler<'a> {
                 let object = self.alloc();
                 self.emit(Op::AssignBegin { dst: object });
                 for (key, value) in list.iter() {
+                    self.shared_writes |=
+                        !matches!(&self.tree[*key], Expr::String(name) if !name.contains('.'));
                     let k = self.node(*key)?;
                     let v = self.node(*value)?;
                     self.emit(Op::AssignStep {

@@ -14,7 +14,7 @@ pub(crate) enum Literal {
 impl Literal {
     pub fn constant(runner: &mut LaneRunner, program: &LaneProgram) -> Option<Literal> {
         let p = program.program();
-        if !p.site_keys.is_empty() || p.opaque() || p.writes_env || p.chain || !p.timeless() {
+        if p.read_sites().len() != 0 || p.has_dynamic_scope() || !p.timeless() {
             return None;
         }
         match runner
@@ -40,15 +40,53 @@ impl Literal {
             Literal::Num(n) => Variable::Number(*n),
             Literal::Str(s) => Variable::String(s.as_ref().into()),
             Literal::Array(items) => {
-                Variable::from_array(items.iter().map(Literal::variable).collect())
+                Variable::from_array(items.iter().map(Literal::child).collect())
             }
             Literal::Object(fields) => {
                 let mut map = zen_types::variable::VariableMap::with_capacity(fields.len());
                 for (key, value) in fields {
-                    map.insert(key.as_ref().into(), value.variable());
+                    map.insert(key.as_ref().into(), value.child());
                 }
                 Variable::from_object(map)
             }
+        }
+    }
+
+    // Keep the common scalar path free of stack checks.
+    fn child(&self) -> Variable {
+        match self {
+            Literal::Array(_) | Literal::Object(_) => self.nested(),
+            _ => self.variable(),
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn nested(&self) -> Variable {
+        self.variable()
+    }
+
+    pub fn equals(&self, value: &Variable) -> bool {
+        match (self, value) {
+            (Literal::Null, Variable::Null) => true,
+            (Literal::Bool(a), Variable::Bool(b)) => a == b,
+            (Literal::Num(a), Variable::Number(b)) => a == b,
+            (Literal::Str(a), Variable::String(b)) => a.as_ref() == b.as_ref() as &str,
+            (Literal::Array(items), Variable::Array(values)) => {
+                let values = values.borrow();
+                items.len() == values.len()
+                    && items
+                        .iter()
+                        .zip(values.iter())
+                        .all(|(item, value)| item.equals(value))
+            }
+            (Literal::Object(fields), Variable::Object(map)) => {
+                let map = map.borrow();
+                fields.len() == map.len()
+                    && fields.iter().all(|(key, field)| {
+                        map.get_str(key).is_some_and(|value| field.equals(value))
+                    })
+            }
+            _ => false,
         }
     }
 

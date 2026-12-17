@@ -26,6 +26,7 @@ struct Trie {
     path: Arc<str>,
     children: Vec<(Arc<str>, usize)>,
     column: Option<usize>,
+    reordered: bool,
 }
 
 pub(crate) struct Shredder {
@@ -87,10 +88,18 @@ impl Shelved {
 }
 
 pub(crate) struct Shred {
+    pub reordered: bool,
     pub frame: Frame,
     pub fields: Vec<(Arc<str>, Array)>,
     pub hosted: Rc<[usize]>,
     pub items: Option<Rc<[u64]>>,
+}
+
+// A distinct key per record turns a linear input into a quadratic matrix.
+// Use the existing whole-value path when both the allocation and the
+// amplification over the observed record width are large.
+fn too_sparse(rows: usize, columns: usize, width: usize) -> bool {
+    columns > width.max(1).saturating_mul(16) && rows.saturating_mul(columns) > (1 << 20)
 }
 
 impl Shredder {
@@ -101,6 +110,7 @@ impl Shredder {
                 path: Arc::from(""),
                 children: Vec::new(),
                 column: None,
+                reordered: false,
             }],
             columns: Vec::new(),
             whole: Vec::new(),
@@ -123,6 +133,7 @@ impl Shredder {
             path,
             children: Vec::new(),
             column: None,
+            reordered: false,
         });
         let at = self.nodes.len() - 1;
         self.nodes[node].children.push((Arc::from(key), at));
@@ -148,16 +159,33 @@ impl Shredder {
     }
 
     pub(crate) fn rows(inputs: &[Variable]) -> Shelved {
-        let (shredder, clashing) = Self::scanned(inputs);
-        let clashing = shredder.paths(&clashing);
-        Self::shelved(inputs, shredder, clashing)
-    }
-
-    fn paths(&self, nodes: &[usize]) -> Vec<Arc<str>> {
-        nodes
+        let mut shredder = Self::new(inputs.len());
+        let mut widest = 0;
+        for (row, input) in inputs.iter().enumerate() {
+            if matches!(input, Variable::Null) {
+                return Shelved::whole(inputs);
+            }
+            let start = shredder.columns.len();
+            shredder.kept(input, 0, row);
+            widest = widest.max(shredder.columns.len() - start);
+            if too_sparse(inputs.len(), shredder.columns.len(), widest) {
+                return Shelved::whole(inputs);
+            }
+        }
+        // Empty roots are implicit only in a field layout. Once a row needs a
+        // whole value, missing root slots must retain the original objects.
+        if let Some(column) = shredder.nodes[0].column {
+            if !Bits::full(&shredder.columns[column].2, 0, inputs.len()) {
+                return Shelved::whole(inputs);
+            }
+        }
+        let clashing = shredder
+            .nodes
             .iter()
-            .map(|&node| self.nodes[node].path.clone())
-            .collect()
+            .filter(|node| node.column.is_some() && !node.children.is_empty())
+            .map(|node| node.path.clone())
+            .collect();
+        Self::shelved(inputs, shredder, clashing)
     }
 
     pub(crate) fn layered(inputs: &[Variable]) -> Shelved {
@@ -166,38 +194,50 @@ impl Shredder {
         for (row, input) in inputs.iter().enumerate() {
             shredder.kept(input, 0, row);
         }
-        let mut columns: Vec<Option<_>> = shredder.columns.into_iter().map(Some).collect();
-        let fields = shredder
-            .nodes
+        Shelved {
+            rows,
+            fields: shredder.fields(),
+        }
+    }
+
+    /// Repack only an opaque field. Sibling columns stay native.
+    pub(crate) fn selected<'a>(
+        path: &str,
+        source: Column<'_>,
+        rows: &[usize],
+    ) -> Vec<(Arc<str>, Leaf<'a>)> {
+        let mut shredder = Self::new(rows.len());
+        let node = shredder.path(path);
+        for (local, &row) in rows.iter().enumerate() {
+            shredder.kept(&source.variable(row).deep_clone(), node, local);
+        }
+        shredder.fields()
+    }
+
+    fn path(&mut self, path: &str) -> usize {
+        path.split('.')
+            .fold(0, |parent, key| self.child(parent, key))
+    }
+
+    fn fields<'a>(self) -> Vec<(Arc<str>, Leaf<'a>)> {
+        let rows = self.rows;
+        let mut columns: Vec<Option<_>> = self.columns.into_iter().map(Some).collect();
+        self.nodes
             .iter()
             .filter_map(|node| columns[node.column?].take())
             .map(|(path, values, present)| {
                 let leaf = Self::field(&path, values, present, rows);
                 (path, leaf)
             })
-            .collect();
-        Shelved { rows, fields }
+            .collect()
     }
 
-    fn scanned(inputs: &[Variable]) -> (Self, Vec<usize>) {
-        let mut shredder = Self::new(inputs.len());
-        for (row, input) in inputs.iter().enumerate() {
-            shredder.kept(input, 0, row);
-        }
-        let clashing: Vec<usize> = (0..shredder.nodes.len())
-            .filter(|&node| {
-                shredder.nodes[node].column.is_some() && !shredder.nodes[node].children.is_empty()
-            })
-            .collect();
-        (shredder, clashing)
-    }
-
-    fn field(
+    fn field<'a>(
         path: &Arc<str>,
         values: Vec<Variable>,
         present: Vec<u64>,
         rows: usize,
-    ) -> Leaf<'static> {
+    ) -> Leaf<'a> {
         let vacant = values
             .iter()
             .enumerate()
@@ -226,6 +266,9 @@ impl Shredder {
                 shredder.kept(input, 0, row);
             }
         }
+        if shredder.nodes.iter().any(|node| node.reordered) && !shredder.order_columns(inputs) {
+            return Shelved::whole(inputs);
+        }
         let fields = shredder
             .columns
             .into_iter()
@@ -237,8 +280,74 @@ impl Shredder {
         Shelved { rows, fields }
     }
 
+    // Sparse rows can introduce a field between two previously seen keys.
+    // Keep typed columns whenever a shared field order exists. Only conflicting
+    // orders (e.g. both [a, b] and [b, a]) require per-row objects.
+    fn order_columns(&mut self, inputs: &[Variable]) -> bool {
+        for node in self.nodes.iter_mut().filter(|node| node.reordered) {
+            let keys: ahash::HashMap<_, _> = node
+                .children
+                .iter()
+                .map(|(key, at)| (key.as_ref(), *at))
+                .collect();
+            let mut order = petgraph::graphmap::DiGraphMap::<usize, ()>::new();
+            for input in inputs {
+                let value = if node.path.is_empty() {
+                    Some(input.clone())
+                } else {
+                    input.dot(&node.path)
+                };
+                let Some(Variable::Object(map)) = value else {
+                    continue;
+                };
+                let mut previous = None;
+                for (key, _) in map.borrow().iter() {
+                    let Some(&at) = keys.get(key.as_str()) else {
+                        return false;
+                    };
+                    order.add_node(at);
+                    if let Some(from) = previous {
+                        order.add_edge(from, at, ());
+                    }
+                    previous = Some(at);
+                }
+            }
+            let Ok(sorted) = petgraph::algo::toposort(&order, None) else {
+                return false;
+            };
+            let positions: ahash::HashMap<_, _> = sorted
+                .into_iter()
+                .enumerate()
+                .map(|(rank, at)| (at, rank))
+                .collect();
+            node.children.sort_by_key(|(_, at)| positions[at]);
+        }
+        let mut stack = vec![0];
+        let mut rank = vec![0; self.columns.len()];
+        let mut next = 0;
+        while let Some(at) = stack.pop() {
+            let node = &self.nodes[at];
+            if let Some(column) = node.column {
+                rank[column] = next;
+                next += 1;
+            }
+            stack.extend(node.children.iter().rev().map(|(_, child)| *child));
+        }
+        for i in 0..rank.len() {
+            while rank[i] != i {
+                let j = rank[i];
+                self.columns.swap(i, j);
+                rank.swap(i, j);
+            }
+        }
+        true
+    }
+
     pub(crate) fn single(input: &Variable, seen: &[Arc<str>]) -> (Shelved, Vec<Arc<str>>) {
-        Self::one(input, seen, true)
+        match input {
+            Variable::Null => (Shelved::whole(std::slice::from_ref(input)), Vec::new()),
+            _ => Self::one(input, seen, true),
+        }
     }
 
     pub(crate) fn row(input: &Variable) -> Shelved {
@@ -295,6 +404,7 @@ impl Shredder {
         let mut added: Vec<(Arc<str>, Variable)> = Vec::new();
         let mut index: Option<ahash::HashMap<&str, usize>> = None;
         let mut cursor = 0;
+        let mut ordered = true;
         let mut path = String::new();
         Self::flat(
             input,
@@ -315,6 +425,7 @@ impl Shredder {
                 };
                 match at {
                     Some(at) => {
+                        ordered &= at >= cursor && added.is_empty();
                         found[at] = Some(value);
                         cursor = at + 1;
                     }
@@ -322,6 +433,12 @@ impl Shredder {
                 }
             },
         );
+        // A learned layout can supply absent columns, but its order must not
+        // change the arrays returned by keys() and values() for this row.
+        let mixed = !added.is_empty() && found.iter().any(Option::is_none);
+        if !ordered || (mixed && (added.len() > 1 || found.iter().any(Option::is_some))) {
+            return (Self::row(input), Vec::new());
+        }
         let mut present: Option<Rc<[u64]>> = None;
         let clashes = |known: &str| added.iter().any(|(path, _)| Self::overlap(known, path));
         let mut leaf = |value: Variable| Self::lone(value, &mut present);
@@ -402,8 +519,14 @@ impl Shredder {
                     self.put(node, row, value.clone());
                     return;
                 }
+                // Trie indices increase in order of first occurrence.
+                let mut previous = 0;
                 for (key, child) in map.iter() {
                     let at = self.child(node, key);
+                    if at < previous {
+                        self.nodes[node].reordered = true;
+                    }
+                    previous = at;
                     self.kept(child, at, row);
                 }
             }
@@ -429,6 +552,32 @@ impl Shredder {
             })
             .collect();
         (shredder.exact(), errors)
+    }
+
+    /// Scatter a policy selection without rebuilding an object for every row.
+    /// Index writes preserve explicit nulls separately from inactive slots.
+    pub(crate) fn scatter(&mut self, output: &crate::ColumnarOutput<'_>, rows: &[usize]) {
+        debug_assert_eq!(rows.len(), output.rows);
+        if output
+            .columns
+            .iter()
+            .any(|(path, _)| path.is_empty() || path.contains(['[', '\\']))
+        {
+            for (at, &row) in rows.iter().enumerate() {
+                if output.errors.get(at).is_none_or(Option::is_none) {
+                    self.kept(&output.row(at), 0, row);
+                }
+            }
+            return;
+        }
+        for (path, field) in &output.columns {
+            let node = self.path(path);
+            for (at, &row) in rows.iter().enumerate() {
+                if field.present(at) && output.errors.get(at).is_none_or(Option::is_none) {
+                    self.kept(&field.get(at), node, row);
+                }
+            }
+        }
     }
 
     pub(crate) fn exact_leaves<'a>(self) -> Vec<Shredded<'a>> {
@@ -1058,6 +1207,7 @@ impl FieldBuilder {
 }
 
 struct ListBuilder {
+    reordered: bool,
     nulls: bool,
     escape: bool,
     primitive: bool,
@@ -1079,6 +1229,7 @@ impl ListBuilder {
         let mut offsets = Vec::with_capacity(rows + 1);
         offsets.push(0);
         Self {
+            reordered: false,
             voids: voids.then(Vec::new),
             escape: voids,
             nulls,
@@ -1132,6 +1283,7 @@ impl ListBuilder {
             .enumerate()
             .map(|(hint, key)| self.field(hint, key))
             .collect::<Option<Vec<usize>>>()?;
+        self.reordered |= !slots.is_sorted();
         self.shapes.push((shape.clone(), slots));
         Some(self.shapes.len() - 1)
     }
@@ -1172,8 +1324,11 @@ impl ListBuilder {
                 values.len()
             }
             None => {
+                let mut previous = 0;
                 for (hint, (key, value)) in map.iter().enumerate() {
                     let at = self.field(hint, key)?;
+                    self.reordered |= at < previous;
+                    previous = at;
                     match (self.nulls, value) {
                         (true, Variable::Null) => self.fields[at].missing(),
                         _ => self.fields[at].push(value, self.capacity),
@@ -1182,6 +1337,9 @@ impl ListBuilder {
                 map.len()
             }
         };
+        if too_sparse(self.capacity, self.fields.len(), touched) {
+            return None;
+        }
         if touched != self.fields.len() {
             self.fields
                 .iter_mut()
@@ -1285,6 +1443,10 @@ impl ListBuilder {
                     let known = self.shapes.len();
                     let layout = self.layout(map.shape()?)?;
                     let slots = &self.shapes[layout].1;
+                    if layout >= known && too_sparse(self.capacity, self.fields.len(), slots.len())
+                    {
+                        return Some(None);
+                    }
                     if layout >= known
                         && slots
                             .iter()
@@ -1356,6 +1518,7 @@ impl ListBuilder {
             Rc::from(bits)
         });
         Shred {
+            reordered: self.reordered,
             frame: Frame {
                 offsets: self.offsets.into(),
                 validity,
@@ -1411,6 +1574,9 @@ impl Shred {
                 let field = match names.iter().position(|name| name.as_ref() == key) {
                     Some(field) => field,
                     None => {
+                        if too_sparse(len, names.len() + 1, values.len()) {
+                            return None;
+                        }
                         names.push(Arc::from(key));
                         cells.push((vec![Variable::Null; len], vec![0u64; len.div_ceil(64)]));
                         names.len() - 1
@@ -1429,6 +1595,7 @@ impl Shred {
             })
             .collect();
         Some(Shred {
+            reordered: false,
             frame: Frame {
                 offsets: Rc::from([0, i32::try_from(len).ok()?]),
                 validity: None,
@@ -1795,6 +1962,31 @@ mod tests {
             .iter()
             .map(|(path, _)| path.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn distinct_keys_per_item_fall_back_without_losing_rows() {
+        let inputs: Vec<_> = (0..1100)
+            .map(|i| Variable::from(json!({format!("field{i}"): i})))
+            .collect();
+        let rows = Shredder::rows(&inputs);
+        assert_eq!(paths(&rows), [""]);
+        for at in [0, 549, 1099] {
+            assert_eq!(rows.fields[0].1.get(at).to_value(), inputs[at].to_value());
+        }
+        let lists = [Variable::from_array(inputs)];
+        let column = Column::new(Values::Any(&lists));
+        assert!(Shred::plain(&column).is_none());
+        for shred in [
+            Shred::of(&column, 1),
+            Shred::entity(&column, 1),
+            Shred::sparse(&column, 1),
+        ] {
+            if let Some(shred) = shred {
+                assert_eq!(shred.hosted.as_ref(), &[0]);
+                assert_eq!(shred.frame.children, 0);
+            }
+        }
     }
 
     #[test]

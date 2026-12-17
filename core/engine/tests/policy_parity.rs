@@ -948,6 +948,41 @@ fn sparse_rows(count: usize) -> Vec<Value> {
 }
 
 #[test]
+fn indexed_tables_check_skipped_predicates_only_for_enhanced_diagnostics() {
+    let policy = r#"{
+        models: {customer: {m: "number?"}},
+        blocks: [{table: "t", inputs: ["customer.m"], outputs: ["customer.r"], rules: [
+            ["[1..1]", "1"], ["[2..2]", "2"], ["[3..3]", "3"], ["[4..4]", "4"],
+            ["[5..5]", "5"], ["[6..6]", "6"], ["[7..7]", "7"], ["[8..8]", "8"],
+            ["", "0"],
+        ]}],
+    }"#;
+    let policies = [(PATH, policy)];
+    let missing = json!({"customer": {}});
+    let valid = json!({"customer": {"m": 3}});
+    for version in [EngineVersion::V1, EngineVersion::V2] {
+        let ws = workspace(&policies, version);
+        for trace in [false, true] {
+            let mut req = request(missing.clone().into());
+            req.trace = trace;
+            let output = ws.evaluate_pinned(&req, &options()).unwrap().output;
+            assert_eq!(output.to_value()["customer"]["r"], json!(0));
+        }
+        assert!(ws
+            .enhance_trace_pinned(&request(missing.clone().into()), &options())
+            .is_err());
+        let result = ws
+            .enhance_trace_pinned(&request(valid.clone().into()), &options())
+            .unwrap();
+        assert_eq!(result.output.to_value()["customer"]["r"], json!(3));
+    }
+    columns_match_version_one(
+        &policies,
+        vec![missing, valid, json!({"customer": {"m": null}})],
+    );
+}
+
+#[test]
 fn strict_tables_with_empty_output_cells_run_on_columns() {
     laned_like_version_one(&[(PATH, SPARSE_OUTPUTS)], sparse_rows(160));
 }
@@ -3457,4 +3492,476 @@ fn member_writes_into_existing_item_objects_match_version_one() {
         })
         .collect();
     everywhere_matches_version_one(policy, rows, true);
+}
+
+const ERRORS: &str = r#"{
+  globals: {settings: {rate: "number"}},
+  models: {customer: {age: "number", name: "string", companies: "company[]", tags: "string[]"}, company: {revenue: "number"}, order: {total: "number"}},
+  blocks: [{expression: "order.due", value: "order.total * rate"}],
+}"#;
+
+#[test]
+fn validation_errors_are_listed_by_path_whatever_the_key_order() {
+    let ws = workspace(&[(PATH, ERRORS)], EngineVersion::V2);
+    let tags = r#"["a", "b", 1, "c", "d", "e", "f", "g", "h", "i", false]"#;
+    let requests = [
+        format!(
+            r#"{{"rate": "x", "order": {{"total": "z"}}, "customer": {{"tags": {tags}, "name": 2, "companies": [{{"revenue": "c"}}], "age": "1"}}}}"#
+        ),
+        format!(
+            r#"{{"customer": {{"age": "1", "companies": [{{"revenue": "c"}}], "name": 2, "tags": {tags}}}, "order": {{"total": "z"}}, "rate": "x"}}"#
+        ),
+        format!(
+            r#"{{"order": {{"total": "z"}}, "customer": {{"name": 2, "age": "1", "tags": {tags}, "companies": [{{"revenue": "c"}}]}}, "rate": "x"}}"#
+        ),
+    ];
+    let expected = [
+        "customer.age",
+        "customer.companies[0].revenue",
+        "customer.name",
+        "customer.tags[2]",
+        "customer.tags[10]",
+        "order.total",
+        "rate",
+    ];
+    let requests: Vec<EvaluateRequest> = requests
+        .iter()
+        .map(|text| request(serde_json::from_str::<Variable>(text).expect("request")))
+        .collect();
+    let paths = |result: Result<
+        zen_engine::policy::EvaluationResult,
+        zen_engine::policy::EvaluationError,
+    >| match result {
+        Err(zen_engine::policy::EvaluationError::InputValidationFailed { errors }) => errors
+            .into_iter()
+            .map(|error| error.path)
+            .collect::<Vec<_>>(),
+        other => panic!(
+            "expected a validation error, got {:?}",
+            other.map(|r| r.output)
+        ),
+    };
+    for request in &requests {
+        assert_eq!(paths(ws.evaluate_pinned(request, &options())), expected);
+    }
+    for result in ws.evaluate_batch_pinned(&requests, &options()) {
+        assert_eq!(paths(result), expected);
+    }
+}
+
+#[test]
+fn mixed_trace_requests_keep_parent_and_member_positions() {
+    let ws = workspace(
+        &[(
+            PATH,
+            r#"{
+        models: {cart: {lines: "line[]"}, line: {qty: "number"}},
+        blocks: [
+            {expression: "line.cost", value: "line.qty * 2"},
+            {expression: "cart.total", value: "sum(map(cart.lines, #.cost))"}
+        ]
+    }"#,
+        )],
+        EngineVersion::V2,
+    );
+    let requests: Vec<_> = (0..65)
+        .map(|row| {
+            let items: Vec<_> = (0..row % 5).map(|at| json!({"qty": row + at})).collect();
+            EvaluateRequest {
+                trace: matches!(row, 0 | 3 | 64),
+                ..request(Variable::from(json!({"cart":{"lines":items}})))
+            }
+        })
+        .collect();
+    let results = ws.evaluate_batch_pinned(&requests, &options());
+    assert_eq!(results.len(), requests.len());
+    for (i, (req, result)) in requests.iter().zip(results).enumerate() {
+        let result = result.unwrap();
+        let control = ws.evaluate_pinned(req, &options()).unwrap();
+        assert_eq!(result.output, control.output, "row {i}");
+        assert_eq!(result.trace.is_some(), req.trace);
+        if let Some(trace) = result.trace {
+            let doc = trace.as_v1().unwrap().json();
+            let wanted = control.trace.unwrap();
+            assert_eq!(doc, wanted.as_v1().unwrap().json(), "row {i}");
+            let value: Value = serde_json::from_str(doc).unwrap();
+            assert!(value["executions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["block"] == "b1"));
+        }
+    }
+}
+
+#[test]
+fn optional_members_are_isolated_across_layouts_and_trace_flags() {
+    let ws = workspace(
+        &[(
+            PATH,
+            r#"{
+            models: {cart: {detail: "detail?"}, detail: {n: "number"}},
+            blocks: [
+                {expression: "detail.twice", value: "detail.n * 2"},
+                {expression: "cart.seen", value: "cart.detail.twice ?? -1"}
+            ]
+        }"#,
+        )],
+        EngineVersion::V2,
+    );
+    let inputs = [
+        json!({"cart": {"detail": {"n": 3}}}),
+        json!({"cart": {}}),
+        json!({"cart": {"detail": null}}),
+        json!({"cart": {"detail": {"n": 8}}}),
+    ];
+    let rows: Vec<_> = (0..65)
+        .map(|i| EvaluateRequest {
+            trace: i % 3 == 0,
+            ..request(inputs[i % inputs.len()].clone().into())
+        })
+        .collect();
+    let carts: Vec<_> = inputs
+        .iter()
+        .cycle()
+        .take(rows.len())
+        .map(|row| Variable::from(row["cart"].clone()))
+        .collect();
+    let columns = Columns::new(rows.len()).column("cart", Column::new(Values::Any(&carts)));
+    let out = ws
+        .evaluate_columns_pinned(&Arc::from(PATH), &[], &columns, &options())
+        .unwrap();
+    for (i, result) in ws
+        .evaluate_batch_pinned(&rows, &options())
+        .into_iter()
+        .enumerate()
+    {
+        let expected = ws.evaluate_pinned(&rows[i], &options()).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.trace.is_some(), rows[i].trace);
+        assert_eq!(result.output, expected.output, "batch row {i}");
+        assert!(out.errors[i].is_none(), "column row {i}");
+        assert_eq!(out.row(i), expected.output, "column row {i}");
+        assert_eq!(
+            expected.output.to_value()["cart"]["seen"],
+            [6, -1, -1, 16][i % 4]
+        );
+    }
+}
+
+#[test]
+fn unrelated_policies_cannot_change_member_planning() {
+    let ws = workspace(
+        &[
+            (
+                PATH,
+                r#"{
+            models: {cart: {lines: "line[]"}, line: {n: "number"}},
+            blocks: [
+                {expression: "line.twice", value: "line.n * 2"},
+                {expression: "cart.total", value: "sum(map(cart.lines, #.twice))"}
+            ]
+        }"#,
+            ),
+            (
+                "other",
+                r#"{
+            models: {cart: {lines: "line[]"}, line: {n: "number"}},
+            blocks: [{expression: "cart.lines.other", value: "1"}]
+        }"#,
+            ),
+        ],
+        EngineVersion::V2,
+    );
+    let req = request(json!({"cart": {"lines": [{"n": 3}, {"n": 4}]}}).into());
+    let result = ws.evaluate_pinned(&req, &options()).unwrap();
+    assert_eq!(result.output.to_value()["cart"]["total"], 14);
+}
+
+#[test]
+fn null_member_parents_prevent_forwarding_uncommitted_match_results() {
+    let ws = workspace(
+        &[(
+            PATH,
+            r#"{
+        models: {cart: {lines: "line[]"}, line: {n: "number"}},
+        blocks: [
+            {match: "line.meta.label", arms: [["line.n > 1", "'big'"], ["", "'small'"]]},
+            {expression: "line.seen", value: "line.meta.label ?? 'unset'"}
+        ]
+    }"#,
+        )],
+        EngineVersion::V2,
+    );
+    let input = json!({"cart": {"lines": [{"n": 2, "meta": null}]}});
+    for trace in [true, false] {
+        let req = EvaluateRequest {
+            trace,
+            ..request(input.clone().into())
+        };
+        let result = ws.evaluate_pinned(&req, &options()).unwrap();
+        assert_eq!(
+            result.output.to_value()["cart"]["lines"][0]["seen"],
+            "unset"
+        );
+    }
+}
+
+#[test]
+fn a_scalar_condition_can_enumerate_a_committed_null_in_a_pool() {
+    let policy = r#"{
+        models: {cart: {refs: "&part[]"}, part: {id: "string"}},
+        blocks: [
+            {match: "part.tag", arms: [["part.id != 'other'", "null"], ["", "7"]]},
+            {match: "part.quantity", arms: [["true", "4"]]},
+            {table: "read", inputs: [""], outputs: ["cart.seen"], hit: "first",
+             rules: [["'tag' in keys(cart.refs[0])", "1"], ["", "number(cart.refs[0].id)"]]}
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    for trace in [true, false] {
+        let req = EvaluateRequest {
+            goals: vec![
+                "part.tag".into(),
+                "part.quantity".into(),
+                "cart.seen".into(),
+            ],
+            trace,
+            ..request(json!({"cart":{"refs":["8"]},"part":[{"id":"8"}]}).into())
+        };
+        let out = ws
+            .evaluate_pinned(&req, &options())
+            .unwrap()
+            .output
+            .to_value();
+        assert_eq!(out["cart"]["seen"], 1);
+        assert_eq!(out["cart"]["refs"][0].get("tag"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn a_projected_alias_observes_later_member_commits() {
+    let policy = r#"{
+        models: {line: {n: "number"}},
+        globals: {settings: {lines: "line[]"}},
+        blocks: [
+            {expression: "early", value: "lines ?? []"},
+            {expression: "counts", value: "[len(early)]"},
+            {expression: "line.amount", value: "line.n * 2"},
+            {table: "price", inputs: ["line.n"], outputs: ["line.fee"], rules: [["", "line.amount + 1"]]},
+            {expression: "observed", value: "[sum(map(early, #.fee ?? -1)), sum(map(lines, #.fee ?? -1)), counts[0]]"}
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let built = Built::new(&[json!({"lines":[]}), json!({"lines":[{"n":5}]})]).unwrap();
+    let columns = built.columns();
+    let out = ws
+        .evaluate_columns_pinned(&Arc::from(PATH), &["observed".into()], &columns, &options())
+        .unwrap();
+    assert_eq!(out.row(0).to_value()["observed"], json!([0, 0, 0]));
+    assert_eq!(out.row(1).to_value()["observed"], json!([11, 11, 1]));
+}
+
+#[test]
+fn policy_copies_observe_later_writes_to_the_selected_receiver() {
+    let policy = r#"{
+        models: {cart: {picks: "&product[]"}, product: {id: "string", price: "number"}},
+        blocks: [
+            {expression: "cart.saved", value: "map(cart.picks as p, {pick: p, price: p.price})"},
+            {expression: "product.tax", value: "product.price * 2"},
+        ]
+    }"#;
+    everywhere_matches_version_one(
+        policy,
+        vec![
+            json!({"cart":{"picks":["b","a","b"]},"product":[{"id":"a","price":3},{"id":"b","price":1}]}),
+            json!({"cart":{"picks":[]},"product":[]}),
+        ],
+        true,
+    );
+}
+
+#[test]
+fn v2_policies_snapshot_a_recursive_write_before_inserting_it() {
+    let policy = r#"{
+        models: {c: {a: "number", b: "number?"}},
+        blocks: [
+            {assertion: "c", conditions: ["c.a > 1"]},
+            {expression: "c.y", value: "c"},
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let input = json!({"c":{"a":3,"b":1}});
+    for trace in [false, true] {
+        let req = EvaluateRequest {
+            trace,
+            ..request(input.clone().into())
+        };
+        let out = ws.evaluate_pinned(&req, &options()).unwrap().output;
+        // Check the back edge before trying to serialize a potentially recursive value.
+        assert!(out.dot("c.y.y").is_none());
+        assert_eq!(out.dot("c.y").unwrap().to_value(), input["c"]);
+        assert_eq!(req.input.to_value(), input);
+    }
+}
+
+#[test]
+fn v2_member_snapshots_do_not_include_snapshots_of_earlier_siblings() {
+    let input = json!({"customer":{"n":3,"items":[{"v":1},{"v":7},{"v":5}]}});
+    let rows = vec![input.clone(), json!({"customer":{"n":1,"items":[]}})];
+    for source in ["item", "item.customer"] {
+        let policy = r#"{
+            models: {customer: {n: "number", items: "item[]"}, item: {v: "number"}},
+            blocks: [{expression: "item.saved", value: "SOURCE"}]
+        }"#
+        .replace("SOURCE", source);
+        let ws = workspace(&[(PATH, &policy)], EngineVersion::V2);
+        let mut expected = input.clone();
+        for item in expected["customer"]["items"].as_array_mut().unwrap() {
+            item["saved"] = if source == "item" {
+                json!({"v": item["v"], "customer": input["customer"]})
+            } else {
+                input["customer"].clone()
+            };
+        }
+        for trace in [false, true] {
+            let req = EvaluateRequest {
+                trace,
+                ..request(input.clone().into())
+            };
+            let out = ws.evaluate_pinned(&req, &options()).unwrap().output;
+            assert_eq!(out.to_value(), expected);
+            assert_eq!(req.input.to_value(), input);
+        }
+        let built = Built::nested(&rows)
+            .or_else(|| Built::lists(&rows))
+            .or_else(|| Built::new(&rows))
+            .unwrap();
+        let fields = built.fields();
+        let structs = built.structs(&fields);
+        let columns = built.columns_with(&structs);
+        let out = ws
+            .evaluate_columns_pinned(&Arc::from(PATH), &[], &columns, &options())
+            .unwrap();
+        assert_eq!(out.row(0).to_value(), expected);
+        assert_eq!(out.row(1).to_value(), rows[1]);
+    }
+}
+
+#[test]
+fn member_snapshots_cover_existing_nested_fields_and_explicit_owner_keys() {
+    let input = json!({"customer":{"items":[
+        {"v":1, "saved": {"old": true}},
+        {"v":2, "saved": {}, "customer": null},
+        {"v":3, "saved": {}}
+    ]}});
+    let policy = r#"{
+        models: {customer: {items: "item[]"}, item: {v: "number"}},
+        blocks: [{expression: "item.saved.copy", value: "customer"}]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let req = request(input.clone().into());
+    let out = ws
+        .evaluate_pinned(&req, &options())
+        .unwrap()
+        .output
+        .to_value();
+    for item in out["customer"]["items"].as_array().unwrap() {
+        assert_eq!(item["saved"]["copy"], input["customer"]);
+    }
+    assert_eq!(out["customer"]["items"][0]["saved"]["old"], true);
+    assert_eq!(req.input.to_value(), input);
+}
+
+#[test]
+fn later_table_cells_can_read_the_current_member_snapshot() {
+    let policy = r#"{
+        models: {customer: {n: "number", items: "item[]"}, item: {v: "number"}},
+        blocks: [
+            {table: "copy", inputs: ["item.v"], outputs: ["item.saved", "item.seen"],
+             rules: [["", "item.customer", "item.saved.n + item.v"]]}
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let input = json!({"customer":{"n":2,"items":[{"v":1},{"v":3}]}});
+    let req = request(input.clone().into());
+    let out = ws
+        .evaluate_pinned(&req, &options())
+        .unwrap()
+        .output
+        .to_value();
+    let items = &out["customer"]["items"];
+    assert_eq!(items[0]["seen"], 3);
+    assert_eq!(items[1]["seen"], 5);
+    // Only the recursive edge is delayed. The first member's scalar write
+    // is visible when the second member reads the owner.
+    assert_eq!(items[0]["saved"], input["customer"]);
+    assert_eq!(
+        items[1]["saved"],
+        json!({"n":2,"items":[{"v":1,"seen":3},{"v":3}]})
+    );
+}
+
+#[test]
+fn a_later_parent_table_write_replaces_an_earlier_child() {
+    let policy = r#"{
+        models: {p: {n: "number"}},
+        blocks: [
+            {table:"patch",inputs:["p.n"],outputs:["p.dst","p.dst.x","p.dst"],rules:[["2","{}","1","{}"]]},
+        ]
+    }"#;
+    everywhere_matches_version_one(
+        policy,
+        vec![json!({"p":{"n":2}}), json!({"p":{"n":1}})],
+        true,
+    );
+}
+
+#[test]
+fn a_date_fallback_remains_readable_without_replacing_a_null_entity() {
+    let policy = r#"{
+        models: {event: {at: "date?"}, report: {id: "string"}},
+        blocks: [
+            {expression: "event.start", value: "event.at ?? d()"},
+            {expression: "event.next", value: "event.start.add(1, 'day')"},
+            {expression: "report.day", value: "event.next.format('%Y-%m-%d')"},
+        ]
+    }"#;
+    let ws = workspace(&[(PATH, policy)], EngineVersion::V2);
+    let rows = [
+        json!({"event":null, "report":{"id":"a"}}),
+        json!({"event":{"at":"2025-04-01"}, "report":{"id":"b"}}),
+        json!({"event":{"at":"invalid"}, "report":{"id":"c"}}),
+    ];
+    // The flattened fixture builder represents a null parent as an
+    // absent path. Use explicit cells to exercise the nullable root.
+    let events = rows
+        .each_ref()
+        .map(|row| Variable::from(row["event"].clone()));
+    let reports = rows
+        .each_ref()
+        .map(|row| Variable::from(row["report"].clone()));
+    let columns = Columns::new(rows.len())
+        .column("event", Column::new(Values::Any(&events)))
+        .column("report", Column::new(Values::Any(&reports)));
+    let output = ws
+        .evaluate_columns_pinned(&Arc::from(PATH), &[], &columns, &options())
+        .unwrap();
+    for (at, day) in ["2025-03-21", "2025-04-02"].iter().enumerate() {
+        assert!(output.errors[at].is_none());
+        let value = output.row(at).to_value();
+        assert_eq!(value["report"]["day"], json!(day));
+        if at == 0 {
+            assert_eq!(value.get("event"), Some(&Value::Null));
+        }
+        for trace in [true, false] {
+            let req = EvaluateRequest {
+                trace,
+                ..request(rows[at].clone().into())
+            };
+            let single = ws.evaluate_pinned(&req, &options()).unwrap();
+            assert_eq!(single.output.to_value(), value);
+        }
+    }
+    assert!(output.errors[2].is_some());
 }

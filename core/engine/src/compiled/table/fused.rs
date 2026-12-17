@@ -1,7 +1,7 @@
 use super::{Column, Table};
 use crate::compiled::bound::{Bound, Outs};
 use crate::compiled::leaf::{Array, Bits, Leaf};
-use zen_expression::lane::{Binding, LaneProgram, LaneRunner, Op, Term};
+use zen_expression::lane::{Binding, LaneProgram, LaneRunner, Term};
 
 pub(super) struct FusedCells {
     program: LaneProgram,
@@ -45,7 +45,10 @@ impl Table {
                     cells: programs, ..
                 } if !lazy
                     || plain.len() <= 8
-                    || !programs.iter().flat_map(|(p, _)| p).any(Self::heavy) =>
+                    || !programs
+                        .iter()
+                        .flat_map(|(p, _)| p)
+                        .any(|program| program.program().has_calls()) =>
                 {
                     for (_, cell, source, label) in
                         plain.iter().filter(|(column, _, _, _)| *column == index)
@@ -66,15 +69,6 @@ impl Table {
             .map(|program| FusedCells { program, cells })
     }
 
-    fn heavy(program: &LaneProgram) -> bool {
-        program.program().steps.iter().any(|step| {
-            matches!(
-                step.op,
-                Op::Call { .. } | Op::Method { .. } | Op::Closure(_) | Op::LoadCall(_)
-            )
-        })
-    }
-
     pub(super) fn fused_truths(
         &self,
         runner: &mut LaneRunner,
@@ -82,10 +76,9 @@ impl Table {
     ) -> Option<Vec<Vec<u64>>> {
         let fused = self.fused.as_ref()?;
         let p = fused.program.program();
-        let bound_only = p.site_keys.iter().all(|key| {
-            key.as_deref()
-                .is_some_and(|key| !matches!((bound.bind)(key), Binding::Row))
-        });
+        let bound_only = p
+            .read_sites()
+            .all(|key| key.is_some_and(|key| !matches!((bound.bind)(key), Binding::Row)));
         if p.opaque() || !bound_only {
             return None;
         }

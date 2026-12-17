@@ -195,6 +195,24 @@
 }
 
 {
+  name: "a match without default over whole and fractional numbers writes null for unmatched rows",
+  diagnostics: ["MISSING_DEFAULT_BRANCH"],
+  policy: {
+    models: {customer: {age: "number"}},
+    blocks: [{match: "customer.tier", arms: [
+      ["customer.age > 30", "'senior'"],
+      ["customer.age > 18", "'adult'"],
+    ]}],
+  },
+  cases: [
+    [{customer: {age: 0}}, {customer: {age: 0, tier: null}}],
+    [{customer: {age: 0.5}}, {customer: {age: 0.5, tier: null}}],
+    [{customer: {age: 1}}, {customer: {age: 1, tier: null}}],
+    [{customer: {age: 40}}, {customer: {age: 40, tier: "senior"}}],
+  ],
+}
+
+{
   name: "single-arm match without default",
   diagnostics: ["MISSING_DEFAULT_BRANCH"],
   policy: {

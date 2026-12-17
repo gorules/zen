@@ -79,6 +79,12 @@ impl Subgraphs {
         out
     }
 
+    pub fn shared_writes(&self, graph: &CompiledGraph) -> bool {
+        self.closure(graph)
+            .iter()
+            .any(|(_, child)| Call::compiled(child).is_ok_and(|graph| graph.plan().shared_writes))
+    }
+
     pub fn same(a: &Closure, b: &Closure) -> bool {
         a.len() == b.len()
             && a.iter()

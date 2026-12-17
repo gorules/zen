@@ -249,6 +249,15 @@ impl Spec {
         (suites, problems)
     }
 
+    pub fn graph_regressions() -> Vec<Suite> {
+        let text = include_str!("../data/compiled/object-presence.json5");
+        Parser::document(text)
+            .unwrap()
+            .iter()
+            .map(|lit| Self::suite("object-presence.json5", Dialect::Graph, lit).unwrap())
+            .collect()
+    }
+
     fn suite(file: &str, dialect: Dialect, lit: &Lit) -> Result<Suite, String> {
         let name = lit
             .get("name")

@@ -2,9 +2,11 @@ use super::call::Row;
 use super::call::{Call, Load};
 use super::{CompiledGraph, Step};
 use crate::compiled::content::Content;
+use crate::compiled::core::list::Spans;
 use crate::compiled::exact::Attributes;
 use crate::compiled::host::custom::{CustomDecisionNode, CustomNodeRequest};
-use crate::compiled::host::{NodeError, NodeHandlerExtensions};
+use crate::compiled::host::{NodeError, NodeHandlerExtensions, NodeResult};
+use crate::compiled::trace::collect::Fact;
 use crate::loader::LoaderError;
 use crate::EvaluationError;
 use std::error::Error;
@@ -72,6 +74,7 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
+        walked: Option<&mut Vec<Fact>>,
     ) -> Vec<Result<Variable, NodeError>> {
         let fault = |source: Box<dyn Error>| NodeError::new(step.node.id.clone(), source);
         let compiled = match Call::compiled(graph) {
@@ -110,7 +113,7 @@ impl CompiledGraph {
         let parents: Vec<Option<Variable>> = (0..inputs.len())
             .map(|row| nodes.get(row).cloned().flatten())
             .collect();
-        Box::pin(compiled.nested_rows(&content, &extensions, inputs, &parents))
+        Box::pin(compiled.nested_rows(&content, &extensions, inputs, &parents, walked))
             .await
             .into_iter()
             .map(|result| result.map_err(|error| fault(error.to_string().into())))
@@ -123,14 +126,14 @@ impl CompiledGraph {
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
+        walked: Option<&mut Vec<Fact>>,
     ) -> Vec<Result<Variable, NodeError>> {
         let attributes = &content.transform_attributes;
         let looped = matches!(attributes.execution_mode, TransformExecutionMode::Loop);
         let mut results: Vec<Result<Variable, NodeError>> = Vec::with_capacity(inputs.len());
         let mut calls: Vec<Variable> = Vec::with_capacity(inputs.len());
         let mut parents: Vec<Option<Variable>> = Vec::with_capacity(inputs.len());
-        let mut owners: Vec<(usize, usize)> = Vec::with_capacity(inputs.len());
-        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(inputs.len());
+        let mut spans = Spans::new(inputs.len());
         for (row, input) in inputs.iter().enumerate() {
             let parent = nodes.get(row).cloned().flatten();
             let source = match &attributes.input_field {
@@ -141,7 +144,6 @@ impl CompiledGraph {
                         input: input.clone(),
                         nodes: parent.clone(),
                         programs: Some(step.programs()),
-                        recorder: None,
                         context: extensions.context.at(row),
                     };
                     match caller.source(attributes) {
@@ -153,18 +155,15 @@ impl CompiledGraph {
                     }
                 }
             };
-            let start = calls.len();
             match (looped, source.as_array()) {
                 (false, _) => {
                     calls.push(source);
                     parents.push(parent);
-                    owners.push((row, 0));
                 }
                 (true, Some(array)) => {
-                    for (index, item) in array.borrow().iter().enumerate() {
+                    for item in array.borrow().iter() {
                         calls.push(item.clone());
                         parents.push(parent.clone());
-                        owners.push((row, index));
                     }
                 }
                 (true, None) => {
@@ -175,28 +174,55 @@ impl CompiledGraph {
                     continue;
                 }
             }
-            spans.push((row, start, calls.len()));
+            spans.finish_row(row, calls.len());
             results.push(Ok(Variable::Null));
         }
         let graph = match calls.is_empty() {
             true => None,
             false => Some(Self::resolve(content, extensions).await),
         };
+        let mut child_facts = walked.as_ref().map(|_| Vec::with_capacity(calls.len()));
         let outputs = match graph {
             None => Vec::new(),
             Some(Ok(graph)) => {
                 let context = match looped {
-                    true => extensions.context.items(&owners),
+                    true => extensions.context.items(&spans.items()),
                     false => {
-                        let rows: Vec<usize> = owners.iter().map(|(row, _)| *row).collect();
+                        let rows: Vec<usize> =
+                            spans.ranges().iter().map(|(row, _, _)| *row).collect();
                         extensions.context.rows(&rows)
                     }
                 };
-                let scoped = extensions.scoped(context);
-                Box::pin(Self::nested_results(
-                    step, content, &graph, &calls, &parents, &scoped,
-                ))
-                .await
+                let writes = looped
+                    && Call::compiled(&graph).is_ok_and(|child| {
+                        child.plan().shared_writes
+                            || super::plan::subgraphs::Subgraphs::wanted(child)
+                    });
+                let mut outputs = Vec::new();
+                for batch in spans.batches(&calls, writes) {
+                    let local = if batch.start == 0 {
+                        context.clone()
+                    } else {
+                        context.rows(&batch.clone().collect::<Vec<_>>())
+                    };
+                    let scoped = extensions.scoped(local);
+                    let values = Box::pin(Self::nested_results(
+                        step,
+                        content,
+                        &graph,
+                        &calls[batch.clone()],
+                        &parents[batch],
+                        &scoped,
+                        child_facts.as_mut(),
+                    ))
+                    .await;
+                    if outputs.is_empty() {
+                        outputs = values;
+                    } else {
+                        outputs.extend(values);
+                    }
+                }
+                outputs
             }
             Some(Err(failure)) => calls
                 .iter()
@@ -208,14 +234,33 @@ impl CompiledGraph {
                 })
                 .collect(),
         };
+        // A failed selector owns no span. An empty list owns an empty
+        // span. Use precisely the offsets that will assemble the outputs.
+        if let (Some(walked), Some(facts)) = (walked, child_facts) {
+            walked.resize(inputs.len(), Fact::None);
+            for &(row, start, end) in spans.ranges() {
+                let Some(slice) = facts.get(start..end) else {
+                    continue;
+                };
+                // A failed loop reports the first failing call as the
+                // cause. Later siblings may have run in the same kernel,
+                // but their recordings do not belong to the failed result.
+                walked[row] = match outputs[start..end].iter().position(Result::is_err) {
+                    Some(failed) => slice[failed].clone(),
+                    None if looped => Fact::Items(Rc::from(slice)),
+                    None => slice.first().cloned().unwrap_or_default(),
+                };
+            }
+        }
         let mut outputs = outputs.into_iter();
-        for (row, start, end) in spans {
-            let produced: Vec<Result<Variable, NodeError>> =
-                outputs.by_ref().take(end - start).collect();
+        for &(row, start, end) in spans.ranges() {
+            // Drain the entire range on failure so a sibling never receives
+            // an unconsumed result belonging to the failed parent.
+            let mut produced = outputs.by_ref().take(end - start);
             let value = match looped {
-                false => produced.into_iter().next().unwrap_or(Ok(Variable::Null)),
+                false => produced.next().unwrap_or(Ok(Variable::Null)),
                 true => produced
-                    .into_iter()
+                    .by_ref()
                     .zip(&calls[start..end])
                     .map(|(result, item)| {
                         result.map(|output| Attributes::item(attributes.pass_through, item, output))
@@ -223,6 +268,7 @@ impl CompiledGraph {
                     .collect::<Result<Vec<Variable>, NodeError>>()
                     .map(Variable::from_array),
             };
+            produced.for_each(drop);
             results[row] = value.map(|value| {
                 Attributes::finish(
                     attributes.output_path.as_deref(),
@@ -241,7 +287,7 @@ impl CompiledGraph {
         inputs: Vec<Variable>,
         nodes: Vec<Option<Variable>>,
         extensions: &NodeHandlerExtensions,
-    ) -> Vec<Result<Variable, NodeError>> {
+    ) -> Vec<NodeResult> {
         let adapter = extensions.custom_node();
         let node = CustomDecisionNode {
             id: step.node.id.clone(),
@@ -258,12 +304,7 @@ impl CompiledGraph {
                 input: input.clone(),
                 node: node.clone(),
             };
-            results.push(
-                adapter
-                    .handle(request)
-                    .await
-                    .map(|response| response.output),
-            );
+            results.push(adapter.handle(request).await);
             previous = Some(input);
         }
         drop(previous);

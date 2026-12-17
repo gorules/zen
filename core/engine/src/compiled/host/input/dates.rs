@@ -88,7 +88,7 @@ impl DeclaredDates {
 
     pub(crate) fn at<'s>(schema: &'s Value, path: &str) -> Option<&'s Value> {
         let mut current = schema;
-        for segment in path.split('.') {
+        for segment in path.split('.').filter(|_| !path.is_empty()) {
             if Self::declared(current) {
                 return None;
             }
@@ -101,12 +101,10 @@ impl DeclaredDates {
     }
 
     pub(crate) fn dated(value: &Variable) -> bool {
-        match value {
-            Variable::Dynamic(_) => DateValue::source_text(value).is_some(),
-            Variable::Array(items) => items.borrow().iter().any(Self::dated),
-            Variable::Object(object) => object.borrow().values().any(Self::dated),
-            _ => false,
-        }
+        crate::compiled::exact::any_nested(
+            value,
+            |v| matches!(v, Variable::Dynamic(_) if DateValue::source_text(v).is_some()),
+        )
     }
 
     fn structure<'s>(schema: &'s Map<String, Value>, key: &str) -> Option<&'s Value> {

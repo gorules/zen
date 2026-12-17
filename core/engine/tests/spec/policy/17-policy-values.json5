@@ -136,6 +136,24 @@
   ],
 }
 
+{
+  name: "a non-object item in a list of dated entities is an input error",
+  policy: {
+    models: {customer: {payments: "payment[]"}, payment: {due: "date", amount: "number"}},
+    blocks: [
+      {expression: "payment.overdue", value: "payment.due < d()"},
+      {expression: "customer.overdueTotal", value: "sum(map(filter(customer.payments, #.due < d()), #.amount))"},
+    ],
+  },
+  cases: [
+    [{customer: {payments: ["x", {due: "2025-12-01", amount: 5}]}}, "!error: InputValidationFailed"],
+    [
+      {customer: {payments: [{due: "2025-01-01", amount: 10}]}},
+      {customer: {payments: [{due: "2025-01-01", amount: 10, overdue: true}], overdueTotal: 10}},
+    ],
+  ],
+}
+
 // --- Exact decimals ------------------------------------------------------------------------------
 
 {

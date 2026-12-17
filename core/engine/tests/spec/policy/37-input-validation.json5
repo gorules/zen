@@ -482,6 +482,10 @@
       {tree: {root: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {next: {}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
       "!error: entity nesting within 32 levels",
     ],
+    [
+      {tree: {root: {v: 1, next: {v: 2, next: {v: 3, next: {v: 4, next: {v: 5, next: {v: 6, next: {v: 7, next: {v: 8, next: {v: 9, next: {v: 10, next: {v: 11, next: {v: 12, next: {v: 13, next: {v: 14, next: {v: 15, next: {v: 16, next: {v: 17, next: {v: 18, next: {v: 19, next: {v: 20, next: {v: 21, next: {v: 22, next: {v: 23, next: {v: 24, next: {v: 25, next: {v: 26, next: {v: 27, next: {v: 28, next: {v: 29, next: {v: 30, next: {v: 31, next: {v: 32, next: {v: 33}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+      "!error: entity nesting within 32 levels",
+    ],
   ],
 }
 

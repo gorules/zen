@@ -198,10 +198,19 @@ impl<'a> OutputColumn<'a> {
         OutputColumn(leaf, std::cell::OnceCell::new(), Nulls::Kept)
     }
 
-    pub(crate) fn planned(leaf: Leaf<'a>, presence: Option<std::rc::Rc<[u64]>>) -> Self {
+    pub(crate) fn planned(
+        leaf: Leaf<'a>,
+        presence: Option<std::rc::Rc<[u64]>>,
+        materialized: bool,
+    ) -> Self {
         let known = std::cell::OnceCell::new();
+        let nulls = if materialized {
+            Nulls::Kept
+        } else {
+            Nulls::Nested
+        };
         let _ = known.set(presence.map(|bits| bits.to_vec()));
-        OutputColumn(leaf, known, Nulls::Nested)
+        OutputColumn(leaf, known, nulls)
     }
 
     fn kept(&self, path: &str) -> bool {

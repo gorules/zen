@@ -76,7 +76,15 @@ impl Ops {
     pub(crate) fn fetch_fast(path: &[FetchFastTarget], root: &Scope, env: &Scope) -> Variable {
         let mut steps = path.iter();
         let first = match steps.next() {
-            Some(FetchFastTarget::Root) => root.materialize(),
+            // A named field of an object sees the same local overrides as
+            // materialize(). Other roots do not acquire locals as properties.
+            Some(FetchFastTarget::Root) => match steps.clone().next() {
+                Some(FetchFastTarget::String(key)) if matches!(root.base(), Object(_)) => {
+                    steps.next();
+                    root.get_str(key).unwrap_or(Null)
+                }
+                _ => root.materialize(),
+            },
             Some(FetchFastTarget::Begin) => match steps.clone().next() {
                 Some(FetchFastTarget::String(key)) => {
                     steps.next();

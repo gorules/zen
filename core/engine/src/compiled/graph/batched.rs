@@ -110,10 +110,7 @@ impl CompiledGraph {
             function_runtime: Default::default(),
             ..call.sub_extensions(&content, &extensions.context)
         };
-        let parents: Vec<Option<Variable>> = (0..inputs.len())
-            .map(|row| nodes.get(row).cloned().flatten())
-            .collect();
-        Box::pin(compiled.nested_rows(&content, &extensions, inputs, &parents, walked))
+        Box::pin(compiled.nested_rows(&content, &extensions, inputs, nodes, walked))
             .await
             .into_iter()
             .map(|result| result.map_err(|error| fault(error.to_string().into())))

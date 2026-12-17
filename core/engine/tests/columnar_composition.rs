@@ -111,7 +111,75 @@ async fn typed_children_run_once_without_dense_input_gathers() {
             );
         }
     }
+    mixed_items().await;
     sibling_calls().await;
+}
+
+async fn mixed_items() {
+    let loader = MemoryLoader::default();
+    loader.add(
+        "child",
+        DecisionContent::Graph(graph(
+            "expressionNode",
+            json!({
+                "expressions":[{"id":"kind","key":"kind","value":"type($root)"}]
+            }),
+        )),
+    );
+    let parent = Decision::from(graph(
+        "decisionNode",
+        json!({
+            "key":"child","executionMode":"loop","inputField":"items","outputPath":"out"
+        }),
+    ))
+    .with_loader(Arc::new(loader))
+    .compiled_engine();
+    let lists = [
+        zen_expression::Variable::from(json!([{"a":1}, null, 3, [4]])),
+        zen_expression::Variable::from(json!([])),
+        zen_expression::Variable::from(json!(["end", {}])),
+    ];
+    let input = Columns::new(3).column("items", Column::new(Values::Any(&lists)));
+    for trace in [false, true] {
+        diagnostics::movement();
+        diagnostics::set_census(true);
+        let output = parent
+            .evaluate_columns(
+                &input,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        diagnostics::set_census(false);
+        let work = diagnostics::movement();
+        assert!(
+            work.iter()
+                .any(|m| m.operation == "whole child items" && m.rows == 6),
+            "{work:?}"
+        );
+        assert!(!work.iter().any(|m| m.operation == "child loop fallback"));
+        for (row, expected) in [
+            json!(["object", "null", "number", "array"]),
+            json!([]),
+            json!(["string", "object"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(output.errors[row].is_none(), "{:?}", output.errors[row]);
+            let value = output.row(row).to_value();
+            let kinds: Vec<_> = value["out"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| &v["kind"])
+                .collect();
+            assert_eq!(json!(kinds), expected);
+            assert_eq!(output.trace_json(row).is_some(), trace);
+        }
+    }
 }
 
 // Use the same isolated process and counter window for the sibling checks.

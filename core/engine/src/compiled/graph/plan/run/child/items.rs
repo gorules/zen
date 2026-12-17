@@ -20,6 +20,12 @@ use zen_types::decision::DecisionNodeContent;
 use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
 
+struct ItemColumns<'a> {
+    spans: Spans,
+    fields: Vec<Field<'a>>,
+    layout: Layout,
+}
+
 struct Batch<'a> {
     spans: Spans,
     fields: Vec<Field<'a>>,
@@ -96,6 +102,33 @@ impl<'a> Run<'_, 'a> {
         if host.depth.saturating_add(1) >= host.settings.max_depth {
             return None;
         }
+        let ItemColumns {
+            spans,
+            fields,
+            layout,
+        } = self
+            .item_columns(list, at)
+            .or_else(|| Self::whole_items(list, at))?;
+        let nested = &seg.nested;
+        let stack = nested
+            .stack
+            .iter()
+            .cloned()
+            .chain([content.key.clone()])
+            .collect();
+        let (layout, bound) = graph
+            .plan()
+            .nested(graph, layout, nested.subgraphs.as_ref()?, stack);
+        let root = bound.as_ref().as_ref().ok()?.clone();
+        Some(Batch {
+            spans,
+            fields,
+            layout,
+            root,
+        })
+    }
+
+    fn item_columns(&mut self, list: &Leaf<'a>, at: &[usize]) -> Option<ItemColumns<'a>> {
         let input = crate::compiled::shred::Normalizer::child(list.clone());
         let source = match input.items() {
             Some(source) => source,
@@ -147,32 +180,55 @@ impl<'a> Run<'_, 'a> {
                 *leaf = Leaf::masked(leaf.clone(), mask);
             }
         }
-        let layout = Layout {
-            clean: false,
-            columns,
-            order: Vec::new(),
-        };
-        let nested = &seg.nested;
-        let stack = nested
-            .stack
-            .iter()
-            .cloned()
-            .chain([content.key.clone()])
-            .collect();
-        let (layout, bound) = graph
-            .plan()
-            .nested(graph, layout, nested.subgraphs.as_ref()?, stack);
-        let root = bound.as_ref().as_ref().ok()?.clone();
         Census::movement(
             "child loop items",
             spans.len(),
             picks.as_deref().map_or(0, std::mem::size_of_val),
         );
-        Some(Batch {
+        Some(ItemColumns {
             spans,
             fields,
-            layout,
-            root,
+            layout: Layout {
+                clean: false,
+                columns,
+                order: Vec::new(),
+            },
+        })
+    }
+
+    // A heterogeneous list still has one well-defined column: the item
+    // itself. Bind the same empty path used by Shelved::whole. In particular
+    // a null item is present, and is distinct from an empty record.
+    fn whole_items(list: &Leaf<'a>, at: &[usize]) -> Option<ItemColumns<'a>> {
+        let mut spans = Spans::new(at.len());
+        let mut values = Vec::new();
+        for &row in at {
+            let value = list.get(row);
+            let array = value.as_array()?;
+            let items = array.borrow();
+            if items.len() > i32::MAX as usize - values.len() {
+                return None;
+            }
+            values.extend(items.iter().cloned());
+            spans.finish_row(row, values.len());
+        }
+        let mask = Bits::ones(values.len()).into();
+        Census::movement(
+            "whole child items",
+            values.len(),
+            std::mem::size_of_val(values.as_slice()),
+        );
+        Some(ItemColumns {
+            spans,
+            fields: vec![(Symbol::from(""), Leaf::Any(values.into()), mask)],
+            layout: Layout {
+                clean: false,
+                columns: vec![(
+                    Arc::from(""),
+                    crate::compiled::graph::plan::view::Shape::Dyn,
+                )],
+                order: Vec::new(),
+            },
         })
     }
 
@@ -220,7 +276,21 @@ impl<'a> Run<'_, 'a> {
         let values: Vec<_> = fields.iter().map(|(_, leaf, _)| leaf.clone()).collect();
         let present = fields.iter().map(|(_, _, bits)| bits.clone()).collect();
         let store = Store::bound(&root, count, &values, present);
+        let whole = match fields.as_slice() {
+            [(name, Leaf::Any(items), _)] if name.is_empty() => Some(items),
+            _ => None,
+        };
         let trace = self.trace.is_some().then(|| {
+            if let Some(items) = whole {
+                return Box::new(PlanTrace::new(
+                    graph.steps.len(),
+                    Source::Rows {
+                        requests: items.clone(),
+                        shared: true,
+                    },
+                    true,
+                ));
+            }
             let paths = layout
                 .columns
                 .iter()
@@ -302,7 +372,11 @@ impl<'a> Run<'_, 'a> {
             self.child_facts(op.node, at, walked);
         }
         let pass = content.transform_attributes.pass_through;
-        if let Some((output, layout)) = Self::item_fields(&store, &fields, pass) {
+        let projected = match (pass, whole) {
+            (true, Some(_)) => None,
+            _ => Self::item_fields(&store, &fields, pass),
+        };
+        if let Some((output, layout)) = projected {
             let (offsets, valid) = spans.layout(&failed);
             let mut records = Records::new(self.store.rows, offsets, valid, output, None);
             records.layout = layout;
@@ -322,6 +396,9 @@ impl<'a> Run<'_, 'a> {
                     let value = output.row(item);
                     if !pass {
                         return value;
+                    }
+                    if let Some(items) = whole {
+                        return Attributes::item(true, &items[item], value);
                     }
                     let input = Variable::empty_object();
                     for (key, leaf, mask) in &fields {

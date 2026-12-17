@@ -187,17 +187,15 @@ impl<'a> Run<'_, 'a> {
                     .fail(row, &step.node, Rc::from("Expected an array")),
             }
         }
-        // Whole items (e.g. arrays read via $root) need row scopes for
-        // input, but independent results can still stay in columns.
+        // Scoped item reads need row inputs, not row outputs. Keep the
+        // original snapshot path for a whole root carrying parent history.
         if !row_items
             && !transform.pass_through
             && native.is_none()
             && !items.is_empty()
-            && matches!(body, Body::Expression { overlapping: false, keys, .. }
-                if !keys.is_empty() && keys.iter().all(|key| DotPath::plain(key) && !key.starts_with('$')))
-            && items
-                .iter()
-                .all(|item| !matches!(item, Variable::Object(_)))
+            && matches!(body, Body::Expression { overlapping: false, keys, entries, .. }
+                if !keys.is_empty() && keys.iter().all(|key| DotPath::plain(key) && !key.starts_with('$'))
+                    && (scoped.is_empty() || !entries.iter().any(|(_, source)| source.trim() == "$root")))
         {
             let rows = (0..items.len()).collect();
             let scopes = items

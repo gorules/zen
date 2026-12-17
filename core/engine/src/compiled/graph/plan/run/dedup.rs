@@ -26,11 +26,9 @@ impl Dedup {
         // allocating validity buffers or building a dictionary key.
         for (at, leaf) in leaves.iter().enumerate() {
             if hints.get(at).is_none_or(Option::is_none)
-                && (leaf.records().is_some()
-                    || !matches!(
-                        leaf.column().values,
-                        Values::Dict { .. } | Values::Bool { .. }
-                    ))
+                && !leaf.borrowed().is_some_and(|column| {
+                    matches!(column.values, Values::Dict { .. } | Values::Bool { .. })
+                })
             {
                 return None;
             }
@@ -46,7 +44,7 @@ impl Dedup {
                     values: Values::Any(&[]),
                     validity: Some((bits.as_slice(), 0)),
                 },
-                None => leaf.column(),
+                None => leaf.lane_column(),
             };
             let hint = hints.get(at).and_then(Option::as_ref);
             parts.push(match (hint, column.values) {

@@ -86,7 +86,31 @@ impl Picked<'_> {
     }
 }
 
-impl Leaf<'_> {
+impl<'a> Leaf<'a> {
+    // Active rows are sorted in the parent coordinate system. Keep a
+    // preceding branch's payload compact and translate only the selection.
+    pub(crate) fn branch(&self, active: &Rc<[usize]>) -> Option<(&Leaf<'a>, Option<Vec<usize>>)> {
+        let mut source = self;
+        while let Leaf::Masked(mask) = source {
+            if !active.iter().all(|&row| Bits::get(&mask.mask, row)) {
+                return None;
+            }
+            source = &mask.inner;
+        }
+        let (inner, rows) = source.scatter_parts()?;
+        if Rc::ptr_eq(active, rows) || active == rows {
+            return Some((inner, None));
+        }
+        let mut from = 0;
+        let mut selected = Vec::with_capacity(active.len());
+        for row in active.iter() {
+            let offset = rows[from..].binary_search(row).ok()?;
+            selected.push(from + offset);
+            from += offset + 1;
+        }
+        Some((inner, Some(selected)))
+    }
+
     /// Inspect a native buffer without gathering or resolving foreign data.
     pub(crate) fn borrowed(&self) -> Option<Column<'_>> {
         match self {
@@ -128,6 +152,24 @@ impl Leaf<'_> {
 mod tests {
     use super::*;
     use zen_expression::Variable;
+
+    #[test]
+    fn branch_reads_remap_subsets_without_expanding_or_ignoring_masks() {
+        let leaf = Leaf::Any(vec![Variable::Null; 4].into());
+        let rows: Rc<[usize]> = Rc::from([1, 3, 5, 70]);
+        let scatter = Leaf::scattered(leaf.clone(), rows.clone(), 80);
+        let (source, all) = scatter.branch(&rows).unwrap();
+        assert!(source.same(&leaf) && all.is_none());
+        let mask: Rc<[u64]> = Rc::from([0b10_0010, 1 << 6]);
+        let masked = Leaf::masked(scatter.clone(), &mask);
+        assert_eq!(
+            masked.branch(&Rc::from([5, 70])).unwrap().1,
+            Some(vec![2, 3])
+        );
+        assert!(masked.branch(&rows).is_none());
+        assert!(scatter.branch(&Rc::from([1, 4])).is_none());
+        assert!(scatter.scatter_parts().is_some());
+    }
 
     #[test]
     fn selected_inputs_share_buffers_and_keep_repeated_indices() {

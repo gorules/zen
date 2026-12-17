@@ -57,11 +57,32 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let rows = self.store.rows;
-        let leaves: Vec<Leaf<'a>> = op
+        let mut leaves: Vec<Leaf<'a>> = op
             .reads
             .iter()
             .map(|(_, r)| self.store.value(seg, *r))
             .collect();
+        // Stable, column-only reads have no row-local scope or random stream
+        // to remap. Keep the original positions for errors, tracing and writes.
+        let branch = match (positions, leaves.as_slice()) {
+            (Some(active), [leaf]) if op.stable && !matches!(op.program, Program::Field) => leaf
+                .branch(active)
+                .map(|(inner, picks)| (inner.clone(), picks)),
+            _ => None,
+        };
+        let compact = branch.is_some();
+        let mut input_rows = rows;
+        let selected;
+        let input_positions = match branch {
+            Some((inner, picks)) => {
+                input_rows = inner.len();
+                leaves[0] = inner;
+                selected = picks;
+                crate::compiled::census::Census::movement("compact branch", input_rows, 0);
+                selected.as_deref()
+            }
+            None => positions.map(|p| p.as_ref()),
+        };
         let held: Vec<Option<Rc<Records<'a>>>> = match Records::LANE_VIEW {
             true => leaves
                 .iter()
@@ -78,7 +99,7 @@ impl<'a> Run<'_, 'a> {
             .zip(&parts)
             .map(|(r, p)| Some(r.as_ref()?.item(p.as_ref()?)))
             .collect();
-        let mut columns = Columns::with_capacity(rows, op.reads.len());
+        let mut columns = Columns::with_capacity(input_rows, op.reads.len());
         for (at, ((key, _), leaf)) in op.reads.iter().zip(&leaves).enumerate() {
             let view = match (
                 held.get(at).and_then(Option::as_ref),
@@ -99,7 +120,7 @@ impl<'a> Run<'_, 'a> {
             None => program,
         };
         let scopes = match &op.scope {
-            None => Bound::blank(rows),
+            None => Bound::blank(input_rows),
             Some(scope) => {
                 let mut scopes: Vec<Scope> = vec![Scope::default(); rows];
                 for (row, scope) in self.scoped(seg, scope, positions) {
@@ -114,7 +135,7 @@ impl<'a> Run<'_, 'a> {
         let local = positions.map_or(rows, |p| p.len());
         let single = [positions.and_then(|p| p.first().copied()).unwrap_or(0)];
         let uniform = op.uniform && local > 1;
-        let keyed = match op.stable && !uniform && local > 1 {
+        let keyed = match op.stable && !compact && !uniform && local > 1 {
             true => {
                 let hints: Vec<Option<(Rc<[i32]>, usize)>> = op
                     .reads
@@ -134,7 +155,7 @@ impl<'a> Run<'_, 'a> {
         let subset = match (uniform, &keyed) {
             (true, _) => Some(&single[..]),
             (false, Some((reps, _))) => Some(&reps[..]),
-            (false, None) => positions.map(|p| p.as_ref()),
+            (false, None) => input_positions,
         };
         self.runner.evaluate_sites(
             program,

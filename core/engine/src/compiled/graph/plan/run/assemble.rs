@@ -101,26 +101,27 @@ impl<'a> Run<'_, 'a> {
                     }
                     reach.push(bits);
                 }
-                let mut paths: Vec<Arc<str>> = Vec::new();
-                for Group { leaves, .. } in &groups {
-                    for (path, _, _) in leaves {
-                        if !paths.contains(path) {
-                            paths.push(path.clone());
-                        }
+                // Index each branch once, keeping first-seen field order.
+                // Retain only actual occurrences for sparse, disjoint outputs.
+                let mut slots = ahash::HashMap::default();
+                let mut paths: Vec<(Arc<str>, Vec<(usize, usize)>)> = Vec::new();
+                for (group, branch) in groups.iter().enumerate() {
+                    for (at, (path, _, _)) in branch.leaves.iter().enumerate() {
+                        let slot = *slots.entry(path.as_ref()).or_insert_with(|| {
+                            paths.push((path.clone(), Vec::new()));
+                            paths.len() - 1
+                        });
+                        paths[slot].1.push((group, at));
                     }
                 }
                 paths
                     .into_iter()
-                    .map(|path| {
-                        let sources: Vec<Origin<'_, 'a>> = groups
-                            .iter()
-                            .map(|Group { leaves, .. }| {
-                                leaves
-                                    .iter()
-                                    .find(|(p, _, _)| *p == path)
-                                    .map(|(_, l, m)| (l, m))
-                            })
-                            .collect();
+                    .map(|(path, occurrences)| {
+                        let mut sources: Vec<Origin<'_, 'a>> = vec![None; groups.len()];
+                        for (group, at) in occurrences {
+                            let (_, leaf, mask) = &groups[group].leaves[at];
+                            sources[group].get_or_insert((leaf, mask));
+                        }
                         if let Some(Some((first, _))) = sources.iter().find(|s| s.is_some()) {
                             if sources.iter().flatten().all(|(s, _)| s.same(first)) {
                                 if sources.iter().all(|s| s.is_some_and(|(_, m)| m.is_none())) {

@@ -178,7 +178,6 @@ pub(crate) enum Op {
     Empty {
         out: SlotId,
         present: M,
-        marker: bool,
     },
     Coalesce {
         from: Ref,
@@ -217,14 +216,25 @@ pub(crate) enum Op {
         message: Arc<str>,
     },
     Child(Box<ChildOp>),
+    EachChild(Box<EachChild>),
 }
 
 pub(crate) struct ChildKey {
     pub path: Arc<str>,
-    pub child: Ref,
+    // A switch can finish with different keys on each branch.
+    pub child: Option<Ref>,
     pub out: SlotId,
     pub present: M,
     pub empty: bool,
+}
+
+pub(crate) struct EachChild {
+    node: NodeIndex,
+    list: Ref,
+    item_context: bool,
+    nodes: Option<Vec<(Arc<str>, Ref)>>,
+    content: Arc<Content>,
+    out: SlotId,
 }
 
 pub(crate) struct ChildOp {
@@ -1278,8 +1288,61 @@ impl<'g> Builder<'g> {
             return Err(Refusal::Child(ChildRefusal::Schemas));
         }
         let attributes = &content.transform_attributes;
-        if !matches!(attributes.execution_mode, TransformExecutionMode::Single) {
-            return Err(Refusal::Child(ChildRefusal::Loop));
+        // A host node may consult the parent's history. A compiled child
+        // with no such reads must not force every preceding view into rows.
+        let history = graph.compiled_steps().any(|s| s.nodes || s.dynamic);
+        if matches!(attributes.execution_mode, TransformExecutionMode::Loop) {
+            let list = match attributes.input_field.as_deref() {
+                Some(field) if Self::plain(field) => match self.read(input, field, None) {
+                    Read::Column(list) => list,
+                    _ => return Err(Refusal::Child(ChildRefusal::InputField)),
+                },
+                None if input.leaf.is_some() && input.fields.is_empty() => input.leaf.unwrap(),
+                _ => return Err(Refusal::Child(ChildRefusal::InputField)),
+            };
+            let out = self.slot(Shape::List);
+            let nodes = if history { self.nodes(step) } else { None };
+            let item_context = graph.compiled_steps().any(|s| match &s.kind {
+                Kind::Node { body, transform } => {
+                    CompiledGraph::draws(body)
+                        || transform
+                            .input_field
+                            .as_ref()
+                            .is_some_and(|(p, _)| p.program().draws)
+                }
+                Kind::Switch { conditions, .. } => conditions
+                    .iter()
+                    .any(|(_, c)| matches!(c, Condition::Program(p) if p.program().draws)),
+                Kind::Host(_) => true,
+                _ => false,
+            });
+            self.catalog.ops.push(Op::EachChild(Box::new(EachChild {
+                node,
+                list,
+                item_context,
+                nodes,
+                content: child,
+                out,
+            })));
+            let leaf = Node::leaf(Ref {
+                slot: out,
+                present: M::All,
+            });
+            let Some(path) = attributes.output_path.as_deref() else {
+                return Ok(leaf);
+            };
+            let output = Node::wrap(leaf, path);
+            return Ok(if attributes.pass_through {
+                Node::merge(
+                    input,
+                    &output,
+                    Level::Patch,
+                    &mut self.masks,
+                    &mut self.catalog,
+                )
+            } else {
+                output
+            });
         }
         let mut view = match attributes.input_field.as_deref() {
             None => input.clone(),
@@ -1325,12 +1388,24 @@ impl<'g> Builder<'g> {
             .as_ref()
             .map_err(|refusal| Refusal::ChildPlan(Box::new(refusal.clone())))?
             .clone();
-        let SegEnd::Finish(refs) = &root.end else {
-            return Err(Refusal::Child(ChildRefusal::Branches));
-        };
-        let mut keys = Vec::with_capacity(refs.len());
-        let out = match refs.as_slice() {
-            [(path, r)] if path.is_empty() => {
+        let mut keys = Vec::new();
+        let out = match &root.end {
+            SegEnd::Switch { .. } => {
+                // The child still runs on columns. Its outgoing shape is
+                // unknown until the active branches have finished.
+                let out = self.slot(Shape::Dyn);
+                let present = self.masks.produced();
+                keys.push(ChildKey {
+                    path: Arc::from(""),
+                    child: None,
+                    out,
+                    present,
+                    empty: false,
+                });
+                Node::leaf(Ref { slot: out, present })
+            }
+            SegEnd::Finish(refs) if matches!(refs.as_slice(), [(path, _)] if path.is_empty()) => {
+                let (path, r) = &refs[0];
                 if attributes.pass_through {
                     return Err(Refusal::Child(ChildRefusal::Whole));
                 }
@@ -1338,7 +1413,7 @@ impl<'g> Builder<'g> {
                 let present = self.masks.produced();
                 keys.push(ChildKey {
                     path: path.clone(),
-                    child: *r,
+                    child: Some(*r),
                     out: slot,
                     present,
                     empty: false,
@@ -1351,7 +1426,7 @@ impl<'g> Builder<'g> {
                     order: None,
                 }
             }
-            refs => {
+            SegEnd::Finish(refs) => {
                 let mut out = Node::root(M::All);
                 let mut empties = Vec::new();
                 for (path, r) in refs {
@@ -1370,7 +1445,7 @@ impl<'g> Builder<'g> {
                     }
                     keys.push(ChildKey {
                         path: path.clone(),
-                        child: *r,
+                        child: Some(*r),
                         out: slot,
                         present,
                         empty,
@@ -1384,7 +1459,7 @@ impl<'g> Builder<'g> {
                 out
             }
         };
-        let nodes = self.nodes(step);
+        let nodes = if history { self.nodes(step) } else { None };
         self.catalog.ops.push(Op::Child(Box::new(ChildOp {
             node,
             view,
@@ -1876,11 +1951,7 @@ impl<'g> Builder<'g> {
                     self.empties(child, &mut empty);
                 }
                 if let Some((out, present)) = empty {
-                    self.catalog.ops.push(Op::Empty {
-                        out,
-                        present,
-                        marker: !self.nested.stack.is_empty(),
-                    });
+                    self.catalog.ops.push(Op::Empty { out, present });
                 }
                 let mut output = Vec::new();
                 acc.leaves(&mut output);

@@ -418,6 +418,18 @@ impl Artifacts {
             .insert(policy.clone(), (snapshot, artifact.clone()));
     }
 
+    // Import resolution belongs to the workspace snapshot, independently
+    // of the request shape, goals, trace setting or execution mode.
+    fn resolve(&self, db: &Db, path: &Arc<str>) -> Result<Arc<Artifact>, EvaluationError> {
+        if let Some(artifact) = self.checked(db, path) {
+            return Ok(artifact);
+        }
+        Runtime::check_path(db, path)?;
+        let artifact = self.get(db, path);
+        self.check(db, path, &artifact);
+        Ok(artifact)
+    }
+
     pub(crate) fn get(&self, db: &Db, policy: &str) -> Arc<Artifact> {
         let base = db.eval_artifact(policy);
         if let Some(kept) = self.kept.borrow().get(policy) {
@@ -442,18 +454,7 @@ impl Runtime {
         req: &EvaluateRequest,
         context: &EvaluationContext,
     ) -> Result<EvaluationResult, EvaluationError> {
-        if let Some(artifact) = artifacts.checked(db, &req.policy_path) {
-            return artifact.evaluate(req, context);
-        }
-        if db.is_graph(&req.policy_path) {
-            return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
-        }
-        if db.raw_policy(&req.policy_path).is_none() {
-            return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
-        }
-        Self::check_imports_resolved(db, &req.policy_path)?;
-        let artifact = artifacts.get(db, &req.policy_path);
-        artifacts.check(db, &req.policy_path, &artifact);
+        let artifact = artifacts.resolve(db, &req.policy_path)?;
         artifact.evaluate(req, context)
     }
 
@@ -463,18 +464,12 @@ impl Runtime {
         req: &EvaluateRequest,
         context: &EvaluationContext,
     ) -> Result<EvaluationResult, EvaluationError> {
-        if db.is_graph(&req.policy_path) {
-            return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
-        }
-        if db.raw_policy(&req.policy_path).is_none() {
-            return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
-        }
-        Self::check_imports_resolved(db, &req.policy_path)?;
+        let artifact = artifacts.resolve(db, &req.policy_path)?;
         let req = EvaluateRequest {
             trace: true,
             ..req.clone()
         };
-        artifacts.get(db, &req.policy_path).enhanced(&req, context)
+        artifact.enhanced(&req, context)
     }
 
     pub(crate) fn evaluate_columns<'a>(
@@ -486,14 +481,7 @@ impl Runtime {
         context: &EvaluationContext,
         traced: bool,
     ) -> Result<crate::compiled::ColumnarOutput<'a>, EvaluationError> {
-        let probe = EvaluateRequest {
-            policy_path: policy_path.clone(),
-            input: Variable::Null,
-            goals: goals.to_vec(),
-            trace: false,
-        };
-        Self::check_evaluable(db, &probe)?;
-        let artifact = artifacts.get(db, policy_path);
+        let artifact = artifacts.resolve(db, policy_path)?;
         let (output, traces) = artifact.plan(goals).evaluate_columns(
             &artifact,
             policy_path,
@@ -517,20 +505,39 @@ impl Runtime {
         requests: &[EvaluateRequest],
         context: &EvaluationContext,
     ) -> Vec<Result<EvaluationResult, EvaluationError>> {
-        let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
-            (0..requests.len()).map(|_| None).collect();
-        let mut groups: Vec<(Arc<str>, Vec<usize>)> = Vec::new();
-        for (index, request) in requests.iter().enumerate() {
-            match Self::check_evaluable(db, request) {
-                Err(error) => results[index] = Some(Err(error)),
-                Ok(()) => match groups.iter_mut().find(|(p, _)| *p == request.policy_path) {
-                    Some((_, members)) => members.push(index),
-                    None => groups.push((request.policy_path.clone(), vec![index])),
-                },
+        let Some(first) = requests.first() else {
+            return Vec::new();
+        };
+        if requests.iter().all(|r| r.policy_path == first.policy_path) {
+            if let Ok(artifact) = artifacts.resolve(db, &first.policy_path) {
+                return artifact.evaluate_batch(requests, context);
             }
         }
-        for (path, members) in groups {
-            let artifact = artifacts.get(db, &path);
+        let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
+            (0..requests.len()).map(|_| None).collect();
+        // Keep first-appearance order for evaluation and preserve original
+        // coordinates when returning to the caller.
+        let mut groups: Vec<(Arc<Artifact>, Vec<usize>)> = Vec::new();
+        let mut by_path = HashMap::new();
+        for (index, request) in requests.iter().enumerate() {
+            let group = match by_path.get(&request.policy_path) {
+                Some(&group) => group,
+                None => match artifacts.resolve(db, &request.policy_path) {
+                    Err(error) => {
+                        results[index] = Some(Err(error));
+                        continue;
+                    }
+                    Ok(artifact) => {
+                        let group = groups.len();
+                        groups.push((artifact, Vec::new()));
+                        by_path.insert(request.policy_path.clone(), group);
+                        group
+                    }
+                },
+            };
+            groups[group].1.push(index);
+        }
+        for (artifact, members) in groups {
             let batch: Vec<EvaluateRequest> =
                 members.iter().map(|&i| requests[i].clone()).collect();
             let evaluated = artifact.evaluate_batch(&batch, &context.rows(&members));
@@ -545,13 +552,17 @@ impl Runtime {
     }
 
     pub(crate) fn check_evaluable(db: &Db, req: &EvaluateRequest) -> Result<(), EvaluationError> {
-        if db.is_graph(&req.policy_path) {
-            return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
+        Self::check_path(db, &req.policy_path)
+    }
+
+    fn check_path(db: &Db, path: &Arc<str>) -> Result<(), EvaluationError> {
+        if db.is_graph(path) {
+            return Err(EvaluationError::GraphNotEvaluable(path.clone()));
         }
-        if db.raw_policy(&req.policy_path).is_none() {
-            return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
+        if db.raw_policy(path).is_none() {
+            return Err(EvaluationError::PolicyNotFound(path.clone()));
         }
-        Self::check_imports_resolved(db, &req.policy_path)
+        Self::check_imports_resolved(db, path)
     }
 
     fn check_imports_resolved(db: &Db, entry: &Arc<str>) -> Result<(), EvaluationError> {

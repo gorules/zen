@@ -214,6 +214,30 @@ impl Spans {
         splits
     }
 
+    /// Rebuild only parent metadata. Failed parents still own their
+    /// ranges so every following offset addresses the original item.
+    pub fn layout(&self, failed: &[bool]) -> (Vec<i32>, Vec<u64>) {
+        let rows = failed.len();
+        let mut offsets = Vec::with_capacity(rows + 1);
+        let mut valid = vec![0u64; rows.div_ceil(64)];
+        let mut next = self.ranges().iter().peekable();
+        let mut total = 0i32;
+        offsets.push(0);
+        for (row, &fault) in failed.iter().enumerate() {
+            if let Some(&&(span_row, start, end)) = next.peek() {
+                if span_row == row {
+                    total += (end - start) as i32;
+                    if !fault {
+                        zen_expression::lane::Bits::set(&mut valid, row, true);
+                    }
+                    next.next();
+                }
+            }
+            offsets.push(total);
+        }
+        (offsets, valid)
+    }
+
     pub fn items(&self) -> Vec<(usize, usize)> {
         let mut items = Vec::with_capacity(self.len());
         for &(row, start, end) in &self.ranges {

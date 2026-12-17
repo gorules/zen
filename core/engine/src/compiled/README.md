@@ -77,7 +77,19 @@ A `Frame` maps a parent to source offsets and validity. `Kin` carries explicit c
 
 Dense graph loops reuse the source order. A gap requires a gather, and a consumer that needs per-item coordinates can expand the ranges. Use the same mapping for a child result, its error and its trace. See [loops](graph/plan/run/loops.rs) and [decisions](graph/plan/run/child.rs).
 
+### Borrowing across calls
+
+A compiled child binds the parent’s leaf handles and presence masks to its input slots. Returned leaves have the same lifetime as the caller. A projection of an unchanged field can therefore return the input buffer directly. The child owns its execution state, errors and trace events. Bind parent history only when a child can read it.
+
+[Scalar projections](leaf/projection.rs) pass dictionary indices and compact validity to Lane for supported encodings. A kernel computing selection flags receives a consuming view with private storage. It cannot get a row or a dense buffer through that view. Use `borrowed()` to inspect an existing buffer, `lane_column()` for a Lane input, and `column()` when a consumer needs contiguous values. An indexed view can still allocate indices and masks. A host call, an unsupported encoding or an observable shared write can still require owned values.
+
+[Looped decisions](graph/plan/run/child/items.rs) bind one child plan to the selected list items. The child receives the item columns, while offsets map the result, first error and trace back to each original parent. Empty lists have valid empty ranges. Choose any ordered fallback before executing the child. A dynamic result shape may require assembling output objects after the child runs. Never evaluate twice to obtain the required representation.
+
+Use the isolated `columnar_composition` test for movement assertions. The ignored `inline_vs_compiled_children` and `inline_vs_imported_columns` measurements compare warmed plans on equivalent 128-row and 1,024-row inputs. Record timings separately from movement counters.
+
 ## Policies
+
+Single calls, batches, imports and column calls reuse the policy artifact validated for the current database snapshot. A different snapshot must validate the import closure again. A homogeneous batch borrows its original requests. A mixed batch keeps first-seen policy order and maps results to original positions.
 
 The read plan expands unconditional dependencies. A `Select` determines which arm or cells apply. Their conditional dependencies become eligible only after that choice. A `Commit` writes the selected units. A read of a reference can observe an update to the target without demanding every writer that could later change that target.
 

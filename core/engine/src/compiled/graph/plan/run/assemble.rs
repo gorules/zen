@@ -13,7 +13,7 @@ use std::sync::Arc;
 use zen_expression::lane::{Column, Columns, Dictionary, Values};
 
 impl<'a> Run<'_, 'a> {
-    fn assemble(store: Store<'a>, clean: bool, nested_rows: bool) -> ColumnarOutput<'a> {
+    pub(super) fn assemble(store: Store<'a>, clean: bool, nested_rows: bool) -> ColumnarOutput<'a> {
         let rows = store.rows;
         let mut store = store;
         let mut groups = std::mem::take(&mut store.groups);
@@ -484,6 +484,7 @@ impl Plan {
                 op,
                 crate::compiled::graph::plan::Op::Rows(_)
                     | crate::compiled::graph::plan::Op::Child(_)
+                    | crate::compiled::graph::plan::Op::EachChild(_)
             )
         });
         // Host calls can observe aliases, and a merge treats a shared
@@ -499,7 +500,7 @@ impl Plan {
                     Op::MergeRows { .. } | Op::Join { .. } | Op::Equal { .. }
                 )
             });
-        let mut store = Store::new(root, columns, dated, &[]);
+        let mut store = Store::new(root, columns, dated);
         for (row, error) in failures {
             store.errors.set(row, error);
         }

@@ -185,7 +185,7 @@ impl<'a> Run<'_, 'a> {
         self.store.slots[out as usize] = Some(Leaf::Any(values.into()));
     }
 
-    fn shredded(&mut self, leaf: &Leaf<'a>, rows: usize) -> Shredded<'a> {
+    pub(super) fn shredded(&mut self, leaf: &Leaf<'a>, rows: usize) -> Shredded<'a> {
         if let Some((_, cached)) = self.shreds.iter().find(|(seen, _)| seen.same(leaf)) {
             return cached.clone();
         }
@@ -275,13 +275,19 @@ impl<'a> Run<'_, 'a> {
                 Some(picks) => (leaf.pick(picks), Bits::gather(present, picks).into()),
             }
         };
-        let fields: Vec<Field<'a>> = fields
-            .iter()
-            .map(|(name, leaf, present)| {
-                let (leaf, present) = local(leaf, present);
-                (name.clone(), leaf, present)
-            })
-            .collect();
+        // An independent loop needs only what the body reads. Narrow
+        // pass-through fields once, since the output consumes them too.
+        let fields = if pass_through {
+            fields
+                .into_iter()
+                .map(|(name, leaf, present)| {
+                    let (leaf, present) = local(&leaf, &present);
+                    (name, leaf, present)
+                })
+                .collect()
+        } else {
+            fields
+        };
         let mut leaves = Vec::with_capacity(keys.len());
         let mut present = Vec::with_capacity(keys.len());
         for key in keys.iter() {
@@ -290,8 +296,13 @@ impl<'a> Run<'_, 'a> {
                 .find(|(name, _, _)| name.as_str() == key.as_ref())
             {
                 Some((_, leaf, bits)) => {
-                    leaves.push(leaf.clone());
-                    present.push(Mask::Bits(bits.clone()));
+                    let (leaf, bits) = if pass_through {
+                        (leaf.clone(), bits.clone())
+                    } else {
+                        local(leaf, bits)
+                    };
+                    leaves.push(leaf);
+                    present.push(Mask::Bits(bits));
                 }
                 None => {
                     leaves.push(Leaf::nulls(count));
@@ -409,23 +420,7 @@ impl<'a> Run<'_, 'a> {
             (true, true) if original.is_some() => None,
             (true, true) => Self::passed(fields, &output, paths, count, &Self::scalar),
         };
-        let mut offsets = Vec::with_capacity(rows + 1);
-        let mut valid = vec![0u64; rows.div_ceil(64)];
-        let mut next = spans.ranges().iter().peekable();
-        let mut total = 0i32;
-        offsets.push(0);
-        for (row, &fault) in failed.iter().enumerate() {
-            if let Some(&&(span_row, start, end)) = next.peek() {
-                if span_row == row {
-                    total += (end - start) as i32;
-                    if !fault {
-                        Bits::set(&mut valid, row, true);
-                    }
-                    next.next();
-                }
-            }
-            offsets.push(total);
-        }
+        let (offsets, valid) = spans.layout(&failed);
         let leaf = match merged {
             Some(fields) => {
                 let mut records = Records::new(rows, offsets, valid, fields, nulled);

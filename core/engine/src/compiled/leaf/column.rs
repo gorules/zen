@@ -931,21 +931,32 @@ impl<'a> Leaf<'a> {
     }
 
     pub fn pick(&self, positions: &Rc<[usize]>) -> Leaf<'a> {
-        crate::compiled::census::Census::movement("gather view", positions.len(), 0);
-        match self {
-            Leaf::Picked(picked) => Leaf::Picked(Rc::new(Picked {
-                source: picked.source.clone(),
-                positions: positions.iter().map(|&i| picked.positions[i]).collect(),
-                dense: OnceCell::new(),
-            })),
-            other => Leaf::Picked(Rc::new(Picked {
-                source: other.clone(),
-                positions: positions.clone(),
-                dense: OnceCell::new(),
-            })),
-        }
+        self.indexed(positions, None)
     }
 
+    pub fn indexed(&self, positions: &Rc<[usize]>, codes: Option<Rc<[i32]>>) -> Leaf<'a> {
+        crate::compiled::census::Census::movement("gather view", positions.len(), 0);
+        let (source, positions, codes) = match self {
+            Leaf::Picked(picked) => (
+                picked.source.clone(),
+                positions.iter().map(|&i| picked.positions[i]).collect(),
+                None,
+            ),
+            other => (other.clone(), positions.clone(), codes),
+        };
+        Leaf::Picked(Rc::new(Picked {
+            source,
+            positions,
+            codes: codes
+                .map(|keys| OnceCell::from(Some(keys)))
+                .unwrap_or_default(),
+            validity: OnceCell::new(),
+            dense: OnceCell::new(),
+        }))
+    }
+
+    // Dense consumers explicitly opt into a gather. Lane kernels should
+    // use lane_column, and metadata probes should use borrowed instead.
     pub fn column(&self) -> Column<'_> {
         match self {
             Leaf::Input(input) => input.column.resolved(),
@@ -961,7 +972,14 @@ impl<'a> Leaf<'a> {
             Leaf::Typed(typed) => typed.column(),
             Leaf::Picked(picked) => picked
                 .dense
-                .get_or_init(|| picked.source.dense(&picked.positions))
+                .get_or_init(|| {
+                    crate::compiled::census::Census::movement(
+                        "dense gather",
+                        picked.positions.len(),
+                        0,
+                    );
+                    picked.source.dense(&picked.positions)
+                })
                 .column(),
             Leaf::Stitched(stitched) => stitched
                 .dense
@@ -1117,9 +1135,14 @@ impl<'a> Leaf<'a> {
             Leaf::Scattered(_) => Bits::present(self.column().validity, rows),
             Leaf::Picked(picked) => match picked.dense.get() {
                 Some(dense) => dense.validity(rows),
-                None => Bits::gather(
-                    &picked.source.validity(picked.source.len()),
-                    &picked.positions,
+                None => picked.selected_validity().map_or_else(
+                    || {
+                        Bits::gather(
+                            &picked.source.validity(picked.source.len()),
+                            &picked.positions,
+                        )
+                    },
+                    |bits| bits.to_vec(),
                 ),
             },
             Leaf::Stitched(_) => Bits::present(self.column().validity, rows),
@@ -1219,10 +1242,12 @@ impl<'a> Leaf<'a> {
             }),
             Leaf::Picked(picked) => match picked.dense.get() {
                 Some(dense) => dense.valued(rows),
-                None => Bits::gather(
-                    &picked.source.valued(picked.source.len()),
-                    &picked.positions,
-                ),
+                None => picked.selected_values().unwrap_or_else(|| {
+                    Bits::gather(
+                        &picked.source.valued(picked.source.len()),
+                        &picked.positions,
+                    )
+                }),
             },
             Leaf::Stitched(stitched) => {
                 let parts: Vec<Vec<u64>> = stitched

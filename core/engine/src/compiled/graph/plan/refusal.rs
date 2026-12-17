@@ -35,10 +35,8 @@ pub(crate) enum Refusal {
 pub(crate) enum ChildRefusal {
     Unresolved,
     Cycle,
-    Loop,
     InputField,
     Whole,
-    Branches,
     Schemas,
 }
 
@@ -47,10 +45,8 @@ impl fmt::Display for ChildRefusal {
         f.write_str(match self {
             ChildRefusal::Unresolved => "unresolved",
             ChildRefusal::Cycle => "cycle",
-            ChildRefusal::Loop => "loop",
             ChildRefusal::InputField => "input field",
             ChildRefusal::Whole => "whole input",
-            ChildRefusal::Branches => "branches",
             ChildRefusal::Schemas => "schemas",
         })
     }

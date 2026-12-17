@@ -632,6 +632,33 @@ impl Shredder {
 
 impl Normalizer {
     pub(crate) fn input<'a>(column: Column<'a>, rows: usize) -> Leaf<'a> {
+        Self::source_dates(column, rows)
+            .unwrap_or_else(|| Leaf::input(Self::validated(column, rows), rows))
+    }
+
+    // A schema belongs to the decision that declared it. At the next
+    // decision boundary, expose the original text of converted dates.
+    // Existing external inputs have already passed through input().
+    pub(crate) fn child<'a>(leaf: Leaf<'a>) -> Leaf<'a> {
+        match &leaf {
+            Leaf::Any(_) | Leaf::Typed(_) => {
+                if let Some(converted) = Self::source_dates(leaf.column(), leaf.len()) {
+                    return converted;
+                }
+            }
+            Leaf::Masked(masked) => {
+                let (value, bits) = masked.parts();
+                let input = Self::child(value.clone());
+                if !input.same(value) {
+                    return Leaf::masked(input, bits);
+                }
+            }
+            _ => {}
+        }
+        leaf
+    }
+
+    fn source_dates<'a>(column: Column<'_>, rows: usize) -> Option<Leaf<'a>> {
         let dated = DeclaredDates::dated;
         let nested = match column.values {
             Values::Any(values) => values.iter().take(rows).any(dated),
@@ -664,7 +691,7 @@ impl Normalizer {
             _ => false,
         };
         match nested {
-            true => Leaf::Any(
+            true => Some(Leaf::Any(
                 (0..rows)
                     .map(|row| {
                         let value = column.variable(row);
@@ -672,8 +699,8 @@ impl Normalizer {
                             .unwrap_or(value)
                     })
                     .collect(),
-            ),
-            false => Leaf::input(Self::validated(column, rows), rows),
+            )),
+            false => None,
         }
     }
 

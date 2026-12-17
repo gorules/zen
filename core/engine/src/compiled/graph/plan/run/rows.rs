@@ -208,7 +208,11 @@ impl<'a> Run<'_, 'a> {
         ))
     }
 
-    fn settle(&mut self, results: Vec<Result<Variable, NodeError>>, at: &[usize]) -> Vec<Variable> {
+    pub(super) fn settle(
+        &mut self,
+        results: Vec<Result<Variable, NodeError>>,
+        at: &[usize],
+    ) -> Vec<Variable> {
         results
             .into_iter()
             .zip(at)

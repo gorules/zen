@@ -127,6 +127,9 @@ impl CompiledGraph {
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
         walked: Option<&mut Vec<Fact>>,
+        // A planned loop already selected the list and will commit the
+        // wrapped result through its normal column merge.
+        selected_lists: bool,
     ) -> Vec<Result<Variable, NodeError>> {
         let attributes = &content.transform_attributes;
         let looped = matches!(attributes.execution_mode, TransformExecutionMode::Loop);
@@ -136,7 +139,7 @@ impl CompiledGraph {
         let mut spans = Spans::new(inputs.len());
         for (row, input) in inputs.iter().enumerate() {
             let parent = nodes.get(row).cloned().flatten();
-            let source = match &attributes.input_field {
+            let source = match attributes.input_field.as_ref().filter(|_| !selected_lists) {
                 None => input.clone(),
                 Some(_) => {
                     let caller = Row {
@@ -270,6 +273,9 @@ impl CompiledGraph {
             };
             produced.for_each(drop);
             results[row] = value.map(|value| {
+                if selected_lists {
+                    return value;
+                }
                 Attributes::finish(
                     attributes.output_path.as_deref(),
                     attributes.pass_through,

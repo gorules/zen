@@ -85,7 +85,7 @@ impl<'a> Run<'_, 'a> {
                 items.get(at).and_then(Option::as_ref),
             ) {
                 (Some(record), Some(item)) => record.list(item),
-                _ => leaf.column(),
+                _ => leaf.lane_column(),
             };
             columns = columns.column(key.as_ref(), view);
         }

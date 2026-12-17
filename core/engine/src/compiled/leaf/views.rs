@@ -9,6 +9,8 @@ use zen_expression::{DateValue, Variable};
 pub(crate) struct Picked<'a> {
     pub(super) source: Leaf<'a>,
     pub(super) positions: Rc<[usize]>,
+    pub(super) codes: OnceCell<Option<Rc<[i32]>>>,
+    pub(super) validity: OnceCell<Rc<[u64]>>,
     pub(super) dense: OnceCell<Leaf<'a>>,
 }
 
@@ -33,7 +35,11 @@ pub(crate) struct Masked<'a> {
     pub(super) bits: OnceCell<Rc<[u64]>>,
 }
 
-impl Masked<'_> {
+impl<'a> Masked<'a> {
+    pub(crate) fn parts(&self) -> (&Leaf<'a>, &Rc<[u64]>) {
+        (&self.inner, &self.mask)
+    }
+
     pub(super) fn bits(&self) -> &Rc<[u64]> {
         self.bits.get_or_init(|| {
             let rows = self.inner.len();

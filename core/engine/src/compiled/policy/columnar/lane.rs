@@ -285,7 +285,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 (Slot::Entry(_) | Slot::Under(_) | Slot::Evaluated(_) | Slot::Reference(_), _)
                 | (Slot::Composed(_), true) => {
                     if let Some((path, view)) = next_view.next() {
-                        columns = columns.column(path.as_ref(), view.column());
+                        columns = columns.column(path.as_ref(), view.lane_column());
                     }
                 }
                 (Slot::Composed(_), false) | (Slot::Listed(_), _) => {

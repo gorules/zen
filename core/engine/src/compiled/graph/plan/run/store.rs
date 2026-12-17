@@ -133,13 +133,17 @@ pub(super) struct Pending {
 pub(super) type Flat<'a> = (Arc<str>, Leaf<'a>, Option<Rc<[u64]>>);
 pub(super) type Layered<'a> = (Arc<str>, Leaf<'a>, Rc<[u64]>);
 
+// Top-level validity comes from the external buffers. A nested call inherits
+// structural presence from its caller, including present nulls.
+enum Presence<'a> {
+    External(&'a Columns<'a>),
+    Bound(Vec<Rc<[u64]>>),
+}
+
 pub(crate) struct Store<'a> {
     pub(super) rows: usize,
     pub(super) words: usize,
-    input: &'a Columns<'a>,
-    // A child may receive a present null from a typed parent slot. Its physical
-    // validity describes non-null values, not which paths the parent supplied.
-    input_presence: &'a [Rc<[u64]>],
+    presence: Presence<'a>,
     pub(super) slots: Vec<Option<Leaf<'a>>>,
     inputs: Vec<Option<(Column<'a>, std::cell::OnceCell<Leaf<'a>>)>>,
     arena: Vec<u64>,
@@ -178,12 +182,10 @@ impl<'a> Store<'a> {
         seg: &SegPlan,
         input: &'a Columns<'a>,
         dated: Vec<(usize, Leaf<'a>)>,
-        input_presence: &'a [Rc<[u64]>],
     ) -> Self {
         let rows = input.rows;
-        let words = rows.div_ceil(64);
-        let slots = vec![None; seg.slots.len()];
-        let inputs = seg
+        let mut store = Self::empty(seg, rows, Presence::External(input));
+        store.inputs = seg
             .slots
             .iter()
             .map(|info| match info.source {
@@ -197,6 +199,29 @@ impl<'a> Store<'a> {
                 Source::Op | Source::Patched(_) => None,
             })
             .collect();
+        store
+    }
+
+    // The bound leaves already live as long as the outer run. Bind their
+    // handles directly so pass-through results retain the original buffers.
+    pub(super) fn bound(
+        seg: &SegPlan,
+        rows: usize,
+        values: &[Leaf<'a>],
+        present: Vec<Rc<[u64]>>,
+    ) -> Self {
+        debug_assert_eq!(values.len(), present.len());
+        let mut store = Self::empty(seg, rows, Presence::Bound(present));
+        for (slot, info) in store.slots.iter_mut().zip(&seg.slots) {
+            if let Source::Input(index) = info.source {
+                *slot = Some(values[index].clone());
+            }
+        }
+        store
+    }
+
+    fn empty(seg: &SegPlan, rows: usize, presence: Presence<'a>) -> Self {
+        let words = rows.div_ceil(64);
         let (mut arena, mut offsets) = Self::POOL.with_borrow_mut(std::mem::take);
         let ones: Rc<[u64]> = Bits::ones(rows).into();
         arena.clear();
@@ -207,10 +232,9 @@ impl<'a> Store<'a> {
         Self {
             rows,
             words,
-            input,
-            input_presence,
-            slots,
-            inputs,
+            presence,
+            slots: vec![None; seg.slots.len()],
+            inputs: Vec::new(),
             arena,
             offsets,
             masked: HashMap::default(),
@@ -314,10 +338,10 @@ impl<'a> Store<'a> {
             .is_some_and(|(bits, offset)| Bits::range(bits, offset, offset + self.rows, false))
     }
 
-    fn input_mask(&self, index: usize) -> Option<(&'a [u64], usize)> {
-        match self.input_presence.get(index) {
-            Some(bits) => Some((bits, 0)),
-            None => self.input.get(index)?.1.resolved_validity(),
+    fn input_mask(&self, index: usize) -> Option<(&[u64], usize)> {
+        match &self.presence {
+            Presence::Bound(bits) => Some((&bits[index], 0)),
+            Presence::External(input) => input.get(index)?.1.resolved_validity(),
         }
     }
 
@@ -393,7 +417,11 @@ impl<'a> Store<'a> {
 
     pub(super) fn produce(&mut self, m: M, bits: Rc<[u64]>) {
         if let M::Id(id) = m {
-            let at = self.push(&bits);
+            let at = if Rc::ptr_eq(&bits, &self.ones) {
+                Self::ONES
+            } else {
+                self.push(&bits)
+            };
             if let Some(slot) = self.offsets.get_mut(id as usize) {
                 *slot = at as u32;
             }

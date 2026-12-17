@@ -229,6 +229,17 @@ impl<'a> Run<'_, 'a> {
                     }
                 }
                 Op::Fail { node, message } => self.fail(*node, message, positions),
+                Op::EachChild(op) => {
+                    Census::begin();
+                    let start = self.trace.as_ref().map(|_| std::time::Instant::now());
+                    Box::pin(self.each_child(seg, op, positions)).await;
+                    if let Some(start) = start {
+                        self.timed_rows(op.node, start);
+                    }
+                    if Census::on() {
+                        self.measured(positions);
+                    }
+                }
                 Op::Child(op) => {
                     Census::begin();
                     Box::pin(self.child(seg, op, positions)).await;
@@ -363,12 +374,12 @@ impl<'a> Run<'_, 'a> {
                 Op::Null { out } => {
                     self.store.slots[*out as usize] = Some(Leaf::nulls(self.store.rows));
                 }
-                Op::Empty {
-                    out, marker: true, ..
-                } => {
+                // Only a caller reading fixed slots interprets a marker
+                // as an object. Ordered groups need the actual empty value.
+                Op::Empty { out, .. } if self.nested => {
                     self.store.slots[*out as usize] = Some(Leaf::nulls(self.store.rows));
                 }
-                Op::Empty { out, present, .. } => {
+                Op::Empty { out, present } => {
                     let wanted = self.store.mask(seg, *present);
                     if Bits::none(&wanted) {
                         self.store.vacant.push(*out);

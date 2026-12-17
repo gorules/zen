@@ -1,3 +1,4 @@
+mod items;
 use super::store::Store;
 use super::Run;
 use crate::compiled::census::Census;
@@ -7,13 +8,12 @@ use crate::compiled::graph::plan::view::{Shape, M};
 use crate::compiled::graph::plan::{ChildOp, Plan, SegPlan};
 use crate::compiled::graph::{CompiledGraph, Host};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
-use crate::compiled::leaf::{Array, Bits, Leaf};
+use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::trace::{batch::Traces, collect::Fact};
 use crate::model::DecisionNodeKind;
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::Columns;
 use zen_expression::Variable;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
@@ -21,6 +21,19 @@ use zen_types::variable::VariableMap;
 struct ChildInputs<'a> {
     values: Vec<Leaf<'a>>,
     present: Vec<Rc<[u64]>>,
+}
+
+struct Invocation<'r, 'a> {
+    graph: &'r CompiledGraph,
+    layout: &'r super::Layout,
+    root: &'r Arc<SegPlan>,
+    store: Store<'a>,
+    host: Host<'r>,
+    parents: Option<super::Parents<'r>>,
+    trace: Option<Box<super::PlanTrace<'a>>>,
+    // A direct call has statically known output slots. A loop may finish
+    // on several branches, in which case it consumes ordered groups.
+    direct: bool,
 }
 
 struct Produced<'a> {
@@ -70,6 +83,7 @@ impl<'a> Run<'_, 'a> {
             false => match self.columns(seg, op, positions) {
                 Some(leaves) => {
                     Census::mark("columnar");
+                    Census::movement("bound child", count, 0);
                     self.nested(seg, op, &step.node.id, content, positions, leaves)
                         .await
                 }
@@ -132,7 +146,14 @@ impl<'a> Run<'_, 'a> {
         let mut values = Vec::with_capacity(op.columns.len());
         let mut present = Vec::with_capacity(op.columns.len());
         for ((_, shape), column) in op.layout.columns.iter().zip(&op.columns) {
-            let mut leaf = self.store.leaf(column.slot);
+            let mut leaf = crate::compiled::shred::Normalizer::child(self.store.leaf(column.slot));
+            // Check the physical type before narrowing the row set. Asking
+            // a picked leaf for a dense column here would gather unused fields.
+            if matches!(shape, Shape::Num | Shape::Bool | Shape::Text)
+                && Plan::tag(&leaf.borrowed().unwrap_or_else(|| leaf.lane_column())) != *shape
+            {
+                return None;
+            }
             let mut bits = self.store.mask(seg, column.present);
             if let Some(at) = positions {
                 leaf = leaf.pick(at);
@@ -140,11 +161,6 @@ impl<'a> Run<'_, 'a> {
             }
             if !Bits::full(&bits, 0, count) {
                 leaf = Leaf::masked(leaf, &bits);
-            }
-            if matches!(shape, Shape::Num | Shape::Bool | Shape::Text)
-                && Plan::tag(&leaf.column()) != *shape
-            {
-                return None;
             }
             values.push(leaf);
             present.push(bits);
@@ -168,10 +184,6 @@ impl<'a> Run<'_, 'a> {
                 failed: Vec::new(),
             };
         };
-        let columns = op.layout.columns.iter().zip(&inputs.values).fold(
-            Columns::with_capacity(count, inputs.values.len()),
-            |columns, ((path, _), leaf)| columns.deferred(path, leaf.column()),
-        );
         let call = Call {
             node: id,
             key: &content.key,
@@ -212,7 +224,7 @@ impl<'a> Run<'_, 'a> {
             }
             Some(Variable::from_object(map))
         };
-        let mut store = Store::new(&op.root, &columns, Vec::new(), &inputs.present);
+        let mut store = Store::bound(&op.root, count, &inputs.values, inputs.present);
         for (&parent, &child) in op.order.iter().zip(&op.root.masks.input_order) {
             let bits = self.store.mask(seg, parent);
             let bits = match positions {
@@ -229,44 +241,24 @@ impl<'a> Run<'_, 'a> {
             };
             Box::new(super::PlanTrace::new(graph.steps.len(), source, false))
         });
-        let mut run = Run {
-            graph,
-            layout: &op.layout,
-            runner: std::mem::take(&mut self.runner),
-            read_only: self.read_only,
-            share_snapshots: false,
-            host: Host {
-                content: &op.content,
-                extensions: &extensions,
-            },
-            store,
-            failures: Vec::new(),
-            shreds: Vec::new(),
-            parents: Some(&parents),
-            trace,
-            whole: false,
-            nested: true,
-        };
-        Box::pin(run.walk(op.root.clone())).await;
-        let Run {
-            runner,
-            mut store,
-            trace,
-            ..
-        } = run;
-        self.runner = runner;
-        if let Some(trace) = trace {
-            if let Some(reason) = trace.refused {
-                self.refuse(reason);
-            } else {
-                let mut traces = Traces::new(graph.template().clone(), graph.steps.len(), count);
-                traces.events = trace.events;
-                let walked = (0..count)
-                    .map(|row| Fact::Sub(Rc::new(traces.level(row))))
-                    .collect();
-                let rows = positions.cloned().unwrap_or_else(|| (0..count).collect());
-                self.child_facts(op.node, rows, walked);
-            }
+        let (mut store, walked) = self
+            .invoke(Invocation {
+                graph,
+                layout: &op.layout,
+                root: &op.root,
+                store,
+                host: Host {
+                    content: &op.content,
+                    extensions: &extensions,
+                },
+                parents: op.nodes.as_ref().map(|_| &parents as super::Parents<'_>),
+                trace,
+                direct: matches!(&op.root.end, super::SegEnd::Finish(_)),
+            })
+            .await;
+        if let Some(walked) = walked {
+            let rows = positions.cloned().unwrap_or_else(|| (0..count).collect());
+            self.child_facts(op.node, rows, walked);
         }
         let failed = if store.errors.generation() == 0 {
             Vec::new()
@@ -280,9 +272,20 @@ impl<'a> Run<'_, 'a> {
         };
         let mut produced = Vec::with_capacity(op.keys.len());
         for key in &op.keys {
-            let leaf = store.leaf(key.child.slot);
-            let bits = store.mask(&op.root, key.child.present);
-            produced.push((Self::detach(&leaf, count), bits));
+            if let Some(child) = key.child {
+                let leaf = store.leaf(child.slot);
+                let bits = store.mask(&op.root, child.present);
+                produced.push((leaf, bits));
+            } else {
+                // A dynamic ending is one whole output. Preserve the
+                // insertion order of each branch for keys() and values().
+                let present = store.ones.clone();
+                let output = Self::assemble(store, false, true);
+                let values = (0..count).map(|row| output.row(row)).collect();
+                Census::movement("child result rows", count, 0);
+                produced.push((Leaf::Any(values), present));
+                break;
+            }
         }
         Produced {
             leaves: produced,
@@ -290,16 +293,49 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn detach<'x>(leaf: &Leaf<'_>, rows: usize) -> Leaf<'x> {
-        match leaf {
-            Leaf::Typed(array) => Leaf::Typed(array.clone()),
-            Leaf::Any(values) => Leaf::Any(values.clone()),
-            Leaf::Templated(templated) => Leaf::Templated(templated.clone()),
-            other => {
-                let positions: Vec<usize> = (0..rows).collect();
-                Leaf::typed(Array::gather(&other.column(), &positions))
+    async fn invoke(&mut self, frame: Invocation<'_, 'a>) -> (Store<'a>, Option<Vec<Fact>>) {
+        let Invocation {
+            graph,
+            layout,
+            root,
+            store,
+            host,
+            parents,
+            trace,
+            direct,
+        } = frame;
+        let mut run = Run {
+            graph,
+            layout,
+            runner: std::mem::take(&mut self.runner),
+            read_only: self.read_only,
+            share_snapshots: false,
+            host,
+            store,
+            failures: Vec::new(),
+            shreds: Vec::new(),
+            parents,
+            trace,
+            whole: !direct,
+            nested: direct,
+        };
+        Box::pin(run.walk(root.clone())).await;
+        self.runner = run.runner;
+        let walked = run.trace.and_then(|trace| {
+            if let Some(reason) = trace.refused {
+                self.refuse(reason);
+                return None;
             }
-        }
+            let count = run.store.rows;
+            let mut traces = Traces::new(graph.template().clone(), graph.steps.len(), count);
+            traces.events = trace.events;
+            Some(
+                (0..count)
+                    .map(|row| Fact::Sub(Rc::new(traces.level(row))))
+                    .collect(),
+            )
+        });
+        (run.store, walked)
     }
 
     async fn fallback(

@@ -1,7 +1,7 @@
 use super::{Bind, Failed, Leaves, Origin, Pass, Sheet, Units};
 use crate::compiled::bound::Outs;
 use crate::compiled::core::list::Kin;
-use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Dict, Leaf, Literal};
+use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Leaf, Literal};
 use crate::compiled::policy::blocks::MatchSelection;
 use crate::compiled::policy::schedule::{Demand, Event};
 use crate::compiled::policy::site::Pick;
@@ -117,20 +117,12 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn broadcast(&self, entry: usize, parents: &Rc<[usize]>) -> Option<Leaf<'a>> {
-        let column = self.sheet.entries[entry].leaf.column();
-        let (Values::Scaled { mant, scale }, None) = (column.values, column.validity) else {
-            return None;
-        };
         let codes = self
             .kin
             .iter()
             .find(|kin| Rc::ptr_eq(&kin.parents, parents))?
             .codes()?;
-        let dict = Dict::Scaled {
-            mant: mant.to_vec(),
-            scale: scale.to_vec(),
-        };
-        Some(Leaf::typed(Array::coded(codes, Rc::new(dict))))
+        Some(self.sheet.entries[entry].leaf.indexed(parents, Some(codes)))
     }
 
     pub(super) fn gather(&self, at: usize, positions: &[usize]) -> (Rc<[usize]>, Rc<[usize]>) {
@@ -773,7 +765,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     },
                     validity: valid[at].as_deref().map(|bits| (bits, 0)),
                 },
-                None => view.column(),
+                None => view.lane_column(),
             };
             columns = columns.column(name, column);
         }

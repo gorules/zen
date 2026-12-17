@@ -487,3 +487,119 @@ async fn repeated_loop_items_keep_their_trace_when_a_sibling_has_more_fields() {
         2
     );
 }
+
+#[tokio::test]
+async fn nested_loops_keep_empty_lists_item_order_and_parent_values() {
+    let leaf = chain(vec![
+        input("line"),
+        expression("price", &[("cost", "qty * 7")]),
+        output(),
+    ]);
+    let order = chain(vec![
+        input("order"),
+        decision(
+            "lines",
+            "leaf",
+            json!({"inputField":"lines","executionMode":"loop","outputPath":"totals","passThrough":true}),
+        ),
+        output(),
+    ]);
+    let parent = Scenario {
+        name: "two list levels",
+        planned: false,
+        max_depth: 10,
+        graph: chain(vec![
+            input("root"),
+            decision(
+                "orders",
+                "order",
+                json!({"inputField":"orders","executionMode":"loop","outputPath":"priced"}),
+            ),
+            output(),
+        ]),
+        children: vec![("order", order), ("leaf", leaf)],
+    }
+    .decision(&Counts::default());
+    let cases = [
+        json!({"orders":[{"id":2,"lines":[{"qty":4},{"qty":1}]},{"id":1,"lines":[]}]}),
+        json!({"orders":[]}),
+        json!({"orders":[{"id":7,"lines":[{"qty":3}]}]}),
+    ];
+    let expected = [
+        json!({"priced":[{"id":2,"lines":[{"qty":4},{"qty":1}],"totals":[{"qty":4,"cost":28},{"qty":1,"cost":7}]},{"id":1,"lines":[],"totals":[]}]}),
+        json!({"priced":[]}),
+        json!({"priced":[{"id":7,"lines":[{"qty":3}],"totals":[{"qty":3,"cost":21}]}]}),
+    ];
+    let rows: Vec<_> = cases
+        .iter()
+        .cycle()
+        .take(129)
+        .cloned()
+        .map(Variable::from)
+        .collect();
+    for trace in [false, true] {
+        let output = parent
+            .evaluate_batch(
+                &rows,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        for (row, value) in output.into_iter().enumerate() {
+            let result = value.unwrap();
+            assert_eq!(result.result.to_value(), expected[row % 3]);
+            assert_eq!(result.trace.is_some(), trace);
+            assert_eq!(rows[row].to_value(), cases[row % 3]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn grouped_child_outputs_keep_empty_objects_and_absent_siblings() {
+    let child = chain(vec![
+        input("in"),
+        expression("make", &[("payload.inner", "{}"), ("missing", "null")]),
+        output(),
+    ]);
+    let decision = Scenario {
+        name: "empty child objects",
+        planned: false,
+        max_depth: 10,
+        graph: chain(vec![
+            input("root"),
+            decision(
+                "call",
+                "child",
+                json!({
+                    "executionMode":"loop","inputField":"items","outputPath":"result"
+                }),
+            ),
+            output(),
+        ]),
+        children: vec![("child", child)],
+    }
+    .decision(&Counts::default());
+    let rows = [
+        zen_expression::Variable::from(json!({"items":[{"id":1},{"id":2}]})),
+        zen_expression::Variable::from(json!({"items":[]})),
+    ];
+    let output = decision
+        .evaluate_batch(
+            &rows,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        output[0].as_ref().unwrap().result.to_value(),
+        json!({"result":[{"payload":{"inner":{}}},{"payload":{"inner":{}}}]})
+    );
+    assert_eq!(
+        output[1].as_ref().unwrap().result.to_value(),
+        json!({"result":[]})
+    );
+}

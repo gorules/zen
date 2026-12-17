@@ -6,6 +6,7 @@ mod json;
 mod literal;
 mod mask;
 mod nested;
+mod projection;
 mod records;
 mod views;
 

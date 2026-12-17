@@ -1,5 +1,6 @@
 use crate::compiled::host::graph::walker::GraphWalker;
 use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf, Mask};
+use crate::compiled::leaf::{Nest, Nested, Segments};
 use crate::compiled::merge::Merge;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -10,83 +11,27 @@ use zen_expression::lane::Binding;
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
-use zen_types::variable::{Shape as MapShape, VariableMap};
+use zen_types::variable::VariableMap;
 
 pub(crate) type Col = Rc<[Variable]>;
-type Segments = SmallVec<[Symbol; 1]>;
 type Parts<'a> = (Option<Col>, Vec<Layer<'a>>, Vec<(Arc<str>, Leaf<'a>)>);
 
-enum Nest {
-    Leaf(Symbol, usize),
-    Branch(Symbol, Nested),
-}
-
-struct Nested {
-    nodes: Vec<Nest>,
-    keys: Option<Rc<MapShape>>,
-}
-
-impl Nested {
-    fn of(segments: &[Segments], items: &[usize], depth: usize) -> Option<Nested> {
-        let nodes = Nest::of(segments, items, depth)?;
-        let mut map = VariableMap::with_capacity(nodes.len());
-        nodes.iter().for_each(|node| {
-            map.insert(node.key().clone(), Variable::Null);
-        });
-        let keys = map.shape().cloned();
-        Some(Nested { nodes, keys })
-    }
-}
-
-impl Nest {
-    fn key(&self) -> &Symbol {
-        match self {
-            Nest::Leaf(key, _) | Nest::Branch(key, _) => key,
-        }
-    }
-
-    fn of(segments: &[Segments], items: &[usize], depth: usize) -> Option<Vec<Nest>> {
-        let mut nodes: Vec<Nest> = Vec::new();
-        let mut seen: ahash::HashSet<&Symbol> = ahash::HashSet::default();
-        let mut start = 0;
-        while start < items.len() {
-            let key = segments[items[start]].get(depth)?;
-            let end = (start..items.len())
-                .find(|&at| segments[items[at]].get(depth) != Some(key))
-                .unwrap_or(items.len());
-            if (start > 0 || end < items.len()) && !seen.insert(key) {
-                return None;
-            }
-            let group = &items[start..end];
-            let leaf = group
-                .iter()
-                .any(|&index| segments[index].len() == depth + 1);
-            match (leaf, group) {
-                (true, [index]) => nodes.push(Nest::Leaf(key.clone(), *index)),
-                (true, _) => return None,
-                (false, _) => nodes.push(Nest::Branch(
-                    key.clone(),
-                    Nested::of(segments, group, depth + 1)?,
-                )),
-            }
-            start = end;
-        }
-        Some(nodes)
-    }
-}
-
 struct Derived {
-    nest: Option<Nested>,
+    nest: Option<Rc<Nested>>,
     tops: Box<[(Symbol, Box<[usize]>)]>,
 }
 
 impl Derived {
+    const MAX_CACHED_DEPTH: usize = 128;
+
     fn of(segments: &[Segments]) -> Derived {
         // The cached tree is walked recursively for every observed row.
         // Deep paths use Layer::insert, which walks segments iteratively.
-        const MAX_CACHED_DEPTH: usize = 128;
-        let nest = if segments.iter().all(|path| path.len() <= MAX_CACHED_DEPTH) {
-            Nested::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0)
+        let nest = if segments
+            .iter()
+            .all(|path| path.len() <= Self::MAX_CACHED_DEPTH)
+        {
+            Nested::of(segments, &(0..segments.len()).collect::<Vec<_>>(), 0).map(Rc::new)
         } else {
             None
         };
@@ -148,7 +93,7 @@ impl<'a> Layer<'a> {
     }
 
     fn nest(&self) -> Option<&Nested> {
-        self.derived().nest.as_ref()
+        self.derived().nest.as_deref()
     }
 
     pub fn tops(&self) -> impl Iterator<Item = &Symbol> {
@@ -206,30 +151,10 @@ impl<'a> Layer<'a> {
     }
 
     fn nested(&self, nested: &Nested, row: usize) -> Option<VariableMap> {
-        let values: SmallVec<[Option<Variable>; 8]> = nested
-            .nodes
-            .iter()
-            .map(|node| match node {
-                Nest::Leaf(_, index) => self
-                    .has(*index, row)
-                    .then(|| self.columns[*index].shared(row)),
-                Nest::Branch(_, children) => self.nested(children, row).map(Variable::from_object),
-            })
-            .collect();
-        if let (Some(keys), true) = (&nested.keys, values.iter().all(Option::is_some)) {
-            return Some(VariableMap::from_shape(
-                keys.clone(),
-                values.into_iter().flatten(),
-            ));
-        }
-        let mut map: Option<VariableMap> = None;
-        for (node, value) in nested.nodes.iter().zip(values) {
-            if let Some(value) = value {
-                map.get_or_insert_with(|| VariableMap::with_capacity(nested.nodes.len()))
-                    .insert(node.key().clone(), value);
-            }
-        }
-        map
+        nested.build(&|index| {
+            self.has(index, row)
+                .then(|| self.columns[index].shared(row))
+        })
     }
 
     fn insert(target: &Variable, segments: &[Symbol], value: Variable) {
@@ -1647,6 +1572,68 @@ impl<'a> Data<'a> {
         (Leaf::Any(values), bits)
     }
 
+    // A single unmerged layer has a one-to-one correspondence between
+    // the leaves and the tree used to assemble each record.
+    pub(crate) fn nested_layout(&self) -> Option<Rc<Nested>> {
+        let Shape::Patched {
+            base: None,
+            layers,
+            leaves,
+            ..
+        } = &self.shape
+        else {
+            return None;
+        };
+        let [layer] = &**layers else { return None };
+        if layer.flat
+            || self.whole().is_some()
+            || layer.paths.len() != leaves.len()
+            || layer
+                .paths
+                .iter()
+                .zip(leaves.iter())
+                .any(|(path, (key, _))| {
+                    path != key
+                        || path.split('.').any(|part| {
+                            part.is_empty() || part.starts_with('$') || part.contains('\\')
+                        })
+                })
+        {
+            return None;
+        }
+        let derived = layer.derived();
+        if let Some(layout) = &derived.nest {
+            return Some(layout.clone());
+        }
+        // Interleaved siblings (a.x, b.x, a.y) can share a parent. Only
+        // group them when this preserves the first visible key on every
+        // row. Otherwise a missing a.x could move a ahead of b in keys().
+        if layer
+            .segments
+            .iter()
+            .any(|s| s.len() > Derived::MAX_CACHED_DEPTH)
+        {
+            return None;
+        }
+        let mut indices = Vec::with_capacity(leaves.len());
+        for (_, group) in &derived.tops {
+            if let (Some(masks), [first, rest @ ..]) = (&layer.present, &**group) {
+                let initial = masks[*first].dense(self.len());
+                if rest.iter().any(|&i| {
+                    masks[i]
+                        .dense(self.len())
+                        .iter()
+                        .zip(initial.iter())
+                        .any(|(later, first)| later & !first != 0)
+                }) {
+                    return None;
+                }
+            }
+            indices.extend_from_slice(group);
+        }
+        Nested::of(&layer.segments, &indices, 0).map(Rc::new)
+    }
+
     pub fn leaves(&self) -> &[(Arc<str>, Leaf<'a>)] {
         match &self.shape {
             Shape::Plain(_) => &[],
@@ -2029,6 +2016,17 @@ impl<'a> Data<'a> {
             },
             _ => None,
         }
+    }
+
+    pub fn single_field(&self, row: usize) -> Option<(&str, &Leaf<'a>)> {
+        let layer = self.single_layer()?;
+        let [path] = &*layer.paths else { return None };
+        (layer.flat
+            && !path.starts_with('$')
+            && DotPath::plain(path)
+            && layer.has(0, row)
+            && self.whole().is_none())
+        .then(|| (path.as_ref(), &layer.columns[0]))
     }
 
     pub fn whole_columns(&self) -> Option<Vec<(Vec<u32>, u32)>> {

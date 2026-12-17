@@ -118,17 +118,16 @@ impl CompiledGraph {
         data: &Data<'a>,
     ) -> (Data<'a>, Vec<(usize, String)>) {
         Self::bound(lane, step, data, |bound| {
-            Self::layered(runner, body, data, bound)
+            Self::layered(runner, body, data.rows.clone(), bound)
         })
     }
 
-    fn layered<'a>(
+    pub(in crate::compiled::graph) fn layered<'a>(
         runner: &mut LaneRunner,
         body: &Body,
-        input: &Data<'a>,
+        rows: Rc<[usize]>,
         bound: &Bound,
     ) -> (Data<'a>, Vec<(usize, String)>) {
-        let rows = input.rows.clone();
         let mut failures = Vec::new();
         match body {
             Body::Expression {

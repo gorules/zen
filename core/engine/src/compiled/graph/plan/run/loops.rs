@@ -1,5 +1,6 @@
 use super::store::Shredded;
 use super::Run;
+use crate::compiled::bound::Bound;
 use crate::compiled::core::list::Spans;
 use crate::compiled::graph::data::Shape as DataShape;
 use crate::compiled::graph::data::{Data, Layer};
@@ -44,13 +45,16 @@ impl<'a> Run<'_, 'a> {
         let draws = CompiledGraph::draws(body);
         let row_items =
             draws || step.shared_writes || (seg.nested.shared_writes && transform.pass_through);
-        match leaf.items().filter(|_| !row_items) {
+        #[cfg(test)]
+        let row_items = row_items || crate::compiled::controls::Controls::get().row_loops;
+        let project = !row_items && CompiledGraph::item_keys(step, body).is_some();
+        match leaf.items().filter(|_| project) {
             Some(items) => {
                 if self.native_loop(step, body, transform.pass_through, &items, None, out, &at) {
                     return;
                 }
             }
-            None if row_items => {}
+            None if !project => {}
             None => {
                 if let Some((records, odd, reordered)) = self.shredded(&leaf, rows) {
                     let (rest, lifted): (Vec<usize>, Vec<usize>) =
@@ -100,6 +104,30 @@ impl<'a> Run<'_, 'a> {
                     .errors
                     .fail(row, &step.node, Rc::from("Expected an array")),
             }
+        }
+        // Whole items (e.g. arrays read via $root) need row scopes for
+        // input, but independent results can still stay in columns.
+        if !row_items
+            && !transform.pass_through
+            && native.is_none()
+            && !items.is_empty()
+            && matches!(body, Body::Expression { overlapping: false, keys, .. }
+                if !keys.is_empty() && keys.iter().all(|key| DotPath::plain(key) && !key.starts_with('$')))
+            && items
+                .iter()
+                .all(|item| !matches!(item, Variable::Object(_)))
+        {
+            let rows = (0..items.len()).collect();
+            let scopes = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| CompiledGraph::scope(item, scoped.get(i).and_then(Option::as_ref)))
+                .collect();
+            let bound = Bound::plain(scopes, self.host.extensions.context.clone())
+                .probed(self.probe().as_ref());
+            let result = CompiledGraph::layered(&mut self.runner, body, rows, &bound);
+            self.store_items(step, spans, out, result, None);
+            return;
         }
         let context = match draws {
             true => self.host.extensions.context.items(&spans.items()),
@@ -220,25 +248,14 @@ impl<'a> Run<'_, 'a> {
         let Some(fields) = source.fields() else {
             return false;
         };
-        let scalar = |leaf: &Leaf| {
-            !matches!(
-                leaf.column().values,
-                Values::Any(_) | Values::List { .. } | Values::Struct { .. }
-            )
-        };
         let flat = fields.iter().all(|(name, leaf, _)| {
             !name.is_empty()
                 && !name.contains('.')
-                && (scalar(leaf) || !keys.iter().any(|k| DotPath::under(k, name)))
+                && (Self::scalar(leaf) || !keys.iter().any(|k| DotPath::under(k, name)))
         });
         if !flat {
             return false;
         }
-        #[cfg(test)]
-        if crate::compiled::controls::Controls::get().row_loops {
-            return false;
-        }
-        let rows = self.store.rows;
         let mut missing = Vec::new();
         let (spans, picks) = Spans::select(
             at,
@@ -284,22 +301,59 @@ impl<'a> Run<'_, 'a> {
         }
         let items: Rc<[usize]> = (0..count).collect();
         let data = Data::record(&items, Layer::new(keys, leaves, Some(present)), None);
+        for row in missing {
+            self.store
+                .errors
+                .fail(row, &step.node, Rc::from("Expected an array"));
+        }
         let probe = self.probe();
-        let (output, failures) = CompiledGraph::item_run(
+        let result = CompiledGraph::item_run(
             &mut self.runner,
             crate::compiled::graph::state::Lane::new(&self.host.extensions.context, probe.as_ref()),
             step,
             body,
             &data,
         );
+        self.store_items(
+            step,
+            spans,
+            out,
+            result,
+            pass_through.then_some((fields.as_slice(), original)),
+        );
+        true
+    }
+
+    fn scalar(leaf: &Leaf) -> bool {
+        !matches!(
+            leaf.column().values,
+            Values::Any(_) | Values::List { .. } | Values::Struct { .. }
+        )
+    }
+
+    fn store_items(
+        &mut self,
+        step: &crate::compiled::graph::Step,
+        spans: Spans,
+        out: SlotId,
+        (output, mut failures): (Data<'a>, Vec<(usize, String)>),
+        pass: Option<(&[Field<'a>], Option<&Leaf<'a>>)>,
+    ) {
+        let rows = self.store.rows;
+        let count = spans.len();
+        let pass_through = pass.is_some();
+        let (fields, original) = pass.unwrap_or_default();
+        let probe = self.probe();
         if let Some(probe) = &probe {
             probe.record_spans(spans.ranges());
         }
-        let paths: Vec<(Arc<str>, Leaf<'a>)> = output.leaves().to_vec();
-        let shaped = matches!(output.shape, DataShape::Patched { base: None, .. })
-            && paths
-                .iter()
-                .all(|(path, _)| !path.is_empty() && !path.contains('.'));
+        let paths = output.leaves();
+        let layout = (!pass_through).then(|| output.nested_layout()).flatten();
+        let shaped = layout.is_some()
+            || matches!(output.shape, DataShape::Patched { base: None, .. })
+                && paths
+                    .iter()
+                    .all(|(path, _)| !path.is_empty() && !path.contains('.'));
         let nulled: Option<Rc<[u64]>> = match (&output.shape, pass_through) {
             (
                 DataShape::Patched {
@@ -310,7 +364,6 @@ impl<'a> Run<'_, 'a> {
             _ => None,
         };
         let mut failed = vec![false; rows];
-        let mut failures = failures;
         failures.sort_by_key(|(item, _)| *item);
         for (item, message) in failures {
             let Some((row, _)) = spans.owner(item) else {
@@ -321,13 +374,29 @@ impl<'a> Run<'_, 'a> {
                 self.store.errors.fail(row, &step.node, Rc::from(message));
             }
         }
-        for row in missing {
-            self.store
-                .errors
-                .fail(row, &step.node, Rc::from("Expected an array"));
-        }
         let merged: Option<Vec<Field<'a>>> = match (shaped, pass_through) {
             (false, _) => None,
+            // A validated layout already indexes the leaves. Resolve each
+            // column by position and share the dense mask across fields.
+            (true, false) if layout.is_some() => {
+                let mut all: Option<Rc<[u64]>> = None;
+                Some(
+                    paths
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (path, leaf))| {
+                            let present = output
+                                .presence_bits(index)
+                                .map(Rc::<[u64]>::from)
+                                .unwrap_or_else(|| {
+                                    all.get_or_insert_with(|| Rc::from(Bits::ones(count)))
+                                        .clone()
+                                });
+                            (Symbol::from(path.as_ref()), leaf.clone(), present)
+                        })
+                        .collect(),
+                )
+            }
             (true, false) => Some(
                 paths
                     .iter()
@@ -338,7 +407,7 @@ impl<'a> Run<'_, 'a> {
                     .collect(),
             ),
             (true, true) if original.is_some() => None,
-            (true, true) => Self::passed(&fields, &output, &paths, count, &scalar),
+            (true, true) => Self::passed(fields, &output, paths, count, &Self::scalar),
         };
         let mut offsets = Vec::with_capacity(rows + 1);
         let mut valid = vec![0u64; rows.div_ceil(64)];
@@ -359,7 +428,9 @@ impl<'a> Run<'_, 'a> {
         }
         let leaf = match merged {
             Some(fields) => {
-                Leaf::Records(Rc::new(Records::new(rows, offsets, valid, fields, nulled)))
+                let mut records = Records::new(rows, offsets, valid, fields, nulled);
+                records.layout = layout;
+                Leaf::Records(Rc::new(records))
             }
             None => {
                 let values = output.materialized();
@@ -379,7 +450,7 @@ impl<'a> Run<'_, 'a> {
                                 true => items
                                     .as_ref()
                                     .and_then(|items| items.borrow().get(item - start).cloned())
-                                    .unwrap_or_else(|| Records::object(&fields, item))
+                                    .unwrap_or_else(|| Records::object(fields, item))
                                     .patch_value(&value),
                                 false => value,
                             }
@@ -391,7 +462,6 @@ impl<'a> Run<'_, 'a> {
             }
         };
         self.store.slots[out as usize] = Some(leaf);
-        true
     }
 
     fn passed(

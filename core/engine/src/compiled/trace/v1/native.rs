@@ -128,7 +128,7 @@ pub(crate) fn dotted_get(v: Option<&Variable>, f: &str) -> Option<Variable> {
     Some(cur)
 }
 
-fn each_entry(m: &VariableMap, mut f: impl FnMut(&Symbol, &Variable)) {
+pub(super) fn each_entry(m: &VariableMap, mut f: impl FnMut(&Symbol, &Variable)) {
     match m.shape() {
         Some(_) => m.iter().for_each(|(k, v)| f(k, v)),
         None => {

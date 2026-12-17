@@ -81,6 +81,9 @@ pub(super) struct Sheet<'a> {
     pub(super) refs: Vec<Arc<str>>,
     pub(super) links: Vec<Link>,
     order: Vec<usize>,
+    // Includes retired paths. Absence rules out a conditional write, while
+    // a hit still needs the row-specific live ancestor check.
+    paths: Option<ahash::HashSet<Arc<str>>>,
 }
 
 impl<'a> Sheet<'a> {
@@ -119,6 +122,7 @@ impl<'a> Sheet<'a> {
         Some(Self {
             rows,
             order: Vec::new(),
+            paths: None,
             entries,
             entities: Vec::new(),
             refs: Vec::new(),
@@ -799,12 +803,23 @@ impl<'a> Sheet<'a> {
     // null, scalar or array. A blocked write must not become a readable column.
     // Ordinary flattened records have no ancestor column to check.
     pub(super) fn conditional(&self, path: &str) -> bool {
-        path.contains('.')
-            && (self.opaque_root()
-                || self
-                    .entries
-                    .iter()
-                    .any(|entry| !entry.dead && DotPath::under(path, &entry.path)))
+        if !path.contains('.') {
+            return false;
+        }
+        if self.opaque_root() {
+            return true;
+        }
+        if let Some(paths) = &self.paths {
+            if !path
+                .match_indices('.')
+                .any(|(i, _)| paths.contains(&path[..i]))
+            {
+                return false;
+            }
+        }
+        self.entries
+            .iter()
+            .any(|entry| !entry.dead && DotPath::under(path, &entry.path))
     }
 
     fn writable(&self, path: &str, row: usize) -> bool {
@@ -872,10 +887,14 @@ impl<'a> Sheet<'a> {
             None => leaf,
             Some(_) => Leaf::scattered(leaf, positions.iter().copied().collect(), self.rows),
         };
-        let previous = self
-            .entries
-            .iter()
-            .rposition(|entry| !entry.dead && Self::related(&entry.path, &path).is_some())
+        // Only a partial write needs to union its rows with an earlier write.
+        let previous = present
+            .as_ref()
+            .and_then(|_| {
+                self.entries
+                    .iter()
+                    .rposition(|entry| !entry.dead && Self::related(&entry.path, &path).is_some())
+            })
             .filter(|&at| {
                 !self.entries[at].input
                     && self.entries[at].path == path
@@ -925,6 +944,12 @@ impl<'a> Sheet<'a> {
 
     fn push(&mut self, entry: Entry<'a>, replaces: Option<usize>) {
         let index = self.entries.len();
+        if index >= Self::SPARE {
+            let paths = self
+                .paths
+                .get_or_insert_with(|| self.entries.iter().map(|e| e.path.clone()).collect());
+            paths.insert(entry.path.clone());
+        }
         self.entries.push(entry);
         let slot = replaces.and_then(|at| match self.order.is_empty() {
             true => (at < index).then_some(at),

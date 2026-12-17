@@ -106,6 +106,13 @@ impl Isolate {
         self
     }
 
+    /// Reuse immutable programs across evaluations of the same compiled plan.
+    #[doc(hidden)]
+    pub fn with_lane_programs(mut self, programs: Arc<crate::lane::Programs>) -> Self {
+        self.lane.get_or_insert_with(Default::default).programs = Some(programs);
+        self
+    }
+
     pub fn set_lane_context(&mut self, context: crate::context::EvaluationContext) {
         self.lane_context = Some(context);
     }

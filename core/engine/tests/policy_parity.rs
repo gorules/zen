@@ -2494,6 +2494,24 @@ fn optional_rows() -> Vec<Value> {
 }
 
 #[test]
+fn reading_a_computed_field_from_an_indexed_member_keeps_lanes() {
+    let policy = r#"{
+        models: {customer: {companies: "company[]"}, company: {revenue: "number", name: "string?"}},
+        blocks: [
+            {expression: "company.doubled", value: "company.revenue * 2"},
+            {expression: "customer.last", value: "customer.companies[len(customer.companies) - 1].doubled ?? -1"},
+        ],
+    }"#;
+    let rows = vec![
+        json!({"customer":{"companies":[{"name":"first","revenue":2},{"revenue":7}]}}),
+        json!({"customer":{"companies":[]}}),
+        json!({"customer":{"companies":[{"revenue":0}]}}),
+    ];
+    everywhere_matches_version_one(policy, rows.clone(), true);
+    laned_like_version_one(&[(PATH, policy)], rows);
+}
+
+#[test]
 fn optional_fields_given_as_null_or_left_out_run_on_columns() {
     laned_like_version_one(&[(PATH, SPARSE_FIELDS)], optional_rows());
 }

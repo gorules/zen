@@ -316,7 +316,45 @@ impl PolicyPlan {
         let mut rendered = Rendered::default();
         let mut errors = Vec::with_capacity(rows);
         let mut values = Vec::with_capacity(rows);
-        let mut isolate = RefCell::new(Isolate::new().with_owned_lane());
+        // Record execution has its own expression sites and draw order.
+        // Share only programs, never the isolate or the row context.
+        let programs = self.record_programs.get_or_init(|| {
+            use crate::policy::blocks::BlockKind;
+            use crate::workspace::types::ExpressionKind;
+
+            let mut sources = Vec::new();
+            for rule in &self.blocks.rules {
+                sources.extend(
+                    rule.kind
+                        .expressions(&rule.id)
+                        .into_iter()
+                        .map(|loc| (loc.source, loc.kind)),
+                );
+                // A table's input selectors execute in addition to its cells.
+                if let BlockKind::DecisionTable(table) = &rule.kind {
+                    for input in &table.inputs {
+                        if let Some(field) = input.field.as_ref().filter(|field| !field.is_empty())
+                        {
+                            sources.push((field.clone(), ExpressionKind::Standard));
+                        }
+                    }
+                }
+            }
+            Arc::new(zen_expression::lane::Programs::compile(sources.iter().map(
+                |(source, kind)| {
+                    let kind = match kind {
+                        ExpressionKind::Standard => zen_expression::ExpressionKind::Standard,
+                        ExpressionKind::Unary => zen_expression::ExpressionKind::Unary,
+                    };
+                    (source.as_ref(), kind)
+                },
+            )))
+        });
+        let mut isolate = RefCell::new(
+            Isolate::new()
+                .with_owned_lane()
+                .with_lane_programs(programs.clone()),
+        );
         for row in 0..rows {
             let mut req = request(row);
             req.input = req.input.deep_clone();

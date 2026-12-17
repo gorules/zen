@@ -10,6 +10,11 @@ use zen_types::variable::Variable;
 
 const COLUMNS_FROM: usize = 16;
 
+enum ObjectEdits {
+    Additions,
+    Changes,
+}
+
 pub struct RowWriter<'t> {
     sources: Vec<(&'t str, Variable)>,
     template: &'t Template,
@@ -228,9 +233,8 @@ impl<'t> RowWriter<'t> {
         let mut kept = false;
         match (before, b) {
             (None, _) => {
-                let fresh = Fresh::of(path.len(), b);
-                self.added(path, b, fresh.whole);
-                return (fresh.len, fresh.cost, false);
+                let (len, cost) = self.added(path, b);
+                return (Some(len), cost, false);
             }
             (Some(a), _) if same_prim(a, b) => return (None, 0, true),
             (Some(Variable::Object(x)), Variable::Object(y)) => {
@@ -290,22 +294,34 @@ impl<'t> RowWriter<'t> {
         (Some(len), path.len() + 4 + len, false)
     }
 
-    fn added(&mut self, path: &mut String, b: &Variable, whole: bool) {
-        let Variable::Object(y) = b else {
-            self.sets.push((path.clone(), b.clone(), None));
-            return;
-        };
-        if whole {
-            self.sets.push((path.clone(), b.clone(), None));
-            return;
-        }
+    // Price each new subtree once. Keep the child edits unless replacing
+    // the whole object is cheaper. A single edit keeps its precise path.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn added(&mut self, path: &mut String, value: &Variable) -> (usize, usize) {
         let mark = path.len();
-        for (k, v) in y.borrow().iter() {
-            escape_seg(k, path);
-            let whole = Fresh::of(path.len(), v).whole;
-            self.added(path, v, whole);
-            path.truncate(mark);
-        }
+        let len = match value {
+            Variable::Object(map) if !map.borrow().is_empty() => {
+                let map = map.borrow();
+                let start = self.sets.len();
+                let mut len = 1 + map.len();
+                let mut cost = 0;
+                for (key, child) in map.iter() {
+                    escape_seg(key, path);
+                    let (child_len, child_cost) = self.added(path, child);
+                    path.truncate(mark);
+                    len += key.len() + 3 + child_len;
+                    cost += child_cost;
+                }
+                if self.sets.len() == start + 1 || mark + 4 + len >= cost {
+                    return (len, cost);
+                }
+                self.sets.truncate(start);
+                len
+            }
+            _ => size(value),
+        };
+        self.sets.push((path.clone(), value.clone(), None));
+        (len, mark + 4 + len)
     }
 
     fn set(&mut self, path: &str, b: &Variable) -> (Option<usize>, usize) {
@@ -811,7 +827,9 @@ impl RowWriter<'_> {
     // as the plan that supplied the value.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn put_value(&self, v: &Variable, out: &mut String) -> bool {
-        if out.len() > self.cap.get() && unresolved(false) {
+        // A candidate that already exceeds the shortest encoding cannot
+        // win, even if all remaining values can be written as references.
+        if out.len() > self.cap.get() {
             return true;
         }
         let sources = &self.sources;
@@ -853,19 +871,16 @@ impl RowWriter<'_> {
                 }
                 out.push('{');
                 let mut ok = true;
-                let mut entries: SmallVec<[(&str, &Variable); 8]> =
-                    o.iter().map(|(k, x)| (&**k, x)).collect();
-                if o.shape().is_none() {
-                    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                }
-                for (at, (k, x)) in entries.into_iter().enumerate() {
-                    if at > 0 {
+                let mut first = true;
+                super::native::each_entry(&o, |k, x| {
+                    if !first {
                         out.push(',');
                     }
+                    first = false;
                     write_str(k, out);
                     out.push(':');
                     ok &= self.put_value(x, out);
-                }
+                });
                 out.push('}');
                 ok
             }
@@ -888,49 +903,75 @@ fn push_digits(n: usize, out: &mut String) {
     out.push_str(itoa::Buffer::new().format(n));
 }
 
-fn pack_list(items: &[Variable], out: &mut String) -> Option<bool> {
+fn write_ints(packed: super::core::PackedInts, prefix: &str, suffix: &str, out: &mut String) {
     use super::core::Packing;
+    let literal = |v: i64, out: &mut String| {
+        out.push_str(prefix);
+        out.push_str(itoa::Buffer::new().format(v));
+        out.push_str(suffix);
+    };
+    match packed {
+        Packing::Runs(runs) => {
+            out.push_str("{\"$runs\":[");
+            for (i, (v, n, d)) in runs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('[');
+                literal(*v, out);
+                if *n > 1 || d.is_some() {
+                    out.push(',');
+                    push_digits(*n, out);
+                }
+                if let Some(d) = d {
+                    out.push(',');
+                    literal(*d, out);
+                }
+                out.push(']');
+            }
+            out.push_str("]}");
+        }
+        Packing::Pick(values, at) => {
+            out.push_str("{\"$pick\":[");
+            for (i, v) in values.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                literal(*v, out);
+            }
+            out.push_str("],\"at\":[");
+            for (i, k) in at.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_digits(*k as usize, out);
+            }
+            out.push_str("]}");
+        }
+    }
+}
+
+// Encode a list of single-path records without constructing nested maps
+// for each item. The ordinary writer handles sparse and mixed records.
+pub(crate) fn integer_records(path: &str, ints: &[i64]) -> Option<String> {
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    for key in path.split('.') {
+        prefix.push('{');
+        write_str(key, &mut prefix);
+        prefix.push(':');
+        suffix.push('}');
+    }
+    let packed = super::core::pack_record_ints(ints, prefix.len() + suffix.len())?;
+    let mut out = String::new();
+    write_ints(packed, &prefix, &suffix, &mut out);
+    Some(out)
+}
+
+fn pack_list(items: &[Variable], out: &mut String) -> Option<bool> {
     if let Some(ints) = int_list(items) {
         let packed = super::core::pack_ints(&ints)?;
-        match packed {
-            Packing::Runs(runs) => {
-                out.push_str("{\"$runs\":[");
-                for (i, (v, n, d)) in runs.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push('[');
-                    out.push_str(itoa::Buffer::new().format(*v));
-                    if *n > 1 || d.is_some() {
-                        out.push(',');
-                        push_digits(*n, out);
-                    }
-                    if let Some(d) = d {
-                        out.push(',');
-                        out.push_str(itoa::Buffer::new().format(*d));
-                    }
-                    out.push(']');
-                }
-                out.push_str("]}");
-            }
-            Packing::Pick(values, at) => {
-                out.push_str("{\"$pick\":[");
-                for (i, v) in values.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(itoa::Buffer::new().format(*v));
-                }
-                out.push_str("],\"at\":[");
-                for (i, k) in at.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    push_digits(*k as usize, out);
-                }
-                out.push_str("]}");
-            }
-        }
+        write_ints(packed, "", "", out);
         return Some(true);
     }
     if !may_pack(items) {
@@ -1142,7 +1183,15 @@ impl Runs {
         let long = self.ids.len() >= COLUMNS_FROM;
         if long && self.texts.len() * 2 > self.ids.len() {
             let packed = (0..self.texts.len())
-                .map(|id| super::core::unpack(&super::value::parse(text(id)).ok()?).ok())
+                .map(|id| {
+                    let body = text(id);
+                    let path = super::value::parse(body).ok()?;
+                    if body.contains("\"$runs\"") || body.contains("\"$pick\"") {
+                        super::core::unpack(&path).ok()
+                    } else {
+                        Some(path)
+                    }
+                })
                 .collect::<Option<Vec<_>>>()
                 .map(|runs| {
                     self.ids
@@ -1160,66 +1209,6 @@ impl Runs {
         out.push('[');
         comma(out, &self.ids, |&id, out| out.push_str(text(id as usize)));
         out.push(']');
-    }
-}
-
-struct Fresh {
-    len: Option<usize>,
-    cost: usize,
-    edits: usize,
-    whole: bool,
-}
-
-impl Fresh {
-    fn of(depth: usize, b: &Variable) -> Fresh {
-        let leaf = || {
-            let len = size(b);
-            Fresh {
-                len: Some(len),
-                cost: depth + 4 + len,
-                edits: 1,
-                whole: true,
-            }
-        };
-        let Variable::Object(y) = b else {
-            return leaf();
-        };
-        let y = y.borrow();
-        if y.is_empty() {
-            return leaf();
-        }
-        let mut lens: SmallVec<[Option<usize>; 8]> = SmallVec::new();
-        let (mut cost, mut edits) = (0, 0);
-        for (k, v) in y.iter() {
-            let seg = 1 + k.len() + k.bytes().filter(|c| matches!(c, b'~' | b'/')).count();
-            let child = Fresh::of(depth + seg, v);
-            lens.push(child.len);
-            cost += child.cost;
-            edits += child.edits;
-        }
-        if edits <= 1 {
-            return Fresh {
-                len: measured(b, &lens, false),
-                cost,
-                edits,
-                whole: false,
-            };
-        }
-        let len = measured(b, &lens, true).unwrap_or_default();
-        match depth + 4 + len >= cost {
-            true => Fresh {
-                len: Some(len),
-                cost,
-                edits,
-                whole: false,
-            },
-            false => Fresh {
-                len: Some(len),
-                cost: depth + 4 + len,
-                edits: 1,
-                whole: true,
-            },
-        }
     }
 }
 
@@ -1453,7 +1442,7 @@ impl<'t> RowWriter<'t> {
             let Some(base) = base else {
                 continue;
             };
-            if disjoint(base, input) || !self.diff_objects(base, input, !tag.is_empty()) {
+            if disjoint(base, input) || self.diff_objects(base, input, !tag.is_empty()).is_none() {
                 continue;
             }
             text.clear();
@@ -1517,24 +1506,38 @@ impl<'t> RowWriter<'t> {
         out.push(']');
     }
 
-    fn diff_objects(&mut self, before: &Variable, after: &Variable, tagged: bool) -> bool {
+    fn diff_objects(
+        &mut self,
+        before: &Variable,
+        after: &Variable,
+        tagged: bool,
+    ) -> Option<ObjectEdits> {
         self.retry();
         if veq(before, after) {
-            return tagged;
+            return tagged.then_some(ObjectEdits::Additions);
         }
         let (Variable::Object(a), Variable::Object(b)) = (before, after) else {
-            return false;
+            return None;
         };
         let (a, b) = (a.borrow(), b.borrow());
+        let mut edits = ObjectEdits::Additions;
         for (key, value) in b.iter() {
-            self.touched(key, a.get(key), Some(value));
+            let old = a.get(key);
+            if let Some(old) = old {
+                if veq(old, value) {
+                    continue;
+                }
+                edits = ObjectEdits::Changes;
+            }
+            self.touched(key, old, Some(value));
         }
         for (key, value) in a.iter() {
             if !b.contains_key(key) {
+                edits = ObjectEdits::Changes;
                 self.touched(key, Some(value), None);
             }
         }
-        tagged || !(self.sets.is_empty() && self.deletes.is_empty())
+        (tagged || !self.sets.is_empty() || !self.deletes.is_empty()).then_some(edits)
     }
 
     pub fn record(&mut self, shown: &Shown<'_>, out: &mut String) -> bool {
@@ -1617,15 +1620,28 @@ impl<'t> RowWriter<'t> {
         }
         let mut best: Option<(&'static str, String)> = None;
         let mut text = String::new();
+        let mut skip_empty = false;
         for (label, doc) in &bases {
-            if disjoint(doc, output) || !self.diff_objects(doc, output, false) {
+            if (skip_empty && *label == "empty") || disjoint(doc, output) {
                 continue;
             }
+            let Some(edits) = self.diff_objects(doc, output, false) else {
+                continue;
+            };
             text.clear();
             let ok = match *label == default {
                 true => self.bag("output", &[], &mut text),
                 false => self.bag("output", &["\"$from\":\"", label, "\""], &mut text),
             };
+            // Starting from an empty object would repeat every added
+            // subtree and also encode all unchanged input fields.
+            if ok
+                && *label == "input"
+                && default != "empty"
+                && matches!(edits, ObjectEdits::Additions)
+            {
+                skip_empty = true;
+            }
             if ok && text.len() < self.cap.get() {
                 self.cap.set(text.len());
                 best = Some((label, std::mem::take(&mut text)));
@@ -2033,6 +2049,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn column_records_pack_like_materialized_runs_and_picks() {
+        for ints in [
+            (0..40).map(|i| 9 - 3 * i).collect::<Vec<i64>>(),
+            vec![5; 40],
+            [1, 10, 10, -9, 3].repeat(9),
+        ] {
+            let path = "detail.a\"b.score";
+            let rows: Vec<_> = ints
+                .iter()
+                .map(|&n| {
+                    let value = Variable::empty_object();
+                    value.dot_insert(path, Variable::Number(n.into()));
+                    value
+                })
+                .collect();
+            let mut expected = String::new();
+            assert_eq!(pack_list(&rows, &mut expected), Some(true));
+            assert_eq!(integer_records(path, &ints).unwrap(), expected);
+        }
+        assert!(integer_records("a.b", &[1, 2, 3]).is_none());
+        assert!(integer_records("a.b", &[i64::MAX; 8]).is_none());
+    }
+
+    #[test]
     #[cfg(not(target_family = "wasm"))]
     fn deeply_nested_trace_values_are_written_through_to_the_leaf() {
         let template = Template::new([]);
@@ -2052,6 +2092,27 @@ mod tests {
             out,
             format!("{}true{}", r#"{"a":"#.repeat(DEPTH), "}".repeat(DEPTH))
         );
+    }
+
+    #[test]
+    fn only_new_top_level_subtrees_are_pure_additions() {
+        let template = Template::new([]);
+        let mut writer = RowWriter::new(&template);
+        let input = Variable::from(serde_json::json!({"a": {"b": [1, 2]}}));
+        let output = Variable::from(serde_json::json!({"a": {"b": [1, 2]}, "p": {"q": 3}}));
+        assert!(matches!(
+            writer.diff_objects(&input, &output, false),
+            Some(ObjectEdits::Additions)
+        ));
+        assert!(matches!(
+            writer.diff_objects(&output, &input, false),
+            Some(ObjectEdits::Changes)
+        ));
+        let reordered = Variable::from(serde_json::json!({"a": {"b": [2, 1]}, "p": {"q": 3}}));
+        assert!(matches!(
+            writer.diff_objects(&input, &reordered, false),
+            Some(ObjectEdits::Changes)
+        ));
     }
 
     #[test]

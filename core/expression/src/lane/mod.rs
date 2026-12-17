@@ -1174,6 +1174,7 @@ impl LaneRunner {
 #[derive(Debug, Default)]
 pub(crate) struct Backend {
     pub(crate) owned: bool,
+    pub(crate) programs: Option<Arc<Programs>>,
     standard: ahash::HashMap<String, LaneProgram>,
     unary: ahash::HashMap<String, LaneProgram>,
 }
@@ -1190,15 +1191,24 @@ impl Backend {
         scope: &Scope,
         context: &EvaluationContext,
     ) -> Result<Variable, IsolateError> {
-        let programs = match kind {
-            ExpressionKind::Standard => &mut self.standard,
-            ExpressionKind::Unary => &mut self.unary,
+        let cached = self
+            .programs
+            .as_ref()
+            .and_then(|p| p.get(source, &kind))
+            .flatten();
+        let program = if let Some(program) = cached {
+            program
+        } else {
+            let programs = match kind {
+                ExpressionKind::Standard => &mut self.standard,
+                ExpressionKind::Unary => &mut self.unary,
+            };
+            if !programs.contains_key(source) {
+                let program = LaneProgram::compile(source, kind)?;
+                programs.insert(source.to_string(), program);
+            }
+            &programs[source]
         };
-        if !programs.contains_key(source) {
-            let program = LaneProgram::compile(source, kind)?;
-            programs.insert(source.to_string(), program);
-        }
-        let program = &programs[source];
         let mut runner = Self::RUNNER.take().with_graph_inputs(self.owned, false);
         let result = runner.evaluate_one(program, context, scope);
         Self::RUNNER.set(runner);

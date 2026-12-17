@@ -28,7 +28,9 @@ impl<'a> Leaf<'a> {
             return dated.dense().items();
         }
         match self {
-            Leaf::Records(records) => Some(Items::Records(records.clone())),
+            Leaf::Records(records) if records.layout.is_none() => {
+                Some(Items::Records(records.clone()))
+            }
             Leaf::Input(input) => {
                 Self::struct_list(input.column.resolved()).then(|| Items::Input {
                     column: input.column.resolved(),
@@ -42,7 +44,7 @@ impl<'a> Leaf<'a> {
                         mask: Some(masked.bits().clone()),
                     })
                 }
-                Leaf::Records(records) => {
+                Leaf::Records(records) if records.layout.is_none() => {
                     let valid: Vec<u64> = records
                         .valid
                         .iter()
@@ -68,7 +70,7 @@ impl<'a> Leaf<'a> {
             return dated.dense().records();
         }
         match self {
-            Leaf::Records(records) => Some(records.clone()),
+            Leaf::Records(records) if records.layout.is_none() => Some(records.clone()),
             Leaf::Picked(picked) => {
                 let records = picked.source.records()?;
                 match picked
@@ -158,6 +160,22 @@ impl<'a> Leaf<'a> {
             },
             _ => None,
         }
+    }
+
+    // A caller checking the original presence mask can read a compact
+    // object buffer in place when it has the same row selection.
+    pub fn selected_values(&self, positions: &[usize], present: &Rc<[u64]>) -> Option<&[Variable]> {
+        let leaf = match self {
+            Leaf::Masked(masked) if Rc::ptr_eq(&masked.mask, present) => &masked.inner,
+            other => other,
+        };
+        let Leaf::Scattered(scattered) = leaf else {
+            return None;
+        };
+        let Leaf::Any(values) = &scattered.inner else {
+            return None;
+        };
+        std::ptr::eq(positions, scattered.positions.as_ref()).then_some(values)
     }
 
     pub fn scatter_parts(&self) -> Option<(&Leaf<'a>, &Rc<[usize]>)> {
@@ -1380,5 +1398,26 @@ impl<'a> Leaf<'a> {
             Leaf::Templated(templated) => templated.codes.len(),
             Leaf::Dated(dated) => dated.raw().len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_branch_borrows_object_values_without_spreading() {
+        let positions: Rc<[usize]> = Rc::from([2, 65]);
+        let present: Rc<[u64]> = Rc::from([4, 2]);
+        let values: Rc<[Variable]> = Rc::from([Variable::empty_object(), Variable::Null]);
+        let source = Leaf::scattered(Leaf::Any(values.clone()), positions.clone(), 66);
+        let masked = Leaf::masked(source.clone(), &present);
+        let selected = masked.selected_values(&positions, &present).unwrap();
+        assert!(std::ptr::eq(selected, values.as_ref()));
+        assert!(masked.selected_values(&[0, 65], &present).is_none());
+        assert!(masked
+            .selected_values(&positions, &Rc::from([4, 0]))
+            .is_none());
+        assert!(source.scatter_parts().is_some());
     }
 }

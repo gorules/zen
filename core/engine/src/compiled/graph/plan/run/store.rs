@@ -3,6 +3,7 @@ use crate::compiled::graph::plan::view::{Expr, Level, MaskId, Node, Ref, SlotId,
 use crate::compiled::graph::plan::{SegPlan, Source};
 use crate::compiled::leaf::{Bits, Dict, Leaf, Records};
 use crate::compiled::shred::Normalizer;
+use ahash::HashMap;
 use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -48,6 +49,7 @@ pub(super) struct Equality {
     only: (Vec<usize>, Vec<usize>),
 }
 
+#[derive(Clone)]
 struct Shared<'a> {
     column: Column<'a>,
     coded: Option<Vec<Variable>>,
@@ -142,8 +144,9 @@ pub(crate) struct Store<'a> {
     inputs: Vec<Option<(Column<'a>, std::cell::OnceCell<Leaf<'a>>)>>,
     arena: Vec<u64>,
     offsets: Vec<u32>,
-    masked: Vec<(SlotId, M, Leaf<'a>)>,
-    shared: Vec<(usize, Rc<[u64]>)>,
+    masked: HashMap<Ref, Leaf<'a>>,
+    // Arena regions have a fixed stride and are never recycled on branch rewind.
+    shared: Vec<Option<Rc<[u64]>>>,
     pub(super) ones: Rc<[u64]>,
     none: Option<Rc<[u64]>>,
     pub(super) errors: SharedErrors,
@@ -210,7 +213,7 @@ impl<'a> Store<'a> {
             inputs,
             arena,
             offsets,
-            masked: Vec::new(),
+            masked: HashMap::default(),
             shared: Vec::new(),
             ones,
             none: None,
@@ -237,7 +240,7 @@ impl<'a> Store<'a> {
                     _ => true,
                 }
         };
-        self.masked.retain(|(slot, m, _)| kept(*slot, *m));
+        self.masked.retain(|r, _| kept(r.slot, r.present));
         self.hints.retain(|(slot, ..)| kept(*slot, M::All));
     }
 
@@ -262,7 +265,11 @@ impl<'a> Store<'a> {
             M::All => self.ones.clone(),
             m => {
                 let at = self.region(seg, m);
-                if let Some((_, shared)) = self.shared.iter().find(|(offset, _)| *offset == at) {
+                if at == Self::ONES {
+                    return self.ones.clone();
+                }
+                let region = at / self.words;
+                if let Some(Some(shared)) = self.shared.get(region) {
                     return shared.clone();
                 }
                 let bits = self.bits(at);
@@ -274,7 +281,10 @@ impl<'a> Store<'a> {
                         .clone(),
                     _ => bits.into(),
                 };
-                self.shared.push((at, bits.clone()));
+                if self.shared.len() <= region {
+                    self.shared.resize(region + 1, None);
+                }
+                self.shared[region] = Some(bits.clone());
                 bits
             }
         }
@@ -401,20 +411,15 @@ impl<'a> Store<'a> {
     }
 
     pub(super) fn value(&mut self, seg: &SegPlan, r: Ref) -> Leaf<'a> {
-        let leaf = self.leaf(r.slot);
         if Self::implied(seg, r) {
-            return leaf;
+            return self.leaf(r.slot);
         }
-        if let Some((_, _, cached)) = self
-            .masked
-            .iter()
-            .find(|(s, m, _)| *s == r.slot && *m == r.present)
-        {
+        if let Some(cached) = self.masked.get(&r) {
             return cached.clone();
         }
         let mask = self.mask(seg, r.present);
-        let masked = Leaf::masked(leaf, &mask);
-        self.masked.push((r.slot, r.present, masked.clone()));
+        let masked = Leaf::masked(self.leaf(r.slot), &mask);
+        self.masked.insert(r, masked.clone());
         masked
     }
 
@@ -429,17 +434,21 @@ impl<'a> Store<'a> {
             .iter()
             .map(|(key, child)| (Symbol::from(key.as_ref()), self.shape(seg, child)))
             .collect();
-        let same = node
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(at, (_, child))| match child.fields.is_empty() {
-                true => None,
-                false => node.fields[..at]
-                    .iter()
-                    .position(|(_, other)| other == child),
-            })
-            .collect();
+        // Only materialized object aliases need shared rows. Most shapes
+        // contain scalar leaves or distinct children and need no alias map.
+        let mut same = Vec::new();
+        for (at, (_, child)) in node.fields.iter().enumerate() {
+            if child.fields.is_empty() {
+                continue;
+            }
+            if let Some(earlier) = node.fields[..at]
+                .iter()
+                .position(|(_, other)| other == child)
+            {
+                same.resize(at + 1, None);
+                same[at] = Some(earlier);
+            }
+        }
         let order = node
             .order
             .iter()
@@ -456,8 +465,31 @@ impl<'a> Store<'a> {
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    pub(super) fn objects(shape: &Shaped<'a>, rows: usize) -> Vec<Variable> {
-        let mut columns: Vec<Vec<Variable>> = Vec::with_capacity(shape.fields.len());
+    pub(super) fn objects(
+        shape: &Shaped<'a>,
+        rows: usize,
+        positions: Option<&[usize]>,
+    ) -> Vec<Variable> {
+        // A leaf already has a column. Read it at the owning row instead
+        // of allocating and then draining an intermediate vector per leaf.
+        #[derive(Clone)]
+        enum Field<'c> {
+            Leaf(Shared<'c>),
+            Selected(&'c [Variable]),
+            Objects(Vec<Variable>),
+        }
+
+        impl Field<'_> {
+            fn take(&mut self, local: usize, row: usize) -> Variable {
+                match self {
+                    Field::Leaf(leaf) => leaf.variable(row),
+                    Field::Selected(values) => values.get(local).cloned().unwrap_or(Variable::Null),
+                    Field::Objects(values) => std::mem::replace(&mut values[local], Variable::Null),
+                }
+            }
+        }
+
+        let mut columns: Vec<Field> = Vec::with_capacity(shape.fields.len());
         for (at, (_, child)) in shape.fields.iter().enumerate() {
             let column = match shape
                 .same
@@ -467,7 +499,15 @@ impl<'a> Store<'a> {
                 .and_then(|earlier| columns.get(earlier))
             {
                 Some(earlier) => earlier.clone(),
-                None => Self::objects(child, rows),
+                None => match (&child.leaf, &child.obj) {
+                    (Some((leaf, present)), None) => {
+                        match positions.and_then(|at| leaf.selected_values(at, present)) {
+                            Some(values) => Field::Selected(values),
+                            None => Field::Leaf(Shared::new(leaf.column(), rows)),
+                        }
+                    }
+                    _ => Field::Objects(Self::objects(child, rows, positions)),
+                },
             };
             columns.push(column);
         }
@@ -485,8 +525,11 @@ impl<'a> Store<'a> {
             .leaf
             .as_ref()
             .map(|(leaf, present)| (Shared::new(leaf.column(), rows), present));
+        // Child object buffers are compact. Source columns and masks
+        // remain indexed by the original row, including on nested forks.
         (0..rows)
-            .map(|row| {
+            .map(|local| {
+                let row = positions.map_or(local, |at| at[local]);
                 if let Some((column, present)) = &leaf {
                     if Bits::get(present, row) {
                         return column.variable(row);
@@ -502,17 +545,12 @@ impl<'a> Store<'a> {
                 match (complete, &full) {
                     (true, Some(full)) => Variable::from_object(VariableMap::from_shape(
                         full.clone(),
-                        columns
-                            .iter_mut()
-                            .map(|column| std::mem::replace(&mut column[row], Variable::Null)),
+                        columns.iter_mut().map(|column| column.take(local, row)),
                     )),
                     _ => {
                         let mut map = VariableMap::with_capacity(shape.fields.len());
                         Self::for_fields(shape, row, |at, key, _| {
-                            map.insert(
-                                key.clone(),
-                                std::mem::replace(&mut columns[at][row], Variable::Null),
-                            );
+                            map.insert(key.clone(), columns[at].take(local, row));
                         });
                         Variable::from_object(map)
                     }
@@ -638,6 +676,22 @@ impl<'a> Store<'a> {
         let valued = |shape: &Shaped<'a>| shape.leaf.as_ref().map(|(leaf, _)| leaf.valued(rows));
         let mut pairs = Vec::new();
         let mut only = (Vec::new(), Vec::new());
+        if a.fields.len() == b.fields.len()
+            && a.fields.iter().zip(&b.fields).all(|(x, y)| x.0 == y.0)
+        {
+            pairs = a
+                .fields
+                .iter()
+                .zip(&b.fields)
+                .enumerate()
+                .map(|(i, (x, y))| (i, i, Self::equality(&x.1, &y.1, rows)))
+                .collect();
+            return Equality {
+                valued: (valued(a), valued(b)),
+                pairs,
+                only,
+            };
+        }
         for (at, (key, x)) in a.fields.iter().enumerate() {
             match b.fields.iter().position(|(other, _)| other == key) {
                 Some(to) => pairs.push((at, to, Self::equality(x, &b.fields[to].1, rows))),
@@ -840,14 +894,14 @@ impl<'a> Store<'a> {
             present: Vec::new(),
             wanted,
         };
-        Self::flatten(shape, "", &active, true, &mut out)?;
+        Self::flatten(shape, &mut String::new(), &active, true, &mut out)?;
         Some(out)
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn flatten(
         shape: &Shaped<'a>,
-        prefix: &str,
+        path: &mut String,
         active: &[u64],
         root: bool,
         out: &mut Columned<'a>,
@@ -859,10 +913,11 @@ impl<'a> Store<'a> {
             if key.contains('.') {
                 return None;
             }
-            let path: Arc<str> = match root {
-                true => Arc::from(key.as_ref()),
-                false => Arc::from(format!("{prefix}.{key}")),
-            };
+            let mark = path.len();
+            if !root {
+                path.push('.');
+            }
+            path.push_str(key.as_ref());
             let leaf: Vec<u64> = (0..words)
                 .map(|at| match &child.leaf {
                     Some((_, present)) => word(present, at) & active[at],
@@ -877,7 +932,7 @@ impl<'a> Store<'a> {
                 .collect();
             if let Some((column, _)) = &child.leaf {
                 if !Bits::none(&leaf) {
-                    out.paths.push(path.clone());
+                    out.paths.push(Arc::from(path.as_str()));
                     out.leaves.push(column.clone());
                     out.present.push(leaf.clone());
                 }
@@ -888,8 +943,9 @@ impl<'a> Store<'a> {
             match child.fields.is_empty() {
                 true if !Bits::none(&object) => return None,
                 true => {}
-                false => Self::flatten(child, &path, &object, false, out)?,
+                false => Self::flatten(child, path, &object, false, out)?,
             }
+            path.truncate(mark);
             Bits::or(&mut exists, &leaf);
             Bits::or(&mut exists, &object);
         }

@@ -748,6 +748,9 @@ impl Table {
         let rows = bound.rows();
         for step in steps {
             let bits = match step {
+                Guard::Test(program) if !Self::chained(program) => {
+                    Self::truth_bits(runner, bound, program, None)
+                }
                 Guard::Test(program) => {
                     let over = self.over(bound, evaluated);
                     Self::truth_bits(runner, &over, program, None)

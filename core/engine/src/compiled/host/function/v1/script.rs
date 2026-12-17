@@ -82,6 +82,7 @@ pub(crate) struct Session {
     runtime: Runtime,
     context: Context,
     base: Instant,
+    limit: Duration,
     started: Arc<AtomicU64>,
     slot: JsSlot,
 }
@@ -108,6 +109,7 @@ impl Session {
             runtime,
             context,
             base,
+            limit,
             started,
             slot,
         })
@@ -122,11 +124,19 @@ impl Session {
     where
         P: Serialize,
     {
+        // The legacy node charges argument serialization to the same deadline
+        // as JavaScript. Reset the budget per row, before preparing its input.
+        let start = Instant::now();
+        self.started.store(
+            start.duration_since(self.base).as_nanos() as u64,
+            Ordering::Relaxed,
+        );
         let _entered = self.slot.enter(context.clone());
         let args_str =
             serde_json::to_string(args).context("Failed to serialize function arguments")?;
-        self.started
-            .store(self.base.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if start.elapsed() > self.limit {
+            anyhow::bail!("interrupted");
+        }
         let json_response = self.context.with(|ctx| -> anyhow::Result<String> {
             let parsed = Self::plain(&args_str)
                 .then(|| ctx.json_parse(args_str.as_str()).ok())
@@ -178,4 +188,29 @@ fn map_js_error(ctx: &Ctx, e: QError) -> anyhow::Error {
         .unwrap_or(Variable::String((e.to_string().as_str()).into()));
 
     anyhow::Error::msg(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_session_charges_serialization_to_the_current_row() {
+        struct SlowArgument;
+        impl Serialize for SlowArgument {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                std::thread::sleep(Duration::from_millis(110));
+                serializer.serialize_unit()
+            }
+        }
+        let source = r#"function main() { return '{"output":1,"log":[]}'; }"#;
+        let session = Session::open(source, Duration::from_millis(100)).unwrap();
+        let context = EvaluationContext::default();
+        let err = session.call("", &SlowArgument, &context).unwrap_err();
+        assert_eq!(err.to_string(), "interrupted");
+        assert_eq!(
+            session.call("", &(), &context).unwrap().output.to_value(),
+            serde_json::json!(1)
+        );
+    }
 }

@@ -398,6 +398,12 @@ impl<'a> Run<'_, 'a> {
                     self.store.slots[*out as usize] = Some(Leaf::typed(array));
                 }
                 Op::Extract { from, path, out } => {
+                    if path.len() == 1 {
+                        if let Some(field) = self.store.member(seg, *from, &path[0]) {
+                            self.store.slots[*out as usize] = Some(field);
+                            continue;
+                        }
+                    }
                     let leaf = self.store.value(seg, *from);
                     let path = path
                         .iter()
@@ -505,6 +511,13 @@ impl<'a> Run<'_, 'a> {
     fn unit(&mut self, seg: &SegPlan, op: &Op, positions: Option<&Rc<[usize]>>) {
         match op {
             Op::Lane(lane) => {
+                if let Some(list) = &lane.list {
+                    if let Some(projected) = self.project_list(seg, list) {
+                        Census::movement("bound list", self.store.rows, 0);
+                        self.store.slots[lane.outs[0] as usize] = Some(projected);
+                        return;
+                    }
+                }
                 self.store.laned += usize::from(matches!(lane.program, Program::Expression));
                 self.lane(seg, lane, positions, true);
             }

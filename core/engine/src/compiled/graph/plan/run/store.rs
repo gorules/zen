@@ -1,7 +1,7 @@
 use crate::compiled::graph::errors::SharedErrors;
 use crate::compiled::graph::plan::view::{Expr, Level, MaskId, Node, Ref, SlotId, M};
 use crate::compiled::graph::plan::{SegPlan, Source};
-use crate::compiled::leaf::{Bits, Dict, Leaf, Records};
+use crate::compiled::leaf::{Bits, Dict, Field, Leaf, Records};
 use crate::compiled::shred::Normalizer;
 use ahash::HashMap;
 use std::cell::OnceCell;
@@ -140,7 +140,15 @@ enum Presence<'a> {
     Bound(Vec<Rc<[u64]>>),
 }
 
+// Project simple members before materializing a whole child object.
+struct Record<'a> {
+    slot: SlotId,
+    fields: Vec<Field<'a>>,
+    dense: OnceCell<Leaf<'a>>,
+}
+
 pub(crate) struct Store<'a> {
+    records: Vec<Record<'a>>,
     pub(super) rows: usize,
     pub(super) words: usize,
     presence: Presence<'a>,
@@ -242,6 +250,7 @@ impl<'a> Store<'a> {
             ones,
             none: None,
             errors: SharedErrors::new(rows),
+            records: Vec::new(),
             groups: Vec::new(),
             hints: Vec::new(),
             laned: 0,
@@ -256,6 +265,7 @@ impl<'a> Store<'a> {
 
     pub(super) fn rewind(&mut self, Mark { slots, masks }: Mark) {
         self.slots.truncate(slots);
+        self.records.retain(|r| (r.slot as usize) < slots);
         self.offsets.truncate(masks);
         let kept = |slot: SlotId, m: M| {
             (slot as usize) < slots
@@ -268,6 +278,24 @@ impl<'a> Store<'a> {
         self.hints.retain(|(slot, ..)| kept(*slot, M::All));
     }
 
+    pub(super) fn record(&mut self, slot: SlotId, fields: Vec<Field<'a>>) {
+        self.records.push(Record {
+            slot,
+            fields,
+            dense: OnceCell::new(),
+        });
+    }
+
+    pub(super) fn member(&mut self, seg: &SegPlan, from: Ref, name: &str) -> Option<Leaf<'a>> {
+        let record = self.records.iter().find(|r| r.slot == from.slot)?;
+        let Some((_, field, present)) = record.fields.iter().find(|(k, _, _)| k.as_str() == name)
+        else {
+            return Some(Leaf::nulls(self.rows));
+        };
+        let value = Leaf::masked(field.clone(), present);
+        Some(Leaf::masked(value, &self.mask(seg, from.present)))
+    }
+
     pub(super) fn leaf(&self, slot: SlotId) -> Leaf<'a> {
         if let Some(Some(leaf)) = self.slots.get(slot as usize) {
             return leaf.clone();
@@ -276,7 +304,24 @@ impl<'a> Store<'a> {
             Some(Some((column, leaf))) => leaf
                 .get_or_init(|| Normalizer::input(*column, self.rows))
                 .clone(),
-            _ => Leaf::nulls(self.rows),
+            _ => match self.records.iter().find(|r| r.slot == slot) {
+                Some(record) => record
+                    .dense
+                    .get_or_init(|| {
+                        crate::compiled::census::Census::movement(
+                            "child result rows",
+                            self.rows,
+                            0,
+                        );
+                        Leaf::Any(
+                            (0..self.rows)
+                                .map(|i| Records::object(&record.fields, i))
+                                .collect(),
+                        )
+                    })
+                    .clone(),
+                None => Leaf::nulls(self.rows),
+            },
         }
     }
 

@@ -1,3 +1,4 @@
+mod lists;
 mod run;
 pub(crate) use run::{Parents, PlanOutcome};
 pub(crate) mod refusal;
@@ -88,6 +89,7 @@ pub(crate) struct LaneOp {
     pub reads: Vec<(Arc<str>, Ref)>,
     pub bound: Vec<Site>,
     pub outs: Vec<SlotId>,
+    list: Option<Box<lists::Projection>>,
     pub uniform: bool,
     pub stable: bool,
     pub specialized: OnceLock<Option<LaneProgram>>,
@@ -247,6 +249,10 @@ pub(crate) struct ChildOp {
     pub columns: Vec<Ref>,
     pub order: Vec<M>,
     pub keys: Vec<ChildKey>,
+    // An earlier call in this segment can supply the result if both
+    // execute on the same live rows and there is no observer.
+    repeatable: bool,
+    previous: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -682,6 +688,7 @@ impl<'g> Builder<'g> {
             reads,
             bound,
             outs,
+            list: None,
             uniform,
             stable,
             specialized: OnceLock::new(),
@@ -1290,13 +1297,22 @@ impl<'g> Builder<'g> {
         let attributes = &content.transform_attributes;
         // A host node may consult the parent's history. A compiled child
         // with no such reads must not force every preceding view into rows.
-        let history = graph.compiled_steps().any(|s| s.nodes || s.dynamic);
+        let history = subgraphs.reads_history(graph);
         if matches!(attributes.execution_mode, TransformExecutionMode::Loop) {
             let list = match attributes.input_field.as_deref() {
                 Some(field) if Self::plain(field) => match self.read(input, field, None) {
                     Read::Column(list) => list,
                     _ => return Err(Refusal::Child(ChildRefusal::InputField)),
                 },
+                // A whole-value receiver can itself be an array. Looking
+                // up a field on it can fail before `?? []` is evaluated.
+                Some(field) if input.leaf.is_none() => {
+                    let shape = lists::Source::parse(field)
+                        .ok_or(Refusal::Child(ChildRefusal::InputField))?;
+                    let program = LaneProgram::standard(field)
+                        .map_err(|_| Refusal::Child(ChildRefusal::InputField))?;
+                    self.list_field(node, input, shape, &program, true)
+                }
                 None if input.leaf.is_some() && input.fields.is_empty() => input.leaf.unwrap(),
                 _ => return Err(Refusal::Child(ChildRefusal::InputField)),
             };
@@ -1460,7 +1476,22 @@ impl<'g> Builder<'g> {
             }
         };
         let nodes = if history { self.nodes(step) } else { None };
+        // Compare plan bindings, never row values. Equal views include
+        // their masks, insertion order and receiver identity.
+        let repeatable = !history && root.repeatable(graph);
+        let previous = if repeatable {
+            self.catalog.ops.iter().position(|op| {
+                matches!(op, Op::Child(other)
+                if other.repeatable && Arc::ptr_eq(&other.content, &child)
+                    && Arc::ptr_eq(&other.root, &root) && other.view == view
+                    && other.order == order_masks)
+            })
+        } else {
+            None
+        };
         self.catalog.ops.push(Op::Child(Box::new(ChildOp {
+            previous,
+            repeatable,
             node,
             view,
             nodes,
@@ -1591,7 +1622,13 @@ impl<'g> Builder<'g> {
         };
         let list = match &transform.input_field {
             None => self.origin(whole),
-            Some((program, _)) => {
+            Some((program, source)) => {
+                if !arrayed && !self.nested.shared_writes && program.path().is_none() {
+                    if let Some(shape) = lists::Source::parse(source) {
+                        let list = self.list_field(node, input, shape, program, false);
+                        return self.emit_loop(node, step, transform, input, list);
+                    }
+                }
                 let read = match (program.path(), arrayed) {
                     (Some(source), false) => self.read(input, source, None),
                     _ => Read::Row,
@@ -1603,6 +1640,17 @@ impl<'g> Builder<'g> {
                 }
             }
         };
+        self.emit_loop(node, step, transform, input, list)
+    }
+
+    fn emit_loop(
+        &mut self,
+        node: NodeIndex,
+        step: &Step,
+        transform: &Transform,
+        input: &Node,
+        list: Ref,
+    ) -> Node {
         let nodes = self.nodes(step);
         // A pass-through patch keeps the existing array when the values
         // compare equal. Its identity matters to a subsequent shared write.
@@ -2026,6 +2074,54 @@ impl<'g> Builder<'g> {
 }
 
 impl SegPlan {
+    // Only a complete deterministic plan is eligible. Decisions are
+    // checked bottom-up. An opaque operation anywhere breaks the proof.
+    fn repeatable(&self, graph: &CompiledGraph) -> bool {
+        if self.nested.shared_writes
+            || !self.hosted.is_empty()
+            || !matches!(self.end, SegEnd::Finish(_))
+        {
+            return false;
+        }
+        self.ops.iter().all(|op| match op {
+            Op::Lane(lane) => {
+                if !lane.stable || lane.own.is_some() {
+                    return false;
+                }
+                let Some(step) = graph.step_at(lane.node) else {
+                    return false;
+                };
+                let Kind::Node {
+                    body: Body::Expression { program, .. },
+                    transform,
+                } = &step.kind
+                else {
+                    return false;
+                };
+                let pure = |p: &LaneProgram| {
+                    p.program().timeless() && !p.program().writes_env && !p.program().shared_writes
+                };
+                pure(program) && transform.input_field.as_ref().is_none_or(|(p, _)| pure(p))
+            }
+            Op::Child(child) => child.repeatable,
+            Op::EachChild(_) | Op::Loop { .. } | Op::Table(_) | Op::Rows(_) | Op::Fail { .. } => {
+                false
+            }
+            Op::Select { .. }
+            | Op::Settle { .. }
+            | Op::CompactOrder { .. }
+            | Op::PrivateInput(_)
+            | Op::Materialize { .. }
+            | Op::Extract { .. }
+            | Op::Null { .. }
+            | Op::Empty { .. }
+            | Op::Coalesce { .. }
+            | Op::MergeRows { .. }
+            | Op::Equal { .. }
+            | Op::Join { .. } => true,
+        })
+    }
+
     fn collect(&self, hosted: &mut Vec<Refusal>) -> Result<(), Refusal> {
         hosted.extend(self.hosted.iter().cloned());
         if let SegEnd::Switch { children, .. } = &self.end {

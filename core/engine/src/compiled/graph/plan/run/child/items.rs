@@ -10,7 +10,7 @@ use crate::compiled::graph::plan::run::{trace::Source, PlanTrace};
 use crate::compiled::graph::plan::{EachChild, Layout, Plan, SegPlan};
 use crate::compiled::graph::{CompiledGraph, Host};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
-use crate::compiled::leaf::{Bits, Field, Items, Leaf, Mask, Records};
+use crate::compiled::leaf::{Bits, Field, Items, Leaf, Mask, Nested, Records, Segments};
 use crate::compiled::trace::collect::Fact;
 use crate::model::DecisionNodeKind;
 use std::rc::Rc;
@@ -50,7 +50,7 @@ impl<'a> Run<'_, 'a> {
         });
         let leaf = if let Some((graph, batch)) = batch {
             Census::mark("columnar loop");
-            self.execute_items(seg, op, graph, content, batch, at).await
+            self.execute_items(op, graph, content, batch, at).await
         } else {
             // No child has executed yet. Irregular items, schema or scope
             // constraints must use exactly the existing ordered evaluator.
@@ -178,7 +178,6 @@ impl<'a> Run<'_, 'a> {
 
     async fn execute_items(
         &mut self,
-        seg: &SegPlan,
         op: &EachChild,
         graph: &CompiledGraph,
         content: &DecisionNodeContent,
@@ -239,13 +238,17 @@ impl<'a> Run<'_, 'a> {
                 true,
             ))
         });
-        let history = op
-            .nodes
-            .as_ref()
-            .map(|_| self.inputs(seg, None, &op.nodes, Some(&at)).2);
+        // Siblings see the same parent snapshot. A child using only
+        // column reads never constructs it or allocates the cache.
+        let history = self.history(&op.nodes);
+        let parent_rows = self.store.rows;
+        let cache = std::cell::OnceCell::new();
         let parents = |item: usize| {
+            let history = history.as_ref()?;
             let (row, _) = spans.owner(item)?;
-            history.as_ref()?.get(at.binary_search(&row).ok()?)?.clone()
+            let snapshots =
+                cache.get_or_init(|| vec![std::cell::OnceCell::<Variable>::new(); parent_rows]);
+            Some(snapshots[row].get_or_init(|| history.row(row)).clone())
         };
         let (store, facts) = self
             .invoke(Invocation {
@@ -266,6 +269,7 @@ impl<'a> Run<'_, 'a> {
             .await;
         let mut failed = vec![false; self.store.rows];
         let mut walked = facts.as_ref().map(|_| Vec::with_capacity(at.len()));
+        let mut facts = facts.map(Vec::into_iter);
         let errors = store.errors.generation() != 0;
         if errors || facts.is_some() {
             for &(row, start, end) in spans.ranges() {
@@ -281,10 +285,15 @@ impl<'a> Run<'_, 'a> {
                         .errors
                         .fault(row, NodeError::new(step.node.id.clone(), error.to_string()));
                 }
-                if let (Some(facts), Some(walked)) = (&facts, &mut walked) {
+                if let (Some(facts), Some(walked)) = (&mut facts, &mut walked) {
+                    let mut items = facts.take(end - start);
                     walked.push(match fault {
-                        Some(item) => facts[item].clone(),
-                        None => Fact::Items(Rc::from(&facts[start..end])),
+                        Some(item) => {
+                            let failure = items.nth(item - start).expect("trace for failed item");
+                            items.for_each(drop);
+                            failure
+                        }
+                        None => Fact::Items(items.collect()),
                     });
                 }
             }
@@ -293,15 +302,11 @@ impl<'a> Run<'_, 'a> {
             self.child_facts(op.node, at, walked);
         }
         let pass = content.transform_attributes.pass_through;
-        if let Some(output) = Self::item_fields(&store, &fields, pass) {
+        if let Some((output, layout)) = Self::item_fields(&store, &fields, pass) {
             let (offsets, valid) = spans.layout(&failed);
-            return Leaf::Records(Rc::new(Records::new(
-                self.store.rows,
-                offsets,
-                valid,
-                output,
-                None,
-            )));
+            let mut records = Records::new(self.store.rows, offsets, valid, output, None);
+            records.layout = layout;
+            return Leaf::Records(Rc::new(records));
         }
         // A dynamic output or an overlapping patch can require ordered
         // object merges. Only convert the output, never replay a child.
@@ -332,38 +337,76 @@ impl<'a> Run<'_, 'a> {
         Leaf::Any(arrays.into())
     }
 
-    fn item_fields(store: &Store<'a>, fields: &[Field<'a>], pass: bool) -> Option<Vec<Field<'a>>> {
-        let [group] = store.groups.as_slice() else {
-            return None;
-        };
-        if group.materialized || group.positions.is_some() {
-            return None;
-        }
-        let mut result = if pass {
-            fields.to_vec()
-        } else {
-            Vec::with_capacity(group.leaves.len())
-        };
-        for (name, leaf, present) in &group.leaves {
-            if !DotPath::plain(name) || name.is_empty() {
+    fn item_fields(
+        store: &Store<'a>,
+        fields: &[Field<'a>],
+        pass: bool,
+    ) -> Option<(Vec<Field<'a>>, Option<Rc<Nested>>)> {
+        let mut output = Vec::new();
+        let mut layout = None;
+        if store.groups.len() == 1 && store.groups[0].positions.is_none() {
+            let group = &store.groups[0];
+            if group.materialized {
                 return None;
             }
-            if pass {
-                if let Some((_, original, _)) =
-                    fields.iter().find(|(k, _, _)| k.as_str() == name.as_ref())
-                {
-                    if !original.same(leaf) {
-                        return None;
-                    }
-                    continue;
+            output.reserve(group.leaves.len());
+            let nested = group.leaves.iter().any(|(path, _, _)| path.contains('.'));
+            if nested {
+                if pass {
+                    return None;
                 }
+                let segments: Vec<Segments> = group
+                    .leaves
+                    .iter()
+                    .map(|(name, _, _)| name.split('.').map(Symbol::from).collect())
+                    .collect();
+                let indices: Vec<_> = (0..segments.len()).collect();
+                layout = Some(Rc::new(Nested::of(&segments, &indices, 0)?));
             }
-            let mut bits = leaf.valued(store.rows);
-            if let Some(present) = present {
-                Bits::and(&mut bits, present);
+            for (name, leaf, present) in &group.leaves {
+                if !name.split('.').all(DotPath::plain) {
+                    return None;
+                }
+                // Nested nulls are explicit values. A plain field whose
+                // value is null is omitted when the child finishes.
+                let bits = if name.contains('.') {
+                    present.clone().unwrap_or_else(|| store.ones.clone())
+                } else {
+                    let mut bits = leaf.valued(store.rows);
+                    if let Some(present) = present {
+                        Bits::and(&mut bits, present);
+                    }
+                    bits.into()
+                };
+                output.push((Symbol::from(name.as_ref()), leaf.clone(), bits));
             }
-            result.push((Symbol::from(name.as_ref()), leaf.clone(), bits.into()));
+        } else {
+            output = store.branch_fields()?;
+            Census::movement("branch projection", store.rows, 0);
         }
-        Some(result)
+        if !pass {
+            return Some((output, layout));
+        }
+        let mut result = fields.to_vec();
+        for (key, leaf, bits) in output {
+            let Some((_, original, present)) = result.iter_mut().find(|(name, _, _)| *name == key)
+            else {
+                result.push((key, leaf, bits));
+                continue;
+            };
+            if original.same(&leaf) {
+                continue;
+            }
+            if !original.scalar() || !leaf.scalar() {
+                return None;
+            }
+            // A patch of an equal number preserves the existing scale.
+            let take = Self::settled(original, &leaf, bits.clone(), present);
+            *original = Self::chosen(original, &leaf, &take, store.rows);
+            for (old, extra) in Rc::make_mut(present).iter_mut().zip(bits.iter()) {
+                *old |= extra;
+            }
+        }
+        Some((result, None))
     }
 }

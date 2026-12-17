@@ -603,3 +603,197 @@ async fn grouped_child_outputs_keep_empty_objects_and_absent_siblings() {
         json!({"result":[]})
     );
 }
+
+#[tokio::test]
+async fn defaulted_lists_preserve_empty_ranges_and_invalid_rows() {
+    let child = chain(vec![
+        input("in"),
+        expression("calc", &[("n", "qty + 1")]),
+        output(),
+    ]);
+    let parent = Scenario {
+        name: "defaulted list",
+        planned: false,
+        max_depth: 10,
+        graph: chain(vec![
+            input("root"),
+            decision(
+                "run",
+                "child",
+                json!({
+                    "inputField":"items ?? []","executionMode":"loop","outputPath":"results"
+                }),
+            ),
+            output(),
+        ]),
+        children: vec![("child", child)],
+    }
+    .decision(&Counts::default());
+    let rows = [
+        json!({}),
+        json!({"items":null}),
+        json!({"items":[]}),
+        json!({"items":4}),
+        json!({"items":[{"qty":2},{"qty":0}]}),
+    ]
+    .map(Variable::from);
+    for trace in [false, true] {
+        let output = parent
+            .evaluate_batch(
+                &rows,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        for result in &output[..3] {
+            assert_eq!(
+                result.as_ref().unwrap().result.to_value(),
+                json!({"results":[]})
+            );
+        }
+        assert!(output[3].is_err());
+        assert_eq!(
+            output[4].as_ref().unwrap().result.to_value(),
+            json!({"results":[{"n":3},{"n":1}]})
+        );
+    }
+}
+
+#[tokio::test]
+async fn child_switch_keeps_branch_fields_in_item_order() {
+    let child = json!({
+        "nodes":[input("in"),node("sw","switchNode",json!({"hitPolicy":"first","statements":[
+            {"id":"hi","condition":"qty > 1"},{"id":"lo","condition":""}
+        ]})), expression("a",&[("a","qty + 1")]),expression("b",&[("b","qty * 2")]),output()],
+        "edges":[
+            {"id":"1","sourceId":"in","targetId":"sw"},
+            {"id":"2","sourceId":"sw","sourceHandle":"hi","targetId":"a"},
+            {"id":"3","sourceId":"sw","sourceHandle":"lo","targetId":"b"},
+            {"id":"4","sourceId":"a","targetId":"out"},
+            {"id":"5","sourceId":"b","targetId":"out"}]
+    });
+    let parent = Scenario {
+        name: "loop with a switch",
+        planned: false,
+        max_depth: 10,
+        graph: chain(vec![
+            input("input"),
+            decision(
+                "run",
+                "child",
+                json!({
+                    "inputField":"items","executionMode":"loop","outputPath":"result"
+                }),
+            ),
+            output(),
+        ]),
+        children: vec![("child", child.clone())],
+    }
+    .decision(&Counts::default());
+    let direct = Scenario {
+        name: "read a switched result",
+        planned: false,
+        max_depth: 10,
+        graph: chain(vec![
+            input("input"),
+            decision("run", "child", json!({"outputPath":"result"})),
+            expression("read", &[("mapped", "result.a ?? result.b")]),
+            output(),
+        ]),
+        children: vec![("child", child)],
+    }
+    .decision(&Counts::default());
+    let quantities = [2, 1, 4, 0];
+    let input = Columns::new(4).column("qty", Column::new(Values::I64(&quantities)));
+    let rows: Vec<_> = (0..65)
+        .map(|i| {
+            Variable::from(if i % 2 == 0 {
+                json!({"items":[{"qty":2},{"qty":1},{"qty":4},{"qty":0}]})
+            } else {
+                json!({"items":[]})
+            })
+        })
+        .collect();
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let columns = direct.evaluate_columns(&input, options).await;
+        for (row, n) in [3, 2, 5, 0].into_iter().enumerate() {
+            assert_eq!(columns.row(row).to_value(), json!({"mapped":n}));
+        }
+        for (i, row) in parent
+            .evaluate_batch(&rows, options)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            let row = row.unwrap();
+            assert_eq!(
+                row.result.to_value(),
+                if i % 2 == 0 {
+                    json!({"result":[{"a":3},{"b":2},{"a":5},{"b":0}]})
+                } else {
+                    json!({"result":[]})
+                }
+            );
+            assert_eq!(row.trace.is_some(), trace);
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_default_does_not_swallow_invalid_receiver_errors() {
+    let loop_over = |name: &str, source: &str| {
+        chain(vec![
+            input("input"),
+            decision(
+                "call",
+                name,
+                json!({
+                    "executionMode":"loop", "inputField":source, "outputPath":"out"
+                }),
+            ),
+            output(),
+        ])
+    };
+    for source in ["xs ?? []", "map(xs ?? [], {n: #.n})"] {
+        let graph = Scenario {
+            name: "an array in place of a record",
+            planned: false,
+            max_depth: 10,
+            graph: loop_over("middle", "items ?? []"),
+            children: vec![
+                ("middle", loop_over("inner", source)),
+                (
+                    "inner",
+                    chain(vec![input("in"), expression("e", &[("v", "n")]), output()]),
+                ),
+            ],
+        }
+        .decision(&Counts::default());
+        let rows = [
+            json!({"items":[{}]}),
+            json!({"items":[[{}]]}),
+            json!({"items":[{"xs":null}]}),
+        ]
+        .map(Variable::from);
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let results = graph.evaluate_batch(&rows, options).await;
+            for i in [0, 2] {
+                assert_eq!(
+                    results[i].as_ref().unwrap().result.to_value(),
+                    json!({"out":[{"out":[]}]})
+                );
+            }
+            assert!(results[1].is_err(), "{source}");
+        }
+    }
+}

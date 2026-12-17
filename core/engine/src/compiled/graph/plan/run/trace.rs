@@ -26,6 +26,9 @@ fn hosted_partial(
     let at = trace.hosted.iter().position(|h| h.node == node)?;
     let hosted = trace.hosted.swap_remove(at);
     let walked = hosted.walked.len() == hosted.at.len();
+    if walked && hosted.at.as_ref() == rows {
+        return Some((hosted.values, hosted.walked));
+    }
     let picked: Vec<Option<usize>> = rows
         .iter()
         .map(|row| hosted.at.binary_search(row).ok())

@@ -66,7 +66,50 @@ impl TraceHistory {
     }
 }
 
-impl<'a> Run<'_, 'a> {
+// The outer frame is needed only for dynamic history reads. Direct Lane
+// bindings already point into the local view, including $nodes.input.x.
+pub(super) struct History<'r, 'a> {
+    fields: Vec<(Symbol, Leaf<'a>, bool)>,
+    outer: Option<super::Parents<'r>>,
+}
+
+impl History<'_, '_> {
+    pub(super) fn row(&self, row: usize) -> Variable {
+        let mut map = VariableMap::with_capacity(self.fields.len());
+        for (name, leaf, entry) in &self.fields {
+            let mut value = leaf.get(row);
+            if *entry {
+                if let Some(parent) = self.outer.and_then(|outer| outer(row)) {
+                    value = value.depth_clone(1);
+                    value.dot_insert(Variable::nodes_key().as_ref(), parent);
+                }
+            }
+            map.insert(name.clone(), value);
+        }
+        Variable::from_object(map)
+    }
+}
+
+impl<'r, 'a> Run<'r, 'a> {
+    pub(super) fn history(&self, nodes: &Option<Vec<(Arc<str>, Ref)>>) -> Option<History<'r, 'a>> {
+        let nodes = nodes.as_ref()?;
+        let entry = self.parents.and_then(|_| self.graph.input_name());
+        let fields = nodes
+            .iter()
+            .map(|(name, r)| {
+                (
+                    Symbol::from(name.as_ref()),
+                    self.store.leaf(r.slot),
+                    entry.as_ref() == Some(name),
+                )
+            })
+            .collect();
+        Some(History {
+            fields,
+            outer: self.parents,
+        })
+    }
+
     pub(super) fn flattened(&mut self, r: Ref, positions: Option<&Rc<[usize]>>) -> Vec<Flat<'a>> {
         let leaf = self.store.leaf(r.slot);
         let rows = self.store.rows;
@@ -171,7 +214,7 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    fn columnar(
+    pub(super) fn columnar(
         &mut self,
         seg: &SegPlan,
         view: &Node,
@@ -244,38 +287,9 @@ impl<'a> Run<'_, 'a> {
             }
             None => Vec::new(),
         };
-        let objects = match nodes {
+        let objects = match self.history(nodes) {
+            Some(history) => at.iter().map(|&row| Some(history.row(row))).collect(),
             None => Vec::new(),
-            Some(nodes) => {
-                let leaves: Vec<(Symbol, Leaf<'a>)> = nodes
-                    .iter()
-                    .map(|(name, r)| (Symbol::from(name.as_ref()), self.store.leaf(r.slot)))
-                    .collect();
-                let entry = self.parents.and_then(|_| self.graph.input_name());
-                at.iter()
-                    .map(|&row| {
-                        let mut map = VariableMap::with_capacity(leaves.len());
-                        for ((original, _), (name, leaf)) in nodes.iter().zip(&leaves) {
-                            let value = leaf.get(row);
-                            let value = match (&entry, self.parents) {
-                                (Some(entry), Some(parents)) if original == entry => {
-                                    match parents(row) {
-                                        Some(parent) => {
-                                            let view = value.depth_clone(1);
-                                            view.dot_insert(Variable::nodes_key().as_ref(), parent);
-                                            view
-                                        }
-                                        None => value,
-                                    }
-                                }
-                                _ => value,
-                            };
-                            map.insert(name.clone(), value);
-                        }
-                        Some(Variable::from_object(map))
-                    })
-                    .collect()
-            }
         };
         (at, inputs, objects)
     }

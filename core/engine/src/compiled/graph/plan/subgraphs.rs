@@ -1,6 +1,6 @@
 use crate::compiled::content::Content;
 use crate::compiled::graph::call::Call;
-use crate::compiled::graph::CompiledGraph;
+use crate::compiled::graph::{CompiledGraph, External, Kind};
 use crate::compiled::host::NodeHandlerExtensions;
 use crate::model::DecisionNodeKind;
 use std::sync::Arc;
@@ -77,6 +77,32 @@ impl Subgraphs {
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    // Decision steps are marked as hosts until resolution. Once the
+    // closure is known, only a real history read requires a parent scope.
+    pub fn reads_history(&self, graph: &CompiledGraph) -> bool {
+        let reads = |graph: &CompiledGraph| {
+            graph.compiled_steps().any(|step| match &step.kind {
+                Kind::Host(External::Decision(content)) => {
+                    self.get(&content.key).is_none()
+                        || content
+                            .transform_attributes
+                            .input_field
+                            .as_deref()
+                            .is_some_and(|field| {
+                                !super::Builder::plain(field)
+                                    && zen_expression::lane::SourceInfo::reads(field, false).nodes
+                            })
+                }
+                _ => step.nodes || step.dynamic,
+            })
+        };
+        reads(graph)
+            || self
+                .closure(graph)
+                .iter()
+                .any(|(_, content)| Call::compiled(content).map_or(true, reads))
     }
 
     pub fn shared_writes(&self, graph: &CompiledGraph) -> bool {

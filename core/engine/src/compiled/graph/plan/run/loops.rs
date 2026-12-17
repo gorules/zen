@@ -19,6 +19,88 @@ use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
 
 impl<'a> Run<'_, 'a> {
+    // Return None before making any writes when the input requires the
+    // ordinary Lane evaluator (for example an irregular map receiver).
+    pub(super) fn project_list(
+        &mut self,
+        seg: &SegPlan,
+        plan: &super::super::lists::Projection,
+    ) -> Option<Leaf<'a>> {
+        let leaf = self.store.value(seg, plan.input);
+        let rows = self.store.rows;
+        let projecting = !plan.fields.is_empty();
+        if !projecting && Bits::full(&leaf.valued(rows), 0, rows) {
+            return Some(leaf);
+        }
+        let source = match leaf.items() {
+            Some(items) => items,
+            None if projecting => {
+                let (items, odd, _) = self.shredded(&leaf, rows)?;
+                if odd.iter().any(|&word| word != 0) {
+                    return None;
+                }
+                Items::Records(items)
+            }
+            // Nulls in a dynamic column can be replaced without flattening
+            // or rebuilding any of its existing arrays.
+            None => {
+                return Some(Leaf::Any(
+                    (0..rows)
+                        .map(|row| match leaf.get(row) {
+                            Variable::Null => Variable::empty_array(),
+                            other => other,
+                        })
+                        .collect(),
+                ))
+            }
+        };
+        if let Items::Input { column, .. } = &source {
+            let items = column.items()?;
+            if items
+                .validity
+                .is_some_and(|(bits, offset)| !Bits::full(bits, offset, items.len()))
+            {
+                return None;
+            }
+        }
+        let count = source.count();
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.push(0);
+        let mut end = 0;
+        for row in 0..rows {
+            match source.range(row) {
+                Some((start, next)) if start == end => end = next,
+                None if plan.empty && matches!(leaf.get(row), Variable::Null) => (),
+                _ => return None,
+            }
+            offsets.push(i32::try_from(end).ok()?);
+        }
+        if end != count {
+            return None;
+        }
+        let fields = source.fields()?;
+        let output = if projecting {
+            let mut projected = Vec::with_capacity(plan.fields.len());
+            for (alias, key) in &plan.fields {
+                let (_, values, present) = fields.iter().find(|(name, _, _)| name == key)?;
+                if !values.scalar() || !Bits::full(present, 0, count) {
+                    return None;
+                }
+                projected.push((alias.clone(), values.clone(), present.clone()));
+            }
+            projected
+        } else {
+            fields
+        };
+        Some(Leaf::Records(Rc::new(Records::new(
+            rows,
+            offsets,
+            Bits::ones(rows),
+            output,
+            None,
+        ))))
+    }
+
     pub(super) fn looped(
         &mut self,
         seg: &SegPlan,

@@ -22,6 +22,10 @@ fn graph(kind: &str, content: Value) -> Arc<GraphContent> {
 }
 
 fn pair(looped: bool) -> [Decision; 2] {
+    pair_with_source(looped.then_some("items"))
+}
+
+fn pair_with_source(list: Option<&str>) -> [Decision; 2] {
     let calculation = json!({"expressions":[{"id":"total","key":"total","value":"price * 2"}]});
     let loader = MemoryLoader::default();
     loader.add(
@@ -30,10 +34,10 @@ fn pair(looped: bool) -> [Decision; 2] {
     );
     let mut call = json!({"key":"child"});
     let mut inline = calculation;
-    if looped {
+    if let Some(source) = list {
         for content in [&mut call, &mut inline] {
             content["executionMode"] = json!("loop");
-            content["inputField"] = json!("items");
+            content["inputField"] = json!(source);
             content["outputPath"] = json!("lines");
         }
     }
@@ -59,40 +63,120 @@ async fn typed_children_run_once_without_dense_input_gathers() {
         child: Dictionary::Column(&item),
     });
     let input = Columns::new(4).column("items", list);
-    let [inline, nested] = pair(true);
-    for trace in [false, true] {
-        let options = EvaluationOptions {
-            trace,
-            ..Default::default()
-        };
-        let expected = inline.evaluate_columns(&input, options).await;
-        diagnostics::movement();
-        diagnostics::set_census(true);
-        let actual = nested.evaluate_columns(&input, options).await;
-        diagnostics::set_census(false);
-        let work = diagnostics::movement();
-        let calls = work
-            .iter()
-            .find(|m| m.operation == "child loop items")
-            .expect("columnar child");
-        assert_eq!((calls.calls, calls.rows, calls.bytes), (1, 5, 0));
-        assert!(
-            work.iter().all(|m| !matches!(
-                m.operation,
-                "child loop fallback" | "dense gather" | "child loop result rows"
-            )),
-            "{work:?}"
-        );
-        for row in 0..4 {
-            assert!(actual.errors[row].is_none(), "{:?}", actual.errors[row]);
-            assert_eq!(actual.row(row).to_value(), expected.row(row).to_value());
-            assert_eq!(actual.trace_json(row).is_some(), trace);
+    let [inline, _] = pair(true);
+    for source in [
+        "items",
+        "(items ?? [])",
+        "map(items ?? [], {price: #.price})",
+    ] {
+        let [_, nested] = pair_with_source(Some(source));
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let expected = inline.evaluate_columns(&input, options).await;
+            diagnostics::movement();
+            diagnostics::set_census(true);
+            let actual = nested.evaluate_columns(&input, options).await;
+            diagnostics::set_census(false);
+            let work = diagnostics::movement();
+            if source != "items" {
+                assert!(
+                    work.iter().any(|m| m.operation == "bound list"),
+                    "{source} {work:?}"
+                );
+            }
+            let calls = work
+                .iter()
+                .find(|m| m.operation == "child loop items")
+                .expect("columnar child");
+            assert_eq!((calls.calls, calls.rows, calls.bytes), (1, 5, 0));
+            assert!(
+                work.iter().all(|m| !matches!(
+                    m.operation,
+                    "child loop fallback" | "dense gather" | "child loop result rows"
+                )),
+                "{work:?}"
+            );
+            for row in 0..4 {
+                assert!(actual.errors[row].is_none(), "{:?}", actual.errors[row]);
+                assert_eq!(actual.row(row).to_value(), expected.row(row).to_value());
+                assert_eq!(actual.trace_json(row).is_some(), trace);
+            }
+            assert_eq!(actual.row(1).to_value(), json!({"lines":[]}));
+            assert_eq!(
+                actual.row(3).to_value(),
+                json!({"lines":[{"total":6},{"total":6}]})
+            );
         }
-        assert_eq!(actual.row(1).to_value(), json!({"lines":[]}));
-        assert_eq!(
-            actual.row(3).to_value(),
-            json!({"lines":[{"total":6},{"total":6}]})
+    }
+    sibling_calls().await;
+}
+
+// Use the same isolated process and counter window for the sibling checks.
+async fn sibling_calls() {
+    let parent: Arc<GraphContent> = Arc::new(serde_json::from_value(json!({
+        "nodes":[
+            {"id":"in","name":"in","type":"inputNode"},
+            {"id":"a","name":"a","type":"decisionNode","content":{"key":"child","outputPath":"left"}},
+            {"id":"b","name":"b","type":"decisionNode","content":{"key":"child","outputPath":"right"}},
+            {"id":"out","name":"out","type":"outputNode"}],
+        "edges":[
+            {"id":"1","sourceId":"in","targetId":"a"},
+            {"id":"2","sourceId":"in","targetId":"b"},
+            {"id":"3","sourceId":"a","targetId":"out"},
+            {"id":"4","sourceId":"b","targetId":"out"}]
+    })).unwrap());
+    let prices = [4, 1, 9];
+    let input = Columns::new(3).column("price", Column::new(Values::I64(&prices)));
+    for (value, pure) in [("price * 2", true), ("rand(1000000)", false)] {
+        let loader = MemoryLoader::default();
+        loader.add(
+            "child",
+            DecisionContent::Graph(graph(
+                "expressionNode",
+                json!({
+                    "expressions":[{"id":"price","key":"total","value":value}]
+                }),
+            )),
         );
+        let root = Decision::from(parent.clone())
+            .with_loader(Arc::new(loader))
+            .compiled_engine();
+        for trace in [false, true] {
+            diagnostics::movement();
+            diagnostics::set_census(true);
+            let output = root
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            diagnostics::set_census(false);
+            let work = diagnostics::movement();
+            let reused = work
+                .iter()
+                .find(|m| m.operation == "reused child")
+                .map_or(0, |m| m.calls);
+            assert_eq!(reused, if pure && !trace { 1 } else { 0 }, "{work:?}");
+            for (row, price) in prices.iter().enumerate() {
+                assert!(output.errors[row].is_none());
+                if pure {
+                    assert_eq!(
+                        output.row(row).to_value(),
+                        json!({"left":{"total":price*2},"right":{"total":price*2}})
+                    );
+                }
+                if trace {
+                    let doc = output.trace_json(row).unwrap();
+                    assert!(doc.contains(r#""a""#) && doc.contains(r#""b""#));
+                }
+            }
+        }
     }
 }
 

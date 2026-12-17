@@ -1,3 +1,4 @@
+mod fields;
 mod items;
 use super::store::Store;
 use super::Run;
@@ -15,8 +16,6 @@ use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
-use zen_types::symbol::Symbol;
-use zen_types::variable::VariableMap;
 
 struct ChildInputs<'a> {
     values: Vec<Leaf<'a>>,
@@ -37,6 +36,7 @@ struct Invocation<'r, 'a> {
 }
 
 struct Produced<'a> {
+    record: Option<Vec<crate::compiled::leaf::Field<'a>>>,
     leaves: Vec<(Leaf<'a>, Rc<[u64]>)>,
     failed: Vec<(usize, NodeError)>,
 }
@@ -62,11 +62,25 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let count = positions.map_or(self.store.rows, |at| at.len());
+        if self.trace.is_none() && self.store.errors.generation() == 0 {
+            if let Some(super::Op::Child(previous)) = op.previous.map(|index| &seg.ops[index]) {
+                // Each call still has its own node, output slots and patch.
+                // Share only immutable leaf handles in this invocation.
+                for (from, to) in previous.keys.iter().zip(&op.keys) {
+                    let bits = self.store.mask(seg, from.present);
+                    self.store.slots[to.out as usize] = Some(self.store.leaf(from.out));
+                    self.store.produce(to.present, bits);
+                }
+                Census::movement("reused child", count, 0);
+                return;
+            }
+        }
         let indices = || positions.cloned().unwrap_or_else(|| (0..count).collect());
         let produced = match self.host.extensions.depth.saturating_add(1)
             >= self.host.extensions.settings.max_depth
         {
             true => Produced {
+                record: None,
                 leaves: Vec::new(),
                 failed: (0..count)
                     .map(|i| {
@@ -94,6 +108,12 @@ impl<'a> Run<'_, 'a> {
                 }
             },
         };
+        if let Some(fields) = produced.record {
+            let key = &op.keys[0];
+            self.store.record(key.out, fields);
+            self.store.produce(key.present, self.store.ones.clone());
+            return;
+        }
         let mut failures = Vec::with_capacity(produced.failed.len());
         for (i, error) in produced.failed {
             failures.push(i);
@@ -180,6 +200,7 @@ impl<'a> Run<'_, 'a> {
         let count = positions.map_or(self.store.rows, |at| at.len());
         let Ok(graph) = Call::compiled(&op.content) else {
             return Produced {
+                record: None,
                 leaves: Vec::new(),
                 failed: Vec::new(),
             };
@@ -195,35 +216,8 @@ impl<'a> Run<'_, 'a> {
             function_runtime: Default::default(),
             ..call.sub_extensions(&op.content, picked.as_ref().unwrap_or(context))
         };
-        let named: Vec<(&Arc<str>, Symbol, Leaf<'a>)> = op
-            .nodes
-            .iter()
-            .flatten()
-            .map(|(name, r)| (name, Symbol::from(name.as_ref()), self.store.leaf(r.slot)))
-            .collect();
-        let outer = self.parents;
-        let entry = outer.and_then(|_| self.graph.input_name());
-        let parents = |row: usize| -> Option<Variable> {
-            op.nodes.as_ref()?;
-            let source = positions.map_or(row, |at| at[row]);
-            let mut map = VariableMap::with_capacity(named.len());
-            for (original, name, leaf) in &named {
-                let value = leaf.get(source);
-                let value = match (&entry, outer) {
-                    (Some(entry), Some(outer)) if *original == entry => match outer(source) {
-                        Some(parent) => {
-                            let view = value.depth_clone(1);
-                            view.dot_insert(Variable::nodes_key().as_ref(), parent);
-                            view
-                        }
-                        None => value,
-                    },
-                    _ => value,
-                };
-                map.insert(name.clone(), value);
-            }
-            Some(Variable::from_object(map))
-        };
+        let history = self.history(&op.nodes);
+        let parents = |row: usize| Some(history.as_ref()?.row(positions.map_or(row, |at| at[row])));
         let mut store = Store::bound(&op.root, count, &inputs.values, inputs.present);
         for (&parent, &child) in op.order.iter().zip(&op.root.masks.input_order) {
             let bits = self.store.mask(seg, parent);
@@ -234,12 +228,16 @@ impl<'a> Run<'_, 'a> {
             store.produce(child, bits);
         }
         let trace = self.trace.is_some().then(|| {
-            let requests = self.inputs(seg, Some(&op.view), &None, positions).1;
-            let source = super::trace::Source::Rows {
-                requests: requests.into(),
-                shared: true,
+            let source = match self.columnar(seg, &op.view, positions) {
+                Some(data) => super::trace::Source::Derived {
+                    data: Rc::new(data),
+                },
+                None => super::trace::Source::Rows {
+                    requests: self.inputs(seg, Some(&op.view), &None, positions).1.into(),
+                    shared: true,
+                },
             };
-            Box::new(super::PlanTrace::new(graph.steps.len(), source, false))
+            Box::new(super::PlanTrace::new(graph.steps.len(), source, true))
         });
         let (mut store, walked) = self
             .invoke(Invocation {
@@ -277,6 +275,16 @@ impl<'a> Run<'_, 'a> {
                 let bits = store.mask(&op.root, child.present);
                 produced.push((leaf, bits));
             } else {
+                if positions.is_none() {
+                    if let Some(fields) = store.branch_fields() {
+                        Census::movement("branch projection", count, 0);
+                        return Produced {
+                            record: Some(fields),
+                            leaves: Vec::new(),
+                            failed,
+                        };
+                    }
+                }
                 // A dynamic ending is one whole output. Preserve the
                 // insertion order of each branch for keys() and values().
                 let present = store.ones.clone();
@@ -288,6 +296,7 @@ impl<'a> Run<'_, 'a> {
             }
         }
         Produced {
+            record: None,
             leaves: produced,
             failed,
         }
@@ -329,11 +338,11 @@ impl<'a> Run<'_, 'a> {
             let count = run.store.rows;
             let mut traces = Traces::new(graph.template().clone(), graph.steps.len(), count);
             traces.events = trace.events;
-            Some(
-                (0..count)
-                    .map(|row| Fact::Sub(Rc::new(traces.level(row))))
-                    .collect(),
-            )
+            let walked = traces
+                .levels()
+                .map(|level| Fact::Sub(Rc::new(level)))
+                .collect();
+            Some(walked)
         });
         (run.store, walked)
     }
@@ -350,6 +359,7 @@ impl<'a> Run<'_, 'a> {
         let step = self.graph.step_at(op.node);
         let Some(step) = step else {
             return Produced {
+                record: None,
                 leaves: Vec::new(),
                 failed: Vec::new(),
             };
@@ -385,6 +395,7 @@ impl<'a> Run<'_, 'a> {
             })
             .collect();
         Produced {
+            record: None,
             leaves: Self::child_keys(op, &values),
             failed,
         }

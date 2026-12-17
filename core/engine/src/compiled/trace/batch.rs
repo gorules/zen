@@ -490,10 +490,41 @@ impl<'a> Traces<'a> {
     }
 
     pub(crate) fn level(&self, row: usize) -> Level {
-        let mut outputs: Vec<Option<Variable>> = vec![None; self.slots];
-        let mut level = Level::with_capacity(self.template.clone(), self.events.len());
-        for event in &self.events {
-            let Ok(position) = event.rows.binary_search(&row) else {
+        self.build_level(row, &mut vec![None; self.slots], None)
+    }
+
+    // A nested invocation requests every row in order. Advance one cursor
+    // per sparse event and reuse scratch space for the entire child batch.
+    pub(crate) fn levels(&self) -> impl Iterator<Item = Level> + use<'_, 'a> {
+        let mut outputs = vec![None; self.slots];
+        let mut next = vec![0; self.events.len()];
+        (0..self.rows).map(move |row| {
+            outputs.fill(None);
+            self.build_level(row, &mut outputs, Some(&mut next))
+        })
+    }
+
+    fn build_level(
+        &self,
+        row: usize,
+        outputs: &mut [Option<Variable>],
+        mut cursors: Option<&mut [usize]>,
+    ) -> Level {
+        let mut level =
+            Level::with_capacity(self.template.clone(), self.events.len().min(self.slots));
+        for (index, event) in self.events.iter().enumerate() {
+            let position = if event.rows.len() == self.rows && event.rows.get(row) == Some(&row) {
+                row
+            } else if let Some(next) = &mut cursors {
+                let at = next[index];
+                if event.rows.get(at) != Some(&row) {
+                    continue;
+                }
+                next[index] += 1;
+                at
+            } else if let Ok(at) = event.rows.binary_search(&row) {
+                at
+            } else {
                 continue;
             };
             let parents: SmallVec<[Slot; 4]> = event

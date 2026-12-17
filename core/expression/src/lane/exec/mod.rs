@@ -1008,6 +1008,12 @@ impl Executor {
                     f.write_bool(*dst, lane, Ops::equal(&x, &y, ctx.context));
                 }
             }
+            Op::Binary {
+                dst,
+                op: Binary::Exponent,
+                a,
+                b,
+            } => Self::exponent(*dst, *a, *b, active, f),
             Op::Binary { dst, op, a, b } => {
                 let done = match op {
                     Binary::In if Self::dated(f, *a) => {
@@ -1023,7 +1029,7 @@ impl Executor {
                         Binary::Multiply => Ops::multiply(x, y),
                         Binary::Divide => Ops::divide(x, y),
                         Binary::Modulo => Ops::modulo(x, y),
-                        Binary::Exponent => Ops::exponent(x, y),
+                        Binary::Exponent => unreachable!(),
                         Binary::Equal => Ok(Variable::Bool(Ops::equal(&x, &y, ctx.context))),
                         Binary::In => Ops::membership(x, &y, ctx.context).map(Variable::Bool),
                         Binary::Compare(c) => {

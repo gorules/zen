@@ -74,6 +74,50 @@ pub(super) struct Link {
     pub(super) found: Rc<[u64]>,
 }
 
+// Each path tracks the newest write at that exact name and the newest
+// write anywhere in its subtree. Sibling writes never shadow one another.
+#[derive(Default)]
+struct PathUse {
+    exact: Option<usize>,
+    latest: usize,
+}
+
+#[derive(Default)]
+struct PathIndex(ahash::HashMap<Arc<str>, PathUse>);
+
+impl PathIndex {
+    fn insert(&mut self, path: &Arc<str>, index: usize) {
+        for (i, _) in path.match_indices('.') {
+            let parent = &path[..i];
+            match self.0.get_mut(parent) {
+                Some(slot) => slot.latest = index,
+                None => {
+                    self.0.insert(
+                        Arc::from(parent),
+                        PathUse {
+                            exact: None,
+                            latest: index,
+                        },
+                    );
+                }
+            }
+        }
+        self.0.insert(
+            path.clone(),
+            PathUse {
+                exact: Some(index),
+                latest: index,
+            },
+        );
+    }
+
+    fn ancestor(&self, path: &str) -> Option<usize> {
+        path.match_indices('.')
+            .filter_map(|(i, _)| self.0.get(&path[..i])?.exact)
+            .max()
+    }
+}
+
 pub(super) struct Sheet<'a> {
     pub(super) rows: usize,
     pub(super) entries: Vec<Entry<'a>>,
@@ -83,7 +127,7 @@ pub(super) struct Sheet<'a> {
     order: Vec<usize>,
     // Includes retired paths. Absence rules out a conditional write, while
     // a hit still needs the row-specific live ancestor check.
-    paths: Option<ahash::HashSet<Arc<str>>>,
+    paths: Option<PathIndex>,
 }
 
 impl<'a> Sheet<'a> {
@@ -232,6 +276,23 @@ impl<'a> Sheet<'a> {
         (link.path.clone(), Leaf::Any(values))
     }
 
+    fn last_related(&self, path: &str) -> Option<usize> {
+        if let Some(paths) = &self.paths {
+            let newest = paths
+                .0
+                .get(path)
+                .map(|slot| slot.latest)
+                .max(paths.ancestor(path))?;
+            if !self.entries[newest].dead {
+                return Some(newest);
+            }
+            // Retiring a subtree can expose an earlier write.
+        }
+        self.entries
+            .iter()
+            .rposition(|entry| !entry.dead && Self::related(&entry.path, path).is_some())
+    }
+
     pub(super) fn bind(&self, key: &str, positions: &[usize], shared: bool) -> Bind {
         if self.opaque_root()
             || self
@@ -241,15 +302,10 @@ impl<'a> Sheet<'a> {
         {
             return Bind::Row;
         }
-        let Some((index, entry)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, entry)| !entry.dead && Self::related(&entry.path, key).is_some())
-        else {
+        let Some(index) = self.last_related(key) else {
             return Bind::Absent;
         };
+        let entry = &self.entries[index];
         let covered = entry
             .present
             .as_ref()
@@ -810,10 +866,7 @@ impl<'a> Sheet<'a> {
             return true;
         }
         if let Some(paths) = &self.paths {
-            if !path
-                .match_indices('.')
-                .any(|(i, _)| paths.contains(&path[..i]))
-            {
+            if paths.ancestor(path).is_none() {
                 return false;
             }
         }
@@ -890,11 +943,7 @@ impl<'a> Sheet<'a> {
         // Only a partial write needs to union its rows with an earlier write.
         let previous = present
             .as_ref()
-            .and_then(|_| {
-                self.entries
-                    .iter()
-                    .rposition(|entry| !entry.dead && Self::related(&entry.path, &path).is_some())
-            })
+            .and_then(|_| self.last_related(&path))
             .filter(|&at| {
                 !self.entries[at].input
                     && self.entries[at].path == path
@@ -945,10 +994,15 @@ impl<'a> Sheet<'a> {
     fn push(&mut self, entry: Entry<'a>, replaces: Option<usize>) {
         let index = self.entries.len();
         if index >= Self::SPARE {
-            let paths = self
-                .paths
-                .get_or_insert_with(|| self.entries.iter().map(|e| e.path.clone()).collect());
-            paths.insert(entry.path.clone());
+            let paths = self.paths.get_or_insert_with(|| {
+                let mut paths = PathIndex::default();
+                paths.0.reserve(index + 1);
+                for (at, entry) in self.entries.iter().enumerate() {
+                    paths.insert(&entry.path, at);
+                }
+                paths
+            });
+            paths.insert(&entry.path, index);
         }
         self.entries.push(entry);
         let slot = replaces.and_then(|at| match self.order.is_empty() {
@@ -1065,6 +1119,38 @@ impl<'a> Sheet<'a> {
 mod tests {
     use super::*;
     use crate::compiled::controls::Controls;
+
+    #[test]
+    fn wide_sheet_resolves_the_latest_live_relative() {
+        let inputs = Columns::with_capacity(2, 0);
+        let mut sheet = Sheet::new(&inputs, 40, None).unwrap();
+        for i in 0..Sheet::SPARE {
+            sheet.commit(
+                format!("p{i}").into(),
+                Leaf::Any(vec![Variable::Null; 2].into()),
+                &[0, 1],
+            );
+        }
+        for path in ["a.b", "a.c.d", "a", "a-b", "a.bc", "a.b", "a.b", "é.x"] {
+            sheet.commit(
+                Arc::from(path),
+                Leaf::Any(vec![Variable::Null].into()),
+                &[0],
+            );
+            for key in ["p0", "a", "a.b", "a.b.c", "a.c", "a.c.d", "é", "absent"] {
+                let expected = sheet
+                    .entries
+                    .iter()
+                    .rposition(|e| !e.dead && Sheet::related(&e.path, key).is_some());
+                assert_eq!(sheet.last_related(key), expected, "{key} after {path}");
+            }
+        }
+        sheet.kill("a.b");
+        assert_eq!(
+            &*sheet.entries[sheet.last_related("a.b").unwrap()].path,
+            "a"
+        );
+    }
 
     #[test]
     fn sparse_repeated_writes_follow_a_row_model() {

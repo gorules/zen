@@ -7,6 +7,7 @@ use crate::compiled::input::{self, Input, Selection};
 use crate::compiled::policy::artifact::{Artifact as EvalArtifact, Iteration};
 use crate::compiled::policy::entity::Entity;
 use crate::compiled::policy::layout;
+use crate::compiled::policy::validator::DateTexts;
 use crate::compiled::policy::{Failures, PolicyPlan, Rows};
 use crate::compiled::shred::Shred;
 use crate::compiled::trace::{PolicyTrace, Tracing};
@@ -281,7 +282,9 @@ impl PolicyPlan {
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
         let resolved = columns.resolved();
         let columns = resolved.as_ref().unwrap_or(columns);
-        if columns.rows != 0 && layout::irregular(self, columns) {
+        // Retained records already have independent row layouts. Partitioning
+        // and projecting them would just rebuild each record before execution.
+        if columns.rows != 0 && !self.needs_records(artifact) && layout::irregular(self, columns) {
             return self.evaluate_layouts(artifact, policy_path, goals, columns, context, traced);
         }
         let uniform = |_| traced;
@@ -529,22 +532,20 @@ impl PolicyPlan {
             }
             sure
         });
+        let texts = DateTexts::remembered(context.timezone());
         let suspects = (0..rows).filter(|&row| !sure.as_ref().is_some_and(|sure| sure[row]));
         for row in suspects {
             let req = request(row);
             let missing = unresolved.as_ref().is_some_and(|missing| missing[row]);
-            let why = match artifact.stored(&req, context.timezone(), false, validated) {
+            let why = match artifact.stored(&req, &texts, false, validated) {
                 Err(error) => {
                     errors.set(row, error);
                     None
                 }
                 Ok(_) if missing => Some("unresolved reference"),
-                Ok(_) => (!dated.get_or_insert_with(|| sheet.dated())[row]
-                    && artifact
-                        .input_schema
-                        .convert_dates(&req.input, context.timezone())
-                        .is_some())
-                .then_some("date input not laid out in columns"),
+                Ok((_, converted)) => (converted
+                    && !dated.get_or_insert_with(|| sheet.dated())[row])
+                    .then_some("date input not laid out in columns"),
             };
             if let Some(why) = why {
                 errors.set(row, EvaluationError::Unsupported(Arc::from(why)));
@@ -630,8 +631,9 @@ impl PolicyPlan {
                                 return None;
                             }
                             artifact
-                                .stored(&request(row), context.timezone(), true, true)
+                                .stored(&request(row), &texts, true, true)
                                 .ok()
+                                .map(|(store, _)| store)
                         })
                         .collect()
                 });

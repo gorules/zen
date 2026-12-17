@@ -1,6 +1,6 @@
 use crate::compiled::input::{self, Input, Selection};
 use crate::compiled::policy::private::{Owned, Privacy, Written};
-use crate::compiled::policy::validator::InputSchema;
+use crate::compiled::policy::validator::{DateTexts, InputSchema};
 use crate::compiled::policy::PolicyPlan;
 use crate::compiled::shred::Shelved;
 use crate::policy::evaluator::EvalArtifact;
@@ -829,25 +829,23 @@ impl Artifact {
     pub(crate) fn stored(
         &self,
         req: &EvaluateRequest,
-        tz: zen_expression::context::Timezone,
+        texts: &DateTexts,
         private: bool,
         validated: bool,
-    ) -> Result<Variable, EvaluationError> {
-        let input = self
-            .input_schema
-            .convert_dates(&req.input, tz)
-            .unwrap_or_else(|| req.input.clone());
+    ) -> Result<(Variable, bool), EvaluationError> {
+        let converted = self.input_schema.convert_input(&req.input, texts);
+        let input = converted.as_ref().unwrap_or(&req.input);
         match validated {
             true => {
                 if let Some(goal) = req.goals.iter().find(|g| !self.eval_graph.contains(g)) {
                     return Err(EvaluationError::GoalNotFound(goal.clone()));
                 }
             }
-            false => self.validate_request(req, &input)?,
+            false => self.validate_request(req, input)?,
         }
-        let store = self.store(&input, private);
+        let store = self.store(input, private);
         self.missing_inputs(req, &store)?;
-        Ok(store)
+        Ok((store, converted.is_some()))
     }
 
     fn missing_inputs(

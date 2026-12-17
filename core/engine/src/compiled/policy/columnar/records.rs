@@ -7,6 +7,7 @@ use crate::compiled::diagnostics::Paths;
 use crate::compiled::input::Input;
 use crate::compiled::policy::artifact::Artifact;
 use crate::compiled::policy::record::{Record, Selection};
+use crate::compiled::policy::validator::DateTexts;
 use crate::compiled::shred::Shredder;
 use crate::compiled::trace::{
     Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument, Tracing, Write,
@@ -355,6 +356,7 @@ impl PolicyPlan {
                 .with_owned_lane()
                 .with_lane_programs(programs.clone()),
         );
+        let texts = DateTexts::remembered(input.context.timezone());
         for row in 0..rows {
             let mut req = request(row);
             req.input = req.input.deep_clone();
@@ -363,8 +365,8 @@ impl PolicyPlan {
             isolate.get_mut().set_lane_context(context.clone());
             let mut document = None;
             let result = artifact
-                .stored(&req, context.timezone(), false, validated)
-                .and_then(|store| {
+                .stored(&req, &texts, false, validated)
+                .and_then(|(store, _)| {
                     let mut record = Record {
                         artifact,
                         store: &store,

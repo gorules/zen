@@ -15,6 +15,31 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 impl Executor {
+    // Fractional powers are expensive. Reuse a successful result within
+    // this instruction only, preserving both scale and sign in the key.
+    pub(super) fn exponent<M: LaneSet>(dst: Reg, a: Reg, b: Reg, active: M, f: &mut Frame<M>) {
+        let mut last = None;
+        for lane in Lanes::of(active) {
+            let (x, y) = (f.take(a, lane), f.take(b, lane));
+            let (Variable::Number(base), Variable::Number(power)) = (&x, &y) else {
+                f.settle(dst, lane, Ops::exponent(x, y));
+                continue;
+            };
+            let key = (base.serialize(), power.serialize());
+            if let Some((prior, result)) = last {
+                if key == prior {
+                    f.set(dst, lane, Variable::Number(result));
+                    continue;
+                }
+            }
+            let result = Ops::exponent(x, y);
+            if let Ok(Variable::Number(value)) = &result {
+                last = Some((key, *value));
+            }
+            f.settle(dst, lane, result);
+        }
+    }
+
     pub(super) fn reducer(kind: &FunctionKind) -> Option<InternalFunction> {
         match kind {
             FunctionKind::Internal(

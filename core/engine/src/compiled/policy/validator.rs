@@ -22,6 +22,10 @@ impl InputSchema {
             DataModelIr::classify_roots(visible_dms.iter().map(|dm| dm.as_ref()));
         let dated = InputSchema::dated(&entities);
         InputSchema {
+            has_dates: !dated.is_empty()
+                || globals
+                    .values()
+                    .any(|p| matches!(p.kind, PropertyTypeIr::Date)),
             entities,
             globals,
             roots,
@@ -73,6 +77,7 @@ impl InputSchema {
 }
 
 pub(crate) struct InputSchema {
+    has_dates: bool,
     entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
     globals: HashMap<Arc<str>, Property>,
     roots: HashSet<Arc<str>>,
@@ -161,7 +166,10 @@ impl InputSchema {
         }
     }
 
-    fn convert_input(&self, input: &Variable, texts: &DateTexts) -> Option<Variable> {
+    pub(crate) fn convert_input(&self, input: &Variable, texts: &DateTexts) -> Option<Variable> {
+        if !self.has_dates {
+            return None;
+        }
         let dates = self.dates();
         DeclaredDates::rewrite_fields(input, |key, value| {
             if self.ref_targets.contains(key) {
@@ -230,11 +238,7 @@ impl InputSchema {
     }
 
     pub(crate) fn has_dates(&self) -> bool {
-        !self.dated.is_empty()
-            || self
-                .globals
-                .values()
-                .any(|property| matches!(property.kind, PropertyTypeIr::Date))
+        self.has_dates
     }
 
     pub(crate) fn date_property(&self, path: &str) -> bool {

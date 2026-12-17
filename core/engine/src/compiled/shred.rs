@@ -25,6 +25,7 @@ struct Interner {
 struct Trie {
     path: Arc<str>,
     children: Vec<(Arc<str>, usize)>,
+    index: Option<Box<ahash::HashMap<Arc<str>, usize>>>,
     column: Option<usize>,
     reordered: bool,
 }
@@ -109,6 +110,7 @@ impl Shredder {
             nodes: vec![Trie {
                 path: Arc::from(""),
                 children: Vec::new(),
+                index: None,
                 column: None,
                 reordered: false,
             }],
@@ -118,12 +120,24 @@ impl Shredder {
     }
 
     fn child(&mut self, node: usize, key: &str) -> usize {
-        if let Some((_, at)) = self.nodes[node]
-            .children
-            .iter()
-            .find(|(k, _)| k.as_ref() == key)
-        {
-            return *at;
+        // Keep iteration in first-seen order. Avoid scanning all earlier
+        // siblings on every row when a record has many fields.
+        let parent = &mut self.nodes[node];
+        let known = if parent.children.len() < 32 {
+            parent
+                .children
+                .iter()
+                .find(|(k, _)| k.as_ref() == key)
+                .map(|(_, at)| *at)
+        } else {
+            parent
+                .index
+                .get_or_insert_with(|| Box::new(parent.children.iter().cloned().collect()))
+                .get(key)
+                .copied()
+        };
+        if let Some(at) = known {
+            return at;
         }
         let path: Arc<str> = match self.nodes[node].path.is_empty() {
             true => Arc::from(key),
@@ -132,11 +146,16 @@ impl Shredder {
         self.nodes.push(Trie {
             path,
             children: Vec::new(),
+            index: None,
             column: None,
             reordered: false,
         });
         let at = self.nodes.len() - 1;
-        self.nodes[node].children.push((Arc::from(key), at));
+        let key = Arc::<str>::from(key);
+        if let Some(index) = &mut self.nodes[node].index {
+            index.insert(key.clone(), at);
+        }
+        self.nodes[node].children.push((key, at));
         at
     }
 
@@ -1647,6 +1666,22 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use zen_expression::lane::ShortKey;
+
+    #[test]
+    fn wide_siblings_keep_insertion_order_and_reuse_slots() {
+        let mut shred = Shredder::new(2);
+        for i in 0..80 {
+            assert_eq!(shred.child(0, &format!("x{i}")), i + 1);
+        }
+        for i in (0..80).rev() {
+            assert_eq!(shred.child(0, &format!("x{i}")), i + 1);
+        }
+        assert_eq!(shred.nodes[0].children.len(), 80);
+        for (i, (key, child)) in shred.nodes[0].children.iter().enumerate() {
+            assert_eq!(key.as_ref(), format!("x{i}"));
+            assert_eq!(*child, i + 1);
+        }
+    }
 
     struct Coder<'d> {
         data: &'d [u8],

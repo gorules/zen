@@ -390,6 +390,7 @@ enum Refs {
 struct Walk<'w, 't> {
     guards: &'w mut Guards,
     reached: HashMap<(usize, usize), Term>,
+    tests: HashMap<Term, Term>,
     bound: HashMap<usize, Term>,
     ir: &'w TableIr<'t>,
     refs: Refs,
@@ -402,6 +403,7 @@ impl<'w, 't> Walk<'w, 't> {
         Self {
             guards,
             reached: HashMap::default(),
+            tests: HashMap::default(),
             bound: HashMap::default(),
             ir,
             refs,
@@ -574,10 +576,19 @@ impl<'w, 't> Walk<'w, 't> {
         if self.ir.profile.strict() || test.any(&SourceInfo::draws) {
             return Some(test);
         }
+        // Equal, read-only predicates share one evaluation within this binding phase.
+        // Bound field indices are part of the term, including the carried dollar.
+        if let Some(slot) = self.tests.get(&test) {
+            self.reached.insert((rule, at), slot.clone());
+            return Some(slot.clone());
+        }
         let Ok(program) = LaneProgram::compile_term(&test, 0) else {
             return Some(test);
         };
         let slot = Term::field(self.ir.inputs.len() + self.guards.steps.len());
+        if !program.program().has_dynamic_scope() && !program.program().draws {
+            self.tests.insert(test, slot.clone());
+        }
         self.guards.steps.push(Guard::Test(Box::new(program)));
         self.reached.insert((rule, at), slot.clone());
         Some(slot)

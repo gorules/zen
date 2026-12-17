@@ -409,6 +409,12 @@ const ABSENT: u32 = u32::MAX;
 
 type Coded = (Vec<u32>, u32);
 
+enum Joined {
+    Ready(Variable),
+    Deferred,
+    Explicit,
+}
+
 fn field_of(value: &Variable, key: &str) -> Option<Option<Variable>> {
     match value {
         Variable::Object(map) => Some(map.borrow().get_str(key).cloned()),
@@ -416,33 +422,44 @@ fn field_of(value: &Variable, key: &str) -> Option<Option<Variable>> {
     }
 }
 
-fn union(rows: &[&Variable]) -> Option<Variable> {
+// A union is independent of parent order when overlapping values are
+// themselves disjoint objects. Null at a merged level deletes a key.
+fn union(rows: &[Variable]) -> Option<Variable> {
     let (Variable::Object(first), rest) = rows.split_first()? else {
         return None;
     };
     let mut out = first.borrow().clone();
+    if out.values().any(|v| matches!(v, Variable::Null)) {
+        return None;
+    }
     let mut shared: SmallVec<[(Symbol, SmallVec<[Variable; 4]>); 2]> = SmallVec::new();
     for row in rest {
         let Variable::Object(map) = row else {
             return None;
         };
         for (key, value) in map.borrow().iter() {
+            if matches!(value, Variable::Null) {
+                return None;
+            }
             match out.get(key) {
                 None => {
                     out.insert(key.clone(), value.clone());
                 }
-                Some(existing) => match shared.iter_mut().find(|(name, _)| name == key) {
-                    Some((_, values)) => values.push(value.clone()),
-                    None => {
-                        let values = SmallVec::from_iter([existing.clone(), value.clone()]);
-                        shared.push((key.clone(), values));
+                Some(Variable::Object(_)) if !matches!(value, Variable::Object(_)) => return None,
+                Some(existing @ Variable::Object(_)) => {
+                    match shared.iter_mut().find(|(name, _)| name == key) {
+                        Some((_, values)) => values.push(value.clone()),
+                        None => {
+                            let values = SmallVec::from_iter([existing.clone(), value.clone()]);
+                            shared.push((key.clone(), values));
+                        }
                     }
-                },
+                }
+                Some(_) => return None,
             }
         }
     }
     for (key, values) in shared {
-        let values: SmallVec<[&Variable; 4]> = values.iter().collect();
         let merged = union(&values)?;
         *out.get_mut(&key)? = merged;
     }
@@ -965,6 +982,10 @@ impl<'a> Traces<'a> {
     }
 
     fn keyer<'p>(&self, plan: &'p Plan<'a>, at: usize) -> Option<&'p Keyer> {
+        // A body cache cannot get a hit with just one observation.
+        if self.events[at].rows.len() < 2 {
+            return None;
+        }
         plan.caches[at]
             .keyer
             .get_or_init(|| {
@@ -1200,6 +1221,30 @@ impl<'a> Traces<'a> {
             }
         }
         let listing = records.listing()?;
+        if records.layout.is_some() {
+            use crate::compiled::leaf::Bits;
+            let [(path, present, column, 1)] = listing.fields.as_slice() else {
+                return None;
+            };
+            if end - start < super::core::PACK_MIN {
+                return None;
+            }
+            let mut ints = Vec::with_capacity(end - start);
+            for item in start..end {
+                if listing.nulled.is_some_and(|mask| Bits::get(mask, item))
+                    || !Bits::get(present, item)
+                    || !column.valid(item)
+                {
+                    return None;
+                }
+                let number = column.number(item)?;
+                if number.scale() != 0 {
+                    return None;
+                }
+                ints.push(i64::try_from(number.mantissa()).ok()?);
+            }
+            return Some((super::rows::integer_records(path, &ints)?, true));
+        }
         if end - start >= 4 && (start..end - 1).any(|item| Self::follows(&listing, item, item + 1))
         {
             return None;
@@ -1553,19 +1598,9 @@ impl<'a> Traces<'a> {
         }
     }
 
-    fn joins(&self, walk: &mut Walk, parents: &[Slot]) -> Option<bool> {
+    fn joins(&self, walk: &mut Walk, parents: &[Slot]) -> Option<Joined> {
         match self.gather(walk, parents)? {
-            Join::Rows(rows) => {
-                for (index, row) in rows.iter().enumerate() {
-                    if rows[index + 1..]
-                        .iter()
-                        .any(|other| !Self::commute(row, other))
-                    {
-                        return None;
-                    }
-                }
-                Some(true)
-            }
+            Join::Rows(rows) => union(&rows).map(Joined::Ready),
             Join::Layers(layers, base) => {
                 for (index, (layer, position)) in layers.iter().enumerate() {
                     if !layer.null_free(*position)
@@ -1587,23 +1622,13 @@ impl<'a> Traces<'a> {
                     return None;
                 }
                 let nulled = map.values().any(|value| matches!(value, Variable::Null));
-                Some(!nulled)
+                Some(if nulled {
+                    Joined::Explicit
+                } else {
+                    Joined::Deferred
+                })
             }
         }
-    }
-
-    fn commute(a: &Variable, b: &Variable) -> bool {
-        let (Variable::Object(a), Variable::Object(b)) = (a, b) else {
-            return false;
-        };
-        let (a, b) = (a.borrow(), b.borrow());
-        let kept = |value: &Variable| !matches!(value, Variable::Null);
-        a.iter().all(|(key, value)| match b.get(key) {
-            Some(other) => Self::commute(value, other),
-            None => kept(value),
-        }) && b
-            .iter()
-            .all(|(key, value)| a.contains_key(key) || kept(value))
     }
 
     fn joined(&self, walk: &mut Walk, parents: &[Slot]) -> Option<Variable> {
@@ -1614,10 +1639,7 @@ impl<'a> Traces<'a> {
                 }
                 Some(merged)
             }
-            Join::Rows(rows) => {
-                let rows: SmallVec<[&Variable; 4]> = rows.iter().collect();
-                union(&rows)
-            }
+            Join::Rows(rows) => union(&rows),
         }
     }
 
@@ -1793,8 +1815,9 @@ impl<'a> Traces<'a> {
             };
             let commutes = joined.is_some();
             let merged = match (joined, writer.first(), parents.len(), event.input) {
-                (Some(true), ..) => Some(None),
-                (Some(false), ..) => None,
+                (Some(Joined::Ready(value)), ..) => Some(Some(value)),
+                (Some(Joined::Deferred), ..) => Some(None),
+                (Some(Joined::Explicit), ..) => None,
                 (None, false, 2.., true) => self.merged(&mut walk, &parents).map(Some),
                 _ => None,
             };
@@ -2293,6 +2316,21 @@ impl<'a> Traces<'a> {
                 .template
                 .node(slot)
                 .is_some_and(|node| node.items.is_some());
+        // A loop without result facts must supply its own output. If the
+        // entire output is one list, the column writer can emit it directly.
+        let write_loop = |walk: &Walk, out: &mut String| {
+            let Some(Value::Data(after)) = &event.output else {
+                return None;
+            };
+            let (key, leaf) = after.single_field(position)?;
+            let (text, _) = self.listed(walk, &around, leaf, position)?;
+            out.push_str(",\"output\":{");
+            super::value::write_str(key, out);
+            out.push(':');
+            out.push_str(&text);
+            out.push('}');
+            Some(())
+        };
         let mut items = false;
         match &event.encoding {
             Encoding::Null | Encoding::Passed => {}
@@ -2318,6 +2356,8 @@ impl<'a> Traces<'a> {
                     return Err("generic");
                 }
             }
+            Encoding::Checked(false)
+                if !results && span.is_some() && write_loop(walk, out).is_some() => {}
             Encoding::Checked(pass) => {
                 let after = self.value(walk, slot).ok_or("checked output")?;
                 let before = match pass {
@@ -2658,6 +2698,38 @@ impl<'a> Traces<'a> {
                     })
             }
             _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::union;
+    use serde_json::json;
+    use zen_expression::Variable;
+
+    #[test]
+    fn trace_union_only_accepts_order_independent_writes() {
+        let a = Variable::from(json!({"nested":{"x":1}, "kept":{"null":null}}));
+        let b = Variable::from(json!({"nested":{"y":2}}));
+        let c = Variable::from(json!({"nested":{"z":3}}));
+        let expected = json!({"nested":{"x":1,"y":2,"z":3}, "kept":{"null":null}});
+        assert_eq!(
+            union(&[a.clone(), b.clone(), c.clone()])
+                .unwrap()
+                .to_value(),
+            expected
+        );
+        assert_eq!(union(&[c, b, a.clone()]).unwrap().to_value(), expected);
+        for conflict in [
+            json!({"q":null}),
+            json!({"nested":{"y":null}}),
+            json!({"nested":{"x":2}}),
+            json!({"nested":[]}),
+        ] {
+            let other = Variable::from(conflict);
+            assert!(union(&[a.clone(), other.clone()]).is_none());
+            assert!(union(&[other, a.clone()]).is_none());
         }
     }
 }

@@ -22,6 +22,9 @@ pub(crate) struct Records<'a> {
     pub(super) valid: Vec<u64>,
     pub(super) fields: Vec<Field<'a>>,
     pub(super) nulled: Option<Rc<[u64]>>,
+    // Nested records keep their path columns until a row consumer needs
+    // objects. Their paths are not literal struct field names.
+    pub(crate) layout: Option<Rc<super::Nested>>,
     dense: OnceCell<Rc<[Variable]>>,
     lanes: OnceCell<Lanes>,
     maker: OnceCell<Option<Maker>>,
@@ -58,13 +61,16 @@ impl<'a> Records<'a> {
         }
         let end = self.offsets.last().copied().unwrap_or(0);
         offsets.resize(rows + 1, end);
-        Some(Records::new(
-            rows,
-            offsets,
-            valid,
-            self.fields.clone(),
-            self.nulled.clone(),
-        ))
+        Some(Records {
+            layout: self.layout.clone(),
+            ..Records::new(
+                rows,
+                offsets,
+                valid,
+                self.fields.clone(),
+                self.nulled.clone(),
+            )
+        })
     }
 
     pub fn pick(&self, positions: &[usize]) -> Records<'a> {
@@ -96,7 +102,10 @@ impl<'a> Records<'a> {
             .nulled
             .as_ref()
             .map(|nulled| Rc::from(Bits::gather(nulled, &items)));
-        Records::new(rows, offsets, valid, fields, nulled)
+        Records {
+            layout: self.layout.clone(),
+            ..Records::new(rows, offsets, valid, fields, nulled)
+        }
     }
 
     pub fn fresh(&self) -> bool {
@@ -116,7 +125,10 @@ impl<'a> Records<'a> {
             .iter()
             .map(|(key, leaf, present)| {
                 let key = key.as_str();
-                if key.starts_with('$') || !DotPath::plain(key) {
+                // A validated one-column layout may be encoded as nested
+                // records. A dot in a flat field is still a literal dot.
+                let nested = self.layout.is_some() && self.fields.len() == 1;
+                if key.starts_with('$') || (!nested && !DotPath::plain(key)) {
                     return None;
                 }
                 let (column, kind) = leaf.plain()?;
@@ -159,6 +171,7 @@ impl<'a> Records<'a> {
             valid,
             fields,
             nulled,
+            layout: None,
             dense: OnceCell::new(),
             lanes: OnceCell::new(),
             maker: OnceCell::new(),
@@ -413,6 +426,25 @@ impl<'a> Records<'a> {
     }
 
     pub fn get(&self, row: usize) -> Variable {
+        if let Some(layout) = &self.layout {
+            let Some((start, end)) = self.range(row) else {
+                return Variable::Null;
+            };
+            return Variable::from_array(
+                (start..end)
+                    .map(|item| {
+                        if self.nulled.as_ref().is_some_and(|n| Bits::get(n, item)) {
+                            return Variable::Null;
+                        }
+                        let map = layout.build(&|at| {
+                            let (_, leaf, present) = &self.fields[at];
+                            Bits::get(present, item).then(|| leaf.get(item))
+                        });
+                        Variable::from_object(map.unwrap_or_default())
+                    })
+                    .collect(),
+            );
+        }
         if let (Some(maker), Some((start, end))) = (self.maker(), self.range(row)) {
             return Variable::from_array((start..end).map(|item| self.made(maker, item)).collect());
         }

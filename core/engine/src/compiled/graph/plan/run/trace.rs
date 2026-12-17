@@ -80,7 +80,8 @@ pub(crate) struct PlanTrace<'a> {
     probe: Option<Rc<Probe>>,
     hosted: Vec<Hosted>,
     pub(super) history: super::rows::TraceHistory,
-    times: Vec<(NodeIndex, u64)>,
+    times: Vec<u64>,
+    timed: Vec<NodeIndex>,
     values: Vec<Option<Rc<Data<'a>>>>,
     pub(crate) source: Source<'a>,
     lazy: bool,
@@ -96,7 +97,8 @@ impl<'a> PlanTrace<'a> {
             probe: None,
             hosted: Vec::new(),
             history: Default::default(),
-            times: Vec::new(),
+            times: vec![0; slots],
+            timed: Vec::new(),
             values: vec![None; slots],
             source,
             lazy,
@@ -112,7 +114,17 @@ impl<'a> PlanTrace<'a> {
     pub(super) fn settle(&mut self) {
         self.kernels.clear();
         self.hosted.clear();
-        self.times.clear();
+        for node in self.timed.drain(..) {
+            self.times[node.index()] = 0;
+        }
+    }
+
+    fn elapsed(&mut self, node: NodeIndex, start: Instant) {
+        let elapsed = &mut self.times[node.index()];
+        if *elapsed == 0 {
+            self.timed.push(node);
+        }
+        *elapsed += start.elapsed().as_nanos() as u64;
     }
 
     fn piece(&self, slot: Slot, rows: &Rc<[usize]>) -> Option<Rc<Data<'a>>> {
@@ -232,8 +244,7 @@ impl<'a> Run<'_, 'a> {
     }
 
     pub(super) fn timed_rows(&mut self, node: NodeIndex, start: Instant) {
-        self.trace
-            .record(|trace| trace.times.push((node, start.elapsed().as_nanos() as u64)));
+        self.trace.record(|trace| trace.elapsed(node, start));
     }
 
     #[inline]
@@ -267,7 +278,7 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
     ) {
         self.trace.record(|trace| {
-            trace.times.push((node, start.elapsed().as_nanos() as u64));
+            trace.elapsed(node, start);
             if let Some(probe) = trace.probe.take() {
                 trace
                     .kernels
@@ -286,7 +297,7 @@ impl<'a> Run<'_, 'a> {
         } else {
             let shape = self.store.shape(seg, node);
             match rows.len() == self.store.rows {
-                true => Store::objects(&shape, self.store.rows).into(),
+                true => Store::objects(&shape, self.store.rows, None).into(),
                 false => rows.iter().map(|&row| Store::object(&shape, row)).collect(),
             }
         };
@@ -298,8 +309,8 @@ impl<'a> Run<'_, 'a> {
 
     // Keep slot-backed objects shared across all consumers of a fork.
     // Scalar columns can still be read lazily from the committed view.
-    fn observed(&mut self, seg: &SegPlan, view: &Node, rows: &Rc<[usize]>, lazy: bool) -> Data<'a> {
-        if lazy && rows.len() > 1 {
+    fn observed(&mut self, seg: &SegPlan, view: &Node, rows: &Rc<[usize]>) -> Data<'a> {
+        if rows.len() > 1 {
             let total = self.store.rows;
             let shape = self.store.shape(seg, view);
             if let Some(columns) = Store::columned(&shape, rows, total, |_| false) {
@@ -397,7 +408,17 @@ impl<'a> Run<'_, 'a> {
         let (live, failed) = self.failed_rows(seg, entered, positions);
         let total = self.store.rows;
         let graph = self.graph;
-        for (index, event) in seg.segment.events.iter().enumerate() {
+        // The builder appends one committed view per event after any
+        // inherited views. Results and joins are sparse, in event order.
+        let events = &seg.segment.events;
+        let views = &seg.views[seg.views.len() - events.len()..];
+        let mut results = seg.results.iter().peekable();
+        let mut joins = seg.joins.iter().peekable();
+        for (index, event) in events.iter().enumerate() {
+            let (node, committed) = &views[index];
+            debug_assert_eq!(*node, event.node);
+            let own = results.next_if(|(node, _)| *node == event.node);
+            let joined = joins.next_if(|(node, _)| *node == event.node);
             let Some(step) = graph.step_at(event.node) else {
                 continue;
             };
@@ -421,12 +442,7 @@ impl<'a> Run<'_, 'a> {
             let Some(trace) = self.trace.as_mut() else {
                 return;
             };
-            let ns = trace
-                .times
-                .iter()
-                .filter(|(n, _)| *n == event.node)
-                .map(|(_, ns)| *ns)
-                .sum();
+            let ns = trace.times[event.node.index()];
             let looped = matches!(&step.kind, Kind::Node { transform, .. } if transform.looped);
             let kernel = trace
                 .kernels
@@ -465,19 +481,14 @@ impl<'a> Run<'_, 'a> {
             if rows.is_empty() {
                 continue;
             }
-            let joined_input = if event.parents.len() > 1 {
-                seg.joins
-                    .iter()
-                    .find(|(node, _)| *node == event.node)
-                    .map(|(_, view)| Rc::new(self.observed(seg, view, &rows, true)))
-            } else {
-                None
-            };
+            let joined_input = joined.map(|(_, view)| Rc::new(self.observed(seg, view, &rows)));
             let Some(trace) = self.trace.as_mut() else {
                 return;
             };
-            let fork = graph.graph.neighbors(event.node).nth(1).is_some();
-            let (input, values, output, facts, encoding) = match &step.kind {
+            let mut successors = graph.graph.neighbors(event.node);
+            let consumed = successors.next().is_some();
+            let fork = consumed && successors.next().is_some();
+            let (input, output, facts, encoding) = match &step.kind {
                 Kind::Input => {
                     // The request and the input event must share the same
                     // receivers, including when a switch forks further down.
@@ -488,18 +499,12 @@ impl<'a> Run<'_, 'a> {
                         && rows.len() == total
                         && !matches!(trace.source, Source::Rows { shared: false, .. })
                     {
-                        let Some((_, view)) =
-                            seg.views.iter().rev().find(|(n, _)| *n == event.node)
-                        else {
-                            self.refuse("input without a view");
-                            return;
-                        };
                         let source = match trace.source {
                             Source::Derived { .. } => Source::Derived {
-                                data: Rc::new(self.observed(seg, view, &rows, true)),
+                                data: Rc::new(self.observed(seg, committed, &rows)),
                             },
                             Source::Rows { .. } => Source::Rows {
-                                requests: self.captured(seg, view, &rows),
+                                requests: self.captured(seg, committed, &rows),
                                 shared: true,
                             },
                         };
@@ -523,61 +528,31 @@ impl<'a> Run<'_, 'a> {
                                 false => Data::pick(requests, &rows),
                             },
                         )),
-                        Source::Rows { shared: false, .. } => {
-                            let Some(view) = seg
-                                .views
-                                .iter()
-                                .rev()
-                                .find(|(n, _)| *n == event.node)
-                                .map(|(_, v)| v)
-                            else {
-                                self.refuse("node without a view");
-                                return;
-                            };
-                            Rc::new(Data::plain(rows.clone(), self.captured(seg, view, &rows)))
-                        }
+                        Source::Rows { shared: false, .. } => Rc::new(Data::plain(
+                            rows.clone(),
+                            self.captured(seg, committed, &rows),
+                        )),
                     };
-                    (
-                        false,
-                        values.clone(),
-                        Value::Data(values),
-                        Facts::None,
-                        Encoding::Request,
-                    )
+                    (false, Value::Data(values), Facts::None, Encoding::Request)
                 }
-                Kind::Output => {
-                    let values = trace.input(&event.parents, &rows);
-                    (true, values, Value::Null, Facts::None, Encoding::Null)
-                }
-                Kind::Node { .. } if !seg.results.iter().any(|(n, _)| *n == event.node) => {
-                    self.refuse("plan hosts the node row by row");
-                    return;
-                }
+                Kind::Output => (true, Value::Null, Facts::None, Encoding::Null),
                 Kind::Node { transform, body } => {
-                    let Some(own) = seg
-                        .results
-                        .iter()
-                        .rev()
-                        .find(|(n, _)| *n == event.node)
-                        .map(|(_, v)| v)
-                    else {
-                        self.refuse("node without its own view");
-                        return;
-                    };
-                    let Some(trace) = self.trace.as_ref() else {
-                        return;
-                    };
-                    let Some((_, committed)) =
-                        seg.views.iter().rev().find(|(n, _)| *n == event.node)
-                    else {
-                        self.refuse("node without an output view");
+                    let Some((_, own)) = own else {
+                        self.refuse("plan hosts the node row by row");
                         return;
                     };
                     // A join can preserve a shared null that merging two trace
                     // projections would delete. Observe the committed record
                     // and verify its encoding against the reconstructed input.
                     let joined = transform.pass_through && joined_input.is_some();
-                    let lazy = trace.lazy && rows.len() > 1;
+                    // Leave a wide receiver shared. A single small record
+                    // costs less to capture than a layer of one-cell columns.
+                    let wide = committed.fields.len().saturating_sub(own.fields.len()) > 32;
+                    // One loop row can still hold thousands of columnar items.
+                    let lazy = trace.lazy
+                        && (rows.len() > 1
+                            || transform.pass_through && wide
+                            || transform.looped && !transform.pass_through);
                     let input = transform.pass_through.then(|| {
                         joined_input
                             .clone()
@@ -628,7 +603,7 @@ impl<'a> Run<'_, 'a> {
                                 || (transform.pass_through
                                     && columned.leaves.iter().any(Leaf::objects));
                             let values = Rc::new(if observe_view {
-                                self.observed(seg, committed, &rows, true)
+                                self.observed(seg, committed, &rows)
                             } else {
                                 match &input {
                                     None => Data::record(&rows, layer, None),
@@ -657,7 +632,7 @@ impl<'a> Run<'_, 'a> {
                                 (true, true, _) => Encoding::Touched(input.clone()),
                                 (true, false, _) => Encoding::Checked(true),
                             };
-                            (true, values.clone(), Value::Data(values), facts, encoding)
+                            (true, Value::Data(values), facts, encoding)
                         }
                         None => {
                             let own = self.captured(seg, own, &rows);
@@ -707,7 +682,7 @@ impl<'a> Run<'_, 'a> {
                                 (true, false, _) => Encoding::Checked(true),
                             };
                             let output = Rc::new(Data::plain(rows.clone(), values));
-                            (true, output.clone(), Value::Data(output), facts, encoding)
+                            (true, Value::Data(output), facts, encoding)
                         }
                     }
                 }
@@ -720,20 +695,11 @@ impl<'a> Run<'_, 'a> {
                     };
                     let values = match values {
                         Some(values) => values,
-                        None => {
-                            let Some((_, view)) =
-                                seg.views.iter().rev().find(|(node, _)| *node == event.node)
-                            else {
-                                self.refuse("child without an output view");
-                                return;
-                            };
-                            self.captured(seg, view, &rows)
-                        }
+                        None => self.captured(seg, committed, &rows),
                     };
                     let output = Rc::new(Data::plain(rows.clone(), values));
                     (
                         true,
-                        output.clone(),
                         Value::Data(output),
                         Facts::Rows(facts),
                         Encoding::Checked(false),
@@ -743,6 +709,14 @@ impl<'a> Run<'_, 'a> {
             let Some(trace) = self.trace.as_mut() else {
                 return;
             };
+            // Only successors read the stored value. A terminal output has no
+            // value of its own and the writer already has its parent slots.
+            if consumed {
+                trace.values[slot as usize] = Some(match &output {
+                    Value::Data(data) => data.clone(),
+                    Value::Null => trace.input(&event.parents, &rows),
+                });
+            }
             trace.events.push(BatchEvent {
                 slot,
                 parents,
@@ -754,9 +728,6 @@ impl<'a> Run<'_, 'a> {
                 facts,
                 encoding,
             });
-            if let Some(entry) = trace.values.get_mut(slot as usize) {
-                *entry = Some(values);
-            }
         }
         self.trace.record(PlanTrace::settle);
     }

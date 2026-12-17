@@ -236,6 +236,20 @@ impl SourceInfo {
             Node::Parenthesized(n) | Node::Closure { body: n, .. } => {
                 Self::retains_node(n, projected)
             }
+            // Reading a fixed field from an indexed member only exports
+            // that field. The member itself remains a possible receiver
+            // when the result is the indexed object or the key is dynamic.
+            Node::Member {
+                node: Node::Member {
+                    property: index, ..
+                },
+                property: Node::String(key),
+            } if !matches!(index, Node::String(_)) => projected(key),
+            Node::Binary {
+                left,
+                operator: Operator::Logical(LogicalOperator::NullishCoalescing),
+                right,
+            } => Self::retains_node(left, projected) || Self::retains_node(right, projected),
             Node::Object(fields) => fields.iter().any(|(_, v)| match v {
                 Node::Member {
                     property: Node::String(key),
@@ -355,6 +369,16 @@ impl SourceInfo {
 mod tests {
     use super::SourceInfo;
     use crate::lane::LaneProgram;
+
+    #[test]
+    fn indexed_fields_preserve_only_observable_receivers() {
+        let retains = |source| SourceInfo::retains_input(source, |key| key == "nested");
+        assert!(!retains("items[len(items) - 1].amount ?? 0"));
+        assert!(retains("items[0].nested ?? 0"));
+        assert!(retains("items[0] ?? null"));
+        assert!(retains("items[0][key] ?? 0"));
+        assert!(retains("items[0].amount ?? items[1]"));
+    }
 
     #[test]
     fn plain_sources_match_the_parser() {

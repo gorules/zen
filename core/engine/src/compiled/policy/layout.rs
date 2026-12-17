@@ -14,8 +14,16 @@ use zen_expression::Variable;
 struct Layout(Vec<u8>);
 
 impl Layout {
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn append(&mut self, value: &Variable) {
+        match value {
+            Variable::Object(_) | Variable::Array(_) => self.container(value),
+            Variable::Null => self.0.push(b'n'),
+            _ => self.0.push(b'v'),
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn container(&mut self, value: &Variable) {
         match value {
             Variable::Object(fields) => {
                 self.0.push(b'{');
@@ -42,8 +50,7 @@ impl Layout {
                 }
                 self.0.push(b']');
             }
-            Variable::Null => self.0.push(b'n'),
-            _ => self.0.push(b'v'),
+            _ => unreachable!(),
         }
     }
 }
@@ -221,8 +228,27 @@ pub(super) fn projectable(columns: &Columns<'_>) -> bool {
 }
 
 pub(super) fn selections(columns: &Columns<'_>) -> Vec<Vec<usize>> {
+    // Only presence can vary for a native scalar. Hundreds of optional
+    // fields under one parent often share exactly the same validity bits.
+    let mut seen = ahash::HashSet::default();
+    let mut varying = Vec::new();
+    for (_, column) in columns.iter() {
+        let column = column.resolved();
+        match column.values {
+            Values::Any(_) | Values::List { .. } | Values::Struct { .. } | Values::Dict { .. } => {}
+            _ => {
+                let Some(bits) = Bits::validity(column.validity, columns.rows) else {
+                    continue;
+                };
+                if !seen.insert(bits) {
+                    continue;
+                }
+            }
+        }
+        varying.push(column);
+    }
     partition(0..columns.rows, |shape, row| {
-        for (_, column) in columns.iter() {
+        for column in &varying {
             shape.column(*column, row);
         }
     })

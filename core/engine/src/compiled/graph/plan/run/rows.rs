@@ -123,7 +123,7 @@ impl<'a> Run<'_, 'a> {
             return self.store.leaf(leaf.slot);
         }
         let shape = self.store.shape(seg, view);
-        Leaf::Any(Store::objects(&shape, self.store.rows).into())
+        Leaf::Any(Store::objects(&shape, self.store.rows, None).into())
     }
 
     pub(super) fn layer(

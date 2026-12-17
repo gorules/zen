@@ -370,15 +370,25 @@ impl<'s, 'a> Pass<'s, 'a> {
             return entity.flat().then_some(entity);
         }
         let column = dated.map_or(leaf, |dated| dated.raw()).column();
+        // A dictionary-backed member already has indexed field reads. Keep
+        // it intact instead of building a column for every unrelated key.
+        let compact = |item: &Variable| match item {
+            Variable::Object(map) => map.borrow().shape().is_some(),
+            _ => false,
+        };
         let objects = match column.values {
             Values::Any(values) => values
                 .iter()
-                .find(|value| !matches!(value, Variable::Null))
-                .is_some_and(|first| matches!(first, Variable::Array(_))),
+                .find_map(|value| match value {
+                    Variable::Array(items) => items.borrow().first().map(compact),
+                    Variable::Null => None,
+                    _ => Some(false),
+                })
+                .unwrap_or(false),
             Values::List {
                 child: Dictionary::Any(items),
                 ..
-            } => matches!(items.first(), Some(Variable::Object(_))),
+            } => items.first().is_some_and(compact),
             _ => false,
         };
         if !objects {

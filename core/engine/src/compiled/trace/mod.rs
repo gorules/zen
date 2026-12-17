@@ -264,12 +264,7 @@ impl<'a> TraceBatch<'a> {
     }
 
     pub fn document(&self, row: usize) -> Option<TraceDocument> {
-        let mut out = String::with_capacity(self.hint.get());
-        if !self.write(row, &mut out) {
-            return None;
-        }
-        self.hint.set(out.len() + out.len() / 8);
-        Some(TraceDocument::new(out))
+        self.json(row).map(TraceDocument::new)
     }
 
     pub fn trace(&self, row: usize) -> Option<EvaluationTrace> {
@@ -277,7 +272,12 @@ impl<'a> TraceBatch<'a> {
     }
 
     pub fn json(&self, row: usize) -> Option<String> {
-        self.document(row).map(|doc| doc.json().to_string())
+        let mut out = String::with_capacity(self.hint.get());
+        if !self.write(row, &mut out) {
+            return None;
+        }
+        self.hint.set(out.len() + out.len() / 8);
+        Some(out)
     }
 
     pub fn write_all(&self, out: &mut String) -> Vec<usize> {

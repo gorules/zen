@@ -621,6 +621,12 @@ fn int_runs(ints: &[i64], mut visit: impl FnMut(usize, usize, Option<i64>)) {
 }
 
 pub(crate) fn pack_ints(ints: &[i64]) -> Option<PackedInts> {
+    pack_record_ints(ints, 0)
+}
+
+// The same sequence can occur at the sole leaf of a record. Its path
+// surrounds each literal and each delta but never a count or a pick index.
+pub(crate) fn pack_record_ints(ints: &[i64], path_bytes: usize) -> Option<PackedInts> {
     let len = ints.len();
     if len < PACK_MIN {
         return None;
@@ -632,11 +638,15 @@ pub(crate) fn pack_ints(ints: &[i64]) -> Option<PackedInts> {
         }
         low = low.min(v);
         high = high.max(v);
-        plain += int_len(v) + 1;
+        plain += path_bytes + int_len(v) + 1;
     }
     let mut runs_size = 12usize;
     int_runs(ints, |key, n, d| {
-        runs_size += int_len(ints[key]) + digits(n) + 4 + d.map_or(0, |d| int_len(d) + 1);
+        runs_size += path_bytes
+            + int_len(ints[key])
+            + digits(n)
+            + 4
+            + d.map_or(0, |d| path_bytes + int_len(d) + 1);
     });
     let runs = || {
         let mut out = Vec::new();
@@ -676,7 +686,10 @@ pub(crate) fn pack_ints(ints: &[i64]) -> Option<PackedInts> {
         }
     }
     let pick_size: usize = 16
-        + firsts.iter().map(|&i| int_len(ints[i]) + 1).sum::<usize>()
+        + firsts
+            .iter()
+            .map(|&i| path_bytes + int_len(ints[i]) + 1)
+            .sum::<usize>()
         + at.iter().map(|&k| digits(k as usize) + 1).sum::<usize>();
     if (runs_size as f64) < plain8 && runs_size <= pick_size {
         return Some(runs());

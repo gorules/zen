@@ -34,7 +34,74 @@ struct Item<'p> {
     units: smallvec::SmallVec<[Span; 2]>,
     gate: Option<usize>,
     domain: Option<Option<usize>>,
-    written: smallvec::SmallVec<[&'p (Arc<str>, bool); 2]>,
+    written: Writes<'p>,
+}
+
+// A fusion group can write the same path repeatedly, but cannot write
+// both a parent and its child. Index wide groups once they outgrow a scan.
+#[derive(Clone, Copy, PartialEq)]
+enum Write {
+    Exact(bool),
+    Nested,
+}
+
+#[derive(Default)]
+struct Writes<'p> {
+    small: smallvec::SmallVec<[&'p (Arc<str>, bool); 2]>,
+    index: Option<Box<ahash::HashMap<&'p str, Write>>>,
+}
+
+impl<'p> Writes<'p> {
+    fn insert(index: &mut ahash::HashMap<&'p str, Write>, (path, readable): &'p (Arc<str>, bool)) {
+        for (i, _) in path.match_indices('.') {
+            index.insert(&path[..i], Write::Nested);
+        }
+        index
+            .entry(path.as_ref())
+            .and_modify(|w| {
+                if let Write::Exact(old) = w {
+                    *old &= *readable;
+                }
+            })
+            .or_insert(Write::Exact(*readable));
+    }
+
+    fn push(&mut self, write: &'p (Arc<str>, bool)) {
+        if let Some(index) = &mut self.index {
+            Self::insert(index, write);
+        } else {
+            self.small.push(write);
+            if self.small.len() == 16 {
+                let mut index = Box::default();
+                for entry in self.small.drain(..) {
+                    Self::insert(&mut index, entry);
+                }
+                self.index = Some(index);
+            }
+        }
+    }
+
+    fn related(&self, path: &str) -> Option<Write> {
+        if let Some(index) = &self.index {
+            if let Some(write) = index.get(path) {
+                return Some(*write);
+            }
+            return path
+                .match_indices('.')
+                .any(|(i, _)| matches!(index.get(&path[..i]), Some(Write::Exact(_))))
+                .then_some(Write::Nested);
+        }
+        let mut found = None;
+        for (other, readable) in &self.small {
+            match Sheet::related(path, other) {
+                None => {}
+                Some(Ordering::Equal) if *readable => found = Some(Write::Exact(true)),
+                Some(Ordering::Equal) => return Some(Write::Exact(false)),
+                Some(_) => return Some(Write::Nested),
+            }
+        }
+        found
+    }
 }
 
 pub(crate) struct Fused {
@@ -357,6 +424,10 @@ impl<'s, 'a> Pass<'s, 'a> {
                 self.merge(items, span, entity, unit)
             });
             if !merged {
+                let mut written = Writes::default();
+                if let Some((_, unit)) = unit {
+                    written.push(&unit.write);
+                }
                 items.push(Item {
                     units: smallvec::smallvec![Span {
                         block,
@@ -365,9 +436,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     }],
                     gate: self.plan.gate(block),
                     domain: unit.map(|(entity, _)| entity),
-                    written: unit
-                        .map(|(_, unit)| smallvec::smallvec![&unit.write])
-                        .unwrap_or_default(),
+                    written,
                 });
             }
             at += len;
@@ -404,31 +473,22 @@ impl<'s, 'a> Pass<'s, 'a> {
             }
         }
         let item = &mut items[target];
-        let blocked = unit.reads.iter().any(|key| {
-            item.written
-                .iter()
-                .any(|(w, readable)| match Sheet::related(key, w) {
-                    None => false,
-                    // A member commit can be discarded by a null item or
-                    // a non-object parent. Only direct fields of present
-                    // items can be forwarded from the expression register.
-                    Some(Ordering::Equal) => {
-                        !readable
-                            || entity.is_some_and(|at| {
-                                self.sheet.entities[at].items.is_some()
-                                    || w.split_once('.')
-                                        .is_some_and(|(_, field)| field.contains('.'))
-                            })
-                    }
-                    Some(Ordering::Greater | Ordering::Less) => true,
-                })
-        });
-        let nested = item.written.iter().any(|(w, _)| {
-            matches!(
-                Sheet::related(&unit.write.0, w),
-                Some(Ordering::Less | Ordering::Greater)
-            )
-        });
+        let blocked = unit
+            .reads
+            .iter()
+            .any(|key| match item.written.related(key) {
+                None => false,
+                // Member writes may be discarded for null items or non-object
+                // parents. Only direct fields of present items can be forwarded.
+                Some(Write::Exact(true)) => entity.is_some_and(|at| {
+                    self.sheet.entities[at].items.is_some()
+                        || key
+                            .split_once('.')
+                            .is_some_and(|(_, field)| field.contains('.'))
+                }),
+                Some(Write::Exact(false) | Write::Nested) => true,
+            });
+        let nested = item.written.related(&unit.write.0) == Some(Write::Nested);
         if blocked || nested {
             return false;
         }
@@ -554,6 +614,44 @@ impl<'s, 'a> Pass<'s, 'a> {
             match member {
                 None => self.write(key, leaf, rows),
                 Some((at, kids)) => self.member_write(at, key, leaf, kids),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_groups_preserve_ancestor_and_unreadable_write_barriers() {
+        let fields: Vec<_> = (0..48)
+            .map(|i| (Arc::<str>::from(format!("client.f{i}.score")), true))
+            .collect();
+        let blocked = (fields[3].0.clone(), false);
+        let mut writes = Writes::default();
+        for (i, field) in fields.iter().enumerate() {
+            writes.push(field);
+            if i == 3 {
+                writes.push(&blocked);
+            }
+            if i >= 3 {
+                assert!(matches!(
+                    writes.related("client.f3.score"),
+                    Some(Write::Exact(false))
+                ));
+                assert!(matches!(
+                    writes.related("client.f3.score.new"),
+                    Some(Write::Nested)
+                ));
+                assert!(matches!(writes.related("client.f3"), Some(Write::Nested)));
+                assert!(matches!(writes.related("client"), Some(Write::Nested)));
+                assert!(matches!(
+                    writes.related("client.f1.score"),
+                    Some(Write::Exact(true))
+                ));
+                assert!(writes.related("client.f1.scores").is_none());
+                assert!(writes.related("client.f1.other").is_none());
             }
         }
     }

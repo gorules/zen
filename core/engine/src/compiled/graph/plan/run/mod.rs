@@ -305,8 +305,10 @@ impl<'a> Run<'_, 'a> {
                 }
                 Op::Materialize { node, out } => {
                     let shape = self.store.shape(seg, node);
-                    let values = Store::objects(&shape, self.store.rows);
-                    self.store.slots[*out as usize] = Some(Leaf::Any(values.into()));
+                    let count = positions.map_or(self.store.rows, |p| p.len());
+                    let values = Store::objects(&shape, count, positions.map(|p| &**p));
+                    self.store.slots[*out as usize] =
+                        Some(self.store.place(Leaf::Any(values.into()), positions));
                 }
                 Op::MergeRows {
                     a,
@@ -321,8 +323,12 @@ impl<'a> Run<'_, 'a> {
                     let rows = self.store.rows;
                     let restated = Restated::new(&rr);
                     let mut bits = vec![0u64; rows.div_ceil(64)];
-                    let values: Vec<Variable> = (0..rows)
-                        .map(|row| {
+                    // A switch partitions the rows. Merge only the rows
+                    // reaching this branch, using their original mask indices.
+                    let count = positions.map_or(rows, |p| p.len());
+                    let values: Rc<[Variable]> = (0..count)
+                        .map(|i| {
+                            let row = positions.map_or(i, |p| p[i]);
                             let value = Store::merged(
                                 &sa,
                                 &sb,
@@ -340,7 +346,8 @@ impl<'a> Run<'_, 'a> {
                             value.unwrap_or(Variable::Null)
                         })
                         .collect();
-                    self.store.slots[*out as usize] = Some(Leaf::Any(values.into()));
+                    self.store.slots[*out as usize] =
+                        Some(self.store.place(Leaf::Any(values), positions));
                     self.store.produce(*present, bits.into());
                 }
                 Op::Equal {

@@ -24,6 +24,7 @@ pub struct WriteSite {
     pub contributing_expr_ids: HashSet<Arc<str>>,
 }
 
+pub(crate) use assertion::ConditionOperator;
 pub use assertion::{AssertionDoc, AssertionIr};
 pub(crate) use context::IntelliSenseSource;
 pub use context::{
@@ -37,6 +38,22 @@ pub use expression::{ExpressionDoc, ExpressionIr};
 pub(crate) use match_block::MatchSelection;
 pub use match_block::{MatchDoc, MatchIr};
 pub(crate) use property_read::ReadFlattener;
+
+pub(crate) trait BlockWrites {
+    fn prepare(
+        &self,
+        store: &zen_expression::Variable,
+        path: &str,
+        value: zen_expression::Variable,
+    ) -> zen_expression::Variable;
+
+    fn collected(
+        &self,
+        ctx: &ExecutionContext,
+        table: &DecisionTableIr,
+        fields: HashMap<Arc<str>, Vec<zen_expression::Variable>>,
+    );
+}
 
 impl ExpressionLocation {
     pub(crate) fn try_new(

@@ -867,7 +867,7 @@ fn columns_kind_shape_is_accepted() {
         serialized
     );
     let trace = result.trace.expect("trace should be populated");
-    assert_eq!(trace.executions.len(), 1);
+    assert_eq!(trace.as_legacy().expect("legacy trace").executions.len(), 1);
 }
 
 #[test]
@@ -1933,9 +1933,18 @@ fn enhance_trace_populates_dt_input_pass_bitmask() {
     };
     let result = ws.enhance_trace(&req).expect("enhance succeeded");
     let trace = result.trace.expect("trace populated");
-    assert_eq!(trace.engine_version.as_ref(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        trace
+            .as_legacy()
+            .expect("legacy trace")
+            .engine_version
+            .as_ref(),
+        env!("CARGO_PKG_VERSION")
+    );
 
     let dt_exec = trace
+        .as_legacy()
+        .expect("legacy trace")
         .executions
         .iter()
         .find(|e| e.block_id.as_ref() == "dt")
@@ -2014,6 +2023,8 @@ fn enhance_trace_operand_values_are_flat_path_keyed() {
     let dt = result
         .trace
         .expect("trace populated")
+        .into_legacy()
+        .expect("legacy trace")
         .executions
         .into_iter()
         .find(|e| e.block_id.as_ref() == "dt")
@@ -2077,6 +2088,8 @@ fn enhance_trace_operand_values_per_instance() {
     let execs: Vec<_> = result
         .trace
         .expect("trace populated")
+        .into_legacy()
+        .expect("legacy trace")
         .executions
         .into_iter()
         .filter(|e| e.block_id.as_ref() == "company-risk")
@@ -2133,6 +2146,8 @@ fn enhance_trace_populates_match_arm_results() {
     let trace = result.trace.expect("trace populated");
 
     let tree_exec = trace
+        .as_legacy()
+        .expect("legacy trace")
         .executions
         .iter()
         .find(|e| e.block_id.as_ref() == "tree")
@@ -2190,8 +2205,17 @@ fn default_trace_omits_extras() {
     };
     let result = ws.evaluate(&req).expect("evaluate succeeded");
     let trace = result.trace.expect("trace populated");
-    assert_eq!(trace.engine_version.as_ref(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        trace
+            .as_legacy()
+            .expect("legacy trace")
+            .engine_version
+            .as_ref(),
+        env!("CARGO_PKG_VERSION")
+    );
     let dt_exec = trace
+        .as_legacy()
+        .expect("legacy trace")
         .executions
         .iter()
         .find(|e| e.block_id.as_ref() == "dt")
@@ -2266,6 +2290,8 @@ fn trace_block_execution_tags_imported_policy_only() {
     let trace = result.trace.expect("trace populated");
 
     let pricing_exec = trace
+        .as_legacy()
+        .expect("legacy trace")
         .executions
         .iter()
         .find(|e| e.block_id.as_ref() == "dt-pricing")
@@ -2277,6 +2303,8 @@ fn trace_block_execution_tags_imported_policy_only() {
     );
 
     let order_exec = trace
+        .as_legacy()
+        .expect("legacy trace")
         .executions
         .iter()
         .find(|e| e.block_id.as_ref() == "a-order")
@@ -4346,9 +4374,16 @@ fn trace_on_error_carries_partial_trace() {
             assert_eq!(block_id.as_ref(), "bad", "error names the failing block");
             let trace = partial_trace.expect("partial trace attached on error");
             assert!(
-                trace.executions.iter().any(|e| e.block_id.as_ref() == "ok"),
+                trace
+                    .as_legacy()
+                    .expect("legacy trace")
+                    .executions
+                    .iter()
+                    .any(|e| e.block_id.as_ref() == "ok"),
                 "partial trace must include blocks that ran before the failure; got {:?}",
                 trace
+                    .as_legacy()
+                    .expect("legacy trace")
                     .executions
                     .iter()
                     .map(|e| e.block_id.clone())

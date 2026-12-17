@@ -15,6 +15,14 @@ use crate::{Expression, ExpressionKind};
 use bumpalo::Bump;
 use zen_types::symbol::Symbol;
 
+#[cfg(feature = "expression-log")]
+type Logger = fn(&str, ExpressionKind, &Scope, Option<crate::context::Instant>);
+
+#[cfg(feature = "expression-log")]
+thread_local! {
+    static LOGGER: std::cell::Cell<Option<Logger>> = const { std::cell::Cell::new(None) };
+}
+
 /// Isolate is a component that encapsulates an isolated environment for executing expressions.
 ///
 /// Rerunning the Isolate allows for efficient memory reuse through an arena allocator.
@@ -31,9 +39,27 @@ pub struct Isolate {
     scope: Scope,
     references: HashMap<String, Variable>,
     cache: Option<Arc<OpcodeCache>>,
+    lane: Option<crate::lane::Backend>,
+    lane_context: Option<crate::context::EvaluationContext>,
+    now: Option<crate::context::Instant>,
 }
 
 impl Isolate {
+    /// Observe stack VM inputs on this thread before compilation or cache lookup.
+    /// The scope is borrowed live. Serialize it immediately without mutating it.
+    /// Returns the previous logger so callers can restore it after a replay.
+    #[cfg(feature = "expression-log")]
+    pub fn set_expression_logger(logger: Option<Logger>) -> Option<Logger> {
+        LOGGER.with(|slot| slot.replace(logger))
+    }
+
+    #[cfg(feature = "expression-log")]
+    fn log_expression(&self, source: &str, kind: ExpressionKind) {
+        if let Some(log) = LOGGER.with(std::cell::Cell::get) {
+            log(source, kind, &self.scope, self.now);
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             lexer: Lexer::new(),
@@ -45,6 +71,9 @@ impl Isolate {
             scope: Scope::default(),
             references: Default::default(),
             cache: None,
+            lane: None,
+            lane_context: None,
+            now: None,
         }
     }
 
@@ -57,6 +86,32 @@ impl Isolate {
 
     pub fn with_cache(mut self, cache: Option<Arc<OpcodeCache>>) -> Self {
         self.cache = cache;
+        self
+    }
+
+    pub fn with_now(mut self, now: Option<crate::context::Instant>) -> Self {
+        self.set_now(now);
+        self
+    }
+
+    pub fn set_now(&mut self, now: Option<crate::context::Instant>) {
+        self.now = now;
+        self.vm.set_now(now);
+    }
+
+    /// Evaluate against row-private inputs. Shared writes stay visible to
+    /// later blocks using the same object in this record.
+    pub fn with_owned_lane(mut self) -> Self {
+        self.lane.get_or_insert_with(Default::default).owned = true;
+        self
+    }
+
+    pub fn set_lane_context(&mut self, context: crate::context::EvaluationContext) {
+        self.lane_context = Some(context);
+    }
+
+    pub fn with_lane(mut self, lane: bool) -> Self {
+        self.lane = lane.then(Default::default);
         self
     }
 
@@ -141,7 +196,25 @@ impl Isolate {
         Ok(Expression::new_standard(Arc::from(bytecode)))
     }
 
+    fn pinned(now: Option<crate::context::Instant>) -> crate::context::EvaluationContext {
+        crate::context::EvaluationContext::new(crate::context::Pinned {
+            now,
+            ..Default::default()
+        })
+    }
+
     pub fn run_standard(&mut self, source: &str) -> Result<Variable, IsolateError> {
+        if let Some(lane) = &mut self.lane {
+            let context = self
+                .lane_context
+                .clone()
+                .unwrap_or_else(|| Self::pinned(self.now));
+            return lane.run(source, ExpressionKind::Standard, &self.scope, &context);
+        }
+
+        #[cfg(feature = "expression-log")]
+        self.log_expression(source, ExpressionKind::Standard);
+
         let cached = self
             .cache
             .as_ref()
@@ -171,6 +244,20 @@ impl Isolate {
     }
 
     pub fn run_unary(&mut self, source: &str) -> Result<bool, IsolateError> {
+        if let Some(lane) = &mut self.lane {
+            let context = self
+                .lane_context
+                .clone()
+                .unwrap_or_else(|| Self::pinned(self.now));
+            return lane
+                .run(source, ExpressionKind::Unary, &self.scope, &context)?
+                .as_bool()
+                .ok_or(IsolateError::ValueCastError);
+        }
+
+        #[cfg(feature = "expression-log")]
+        self.log_expression(source, ExpressionKind::Unary);
+
         let cached = self
             .cache
             .as_ref()

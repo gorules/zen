@@ -339,7 +339,12 @@ export interface PolicyEvaluationResult {
   output?: unknown;
   /** Evaluation duration in microseconds. */
   duration?: number;
-  trace?: PolicyTrace;
+  /**
+   * A version 1 trace document ({@link ZenPolicyTraceV1}) on engine version 2; a {@link PolicyTrace}
+   * on engine version 1. Tell them apart with `version`. `null` when the engine could not write
+   * the document.
+   */
+  trace?: ZenPolicyTraceV1 | PolicyTrace | null;
   /** Present when a block failed mid-evaluation; `trace` then holds the partial trace up to the failure. */
   error?: PolicyEvaluationFailure;
 }
@@ -351,7 +356,676 @@ export interface PolicyEvaluationFailure {
   message: string;
 }
 
+/**
+ * A Zen trace document, format version 1: the trace engine version 2 writes for a graph run
+ * (`kind: "graph"`) or a policy run (`kind: "policy"`).
+ *
+ * Narrow it with `kind`:
+ *
+ * ```ts
+ * if (trace.kind === 'graph') trace.nodes; else trace.executions;
+ * ```
+ *
+ * The document is compact rather than self-explanatory: much is left out because a reader can
+ * derive it (a node's input, a table's `reference_map`, an expression node's output), and lists
+ * may be packed (`$runs`, `$pick`). Readers ignore fields they don't know, refuse tags (`$…` keys)
+ * they don't know, and refuse `requires` entries they don't know.
+ */
+export type ZenTraceV1 = ZenGraphTraceV1 | ZenPolicyTraceV1;
+
+/**
+ * The graph trace of engine version 1: one {@link ZenEngineTrace} per node, keyed by node id. It
+ * has no `version` field, so `trace.version === 1` tells a version 1 document apart from it. (A
+ * node whose id is `version` would show up under that key; its record is an object, never `1`,
+ * so the check still holds.)
+ */
+export type ZenLegacyGraphTrace = Record<string, ZenEngineTrace> & { version?: undefined };
+
+/**
+ * The `trace` of a {@link ZenEngineResponse}, by the engine version and the decision:
+ *
+ * | engine | graph decision | policy decision |
+ * |---|---|---|
+ * | version 2 | {@link ZenGraphTraceV1} | {@link ZenPolicyTraceV1} |
+ * | version 1 | {@link ZenLegacyGraphTrace} | {@link PolicyTrace} |
+ *
+ * It is present when the `trace` option is on, and the `'string'` and `'referenceString'` options
+ * return it as a JSON string. The field is `null` instead when the engine wrote a document that
+ * it then failed to read into a JavaScript value, an internal error.
+ *
+ * Narrow it with `version`, then with `kind`:
+ *
+ * ```ts
+ * if (trace?.version === 1) {
+ *   if (trace.kind === 'graph') trace.nodes; else trace.executions;
+ * } else if (trace) {
+ *   // an engine version 1 trace: a graph trace (graph decision) or a policy trace (policy decision)
+ * }
+ * ```
+ */
+export type ZenEngineResponseTrace = ZenTraceV1 | ZenLegacyGraphTrace | PolicyTrace;
+
+/**
+ * An RFC 6901 JSON Pointer: `""` is the whole value, `/a/b/0` is key `a`, then `b`, then `0`.
+ * Inside a segment `~` is written `~0` and `/` is written `~1`. Segments are strings: `0` is an
+ * index when the value there is an array and a key when it is an object.
+ *
+ * Policy pointers keep Zen's dotted-path meaning: `/order/items/0` is `order.items.0`, and a
+ * path in a record is relative to the record's `member`.
+ */
+export type ZenJsonPointer = '' | `/${string}`;
+
+/** An object keyed by JSON Pointers (`""` or `/…`), such as the keys of `$set`. */
+export interface ZenJsonPointerMap<T> {
+  ''?: T;
+  [pointer: `/${string}`]: T;
+}
+
+/**
+ * Optional features a document uses. A reader must understand every entry to read the document
+ * correctly.
+ *
+ * - `result-rows`: some expression node stores its `results` as {@link ZenGraphResultRow | rows}.
+ */
+export type ZenTraceKnownFeature = 'result-rows';
+
+/**
+ * A `requires` entry: a {@link ZenTraceKnownFeature}, or a feature added by a later writer.
+ * Readers must refuse a document with an entry they don't know, instead of misreading it.
+ */
+export type ZenTraceFeature = ZenTraceKnownFeature | (string & {});
+
+/** Fields shared by graph and policy documents. */
+export interface ZenTraceEnvelope {
+  /** Always `1`. A reader rejects any other value. */
+  version: 1;
+  /** Selects the body: {@link ZenGraphTraceV1} or {@link ZenPolicyTraceV1}. */
+  kind: 'graph' | 'policy';
+  /** The version of the engine that wrote the document. */
+  engine: string;
+  /**
+   * The optional features this document uses, which a reader must understand to read it.
+   * Absent means none. Readers must refuse unknown entries.
+   */
+  requires?: ZenTraceFeature[];
+  /**
+   * The evaluation's pinned clock: the one instant every "now" in the evaluation used. RFC 3339
+   * in UTC with a `Z` suffix and 3, 6 or 9 fraction digits, e.g. `"2026-11-04T09:30:00.125Z"`.
+   */
+  evaluatedAt: string;
+  /** The IANA time zone the evaluation ran in (`"UTC"`, `"Europe/Berlin"`). */
+  timezone: string;
+  /**
+   * The seed of the evaluation's random stream, an integer from 0 to 2^64 − 1. Written only when
+   * the evaluation drew a random number. Seeds the engine draws are below 2^53, so they are exact
+   * as JavaScript numbers; a larger seed supplied by the caller loses digits when parsed as one.
+   */
+  seed?: number;
+}
+
+/** A JSON scalar. */
+export type ZenTraceScalar = null | boolean | number | string;
+
+/**
+ * Plain data: `x` is taken as it is, and nothing inside is read as a tag. User data with an
+ * object key starting with `$` is always written this way.
+ *
+ * @example { "$literal": { "$price": 10 } }
+ */
+export interface ZenTraceLiteral {
+  $literal: unknown;
+}
+
+/**
+ * A step of a `$runs` entry: a number added per element, or a tree of per-field steps for
+ * objects and arrays (keys are field names or array indexes).
+ */
+export type ZenTraceRunStep = number | { [field: string]: ZenTraceRunStep };
+
+/**
+ * A packed list of runs. Each entry is `[v]` (`v` once), `[v, n]` (`v` repeated `n` times) or
+ * `[v, n, step]` (`n` values starting at `v`, adding `step` each time, computed exactly).
+ *
+ * @example { "$runs": [[0, 5, 1], ["x", 3]] } // [0, 1, 2, 3, 4, "x", "x", "x"]
+ */
+export interface ZenTraceRuns<T> {
+  $runs: Array<[T] | [T, number] | [T, number, ZenTraceRunStep]>;
+}
+
+/**
+ * A packed list of repeated values: element `k` is `$pick[at[k]]`.
+ *
+ * @example { "$pick": ["a", "b"], "at": [0, 0, 1, 0] } // ["a", "a", "b", "a"]
+ */
+export interface ZenTracePick<T> {
+  $pick: T[];
+  at: number[];
+}
+
+/**
+ * A list. Any list of 4 or more elements may be written packed, as {@link ZenTraceRuns} or
+ * {@link ZenTracePick}, when that is at least 20% shorter. Expand packing before reading.
+ */
+export type ZenTraceList<T> = T[] | ZenTraceRuns<T> | ZenTracePick<T>;
+
+/**
+ * User data as stored: JSON, where an object with a `$` key is wrapped in `$literal` and any
+ * list may be packed. Used where data is kept as it is: `details`, function logs, policy writes
+ * and operands.
+ */
+export type ZenTraceData =
+  | ZenTraceScalar
+  | ZenTraceData[]
+  | ZenTraceRuns<ZenTraceData>
+  | ZenTracePick<ZenTraceData>
+  | ZenTraceDataObject
+  | ZenTraceLiteral;
+
+/** A plain object of user data. Keys starting with `$` are tags, so they never appear here. */
+export interface ZenTraceDataObject {
+  [key: string]: ZenTraceData;
+  [tag: `$${string}`]: never;
+}
+
+/**
+ * Where a graph `$ref` points, as `<source><pointer>`:
+ * - `request…`: the request of the current trace level (a sub-decision's own request inside it);
+ * - `nodes/<node id>/output…`: the output of a node that ran earlier at the same level.
+ */
+export type ZenGraphRefTarget = 'request' | `request/${string}` | `nodes/${string}`;
+
+/**
+ * A value equal to the one at another place. Used instead of repeating a large value.
+ * With `items`, the value is the list of those 0-based elements of the referenced array.
+ *
+ * @example { "$ref": "nodes/score/output/risk" }
+ */
+export interface ZenGraphRef {
+  $ref: ZenGraphRefTarget;
+  items?: ZenTraceList<number>;
+}
+
+/**
+ * A graph value: {@link ZenTraceData} where a {@link ZenGraphRef} may also stand in for any value
+ * at any depth. Used for node inputs and outputs, edit values and expression results.
+ */
+export type ZenGraphValue =
+  | ZenTraceScalar
+  | ZenGraphValue[]
+  | ZenTraceRuns<ZenGraphValue>
+  | ZenTracePick<ZenGraphValue>
+  | ZenGraphValueObject
+  | ZenTraceLiteral
+  | ZenGraphRef;
+
+/** A plain object of graph values. Keys starting with `$` are tags, so they never appear here. */
+export interface ZenGraphValueObject {
+  [key: string]: ZenGraphValue;
+  [tag: `$${string}`]: never;
+}
+
+/**
+ * Edits applied to a base value. They touch disjoint paths, so their order carries nothing.
+ */
+export interface ZenTraceEdits {
+  /** Set the value at each pointer. */
+  $set?: ZenJsonPointerMap<ZenGraphValue>;
+  /** Delete these paths. */
+  $delete?: ZenTraceList<ZenJsonPointer>;
+}
+
+/**
+ * A node input written as edits against a base:
+ * - `$merge`: the merge of these earlier nodes' outputs at the same level, in order (objects
+ *   merge key by key; anything else is replaced by the later value);
+ * - `$from: "request"` / `"null"`: the level's request, or `null`;
+ * - neither: the default input (see {@link ZenGraphNodeBase.input}).
+ *
+ * @example { "$merge": ["a", "b"], "$set": { "/flag": true } }
+ */
+export type ZenGraphInputBag = ZenTraceEdits &
+  (
+    | { $merge: ZenTraceList<string>; $from?: never }
+    | { $from: 'request' | 'null'; $merge?: never }
+    | { $merge?: never; $from?: never }
+  );
+
+/** A node input: an operator bag, or the input itself as a value. */
+export type ZenGraphInput = ZenGraphInputBag | ZenGraphValue;
+
+/**
+ * Output bases every node offers: `input` (the node's input), `empty` (`{}`) and `null`.
+ */
+export type ZenGraphOutputBase = 'input' | 'empty' | 'null';
+
+/**
+ * Output bases of an expression node, built from its `results` (keys sorted, dotted keys nested,
+ * placed at `resultsAt`):
+ * - `results`: the results alone;
+ * - `input+results`: the results merged over the node input;
+ * - `items+results`, `input+items+results` (loop mode): each item's results merged over its item.
+ */
+export type ZenGraphResultsBase = 'results' | 'input+results' | 'items+results' | 'input+items+results';
+
+/**
+ * A node output written as edits against a base. Without `$from` the base is the node's
+ * default output (see each node type's `output`).
+ */
+export type ZenGraphOutputBag<Base extends string = ZenGraphOutputBase> = ZenTraceEdits & {
+  /** The base, when it is not the node's default. */
+  $from?: Base;
+};
+
+/** A node output: an operator bag, or the output itself as a value. */
+export type ZenGraphOutput<Base extends string = ZenGraphOutputBase> = ZenGraphOutputBag<Base> | ZenGraphValue;
+
+/** A timing in nanoseconds. */
+export type ZenTracePerf = number;
+
+/** The node kinds a `type` names. */
+export type ZenGraphNodeType = 'input' | 'output' | 'table' | 'expression' | 'switch' | 'function' | 'decision' | 'custom';
+
+/** Fields every graph node record has. */
+export interface ZenGraphNodeBase {
+  /** The node's id. */
+  id: string;
+  /** The node's name, when it differs from `id`. Absent: the name is the id. */
+  name?: string;
+  /** The node kind. It selects the default output. */
+  type: ZenGraphNodeType;
+  /** Timing (see {@link ZenTracePerf}). Only absent in path shapes ({@link ZenGraphShapeNode}). */
+  perf: ZenTracePerf;
+  /**
+   * The evaluation failed at this node, at every trace level the failure bubbled through.
+   * Its output is `null` unless `output` says otherwise.
+   */
+  failed?: true;
+  /** The evaluation's error message, on the top-level failed node. */
+  error?: string;
+  /**
+   * The node's input. Absent: the default. The first node of a level has input `null`; any other
+   * node merges the outputs of the open nodes (earlier nodes at this level whose output no later
+   * node has merged yet), in execution order, or takes the level's request when there are none.
+   */
+  input?: ZenGraphInput;
+  /**
+   * The node's trace data as it logged it, when the record fields don't cover it. When present
+   * it replaces the type-specific fields.
+   */
+  details?: ZenTraceData;
+}
+
+/** The input node. Its default output is the request. */
+export interface ZenGraphInputNode extends ZenGraphNodeBase {
+  type: 'input';
+  /** Absent: the request (`$from: "request"`). */
+  output?: ZenGraphOutput<ZenGraphOutputBase | 'request'>;
+  /** The node ran over an empty list. */
+  loop?: [];
+}
+
+/** An output node. Its default output is `null`. */
+export interface ZenGraphOutputNode extends ZenGraphNodeBase {
+  type: 'output';
+  /** Absent: `null`. */
+  output?: ZenGraphOutput;
+  /** The node ran over an empty list. */
+  loop?: [];
+}
+
+/**
+ * What one expression key evaluated to, as an id/key/value row. Rows are used instead of a map
+ * when a key repeats (requires `result-rows`); a reader takes them in order, the later row
+ * winning.
+ *
+ * @example { "id": "x1", "key": "v", "value": 2 }
+ */
+export interface ZenGraphResultRow {
+  /** The expression's id in the node content. */
+  id: string;
+  /** The expression's key. */
+  key: string;
+  /** What it evaluated to. */
+  value: ZenGraphValue;
+}
+
+/** What each expression key evaluated to. Keys are expression keys, not tags. */
+export interface ZenGraphResultMap {
+  [key: string]: ZenGraphValue;
+}
+
+/** One run's results: a map, or rows (in evaluation order) when a key repeats. */
+export type ZenGraphRunResults = ZenGraphResultMap | ZenGraphResultRow[];
+
+/**
+ * An expression node's results:
+ * - one run: a {@link ZenGraphResultMap}, or a list of {@link ZenGraphResultRow} (requires
+ *   `result-rows`);
+ * - loop mode: one entry per item, each a map or a row list.
+ */
+export type ZenGraphResults = ZenGraphRunResults | ZenTraceList<ZenGraphRunResults>;
+
+/**
+ * An expression node. Its default output is built from `results` (base `results`); the
+ * expression values themselves are always stored, in `results`.
+ */
+export interface ZenGraphExpressionNode extends ZenGraphNodeBase {
+  type: 'expression';
+  /** Absent: the results (`$from: "results"`), or `null` when the node failed. */
+  output?: ZenGraphOutput<ZenGraphOutputBase | ZenGraphResultsBase>;
+  /** What each expression evaluated to. */
+  results?: ZenGraphResults;
+  /**
+   * Loop mode, in place of `results`, when the loop has at least two items and every item
+   * evaluated the same keys: `{ "<key>": [value per item] }`. Item *k*'s results are
+   * `{ key: column[k] }` over the keys in this order.
+   *
+   * @example { "total": [10, 20, 30], "premium": [false, false, true] }
+   */
+  resultColumns?: Record<string, ZenTraceList<ZenGraphValue>>;
+  /** Where the results are placed in the output. Absent: at the root. */
+  resultsAt?: ZenJsonPointer;
+  /** Loop mode: the list the node looped over, as a pointer into its input. */
+  items?: ZenJsonPointer;
+  /** The node looped over an empty list. */
+  loop?: [];
+}
+
+/**
+ * A matched decision table row: its 0-based position, or the position with the rule's `_id` when
+ * the rule has a non-empty one.
+ *
+ * @example 2
+ * @example { "index": 3, "id": "r3" }
+ */
+export type ZenTableRow = number | { index: number; id: string };
+
+/** A decision table node. Its default output is its input; what it produced is in `output`. */
+export interface ZenGraphTableNode extends ZenGraphNodeBase {
+  type: 'table';
+  /** Absent: the input. */
+  output?: ZenGraphOutput;
+  /** The matched rows, in match order. Absent: none matched, or the table ran in loop mode. */
+  rows?: ZenTraceList<ZenTableRow>;
+  /**
+   * Loop mode: the matched rows of each item, in item order; `[]` for an item that matched none.
+   * An empty list means the table looped over an empty list.
+   */
+  rowsPerItem?: ZenTraceList<ZenTraceList<ZenTableRow>>;
+  /** Loop mode: the list the table looped over, as a pointer into the input. */
+  items?: ZenJsonPointer;
+}
+
+/** A switch node. Its default output is its input. */
+export interface ZenGraphSwitchNode extends ZenGraphNodeBase {
+  type: 'switch';
+  /** Absent: the input. */
+  output?: ZenGraphOutput;
+  /** The ids of the statements taken, in order. */
+  branches?: ZenTraceList<string>;
+}
+
+/** A function node. Its default output is `{}`; what it produced is in `output`. */
+export interface ZenGraphFunctionNode extends ZenGraphNodeBase {
+  type: 'function';
+  /** Absent: `{}` (`$from: "empty"`). */
+  output?: ZenGraphOutput;
+  /** Console output, when not empty. Absent: `[]`. */
+  log?: ZenTraceList<ZenTraceData>;
+}
+
+/**
+ * A sub-decision node. It runs a nested trace on its own request: the input at `scope` (one run)
+ * or item `i` of the list at `items` (loop mode). Inside, `request` refers to that value.
+ */
+export interface ZenGraphDecisionNode extends ZenGraphNodeBase {
+  type: 'decision';
+  /** Absent: the input. */
+  output?: ZenGraphOutput;
+  /** One run: the nested trace. */
+  sub?: ZenGraphTrace;
+  /** Loop mode: one trace per item, in one of the {@link ZenGraphLoop} forms. */
+  loop?: ZenGraphLoop;
+  /** The part of the input the sub-decision ran on. Absent: the whole input. */
+  scope?: ZenJsonPointer;
+  /** Loop mode: the list it looped over, as a pointer into the input. */
+  items?: ZenJsonPointer;
+}
+
+/** A custom node. Its default output is its input; its trace data, if any, is in `details`. */
+export interface ZenGraphCustomNode extends ZenGraphNodeBase {
+  type: 'custom';
+  /** Absent: the input. */
+  output?: ZenGraphOutput;
+  /** The node ran over an empty list. */
+  loop?: [];
+}
+
+/** A graph node record, discriminated by `type`. */
+export type ZenGraphNode =
+  | ZenGraphInputNode
+  | ZenGraphOutputNode
+  | ZenGraphExpressionNode
+  | ZenGraphTableNode
+  | ZenGraphSwitchNode
+  | ZenGraphFunctionNode
+  | ZenGraphDecisionNode
+  | ZenGraphCustomNode;
+
+/**
+ * One trace level: the top-level graph, an inline sub-decision, or one loop iteration. Its
+ * records are in execution order.
+ */
+export interface ZenGraphTrace {
+  nodes: ZenGraphNode[];
+}
+
+/** A one-run sub-decision inside a path shape: its timings continue the enclosing row. */
+export interface ZenGraphNestedSub {
+  path: ZenGraphShape;
+  nodes?: never;
+}
+
+/**
+ * A sub-decision node inside a path shape. Its `sub` and `loop` are themselves shapes without
+ * timings of their own: their timings continue the enclosing row.
+ */
+export interface ZenGraphShapeDecisionNode extends Omit<ZenGraphDecisionNode, 'perf' | 'sub' | 'loop'> {
+  perf?: ZenTracePerf;
+  sub?: ZenGraphTrace | ZenGraphNestedSub;
+  loop?: ZenGraphLoop | ZenGraphNestedLoop;
+}
+
+/**
+ * A node record inside a path shape: like {@link ZenGraphNode}, but `perf` may be left out, in
+ * which case it is the next value of the enclosing timings row (depth-first node order).
+ */
+export type ZenGraphShapeNode =
+  | (Exclude<ZenGraphNode, ZenGraphDecisionNode> extends infer N
+      ? N extends ZenGraphNode
+        ? Omit<N, 'perf'> & { perf?: ZenTracePerf }
+        : never
+      : never)
+  | ZenGraphShapeDecisionNode;
+
+/** A path shape: a trace level without (some of) its timings, shared between iterations. */
+export interface ZenGraphShape {
+  nodes: ZenGraphShapeNode[];
+}
+
+/** One iteration's timings, in depth-first node order. */
+export type ZenGraphTimingRow = ZenTraceList<ZenTracePerf>;
+
+/**
+ * Loop timings, either form:
+ * - `timings`: one row per iteration;
+ * - `timingColumns`: the same table column-major, `[[col0, col1, …]]`, used when every
+ *   iteration has the same shape and there are at least 16 of them.
+ */
+export type ZenGraphLoopTimings =
+  | { timings: ZenTraceList<ZenGraphTimingRow>; timingColumns?: never }
+  | { timingColumns: ZenTraceList<ZenTraceList<ZenTraceList<ZenTracePerf>>>; timings?: never };
+
+/**
+ * The iterations of a loop as shapes: `path` for each of `iterations` iterations, or one shape
+ * per iteration in `iterationPaths`.
+ */
+export type ZenGraphLoopShapes =
+  | { path: ZenGraphShape; iterations: number; iterationPaths?: never }
+  | { iterationPaths: ZenTraceList<ZenGraphShape>; path?: never; iterations?: never };
+
+/** A loop of two or more iterations, written as shapes and their timings. */
+export type ZenGraphShapedLoop = ZenGraphLoopShapes & ZenGraphLoopTimings;
+
+/** A loop inside a shape: its timings continue the enclosing row. */
+export type ZenGraphNestedLoop = ZenGraphLoopShapes & { timings?: never; timingColumns?: never };
+
+/**
+ * A sub-decision in loop mode: a list of iteration traces (`[]` for a loop over an empty list),
+ * or {@link ZenGraphShapedLoop} for two or more iterations.
+ */
+export type ZenGraphLoop = ZenGraphTrace[] | ZenGraphShapedLoop;
+
+/**
+ * A version 1 graph trace.
+ *
+ * @example
+ * {"version":1,"kind":"graph","engine":"2.2.0","evaluatedAt":"2026-11-04T09:30:00.125Z",
+ *  "timezone":"UTC","nodes":[
+ *   {"id":"input","type":"input","perf":333},
+ *   {"id":"plans","type":"table","perf":11700,"output":{"$set":{"/plan":{"feePct":0}}},
+ *    "rule":{"id":"r0","cells":{"risk.band[i0]":"'A', 'B'"},"index":0}},
+ *   {"id":"offer","type":"expression","perf":52600,"results":{"approved":true}},
+ *   {"id":"output","type":"output","perf":833}]}
+ */
+export interface ZenGraphTraceV1 extends ZenTraceEnvelope, ZenGraphTrace {
+  kind: 'graph';
+}
+
+/** A policy block kind. */
+export type ZenPolicyBlockKind = 'expression' | 'match' | 'assertion' | 'decisionTable';
+
+/** One write in a multi-write list. */
+export interface ZenPolicyWrite {
+  path: ZenJsonPointer;
+  value: ZenTraceData;
+}
+
+/**
+ * What a block wrote, in write order: `{ pointer: value }` for one write, a list for several.
+ *
+ * @example { "/order/total": 250 }
+ */
+export type ZenPolicyWrites = ZenJsonPointerMap<ZenTraceData> | ZenTraceList<ZenPolicyWrite>;
+
+/**
+ * What a block read: the paths, and the value each read operand had. Both are written only when
+ * the evaluation asked for the detailed trace.
+ */
+export interface ZenPolicyReadFields {
+  /** The paths the block read, in read order. Absent: none recorded. */
+  reads?: ZenTraceList<ZenJsonPointer>;
+  /** The value of each operand the block read, by path. Absent: none recorded. */
+  operands?: ZenJsonPointerMap<ZenTraceData>;
+  /**
+   * Decision table: which input cells passed, per rule. Base64 of `ceil(inputs / 8)` bytes per rule
+   * in rule order; input `c` of a rule is bit `c % 8` of its byte `c / 8`.
+   */
+  passes?: string;
+}
+
+/** Fields that place an execution: which block, from which policy. */
+export interface ZenPolicyExecutionHead {
+  /** The block id. */
+  block: string;
+  /** The block kind. */
+  kind: ZenPolicyBlockKind;
+  /** The policy that holds the block, when it is not the evaluated one. */
+  policy?: string;
+}
+
+/** The kind-specific outcome of one execution. Absent fields are empty. */
+export interface ZenPolicyOutcome {
+  /** Match: each arm's result, in order. Arm `n`'s id is `<block>:<n>`; the first true arm matched. */
+  arms?: ZenTraceList<boolean>;
+  /** Assertion: each condition's result, in order. Condition `n`'s id is `<block>:<n>`. */
+  conditions?: ZenTraceList<boolean>;
+  /** Decision table: the matched rows, in match order. */
+  rows?: ZenTraceList<ZenTableRow>;
+}
+
+/**
+ * One block execution. Absent fields are empty.
+ *
+ * @example {"block":"b3","kind":"match","arms":[false,false,true],"writes":{"/order/couponOff":0}}
+ */
+export interface ZenPolicyExecution extends ZenPolicyExecutionHead, ZenPolicyOutcome, ZenPolicyReadFields {
+  /** The entity the block ran on. Absent: the root. */
+  member?: ZenJsonPointer;
+  members?: never;
+  /** What the block wrote, in write order. */
+  writes?: ZenPolicyWrites;
+}
+
+/** A member's own fields in a run: the ones that could not be shared or put in a column. */
+export interface ZenPolicyMemberFields extends ZenPolicyReadFields {
+  writes?: ZenPolicyWrites;
+}
+
+/** A column: one entry per member, `null` where a member has none. */
+export type ZenPolicyColumn<T> = ZenTraceList<T | null>;
+
+/**
+ * A run of one block over every member of a list: member `k` is `<members>/<k>`. Outcome fields
+ * are columns with one entry per member. `reads`, `operands` and `passes` are shared by every
+ * member when present here; otherwise each member has its own in `perMember`.
+ *
+ * @example
+ * {"block":"b1","kind":"match","members":"/order/lines","count":2,"arms":[[false,true],[true]],
+ *  "writes":{"/line/band":["low","high"]}}
+ */
+export interface ZenPolicyRun extends ZenPolicyExecutionHead, ZenPolicyReadFields {
+  /** The list the block ran over. */
+  members: ZenJsonPointer;
+  member?: never;
+  /** The number of members the block ran on. */
+  count: number;
+  /**
+   * What each member wrote, when every member wrote the same paths: `{ pointer: [value per member] }`
+   * for one path, one `{ path, values }` per path for several. Otherwise each member's writes are
+   * in `perMember`.
+   */
+  writes?:
+    | ZenJsonPointerMap<ZenTraceList<ZenTraceData>>
+    | ZenTraceList<{ path: ZenJsonPointer; values: ZenTraceList<ZenTraceData> }>;
+  arms?: ZenPolicyColumn<ZenTraceList<boolean>>;
+  conditions?: ZenPolicyColumn<ZenTraceList<boolean>>;
+  rows?: ZenPolicyColumn<ZenTraceList<ZenTableRow>>;
+  /** One object per member with that member's own fields. */
+  perMember?: ZenTraceList<ZenPolicyMemberFields>;
+}
+
+/** An execution record: one block execution, or a {@link ZenPolicyRun} over a list. */
+export type ZenPolicyExecutionRecord = ZenPolicyExecution | ZenPolicyRun;
+
+/**
+ * A version 1 policy trace.
+ *
+ * @example
+ * {"version":1,"kind":"policy","engine":"2.2.0","evaluatedAt":"2026-11-04T09:30:00.125Z",
+ *  "timezone":"UTC","executions":[
+ *   {"block":"t","kind":"decisionTable","rows":[{"index":2,"id":"r2"}],"writes":{"/x/o":3},
+ *    "reads":["/x/s"],"operands":{"/x/s":7},"passes":"AAAB"}]}
+ */
+export interface ZenPolicyTraceV1 extends ZenTraceEnvelope {
+  kind: 'policy';
+  /** The execution records, in execution order. */
+  executions: ZenTraceList<ZenPolicyExecutionRecord>;
+}
+
 export interface PolicyTrace {
+  /** Absent in the legacy shape; a version 1 document has `version: 1`. */
+  version?: undefined;
   engineVersion: string;
   properties: Record<string, unknown>;
   executions: PolicyBlockExecution[];

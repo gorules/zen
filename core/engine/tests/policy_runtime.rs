@@ -3,10 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zen_engine::loader::{LoaderError, MemoryLoader};
 use zen_engine::model::{DecisionContent, PolicyContent};
-use zen_engine::{
-    DecisionEngine, EvaluationError, EvaluationOptions, EvaluationSerializedOptions,
-    EvaluationTraceKind,
-};
+use zen_engine::{DecisionEngine, EvaluationError, EvaluationOptions, EvaluationSerializedOptions};
 
 mod support;
 use support::load_test_data;
@@ -220,44 +217,54 @@ async fn missing_import_is_loader_error() {
     );
 }
 
-fn assert_string_trace(value: serde_json::Value) {
-    let trace = value.pointer("/trace").expect("trace key present");
-    let trace_str = trace.as_str().expect("trace must serialize as a string");
-    let parsed: serde_json::Value = serde_json::from_str(trace_str).expect("trace string is JSON");
-    assert!(parsed.pointer("/properties").is_some());
-    assert!(parsed.pointer("/executions").is_some());
+fn assert_trace_format(response: serde_json::Value, document: bool) {
+    let trace = response.get("trace").expect("trace present");
+    match document {
+        true => {
+            assert_eq!(trace.pointer("/version"), Some(&json!(1)));
+            assert_eq!(trace.pointer("/kind"), Some(&json!("policy")));
+        }
+        false => {
+            assert!(trace.pointer("/properties").is_some());
+            assert!(trace.pointer("/executions").is_some());
+        }
+    }
 }
 
 #[tokio::test]
-async fn serialized_string_trace_for_policies() {
-    let loader = Arc::new(MemoryLoader::default());
-    loader.add("policy", make_policy_content(simple_policy_json()));
-    let engine = engine_with(loader);
+async fn serialized_trace_formats_for_policies() {
+    for compiled in [false, true] {
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add("policy", make_policy_content(simple_policy_json()));
+        let engine = match compiled {
+            true => engine_with(loader).compiled_engine(),
+            false => engine_with(loader),
+        };
+        let options = EvaluationSerializedOptions {
+            trace: true,
+            ..Default::default()
+        };
+        let lazy = engine
+            .evaluate_serialized(
+                "policy",
+                json!({ "customer": { "age": 30 } }).into(),
+                options,
+            )
+            .await
+            .expect("evaluate ok");
+        assert_trace_format(lazy, compiled);
 
-    let options = EvaluationSerializedOptions {
-        trace: EvaluationTraceKind::String,
-        ..Default::default()
-    };
-    let lazy = engine
-        .evaluate_serialized(
-            "policy",
-            json!({ "customer": { "age": 30 } }).into(),
-            options,
-        )
-        .await
-        .expect("evaluate ok");
-    assert_string_trace(lazy);
-
-    engine.compile();
-    let precompiled = engine
-        .evaluate_serialized(
-            "policy",
-            json!({ "customer": { "age": 30 } }).into(),
-            options,
-        )
-        .await
-        .expect("evaluate ok");
-    assert_string_trace(precompiled);
+        engine.compile();
+        let precompiled = engine
+            .evaluate_serialized(
+                "policy",
+                json!({ "customer": { "age": 30 } }).into(),
+                options,
+            )
+            .await
+            .expect("evaluate ok");
+        assert_trace_format(precompiled, compiled);
+    }
 }
 
 #[tokio::test]
@@ -596,4 +603,90 @@ async fn unknown_relationship_target_in_import_refuses_importer() {
     let reported: Vec<(&str, &str)> = failures.iter().map(|f| (f.key.as_ref(), f.kind)).collect();
     assert!(reported.contains(&("main", "policy")), "{failures:#?}");
     assert!(reported.contains(&("child", "policy")), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn v1_policy_trace_names_matched_rules() {
+    let policy = json!({
+        "blocks": [
+            { "id": "dm", "type": "dataModel", "props": { "data": {
+                "name": "order",
+                "properties": [
+                    { "id": "p1", "name": "amount", "type": "number", "array": false, "optional": false }
+                ]
+            } }, "children": [] },
+            { "id": "dt", "type": "decisionTable", "props": { "data": {
+                "inputs": [ { "id": "i1", "name": "", "field": "order.amount" } ],
+                "outputs": [ { "id": "o1", "name": "", "field": "order.tier" } ],
+                "rules": [
+                    { "_id": "small", "i1": "< 100", "o1": "\"small\"" },
+                    { "i1": "< 1000", "o1": "\"medium\"" },
+                    { "_id": "large", "i1": ">= 1000", "o1": "\"large\"" }
+                ]
+            } }, "children": [] }
+        ]
+    });
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add("policy", make_policy_content(policy));
+    let engine = engine_with(loader).compiled_engine();
+    for (amount, rows) in [
+        (5000, json!([{ "index": 2, "id": "large" }])),
+        (500, json!([1])),
+    ] {
+        let request = json!({ "order": { "amount": amount } });
+        let options = EvaluationSerializedOptions {
+            trace: true,
+            ..Default::default()
+        };
+        let response = engine
+            .evaluate_serialized("policy", request.into(), options)
+            .await
+            .expect("evaluate ok");
+        let table = response
+            .pointer("/trace/executions")
+            .and_then(|list| list.as_array())
+            .and_then(|list| list.iter().find(|e| e.get("block") == Some(&json!("dt"))))
+            .cloned()
+            .expect("table execution");
+        assert_eq!(table.get("rows"), Some(&rows));
+        assert_eq!(table.get("details"), None);
+    }
+}
+
+#[tokio::test]
+async fn engine_version_selects_the_engine() {
+    use zen_engine::EngineVersion;
+
+    assert_eq!(EngineVersion::try_from(1), Ok(EngineVersion::V1));
+    assert_eq!(EngineVersion::try_from(2), Ok(EngineVersion::V2));
+    assert!(EngineVersion::try_from(3).is_err());
+
+    let build = || {
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add("policy", make_policy_content(simple_policy_json()));
+        engine_with(loader)
+    };
+    assert_eq!(build().version(), EngineVersion::V1);
+
+    for (version, document) in [(EngineVersion::V1, false), (EngineVersion::V2, true)] {
+        let engine = build().with_version(version);
+        assert_eq!(engine.version(), version);
+        let options = EvaluationSerializedOptions {
+            trace: true,
+            ..Default::default()
+        };
+        let response = engine
+            .evaluate_serialized(
+                "policy",
+                json!({ "customer": { "age": 30 } }).into(),
+                options,
+            )
+            .await
+            .expect("evaluate ok");
+        assert_eq!(
+            response.pointer("/result/customer/isAdult"),
+            Some(&json!(true))
+        );
+        assert_trace_format(response, document);
+    }
 }

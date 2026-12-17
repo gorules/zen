@@ -1,0 +1,875 @@
+//! Lane's owned, child-first expression plan. Resolve lexical bindings,
+//! effects and draw positions before choosing instructions for any layout.
+//! Ids refer to this plan only. Projection can share the whole arena.
+mod bindings;
+use super::compile::LaneCompiler;
+use super::effect::{Effect, Literal};
+use super::{Const, Hints, Kind, Program, Term};
+use crate::compiler::CompilerError;
+use crate::functions::{DateMethod, FunctionKind, InternalFunction, MethodKind};
+use crate::intellisense::type_provider::TypesProvider;
+use crate::lexer::{ArithmeticOperator, Bracket, LogicalOperator, Operator};
+use crate::parser::Node;
+use crate::variable::VariableType;
+pub(super) use bindings::Link;
+use rust_decimal::Decimal;
+use std::sync::Arc;
+
+/// Conservative source properties, independent of runtime column types.
+/// A guarded expression can have effects that no row actually executes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effects(u16);
+
+impl Effects {
+    const READ: u16 = 1;
+    const ROOT: u16 = 1 << 1;
+    const DOLLAR: u16 = 1 << 2;
+    const BUILT: u16 = 1 << 3;
+    const WRITE: u16 = 1 << 4;
+    const CLOCK: u16 = 1 << 5;
+    const DRAW: u16 = 1 << 6;
+    const GUARDED: u16 = 1 << 7;
+    const FAULT: u16 = 1 << 8;
+    const DYNAMIC_DOLLAR: u16 = 1 << 10;
+    const NO_FOLD: u16 = 1 << 9;
+
+    pub fn reads_environment(self) -> bool {
+        self.0 & Self::READ != 0
+    }
+
+    pub fn reads_root(self) -> bool {
+        self.0 & Self::ROOT != 0
+    }
+
+    pub fn reads_dollar(self) -> bool {
+        self.0 & Self::DOLLAR != 0
+    }
+
+    pub fn assigns(self) -> bool {
+        self.0 & Self::WRITE != 0
+    }
+
+    pub fn uses_clock(self) -> bool {
+        self.0 & Self::CLOCK != 0
+    }
+
+    pub fn draws(self) -> bool {
+        self.0 & Self::DRAW != 0
+    }
+
+    pub fn conditional(self) -> bool {
+        self.0 & Self::GUARDED != 0
+    }
+
+    /// Includes fallible operations in branches and nested closures, even
+    /// when a particular layout can use an infallible fast path.
+    pub fn may_fail(self) -> bool {
+        self.0 & Self::FAULT != 0
+    }
+
+    pub(super) fn dynamic_dollar(self) -> bool {
+        self.0 & (Self::ROOT | Self::DYNAMIC_DOLLAR) != 0
+    }
+
+    pub(super) fn reads_built(self) -> bool {
+        self.0 & (Self::ROOT | Self::BUILT) != 0
+    }
+
+    pub(super) fn foldable(self) -> bool {
+        self.0 & (Self::READ | Self::WRITE | Self::DRAW | Self::NO_FOLD) == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Id {
+    slot: u32,
+    pub effects: Effects,
+    pub kind: Option<Kind>,
+    pub element: Option<Kind>,
+}
+
+type Pairs = Box<[(Id, Id)]>;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Expr {
+    Null,
+    Bool(bool),
+    Number(Decimal),
+    String(Arc<str>),
+    Identifier(Arc<str>),
+    Pointer(u32),
+    Root,
+    TemplateString(Box<[Id]>),
+    Array(Box<[Id]>),
+    Object(Pairs),
+    Assignments {
+        list: Pairs,
+        output: Option<Id>,
+    },
+    Closure(Id),
+    Parenthesized(Id),
+    Member {
+        node: Id,
+        property: Id,
+    },
+    Slice {
+        node: Id,
+        from: Option<Id>,
+        to: Option<Id>,
+    },
+    Interval {
+        left: Id,
+        right: Id,
+        left_bracket: Bracket,
+        right_bracket: Bracket,
+    },
+    Conditional {
+        condition: Id,
+        on_true: Id,
+        on_false: Id,
+    },
+    Unary {
+        node: Id,
+        operator: Operator,
+    },
+    Binary {
+        left: Id,
+        right: Id,
+        operator: Operator,
+    },
+    FunctionCall {
+        kind: FunctionKind,
+        arguments: Box<[Id]>,
+        draw: u32,
+    },
+    MethodCall {
+        kind: MethodKind,
+        this: Id,
+        arguments: Box<[Id]>,
+    },
+    Error,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Tree {
+    nodes: Vec<Expr>,
+    links: Vec<(u32, Link)>,
+}
+
+impl std::ops::Index<Id> for Tree {
+    type Output = Expr;
+    fn index(&self, id: Id) -> &Expr {
+        &self.nodes[id.slot as usize]
+    }
+}
+
+impl Tree {
+    pub fn number(&self, mut id: Id) -> Option<Decimal> {
+        let mut negative = false;
+        loop {
+            id = match self[id] {
+                Expr::Number(n) => return Some(if negative { -n } else { n }),
+                Expr::Parenthesized(inner) => inner,
+                Expr::Unary {
+                    node,
+                    operator: Operator::Arithmetic(ArithmeticOperator::Subtract),
+                } => {
+                    negative = !negative;
+                    node
+                }
+                Expr::Unary {
+                    node,
+                    operator: Operator::Arithmetic(ArithmeticOperator::Add),
+                } => node,
+                _ => return None,
+            }
+        }
+    }
+
+    pub fn literal(&self, id: Id) -> Option<Const> {
+        match &self[id] {
+            Expr::Null => Some(Const::Null),
+            Expr::Bool(v) => Some(Const::Bool(*v)),
+            Expr::String(v) => Some(Const::String(v.clone())),
+            _ => self.number(id).map(Const::Number),
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    pub fn constant(&self, id: Id) -> Option<Const> {
+        match &self[id] {
+            Expr::Array(items) => items
+                .iter()
+                .map(|&i| self.constant(i))
+                .collect::<Option<_>>()
+                .map(Const::Array),
+            _ => self.literal(id),
+        }
+    }
+
+    pub fn list_input(&self, id: Id) -> (Id, bool) {
+        if let Expr::Binary {
+            left,
+            operator: Operator::Logical(LogicalOperator::NullishCoalescing),
+            right,
+        } = self[id]
+        {
+            if matches!(&self[right], Expr::Array(items) if items.is_empty()) {
+                return (left, true);
+            }
+        }
+        (id, false)
+    }
+}
+
+#[derive(Default)]
+struct Capture<'a> {
+    tree: Tree,
+    types: Option<&'a TypesProvider>,
+    aliases: Vec<Option<&'a str>>,
+    effects: Effects,
+    next_draw: u32,
+    shared: Option<Box<Sharing<'a>>>,
+}
+
+#[derive(Default)]
+struct Sharing<'a> {
+    nodes: ahash::HashMap<(*const Node<'a>, usize), Id>,
+    draws: ahash::HashMap<*const Node<'a>, u32>,
+    scope: usize,
+    next_scope: usize,
+}
+
+impl<'a> Capture<'a> {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn type_kind(t: &VariableType) -> Option<Kind> {
+        match t {
+            VariableType::Number => Some(Kind::Num),
+            VariableType::Bool => Some(Kind::Bool),
+            VariableType::String | VariableType::Const(_) | VariableType::Enum(..) => {
+                Some(Kind::Str)
+            }
+            VariableType::Nullable(inner) => Self::type_kind(inner),
+            _ => None,
+        }
+    }
+
+    fn list(&mut self, items: &[&'a Node<'a>]) -> Box<[Id]> {
+        items.iter().map(|n| self.save(n)).collect()
+    }
+
+    fn pairs(&mut self, items: &[(&'a Node<'a>, &'a Node<'a>)]) -> Pairs {
+        items
+            .iter()
+            .map(|(k, v)| (self.save(k), self.save(v)))
+            .collect()
+    }
+
+    fn scoped(&mut self, body: &'a Node<'a>, alias: Option<&'a str>) -> Id {
+        let outer = self.shared.as_mut().map(|s| {
+            s.next_scope += 1;
+            std::mem::replace(&mut s.scope, s.next_scope)
+        });
+        self.aliases.push(alias);
+        let id = self.save(body);
+        self.aliases.pop();
+        if let (Some(s), Some(scope)) = (&mut self.shared, outer) {
+            s.scope = scope;
+        }
+        id
+    }
+
+    fn call(&mut self, kind: &FunctionKind, args: &[&Node]) -> Effect {
+        self.effects.0 |= Effects::FAULT;
+        let effect = Effect::function(kind);
+        match effect {
+            Effect::Random => self.effects.0 |= Effects::DRAW,
+            Effect::Clock => {
+                self.effects.0 |= Effects::CLOCK;
+                let literals = args.iter().map(|arg| match arg {
+                    Node::String(s) => Literal::Text(s),
+                    Node::Null | Node::Bool(_) | Node::Number(_) => Literal::Constant,
+                    _ => Literal::Computed,
+                });
+                if Effect::call(kind, literals) != Effect::Pure {
+                    self.effects.0 |= Effects::NO_FOLD;
+                }
+            }
+            Effect::Pure => {}
+        }
+        effect
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn save(&mut self, node: &'a Node<'a>) -> Id {
+        let ptr = std::ptr::from_ref(node);
+        if let Some(s) = &self.shared {
+            if let Some(&id) = s.nodes.get(&(ptr, s.scope)) {
+                self.effects.0 |= id.effects.0;
+                return id;
+            }
+        }
+        let parent = std::mem::take(&mut self.effects);
+        let expr = match node {
+            Node::Null => Expr::Null,
+            Node::Bool(v) => Expr::Bool(*v),
+            Node::Number(v) => Expr::Number(*v),
+            Node::String(v) => {
+                // Graph writes also snapshot literal keys containing '$' in V1.
+                if v.contains('$') {
+                    self.effects.0 |= Effects::BUILT;
+                }
+                Expr::String((*v).into())
+            }
+            Node::Identifier(name) => {
+                if let Some(depth) = self
+                    .aliases
+                    .iter()
+                    .rev()
+                    .position(|alias| *alias == Some(*name))
+                {
+                    self.effects.0 |= Effects::NO_FOLD;
+                    Expr::Pointer(depth as u32)
+                } else {
+                    self.effects.0 |= Effects::READ;
+                    if name.starts_with('$') {
+                        self.effects.0 |= Effects::BUILT;
+                    }
+                    if *name == "$" {
+                        self.effects.0 |= Effects::DOLLAR | Effects::DYNAMIC_DOLLAR;
+                    }
+                    Expr::Identifier((*name).into())
+                }
+            }
+            Node::Pointer => {
+                self.effects.0 |= Effects::NO_FOLD;
+                if self.aliases.is_empty() {
+                    self.effects.0 |= Effects::FAULT;
+                }
+                Expr::Pointer(0)
+            }
+            Node::Root => {
+                self.effects.0 |= Effects::READ | Effects::ROOT;
+                Expr::Root
+            }
+            Node::TemplateString(items) => {
+                self.effects.0 |= Effects::FAULT;
+                Expr::TemplateString(self.list(items))
+            }
+            Node::Array(items) => Expr::Array(self.list(items)),
+            Node::Object(items) => {
+                if items.iter().any(|(key, _)| !matches!(key, Node::String(_))) {
+                    self.effects.0 |= Effects::FAULT;
+                }
+                Expr::Object(self.pairs(items))
+            }
+            Node::Assignments { list, output } => {
+                self.effects.0 |= Effects::WRITE | Effects::FAULT;
+                Expr::Assignments {
+                    list: self.pairs(list),
+                    output: output.map(|n| self.save(n)),
+                }
+            }
+            Node::Closure { body, alias } => {
+                self.effects.0 |= Effects::NO_FOLD;
+                Expr::Closure(self.scoped(body, *alias))
+            }
+            Node::Parenthesized(inner) => Expr::Parenthesized(self.save(inner)),
+            Node::Member { node, property } => {
+                let base = self.save(node);
+                if let Node::String(field) = property {
+                    if matches!(node, Node::Identifier("$"))
+                        && zen_types::path::DotPath::plain(field)
+                    {
+                        self.effects.0 &= !Effects::DYNAMIC_DOLLAR;
+                    } else if base.effects.reads_dollar() && !zen_types::path::DotPath::plain(field)
+                    {
+                        self.effects.0 |= Effects::DYNAMIC_DOLLAR;
+                    }
+                } else {
+                    self.effects.0 |= Effects::FAULT;
+                }
+                Expr::Member {
+                    node: base,
+                    property: self.save(property),
+                }
+            }
+            Node::Slice { node, from, to } => {
+                self.effects.0 |= Effects::FAULT;
+                Expr::Slice {
+                    node: self.save(node),
+                    from: from.map(|n| self.save(n)),
+                    to: to.map(|n| self.save(n)),
+                }
+            }
+            Node::Interval {
+                left,
+                right,
+                left_bracket,
+                right_bracket,
+            } => {
+                self.effects.0 |= Effects::FAULT;
+                Expr::Interval {
+                    left: self.save(left),
+                    right: self.save(right),
+                    left_bracket: *left_bracket,
+                    right_bracket: *right_bracket,
+                }
+            }
+            Node::Conditional {
+                condition,
+                on_true,
+                on_false,
+            } => {
+                self.effects.0 |= Effects::GUARDED | Effects::FAULT;
+                Expr::Conditional {
+                    condition: self.save(condition),
+                    on_true: self.save(on_true),
+                    on_false: self.save(on_false),
+                }
+            }
+            Node::Unary { node, operator } => {
+                self.effects.0 |= Effects::FAULT;
+                Expr::Unary {
+                    node: self.save(node),
+                    operator: *operator,
+                }
+            }
+            Node::Binary {
+                left,
+                right,
+                operator,
+            } => {
+                self.effects.0 |= Effects::FAULT;
+                if matches!(operator, Operator::Logical(_)) {
+                    self.effects.0 |= Effects::GUARDED;
+                }
+                Expr::Binary {
+                    left: self.save(left),
+                    operator: *operator,
+                    right: self.save(right),
+                }
+            }
+            Node::FunctionCall { kind, arguments } => {
+                let effect = self.call(kind, arguments);
+                let draw = if effect == Effect::Random {
+                    let mut next = || {
+                        let n = self.next_draw;
+                        self.next_draw += 1;
+                        n
+                    };
+                    match &mut self.shared {
+                        Some(s) => *s.draws.entry(ptr).or_insert_with(next),
+                        None => next(),
+                    }
+                } else {
+                    0
+                };
+                let arguments = if matches!(kind, FunctionKind::Closure(_)) {
+                    self.effects.0 |= Effects::GUARDED;
+                    arguments
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| {
+                            if i == 1 && !matches!(n, Node::Closure { .. }) {
+                                self.scoped(n, None)
+                            } else {
+                                self.save(n)
+                            }
+                        })
+                        .collect()
+                } else {
+                    self.list(arguments)
+                };
+                Expr::FunctionCall {
+                    kind: kind.clone(),
+                    arguments,
+                    draw,
+                }
+            }
+            Node::MethodCall {
+                kind,
+                this,
+                arguments,
+            } => {
+                self.effects.0 |= Effects::FAULT;
+                if Effect::method(kind) != Effect::Pure {
+                    self.effects.0 |= Effects::CLOCK | Effects::NO_FOLD;
+                }
+                if matches!(kind, MethodKind::DateMethod(DateMethod::Format))
+                    && !match *arguments {
+                        [Node::String(s)] => Effect::formats(s),
+                        [] => true,
+                        _ => false,
+                    }
+                {
+                    self.effects.0 |= Effects::NO_FOLD;
+                }
+                Expr::MethodCall {
+                    kind: kind.clone(),
+                    this: self.save(this),
+                    arguments: self.list(arguments),
+                }
+            }
+            Node::Error { .. } => {
+                self.effects.0 |= Effects::NO_FOLD | Effects::FAULT;
+                Expr::Error
+            }
+        };
+        let effects = self.effects;
+        self.effects.0 |= parent.0;
+        let mut id = Id {
+            slot: u32::try_from(self.tree.nodes.len()).expect("expression is too large"),
+            effects,
+            kind: None,
+            element: None,
+        };
+        if let Some(info) = self.types.and_then(|types| types.get_type(node)) {
+            id.kind = Self::type_kind(&info.kind);
+            let ty = match &info.kind {
+                VariableType::Nullable(ty) => ty.as_ref(),
+                ty => ty,
+            };
+            if let VariableType::Array(inner) = ty {
+                id.element = Self::type_kind(inner);
+            }
+        }
+        if let Some(s) = &mut self.shared {
+            s.nodes.insert((ptr, s.scope), id);
+        }
+        self.tree.nodes.push(expr);
+        id
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Exports {
+    None,
+    Dollar,
+    DynamicDollar,
+    Object,
+    Named,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stages {
+    pub exports: Exports,
+    pub private_locals: bool,
+    independent: bool,
+    pub isolated: bool,
+}
+
+impl Stages {
+    pub(super) fn dynamic(self) -> Self {
+        Self {
+            exports: Exports::DynamicDollar,
+            independent: false,
+            ..self
+        }
+    }
+
+    pub(super) fn projects_outputs(self) -> bool {
+        self.independent
+    }
+
+    pub(super) fn resolve(mode: Mode, roots: &[(Box<str>, Id)]) -> Result<Self, CompilerError> {
+        let private_locals = roots.iter().any(|(_, id)| id.effects.assigns());
+        let nested = |named: bool| {
+            let used = |key: &str| !named || !key.is_empty();
+            roots.iter().any(|(a, _)| {
+                used(a)
+                    && roots
+                        .iter()
+                        .any(|(b, _)| used(b) && zen_types::path::DotPath::under(b, a))
+            })
+        };
+        let (exports, isolated) = match mode {
+            Mode::Cells => {
+                return Ok(Self {
+                    exports: Exports::None,
+                    private_locals: true,
+                    isolated: true,
+                    independent: false,
+                })
+            }
+            Mode::Named { isolated } => {
+                if private_locals || nested(true) {
+                    return Err(CompilerError::UnexpectedErrorNode);
+                }
+                (Exports::Named, isolated)
+            }
+            Mode::Object => (Exports::Object, false),
+            Mode::Outputs { chain } => {
+                let exports = if !chain {
+                    Exports::None
+                } else if private_locals
+                    || nested(false)
+                    || roots.iter().any(|(_, id)| id.effects.dynamic_dollar())
+                {
+                    Exports::DynamicDollar
+                } else {
+                    Exports::Dollar
+                };
+                (exports, false)
+            }
+        };
+        let independent = !private_locals
+            && matches!(exports, Exports::None | Exports::Dollar)
+            && roots
+                .iter()
+                .all(|(_, id)| !id.effects.reads_root() && !id.effects.reads_dollar());
+        Ok(Self {
+            exports,
+            private_locals,
+            isolated,
+            independent,
+        })
+    }
+}
+
+pub(super) enum Mode {
+    Cells,
+    Outputs { chain: bool },
+    Object,
+    Named { isolated: bool },
+}
+
+#[derive(Debug)]
+enum Input {
+    Single {
+        term: Term,
+        tree: Tree,
+        root: Id,
+    },
+    Entries {
+        stages: Stages,
+        tree: Arc<Tree>,
+        roots: Box<[(Box<str>, Id)]>,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct Plan {
+    input: Input,
+    pub labels: Box<[u64]>,
+}
+
+impl Plan {
+    pub(super) fn compile_node(
+        root: &Node,
+        hints: Option<&Hints>,
+    ) -> Result<Program, CompilerError> {
+        let mut capture = Capture {
+            shared: Some(Default::default()),
+            ..Default::default()
+        };
+        let root = capture.save(root);
+        LaneCompiler::build(&capture.tree, root, hints, false, 0)
+    }
+
+    pub fn single(term: Term, root: &Node, label: u64, types: Option<&TypesProvider>) -> Self {
+        let mut capture = Capture {
+            types,
+            shared: (!matches!(&term, Term::Text(_) | Term::Unary(_))).then(Default::default),
+            ..Default::default()
+        };
+        let root = capture.save(root);
+        Self {
+            input: Input::Single {
+                term,
+                tree: capture.tree,
+                root,
+            },
+            labels: if label == 0 {
+                Box::default()
+            } else {
+                Box::new([label])
+            },
+        }
+    }
+
+    pub fn term(&self) -> Option<&Term> {
+        match &self.input {
+            Input::Single { term, .. } => Some(term),
+            _ => None,
+        }
+    }
+
+    pub fn entries(
+        mode: Mode,
+        input: &[(&str, &Node)],
+        labels: &[u64],
+    ) -> Result<Self, CompilerError> {
+        let mut capture = Capture {
+            shared: Some(Default::default()),
+            ..Default::default()
+        };
+        let roots: Box<[(Box<str>, Id)]> = input
+            .iter()
+            .map(|(name, node)| {
+                capture.next_draw = 0;
+                if let Some(s) = &mut capture.shared {
+                    s.draws.clear();
+                    s.nodes.clear();
+                }
+                (Box::from(*name), capture.save(node))
+            })
+            .collect();
+        let stages = Stages::resolve(mode, &roots)?;
+        capture.tree.bind(stages.exports, &roots);
+        let labels = if labels.iter().any(|&x| x != 0) {
+            labels.into()
+        } else {
+            Box::default()
+        };
+        Ok(Self {
+            input: Input::Entries {
+                stages,
+                tree: Arc::new(capture.tree),
+                roots,
+            },
+            labels,
+        })
+    }
+
+    pub fn effects(&self, index: usize) -> Option<Effects> {
+        match &self.input {
+            Input::Single { root, .. } => (index == 0).then_some(root.effects),
+            Input::Entries { roots, .. } => roots.get(index).map(|(_, id)| id.effects),
+        }
+    }
+
+    pub fn lower(&self, hints: Option<&Hints>) -> Result<Program, CompilerError> {
+        match &self.input {
+            Input::Single { tree, root, .. } => LaneCompiler::build(
+                tree,
+                *root,
+                hints,
+                false,
+                self.labels.first().copied().unwrap_or_default(),
+            ),
+            Input::Entries {
+                stages,
+                tree,
+                roots,
+            } => LaneCompiler::stages(tree, roots, *stages, hints, &self.labels),
+        }
+    }
+    pub fn project(&self, indices: &[usize]) -> Option<Self> {
+        let Input::Entries {
+            stages,
+            roots,
+            tree,
+        } = &self.input
+        else {
+            return None;
+        };
+        if !stages.projects_outputs()
+            || indices.is_empty()
+            || indices.windows(2).any(|w| w[0] >= w[1])
+        {
+            return None;
+        }
+        let roots = indices
+            .iter()
+            .map(|&i| roots.get(i).cloned())
+            .collect::<Option<Box<[_]>>>()?;
+        let labels = if self.labels.is_empty() {
+            Box::default()
+        } else {
+            indices
+                .iter()
+                .map(|&i| self.labels.get(i).copied().unwrap_or(0))
+                .collect()
+        };
+        Some(Self {
+            input: Input::Entries {
+                stages: *stages,
+                roots,
+                tree: tree.clone(),
+            },
+            labels,
+        })
+    }
+
+    pub fn read(&self, index: usize) -> Option<(String, Option<Const>)> {
+        let Input::Entries {
+            roots,
+            tree,
+            stages,
+        } = &self.input
+        else {
+            return None;
+        };
+        if !stages.projects_outputs() {
+            return None;
+        }
+        let mut id = roots.get(index)?.1;
+        let mut fallback = None;
+        if let Expr::Binary {
+            left,
+            right,
+            operator: Operator::Logical(LogicalOperator::NullishCoalescing),
+        } = &tree[id]
+        {
+            fallback = Some(match &tree[*right] {
+                Expr::Bool(v) => Const::Bool(*v),
+                Expr::Number(v) => Const::Number(*v),
+                Expr::String(v) => Const::String(v.clone()),
+                _ => return None,
+            });
+            id = *left;
+        }
+        let mut path = Vec::new();
+        while let Expr::Member {
+            node: parent,
+            property: key,
+        } = &tree[id]
+        {
+            let Expr::String(name) = &tree[*key] else {
+                return None;
+            };
+            if !zen_types::path::DotPath::plain(name) {
+                return None;
+            }
+            path.push(name.as_ref());
+            id = *parent;
+        }
+        let Expr::Identifier(head) = &tree[id] else {
+            return None;
+        };
+        if head.starts_with(['$', '#']) || !zen_types::path::DotPath::plain(head) {
+            return None;
+        }
+        path.push(head);
+        path.reverse();
+        Some((path.join("."), fallback))
+    }
+}
+
+impl Tree {
+    pub fn split_at(&self, id: Id) -> Option<(Id, Arc<str>, usize)> {
+        use rust_decimal::prelude::ToPrimitive;
+        let Expr::Member { node, property } = self[id] else {
+            return None;
+        };
+        let Expr::Number(index) = self[property] else {
+            return None;
+        };
+        let Expr::FunctionCall {
+            kind: FunctionKind::Internal(InternalFunction::Split),
+            arguments,
+            ..
+        } = &self[node]
+        else {
+            return None;
+        };
+        let [input, sep] = arguments.as_ref() else {
+            return None;
+        };
+        let Expr::String(separator) = &self[*sep] else {
+            return None;
+        };
+        Some((*input, separator.clone(), index.to_usize()?))
+    }
+}

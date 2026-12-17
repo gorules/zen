@@ -23,7 +23,7 @@ impl fmt::Display for InputValidationError {
 }
 
 #[derive(Debug, Error)]
-pub enum EvaluationError {
+pub enum EvaluationError<T = crate::workspace::types::Trace> {
     #[error("policy '{0}' not found in workspace")]
     PolicyNotFound(Arc<str>),
 
@@ -41,6 +41,9 @@ pub enum EvaluationError {
 
     #[error("goal property '{0}' not found in policy")]
     GoalNotFound(Arc<str>),
+
+    #[error("V2 engine cannot evaluate this yet: {0}")]
+    Unsupported(Arc<str>),
 
     #[error(
         "missing required inputs [{}] for goals [{}]",
@@ -63,11 +66,11 @@ pub enum EvaluationError {
         block_id: Arc<str>,
         expression: Arc<str>,
         source: IsolateError,
-        partial_trace: Option<Box<crate::workspace::types::Trace>>,
+        partial_trace: Option<Box<T>>,
     },
 }
 
-impl EvaluationError {
+impl<T: serde::Serialize> EvaluationError<T> {
     pub fn serialize_into_map<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         match self {
             Self::PolicyNotFound(path) => {
@@ -93,6 +96,10 @@ impl EvaluationError {
             Self::GoalNotFound(name) => {
                 map.serialize_entry("kind", "GoalNotFound")?;
                 map.serialize_entry("goal", name)?;
+            }
+            Self::Unsupported(reason) => {
+                map.serialize_entry("kind", "Unsupported")?;
+                map.serialize_entry("reason", reason)?;
             }
             Self::MissingRequiredInputs { goals, missing } => {
                 map.serialize_entry("kind", "MissingRequiredInputs")?;

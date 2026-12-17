@@ -1,0 +1,431 @@
+// The same path may be a scalar, an empty object or absent in different rows.
+// Exercise reads as well as final assembly, including re-use of a child plan.
+{
+  name: "a sparse join keeps a written empty object alongside a scalar",
+  graph: {
+    nodes: [
+      {expression: "defaults", fields: {"item.detail": "{}"}},
+      {expression: "read", passThrough: true, fields: {kind: "type(item.detail)"}},
+    ],
+    edges: ["input -> read", "input -> defaults -> read", "read -> output"],
+  },
+  cases: [
+    [{item: {id: 1}}, {item: {id: 1, detail: {}}, kind: "object"}],
+    [{item: {id: 2, detail: 4}}, {item: {id: 2, detail: 4}, kind: "number"}],
+  ],
+}
+
+{
+  name: "a child can replace a scalar with an empty object",
+  decisions: {
+    reset: {nodes: [{expression: "clear", fields: {"item.detail": "{}"}}]},
+  },
+  graph: {
+    nodes: [
+      {decision: "call", key: "reset", passThrough: true},
+      {expression: "read", passThrough: true, fields: {kind: "type(item.detail)"}},
+    ],
+  },
+  cases: [
+    [{item: {detail: 7}}, {item: {detail: {}}, kind: "object"}],
+    [{item: {id: 8}}, {item: {id: 8, detail: {}}, kind: "object"}],
+  ],
+}
+
+{
+  name: "a first-hit table miss preserves the previous empty value",
+  graph: {
+    nodes: [
+      {expression: "init", passThrough: true, fields: {"item.detail": "{}"}},
+      {table: "set", passThrough: true, inputs: ["score"], outputs: ["item.detail"], rules: [["> 0", "42"]]},
+      {expression: "read", passThrough: true, fields: {kind: "type(item.detail)"}},
+    ],
+  },
+  cases: [
+    [{}, {item: {detail: {}}, kind: "object"}],
+    [{score: 1}, {score: 1, item: {detail: 42}, kind: "number"}],
+    [{score: -1}, {score: -1, item: {detail: {}}, kind: "object"}],
+  ],
+}
+
+{
+  name: "a child forwards an empty object even on its first call",
+  decisions: {
+    inspect: {nodes: [{expression: "read", passThrough: true, fields: {kind: "type(info)"}}]},
+  },
+  graph: {
+    nodes: [
+      {expression: "init", passThrough: true, fields: {info: "{}"}},
+      {decision: "call", key: "inspect", outputPath: "result"},
+    ],
+  },
+  cases: [
+    [{}, {result: {info: {}, kind: "object"}}],
+    [{info: 2}, {result: {info: {}, kind: "object"}}],
+    [{info: {id: 5}}, {result: {info: {id: 5}, kind: "object"}}],
+  ],
+}
+
+{
+  name: "empty roots before and after a scalar keep their input type",
+  graph: {nodes: [{expression: "read", fields: {kind: "type($nodes.input)"}}]},
+  cases: [
+    [{}, {kind: "object"}],
+    [7, {kind: "number"}],
+    [{}, {kind: "object"}],
+  ],
+}
+
+{
+  name: "a loop keeps empty root objects between whole child inputs",
+  decisions: {
+    inspect: {nodes: [{expression: "read", fields: {kind: "type($nodes.input)"}}]},
+  },
+  graph: {
+    nodes: [
+      {decision: "call", key: "inspect", inputField: "items", executionMode: "loop", outputPath: "types"},
+    ],
+  },
+  cases: [
+    [{items: [1, {}, "x"]}, {types: [{kind: "number"}, {kind: "object"}, {kind: "string"}]}],
+  ],
+}
+
+{
+  name: "an explicit nested null remains present when passed to a child",
+  decisions: {
+    inspect: {nodes: [{expression: "read", passThrough: true, fields: {count: "len(keys(info))"}}]},
+  },
+  graph: {
+    nodes: [
+      {expression: "init", passThrough: true, fields: {info: "{id: id, label: label}"}},
+      {decision: "call", key: "inspect", outputPath: "result"},
+    ],
+  },
+  cases: [
+    [{id: 4, label: "x"}, {result: {id: 4, label: "x", info: {id: 4, label: "x"}, count: 2}}],
+    [{id: 5}, {result: {id: 5, info: {id: 5, label: null}, count: 2}}],
+  ],
+}
+
+{
+  name: "a null input is distinct from an empty object in the input node",
+  graph: {nodes: [{expression: "inspect", fields: {kind: "type($nodes.input)"}}]},
+  cases: [
+    [null, {kind: "null"}],
+    [{}, {kind: "object"}],
+    [{a: 2}, {kind: "object"}],
+  ],
+}
+
+{
+  name: "a schema sees the empty object preserved by a table miss",
+  graph: {
+    nodes: [
+      {expression: "init", passThrough: true, fields: {detail: "{}"}},
+      {table: "assign", passThrough: true, inputs: ["score"], outputs: ["detail"], rules: [["> 0", "42"]]},
+      {output: "check", schema: {type: "object", required: ["detail"]}},
+    ],
+  },
+  cases: [
+    [{score: -1}, {score: -1, detail: {}}],
+    [{score: 1}, {score: 1, detail: 42}],
+  ],
+}
+
+{
+  name: "a new field preceding an empty object keeps its position in a child's keys",
+  decisions: {
+    inspect: {nodes: [{expression: "read", fields: {names: "keys($nodes.input)"}}]},
+  },
+  graph: {
+    nodes: [
+      {expression: "init", passThrough: true, fields: {first: "id", middle: "{}", last: "true"}},
+      {decision: "call", key: "inspect"},
+    ],
+  },
+  cases: [
+    [{id: null}, {names: ["id", "middle", "last", "$nodes"]}],
+    [{id: 4}, {names: ["id", "first", "middle", "last", "$nodes"]}],
+  ],
+}
+
+{
+  name: "cleaning a result leaves the child's input trace intact",
+  decisions: {
+    inspect: {nodes: [{expression: "read", fields: {view: "$nodes.input", kind: "type($nodes.input)"}}]},
+  },
+  graph: {nodes: [{decision: "call", key: "inspect", outputPath: "result"}]},
+  cases: [
+    [null, {result: {view: {}, kind: "object"}}],
+    [{}, {result: {view: {}, kind: "object"}}],
+  ],
+}
+
+{
+  name: "a sparse row can introduce fields between earlier keys",
+  graph: {
+    nodes: [
+      {expression: "inspect", fields: {names: "keys(info)", items: "values(info)"}},
+    ],
+  },
+  cases: [
+    [{info: {a: 5, c: 1}}, {names: ["a", "c"], items: [5, 1]}],
+    [{info: {a: 6, b: {}, c: 2}}, {names: ["a", "b", "c"], items: [6, {}, 2]}],
+    [{info: {b: null, c: 3}}, {names: ["b", "c"], items: [null, 3]}],
+  ],
+}
+
+{
+  name: "two collection columns accumulate separately and the last write wins",
+  graph: {nodes: [
+    {table: "classify", passThrough: true, inputs: ["points"], outputs: ["labels[]", "labels[]"],
+      rules: [["> 0", "points", "'positive'"], ["> 4", "'ignored'", "'high'"], ["== 0", "'ignored'", ""]]},
+  ]},
+  cases: [
+    [{points: 5}, {points: 5, labels: ["positive", "high"]}],
+    [{points: 1}, {points: 1, labels: ["positive"]}],
+    [{points: 0}, {points: 0, labels: []}],
+    [{points: -1, labels: ["old"]}, {points: -1, labels: ["old"]}],
+  ],
+}
+
+{
+  name: "a missed collection does not overwrite a previous write",
+  graph: {nodes: [
+    {table: "classify", passThrough: true, inputs: ["score"], outputs: ["results[]"], rules: [["> 0", "score"]]},
+  ]},
+  cases: [
+    [{score: 1}, {score: 1, results: [1]}],
+    [{score: 0}, {score: 0}],
+    [{score: -1, results: [9]}, {score: -1, results: [9]}],
+  ],
+}
+
+{
+  name: "a spaced access to an earlier expression observes its actual output",
+  graph: {nodes: [
+    {expression: "copy", fields: [["prior", "value"], ["seen", "$. prior"]]},
+  ]},
+  cases: [
+    [{value: {name: "ok"}}, {prior: {name: "ok"}, seen: {name: "ok"}}],
+    [{value: 3}, {prior: 3, seen: 3}],
+  ],
+}
+
+{
+  name: "a sparse overwrite appends only when the key is new",
+  graph: {nodes: [
+    {expression: "update", fields: {"obj.a": "4"}, passThrough: true},
+    {expression: "inspect", fields: {names: "keys(obj)", items: "values(obj)"}},
+  ]},
+  cases: [
+    [{obj: {a: 0, b: 1}}, {names: ["a", "b"], items: [4, 1]}],
+    [{obj: {b: 2}}, {names: ["b", "a"], items: [2, 4]}],
+  ],
+}
+
+{
+  name: "table outputs do not inherit assignments from another cell",
+  graph: {nodes: [
+    {table: "compute", inputs: [], outputs: ["first", "second"], rules: [["temp = score + 1; temp", "temp ?? 0"]]},
+  ]},
+  cases: [
+    [{score: 3}, {first: 4, second: 0}],
+    [{score: 3, temp: 9}, {first: 4, second: 9}],
+  ],
+}
+
+{
+  name: "a second explicit nested null deletes the first write before a join",
+  graph: {
+    nodes: [
+      {expression: "left", fields: {"state.score": "null"}, passThrough: true},
+      {expression: "clear", fields: {"state.score": "null"}, passThrough: true},
+      {expression: "right", fields: {"state.score": "7"}},
+    ],
+    edges: ["input -> left -> clear -> output", "input -> right -> output"],
+  },
+  cases: [
+    [{}, {state: {score: 7}}],
+    [{state: {other: 3}}, {state: {score: 7, other: 3}}],
+    [{state: {}}, {state: {score: 7}}],
+    [{state: null}, {state: {score: 7}}],
+  ],
+}
+
+{
+  name: "a child observes the insertion position for its own row",
+  decisions: {inspect: {nodes: [
+    {expression: "inspect", fields: {names: "keys($root)"}},
+  ]}},
+  graph: {nodes: [
+    {expression: "update", fields: {amount: "42"}, passThrough: true},
+    {decision: "read", key: "inspect"},
+  ]},
+  cases: [
+    [{amount: 1, name: "Ada"}, {names: ["amount", "name", "$nodes"]}],
+    [{name: "Ben"}, {names: ["name", "amount", "$nodes"]}],
+  ],
+}
+
+{
+  name: "a child can forward the parent input through another child before cleanup",
+  decisions: {
+    chain: {nodes: [
+      {decision: "save", key: "capture", passThrough: true},
+      {decision: "forward", key: "identity", passThrough: true},
+    ]},
+    capture: {nodes: [
+      {expression: "capture", fields: {"r.s": "$nodes.input.$nodes.input"}, passThrough: true},
+    ]},
+    identity: {nodes: []},
+  },
+  graph: {nodes: [
+    {decision: "chain", key: "chain"},
+    {expression: "read", fields: {value: "r.s"}},
+  ]},
+  cases: [
+    [{x: null}, {value: {x: null}}],
+    [{x: 1}, {value: {x: 1}}],
+  ],
+}
+
+{
+  name: "a long sequence of conditional updates preserves the last insertion position",
+  graph: {nodes: [
+    {expression: "one",   fields: {"obj.a": "clear == 1 ? null : 1"}, passThrough: true},
+    {expression: "two",   fields: {"obj.a": "clear == 2 ? null : 2"}, passThrough: true},
+    {expression: "three", fields: {"obj.a": "clear == 3 ? null : 3"}, passThrough: true},
+    {expression: "four",  fields: {"obj.a": "clear == 4 ? null : 4"}, passThrough: true},
+    {expression: "five",  fields: {"obj.a": "clear == 5 ? null : 5"}, passThrough: true},
+    {expression: "six",   fields: {"obj.a": "clear == 6 ? null : 6"}, passThrough: true},
+    {expression: "seven", fields: {"obj.a": "clear == 7 ? null : 7"}, passThrough: true},
+    {expression: "eight", fields: {"obj.a": "clear == 8 ? null : 8"}, passThrough: true},
+    {expression: "nine",  fields: {"obj.a": "9"}, passThrough: true},
+    {expression: "read", fields: {names: "keys(obj)", items: "values(obj)"}},
+  ]},
+  cases: [
+    [{clear: 0, obj: {a: 0, b: 1}}, {names: ["a", "b"], items: [9, 1]}],
+    [{clear: 1, obj: {a: 0, b: 2}}, {names: ["b", "a"], items: [2, 9]}],
+    [{clear: 8, obj: {a: 0, b: 3}}, {names: ["b", "a"], items: [3, 9]}],
+    [{clear: 0, obj: {b: 4}}, {names: ["b", "a"], items: [4, 9]}],
+  ],
+}
+
+{
+  name: "loop traces keep an object as one result per item",
+  graph: {
+    nodes: [
+      {expression: "calculate", inputField: "lines", executionMode: "loop", outputPath: "priced",
+        fields: {id: "id", detail: "{total: qty * 2, currency: 'EUR'}"}},
+    ],
+  },
+  cases: [
+    [{lines: [{id: 1, qty: 3}, {id: 2, qty: 4}]},
+      {priced: [{id: 1, detail: {total: 6, currency: "EUR"}}, {id: 2, detail: {total: 8, currency: "EUR"}}]}],
+    [{lines: []}, {priced: []}],
+  ],
+}
+
+{
+  name: "a failed comparison keeps the last reached field for the fallback output",
+  graph: {
+    nodes: [
+      {table: "price", inputs: ["qty", "label"], outputs: ["value"], rules: [
+        ["> 1", "'yes'", "99"],
+        ["", "", "{seen: $}"],
+      ]},
+    ],
+  },
+  cases: [
+    [{qty: "bad", label: "hold"}, {value: {seen: "bad"}}],
+    [{qty: 5, label: "hold"}, {value: {seen: "hold"}}],
+    [{qty: 5, label: "yes"}, {value: 99}],
+    [{}, {value: {seen: null}}],
+  ],
+}
+
+{
+  name: "a failed range check cannot discard a later collected value",
+  graph: {
+    nodes: [
+      {table: "offers", inputs: ["qty", "label"], outputs: ["offers[]"], rules: [
+        ["[2..6]", "'yes'", "99"],
+        ["", "", "{seen: $}"],
+      ]},
+    ],
+  },
+  cases: [
+    [{qty: false}, {offers: [{seen: false}]}],
+    [{qty: 3, label: "yes"}, {offers: [99, {seen: "yes"}]}],
+    [{qty: 9, label: "yes"}, {offers: [{seen: 9}]}],
+  ],
+}
+
+{
+  name: "a failed field leaves the previous reference available to the next rule",
+  graph: {
+    nodes: [
+      {table: "discount", inputs: ["qty + 2", "label"], outputs: ["value"], rules: [
+        ["", "'none'", "0"],
+        ["> 2", "'sale'", "1"],
+        ["", "", "{kept: $}"],
+      ]},
+    ],
+  },
+  cases: [
+    [{label: "prior"}, {value: {kept: "prior"}}],
+    [{label: 9, qty: null}, {value: {kept: 9}}],
+    [{label: "sale", qty: -1}, {value: {kept: 1}}],
+  ],
+}
+
+{
+  name: "a failed scalar lookup cannot add a collected item to a loop",
+  graph: {
+    nodes: [
+      {table: "price", executionMode: "loop", inputField: "lines", outputPath: "priced",
+       hit: "collect", inputs: ["price", "group"], outputs: ["seen"], rules: [
+        ["> 1", "'sale'", "99"],
+        ["", "", "$ ?? 'unset'"],
+      ]},
+    ],
+  },
+  cases: [
+    [{lines: [2, {}, {price: 3, group: "other"}]},
+     {priced: [[], [{seen: "unset"}], [{seen: "other"}]]}],
+    [{lines: []}, {priced: []}],
+  ],
+}
+
+{
+  name: "a table reads the original dollar key until a field sets a reference",
+  graph: {
+    nodes: [
+      {table: "account", inputs: [], outputs: ["value"], rules: [["$ ?? 'unset'"]]},
+    ],
+  },
+  cases: [
+    [{"$": 7}, {value: 7}],
+    [{}, {value: "unset"}],
+    [{"$": {id: "x"}}, {value: {id: "x"}}],
+  ],
+}
+
+{
+  name: "a local assignment in one output keeps the other output bound to the field",
+  graph: {
+    nodes: [
+      {table: "rate", inputs: ["amount"], outputs: ["rate", "seen"], rules: [
+        ["> 10", "3", "$"],
+        ["", "(tmp = 1; tmp)", "$ ?? 'unset'"],
+      ]},
+    ],
+  },
+  cases: [
+    [{amount: 1}, {rate: 1, seen: 1}],
+    [{amount: 20}, {rate: 3, seen: 20}],
+    [{}, {rate: 1, seen: "unset"}],
+  ],
+}

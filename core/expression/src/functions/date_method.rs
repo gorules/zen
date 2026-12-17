@@ -265,8 +265,8 @@ mod imp {
         let this = args.dynamic::<VmDate>(0)?;
         let format = args.ostr(1)?;
 
-        let formatted = this.format(format);
-        Ok(V::String((formatted).into()))
+        let formatted = this.format(format).context("Invalid date format")?;
+        Ok(V::String(formatted.into()))
     }
 
     pub fn start_of(args: Arguments) -> anyhow::Result<V> {

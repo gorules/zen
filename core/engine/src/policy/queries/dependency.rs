@@ -376,6 +376,10 @@ impl EvalGraph {
         self.writers.get(path)
     }
 
+    pub fn writers(&self) -> impl Iterator<Item = (&PropertyPath, &BlockRef)> {
+        self.writers.iter()
+    }
+
     pub fn demand_writers_for(&self, path: &str) -> &[BlockRef] {
         self.demand_writers
             .get(path)

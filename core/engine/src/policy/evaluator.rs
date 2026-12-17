@@ -41,7 +41,11 @@ pub(crate) struct EvalArtifact {
 }
 
 impl Db {
-    pub fn evaluate(&self, req: &EvaluateRequest) -> Result<EvaluationResult, EvaluationError> {
+    pub fn evaluate_at(
+        &self,
+        req: &EvaluateRequest,
+        now: Option<zen_expression::context::Instant>,
+    ) -> Result<EvaluationResult, EvaluationError> {
         if self.is_graph(&req.policy_path) {
             return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
         }
@@ -49,12 +53,14 @@ impl Db {
             return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
         }
         self.check_imports_resolved(&req.policy_path)?;
-        self.eval_artifact(&req.policy_path).evaluate(req, false)
+        self.eval_artifact(&req.policy_path)
+            .evaluate(req, false, now)
     }
 
     pub fn enhance_trace(
         &self,
         req: &EvaluateRequest,
+        now: Option<zen_expression::context::Instant>,
     ) -> Result<EvaluationResult, EvaluationError> {
         if self.is_graph(&req.policy_path) {
             return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
@@ -65,7 +71,8 @@ impl Db {
         self.check_imports_resolved(&req.policy_path)?;
         let mut req = req.clone();
         req.trace = true;
-        self.eval_artifact(&req.policy_path).evaluate(&req, true)
+        self.eval_artifact(&req.policy_path)
+            .evaluate(&req, true, now)
     }
 
     fn check_imports_resolved(&self, entry: &Arc<str>) -> Result<(), EvaluationError> {
@@ -99,6 +106,7 @@ impl EvalArtifact {
         key: &str,
         input: Variable,
         trace: bool,
+        now: Option<zen_expression::context::Instant>,
     ) -> Result<EvaluationResult, EvaluationError> {
         let request = EvaluateRequest {
             policy_path: Arc::from(key),
@@ -106,13 +114,14 @@ impl EvalArtifact {
             goals: Vec::new(),
             trace,
         };
-        self.evaluate(&request, false)
+        self.evaluate(&request, false, now)
     }
 
     pub(crate) fn evaluate(
         &self,
         req: &EvaluateRequest,
         extras: bool,
+        now: Option<zen_expression::context::Instant>,
     ) -> Result<EvaluationResult, EvaluationError> {
         let start = Instant::now();
 
@@ -138,7 +147,7 @@ impl EvalArtifact {
         } else {
             req.goals.clone()
         };
-        let mut driver = Driver::new(self, &store, &req.policy_path, req.trace, extras);
+        let mut driver = Driver::new(self, &store, &req.policy_path, req.trace, extras, now);
         let outcome = roots.iter().try_for_each(|root| driver.demand(root));
 
         let trace = req.trace.then(|| Trace {
@@ -257,7 +266,7 @@ impl EvalArtifact {
     }
 }
 
-struct Driver<'a> {
+pub(crate) struct Driver<'a> {
     artifact: &'a EvalArtifact,
     store: &'a Variable,
     env: Variable,
@@ -270,14 +279,14 @@ struct Driver<'a> {
     executions: Vec<BlockExecution>,
 }
 
-enum Pick {
+pub(crate) enum Pick {
     Unconditional,
     Match(MatchSelection),
     Table(TableSelection),
 }
 
 impl Pick {
-    fn collect_reads(&self, plan: &BlockReadPlan, out: &mut Vec<Arc<str>>) {
+    pub(crate) fn collect_reads(&self, plan: &BlockReadPlan, out: &mut Vec<Arc<str>>) {
         match self {
             Pick::Match(selection) => {
                 if let Some(arm_id) = &selection.matched_arm {
@@ -296,20 +305,20 @@ impl Pick {
     }
 }
 
-struct PhaseScope {
-    scoped: Variable,
-    entity_key: Rc<str>,
+pub(crate) struct PhaseScope {
+    pub(crate) scoped: Variable,
+    pub(crate) entity_key: Rc<str>,
 }
 
 impl PhaseScope {
-    fn new(store: &Variable, entity_key: Rc<str>) -> Self {
+    pub(crate) fn new(store: &Variable, entity_key: Rc<str>) -> Self {
         Self {
             scoped: store.depth_clone(1),
             entity_key,
         }
     }
 
-    fn bind(
+    pub(crate) fn bind(
         &self,
         instance: &Variable,
         owner_binding: &Option<(String, Variable)>,
@@ -357,7 +366,7 @@ impl PhaseScope {
     }
 }
 
-enum InstanceSlot {
+pub(crate) enum InstanceSlot {
     Direct,
     Wrapped {
         wrapper: Variable,
@@ -366,7 +375,7 @@ enum InstanceSlot {
 }
 
 impl InstanceSlot {
-    fn write_back(&self, instance: &Variable) {
+    pub(crate) fn write_back(&self, instance: &Variable) {
         let Self::Wrapped {
             wrapper,
             synthetic_owner,
@@ -417,10 +426,13 @@ impl<'a> Driver<'a> {
         entry: &'a Arc<str>,
         trace: bool,
         extras: bool,
+        now: Option<zen_expression::context::Instant>,
     ) -> Self {
         Self {
             isolate: Rc::new(RefCell::new(
-                Isolate::new().with_cache(Some(artifact.opcode_cache.clone())),
+                Isolate::new()
+                    .with_cache(Some(artifact.opcode_cache.clone()))
+                    .with_now(now),
             )),
             artifact,
             store,
@@ -507,7 +519,10 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn select_pick(rule: &Block, ctx: &ExecutionContext) -> Result<Pick, ExecutionError> {
+    pub(crate) fn select_pick(
+        rule: &Block,
+        ctx: &ExecutionContext,
+    ) -> Result<Pick, ExecutionError> {
         match &rule.kind {
             BlockKind::Match(m) => m.select(ctx).map(Pick::Match),
             BlockKind::DecisionTable(d) => d.select(ctx).map(Pick::Table),
@@ -515,7 +530,7 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn commit_pick(
+    pub(crate) fn commit_pick(
         rule: &Block,
         ctx: &ExecutionContext,
         pick: &Pick,
@@ -533,6 +548,7 @@ impl<'a> Driver<'a> {
         let isolate = Rc::clone(&self.isolate);
         let env = self.env.shallow_clone();
         let ctx = ExecutionContext {
+            writes: None,
             store: self.store,
             policy_path: &owner.policy_path,
             block_id: &rule.id,
@@ -615,6 +631,7 @@ impl<'a> Driver<'a> {
                         continue;
                     };
                     let ctx = ExecutionContext {
+                        writes: None,
                         store: &phase.scoped,
                         policy_path: &owner.policy_path,
                         block_id: &rule.id,
@@ -656,6 +673,7 @@ impl<'a> Driver<'a> {
             };
             let write_log = (self.trace && self.extras).then(|| RefCell::new(Vec::new()));
             let ctx = ExecutionContext {
+                writes: None,
                 store: &phase.scoped,
                 policy_path: &owner.policy_path,
                 block_id: &rule.id,
@@ -720,7 +738,7 @@ impl<'a> Driver<'a> {
 }
 
 impl Block {
-    fn operand_values(
+    pub(crate) fn operand_values(
         extras: bool,
         reads: &[PropertyRead],
         store: &Variable,

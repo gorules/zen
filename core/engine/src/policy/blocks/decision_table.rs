@@ -931,8 +931,12 @@ impl DecisionTableIr {
                 scalar_written.insert(col.field.clone());
             }
         }
-        for (field, values) in collected {
-            cx.write(&field, Variable::from_array(values));
+        if let Some(writes) = cx.writes {
+            writes.collected(cx, self, collected);
+        } else {
+            for (field, values) in collected {
+                cx.write(&field, Variable::from_array(values));
+            }
         }
 
         let extras = selection
@@ -943,6 +947,17 @@ impl DecisionTableIr {
             });
 
         Ok(BlockTrace::DecisionTable {
+            matched_ids: selection
+                .matched_rows
+                .iter()
+                .map(|row| {
+                    self.rules
+                        .get(*row as usize)
+                        .and_then(|rule| rule.get(ROW_ID_KEY))
+                        .filter(|id| !id.is_empty())
+                        .cloned()
+                })
+                .collect(),
             matched_rows: selection.matched_rows.clone(),
             evaluations,
             extras,
@@ -1029,7 +1044,7 @@ impl DecisionTableIr {
             .map(ColumnRef::Output)
     }
 
-    fn table_index(&self) -> Option<&TableIndex> {
+    pub(crate) fn table_index(&self) -> Option<&TableIndex> {
         self.index
             .get_or_init(|| TableIndex::build(&self.inputs, &self.rules))
             .as_ref()

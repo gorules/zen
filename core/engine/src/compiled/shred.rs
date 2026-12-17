@@ -95,6 +95,13 @@ pub(crate) struct Shred {
     pub items: Option<Rc<[u64]>>,
 }
 
+// A distinct key per record turns a linear input into a quadratic matrix.
+// Use the existing whole-value path when both the allocation and the
+// amplification over the observed record width are large.
+fn too_sparse(rows: usize, columns: usize, width: usize) -> bool {
+    columns > width.max(1).saturating_mul(16) && rows.saturating_mul(columns) > (1 << 20)
+}
+
 impl Shredder {
     pub(crate) fn new(rows: usize) -> Self {
         Self {
@@ -153,11 +160,17 @@ impl Shredder {
 
     pub(crate) fn rows(inputs: &[Variable]) -> Shelved {
         let mut shredder = Self::new(inputs.len());
+        let mut widest = 0;
         for (row, input) in inputs.iter().enumerate() {
             if matches!(input, Variable::Null) {
                 return Shelved::whole(inputs);
             }
+            let start = shredder.columns.len();
             shredder.kept(input, 0, row);
+            widest = widest.max(shredder.columns.len() - start);
+            if too_sparse(inputs.len(), shredder.columns.len(), widest) {
+                return Shelved::whole(inputs);
+            }
         }
         // Empty roots are implicit only in a field layout. Once a row needs a
         // whole value, missing root slots must retain the original objects.
@@ -1324,6 +1337,9 @@ impl ListBuilder {
                 map.len()
             }
         };
+        if too_sparse(self.capacity, self.fields.len(), touched) {
+            return None;
+        }
         if touched != self.fields.len() {
             self.fields
                 .iter_mut()
@@ -1427,6 +1443,10 @@ impl ListBuilder {
                     let known = self.shapes.len();
                     let layout = self.layout(map.shape()?)?;
                     let slots = &self.shapes[layout].1;
+                    if layout >= known && too_sparse(self.capacity, self.fields.len(), slots.len())
+                    {
+                        return Some(None);
+                    }
                     if layout >= known
                         && slots
                             .iter()
@@ -1554,6 +1574,9 @@ impl Shred {
                 let field = match names.iter().position(|name| name.as_ref() == key) {
                     Some(field) => field,
                     None => {
+                        if too_sparse(len, names.len() + 1, values.len()) {
+                            return None;
+                        }
                         names.push(Arc::from(key));
                         cells.push((vec![Variable::Null; len], vec![0u64; len.div_ceil(64)]));
                         names.len() - 1
@@ -1939,6 +1962,31 @@ mod tests {
             .iter()
             .map(|(path, _)| path.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn distinct_keys_per_item_fall_back_without_losing_rows() {
+        let inputs: Vec<_> = (0..1100)
+            .map(|i| Variable::from(json!({format!("field{i}"): i})))
+            .collect();
+        let rows = Shredder::rows(&inputs);
+        assert_eq!(paths(&rows), [""]);
+        for at in [0, 549, 1099] {
+            assert_eq!(rows.fields[0].1.get(at).to_value(), inputs[at].to_value());
+        }
+        let lists = [Variable::from_array(inputs)];
+        let column = Column::new(Values::Any(&lists));
+        assert!(Shred::plain(&column).is_none());
+        for shred in [
+            Shred::of(&column, 1),
+            Shred::entity(&column, 1),
+            Shred::sparse(&column, 1),
+        ] {
+            if let Some(shred) = shred {
+                assert_eq!(shred.hosted.as_ref(), &[0]);
+                assert_eq!(shred.frame.children, 0);
+            }
+        }
     }
 
     #[test]

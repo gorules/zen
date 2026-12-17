@@ -1,7 +1,7 @@
 //! Graph fields that read a preceding reference depend on which earlier
 //! cells were reached and whether the field evaluated successfully. Only a
 //! successful field lookup is cached. A later rule can retry after a miss.
-use super::{Bound, Table, TableOut};
+use super::{Bound, Table, TableIr, TableOut};
 use crate::nodes::decision_table::{index::TableIndex, DecisionTableNodeHandler};
 use smallvec::SmallVec;
 use zen_expression::{lane::SourceInfo, Isolate, Variable};
@@ -40,13 +40,14 @@ impl Table {
         self.ordered.is_some()
     }
 
-    pub fn order_fields(mut self, table: &DecisionTableContent) -> Self {
+    pub fn graph(site: &str, table: &DecisionTableContent) -> Result<Self, String> {
         let sequential = table
             .inputs
             .iter()
             .filter_map(|i| i.field.as_deref())
             .any(|s| {
-                (s.contains('$') && SourceInfo::reads_dollar(s))
+                (s.contains('$')
+                    && (SourceInfo::reads_dollar(s) || SourceInfo::whole_root(s, false)))
                     || s.contains('#')
                     || s.contains(';')
             })
@@ -62,19 +63,20 @@ impl Table {
                         .windows(2)
                         .any(|pair| pair[0] == b'#' && pair[1].is_ascii_digit())
             });
-        if sequential
+        let ordered = sequential
             || table
                 .inputs
                 .iter()
-                .any(|i| table.outputs.iter().any(|o| o.id == i.id))
-        {
-            self.ordered = Some(Box::new(Ordered {
+                .any(|i| table.outputs.iter().any(|o| o.id == i.id));
+        let mut compiled = Self::compile_fields(TableIr::graph(table).at(site), ordered)?;
+        if ordered {
+            compiled.ordered = Some(Box::new(Ordered {
                 content: table.clone(),
                 index: None,
             }));
-            self.stable = false;
+            compiled.stable = false;
         }
-        self
+        Ok(compiled)
     }
 
     pub(super) fn walk(&self, ordered: &Ordered, bound: &Bound) -> Vec<TableOut> {

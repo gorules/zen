@@ -232,7 +232,11 @@ impl Table {
     }
 
     pub fn compile(ir: TableIr) -> Result<Self, String> {
-        let (ir, guards) = ir.resolved();
+        Self::compile_fields(ir, false)
+    }
+
+    fn compile_fields(ir: TableIr, sequential: bool) -> Result<Self, String> {
+        let (ir, guards) = ir.resolved(sequential);
         let (ir, origins) = Self::reachable(ir);
         let rules = ir.rules.len();
         let words = rules.div_ceil(64).max(1);

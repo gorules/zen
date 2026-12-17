@@ -237,7 +237,7 @@ impl<'t> TableIr<'t> {
         self.rules.iter().map(|rule| self.cell(rule, id)).collect()
     }
 
-    pub(super) fn resolved(mut self) -> (Self, Guards) {
+    pub(super) fn resolved(mut self, sequential: bool) -> (Self, Guards) {
         self.ids = self
             .raw
             .iter()
@@ -259,6 +259,12 @@ impl<'t> TableIr<'t> {
                     .collect()
             })
             .collect();
+        // Ordered graph tables bind $ as each cell is reached. Keep the original
+        // programs for dependency analysis, but never expand all earlier paths
+        // into a guard tree that the ordered evaluator cannot use.
+        if sequential {
+            return (self, Guards::default());
+        }
         let ids: Vec<(usize, &Arc<str>)> = self
             .inputs
             .iter()

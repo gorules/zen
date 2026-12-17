@@ -4,7 +4,7 @@ use crate::compiled::graph::schedule::Replay;
 use crate::compiled::graph::{CompiledGraph, Invalid};
 use crate::compiled::host::graph::graph::DecisionGraph;
 use crate::compiled::pinning::Located;
-use crate::compiled::table::{Table, TableIr};
+use crate::compiled::table::Table;
 use crate::decision_graph::schema_dict;
 use crate::model::DecisionNodeKind;
 use std::sync::{Arc, OnceLock};
@@ -455,8 +455,8 @@ impl CompiledGraph {
             Ok(transform) => transform,
             Err(why) => return Ok(Kind::Fail(Arc::from(why))),
         };
-        let body = match Table::compile(TableIr::graph(content).at(node)) {
-            Ok(table) => Body::Table(Box::new(table.order_fields(content))),
+        let body = match Table::graph(node, content) {
+            Ok(table) => Body::Table(Box::new(table)),
             Err(e) if transform.looped => Body::Invalid(Arc::from(e)),
             Err(e) => return Err(e),
         };

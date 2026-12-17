@@ -700,8 +700,8 @@ impl LaneRunner {
         Self::default()
     }
 
-    /// For graph execution only. The caller supplies row-private scopes
-    /// shared with other nodes. Never use this with borrowed request data.
+    /// An owned scope is private to a graph row or a stateful session.
+    /// Never mark borrowed request data as owned.
     #[doc(hidden)]
     pub fn with_graph_inputs(mut self, owned: bool, traced: bool) -> Self {
         self.graph = GraphRun { owned, traced };

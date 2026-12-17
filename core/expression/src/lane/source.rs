@@ -274,7 +274,8 @@ impl SourceInfo {
             Node::FunctionCall {
                 kind:
                     FunctionKind::Internal(
-                        InternalFunction::Len
+                        InternalFunction::Rand
+                        | InternalFunction::Len
                         | InternalFunction::Sum
                         | InternalFunction::Avg
                         | InternalFunction::Min

@@ -194,7 +194,9 @@ impl Session {
         context: &EvaluationContext,
         scope: &Scope,
     ) -> Result<Variable, IsolateError> {
-        let mut runner = Self::RUNNER.take();
+        // A session owns one persistent scope. Aliases and cached references
+        // must see writes made by earlier expressions in the same session.
+        let mut runner = Self::RUNNER.take().with_graph_inputs(true, false);
         let result = runner.evaluate_one(program, context, scope);
         Self::RUNNER.set(runner);
         result

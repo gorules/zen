@@ -110,6 +110,9 @@ impl Stripped {
     }
 }
 
+// Object key order can vary across execution modes. Arrays remain ordered.
+type PolicyOutcome = Result<Value, String>;
+
 struct Policies;
 
 impl Policies {
@@ -131,18 +134,19 @@ impl Policies {
         }
     }
 
-    fn text(result: Result<EvaluationResult, zen_engine::policy::EvaluationError>) -> String {
-        match result {
-            Ok(result) => serde_json::to_string(&result.output).unwrap(),
-            Err(error) => format!("ERR {error:?}"),
-        }
+    fn outcome(
+        result: Result<EvaluationResult, zen_engine::policy::EvaluationError>,
+    ) -> PolicyOutcome {
+        result
+            .map(|r| serde_json::to_value(r.output).unwrap())
+            .map_err(|error| format!("{error:?}"))
     }
 
     fn columnar(
         ws: &PolicyWorkspace,
         columns: &zen_expression::lane::Columns,
         rows: usize,
-    ) -> Vec<String> {
+    ) -> Vec<PolicyOutcome> {
         let output = ws
             .evaluate_columns_pinned(
                 &Arc::from("p"),
@@ -153,19 +157,19 @@ impl Policies {
             .unwrap();
         (0..rows)
             .map(|row| match output.errors[row].as_deref() {
-                Some(EvaluationError::Policy(error)) => format!("ERR {error:?}"),
-                Some(error) => format!("ERR {error:?}"),
-                None => serde_json::to_string(&output.row(row)).unwrap(),
+                Some(EvaluationError::Policy(error)) => Err(format!("{error:?}")),
+                Some(error) => Err(format!("{error:?}")),
+                None => Ok(serde_json::to_value(output.row(row)).unwrap()),
             })
             .collect()
     }
 
     fn mismatches(label: &str, doc: Value, inputs: &[Value]) -> Vec<String> {
         let ws = Self::workspace(doc);
-        let driver: Vec<String> = inputs
+        let driver: Vec<PolicyOutcome> = inputs
             .iter()
             .map(|input| {
-                Self::text(ws.evaluate_with_driver(
+                Self::outcome(ws.evaluate_with_driver(
                     &Self::request(input, false),
                     crate::support::Clock::now(),
                 ))
@@ -174,7 +178,7 @@ impl Policies {
         let single = inputs
             .iter()
             .map(|input| {
-                Self::text(ws.evaluate_pinned(
+                Self::outcome(ws.evaluate_pinned(
                     &Self::request(input, false),
                     &crate::support::Clock::options(),
                 ))
@@ -187,7 +191,7 @@ impl Policies {
         let batch = ws
             .evaluate_batch_pinned(&requests, &crate::support::Clock::options())
             .into_iter()
-            .map(Self::text)
+            .map(Self::outcome)
             .collect();
         let columns = match Built::nested(inputs) {
             Some(built) => {
@@ -199,14 +203,14 @@ impl Policies {
         };
         [("single", single), ("batch", batch), ("columns", columns)]
             .into_iter()
-            .flat_map(|(path, got): (&str, Vec<String>)| {
+            .flat_map(|(path, got): (&str, Vec<PolicyOutcome>)| {
                 driver
                     .iter()
                     .zip(got)
                     .enumerate()
                     .filter(|(_, (want, got))| *want != got)
                     .map(move |(row, (want, got))| {
-                        format!("{label} {path} row {row}:\n  driver {want}\n  {path} {got}")
+                        format!("{label} {path} row {row}:\n  driver {want:?}\n  {path} {got:?}")
                     })
                     .collect::<Vec<_>>()
             })
@@ -994,7 +998,13 @@ fn policy_collects_in_output_order() {
             })
             .collect()
     };
-    let output = Policies::text(ws.evaluate_pinned(&request, &crate::support::Clock::options()));
+    let ordered = || {
+        let result = ws
+            .evaluate_pinned(&request, &crate::support::Clock::options())
+            .unwrap();
+        serde_json::to_string(&result.output).unwrap()
+    };
+    let output = ordered();
     let log = writes(
         ws.enhance_trace_pinned(&request, &crate::support::Clock::options())
             .unwrap(),
@@ -1003,7 +1013,6 @@ fn policy_collects_in_output_order() {
         log,
         ["/order/a", "/order/b", "/order/c", "/order/d", "/order/e"]
     );
-    let unordered = |text: &str| serde_json::from_str::<Value>(text).ok();
     let driven = || Policies::request(&json!({ "order": { "amount": 1 } }), true);
     let mut driver_log = writes(
         ws.enhance_trace_with_driver(&driven(), crate::support::Clock::now())
@@ -1012,17 +1021,12 @@ fn policy_collects_in_output_order() {
     driver_log.sort();
     assert_eq!(driver_log, log);
     assert_eq!(
-        unordered(&Policies::text(
-            ws.evaluate_with_driver(&driven(), crate::support::Clock::now())
-        )),
-        unordered(&output)
+        Policies::outcome(ws.evaluate_with_driver(&driven(), crate::support::Clock::now()))
+            .unwrap(),
+        serde_json::from_str::<Value>(&output).unwrap()
     );
     for run in 0..32 {
-        assert_eq!(
-            Policies::text(ws.evaluate_pinned(&request, &crate::support::Clock::options())),
-            output,
-            "run {run}: output order"
-        );
+        assert_eq!(ordered(), output, "run {run}: output order");
         assert_eq!(
             writes(
                 ws.enhance_trace_pinned(&request, &crate::support::Clock::options())

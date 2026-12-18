@@ -1,9 +1,10 @@
 //! Relocation for owned Lane IR. The source program may itself be a
 //! projection. Copy only the expression's child-first span, with its type,
 //! effect, and site information. Bind stage links in the destination.
-use super::{Expr, Id, Input, Link, Mode, Plan, Stages, Tree};
+use super::{Effects, Expr, Id, Input, Link, Mode, Plan, Stages, Tree};
 use crate::compiler::CompilerError;
-use crate::lane::region::Source;
+use crate::lane::region::{Arm, Source};
+use crate::lexer::{ComparisonOperator, Operator};
 use crate::IsolateError;
 use std::sync::Arc;
 
@@ -93,6 +94,88 @@ impl Tree {
         Ok(root)
     }
 
+    pub(in crate::lane) fn site(&self, node: Id) -> Option<u32> {
+        let i = self
+            .sites
+            .binary_search_by_key(&node.slot, |&(key, _)| key)
+            .ok()?;
+        Some(self.sites[i].1)
+    }
+
+    fn push_expr(&mut self, expr: Expr, effects: Effects) -> Result<Id, CompilerError> {
+        let slot =
+            u32::try_from(self.nodes.len()).map_err(|_| CompilerError::UnexpectedErrorNode)?;
+        self.nodes.push(expr);
+        Ok(Id {
+            slot,
+            effects,
+            kind: None,
+            element: None,
+        })
+    }
+
+    fn arm(&mut self, plan: &Plan, site: u32) -> Result<Id, CompilerError> {
+        let (tree, id) = plan.fragment(0).ok_or(CompilerError::UnexpectedErrorNode)?;
+        let root = self.append(tree, id)?;
+        if root.effects.may_fail() {
+            self.sites.push((root.slot, site));
+        }
+        Ok(root)
+    }
+
+    fn choice(&mut self, arms: &[Arm]) -> Result<Id, CompilerError> {
+        let mut branches = Vec::with_capacity(arms.len());
+        let mut tail = None;
+        for arm in arms {
+            let condition = if let Some(test) = &arm.test {
+                let left = self.arm(test, arm.site)?;
+                let right = self.push_expr(Expr::Bool(true), Effects::default())?;
+                // A policy arm hits only on a boolean true.
+                Some(self.push_expr(
+                    Expr::Binary {
+                        left,
+                        right,
+                        operator: Operator::Comparison(ComparisonOperator::Equal),
+                    },
+                    Effects(left.effects.0 | Effects::FAULT),
+                )?)
+            } else {
+                None
+            };
+            let value = match &arm.value {
+                Some(value) => self.arm(value, arm.site + 1)?,
+                None => self.push_expr(Expr::Null, Effects::default())?,
+            };
+            let Some(condition) = condition else {
+                tail = Some(value);
+                break;
+            };
+            branches.push((condition, value));
+        }
+        let mut rest = match tail {
+            Some(value) => value,
+            None => self.push_expr(Expr::Null, Effects::default())?,
+        };
+        for (condition, on_true) in branches.into_iter().rev() {
+            let effects = Effects(
+                condition.effects.0
+                    | on_true.effects.0
+                    | rest.effects.0
+                    | Effects::GUARDED
+                    | Effects::FAULT,
+            );
+            rest = self.push_expr(
+                Expr::Conditional {
+                    condition,
+                    on_true,
+                    on_false: rest,
+                },
+                effects,
+            )?;
+        }
+        Ok(rest)
+    }
+
     // Only immutable literals can cross a commit without observing field
     // identity, null deletion, a fault or a draw. Do this before computing
     // last uses so the producer register can be released immediately.
@@ -144,9 +227,9 @@ impl Plan {
                         plan.labels.get(*at).copied().unwrap_or(0),
                     )
                 }
+                Source::Choice(arms) if isolated => (tree.choice(arms)?, 0),
+                Source::Choice(_) => return Err(CompilerError::UnexpectedErrorNode.into()),
                 Source::Term(term) => {
-                    // Synthetic conditions such as a composed match have
-                    // no pre-existing single expression to relocate.
                     let plan = crate::lane::with_arena(|arena| {
                         let node = term.node(arena)?;
                         Ok::<_, IsolateError>(Plan::entries(Mode::Cells, &[("", node)], &[])?)

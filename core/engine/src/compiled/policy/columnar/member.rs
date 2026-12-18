@@ -397,14 +397,24 @@ impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn sequential(&self, at: usize, block: usize) -> bool {
         let entity = &self.sheet.entities[at];
         Self::block(self.plan, block).is_some_and(|(programs, keys)| {
-            programs.any(|program| {
+            let observes_write = |program: &LaneProgram| {
                 self.visible(at, program)
                     || program
                         .program()
                         .reads()
                         .any(|key| key == entity.path.as_ref())
                         && !Self::siblings(program, &entity.path, &entity.name, &keys)
-            })
+            };
+            // The selection instruction has already tested every member.
+            // Only publication can observe writes to earlier siblings.
+            match programs {
+                Programs::Table(table) => table
+                    .picked()
+                    .iter()
+                    .flat_map(|output| output.cells.iter().flatten())
+                    .any(observes_write),
+                Programs::Native(_) => programs.any(observes_write),
+            }
         })
     }
 
@@ -784,11 +794,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         outs.iter_mut()
             .for_each(zen_expression::lane::Output::prefer_text);
         (leaves, failed)
-    }
-
-    pub(super) fn member_raise(&mut self, blocks: &[usize], parents: &[usize], failed: &[bool]) {
-        self.staged(blocks, parents);
-        self.member_fail(parents, failed);
     }
 
     fn members_raised(

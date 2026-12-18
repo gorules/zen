@@ -430,7 +430,7 @@ impl Executor {
                 f.bits[d] = (f.bits[d] & !active) | bits;
                 f.boxed[d] = (f.boxed[d] & !active) | boxed;
             }
-            Op::Stage { index } => f.stage = *index,
+            Op::Stage { index } | Op::FaultSite { index } => f.stage = *index,
             Op::Num { dst, op, a, b } => Self::num(*op, *dst, *a, *b, active, f),
             Op::Quotient {
                 dst,
@@ -1413,6 +1413,7 @@ impl Executor {
             }
             Op::Branch { .. }
             | Op::Stage { .. }
+            | Op::FaultSite { .. }
             | Op::Num { .. }
             | Op::Quotient { .. }
             | Op::Cmp { .. }

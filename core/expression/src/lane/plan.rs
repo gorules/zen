@@ -155,6 +155,8 @@ pub(super) enum Expr {
 pub(super) struct Tree {
     nodes: Vec<Expr>,
     links: Vec<(u32, Link)>,
+    // Sparse diagnostic labels for expressions within an isolated stage.
+    sites: Vec<(u32, u32)>,
     // Output projection here is physical. Even a dead stage must execute
     // in source order, since it can raise a row-local fault.
     pub(super) exports: Option<Box<[bool]>>,

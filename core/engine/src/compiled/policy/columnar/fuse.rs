@@ -1,6 +1,6 @@
 use super::access::Access;
 use super::lane::Inputs;
-use super::{Pass, Sheet};
+use super::{Pass, Sheet, Stage};
 use crate::compiled::census::Census;
 use crate::compiled::core::special::Shared;
 use crate::compiled::leaf::{Array, Bits, Leaf, Store};
@@ -12,7 +12,7 @@ use crate::policy::blocks::{AssertionIr, BlockKind};
 use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use zen_expression::lane::{LaneProgram, Region, Term};
+use zen_expression::lane::{LaneProgram, Region};
 
 type Lanes = Shared<Vec<usize>, Option<Arc<Fused>>>;
 
@@ -175,6 +175,7 @@ pub(crate) struct Fused {
     pub program: LaneProgram,
     inputs: Option<Inputs>,
     pub sinks: Vec<Sink>,
+    sites: Box<[Stage]>,
 }
 
 pub(super) enum Sink {
@@ -206,13 +207,6 @@ impl Unit {
         }
         if !plain {
             return Err("program needs row scope");
-        }
-        if matches!(native, Native::Match { .. })
-            && programs
-                .iter()
-                .any(|p| p.effects(0).is_none_or(|e| e.may_fail()))
-        {
-            return Err("match needs arm fault labels");
         }
         let reads = programs.iter().flat_map(|p| p.program().read_sites());
         Ok(Self {
@@ -250,7 +244,19 @@ impl Fused {
     fn compile(plan: &PolicyPlan, blocks: &[usize], member: bool) -> Option<Self> {
         let mut region = Region::default();
         let mut sinks = Vec::with_capacity(blocks.len());
-        let mut count = 0;
+        // Output stages retain their ordinary indices. Fallible arm
+        // fragments have extra sites so a failure never needs a replay.
+        let mut sites = Vec::with_capacity(blocks.len());
+        for &block in blocks {
+            match plan.flat(block).native()? {
+                Native::Expression { .. } => sites.push(Stage::Expression(block)),
+                Native::Assertion { conditions, .. } => {
+                    sites.extend((0..conditions.len()).map(|at| Stage::Condition(block, at)))
+                }
+                Native::Match { .. } => sites.push(Stage::Test(block, 0)),
+            }
+        }
+        let count = sites.len();
         for &block in blocks {
             if member && Self::siblings(plan, block) {
                 return None;
@@ -258,27 +264,24 @@ impl Fused {
             let sink = match plan.flat(block).native()? {
                 Native::Expression { key, program } => {
                     region.embed(key, program, 0, Vec::new());
-                    count += 1;
                     Sink::Write(key.clone())
                 }
-                Native::Match { ir, .. } => {
-                    let term = Native::match_term(ir, |index| {
-                        let value = &ir.arms[index].value;
-                        if value.is_empty() {
-                            Term::text("null")
-                        } else {
-                            Term::Text(value.clone())
-                        }
-                    })?;
-                    region.synthetic(ir.key.to_string(), term);
-                    count += 1;
+                Native::Match {
+                    ir,
+                    conditions,
+                    values,
+                    ..
+                } => {
+                    region.choice(&ir.key, sites.len(), conditions, values)?;
+                    for arm in 0..conditions.len() {
+                        sites.extend([Stage::Test(block, arm), Stage::Value(block, arm)]);
+                    }
                     Sink::Write(ir.key.clone())
                 }
                 Native::Assertion { ir, conditions } => {
                     for condition in conditions {
                         region.embed("", condition, 0, Vec::new());
                     }
-                    count += conditions.len();
                     Sink::Assert(ir.clone())
                 }
             };
@@ -291,6 +294,7 @@ impl Fused {
             program,
             inputs,
             sinks,
+            sites: sites.into(),
         })
     }
 
@@ -551,7 +555,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                     .as_ref()
                     .and_then(|inputs| self.run_direct(&fused.program, inputs, rows))
                     .unwrap_or_else(|| self.run_outs(&fused.program, rows));
-                self.staged(blocks, rows);
+                self.staged(&fused.sites, rows);
                 self.sink(&fused.sinks, blocks, leaves, None, rows);
                 self.fail(rows, &failed);
             }
@@ -560,7 +564,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 let (kids, parents) = (&units.units, &units.owners);
                 Census::movement("policy map", kids.len(), 0);
                 let (leaves, failed) = self.member_outs(at, &fused.program, kids, parents);
-                self.staged(blocks, parents);
+                self.staged(&fused.sites, parents);
                 self.sink(&fused.sinks, blocks, leaves, Some((at, kids)), rows);
                 self.member_fail(parents, &failed);
             }

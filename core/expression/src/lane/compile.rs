@@ -1167,6 +1167,9 @@ impl<'a> LaneCompiler<'a> {
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn node(&mut self, node: Id) -> Result<Reg> {
+        if let Some(index) = self.tree.site(node) {
+            self.emit(Op::FaultSite { index });
+        }
         if self.shared.is_none() {
             return self.node_once(node);
         }

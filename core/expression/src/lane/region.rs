@@ -15,6 +15,13 @@ pub(super) type Environment = Vec<(Arc<str>, Wire)>;
 pub(super) enum Source {
     Term(Term),
     Compiled(Arc<Plan>, usize),
+    Choice(Box<[Arm]>),
+}
+
+pub(super) struct Arm {
+    pub test: Option<Arc<Plan>>,
+    pub value: Option<Arc<Plan>>,
+    pub site: u32,
 }
 
 enum Failure {
@@ -54,9 +61,41 @@ impl Region {
         stage
     }
 
-    pub fn synthetic(&mut self, key: String, term: Term) {
-        self.entries.push((key, Source::Term(term)));
+    /// Link a first-hit selection into one commit. Each arm has consecutive
+    /// fault sites for its test and value, starting at `first`. A missing test
+    /// is the default and a missing value produces null. Sites belong to
+    /// the caller's diagnostic table, independent of the output registers.
+    pub fn choice(
+        &mut self,
+        key: &str,
+        first: usize,
+        tests: &[Option<LaneProgram>],
+        values: &[Option<LaneProgram>],
+    ) -> Option<()> {
+        if tests.len() != values.len() {
+            return None;
+        }
+        let mut arms = Vec::new();
+        for (i, (test, value)) in tests.iter().zip(values).enumerate() {
+            // Deeper selections retain the iterative mask implementation.
+            if i >= 128 && test.is_some() {
+                return None;
+            }
+            let site = u32::try_from(first.checked_add(i * 2)?).ok()?;
+            site.checked_add(1)?;
+            arms.push(Arm {
+                test: test.as_ref().map(|p| p.plan.clone()),
+                value: value.as_ref().map(|p| p.plan.clone()),
+                site,
+            });
+            if test.is_none() {
+                break;
+            }
+        }
+        self.entries
+            .push((key.to_owned(), Source::Choice(arms.into())));
         self.environments.push(Vec::new());
+        Some(())
     }
 
     pub fn commits(self) -> Result<LaneProgram, IsolateError> {

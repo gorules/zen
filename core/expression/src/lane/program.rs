@@ -407,6 +407,10 @@ pub enum Op {
     Stage {
         index: u32,
     },
+    /// Change the diagnostic index without reviving a failed lane.
+    FaultSite {
+        index: u32,
+    },
     Rewind,
     DollarInsert {
         object: Option<Reg>,

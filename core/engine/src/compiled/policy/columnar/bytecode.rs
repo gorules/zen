@@ -184,7 +184,8 @@ impl vm::Machine for Pass<'_, '_> {
             if let Some(units) = domain {
                 let at = units.member.expect("entered member domain");
                 let (leaf, failed) = pass.member_run(at, program, &units.units, &units.owners);
-                pass.member_raise(&[block], &units.owners, &failed);
+                pass.staged(&[super::Stage::Expression(block)], &units.owners);
+                pass.member_fail(&units.owners, &failed);
                 pass.member_write(at, key, leaf, &units.units);
             } else {
                 let inputs = pass.bindings(block);
@@ -462,6 +463,67 @@ mod tests {
                     assert_eq!(output["acct"].get("fee").is_some(), *expected != 0);
                     if traced {
                         assert!(traces[row].is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linked_arms_report_the_original_predicate_or_value_without_replay() {
+        use crate::workspace::EvaluateRequest;
+        let artifact = policy(
+            json!({"id":"seed","type":"expression","props":{"data":{
+                "key":"acct.fee","value":"acct.seed"
+            }}}),
+            json!({"id":"choice","type":"match","props":{"data":{
+                "key":"acct.result","arms":[
+                    {"id":"a","condition":"acct.fee == 1","value":"10 / (acct.fee - 1) > 0"},
+                    {"id":"b","condition":"100 / acct.fee > 0","value":"20 / (acct.fee - 2) > 0"},
+                    {"id":"c","condition":"","value":"30 / (acct.fee + 1) > 0"}
+                ]
+            }}}),
+        );
+        let goals = vec![Arc::<str>::from("acct.result")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        let seeds = [1, 0, 2, -1, 3, -2];
+        let columns = Columns::new(6).column("acct.seed", Column::new(Values::I64(&seeds)));
+        for trace in [false, true] {
+            vm::tests::record();
+            let (out, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &goals,
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            let code = vm::tests::instructions();
+            if !trace {
+                assert!(matches!(code.as_slice(), [Inst::Fused(_)]), "{code:?}");
+            }
+            // Division by zero returns null. It is the comparison of
+            // that null with a number that raises a type error.
+            for (row, seed) in seeds.iter().enumerate() {
+                let request = EvaluateRequest {
+                    policy_path: "main".into(),
+                    goals: goals.clone(),
+                    trace,
+                    input: json!({"acct":{"seed":seed}}).into(),
+                };
+                match artifact.base().evaluate(&request, false, None) {
+                    Ok(expected) => {
+                        assert!(row >= 4 && out.errors[row].is_none(), "{row} {code:?}");
+                        assert_eq!(out.row(row).to_value(), expected.output.to_value());
+                    }
+                    Err(expected) => {
+                        assert!(row < 4, "{expected}");
+                        let Some(crate::EvaluationError::Policy(error)) =
+                            out.errors[row].as_deref()
+                        else {
+                            panic!("expected a policy error for {row} {code:?}");
+                        };
+                        assert_eq!(error.to_string(), expected.to_string(), "{row} {code:?}");
                     }
                 }
             }

@@ -88,24 +88,19 @@ impl Native {
         }) {
             return None;
         }
-        let selector = Self::match_term(ir, |index| Term::text(&index.to_string()))?;
-        LaneProgram::compile_term(&selector, 0).ok().map(Box::new)
-    }
-
-    // Both the arm selector and fused value program use first-match order.
-    // Preserve expression boundaries instead of joining source fragments.
-    fn match_term(ir: &MatchIr, value: impl Fn(usize) -> Term) -> Option<Term> {
         let end = ir.arms.iter().position(|arm| arm.condition.is_empty());
         let count = end.unwrap_or(ir.arms.len());
         // Very large matches use the iterative remaining-rows selector.
         if count > 128 {
             return None;
         }
-        let tail = end.map_or_else(|| Term::text("null"), &value);
-        Some((0..count).rev().fold(tail, |rest, index| {
-            let condition = Term::Text(ir.arms[index].condition.clone());
-            Term::choose(Term::truth(condition), value(index), rest)
-        }))
+        let index = |i: usize| Term::text(&i.to_string());
+        let tail = end.map_or_else(|| Term::text("null"), index);
+        let selector = (0..count).rev().fold(tail, |rest, i| {
+            let condition = Term::Text(ir.arms[i].condition.clone());
+            Term::choose(Term::truth(condition), index(i), rest)
+        });
+        LaneProgram::compile_term(&selector, 0).ok().map(Box::new)
     }
 
     fn compile(block: &Block) -> Result<Self, Refused> {

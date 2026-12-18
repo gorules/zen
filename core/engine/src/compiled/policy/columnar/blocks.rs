@@ -24,7 +24,8 @@ impl<'s, 'a> Pass<'s, 'a> {
                 ),
                 None => self.run(program, positions),
             };
-        self.raise(&[block], positions, &failed);
+        self.staged(&[super::Stage::Expression(block)], positions);
+        self.fail(positions, &failed);
         self.write(key, leaf, positions);
     }
 

@@ -35,9 +35,11 @@ pub(super) type Failed = smallvec::SmallVec<[bool; 16]>;
 
 pub(super) type Live = smallvec::SmallVec<[usize; 4]>;
 
+#[derive(Clone, Copy)]
 enum Stage {
     Expression(usize),
-    InfallibleMatch,
+    Test(usize, usize),
+    Value(usize, usize),
     Condition(usize, usize),
 }
 
@@ -229,40 +231,19 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    fn stages(&self, blocks: &[usize]) -> Option<smallvec::SmallVec<[Stage; 4]>> {
-        let mut stages: smallvec::SmallVec<[Stage; 4]> = smallvec::SmallVec::new();
-        for &block in blocks {
-            match Self::native(self.plan, block)? {
-                Native::Expression { .. } => stages.push(Stage::Expression(block)),
-                Native::Match { .. } => stages.push(Stage::InfallibleMatch),
-                Native::Assertion { ir, .. } => {
-                    stages.extend((0..ir.conditions.len()).map(|at| Stage::Condition(block, at)))
-                }
-            }
-        }
-        Some(stages)
-    }
-
-    fn staged(&mut self, blocks: &[usize], positions: &[usize]) {
-        let faults = std::mem::take(&mut self.faults);
-        let Some(stages) = (!faults.is_empty()).then(|| self.stages(blocks)).flatten() else {
-            return;
-        };
-        for (at, stage, fault) in faults {
+    fn staged(&mut self, sites: &[Stage], positions: &[usize]) {
+        for (at, site, fault) in std::mem::take(&mut self.faults) {
             let Some(&row) = positions.get(at) else {
                 continue;
             };
-            match stages.get(stage) {
-                Some(&Stage::Expression(block)) => self.expressed(block, row, fault),
-                Some(&Stage::Condition(block, at)) => self.asserted(block, at, row, fault),
-                Some(Stage::InfallibleMatch) | None => {}
+            match sites.get(site).copied() {
+                Some(Stage::Expression(block)) => self.expressed(block, row, fault),
+                Some(Stage::Condition(block, at)) => self.asserted(block, at, row, fault),
+                Some(Stage::Test(block, arm)) => self.matched(block, arm, row, fault),
+                Some(Stage::Value(block, arm)) => self.evaluated(block, arm, row, fault),
+                None => debug_assert!(false, "unlinked policy fault site"),
             }
         }
-    }
-
-    fn raise(&mut self, blocks: &[usize], positions: &[usize], failed: &[bool]) {
-        self.staged(blocks, positions);
-        self.fail(positions, failed);
     }
 
     fn conditioned(&mut self, block: usize, arm: usize, positions: &[usize], failed: &[bool]) {

@@ -99,6 +99,8 @@ A pass-through loop can insert a key at different positions in different items. 
 
 A compiled child binds the parent’s leaf handles and presence masks to its input slots. Returned leaves have the same lifetime as the caller. A projection of an unchanged field can therefore return the input buffer directly. The child owns its execution state, errors and trace events. Bind parent history only when a child can read it.
 
+Within one activation, two calls can share a result when they bind the same immutable slots and the entire child is deterministic and independent of caller history. Tracing keeps an event for each call. With identical row selections, the second event references the first child observation and reports zero additional time for its descendants. Draws, mutable receivers, different selections and failures retain independent execution.
+
 An immutable chain of direct and mapped calls can carry the date normalization state through unchanged input slots. Derived columns must go through the child boundary again. Reading a statically known field of the local input snapshot needs only the child's slots. Returning the snapshot itself can expose the caller's history.
 
 [Scalar projections](leaf/projection.rs) pass dictionary indices and compact validity to Lane for supported encodings. A kernel computing selection flags receives a consuming view with private storage. It cannot get a row or a dense buffer through that view. Use `borrowed()` to inspect an existing buffer, `lane_column()` for a Lane input, and `column()` when a consumer needs contiguous values. An indexed view can still allocate indices and masks. A host call, an unsupported encoding or an observable shared write can still require owned values.
@@ -128,7 +130,7 @@ path. Subdecisions use the same child calls and loop spans with tracing on or
 off. A failed loop reports the first failing child. A host function can still
 observe its trace configuration or the clock.
 
-Exclusive branches use the same execution masks for trace capture and evaluation. Only the selected arm emits an event for each row. The [trace index](trace/batch.rs) shares one event order for straight-line execution and stores the event and local position of each visit on sparse paths. Nested observations and document encoding use that same order.
+Exclusive branches use the same execution masks for trace capture and evaluation. Only the selected arm emits an event for each row. Its trace can refer to the original input plus the fields it wrote. A join with one active parent reads that parent directly. A true merge still checks its projection against the committed input. The [trace index](trace/batch.rs) shares one event order for straight-line execution and stores the event and local position of each visit on sparse paths. Nested observations and document encoding use that same order.
 
 Tracing consumes the chosen events and values. In a mixed batch, [policy capture](policy/columnar/trace.rs) selects commits and condition results for the requested rows and keeps their original identifiers. Rendering must not rerun a rule or change the result. Keep independent assertions on rule, value and ownership alongside golden comparisons.
 

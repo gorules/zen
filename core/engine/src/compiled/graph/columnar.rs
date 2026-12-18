@@ -536,9 +536,10 @@ impl CompiledGraph {
         ))
         .await;
         if let (Some(walked), Some(Traced::Columns(batch))) = (walked, output.traces.take()) {
-            walked.extend((0..inputs.len()).map(|row| {
-                crate::compiled::trace::collect::Fact::Sub(Rc::new(batch.recorded(row)))
-            }));
+            walked.extend(
+                (0..inputs.len())
+                    .map(|row| crate::compiled::trace::collect::Fact::sub(batch.recorded(row))),
+            );
         }
         let errors = std::mem::take(&mut output.errors);
         (0..inputs.len())

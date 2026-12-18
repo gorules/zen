@@ -679,7 +679,7 @@ impl<'a> Traces<'a> {
             Facts::Rows(facts) => facts.iter().any(|fact| {
                 matches!(
                     fact,
-                    Fact::Data(_) | Fact::Sub(_) | Fact::Items(_) | Fact::Branches(_)
+                    Fact::Data(_) | Fact::Sub { .. } | Fact::Items(_) | Fact::Branches(_)
                 )
             }),
             _ => false,
@@ -1978,7 +1978,7 @@ impl<'a> Traces<'a> {
                 || !structural
                 || matches!(
                     row_fact,
-                    Some(Fact::Data(_) | Fact::Sub(_) | Fact::Items(_) | Fact::Branches(_))
+                    Some(Fact::Data(_) | Fact::Sub { .. } | Fact::Items(_) | Fact::Branches(_))
                 );
             let parent = parents.first().copied();
             let start = out.len();
@@ -2696,7 +2696,7 @@ impl<'a> Traces<'a> {
                 },
                 Some(Fact::Items(_)) => return Err("row fact: items"),
                 Some(Fact::Data(_)) => return Err("row fact: data"),
-                Some(Fact::Sub(_)) => return Err("row fact: sub"),
+                Some(Fact::Sub { .. }) => return Err("row fact: sub"),
                 Some(Fact::Branches(_)) => return Err("row fact: branches"),
                 None => false,
             },

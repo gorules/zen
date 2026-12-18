@@ -575,3 +575,90 @@ async fn discovery_is_bounded_for_a_loader_that_generates_new_keys() {
     assert!(actual.is_err());
     assert_eq!(visits.load(Ordering::Relaxed), 3);
 }
+
+#[tokio::test]
+async fn repeated_calls_keep_both_observations_and_share_only_pure_work() {
+    use crate::compiled::graph::columnar::Traced;
+    use crate::compiled::trace::collect::Fact;
+    use std::rc::Rc;
+    let parent: Arc<GraphContent> = Arc::new(serde_json::from_value(json!({
+        "nodes":[
+            {"id":"input","name":"input","type":"inputNode"},
+            {"id":"left","name":"left","type":"decisionNode","content":{"key":"child","outputPath":"a"}},
+            {"id":"right","name":"right","type":"decisionNode","content":{"key":"child","outputPath":"b"}},
+            {"id":"output","name":"output","type":"outputNode"}
+        ],
+        "edges":[
+            {"id":"1","sourceId":"input","targetId":"left"},
+            {"id":"2","sourceId":"input","targetId":"right"},
+            {"id":"3","sourceId":"left","targetId":"output"},
+            {"id":"4","sourceId":"right","targetId":"output"}
+        ]
+    })).unwrap());
+    for (text, pure) in [("x + 1", true), ("x + rand(1000)", false)] {
+        let loader = MemoryLoader::default();
+        loader.add(
+            "child",
+            DecisionContent::Graph(chain(vec![expression("plus", text)])),
+        );
+        loader.add("siblings", DecisionContent::Graph(parent.clone()));
+        let graph = Decision::from(chain(vec![json!({
+            "id":"root","name":"root","type":"decisionNode","content":{"key":"siblings"}
+        })]))
+        .with_loader(Arc::new(loader))
+        .compiled_engine();
+        let x = [1i64, 7, 12];
+        let columns = Columns::new(x.len()).column("x", Column::new(Values::I64(&x)));
+        let out = graph
+            .evaluate_columns(
+                &columns,
+                EvaluationOptions {
+                    trace: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let Some(Traced::Columns(batch)) = &out.traces else {
+            panic!("expected columnar trace")
+        };
+        for (row, x) in x.into_iter().enumerate() {
+            let caller = batch.recorded(row);
+            let Fact::Sub {
+                level,
+                reused: false,
+            } = &caller.records[1].fact
+            else {
+                panic!("expected the nested sibling graph");
+            };
+            let calls: Vec<_> = level
+                .records
+                .iter()
+                .filter_map(|r| match &r.fact {
+                    Fact::Sub { level, reused } => Some((level, *reused)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls.iter().filter(|(_, reused)| *reused).count(),
+                usize::from(pure)
+            );
+            assert_eq!(Rc::ptr_eq(calls[0].0, calls[1].0), pure);
+            let json: Value = serde_json::from_str(&out.trace_json(row).unwrap()).unwrap();
+            let nodes = json["nodes"][1]["sub"]["nodes"].as_array().unwrap();
+            assert_eq!(nodes.iter().filter(|n| n.get("sub").is_some()).count(), 2);
+            for (record, node) in level.records.iter().zip(nodes) {
+                if let Fact::Sub { reused: true, .. } = &record.fact {
+                    let children = node["sub"]["nodes"].as_array().unwrap();
+                    assert!(children.iter().all(|n| n["perf"] == 0));
+                }
+            }
+            if pure {
+                assert_eq!(
+                    out.row(row).to_value(),
+                    json!({"a":{"x":x+1},"b":{"x":x+1}})
+                );
+            }
+        }
+    }
+}

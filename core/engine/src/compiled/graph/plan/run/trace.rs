@@ -240,6 +240,45 @@ impl<'a> Run<'_, 'a> {
         });
     }
 
+    pub(super) fn reuse_observation(
+        &mut self,
+        seg: &SegPlan,
+        previous: NodeIndex,
+        node: NodeIndex,
+        positions: Option<&Rc<[usize]>>,
+    ) -> bool {
+        let Some(trace) = self.trace.as_mut() else {
+            return true;
+        };
+        // Nested requests retain their original receivers for rendering.
+        // That snapshot alone says nothing about mutation. Use the compiled
+        // write analysis of the full caller and its reachable children.
+        if seg.nested.shared_writes {
+            return false;
+        }
+        let Some(source) = trace.hosted.iter().find(|event| event.node == previous) else {
+            return false;
+        };
+        let same = match positions {
+            Some(rows) => Rc::ptr_eq(rows, &source.at) || **rows == *source.at,
+            None => source.at.len() == self.store.rows,
+        };
+        if !same || source.values.is_some() || source.walked.len() != source.at.len() {
+            return false;
+        }
+        let Some(walked) = source
+            .walked
+            .iter()
+            .map(Fact::reused)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let at = source.at.clone();
+        self.child_facts(node, at, walked);
+        true
+    }
+
     pub(super) fn child_facts(&mut self, node: NodeIndex, at: Rc<[usize]>, walked: Vec<Fact>) {
         self.trace.record(|trace| {
             trace.hosted.push(Hosted {

@@ -220,8 +220,32 @@ pub enum Fact {
     Hit(u32),
     Hits(SmallVec<[u32; 4]>),
     Branches(SmallVec<[u32; 4]>),
-    Sub(Rc<Level>),
+    // A repeated call observes the original computation at a new call
+    // site. Its descendants have no additional execution time.
+    Sub {
+        level: Rc<Level>,
+        reused: bool,
+    },
     Items(Rc<[Fact]>),
+}
+
+impl Fact {
+    pub fn sub(level: Level) -> Self {
+        Self::Sub {
+            level: Rc::new(level),
+            reused: false,
+        }
+    }
+
+    pub fn reused(&self) -> Option<Self> {
+        match self {
+            Self::Sub { level, .. } => Some(Self::Sub {
+                level: level.clone(),
+                reused: true,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]

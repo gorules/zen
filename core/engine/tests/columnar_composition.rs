@@ -230,7 +230,7 @@ async fn sibling_calls() {
                 .iter()
                 .find(|m| m.operation == "reused child")
                 .map_or(0, |m| m.calls);
-            assert_eq!(reused, if pure && !trace { 1 } else { 0 }, "{work:?}");
+            assert_eq!(reused, if pure { 1 } else { 0 }, "{work:?}");
             for (row, price) in prices.iter().enumerate() {
                 assert!(output.errors[row].is_none());
                 if pure {

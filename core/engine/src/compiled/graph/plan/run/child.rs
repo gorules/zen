@@ -63,10 +63,14 @@ impl<'a> Run<'_, 'a> {
             return;
         };
         let count = positions.map_or(self.store.rows, |at| at.len());
-        if self.trace.is_none() && self.store.errors.generation() == 0 {
-            if let Some(previous) = op.previous.map(|index| &seg.pool.call[index]) {
-                // Each call still has its own node, output slots and patch.
-                // Share only immutable leaf handles in this invocation.
+        // The compiler has proved identical bindings and a deterministic,
+        // read-only child. Reuse is local to this activation, including its
+        // selection and observation. Keep each call site's own output patch.
+        if let Some(index) = op.previous {
+            let previous = &seg.pool.call[index];
+            if self.store.errors.generation() == 0
+                && self.reuse_observation(seg, previous.node, op.node, positions)
+            {
                 for (from, to) in previous.keys.iter().zip(&op.keys) {
                     let bits = self.store.mask(seg, from.present);
                     self.store.slots[to.out as usize] = Some(self.store.leaf(from.out));
@@ -357,10 +361,7 @@ impl<'a> Run<'_, 'a> {
             let count = run.store.rows;
             let mut traces = Traces::new(graph.template().clone(), graph.steps.len(), count);
             traces.events = trace.events;
-            let walked = traces
-                .levels()
-                .map(|level| Fact::Sub(Rc::new(level)))
-                .collect();
+            let walked = traces.levels().map(Fact::sub).collect();
             Some(walked)
         });
         (run.store, walked)

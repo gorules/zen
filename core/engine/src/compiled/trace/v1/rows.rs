@@ -28,6 +28,7 @@ pub struct RowWriter<'t> {
     missed: std::cell::Cell<bool>,
     rows: std::cell::Cell<bool>,
     hoist: bool,
+    reused: bool,
     timings: Vec<u64>,
     packed: std::cell::RefCell<super::value::FastMap<usize, (Variable, Option<Box<str>>)>>,
     cap: std::cell::Cell<usize>,
@@ -68,6 +69,7 @@ impl<'t> RowWriter<'t> {
             missed: std::cell::Cell::new(false),
             rows: std::cell::Cell::new(false),
             hoist: false,
+            reused: false,
             timings: Vec::new(),
             packed: Default::default(),
             cap: std::cell::Cell::new(usize::MAX),
@@ -1864,7 +1866,7 @@ impl<'t> RowWriter<'t> {
             Kind::Table if matches!(shown.fact, Fact::Hit(_) | Fact::Hits(_) | Fact::Items(_)) => {
                 self.table(shown, out)
             }
-            Kind::Decision if matches!(shown.fact, Fact::Sub(_) | Fact::Items(_)) => {
+            Kind::Decision if matches!(shown.fact, Fact::Sub { .. } | Fact::Items(_)) => {
                 self.subs(attrs, shown, out)
             }
             Kind::Input | Kind::Output | Kind::Custom if matches!(data, Variable::Array(a) if a.borrow().is_empty()) =>
@@ -1910,10 +1912,10 @@ impl<'t> RowWriter<'t> {
     ) -> bool {
         let is_loop = matches!(shown.fact, Fact::Items(_));
         let subs: Option<SmallVec<[&Level; 1]>> = match shown.fact {
-            Fact::Sub(level) => Some(smallvec::smallvec![&**level]),
+            Fact::Sub { level, .. } => Some(smallvec::smallvec![&**level]),
             Fact::Items(items) => present(items)
                 .map(|f| match f {
-                    Fact::Sub(level) => Some(&**level),
+                    Fact::Sub { level, .. } => Some(&**level),
                     _ => None,
                 })
                 .collect(),
@@ -1961,6 +1963,7 @@ impl<'t> RowWriter<'t> {
             let start = out.len();
             let mut nested = RowWriter::new(&level.template);
             nested.hoist = hoist;
+            nested.reused = self.reused || matches!(shown.fact, Fact::Sub { reused: true, .. });
             ok &= nested.level(level, request, shown.failed && i + 1 == count, out);
             if nested.rows_used() {
                 self.rows.set(true);
@@ -2037,12 +2040,13 @@ impl<'t> RowWriter<'t> {
         let mut ok = true;
         for (at, record) in level.records.iter().enumerate() {
             let failed = failing && at + 1 == total && matches!(record.output, Variable::Null);
+            let duration = if self.reused { 0 } else { record.ns };
             let timing = self
                 .hoist
-                .then(|| super::core::duration_perf(std::time::Duration::from_nanos(record.ns)))
+                .then(|| super::core::duration_perf(std::time::Duration::from_nanos(duration)))
                 .and_then(Result::ok);
             self.timings.extend(timing);
-            let ns = timing.is_none().then_some(record.ns);
+            let ns = timing.is_none().then_some(duration);
             head.clear();
             self.append_head(
                 self.prefix(record.slot, &record.fact),

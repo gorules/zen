@@ -15,6 +15,15 @@ pub(crate) struct Listing<'c> {
 }
 type Lanes = (Vec<Vec<u64>>, Option<Vec<u64>>, bool);
 
+// Trace encoding must distinguish lists that may have escaped during
+// execution from those first materialized for the completed response.
+// Only the former can have acquired aliases in the evaluation.
+#[derive(Debug)]
+enum Materialized {
+    Shared(Rc<[Variable]>),
+    Response(Rc<[Variable]>),
+}
+
 #[derive(Debug)]
 pub(crate) struct Records<'a> {
     pub(super) rows: usize,
@@ -29,7 +38,7 @@ pub(crate) struct Records<'a> {
     // Nested records keep their path columns until a row consumer needs
     // objects. Their paths are not literal struct field names.
     pub(crate) layout: Option<Rc<super::Nested>>,
-    dense: OnceCell<Rc<[Variable]>>,
+    dense: OnceCell<Materialized>,
     lanes: OnceCell<Lanes>,
     maker: OnceCell<Option<Maker>>,
     labels: OnceCell<Option<Vec<Box<str>>>>,
@@ -300,8 +309,8 @@ impl<'a> Records<'a> {
         }
     }
 
-    pub fn fresh(&self) -> bool {
-        self.dense.get().is_none()
+    pub fn unexposed(&self) -> bool {
+        !matches!(self.dense.get(), Some(Materialized::Shared(_)))
     }
 
     pub fn id(&self) -> usize {
@@ -310,7 +319,7 @@ impl<'a> Records<'a> {
 
     pub fn listing(&self) -> Option<Listing<'_>> {
         let ordered = self.ordered_fields();
-        if ordered.len() >= 8 && !self.fresh() || ordered.len() > 32 {
+        if ordered.len() >= 8 && !self.unexposed() || ordered.len() > 32 {
             return None;
         }
         let fields = ordered
@@ -667,9 +676,23 @@ impl<'a> Records<'a> {
         }
     }
 
-    pub(in crate::compiled) fn dense(&self) -> &Rc<[Variable]> {
-        self.dense
-            .get_or_init(|| (0..self.rows).map(|row| self.get(row)).collect())
+    fn materialize(&self, wrap: fn(Rc<[Variable]>) -> Materialized) -> &Rc<[Variable]> {
+        match self
+            .dense
+            .get_or_init(|| wrap((0..self.rows).map(|row| self.get(row)).collect()))
+        {
+            Materialized::Shared(rows) | Materialized::Response(rows) => rows,
+        }
+    }
+
+    pub(super) fn dense(&self) -> &Rc<[Variable]> {
+        self.materialize(Materialized::Shared)
+    }
+
+    // Evaluation is over. The response is private until trace rendering
+    // finishes. Preserve the origin of any existing materialization.
+    pub(in crate::compiled) fn response(&self) -> Rc<[Variable]> {
+        self.materialize(Materialized::Response).clone()
     }
 }
 
@@ -756,6 +779,22 @@ impl<'a> Items<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn response_materialization_keeps_the_trace_on_columns_unless_rows_escaped() {
+        let make = || Records::new(1, vec![0, 1], vec![1], Vec::new(), None);
+        let private = make();
+        let result = private.response();
+        assert!(private.unexposed());
+        assert!(Rc::ptr_eq(&result, private.dense()));
+        assert!(private.unexposed());
+
+        let shared = make();
+        let previous = shared.dense();
+        assert!(!shared.unexposed());
+        assert!(Rc::ptr_eq(previous, &shared.response()));
+        assert!(!shared.unexposed());
+    }
 
     #[test]
     fn sparse_order_survives_delete_reinsert_selection_and_concatenation() {

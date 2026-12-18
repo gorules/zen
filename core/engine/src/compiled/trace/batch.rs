@@ -1266,7 +1266,7 @@ impl<'a> Traces<'a> {
                 match keys.as_deref() {
                     None => inspected = false,
                     Some([]) => {}
-                    Some([key]) if inspected || records.fresh() => {
+                    Some([key]) if inspected || records.unexposed() => {
                         let mut path = self.template.node(*parent)?.source.clone();
                         super::core::escape_seg(key, &mut path);
                         let mut text = String::from("{\"$ref\":");
@@ -1286,7 +1286,7 @@ impl<'a> Traces<'a> {
                     Some(_) => return None,
                 }
             }
-            if !inspected && !records.fresh() {
+            if !inspected && !records.unexposed() {
                 return None;
             }
         }

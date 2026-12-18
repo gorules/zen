@@ -452,7 +452,7 @@ impl CompiledGraph {
         // earlier row consumer. Public column reads still get fresh lists.
         for (_, column) in &mut output.columns {
             if let Leaf::Records(records) = &column.0 {
-                column.0 = Leaf::Any(records.dense().clone());
+                column.0 = Leaf::Any(records.response());
             }
         }
         let traces = output.traces.take();

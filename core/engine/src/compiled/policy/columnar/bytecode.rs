@@ -645,6 +645,56 @@ mod tests {
     }
 
     #[test]
+    fn unary_table_locals_keep_their_original_environment() {
+        use crate::workspace::EvaluateRequest;
+        for cell in ["(limit = 2; $ > limit)", "value = $; value == 1"] {
+            let artifact = policy(
+                json!({"id":"fees","type":"decisionTable","props":{"data":{
+                    "hitPolicy":"first","inputs":[{"id":"i","name":"","field":"acct.seed"}],
+                    "outputs":[{"id":"o","name":"","field":"acct.fee"}],
+                    "rules":[{"_id":"some","i":cell,"o":"11"},{"_id":"rest","i":"","o":"0"}]
+                }}}),
+                json!({"type":"expression","id":"answer","props":{"data":{
+                    "key":"acct.result","value":"acct.fee"
+                }}}),
+            );
+            let goals = vec![Arc::<str>::from("acct.result")];
+            let plan = PolicyPlan::compile(&artifact, goals.clone());
+            let seeds = [1, 2, 3];
+            let columns =
+                Columns::new(seeds.len()).column("acct.seed", Column::new(Values::I64(&seeds)));
+            for trace in [false, true] {
+                let (out, _) = plan.evaluate_columns(
+                    &artifact,
+                    &"main".into(),
+                    &goals,
+                    &columns,
+                    &EvaluationContext::default(),
+                    trace,
+                );
+                for (row, seed) in seeds.iter().enumerate() {
+                    let request = EvaluateRequest {
+                        policy_path: "main".into(),
+                        goals: goals.clone(),
+                        trace,
+                        input: json!({"acct":{"seed":seed}}).into(),
+                    };
+                    let reference = artifact
+                        .base()
+                        .evaluate(&request, false, None)
+                        .expect("valid unary assignment");
+                    assert!(out.errors[row].is_none(), "{cell}: {:?}", out.errors[row]);
+                    assert_eq!(
+                        out.row(row).to_value(),
+                        reference.output.to_value(),
+                        "{cell}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn schema_free_expressions_use_native_columns() {
         let mut db = Db::new();
         let doc = json!({"blocks":[

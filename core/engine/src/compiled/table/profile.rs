@@ -211,6 +211,14 @@ impl<'t> TableIr<'t> {
         }
     }
 
+    pub(super) fn valid_input(&self, input: &InputIr, rule: usize) -> bool {
+        let field = input.field.filter(|f| !f.trim().is_empty());
+        field.is_none_or(|f| SourceInfo::parses(f, false))
+            && self.raw[rule]
+                .get(input.id)
+                .is_some_and(|cell| SourceInfo::parses(cell, field.is_some()))
+    }
+
     pub fn labels(&self, column: &str) -> Vec<u64> {
         (0..self.rules.len())
             .map(|rule| self.label(rule, column))

@@ -262,6 +262,10 @@ impl Table {
                 .map(|program| (field, program))
             });
             let broken = field.is_some() && compiled.is_none();
+            // A valid cell can lose its local scope when binding the field
+            // into the column program. Keep the original receiver in that
+            // case. Invalid syntax still faults only on a reached rule.
+            let needs_scope = |rule| strict && ir.valid_input(input, rule);
             let labels = ir.labels(input.id);
             let (compiled, rowed) = match input.rowed {
                 true => (None, compiled.map(|(_, program)| Box::new(program))),
@@ -275,6 +279,13 @@ impl Table {
                         .collect();
                     let set = CellSet::compile(&texts, &labels);
                     if strict {
+                        if !Bits::none(set.broken())
+                            && (0..rules).any(|r| Bits::get(set.broken(), r) && needs_scope(r))
+                        {
+                            return Err(
+                                "policy input requires its original expression scope".into()
+                            );
+                        }
                         ordered.push(set.ranged());
                     }
                     columns.push(Column::Field {
@@ -301,14 +312,16 @@ impl Table {
                             None => {
                                 let mut bits = vec![0u64; words];
                                 bit(&mut bits, rule);
-                                distinct.push((
-                                    cell,
-                                    label,
-                                    LaneProgram::compile_term(cell, label)
-                                        .ok()
-                                        .filter(|_| !broken),
-                                    bits,
-                                ));
+                                let program = LaneProgram::compile_term(cell, label)
+                                    .ok()
+                                    .filter(|_| !broken);
+                                if program.is_none() && needs_scope(rule) {
+                                    return Err(
+                                        "policy input requires its original expression scope"
+                                            .into(),
+                                    );
+                                }
+                                distinct.push((cell, label, program, bits));
                             }
                         }
                     }

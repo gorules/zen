@@ -535,3 +535,56 @@ fn both_frontends_end_at_the_physical_runtime() {
         );
     }
 }
+
+// Inspect the actual public invocations. Reading a member of a just-created
+// object prevents Lane stage forwarding, so both consumers need a projected
+// register. A single external import supplies both instructions.
+#[tokio::test]
+async fn graph_and_policy_issue_the_same_bound_projection() {
+    use inspect::ColumnEvent::*;
+    use zen_expression::lane::{Column, Columns, Values};
+    let a = ("account.discount", "{rate: account.x * 2}");
+    let b = ("account.final", "account.discount.rate + account.x");
+    let cols = Columns::new(2).column("account.x", Column::new(Values::I64(&[4, 7])));
+    let mut ws = Workspace::new().compiled_engine();
+    let schema = model("account", json!([{"id":"x","name":"x","type":"number"}]));
+    ws.set_policy(
+        "main",
+        serde_json::from_value(json!({
+            "blocks":[schema, expr(a.0,a.1), expr(b.0,b.1)]
+        }))
+        .unwrap(),
+    );
+    inspect::record_columns();
+    let output = ws
+        .evaluate_columns(&"main".into(), &[b.0.into()], &cols)
+        .unwrap();
+    let policy_events = inspect::columns();
+    assert_eq!(output.row(1).to_value()["account"]["final"], 21);
+
+    let graph = Decision::from(chain(vec![node(a.0, a.1), node(b.0, b.1)])).compiled_engine();
+    inspect::record_columns();
+    let output = graph.evaluate_columns(&cols, Default::default()).await;
+    let graph_events = inspect::columns();
+    assert_eq!(output.row(1).to_value()["account"]["final"], 21);
+    for events in [graph_events, policy_events] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Bind(k, _) if k.as_ref() == "account.x"))
+                .count(),
+            1
+        );
+        let issues: Vec<_> = events
+            .iter()
+            .filter_map(|op| match op {
+                Issue { reads, rows: 2, .. } => Some(reads),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(issues.len(), 2, "{events:?}");
+        assert!(issues[1].contains(&issues[0][0]));
+        assert_eq!(events.iter().filter(|e| matches!(e, Publish(_))).count(), 1);
+        assert!(matches!(events.last(), Some(Publish(2))));
+    }
+}

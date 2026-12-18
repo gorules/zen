@@ -54,27 +54,24 @@ impl Picked<'_> {
                 data,
                 valid,
             },
+            Values::Any(values) => Dictionary::Any(values),
             Values::I64(_)
             | Values::F64(_)
             | Values::Strs(_)
             | Values::Utf8 { .. }
             | Values::LargeUtf8 { .. } => {
-                let Leaf::Input(input) = &self.source else {
+                let source = match &self.source {
+                    Leaf::Masked(mask) => mask.parts().0,
+                    source => source,
+                };
+                let Leaf::Input(input) = source else {
                     return None;
                 };
                 Dictionary::Column(&input.column)
             }
             _ => return None,
         };
-        let keys = self
-            .codes
-            .get_or_init(|| {
-                self.positions
-                    .iter()
-                    .map(|&row| i32::try_from(row).ok())
-                    .collect()
-            })
-            .as_deref()?;
+        let keys = self.positions.keys(&self.codes)?;
         let validity = match valid {
             Some(_) => Some((self.selected_validity()?.as_ref(), 0)),
             None => None,

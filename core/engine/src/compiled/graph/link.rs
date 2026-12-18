@@ -29,6 +29,12 @@ pub(in crate::compiled) struct Bundle<'g> {
 }
 
 impl Bundle<'_> {
+    pub(in crate::compiled) fn graphs(&self) -> impl Iterator<Item = (usize, &CompiledGraph)> {
+        self.starts
+            .iter()
+            .map(move |&start| (start, self.coordinate(start).0))
+    }
+
     pub(super) fn owner(&self, site: usize) -> usize {
         self.starts.partition_point(|&start| start <= site) - 1
     }

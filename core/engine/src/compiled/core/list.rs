@@ -1,186 +1,274 @@
+//! A compact list has one coordinate system. Ordinals, ancestry and sparse
+//! source rows are views of the same boundaries. A sequential consumer
+//! crosses a boundary once, even for repeated or out-of-order input rows.
+use crate::compiled::census::Census;
 use crate::compiled::leaf::Bits;
+use std::cell::{Cell, OnceCell};
+use std::ops::Range;
 use std::rc::Rc;
 
-/// Ordered, half-open ranges in the compact child batch. The row number is
-/// always in the original parent batch, even after a switch or a failed row.
-/// An empty range denotes a valid empty list. An absent range was not run.
-pub(crate) struct Spans {
-    ranges: Vec<(usize, usize, usize)>,
+#[derive(Debug)]
+pub(crate) struct Offsets {
+    pub ends: Rc<[i32]>,
+    cursor: Cell<usize>,
 }
 
-impl Spans {
-    pub fn new(rows: usize) -> Self {
+impl Offsets {
+    pub fn new(ends: Rc<[i32]>) -> Self {
         Self {
-            ranges: Vec::with_capacity(rows),
+            ends,
+            cursor: Cell::new(0),
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.ends.len() - 1
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends[self.rows()] as usize
+    }
+
+    pub fn range(&self, parent: usize) -> Range<usize> {
+        self.ends[parent] as usize..self.ends[parent + 1] as usize
+    }
+
+    pub fn owner(&self, item: usize) -> usize {
+        debug_assert!(item < self.len());
+        let mut row = self.cursor.get();
+        let i = item as i32;
+        if self.ends[row] <= i && i < self.ends[row + 1] {
+            return row;
+        }
+        if i >= self.ends[row + 1] && i < self.ends[row + 2] {
+            row += 1;
+        } else if i == self.ends[row + 1] {
+            while self.ends[row + 1] <= i {
+                row += 1;
+            }
+        } else {
+            row = self.ends.partition_point(|&end| end <= i) - 1;
+        }
+        self.cursor.set(row);
+        row
+    }
+
+    pub fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (0..self.rows()).flat_map(|row| (0..self.range(row).len()).map(move |i| (row, i)))
+    }
+}
+
+// A child selection has a source start for each parent. A broadcast
+// instead repeats the parent row itself. Both are shared by all fields.
+#[derive(Debug)]
+pub(crate) struct Ranges {
+    offsets: Rc<Offsets>,
+    starts: Option<Rc<[usize]>>,
+    parent: Option<Positions>,
+    keys: OnceCell<Option<Rc<[i32]>>>,
+    dense: OnceCell<Rc<[usize]>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Positions {
+    Rows(Rc<[usize]>),
+    Ranges(Rc<Ranges>),
+}
+
+impl Positions {
+    pub fn ranges(offsets: Rc<Offsets>, starts: Option<Vec<usize>>) -> Self {
+        Self::Ranges(Rc::new(Ranges {
+            offsets,
+            starts: starts.map(Rc::from),
+            parent: None,
+            keys: OnceCell::new(),
+            dense: OnceCell::new(),
+        }))
+    }
+
+    pub fn through(&self, parent: &Self) -> Self {
+        match self {
+            Self::Rows(rows) => Self::Rows(rows.iter().map(|&i| parent.at(i)).collect()),
+            Self::Ranges(r) => Self::Ranges(Rc::new(Ranges {
+                offsets: r.offsets.clone(),
+                starts: r.starts.clone(),
+                parent: Some(match &r.parent {
+                    Some(outer) => outer.through(parent),
+                    None => parent.clone(),
+                }),
+                keys: OnceCell::new(),
+                dense: OnceCell::new(),
+            })),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.ranges.last().map_or(0, |span| span.2)
+        match self {
+            Self::Rows(rows) => rows.len(),
+            Self::Ranges(r) => r.offsets.len(),
+        }
     }
 
-    pub fn finish_row(&mut self, row: usize, end: usize) {
-        let start = self.len();
-        debug_assert!(start <= end);
-        self.ranges.push((row, start, end));
+    pub fn at(&self, i: usize) -> usize {
+        match self {
+            Self::Rows(rows) => rows[i],
+            Self::Ranges(r) => {
+                let row = r.offsets.owner(i);
+                let at = match &r.starts {
+                    None => row,
+                    Some(starts) => starts[row] + (i - r.offsets.ends[row] as usize),
+                };
+                r.parent.as_ref().map_or(at, |parent| parent.at(at))
+            }
+        }
     }
 
-    pub fn ranges(&self) -> &[(usize, usize, usize)] {
-        &self.ranges
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        (0..self.len()).map(|i| self.at(i))
     }
 
-    #[cfg(test)]
-    pub fn owner(&self, item: usize) -> Option<(usize, usize)> {
-        let at = self.ranges.partition_point(|span| span.2 <= item);
-        let &(row, start, _) = self.ranges.get(at)?;
-        Some((row, item - start))
+    pub fn gather(&self, bits: &[u64]) -> Vec<u64> {
+        match self {
+            Self::Rows(rows) => Bits::gather(bits, rows),
+            Self::Ranges(_) => Bits::of(self.len(), |i| Bits::get(bits, self.at(i))),
+        }
     }
 
-    /// A later item that refers to the same object must observe earlier
-    /// writes. Keep disjoint items in a single batch, including across rows.
-    pub fn batches(
-        &self,
-        items: &[zen_expression::Variable],
-        writes: bool,
-    ) -> impl Iterator<Item = std::ops::Range<usize>> {
-        let splits = if writes {
-            self.conflicts(items)
-        } else {
-            Vec::new()
+    pub fn matches(&self, at: &Rc<[usize]>) -> bool {
+        matches!(self, Self::Rows(p) if Rc::ptr_eq(p, at) || p == at)
+    }
+
+    pub fn dense(&self) -> &Rc<[usize]> {
+        match self {
+            Self::Rows(rows) => rows,
+            Self::Ranges(r) => r.dense.get_or_init(|| {
+                Census::domain("list dense indices", self.len(), size_of::<usize>());
+                self.iter().collect()
+            }),
+        }
+    }
+
+    pub fn keys<'s>(&'s self, direct: &'s OnceCell<Option<Rc<[i32]>>>) -> Option<&'s [i32]> {
+        let keys = match self {
+            Self::Rows(_) => direct,
+            Self::Ranges(r) => &r.keys,
         };
-        let mut start = 0;
-        splits
-            .into_iter()
-            .chain(std::iter::once(items.len()))
-            .map(move |end| std::mem::replace(&mut start, end)..end)
+        keys.get_or_init(|| {
+            if matches!(self, Self::Ranges(_)) {
+                Census::domain("list lane keys", self.len(), size_of::<i32>());
+            }
+            self.iter().map(|row| i32::try_from(row).ok()).collect()
+        })
+        .as_deref()
+    }
+}
+
+// Append offsets in the selected order. Gaps, reversals and duplicate
+// parents require source starts, but never an index for every item.
+pub(crate) struct Layout {
+    ends: Vec<i32>,
+    starts: Option<Vec<usize>>,
+    valid: Vec<u64>,
+}
+
+impl Layout {
+    pub fn new(rows: usize) -> Self {
+        let mut ends = Vec::with_capacity(rows + 1);
+        ends.push(0);
+        Self {
+            ends,
+            starts: None,
+            valid: vec![0; rows.div_ceil(64)],
+        }
     }
 
-    fn conflicts(&self, items: &[zen_expression::Variable]) -> Vec<usize> {
-        use zen_expression::Variable;
-        let mut splits = Vec::new();
-        let mut start = 0;
-        let mut seen = ahash::HashMap::default();
-        let mut pending = Vec::new();
-        for &(_, first, end) in self.ranges() {
-            if end - first < 2 {
-                continue;
-            }
-            seen.clear();
-            for at in first..end {
-                pending.push(items[at].clone());
-                while let Some(value) = pending.pop() {
-                    let id = match &value {
-                        Variable::Object(o) => Rc::as_ptr(o).cast::<()>(),
-                        Variable::Array(a) => Rc::as_ptr(a).cast::<()>(),
-                        _ => continue,
-                    };
-                    if let Some(prev) = seen.insert(id, at) {
-                        if prev == at {
-                            continue;
-                        }
-                        if prev >= start {
-                            splits.push(at);
-                            start = at;
-                        }
-                    }
-                    let container =
-                        |v: &&Variable| matches!(v, Variable::Object(_) | Variable::Array(_));
-                    match value {
-                        Variable::Object(o) => {
-                            pending.extend(o.borrow().values().filter(container).cloned())
-                        }
-                        Variable::Array(a) => {
-                            pending.extend(a.borrow().iter().filter(container).cloned())
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }
+    // Public list offsets are signed 32-bit values. A repeated dictionary
+    // entry can exceed the compact address space even with valid source
+    // offsets. Leave a hole for that parent and keep later offsets sound.
+    pub fn push(&mut self, range: Option<(usize, usize)>) -> bool {
+        let row = self.ends.len() - 1;
+        let n = self.ends[row] as usize;
+        let mut ok = true;
+        let span = range.and_then(|(start, end)| {
+            let next = end
+                .checked_sub(start)
+                .and_then(|len| n.checked_add(len))
+                .and_then(|end| i32::try_from(end).ok());
+            ok = next.is_some();
+            next.map(|next| (start, next))
+        });
+        if span.is_some() {
+            Bits::on(&mut self.valid, row);
         }
-        splits
+        let (start, end) = span.unwrap_or((n, self.ends[row]));
+        if start != n && end != self.ends[row] && self.starts.is_none() {
+            self.starts = Some(self.ends[..row].iter().map(|&i| i as usize).collect());
+        }
+        if let Some(starts) = &mut self.starts {
+            starts.push(start);
+        }
+        self.ends.push(end);
+        ok
     }
 
-    /// Rebuild only parent metadata. Failed parents still own their
-    /// ranges so every following offset addresses the original item.
-    pub fn layout(&self, failed: &[bool]) -> (Vec<i32>, Vec<u64>) {
-        let rows = failed.len();
-        let mut offsets = Vec::with_capacity(rows + 1);
-        let mut valid = vec![0u64; rows.div_ceil(64)];
-        let mut next = self.ranges().iter().peekable();
-        let mut total = 0i32;
-        offsets.push(0);
-        for (row, &fault) in failed.iter().enumerate() {
-            if let Some(&&(span_row, start, end)) = next.peek() {
-                if span_row == row {
-                    total += (end - start) as i32;
-                    if !fault {
-                        Bits::set(&mut valid, row, true);
-                    }
-                    next.next();
-                }
-            }
-            offsets.push(total);
-        }
-        (offsets, valid)
+    pub fn valid(&self, row: usize) -> bool {
+        Bits::get(&self.valid, row)
     }
 
-    pub fn items(&self) -> Vec<(usize, usize)> {
-        let mut items = Vec::with_capacity(self.len());
-        for &(row, start, end) in &self.ranges {
-            items.extend((0..end - start).map(|i| (row, i)));
-        }
-        items
+    pub fn len(&self) -> usize {
+        *self.ends.last().unwrap() as usize
     }
 
-    /// Delay allocating source indices until encountering a gap. Dense
-    /// inputs only need ranges, even with thousands of items per row.
-    pub fn select(
-        rows: &[usize],
-        children: usize,
-        range: impl Fn(usize) -> Option<(usize, usize)>,
-        mut missing: impl FnMut(usize),
-    ) -> (Self, Option<Rc<[usize]>>) {
-        let mut spans = Self::new(rows.len());
-        let mut picks: Option<Vec<usize>> = None;
-        for &row in rows {
-            let Some((start, end)) = range(row) else {
-                missing(row);
-                continue;
-            };
-            let n = spans.len();
-            if start != n && picks.is_none() {
-                picks = Some((0..n).collect());
-            }
-            if let Some(picks) = &mut picks {
-                picks.extend(start..end);
-            }
-            spans.finish_row(row, n + end - start);
-        }
-        let selected = spans.len();
-        if selected != children && picks.is_none() {
-            picks = Some((0..selected).collect());
-        }
-        (spans, picks.map(Into::into))
+    pub fn finish(self, source_len: usize) -> (Rc<Offsets>, Vec<u64>, Option<Positions>) {
+        let offsets = Rc::new(Offsets::new(self.ends.into()));
+        let pick = (self.starts.is_some() || source_len != offsets.len()).then(|| {
+            let starts = self.starts.unwrap_or_else(|| {
+                offsets.ends[..offsets.rows()]
+                    .iter()
+                    .map(|&i| i as usize)
+                    .collect()
+            });
+            Census::domain("list source starts", starts.len(), size_of::<usize>());
+            Positions::ranges(offsets.clone(), Some(starts))
+        });
+        Census::domain("list offsets", offsets.rows() + 1, size_of::<i32>());
+        (offsets, self.valid, pick)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Spans;
+    use super::*;
 
     #[test]
-    fn selected_spans_preserve_owners_and_local_indices() {
-        let ranges = [Some((0, 2)), Some((2, 2)), Some((2, 5)), None];
-        let mut missing = Vec::new();
-        let (s, picks) = Spans::select(&[2, 3, 1, 0, 2], 6, |r| ranges[r], |r| missing.push(r));
-        assert_eq!(missing, [3]);
-        assert_eq!(s.ranges(), &[(2, 0, 3), (1, 3, 3), (0, 3, 5), (2, 5, 8)]);
-        assert_eq!(picks.as_deref(), Some(&[2, 3, 4, 0, 1, 2, 3, 4][..]));
-        for (i, owner) in s.items().into_iter().enumerate() {
-            assert_eq!(s.owner(i), Some(owner));
+    fn repeated_offsets_never_wrap_into_another_parent() {
+        let max = i32::MAX as usize;
+        let mut layout = Layout::new(3);
+        assert!(layout.push(Some((0, max - 1))));
+        assert!(!layout.push(Some((2, 4))));
+        assert!(layout.push(Some((0, 1))));
+        let (offsets, valid, pick) = layout.finish(max);
+        assert_eq!(valid, [0b101]);
+        assert_eq!(offsets.range(1), max - 1..max - 1);
+        assert_eq!(pick.unwrap().at(max - 1), 0);
+    }
+
+    #[test]
+    fn ranges_compose_gaps_repeats_and_empty_parents() {
+        let mut layout = Layout::new(5);
+        for range in [Some((2, 5)), None, Some((2, 2)), Some((0, 2)), Some((2, 5))] {
+            layout.push(range);
         }
-        assert_eq!(s.owner(8), None);
-        let (_, dense) = Spans::select(&[0, 1, 2], 5, |r| ranges[r], |_| unreachable!());
-        assert!(dense.is_none());
+        let (offsets, valid, pick) = layout.finish(6);
+        let pick = pick.unwrap();
+        assert_eq!(valid, [0b11101]);
+        assert_eq!(pick.iter().collect::<Vec<_>>(), [2, 3, 4, 0, 1, 2, 3, 4]);
+        for (i, (row, ordinal)) in offsets.pairs().enumerate() {
+            assert_eq!(offsets.owner(i), row);
+            assert_eq!(offsets.range(row).start + ordinal, i);
+        }
+        assert_eq!(offsets.owner(0), 0);
+        assert_eq!(offsets.owner(5), 4);
+        assert_eq!(offsets.owner(4), 3);
     }
 }

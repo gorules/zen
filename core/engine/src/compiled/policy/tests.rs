@@ -28,6 +28,66 @@ fn policy(library: Value, main: Value) -> EvalArtifact {
 }
 
 #[test]
+fn enhanced_fused_imports_record_each_writers_operands_after_commit() {
+    use crate::compiled::input::Input;
+    use inspect::ColumnEvent::Trace;
+    let artifact = policy(
+        json!({"id":"fees","type":"expression","props":{"data":{
+            "key":"acct.fee","value":"acct.seed * 2"
+        }}}),
+        json!({"id":"answer","type":"expression","props":{"data":{
+            "key":"acct.result","value":"acct.fee + 1"
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[2, 4])));
+    let context = EvaluationContext::default();
+    let evaluate = || {
+        plan.tile(
+            &artifact,
+            &"main".into(),
+            &goals,
+            Input::native(&columns, &context),
+            Options {
+                trace: true,
+                enhanced: true,
+                ..Default::default()
+            },
+        )
+    };
+    inspect::record_columns();
+    let (out, documents) = evaluate();
+    let log = inspect::columns();
+    assert!(log.contains(&Trace("trace fused stages", 2)), "{log:?}");
+    assert!(!log
+        .iter()
+        .any(|e| matches!(e, Trace("trace base fields" | "trace materialized row", _))));
+    inspect::record_columns();
+    let (reference, controls) = crate::compiled::controls::Controls {
+        separate_blocks: true,
+        ..Default::default()
+    }
+    .run(evaluate);
+    assert!(!inspect::columns()
+        .iter()
+        .any(|e| matches!(e, Trace("trace fused stages", _))));
+    for (row, seed) in [2, 4].into_iter().enumerate() {
+        assert_eq!(out.row(row).to_value(), reference.row(row).to_value());
+        let actual = documents[row].as_ref().unwrap().as_v1().unwrap().to_value();
+        let expected = controls[row].as_ref().unwrap().as_v1().unwrap().to_value();
+        let events = &actual["executions"];
+        assert_eq!(events, &expected["executions"]);
+        assert_eq!(events[0]["block"], "fees");
+        assert_eq!(events[0]["policy"], "lib");
+        assert_eq!(events[0]["operands"]["/acct/seed"], seed);
+        assert_eq!(events[1]["block"], "answer");
+        assert_eq!(events[1]["operands"]["/acct/fee"], seed * 2);
+        assert_eq!(out.row(row).to_value()["acct"]["result"], seed * 2 + 1);
+    }
+}
+
+#[test]
 fn different_arms_share_imported_table_but_retain_their_picks() {
     let artifact = policy(
         json!({"id":"fees","type":"decisionTable","props":{"data":{
@@ -802,6 +862,7 @@ fn injected_owner_reads_observe_already_demanded_writes() {
 #[test]
 fn null_members_can_fault_in_rows_and_native_struct_lists() {
     use crate::workspace::EvaluateRequest;
+    use inspect::ColumnEvent::Domain as Movement;
     use zen_expression::lane::Dictionary;
     let mut db = Db::new();
     let doc = json!({"blocks":[
@@ -857,8 +918,29 @@ fn null_members_can_fault_in_rows_and_native_struct_lists() {
         let expected = artifact.base().evaluate(&baseline, false, None);
         let single = artifact.evaluate(&requests[0], &context);
         let batch = artifact.evaluate_batch(&requests, &context);
+        inspect::record_columns();
         let (out, _) =
             plan.evaluate_columns(&artifact, &"main".into(), &goals, &columns, &context, trace);
+        let events = inspect::columns();
+        // Only the parent containing a null member needs a receiver.
+        assert!(
+            events.contains(&Movement("list field issue", 1)),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&Movement("list receiver issue", 2)),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Movement("list parent view", _)))
+                .count(),
+            2
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Movement("list parent streams", _))));
         for error in [
             expected.err().expect("driver").to_string(),
             single.err().expect("single").to_string(),
@@ -1124,6 +1206,73 @@ mod dialects {
     }
 
     #[test]
+    fn demanding_the_remaining_global_members_preserves_earlier_collect_results() {
+        let doc = json!({"blocks":[
+            {"id":"settings","type":"dataModel","props":{"data":{
+                "name":"settings","scope":"global","properties":[
+                    {"id":"caps","name":"caps","type":"relationship","target":"cap","array":true}
+                ]
+            }}},
+            {"id":"cap","type":"dataModel","props":{"data":{
+                "name":"cap","scope":"entity","properties":[{"id":"n","name":"n","type":"number"}]
+            }}},
+            {"id":"plan","type":"dataModel","props":{"data":{
+                "name":"plan","scope":"entity","properties":[
+                    {"id":"limit","name":"limit","type":"number","optional":true}
+                ]
+            }}},
+            {"id":"probe","type":"dataModel","props":{"data":{
+                "name":"probe","scope":"entity","properties":[
+                    {"id":"use","name":"use","type":"boolean"},{"id":"limit","name":"limit","type":"number"}
+                ]
+            }}},
+            {"id":"readout","type":"decisionTable","props":{"data":{
+                "hitPolicy":"collect",
+                "inputs":[{"id":"u","name":"","field":"probe.use"},{"id":"l","name":"","field":"probe.limit"}],
+                "outputs":[{"id":"r","name":"","field":"probe.result"}],
+                "rules":[{"_id":"used","u":"true","l":"","r":"plan.total"},
+                         {"_id":"positive","u":"","l":"> 0","r":"plan.total"}]
+            }}},
+            {"id":"limit","type":"expression","props":{"data":{"key":"limit","value":"plan.limit ?? 85"}}},
+            {"id":"assign","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first",
+                "inputs":[{"id":"n","name":"","field":"cap.n"},{"id":"c","name":"","field":""}],
+                "outputs":[{"id":"m","name":"","field":"cap.mark[]"},{"id":"r","name":"","field":"cap.rate"}],
+                "rules":[{"_id":"big","n":"> 0","c":"cap.n >= limit","m":"'big'","r":"cap.n * 2"},
+                         {"_id":"all","n":"","c":"","m":"'all'","r":"cap.n"}]
+            }}},
+            {"id":"total","type":"expression","props":{"data":{
+                "key":"plan.total","value":"sum(map(caps, #.rate))"
+            }}}
+        ]});
+        let artifact = documents(&[("main", doc)]);
+        let inputs = [
+            json!({"plan":{"limit":85},"caps":[{"n":0}],"probe":{"use":false,"limit":2}}),
+            json!({"plan":{"limit":23},"caps":[],"probe":{"use":false,"limit":0}}),
+            json!({"plan":{"limit":85},"caps":[{"n":85},{"n":86}],"probe":{"use":false,"limit":-1}}),
+        ];
+        let originals = inputs.clone().map(zen_expression::Variable::from);
+        let fields = crate::compiled::input::policy(&originals);
+        let rows = compare(
+            &artifact,
+            &["probe.result", "plan.total"],
+            &inputs,
+            &fields.columns(),
+        );
+        assert_eq!(rows[0]["probe"]["result"], json!([0]));
+        assert_eq!(rows[0]["plan"]["total"], 0);
+        assert_eq!(rows[1]["plan"]["total"], 0);
+        assert_eq!(rows[2]["plan"]["total"], 342);
+        for (item, rate) in [170, 172].into_iter().enumerate() {
+            assert_eq!(rows[2]["caps"][item]["rate"], rate);
+            assert_eq!(rows[2]["caps"][item]["mark"], json!(["big", "all"]));
+        }
+        for row in &rows[1..] {
+            assert_eq!(row["probe"]["result"], json!([]));
+        }
+    }
+
+    #[test]
     fn scalar_and_collection_sharing_a_cell_both_commit_every_hit() {
         let artifact = policy(
             json!({"id":"fees","type":"decisionTable","props":{"data":{
@@ -1265,5 +1414,164 @@ mod dialects {
             .column("customer.prof.p", Column::new(Values::I64(&[1])));
         let rows = compare(&artifact, &["prof.k"], &inputs, &columns);
         assert_eq!(rows[0]["customer"]["prof"]["k"], "4");
+    }
+}
+
+#[test]
+fn conditional_imports_commit_only_their_fields_for_their_first_visits() {
+    use inspect::ColumnEvent::*;
+    let artifact = policy(
+        json!({"id":"fees","type":"expression","props":{"data":{
+            "key":"acct.fee","value":"acct.seed * 2"
+        }}}),
+        json!({"id":"answer","type":"match","props":{"data":{
+            "key":"acct.result","arms":[
+                {"id":"positive","condition":"acct.seed > 0","value":"acct.fee + 1"},
+                {"id":"none","condition":"","value":"0"}
+            ]
+        }}}),
+    );
+    let keys: Vec<_> = (0..100).map(|i| format!("acct.extra{i}")).collect();
+    let mut columns = Columns::new(4).column("acct.seed", Column::new(Values::I64(&[-1, 2, 0, 3])));
+    for key in &keys {
+        columns = columns.column(key, Column::new(Values::I64(&[9, 8, 7, 6])));
+    }
+    for also_goal in [false, true] {
+        let mut goals = vec![Arc::<str>::from("acct.result")];
+        if also_goal {
+            goals.push("acct.fee".into());
+        }
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        for trace in [false, true, false] {
+            inspect::record_columns();
+            let (out, traces) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &goals,
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            let log = inspect::columns();
+            let visits: Vec<_> = log
+                .iter()
+                .filter_map(|event| match event {
+                    Visit { target, rows } => Some((*target, rows.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(visits.len(), if also_goal { 2 } else { 1 }, "{log:?}");
+            assert_eq!(visits[0].1, vec![1, 3]);
+            if also_goal {
+                assert_eq!(visits[1], (visits[0].0, vec![0, 2]));
+            }
+            assert!(
+                log.contains(&WriterInput {
+                    keys: vec!["acct.seed".into()],
+                    rows: 2
+                }),
+                "{log:?}"
+            );
+            assert!(
+                log.contains(&WriterReturn {
+                    keys: vec!["acct.fee".into()],
+                    rows: 2
+                }),
+                "{log:?}"
+            );
+            assert!(!log.iter().any(|event| match event {
+                WriterInput { keys, .. } | WriterReturn { keys, .. } =>
+                    keys.iter().any(|k| k.starts_with("acct.extra")),
+                _ => false,
+            }));
+            assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+            for (row, seed) in [-1, 2, 0, 3].into_iter().enumerate() {
+                let out = out.row(row).to_value();
+                let acct = &out["acct"];
+                assert_eq!(acct["extra99"], 9 - row);
+                assert_eq!(acct["result"], if seed > 0 { seed * 2 + 1 } else { 0 });
+                if also_goal || seed > 0 {
+                    assert_eq!(acct["fee"], seed * 2);
+                } else {
+                    assert!(acct.get("fee").is_none());
+                }
+                if trace {
+                    assert!(traces[row].is_some());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_imports_protect_only_selected_receiver_aliases() {
+    use inspect::ColumnEvent::*;
+    use zen_expression::Variable;
+    let source = Variable::from(json!({"n":-1}));
+    let targets = vec![source.clone(); 4];
+    let hidden = vec![Variable::from_array(vec![source.clone()]); 4];
+    let columns = Columns::new(4)
+        .column("acct.seed", Column::new(Values::I64(&[-1, 2, 0, 4])))
+        .column("acct.target", Column::new(Values::Any(&targets)))
+        .column("acct.pool", Column::new(Values::Any(&hidden)));
+    for writes in [false, true] {
+        let expression = if writes {
+            "v = acct.target; v.n = acct.seed; v.n"
+        } else {
+            "acct.seed"
+        };
+        let artifact = policy(
+            json!({"id":"fees","type":"expression","props":{"data":{
+                "key":"acct.fee","value":expression
+            }}}),
+            json!({"id":"answer","type":"match","props":{"data":{
+                "key":"acct.result","arms":[
+                    {"id":"positive","condition":"acct.seed > 0","value":"acct.fee + 1"},
+                    {"id":"none","condition":"","value":"0"}
+                ]
+            }}}),
+        );
+        let goals = vec![Arc::<str>::from("acct.result")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        for trace in [false, true] {
+            inspect::record_columns();
+            let (out, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &goals,
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+            assert!(log
+                .iter()
+                .any(|e| matches!(e, Visit { rows, .. } if rows == &[1, 3])));
+            for op in ["private receiver", "alias ancestor"] {
+                assert_eq!(
+                    log.iter().filter(|e| **e == Domain(op, 1)).count(),
+                    if writes { 2 } else { 0 },
+                    "{log:?}"
+                );
+            }
+            if !writes {
+                assert!(
+                    log.iter().any(|e| matches!(e, Issue { rows: 2, .. })),
+                    "{log:?}"
+                );
+            }
+            for (row, seed) in [-1, 2, 0, 4].into_iter().enumerate() {
+                let output = out.row(row).to_value();
+                let n = if seed > 0 && writes { seed } else { -1 };
+                assert_eq!(
+                    output["acct"]["result"],
+                    if seed > 0 { seed + 1 } else { 0 }
+                );
+                assert_eq!(output["acct"]["target"]["n"], n);
+                assert_eq!(output["acct"]["pool"][0]["n"], n);
+            }
+            assert_eq!(source.to_value()["n"], -1);
+        }
     }
 }

@@ -18,6 +18,12 @@ Both frontends build [bodies of typed steps](runtime/mod.rs). The [linker](runti
 
 A [frame](runtime/execute.rs) owns local slots and maps selections back to request coordinates. A failed row leaves the active set. [Control flow](runtime/flow.rs) respects activated edges and their ordering, including late sinks. Dense execution can retire a slot after its last use. Other groups still using a slot must finish before it can be released.
 
+The linker allocates [column registers](runtime/registers.rs) for straight-line computations after Lane fusion. Both frontends share the allocator. An external field is bound once, each write defines a new register, and an instruction releases its last reads. A replacement hides prior fields. A patch merges the previous version before a dependent read. Escaping versions, insertion order and untouched columns form a record at the next boundary. Guards run before issuing a block. Overlapping object receivers, history, observations, dynamic scopes and competing routes can require individual publication points.
+
+At a [branch](runtime/registers/branches.rs), a slot names an edge mask and a set of field versions. The VM issues the same Lane operands in the original row coordinates. A join merges only differing versions in incoming edge order. It keeps the first live value intact, applies later patches and tracks insertion positions for changed keys. Competing arms can share this schedule when pruning preserves instruction order through a common sink. Otherwise the route scheduler retains each cohort's execution order. Mixed replacement and pass-through schemas, history, observable writes and opaque receivers can require record publication.
+
+Selectors, predicates and lookup cells use the same indexed Lane arguments. Their register file belongs to the current selection. A table header replaces the local `$` reference, and a demand or an ordered write can introduce a new set of bindings.
+
 [Lane](../../../expression/src/lane/mod.rs) owns expression semantics. The [kernel](runtime/kernel.rs) binds input sites to columns or row scopes and maps faults back to source stages. Each expression owns its private local variables. Shared object mutations remain visible within one request. A fused region uses Lane wires for intermediate results and keeps its source operations for tracing and cases where forwarding would bypass observable publication.
 
 [Lookup](runtime/lookup.rs) handles first-hit records, all matching records and ordered column assignments. Rule order, empty cells, repeated outputs and the point at which a write becomes visible are part of the operand. A match or table may need selected writers before committing its values. A runtime error never triggers a second evaluation.
@@ -33,6 +39,10 @@ The input boundary isolates mutable handles across requests while preserving ali
 ## Nested execution
 
 A [domain](runtime/domain.rs) connects each item to its immediate owner and ordinal. Repeated offsets can denote an empty list. The selection, evaluation context, failures, trace and output must all use the same coordinates. Nested calls use the same function table. Depth and history travel with the call. A pure repeated call may reuse a result with identical bindings and selection, retaining a trace event for each call.
+
+The [call linker](runtime/bindings.rs) propagates field reads through nested calls and tracks which inherited fields a caller uses. A selector translates input paths into caller coordinates. A return maps fields through its output path after child execution. Reused calls keep the union of their consumers’ inputs and retain the original result before each caller applies its own projection. Every child instruction still executes, including computations whose outputs cannot escape.
+
+A conditional demand shares writer visits with its activation. It selects the bound paths before gathering rows and returns only changed destinations. An assignment through a shared object returns the receiver without repeating the write. Whole-record consumers, full graph observations, inherited history, opaque services and alias-sensitive shapes can require complete views. A direct mapped call starts a fresh set of visits for each item.
 
 A named domain binds an item alongside its enclosing scope. An anonymous domain passes the item as the argument. Independent items execute together. If a later item can see a previous write, waves preserve ordinal order within each parent. Map results use [record columns](leaf/records.rs) where possible. Incompatible shapes can require assembling result objects. Decide the execution order before running any item.
 

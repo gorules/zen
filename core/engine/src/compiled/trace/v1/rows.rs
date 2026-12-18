@@ -16,6 +16,60 @@ enum ObjectEdits {
     Changes,
 }
 
+// The decoder's implicit input is the merge of outstanding outputs.
+// A sibling appends to that frontier. Keep the growing merge private to
+// this writer and only rebuild it when a live source actually disappears.
+#[derive(Default)]
+struct Frontier {
+    count: usize,
+    value: Option<Variable>,
+}
+
+impl Frontier {
+    fn merge(&mut self, outputs: &[Option<&Variable>], slots: &[Slot]) -> Option<Variable> {
+        if let [only] = slots {
+            return (*outputs.get(*only as usize)?).cloned();
+        }
+        let tail = &slots[self.count..];
+        if !tail.is_empty() {
+            // A retained result must remain a snapshot even if its caller
+            // holds it across another append. Normal encoding releases each
+            // candidate before advancing to the next record.
+            if let Some(value) = &self.value {
+                if matches!(value, Variable::Object(o) if std::rc::Rc::strong_count(o) > 1) {
+                    self.value = Some(value.depth_clone(1));
+                }
+            }
+            crate::compiled::census::Census::movement("trace encoded edges", tail.len(), 0);
+            #[cfg(test)]
+            crate::compiled::runtime::inspect::column(
+                crate::compiled::runtime::inspect::ColumnEvent::Trace(
+                    "trace encoded edges",
+                    tail.len(),
+                ),
+            );
+        }
+        for &slot in tail {
+            let value = (*outputs.get(slot as usize)?)?;
+            match (&self.value, value) {
+                (Some(Variable::Object(base)), Variable::Object(next)) => {
+                    let mut map = base.borrow_mut();
+                    super::native::each_entry(&next.borrow(), |key, value| {
+                        let updated = match map.get(key) {
+                            Some(old) => deep_merge(old, value),
+                            None => value.clone(),
+                        };
+                        map.insert(key.clone(), updated);
+                    });
+                }
+                _ => self.value = Some(value.depth_clone(1)),
+            }
+            self.count += 1;
+        }
+        self.value.clone()
+    }
+}
+
 pub(crate) struct RowWriter<'t> {
     sources: SmallVec<[(&'t str, Variable); 2]>,
     template: &'t Template,
@@ -110,19 +164,17 @@ impl<'t> RowWriter<'t> {
         true
     }
 
-    fn end(&mut self, slot: Slot, out: &mut String) {
+    fn end(&mut self, slot: Slot, out: &mut String, live: &mut [bool], frontier: &mut Frontier) {
         out.push('}');
-        if !self.used.is_empty() {
-            match self.open == self.used {
-                true => self.open.clear(),
-                false => {
-                    let used = std::mem::take(&mut self.used);
-                    self.open.retain(|x| !used.contains(x));
-                    self.used = used;
-                }
-            }
-            self.used.clear();
+        let mut removed = false;
+        for used in self.used.drain(..) {
+            removed |= std::mem::take(&mut live[used as usize]);
         }
+        if removed {
+            self.open.retain(|id| live[*id as usize]);
+            *frontier = Frontier::default();
+        }
+        live[slot as usize] = true;
         self.open.push(slot);
         self.count += 1;
     }
@@ -427,11 +479,9 @@ fn perf(ns: u64, out: &mut String) {
 }
 
 fn reference(sources: &[(&str, Variable)], v: &Variable, out: &mut String) -> bool {
-    let same = |a: &Variable| match (a, v) {
-        (Variable::Array(x), Variable::Array(y)) => std::rc::Rc::ptr_eq(x, y),
-        (Variable::Object(x), Variable::Object(y)) => std::rc::Rc::ptr_eq(x, y),
-        _ => false,
-    };
+    // Independent snapshots can share a wire reference even when a write
+    // barrier required separate backing storage. veq checks identity first.
+    let same = |a: &Variable| veq(a, v);
     for (prefix, source) in sources {
         if same(source) {
             out.push_str("{\"$ref\":");
@@ -1814,17 +1864,8 @@ impl<'t> RowWriter<'t> {
         let mut outputs: SmallVec<[Option<&Variable>; 8]> =
             SmallVec::from_elem(None, self.template.nodes.len());
         let mut head = String::new();
-        let merge = |outputs: &[Option<&Variable>], slots: &[Slot]| -> Option<Variable> {
-            let mut merged: Option<Variable> = None;
-            for slot in slots {
-                let value = (*outputs.get(*slot as usize)?)?;
-                merged = Some(match merged {
-                    None => value.clone(),
-                    Some(cur) => deep_merge(&cur, value),
-                });
-            }
-            merged
-        };
+        let mut frontier = Frontier::default();
+        let mut live = vec![false; self.template.nodes.len()];
         let total = level.records.len();
         let mut ok = true;
         for (at, record) in level.records.iter().enumerate() {
@@ -1855,23 +1896,29 @@ impl<'t> RowWriter<'t> {
             // The decoder inherits the open outputs. Verify that projection
             // directly and construct a merged object only for an explicit edit.
             let same = self.open.as_slice() == record.parents.as_slice();
-            let inherited = same && self.count > 0 && {
-                let parts: SmallVec<[&Variable; 4]> = record
-                    .parents
-                    .iter()
-                    .filter_map(|p| outputs.get(*p as usize).copied().flatten())
-                    .collect();
-                parts.len() == record.parents.len() && super::native::merges_to(&parts, input)
-            };
+            let inherited = same
+                && self.count > 0
+                && if record.parents.len() > 4 {
+                    frontier
+                        .merge(&outputs, &self.open)
+                        .is_some_and(|open| veq(&open, input))
+                } else {
+                    let parts: SmallVec<[&Variable; 4]> = record
+                        .parents
+                        .iter()
+                        .filter_map(|p| outputs.get(*p as usize).copied().flatten())
+                        .collect();
+                    parts.len() == record.parents.len() && super::native::merges_to(&parts, input)
+                };
             let mut direct = inherited;
             ok &= if inherited {
                 self.node(&head, &record.parents, out)
             } else {
-                let open = merge(&outputs, &self.open);
+                let open = frontier.merge(&outputs, &self.open);
                 let merged = if same {
                     open.clone()
                 } else {
-                    merge(&outputs, &record.parents)
+                    Frontier::default().merge(&outputs, &record.parents)
                 };
                 direct = merged.as_ref().is_some_and(|v| veq(v, input));
                 self.input(
@@ -1901,7 +1948,7 @@ impl<'t> RowWriter<'t> {
                 },
                 out,
             );
-            self.end(record.slot, out);
+            self.end(record.slot, out, &mut live, &mut frontier);
             if let Some(slot) = outputs.get_mut(record.slot as usize) {
                 *slot = Some(&record.output);
             }
@@ -1913,6 +1960,64 @@ impl<'t> RowWriter<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outstanding_outputs_match_a_fresh_merge_after_growth_and_removal() {
+        use serde_json::json;
+        let mut values = [
+            json!({"key":{"a":1,"b":2},"keep":7}),
+            json!({"key":{"a":null},"array":[1,2]}),
+            json!({"keep":null,"key":{"b":3,"c":4}}),
+            json!({"key":{"a":8},"last":1}),
+            json!({"key":{"c":null},"keep":0}),
+            json!(null),
+            json!({"key":{"b":10}}),
+            json!({"key":{"a":11},"extra":true}),
+            json!({"array":[false],"keep":5}),
+        ]
+        .map(Variable::from);
+        let reversed = Variable::empty_object();
+        reversed.dot_insert("key.c", Variable::Null);
+        reversed.dot_insert("key.a", Variable::Bool(true));
+        reversed.dot_insert("keep", Variable::Null);
+        values[4] = reversed;
+        let original = values.each_ref().map(Variable::to_string);
+        let outputs = values.each_ref().map(Some);
+        let template = Template::new([]);
+        let mut writer = RowWriter::new(&template);
+        let mut frontier = Frontier::default();
+        let mut live = vec![false; values.len()];
+        let mut retained = Vec::new();
+        let mut out = String::new();
+        let sequence: &[(&[Slot], &[Slot])] = &[
+            (&[], &[0]),
+            (&[], &[0, 1]),
+            (&[], &[0, 1, 2]),
+            (&[1, 0], &[2, 3]),
+            (&[1], &[2, 3, 4]),
+            (&[], &[2, 3, 4, 5]),
+            (&[], &[2, 3, 4, 5, 6]),
+            (&[5, 2, 6], &[3, 4, 7]),
+            (&[], &[3, 4, 7, 8]),
+        ];
+        for (index, &(consumed, expected)) in sequence.iter().enumerate() {
+            writer.used.extend_from_slice(consumed);
+            writer.end(index as Slot, &mut out, &mut live, &mut frontier);
+            assert_eq!(writer.open.as_slice(), expected);
+            let fresh = expected
+                .iter()
+                .map(|&i| values[i as usize].clone())
+                .reduce(|a, b| deep_merge(&a, &b))
+                .unwrap();
+            let merged = frontier.merge(&outputs, &writer.open).unwrap();
+            assert_eq!(merged.to_string(), fresh.to_string());
+            retained.push((merged, fresh.to_string()));
+        }
+        assert_eq!(values.each_ref().map(Variable::to_string), original);
+        for (result, expected) in retained {
+            assert_eq!(result.to_string(), expected);
+        }
+    }
 
     #[test]
     fn nested_integer_records_round_trip_through_runs_and_picks() {

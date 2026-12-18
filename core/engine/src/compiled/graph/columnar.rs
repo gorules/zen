@@ -396,20 +396,23 @@ impl CompiledGraph {
             if extensions.depth == 0 {
                 trace::count_columnar(true, requests.rows);
             }
-            let records = run
-                .events
+            let logs = run
+                .failures
                 .iter()
-                .zip(&run.failures)
-                .map(|(events, fault)| {
-                    let log = fault.as_ref().and_then(|error| services.host_trace(error));
-                    trace::batch::recorded(bundle, self, events, log.as_ref())
-                })
+                .map(|fault| fault.as_ref().and_then(|error| services.host_trace(error)))
                 .collect();
             let messages = errors
                 .iter()
                 .map(|error| error.as_ref().map(ToString::to_string))
                 .collect();
-            TraceBatch::new(records, requests, messages, &extensions.context)
+            TraceBatch::new(
+                bundle,
+                run.events,
+                logs,
+                requests,
+                messages,
+                &extensions.context,
+            )
         });
         Results {
             data: run.data,
@@ -422,12 +425,9 @@ impl CompiledGraph {
         }
     }
 
-    fn rows(&self, inputs: &[Variable], bundle: &Bundle<'_>) -> Data<'static> {
-        // Mutable receivers need original container identity across aliases.
-        // The runtime privately copies these handles once per request.
-        if bundle.program.mutable() {
-            return Data::whole(inputs.to_vec());
-        }
+    fn rows(&self, inputs: &[Variable]) -> Data<'static> {
+        // Shredder keeps repeated nested handles intact. Even a graph
+        // with a writer can borrow the other fields in their usual layout.
         let shelved = self.layouts.adapt(inputs);
         let fields = (0..)
             .map_while(|index| shelved.field(index).cloned())
@@ -463,7 +463,7 @@ impl CompiledGraph {
         let history = parent
             .filter(|_| bundle.enabled)
             .map(|p| Data::whole(vec![p]));
-        let input = self.rows(inputs, &bundle);
+        let input = self.rows(inputs);
         let result = self
             .invoke(&bundle, extensions, input, history, traced)
             .await;
@@ -591,7 +591,7 @@ impl CompiledGraph {
         }
         trace::count_run();
         let bundle = self.resolve(content, extensions).await;
-        if !bundle.program.mutable() {
+        if bundle.program.tileable(0) {
             if let Some(tiles) = runtime::tiles(columns, &extensions.context) {
                 let mut parts = Vec::new();
                 for (part, selected) in tiles {

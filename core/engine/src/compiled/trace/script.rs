@@ -21,11 +21,11 @@ impl Level {
             let order = nodes.len() as u32;
             let input = match &node.kind {
                 DecisionNodeKind::InputNode { .. } => Variable::Null,
-                _ => record.input.clone(),
+                _ => record.input.deep_clone(),
             };
             let output = match &node.kind {
                 DecisionNodeKind::OutputNode { .. } => Variable::Null,
-                _ => record.output.clone(),
+                _ => record.output.deep_clone(),
             };
             nodes.insert(
                 node.id.clone(),
@@ -72,7 +72,7 @@ fn data(fact: &Fact, node: &NodeT, input: &Variable, reused: bool) -> Option<Var
     };
     let value = match fact {
         Fact::None => return None,
-        Fact::Data(value) => return Some(value.clone()),
+        Fact::Data(value) => return Some(value.deep_clone()),
         Fact::Results(results) => {
             let mut out = json!({});
             // Results already carry output keys. An independent expression

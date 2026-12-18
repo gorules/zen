@@ -82,16 +82,20 @@ impl Bound {
     pub(super) fn specialized_over(
         columns: &Columns,
         program: &LaneProgram,
-        bind: &dyn Fn(&str) -> Binding,
+        hints: Option<&[Binding]>,
     ) -> Option<Rc<LaneProgram>> {
         let p = program.program();
+        let bind = |key: &str| columns.find(key).map_or(Binding::Row, Binding::Column);
         let signature: Vec<Option<Kind>> = p
             .keys
             .iter()
-            .map(|key| match bind(key) {
-                Binding::Column(index) => columns.get(index).map(|(_, c)| c.kind()),
-                _ => None,
-            })
+            .enumerate()
+            .map(
+                |(i, key)| match hints.map_or_else(|| bind(key), |indices| indices[i]) {
+                    Binding::Column(index) => columns.get(index).map(|(_, c)| c.kind()),
+                    _ => None,
+                },
+            )
             .collect();
         if signature
             .iter()
@@ -101,7 +105,7 @@ impl Bound {
         }
         Self::SPECIALIZED.with_borrow_mut(|cache| {
             cache.get_or_insert_with((p.id, signature), || {
-                program.specialize_bound(columns, bind).ok().map(Rc::new)
+                program.specialize_bound(columns, &bind).ok().map(Rc::new)
             })
         })
     }

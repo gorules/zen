@@ -84,6 +84,92 @@ fn too_sparse(rows: usize, columns: usize, width: usize) -> bool {
     columns > width.max(1).saturating_mul(16) && rows.saturating_mul(columns) > (1 << 20)
 }
 
+// Map immediate fields without descending into nested containers. Most
+// batches have one key order. On the first inversion, recover earlier
+// insertion slots from their existing masks and track further rows in order.
+pub(crate) struct Members {
+    fields: Shredder,
+    slots: Option<Vec<(usize, Vec<u64>)>>,
+    row: usize,
+}
+
+impl Members {
+    pub fn new(rows: usize) -> Self {
+        Self {
+            fields: Shredder::new(rows),
+            slots: None,
+            row: 0,
+        }
+    }
+
+    pub fn push(&mut self, value: &Variable, include: impl Fn(&str) -> bool) -> bool {
+        let Variable::Object(object) = value else {
+            return false;
+        };
+        let object = object.borrow();
+        let fields = &mut self.fields;
+        let mut previous = 0;
+        let mut next = 0;
+        for (key, field) in object.iter() {
+            if !DotPath::plain(key) {
+                return false;
+            }
+            if !include(key) {
+                continue;
+            }
+            let at = fields.child(0, key);
+            if too_sparse(fields.rows, fields.nodes.len() - 1, object.len()) {
+                return false;
+            }
+            if at < previous && self.slots.is_none() {
+                self.slots = Some(
+                    fields
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, _, mask))| (i + 1, mask.clone()))
+                        .collect(),
+                );
+                next = previous;
+            }
+            if let Some(slots) = &mut self.slots {
+                let index = match slots[next..].iter().position(|(id, _)| *id == at) {
+                    Some(index) => next + index,
+                    None => {
+                        if too_sparse(fields.rows, slots.len() + 1, object.len()) {
+                            return false;
+                        }
+                        slots.push((at, vec![0; fields.rows.div_ceil(64)]));
+                        slots.len() - 1
+                    }
+                };
+                Bits::on(&mut slots[index].1, self.row);
+                next = index + 1;
+            }
+            fields.put(at, self.row, field.clone());
+            previous = at;
+        }
+        self.row += 1;
+        true
+    }
+
+    pub fn finish<'a>(
+        self,
+    ) -> (
+        Vec<(Arc<str>, Leaf<'a>)>,
+        Option<Vec<(Arc<str>, Rc<[u64]>)>>,
+    ) {
+        let fields = self.fields.fields();
+        let order = self.slots.map(|slots| {
+            slots
+                .into_iter()
+                .map(|(id, bits)| (fields[id - 1].0.clone(), bits.into()))
+                .collect()
+        });
+        (fields, order)
+    }
+}
+
 impl Shredder {
     pub(crate) fn new(rows: usize) -> Self {
         Self {
@@ -640,6 +726,16 @@ impl Normalizer {
                 }
             }
             Leaf::Dated(dated) => return Self::child(dated.dense().clone()),
+            Leaf::List(list) => {
+                let child = Self::child(list.child.clone());
+                if !child.same(&list.child) {
+                    return crate::compiled::leaf::List::leaf(
+                        child,
+                        list.offsets.clone(),
+                        list.valid.clone(),
+                    );
+                }
+            }
             Leaf::Records(records) => {
                 if let Some(mapped) = records.map_fields(Self::child) {
                     return Leaf::Records(Rc::new(mapped));

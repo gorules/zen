@@ -9,7 +9,8 @@ use zen_expression::context::EvaluationContext;
 use zen_expression::lane::{Binding, Columns, LaneRunner};
 use zen_expression::Scope;
 
-pub(crate) struct Kernel<'k> {
+pub(crate) struct Kernel<'k, 'a> {
+    bound: Option<(&'k registers::Layout, registers::File<'a>)>,
     pub context: &'k EvaluationContext,
     pub runner: &'k mut LaneRunner,
     pub failures: &'k mut [Option<Failure>],
@@ -17,7 +18,7 @@ pub(crate) struct Kernel<'k> {
     pub enhanced: bool,
 }
 
-impl<'k> Kernel<'k> {
+impl<'k, 'a> Kernel<'k, 'a> {
     pub fn new(
         context: &'k EvaluationContext,
         runner: &'k mut LaneRunner,
@@ -26,6 +27,7 @@ impl<'k> Kernel<'k> {
         enhanced: bool,
     ) -> Self {
         Self {
+            bound: None,
             context,
             runner,
             failures,
@@ -34,12 +36,31 @@ impl<'k> Kernel<'k> {
         }
     }
 
+    pub(super) fn bind(&mut self, step: &'k Step, data: &Data<'a>) {
+        self.bound = step
+            .inputs
+            .as_deref()
+            .map(|layout| (layout, layout.bind(data)));
+    }
+
+    pub(super) fn refresh(&mut self, data: &Data<'a>) {
+        if let Some((layout, file)) = &mut self.bound {
+            *file = layout.bind(data);
+        }
+    }
+
+    pub(super) fn reference(&mut self, value: &Leaf<'a>) {
+        if let Some((layout, file)) = &mut self.bound {
+            layout.reference(file, value);
+        }
+    }
+
     pub fn fail(&mut self, row: usize, stage: usize, err: IsolateError) {
         self.failures[row]
             .get_or_insert_with(|| Failure::new(stage, Reason::Evaluation(Rc::new(err))));
     }
 
-    pub fn eval<'a>(
+    pub fn eval(
         &mut self,
         program: &LaneProgram,
         input: &Data<'a>,
@@ -51,6 +72,11 @@ impl<'k> Kernel<'k> {
         // same value can simply be missing. Let Lane decide on the active
         // masks. Choose the binding before executing either set of rows.
         let p = program.program();
+        if selection.map_or(input.rows, <[usize]>::len) == 0 {
+            return (0..p.output_count().max(1))
+                .map(|_| Leaf::nulls(0))
+                .collect();
+        }
         if let Some(root) = input
             .root()
             .filter(|_| p.sites != 0 && !p.writes_env && !p.shared_writes)
@@ -84,10 +110,32 @@ impl<'k> Kernel<'k> {
                     .collect();
             }
         }
-        self.bind_eval(program, input, selection, stage, suppress, false)
+        if let Some((layout, mut file)) = self.bound.take() {
+            if let Some(args) = layout.arguments(program, &mut file, input) {
+                let result = args.evaluate(self, program, &file, selection, stage, suppress);
+                Census::movement(
+                    "register operand",
+                    selection.map_or(input.rows, <[usize]>::len),
+                    0,
+                );
+                #[cfg(test)]
+                inspect::column(inspect::ColumnEvent::Operand {
+                    reads: args.columns.iter().map(|(_, r)| *r).collect(),
+                    rows: selection.map_or(input.rows, <[usize]>::len),
+                });
+                self.bound = Some((layout, file));
+                return result;
+            }
+            self.bound = Some((layout, file));
+        }
+        let result = self.bind_eval(program, input, selection, stage, suppress, false);
+        if p.shared_writes {
+            self.refresh(input);
+        }
+        result
     }
 
-    pub(super) fn bind_eval<'a>(
+    pub(super) fn bind_eval(
         &mut self,
         program: &LaneProgram,
         input: &Data<'a>,
@@ -124,27 +172,6 @@ impl<'k> Kernel<'k> {
                 });
             sites.push(Binding::Column(id));
         }
-        // Only list operands need a borrowed record layout and an item
-        // column. Scalar-only programs allocate none of these buffers.
-        let records: Vec<_> = leaves
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (_, leaf))| Some((i, leaf.records().filter(|r| r.viewable())?)))
-            .collect();
-        let domains: Vec<_> = records.iter().map(|(_, r)| r.domain()).collect();
-        let items: Vec<_> = domains.iter().map(|d| d.item()).collect();
-        let mut columns = Columns::with_capacity(input.rows, leaves.len());
-        let mut next = 0;
-        for (i, (key, leaf)) in leaves.iter().enumerate() {
-            let col = if records.get(next).is_some_and(|(index, _)| *index == i) {
-                let column = domains[next].list(&items[next]);
-                next += 1;
-                column
-            } else {
-                leaf.lane_column()
-            };
-            columns = columns.column(key, col);
-        }
         let scopes = if dynamic || p.needs_rows(&sites) || p.shared_writes || p.writes_env {
             let mut scopes = vec![Scope::default(); input.rows];
             let bind = |i: usize| {
@@ -174,10 +201,49 @@ impl<'k> Kernel<'k> {
         } else {
             Bound::blank(input.rows)
         };
+        self.evaluate(
+            program, &leaves, &sites, None, &scopes, selection, stage, suppress,
+        )
+    }
+
+    // Dynamic scopes and statically allocated registers meet at the same
+    // Lane entry. No scope, name lookup or site assignment in the latter.
+    pub(super) fn evaluate(
+        &mut self,
+        program: &LaneProgram,
+        leaves: &[(&str, Leaf<'a>)],
+        sites: &[Binding],
+        hints: Option<&[Binding]>,
+        scopes: &Scopes,
+        selection: Option<&[usize]>,
+        stage: usize,
+        suppress: bool,
+    ) -> Vec<Leaf<'a>> {
+        let rows = scopes.slice().len();
+        let count = selection.map_or(rows, <[usize]>::len);
+        // Only list operands need a borrowed record layout and an item
+        // column. Scalar-only programs allocate none of these buffers.
+        let records: Vec<_> = leaves
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, leaf))| Some((i, leaf.records().filter(|r| r.viewable())?)))
+            .collect();
+        let domains: Vec<_> = records.iter().map(|(_, r)| r.domain()).collect();
+        let items: Vec<_> = domains.iter().map(|d| d.item()).collect();
+        let mut columns = Columns::with_capacity(rows, leaves.len());
+        let mut next = 0;
+        for (i, (key, leaf)) in leaves.iter().enumerate() {
+            let col = if records.get(next).is_some_and(|(index, _)| *index == i) {
+                let column = domains[next].list(&items[next]);
+                next += 1;
+                column
+            } else {
+                leaf.lane_column()
+            };
+            columns = columns.column(key, col);
+        }
         let special = if count > 1 && !leaves.is_empty() {
-            Bound::specialized_over(&columns, program, &|key| {
-                columns.find(key).map_or(Binding::Row, Binding::Column)
-            })
+            Bound::specialized_over(&columns, program, hints)
         } else {
             None
         };
@@ -204,7 +270,7 @@ impl<'k> Kernel<'k> {
             self.context,
             scopes.slice(),
             &columns,
-            &sites,
+            sites,
             selection,
             &mut outs,
             |local, at, error| {
@@ -224,23 +290,51 @@ impl<'k> Kernel<'k> {
     pub(super) fn choose(
         &mut self,
         choice: &Choice,
-        input: &Data<'_>,
+        input: &Data<'a>,
     ) -> (Vec<Vec<usize>>, Vec<Vec<u8>>) {
+        let mut hits = vec![Vec::new(); input.rows];
+        let active = (0..input.rows)
+            .filter(|&i| self.failures[i].is_none())
+            .collect();
+        let passes = self.route(
+            choice,
+            input.rows,
+            active,
+            |kernel, program, rows, arm, suppress| {
+                kernel.eval(program, input, Some(rows), arm, suppress)
+            },
+            |row, arm| hits[row].push(arm),
+        );
+        (hits, passes)
+    }
+
+    // The register schedule writes directly to edge masks. Observed and
+    // value-producing choices record the same decisions in row coordinates.
+    pub(super) fn route(
+        &mut self,
+        choice: &Choice,
+        rows: usize,
+        mut active: Vec<usize>,
+        mut evaluate: impl FnMut(&mut Self, &LaneProgram, &[usize], usize, bool) -> Vec<Leaf<'a>>,
+        mut hit: impl FnMut(usize, usize),
+    ) -> Vec<Vec<u8>> {
         let mut passes = if self.enhanced {
-            vec![vec![0; choice.tests.len()]; input.rows]
+            vec![vec![0; choice.tests.len()]; rows]
         } else {
             Vec::new()
         };
-        let mut hits = vec![Vec::new(); input.rows];
-        let mut active: Vec<_> = (0..input.rows)
-            .filter(|&i| self.failures[i].is_none())
-            .collect();
+        let mut seen = if self.enhanced {
+            vec![false; rows]
+        } else {
+            vec![]
+        };
+
         for (arm, test) in choice.tests.iter().enumerate() {
             // Extra diagnostics can read only untouched rows of a pure
             // predicate. An unreachable failure cannot change the choice.
             if self.enhanced && choice.first {
-                let skipped: Vec<_> = (0..input.rows)
-                    .filter(|&r| !hits[r].is_empty() && self.failures[r].is_none())
+                let skipped: Vec<_> = (0..rows)
+                    .filter(|&r| seen[r] && self.failures[r].is_none())
                     .collect();
                 match test {
                     Test::Always => {
@@ -254,9 +348,7 @@ impl<'k> Kernel<'k> {
                             !p.shared_writes && !p.writes_env && !p.draws && p.stable()
                         } =>
                     {
-                        let vals = self
-                            .eval(program, input, Some(&skipped), arm, true)
-                            .remove(0);
+                        let vals = evaluate(self, program, &skipped, arm, true).remove(0);
                         for (j, &r) in skipped.iter().enumerate() {
                             passes[r][arm] = vals.truthy(j) as u8;
                         }
@@ -282,18 +374,16 @@ impl<'k> Kernel<'k> {
                     }
                     continue;
                 }
-                Test::Expr(p) => Some(
-                    self.eval(p, input, Some(&active), arm, choice.suppress)
-                        .remove(0),
-                ),
+                Test::Expr(p) => Some(evaluate(self, p, &active, arm, choice.suppress).remove(0)),
             };
             let mut local = 0;
             active.retain(|&row| {
                 let success = self.failures[row].is_none();
                 let yes = success && result.as_ref().is_none_or(|leaf| leaf.truthy(local));
                 if yes {
-                    hits[row].push(arm);
+                    hit(row, arm);
                     if self.enhanced {
+                        seen[row] = true;
                         passes[row][arm] = 1;
                     }
                 }
@@ -301,10 +391,10 @@ impl<'k> Kernel<'k> {
                 success && !(yes && choice.first)
             });
         }
-        (hits, passes)
+        passes
     }
 
-    pub(super) fn values<'a>(
+    pub(super) fn values(
         &mut self,
         choice: &Choice,
         input: &Data<'a>,
@@ -340,11 +430,11 @@ impl<'k> Kernel<'k> {
         result
     }
 
-    pub(super) fn assertion<'a>(
+    pub(super) fn assertion(
         &mut self,
         assertion: &Assertion,
         input: &Data<'a>,
-        facts: &mut [Facts],
+        facts: &mut [Facts<'a>],
     ) -> Data<'a> {
         let n = input.rows;
         let mut tests = Vec::with_capacity(assertion.tests.len());
@@ -417,7 +507,7 @@ pub(super) struct Picks<'a> {
 }
 
 impl<'a> Picks<'a> {
-    pub(super) fn select(op: &Op, kernel: &mut Kernel<'_>, data: &Data<'a>) -> Self {
+    pub(super) fn select(op: &Op, kernel: &mut Kernel<'_, 'a>, data: &Data<'a>) -> Self {
         let mut picks = Self::default();
         match op {
             Op::Lookup(t) => picks.table = Some(t.select(kernel, data)),
@@ -462,14 +552,14 @@ impl<'a> Picks<'a> {
     }
 }
 
-impl Kernel<'_> {
-    pub(super) fn apply<'a>(
+impl<'a> Kernel<'_, 'a> {
+    pub(super) fn apply(
         &mut self,
         op: &Op,
         data: &Data<'a>,
-        observations: &mut [Facts],
+        observations: &mut [Facts<'a>],
         picks: Picks<'a>,
-        mutable: bool,
+        policy: bool,
     ) -> (Data<'a>, Option<Vec<Vec<usize>>>) {
         let observe = self.trace;
         let n = data.rows;
@@ -488,24 +578,12 @@ impl Kernel<'_> {
             Op::Compute(op) => {
                 let leaves = self.eval(&op.program, data, None, 0, false);
                 if observe {
+                    let columns = observation::Results::columns(&leaves);
                     for (i, f) in observations.iter_mut().enumerate() {
-                        f.values = leaves
-                            .iter()
-                            .map(|v| {
-                                let cell = v.get(i);
-                                if mutable {
-                                    cell.deep_clone()
-                                } else {
-                                    cell
-                                }
-                            })
-                            .collect();
-                        f.writes = op
-                            .outputs
-                            .iter()
-                            .cloned()
-                            .zip(f.values.iter().cloned())
-                            .collect();
+                        f.values = observation::Results::at(&columns, i);
+                        if policy {
+                            f.writes = op.outputs.iter().cloned().zip(f.values.iter()).collect();
+                        }
                     }
                 }
                 if op.outputs.is_empty() {

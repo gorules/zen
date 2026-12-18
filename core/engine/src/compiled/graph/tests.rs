@@ -502,6 +502,7 @@ async fn nested_patches_preserve_the_local_input_snapshot() {
 
 #[tokio::test]
 async fn invalid_selectors_preserve_neighboring_nested_maps() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent};
     let loader = Arc::new(MemoryLoader::default());
     loader.add(
         "leaf",
@@ -529,6 +530,7 @@ async fn invalid_selectors_preserve_neighboring_nested_maps() {
     assert!(baseline[0].is_ok() && baseline[1].is_err() && baseline[5].is_ok());
     for trace in [false, true] {
         record();
+        inspect::record_columns();
         let actual = graph
             .evaluate_batch(
                 &input,
@@ -543,9 +545,36 @@ async fn invalid_selectors_preserve_neighboring_nested_maps() {
             ops.iter()
                 .filter(|op| matches!(op, Issued::MapCall))
                 .count(),
-            2,
+            3,
             "{ops:?}"
         );
+        // The two regular calls are followed by the exceptional parent.
+        // It must retain its original scalar/array fault semantics.
+        let events = inspect::columns();
+        let inputs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ColumnEvent::CallInput { keys, rows } => Some((keys.clone(), *rows)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                (vec![Arc::from("xs")], 3),
+                (vec![Arc::from("x")], 3),
+                (vec![Arc::from("")], 4),
+            ],
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ColumnEvent::Domain("list field issue", 3)))
+                .count(),
+            2
+        );
+        assert!(events.contains(&ColumnEvent::Domain("list receiver issue", 4)));
         assert!(!ops.iter().any(|op| matches!(op, Issued::Host)), "{ops:?}");
         for (at, (row, expected)) in actual.iter().zip(&baseline).enumerate() {
             assert_eq!(row.is_ok(), expected.is_ok(), "row {at}");
@@ -905,6 +934,991 @@ async fn a_failed_field_does_not_bind_another_items_reference() {
             let want = expected[i].as_ref().unwrap().result.to_value();
             assert_eq!(single.result.to_value(), want);
             assert_eq!(batch[i].as_ref().unwrap().result.to_value(), want);
+        }
+    }
+}
+
+fn writer(id: &str, key: &str, value: &str, patch: bool) -> Value {
+    json!({"id":id, "name":id, "type":"expressionNode", "content":{
+        "passThrough":patch, "expressions":[{"id":id,"key":key,"value":value}]
+    }})
+}
+
+fn connected(nodes: Vec<Value>, edges: Vec<(&str, Option<&str>, &str)>) -> Arc<GraphContent> {
+    let links: Vec<_> = edges.into_iter().enumerate().map(|(i, (from, arm, to))| {
+        json!({"id":i.to_string(),"sourceId":from,"sourceHandle":arm,"targetId":to})
+    }).collect();
+    Arc::new(serde_json::from_value(json!({"nodes":nodes, "edges":links})).unwrap())
+}
+
+#[tokio::test]
+async fn switches_share_the_original_field_across_repeated_joins() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let input = Columns::new(4)
+        .column("x", Column::new(Values::I64(&[-2, 4, -1, 7])))
+        .column("keep", Column::new(Values::I64(&[11, 12, 13, 14])));
+    let names: Vec<_> = (0..24)
+        .map(|i| {
+            [
+                format!("s{i}"),
+                format!("a{i}"),
+                format!("b{i}"),
+                format!("j{i}"),
+            ]
+        })
+        .collect();
+    for policy in ["first", "collect"] {
+        let mut nodes = vec![json!({"type":"inputNode","id":"in","name":"in"})];
+        let mut edges: Vec<(&str, Option<&str>, &str)> = Vec::new();
+        let mut prev: &str = "in";
+        for [s, a, b, j] in &names {
+            nodes.push(json!({"type":"switchNode","id":s,"name":s,"content":{
+                "hitPolicy":policy,"statements":[
+                    {"id":"yes","condition":"x > 0"}, {"id":"other","condition":""}
+                ]
+            }}));
+            nodes.push(writer(a, a, "1", true));
+            nodes.push(writer(b, b, "2", true));
+            nodes.push(writer(j, "count", "(count ?? 0) + 1", true));
+            edges.push((prev, None, s));
+            edges.push((s, Some("yes"), a));
+            edges.push((a, None, j));
+            edges.push((s, Some("other"), b));
+            edges.push((b, None, j));
+            prev = j;
+        }
+        nodes.push(json!({"type":"outputNode","id":"out","name":"out"}));
+        edges.push((prev, None, "out"));
+        let graph = Decision::from(connected(nodes, edges)).compiled_engine();
+        for trace in [false, true] {
+            inspect::record_columns();
+            let out = graph
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none));
+            assert_eq!(
+                log.iter()
+                    .filter(|e| matches!(e, Bind(k, _) if k.as_ref() == "x"))
+                    .count(),
+                1
+            );
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e, Bind(k, _) if k.as_ref() == "keep")));
+            assert_eq!(
+                log.iter()
+                    .filter(|e| matches!(e, Join { fields: 2, rows: 4 }))
+                    .count(),
+                24
+            );
+            assert_eq!(log.iter().filter(|e| matches!(e, Publish(49))).count(), 1);
+            for i in 0..4 {
+                let value = out.row(i).to_value();
+                assert_eq!(value["count"], 24);
+                assert_eq!(value["keep"], i + 11);
+                for [_, a, b, _] in &names {
+                    assert_eq!(value.get(a.as_str()).is_some(), i % 2 == 1);
+                    assert_eq!(
+                        value.get(b.as_str()).is_some(),
+                        policy == "collect" || i % 2 == 0
+                    );
+                }
+            }
+            if trace {
+                let fields: usize = log
+                    .iter()
+                    .filter_map(|op| match op {
+                        Trace("trace ranked fields", n) => Some(*n),
+                        _ => None,
+                    })
+                    .sum();
+                assert_eq!(fields, 24 * (2 + 2 + 1));
+                assert!(!log
+                    .iter()
+                    .any(|op| matches!(op, Trace("trace materialized row", _))));
+                for i in 0..2 {
+                    let doc: Value = serde_json::from_str(&out.trace_json(i).unwrap()).unwrap();
+                    let nodes = doc["nodes"].as_array().unwrap();
+                    let expected = match (i, policy) {
+                        (0, _) => json!(["other"]),
+                        (_, "first") => json!(["yes"]),
+                        _ => json!(["yes", "other"]),
+                    };
+                    let hits: Vec<_> = nodes.iter().filter_map(|n| n.get("branches")).collect();
+                    assert_eq!(hits, vec![&expected; 24]);
+                    let joins: Vec<_> = nodes
+                        .iter()
+                        .filter_map(|n| n["results"]["count"].as_u64())
+                        .collect();
+                    assert_eq!(joins, (1u64..=24).collect::<Vec<_>>());
+                }
+            } else {
+                assert!(!log.iter().any(|op| matches!(op, Trace(..))));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wide_fork_binds_one_input_and_merges_only_the_outputs() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let input = Columns::new(2).column("v", Column::new(Values::I64(&[4, 5])));
+    let keys: Vec<_> = (0..300).map(|i| format!("k{i}")).collect();
+    for patch in [false, true] {
+        let mut nodes = vec![json!({"type":"inputNode","id":"in","name":"in"})];
+        let mut edges: Vec<(&str, Option<&str>, &str)> = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            nodes.push(writer(key, key, &format!("v + {i}"), patch));
+            edges.push(("in", None, key));
+            edges.push((key, None, if patch { "join" } else { "out" }));
+        }
+        if patch {
+            nodes.push(writer("join", "last", "v", true));
+            edges.push(("join", None, "out"));
+        }
+        nodes.push(json!({"type":"outputNode","id":"out","name":"out"}));
+        let graph = Decision::from(connected(nodes, edges)).compiled_engine();
+        for trace in [false, true] {
+            inspect::record_columns();
+            let out = graph
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none));
+            assert_eq!(
+                log.iter()
+                    .filter(|e| matches!(e, Bind(k, _) if k.as_ref() == "v"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|e| matches!(
+                        e,
+                        Join {
+                            fields: 300,
+                            rows: 2
+                        }
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|e| matches!(e, Issue { rows: 2, .. }))
+                    .count(),
+                if patch { 301 } else { 300 }
+            );
+            let row = out.row(1).to_value();
+            assert_eq!(row["k0"], 5);
+            assert_eq!(row["k299"], 304);
+            assert_eq!(row.get("v").is_some(), patch);
+            assert_eq!(row.get("last").is_some(), patch);
+            if trace {
+                let volume = |entries: &[inspect::ColumnEvent], label: &str| {
+                    entries
+                        .iter()
+                        .filter_map(|op| match op {
+                            Trace(name, n) if *name == label => Some(*n),
+                            _ => None,
+                        })
+                        .sum::<usize>()
+                };
+                assert_eq!(volume(&log, "trace base fields"), 1);
+                assert_eq!(
+                    volume(&log, "trace ranked fields"),
+                    600 + usize::from(patch)
+                );
+                assert_eq!(volume(&log, "trace materialized row"), 0);
+                inspect::record_columns();
+                let doc: Value = serde_json::from_str(&out.trace_json(1).unwrap()).unwrap();
+                let encoded = inspect::columns();
+                let nodes = doc["nodes"].as_array().unwrap();
+                assert_eq!(nodes.len(), 302 + usize::from(patch));
+                for (i, key) in keys.iter().enumerate() {
+                    let node = nodes.iter().find(|n| n["id"] == key.as_str()).unwrap();
+                    assert_eq!(node["results"][key.as_str()], i + 5);
+                }
+                assert_eq!(
+                    volume(&encoded, "trace materialized row"),
+                    302 + usize::from(patch)
+                );
+                assert!(volume(&encoded, "trace encoded edges") <= 602);
+                assert!(!encoded.iter().any(|e| matches!(e, Issue { .. })));
+            } else {
+                assert!(!log.iter().any(|op| matches!(op, Trace(..))));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_calls_bind_sparse_arguments_and_only_visible_returns() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let keys: Vec<_> = (0..128).map(|i| format!("account.cold{i}")).collect();
+    let x = [json!(4).into(), Variable::Null, json!(7).into()];
+    let mut input = Columns::new(3).column(
+        "account.x",
+        Column::with_validity(Values::Any(&x), &[0b011], 0),
+    );
+    for key in &keys {
+        input = input.column(key, Column::new(Values::I64(&[9, 8, 7])));
+    }
+    let loader = Arc::new(MemoryLoader::default());
+    for inherited in [false, true] {
+        let key = if inherited { "inherit" } else { "replace" };
+        loader.add(
+            key,
+            DecisionContent::Graph(chain(vec![writer(
+                "add",
+                "score",
+                "(x ?? 0) + 1",
+                inherited,
+            )])),
+        );
+        let call = json!({"type":"decisionNode","id":"call","name":"call","content":{
+            "key":key,"inputField":"account","outputPath":"answer","passThrough":!inherited
+        }});
+        let mut nodes = vec![call];
+        if inherited {
+            nodes.push(writer("read", "value", "answer.score", false));
+        }
+        let decision = Decision::from(chain(nodes))
+            .with_loader(loader.clone())
+            .compiled_engine();
+        for trace in [false, true] {
+            inspect::record_columns();
+            let out = decision
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let events = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+            for (row, score) in [5, 1, 1].into_iter().enumerate() {
+                let result = out.row(row).to_value();
+                if inherited {
+                    assert_eq!(result, json!({"value":score}));
+                } else {
+                    assert_eq!(result["answer"], json!({"score":score}));
+                    assert_eq!(result["account"]["cold127"], 9 - row);
+                    assert_eq!(result["account"].get("x").is_some(), row != 2);
+                    if row == 1 {
+                        assert!(result["account"]["x"].is_null());
+                    }
+                }
+                assert_eq!(out.trace_json(row).is_some(), trace);
+            }
+            if !trace {
+                assert!(
+                    events.contains(&CallInput {
+                        keys: vec!["x".into()],
+                        rows: 3
+                    }),
+                    "{events:?}"
+                );
+                assert!(
+                    events.contains(&CallReturn {
+                        keys: vec!["answer.score".into()],
+                        rows: 3
+                    }),
+                    "{events:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cached_argument_covers_every_consumer_but_not_another_selector() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "derive",
+        DecisionContent::Graph(chain(vec![writer("calc", "total", "x + 1", true)])),
+    );
+    let call = |id: &str, path: &str| {
+        json!({
+            "type":"decisionNode","id":id,"name":id,"content":{
+                "key":"derive","inputField":path,"outputPath":id
+            }
+        })
+    };
+    let input = Columns::new(2)
+        .column("a.x", Column::new(Values::I64(&[2, 5])))
+        .column("a.y", Column::new(Values::I64(&[6, 8])))
+        .column("a.cold", Column::new(Values::I64(&[50, 60])))
+        .column("b.x", Column::new(Values::I64(&[3, 4])))
+        .column("b.y", Column::new(Values::I64(&[15, 16])));
+    for other in ["a", "b"] {
+        let graph = connected(
+            vec![
+                json!({"id":"in","name":"in","type":"inputNode"}),
+                call("left", "a"),
+                call("right", other),
+                writer("first", "l", "left.total", false),
+                writer("second", "r", "right.y", false),
+                json!({"id":"out","name":"out","type":"outputNode"}),
+            ],
+            vec![
+                ("in", None, "left"),
+                ("in", None, "right"),
+                ("left", None, "first"),
+                ("right", None, "second"),
+                ("first", None, "out"),
+                ("second", None, "out"),
+            ],
+        );
+        let decision = Decision::from(graph)
+            .with_loader(loader.clone())
+            .compiled_engine();
+        for trace in [false, true] {
+            inspect::record_columns();
+            let output = decision
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let events = inspect::columns();
+            let reuse = other == "a";
+            assert_eq!(events.contains(&Reuse(2)), reuse, "{events:?}");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, CallInput { .. }))
+                    .count(),
+                if reuse { 1 } else { 2 }
+            );
+            if reuse && !trace {
+                assert!(
+                    events.contains(&CallInput {
+                        keys: vec!["x".into(), "y".into()],
+                        rows: 2
+                    }),
+                    "{events:?}"
+                );
+                for key in ["left.total", "right.y"] {
+                    assert!(
+                        events.contains(&CallReturn {
+                            keys: vec![key.into()],
+                            rows: 2
+                        }),
+                        "{events:?}"
+                    );
+                }
+            }
+            assert!(output.errors.iter().all(Option::is_none));
+            let right = if reuse { [6, 8] } else { [15, 16] };
+            for (row, left) in [3, 6].into_iter().enumerate() {
+                assert_eq!(
+                    output.row(row).to_value(),
+                    json!({"l":left, "r":right[row]})
+                );
+                assert_eq!(output.trace_json(row).is_some(), trace);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn map_and_nested_call_project_the_same_item_fields_before_entry() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "leaf",
+        DecisionContent::Graph(chain(vec![expression("bump", "x + 2")])),
+    );
+    let call = json!({"type":"decisionNode","id":"nested","name":"nested","content":{
+        "key":"leaf","outputPath":"answer"
+    }});
+    loader.add("middle", DecisionContent::Graph(chain(vec![call])));
+    let decision = Decision::from(chain(vec![map("middle", "items ?? []")]))
+        .with_loader(loader)
+        .compiled_engine();
+    let fields = [
+        ("x", Column::new(Values::I64(&[4, 8, 15]))),
+        ("cold", Column::new(Values::I64(&[7, 8, 9]))),
+    ];
+    let item = Column::new(Values::Struct {
+        fields: &fields,
+        len: 3,
+    });
+    let input = Columns::new(3).column(
+        "items",
+        Column::new(Values::List {
+            offsets: &[0, 2, 2, 3],
+            child: Dictionary::Column(&item),
+        }),
+    );
+    for trace in [false, true] {
+        inspect::record_columns();
+        let output = decision
+            .evaluate_columns(
+                &input,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let events = inspect::columns();
+        if !trace {
+            let expected = CallInput {
+                keys: vec!["x".into()],
+                rows: 3,
+            };
+            assert_eq!(
+                events.iter().filter(|e| *e == &expected).count(),
+                2,
+                "{events:?}"
+            );
+        }
+        assert!(output.errors.iter().all(Option::is_none));
+        assert_eq!(
+            output.row(0).to_value(),
+            json!({"out":[{"answer":{"x":6}},{"answer":{"x":10}}]})
+        );
+        assert_eq!(output.row(1).to_value(), json!({"out":[]}));
+        assert_eq!(
+            output.row(2).to_value(),
+            json!({"out":[{"answer":{"x":17}}]})
+        );
+    }
+}
+
+#[tokio::test]
+async fn unobserved_child_fields_still_fault_and_escaping_rows_stay_complete() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "check",
+        DecisionContent::Graph(chain(vec![writer("check", "unused", "10 / x > 0", true)])),
+    );
+    let input = Columns::new(2)
+        .column("x", Column::new(Values::I64(&[0, 2])))
+        .column("cold", Column::new(Values::I64(&[11, 12])));
+    for escape in [false, true] {
+        let mut nodes = vec![json!({
+            "type":"decisionNode","id":"call","name":"call","content":{"key":"check"}
+        })];
+        if !escape {
+            nodes.push(expression("read", "x"));
+        }
+        let decision = Decision::from(chain(nodes))
+            .with_loader(loader.clone())
+            .compiled_engine();
+        inspect::record_columns();
+        let result = decision.evaluate_columns(&input, Default::default()).await;
+        let events = inspect::columns();
+        let mut keys = vec!["x".into()];
+        if escape {
+            keys.push("cold".into());
+        }
+        assert!(events.contains(&CallInput { keys, rows: 2 }), "{events:?}");
+        assert!(result.errors[0].is_some() && result.errors[1].is_none());
+        let want = if escape {
+            json!({"x":2,"cold":12,"unused":true})
+        } else {
+            json!({"x":2})
+        };
+        assert_eq!(result.row(1).to_value(), want);
+    }
+}
+
+#[tokio::test]
+async fn grandparent_uses_the_linked_reads_of_a_pass_through_child_and_patch() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "child",
+        DecisionContent::Graph(chain(vec![writer("double", "amount", "x * 2", true)])),
+    );
+    let invoke = |key: &str| {
+        json!({
+            "type":"decisionNode","id":"call","name":"call","content":{"key":key}
+        })
+    };
+    loader.add(
+        "middle",
+        DecisionContent::Graph(chain(vec![
+            invoke("child"),
+            writer("add", "charge", "amount + fee", true),
+            writer("finish", "total", "charge + fee", false),
+        ])),
+    );
+    let decision = Decision::from(chain(vec![invoke("middle")]))
+        .with_loader(loader)
+        .compiled_engine();
+    let input = Columns::new(2)
+        .column("x", Column::new(Values::I64(&[2, 4])))
+        .column("fee", Column::new(Values::I64(&[3, 5])))
+        .column("unused", Column::new(Values::I64(&[-1, -2])));
+    inspect::record_columns();
+    let result = decision.evaluate_columns(&input, Default::default()).await;
+    let events = inspect::columns();
+    let wanted = CallInput {
+        keys: vec!["x".into(), "fee".into()],
+        rows: 2,
+    };
+    assert_eq!(
+        events.iter().filter(|e| *e == &wanted).count(),
+        2,
+        "{events:?}"
+    );
+    assert!(result.errors.iter().all(Option::is_none));
+    assert_eq!(result.row(0).to_value(), json!({"total":10}));
+    assert_eq!(result.row(1).to_value(), json!({"total":18}));
+}
+
+#[tokio::test]
+async fn a_fused_prefix_survives_a_middle_fault_and_only_the_requested_row_is_rendered() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let graph = Decision::from(chain(vec![
+        writer("first", "a", "x + 1", true),
+        writer("middle", "b", "x == 0 ? 1 + {} : a * 2", true),
+        writer("last", "c", "a + b", true),
+    ]))
+    .compiled_engine();
+    let values: Vec<i64> = (0..65).collect();
+    let input = Columns::new(65).column("x", Column::new(Values::I64(&values)));
+    inspect::record_columns();
+    let out = graph
+        .evaluate_columns(
+            &input,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let log = inspect::columns();
+    assert_eq!(
+        log.iter()
+            .filter(|e| matches!(e, Issue { rows: 65, .. }))
+            .count(),
+        1
+    );
+    assert!(log.contains(&Trace("trace fused stages", 3)));
+    assert!(!log
+        .iter()
+        .any(|e| matches!(e, Trace("trace materialized row", _))));
+    assert_eq!(out.errors.iter().flatten().count(), 1);
+    assert!(matches!(out.errors[0].as_deref(),
+        Some(crate::EvaluationError::NodeError { node_id, .. }) if node_id.as_ref() == "middle"));
+    assert_eq!(
+        out.row(64).to_value(),
+        json!({"x":64,"a":65,"b":130,"c":195})
+    );
+    let Some(Traced::Columns(batch)) = &out.traces else {
+        panic!("column trace")
+    };
+    inspect::record_columns();
+    assert!(out.trace_json(values.len()).is_none());
+    assert!(inspect::columns().is_empty());
+    for (row, expected) in [(0, 3), (64, 6)] {
+        inspect::record_columns();
+        let compact: Value = serde_json::from_str(&out.trace_json(row).unwrap()).unwrap();
+        let rendered = inspect::columns();
+        assert_eq!(
+            rendered
+                .iter()
+                .filter(|e| matches!(e, Trace("trace materialized row", 1)))
+                .count(),
+            expected,
+            "{rendered:?}"
+        );
+        assert!(!rendered.iter().any(|e| matches!(e, Issue { .. })));
+        let nodes = compact["nodes"].as_array().unwrap();
+        assert_eq!(nodes[1]["results"]["a"], row + 1);
+        if row == 0 {
+            assert_eq!(nodes.len(), 3);
+            assert_eq!(nodes[2]["failed"], true);
+        } else {
+            assert_eq!(nodes[2]["results"]["b"], 130);
+            assert_eq!(nodes[3]["results"]["c"], 195);
+        }
+        let level = batch.recorded(row);
+        assert_eq!(
+            level.records[1].output.to_value(),
+            json!({"x":row,"a":row + 1})
+        );
+        assert_eq!(
+            level.records[2].input.to_value(),
+            level.records[1].output.to_value()
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_loop_classification_does_not_expand_the_other_requests() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let graph = Decision::from(chain(vec![json!({
+        "type":"expressionNode", "id":"loop", "name":"loop", "content":{
+            "inputField":"items", "executionMode":"loop", "passThrough":true,
+            "outputPath":"items", "expressions":[{"id":"r","key":"value","value":"1"}]
+        }
+    })]))
+    .compiled_engine();
+    let items: [Variable; 3] = [
+        json!([{"n":2}]).into(),
+        json!([1, 2]).into(),
+        json!([]).into(),
+    ];
+    let input = Columns::new(3).column("items", Column::new(Values::Any(&items)));
+    inspect::record_columns();
+    let out = graph
+        .evaluate_columns(
+            &input,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let log = inspect::columns();
+    assert!(out.errors.iter().all(Option::is_none));
+    assert!(!log
+        .iter()
+        .any(|e| matches!(e, Trace("trace materialized row", _))));
+    inspect::record_columns();
+    let doc: Value = serde_json::from_str(&out.trace_json(0).unwrap()).unwrap();
+    assert_eq!(doc["nodes"][1]["id"], "loop");
+    let rendered = inspect::columns();
+    // Input, both sides of the loop and the output observer, once each.
+    assert_eq!(
+        rendered
+            .iter()
+            .filter(|e| matches!(e, Trace("trace materialized row", 1)))
+            .count(),
+        4,
+        "{rendered:?}"
+    );
+    assert!(!rendered.iter().any(|e| matches!(e, Issue { .. })));
+}
+
+#[tokio::test]
+async fn a_mapped_child_keeps_its_input_and_fused_prefix_in_the_callers_coordinates() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    use crate::compiled::trace::collect::Fact;
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "derive",
+        DecisionContent::Graph(chain(vec![
+            writer("bump", "a", "x + 1", true),
+            writer("twice", "b", "x == 0 ? 1 + {} : a * 2", true),
+        ])),
+    );
+    let decision = Decision::from(chain(vec![map("derive", "items")]))
+        .with_loader(loader)
+        .compiled_engine();
+    let fields = [
+        ("x", Column::new(Values::I64(&[3, 4, 0, 7]))),
+        ("cold", Column::new(Values::I64(&[20, 30, 40, 50]))),
+    ];
+    let item = Column::new(Values::Struct {
+        fields: &fields,
+        len: 4,
+    });
+    let input = Columns::new(4).column(
+        "items",
+        Column::new(Values::List {
+            offsets: &[0, 1, 1, 3, 4],
+            child: Dictionary::Column(&item),
+        }),
+    );
+    inspect::record_columns();
+    let out = decision
+        .evaluate_columns(
+            &input,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let log = inspect::columns();
+    assert_eq!(
+        log.iter()
+            .filter(|e| matches!(e, Issue { rows: 4, .. }))
+            .count(),
+        1
+    );
+    assert!(log.contains(&Trace("trace fused stages", 2)), "{log:?}");
+    assert!(log.contains(&CallInput {
+        keys: vec!["x".into(), "cold".into()],
+        rows: 4
+    }));
+    assert!(!log
+        .iter()
+        .any(|e| matches!(e, Trace("trace materialized row", _))));
+    assert_eq!(
+        out.errors.iter().map(Option::is_some).collect::<Vec<_>>(),
+        [false, false, true, false]
+    );
+    let Some(Traced::Columns(batch)) = &out.traces else {
+        panic!("column trace")
+    };
+    let empty = batch.recorded(1);
+    assert!(matches!(&empty.records[1].fact, Fact::Items(items) if items.is_empty()));
+    let failed = batch.recorded(2);
+    let Fact::Sub {
+        level,
+        reused: false,
+    } = &failed.records[1].fact
+    else {
+        panic!("child fault")
+    };
+    assert_eq!(level.records.len(), 3);
+    assert_eq!(level.records[0].output.to_value(), json!({"x":0,"cold":40}));
+    assert_eq!(
+        level.records[2].input.to_value(),
+        json!({"x":0,"cold":40,"a":1})
+    );
+    assert!(matches!(&level.records[2].output, Variable::Null));
+    let final_row = batch.recorded(3);
+    let Fact::Items(items) = &final_row.records[1].fact else {
+        panic!("item trace")
+    };
+    let Fact::Sub { level, .. } = &items[0] else {
+        panic!("child trace")
+    };
+    assert_eq!(level.records[1].input.to_value(), json!({"x":7,"cold":50}));
+    assert_eq!(
+        level.records[2].input.to_value(),
+        json!({"x":7,"cold":50,"a":8})
+    );
+    assert_eq!(level.records[2].output.to_value()["b"], 16);
+    let doc: Value = serde_json::from_str(&out.trace_json(2).unwrap()).unwrap();
+    assert_eq!(doc["nodes"][1]["failed"], true);
+    assert_eq!(doc["nodes"][1]["sub"]["nodes"][2]["failed"], true);
+}
+
+#[tokio::test]
+async fn rendering_and_external_mutation_cannot_change_frozen_values() {
+    use super::columnar::Traced;
+    let graph = Decision::from(chain(vec![
+        writer("keep", "copy", "obj", true),
+        writer("read", "n", "copy.n", true),
+    ]))
+    .compiled_engine();
+    let obj = Variable::from(json!({"n":7}));
+    let handles = [obj.clone(), obj.clone()];
+    let input = Columns::new(2).column("obj", Column::new(Values::Any(&handles)));
+    let out = graph
+        .evaluate_columns(
+            &input,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let Some(Traced::Columns(batch)) = &out.traces else {
+        panic!("column trace")
+    };
+    let first = batch.document(0).unwrap();
+    let decoded = first.to_variable();
+    decoded.dot_insert("kind", Variable::Null);
+    let script = batch.recorded(0).script_trace().into_graph().unwrap();
+    script["input"].output.dot_insert("obj.n", Variable::Null);
+    script["keep"].output.dot_insert("copy.n", Variable::Null);
+    obj.dot_insert("n", Variable::Null);
+    out.row(0).dot_insert("copy.n", Variable::Null);
+    assert_eq!(batch.json(0).unwrap(), first.json());
+    assert_eq!(first.to_value()["kind"], "graph");
+    for row in 0..2 {
+        let records = batch.recorded(row).records;
+        assert_eq!(records[0].output.to_value(), json!({"obj":{"n":7}}));
+        assert_eq!(records[1].output.to_value()["copy"]["n"], 7);
+        assert_eq!(records[2].input.to_value()["copy"]["n"], 7);
+        let raw: Value = serde_json::from_str(&batch.json(row).unwrap()).unwrap();
+        assert_eq!(raw["nodes"][1]["results"]["copy"]["n"], 7);
+    }
+}
+
+#[tokio::test]
+async fn selectors_update_hidden_row_aliases_without_copying_independent_values() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "read",
+        DecisionContent::Graph(chain(vec![expression("read", "rate")])),
+    );
+    let call = json!({"type":"decisionNode","id":"change","name":"change","content":{
+        "key":"read","inputField":"v = base; v.rate = amount; v",
+        "passThrough":true,"outputPath":"after"
+    }});
+    let graph = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let shared = Variable::from(json!({"rate":-1, "untouched":{"extra":9}}));
+    let pool = Variable::from_array(vec![shared.clone(), shared.clone()]);
+    let records: Vec<_> = [5, 8]
+        .into_iter()
+        .map(|amount| {
+            let row = Variable::from(json!({"amount":amount, "cold":{"other":[1,2]}}));
+            row.dot_insert("base", shared.clone());
+            row.dot_insert("b", shared.clone());
+            row.dot_insert("pool", pool.clone());
+            row
+        })
+        .collect();
+    for trace in [false, true] {
+        inspect::record_columns();
+        let output = graph
+            .evaluate_batch(
+                &records,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let log = inspect::columns();
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("private receiver", 1))
+                .count(),
+            2,
+            "{log:?}"
+        );
+        for (result, n) in output.into_iter().zip([5, 8]) {
+            let result = result.unwrap().result.to_value();
+            assert_eq!(result["base"]["rate"], n);
+            assert_eq!(result["b"]["rate"], n);
+            assert_eq!(result["pool"][0]["rate"], n);
+            assert_eq!(result["pool"][1]["rate"], n);
+            assert_eq!(result["after"]["x"], n);
+        }
+        assert_eq!(shared.to_value()["rate"], -1);
+    }
+}
+
+#[tokio::test]
+async fn local_lane_writes_and_private_receivers_can_still_tile() {
+    use crate::compiled::runtime::{self, inspect, inspect::ColumnEvent::Domain};
+    let rows = runtime::WIDTH + 1;
+    let values: Vec<_> = (0..rows as i64).collect();
+    let original = Variable::from(json!({"n":-1}));
+    let shared = vec![original.clone(); rows];
+    let columns = Columns::new(rows)
+        .column("amount", Column::new(Values::I64(&values)))
+        .column("base", Column::new(Values::Any(&shared)));
+    for (source, copies) in [("v = amount; v", 0), ("v = base; v.n = amount; v.n", rows)] {
+        let d = Decision::from(chain(vec![expression("value", source)])).compiled_engine();
+        inspect::record_columns();
+        let output = d
+            .evaluate_columns(&columns, EvaluationOptions::default())
+            .await;
+        let log = inspect::columns();
+        assert!(output.errors.iter().all(Option::is_none));
+        assert_eq!(output.row(rows - 1).to_value()["x"], rows - 1);
+        assert!(log.contains(&Domain("program tile", runtime::WIDTH)));
+        assert!(log.contains(&Domain("program tile", 1)));
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("private receiver", 1))
+                .count(),
+            copies
+        );
+        assert_eq!(original.to_value()["n"], -1);
+    }
+}
+
+#[tokio::test]
+async fn a_mapped_patch_retains_the_nested_alias_of_the_list_selected_by_each_merge() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let table = json!({"type":"decisionTableNode","id":"table","name":"table","content":{
+        "executionMode":"loop","passThrough":true,"hitPolicy":"first",
+        "inputField":"[b, fresh]","outputPath":"groups",
+        "inputs":[{"id":"i","field":"tag"}],"outputs":[{"id":"o","field":"tag"}],
+        "rules":[{"_id":"match","i":"","o":"tag"}]
+    }});
+    let mark = json!({"type":"expressionNode","id":"mark","name":"mark","content":{
+        "expressions":[
+            {"id":"box","key":"box","value":"groups[0].state"},
+            {"id":"used","key":"box.used","value":"true"},
+            {"id":"original","key":"original","value":"a.state.used"},
+            {"id":"replacement","key":"replacement","value":"b.state.used"},
+            {"id":"tail","key":"tail","value":"groups[1].tag"}
+        ]
+    }});
+    let graph = Decision::from(chain(vec![
+        writer("queue", "groups", "[a, old]", true),
+        table,
+        mark,
+    ]))
+    .compiled_engine();
+    let inputs: Vec<Variable> = ["old", "new"]
+        .into_iter()
+        .map(|tail| {
+            Variable::from(json!({
+                "a":{"tag":"main","state":{"used":false}},
+                "b":{"tag":"main","state":{"used":false}},
+                "old":{"tag":"old"},"fresh":{"tag":tail}
+            }))
+        })
+        .collect();
+    let main = Column::new(Values::Strs(&["main", "main"]));
+    let used = Column::new(Values::Bool {
+        bits: &[0],
+        offset: 0,
+    });
+    let columns = Columns::new(2)
+        .column("a.tag", main)
+        .column("a.state.used", used)
+        .column("b.tag", main)
+        .column("b.state.used", used)
+        .column("old.tag", Column::new(Values::Strs(&["old", "old"])))
+        .column("fresh.tag", Column::new(Values::Strs(&["old", "new"])));
+
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let rows = graph.evaluate_batch(&inputs, options).await;
+        inspect::record_columns();
+        let output = graph.evaluate_columns(&columns, options).await;
+        let log = inspect::columns();
+        assert!(output.errors.iter().all(Option::is_none));
+        assert!(log.contains(&Domain("list dynamic fields", 4)), "{log:?}");
+        // An equal patch keeps the old list. A difference in the tail
+        // replaces the entire list, including its otherwise equal head.
+        for (row, result) in rows.into_iter().enumerate() {
+            let expected = json!({
+                "box":{"used":true}, "original":row == 0, "replacement":row == 1,
+                "tail":if row == 0 { "old" } else { "new" }
+            });
+            assert_eq!(result.unwrap().result.to_value(), expected);
+            assert_eq!(output.row(row).to_value(), expected);
+            let input = inputs[row].to_value();
+            assert_eq!(input["a"]["state"]["used"], false);
+            assert_eq!(input["b"]["state"]["used"], false);
         }
     }
 }

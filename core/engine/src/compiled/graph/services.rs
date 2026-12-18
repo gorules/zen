@@ -50,6 +50,11 @@ impl Host for Services<'_, '_> {
         self.injected.visible(value)
     }
 
+    fn injected(&self, history: &Variable) -> bool {
+        matches!(history, Variable::Object(nodes)
+            if self.injected.0.contains_key(&Rc::as_ptr(nodes)))
+    }
+
     fn invoke(&mut self, site: usize, mut request: External) -> Pending<'_> {
         request.batch = request.context.clone();
         Box::pin(async move {
@@ -271,7 +276,12 @@ impl Services<'_, '_> {
 
     pub(super) fn host_trace(&self, failure: &Failure) -> Option<Variable> {
         match &failure.reason {
-            Reason::Host(id) => self.errors.get(*id)?.trace.clone(),
+            Reason::Host(id) => self
+                .errors
+                .get(*id)?
+                .trace
+                .as_ref()
+                .map(Variable::deep_clone),
             _ => None,
         }
     }

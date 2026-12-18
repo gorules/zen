@@ -78,7 +78,7 @@ impl CompiledGraph {
         Ok(Self {
             nodes,
             body,
-            parents,
+            parents: parents.into(),
             targets,
             degraded,
             dictionaries,
@@ -139,6 +139,9 @@ fn lower(
     step.op = match &node.kind {
         Kind::InputNode { .. } | Kind::OutputNode { .. } => Op::Copy,
         Kind::FunctionNode { .. } | Kind::CustomNode { .. } => {
+            // JavaScript receives serialized values. A custom handler gets
+            // the live nested handles and may also return one of them.
+            step.by_value = matches!(node.kind, Kind::FunctionNode { .. });
             step.history = true;
             Op::Host(step.site.expect("node coordinate"))
         }

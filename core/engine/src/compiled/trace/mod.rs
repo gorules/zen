@@ -154,7 +154,7 @@ pub fn columnar_traced() -> (usize, usize) {
 
 pub struct TraceBatch<'a> {
     hint: std::cell::Cell<usize>,
-    traces: Vec<collect::Level>,
+    traces: batch::Recorded<'a>,
     mixed: std::cell::OnceCell<Vec<bool>>,
     requests: crate::compiled::runtime::Data<'a>,
     failures: Vec<Option<String>>,
@@ -163,15 +163,17 @@ pub struct TraceBatch<'a> {
 }
 
 impl<'a> TraceBatch<'a> {
-    pub(crate) fn new(
-        traces: Vec<collect::Level>,
+    pub(in crate::compiled) fn new(
+        bundle: &crate::compiled::graph::link::Bundle<'_>,
+        events: Vec<Vec<crate::compiled::runtime::Event<'a>>>,
+        logs: Vec<Option<Variable>>,
         requests: crate::compiled::runtime::Data<'a>,
         failures: Vec<Option<String>>,
         context: &zen_expression::context::EvaluationContext,
     ) -> Self {
         Self {
             hint: std::cell::Cell::new(256),
-            traces,
+            traces: batch::Recorded::new(bundle, events, logs),
             mixed: std::cell::OnceCell::new(),
             requests,
             failures,
@@ -194,13 +196,14 @@ impl<'a> TraceBatch<'a> {
     }
 
     fn write(&self, row: usize, out: &mut String) -> bool {
-        let Some(level) = self.traces.get(row) else {
+        if row >= self.len() {
             return false;
-        };
+        }
+        let level = self.recorded(row);
         let mut writer = rows::RowWriter::new(&level.template);
         writer.begin(self.header(), self.context.row_seed(row), out);
         writer.records(
-            level,
+            &level,
             &self.requests.row(row),
             self.failures[row].as_deref().map(Some),
             self.mixed.get_or_init(|| batch::mixed_loops(&self.traces)),
@@ -211,7 +214,7 @@ impl<'a> TraceBatch<'a> {
     }
 
     pub fn len(&self) -> usize {
-        self.traces.len()
+        self.traces.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -219,7 +222,7 @@ impl<'a> TraceBatch<'a> {
     }
 
     pub(crate) fn recorded(&self, row: usize) -> collect::Level {
-        self.traces[row].clone()
+        self.traces.level(row)
     }
 
     pub fn document(&self, row: usize) -> Option<TraceDocument> {

@@ -21,7 +21,69 @@ pub(crate) enum Issued {
     Copy,
 }
 
+// Report actual file operations, independently of the normalized source
+// plan. Guarded-out blocks must produce no register events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnEvent {
+    Bind(Key, usize),
+    Domain(&'static str, usize),
+    Trace(&'static str, usize),
+    CallInput {
+        keys: Vec<Key>,
+        rows: usize,
+    },
+    CallReturn {
+        keys: Vec<Key>,
+        rows: usize,
+    },
+    Reuse(usize),
+    WriterInput {
+        keys: Vec<Key>,
+        rows: usize,
+    },
+    WriterReturn {
+        keys: Vec<Key>,
+        rows: usize,
+    },
+    Visit {
+        target: Id,
+        rows: Vec<usize>,
+    },
+    Issue {
+        reads: Vec<usize>,
+        writes: Vec<usize>,
+        rows: usize,
+    },
+    Operand {
+        reads: Vec<usize>,
+        rows: usize,
+    },
+    Retire(usize),
+    Join {
+        fields: usize,
+        rows: usize,
+    },
+    Publish(usize),
+}
+
+pub(crate) fn record_columns() {
+    COLUMNS.with_borrow_mut(|log| *log = Some(Vec::new()));
+}
+
+pub(crate) fn columns() -> Vec<ColumnEvent> {
+    COLUMNS.with_borrow_mut(|log| log.take().unwrap())
+}
+
+pub(in crate::compiled) fn column(event: ColumnEvent) {
+    COLUMNS.with_borrow_mut(|log| {
+        if let Some(log) = log {
+            log.push(event);
+        }
+    });
+}
+
 thread_local! {
+    static COLUMNS: RefCell<Option<Vec<ColumnEvent>>> = const { RefCell::new(None) };
     static ISSUED: RefCell<Option<Vec<Issued>>> = const { RefCell::new(None) };
     static PLANS: RefCell<Option<Vec<Physical>>> = const {RefCell::new(None)};
 }
@@ -390,7 +452,7 @@ pub(super) fn enter(program: &Program, entry: Id) {
             .collect();
         log.push(Physical {
             entry,
-            mutable: program.mutable,
+            mutable: !program.functions[entry].effects.writes.is_empty(),
             functions,
         });
     });

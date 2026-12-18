@@ -58,7 +58,7 @@ impl Cell {
         })
     }
 
-    fn eval<'a>(&self, cx: &mut Kernel<'_>, input: &Data<'a>, rows: &[usize]) -> Leaf<'a> {
+    fn eval<'a>(&self, cx: &mut Kernel<'_, 'a>, input: &Data<'a>, rows: &[usize]) -> Leaf<'a> {
         if rows.is_empty() {
             return Leaf::nulls(0);
         }
@@ -188,7 +188,7 @@ fn overlay<'a>(base: Option<Leaf<'a>>, rows: &[usize], values: Leaf<'a>, count: 
 impl<'a> Header<'a> {
     fn bind(
         &mut self,
-        cx: &mut Kernel<'_>,
+        cx: &mut Kernel<'_, 'a>,
         input: &Data<'a>,
         field: &Cell,
         rows: &[usize],
@@ -314,7 +314,7 @@ impl Lookup {
 
     fn candidates<'a>(
         &self,
-        cx: &mut Kernel<'_>,
+        cx: &mut Kernel<'_, 'a>,
         data: &Data<'a>,
         active: &[usize],
         headers: &mut [Header<'a>],
@@ -345,7 +345,7 @@ impl Lookup {
             .collect()
     }
 
-    pub fn select<'a>(&self, cx: &mut Kernel<'_>, data: &Data<'a>) -> Picks<'a> {
+    pub fn select<'a>(&self, cx: &mut Kernel<'_, 'a>, data: &Data<'a>) -> Picks<'a> {
         let n = data.rows;
         let strict = self.mode == Mode::Ordered;
         let stride = self.inputs.len().div_ceil(8);
@@ -414,7 +414,7 @@ impl Lookup {
                 if testing.is_empty() {
                     continue;
                 }
-                let failed = |cx: &mut Kernel<'_>, row: usize, reached: bool| {
+                let failed = |cx: &mut Kernel<'_, 'a>, row: usize, reached: bool| {
                     let fault = cx.failures[row].is_some();
                     if fault && (!strict || !reached) {
                         cx.failures[row] = None;
@@ -446,6 +446,7 @@ impl Lookup {
                         overlay(previous, &testing, part, n)
                     };
                     scope = data.local(Arc::from("$"), value.clone());
+                    cx.reference(&value);
                     current = Some(value);
                 }
                 let values = test.eval(cx, &scope, &testing);
@@ -509,7 +510,7 @@ impl Lookup {
     // and excludes the row from later cells of that same rule.
     fn trial<'a>(
         &self,
-        cx: &mut Kernel<'_>,
+        cx: &mut Kernel<'_, 'a>,
         scope: &Data<'a>,
         rule: usize,
         hits: &mut Vec<usize>,
@@ -718,7 +719,7 @@ impl Lookup {
     /// Missing scalar defaults and complete lists follow in declaration order.
     pub fn publish<'a>(
         &self,
-        cx: &mut Kernel<'_>,
+        cx: &mut Kernel<'_, 'a>,
         data: &Data<'a>,
         picks: &mut Picks<'a>,
     ) -> Data<'a> {
@@ -727,6 +728,9 @@ impl Lookup {
         }
         let n = data.rows;
         let mut result = data.clone();
+        // Header scratch is local to selection. Ordered cells read the
+        // committed receiver, including any writers demanded in between.
+        cx.refresh(&result);
         let mut lists = self.lists(n);
         let mut written = vec![vec![false; n]; self.outputs.len()];
         let mut work = std::collections::BTreeMap::<(usize, usize), Vec<usize>>::new();
@@ -754,6 +758,7 @@ impl Lookup {
                     written[first[col]][row] = true;
                 }
                 picks.commit(cx, &mut result, key, &rows, values);
+                cx.refresh(&result);
             }
         }
         for (col, (key, repeat)) in self.outputs.iter().enumerate() {
@@ -774,24 +779,6 @@ impl Lookup {
             }
         }
         result
-    }
-
-    pub fn mutable(&self) -> bool {
-        self.mode == Mode::Ordered
-            || self
-                .inputs
-                .iter()
-                .flatten()
-                .chain(
-                    self.rules
-                        .iter()
-                        .flat_map(|r| r.tests.iter().chain(&r.values).flatten()),
-                )
-                .any(|cell| {
-                    cell.program
-                        .as_ref()
-                        .is_some_and(|p| p.program().shared_writes || p.program().writes_env)
-                })
     }
 
     #[cfg(test)]
@@ -841,7 +828,7 @@ impl Lookup {
 impl<'a> Picks<'a> {
     fn commit(
         &mut self,
-        cx: &Kernel<'_>,
+        cx: &Kernel<'_, 'a>,
         data: &mut Data<'a>,
         key: &Key,
         rows: &[usize],
@@ -856,7 +843,11 @@ impl<'a> Picks<'a> {
     }
 }
 
-fn successful<'a>(cx: &Kernel<'_>, rows: Vec<usize>, values: Leaf<'a>) -> (Vec<usize>, Leaf<'a>) {
+fn successful<'a>(
+    cx: &Kernel<'_, 'a>,
+    rows: Vec<usize>,
+    values: Leaf<'a>,
+) -> (Vec<usize>, Leaf<'a>) {
     if rows.iter().all(|&row| cx.failures[row].is_none()) {
         return (rows, values);
     }

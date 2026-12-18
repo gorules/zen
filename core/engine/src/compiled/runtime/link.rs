@@ -1,11 +1,12 @@
 //! Link a function table before execution. Expressions, maps and receivers
 //! use the same dependency and lifetime analysis regardless of origin.
+use super::effects::Effects;
 use super::*;
 use zen_expression::lane::{Region, Wire};
 use zen_types::path::DotPath;
 
 impl Source {
-    fn reads(&self, mut f: impl FnMut(Slot)) {
+    pub(super) fn reads(&self, mut f: impl FnMut(Slot)) {
         match self {
             Self::Slot(id) => f(*id),
             Self::Join(edges) | Self::Ending(edges) => {
@@ -123,7 +124,11 @@ impl Step {
         !self.history
             && self.needs.is_empty()
             && self.map.is_none()
-            && self.select.is_none()
+            && (self.select.is_none()
+                || matches!(
+                    (&self.op, &self.select),
+                    (Op::Call(_), Some(Selector::Path(_)))
+                ))
             && match &self.op {
                 Op::Copy => true,
                 Op::Compute(c) => {
@@ -134,176 +139,17 @@ impl Step {
                 _ => false,
             }
     }
-
-    fn mutates(&self) -> bool {
-        let writes = |p: &LaneProgram| p.program().shared_writes || p.program().writes_env;
-        self.publish.mode == Write::Assign
-            || !self.expose.is_empty()
-            || matches!(&self.select,Some(Selector::Expr(p)) if writes(p))
-            || match &self.op {
-                Op::Host(_) => true,
-                Op::Lookup(table) => table.mutable(),
-                Op::Compute(c) => writes(&c.program),
-                Op::Choose(c) => {
-                    c.tests
-                        .iter()
-                        .any(|t| matches!(t,Test::Expr(p) if writes(p)))
-                        || c.values.iter().flatten().any(writes)
-                }
-                Op::Assert(a) => a.tests.iter().flatten().any(writes),
-                _ => false,
-            }
-    }
-}
-
-// A callee can let an input escape by mutating it through another
-// reference. Stabilize the affected roots before fan-out. Native scalars
-// remain borrowed. An opaque host or a root load can observe all fields.
-#[derive(Default, Clone, PartialEq, Eq)]
-struct Effects {
-    barrier: bool,
-    receivers: Vec<Key>,
-}
-
-impl Effects {
-    fn require(&mut self, path: &str) {
-        let root = path.split('.').next().unwrap_or_default();
-        if !self.receivers.iter().any(|k| k.as_ref() == root) {
-            self.receivers.push(Key::from(root));
-        }
-    }
-    fn reads(&mut self, p: &LaneProgram) {
-        for key in p.program().reads() {
-            self.require(key);
-        }
-        if (0..).map_while(|i| p.effects(i)).any(|e| e.reads_root())
-            || p.program().shared_writes && p.program().reads().next().is_none()
-        {
-            self.require("");
-        }
-    }
-    // A pure callee can return one of its inputs. Only chase such
-    // references when a later operation can write through the result.
-    fn origins(&mut self, step: &Step, bodies: &[Body], seen: &mut [bool]) {
-        if let Some(sel) = &step.select {
-            let p = match sel {
-                Selector::Path(p) | Selector::Expr(p) | Selector::List { program: p, .. } => p,
-            };
-            self.reads(p);
-        } else if let Some(map) = &step.map {
-            self.require(&map.path);
-        } else if let Op::Call(id) = &step.op {
-            if std::mem::replace(&mut seen[*id], true) {
-                return;
-            }
-            for producer in &bodies[*id].steps {
-                self.origins(producer, bodies, seen);
-            }
-        } else {
-            for (p, output) in step.op.programs() {
-                if output {
-                    self.reads(p);
-                }
-            }
-        }
-    }
-    fn derive(body: &Body, bodies: &[Body], known: &[Self]) -> Self {
-        let mut result = Self::default();
-        for step in &body.steps {
-            let mut escapes = false;
-            match &step.op {
-                Op::Host(_) => {
-                    result.barrier = true;
-                    // An opaque handler may write through any nested input.
-                    // The host receives a private outer view of these handles.
-                    result.require("");
-                }
-                Op::Validate(_) => result.barrier = true,
-                Op::Call(id) => {
-                    let child = &known[*id];
-                    result.barrier |= child.barrier;
-                    escapes = !child.receivers.is_empty();
-                    if step.select.is_none() && step.map.is_none() {
-                        for key in &child.receivers {
-                            result.require(key);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            for (p, _) in step.op.programs() {
-                let code = p.program();
-                result.barrier |= code.shared_writes || code.draws;
-                if code.shared_writes {
-                    escapes = true;
-                    if step.select.is_none() && step.map.is_none() {
-                        result.reads(p);
-                    }
-                }
-            }
-            if let Some(sel) = &step.select {
-                let p = match sel {
-                    Selector::Path(p) | Selector::Expr(p) | Selector::List { program: p, .. } => p,
-                };
-                result.barrier |= p.program().shared_writes || p.program().draws;
-                if escapes || p.program().shared_writes {
-                    result.reads(p);
-                }
-            } else if escapes {
-                if let Some(map) = &step.map {
-                    result.require(&map.path);
-                }
-            }
-        }
-        // A reference may have been introduced by an earlier output.
-        // Follow chains of assignments back to their original receivers.
-        let mut visited = vec![false; bodies.len()];
-        let mut before = 0;
-        while before != result.receivers.len() {
-            before = result.receivers.len();
-            for step in body.steps.iter().rev() {
-                let escapes = |path: &str| {
-                    result
-                        .receivers
-                        .iter()
-                        .any(|k| k.is_empty() || DotPath::within(path, k))
-                };
-                let selected = if let Some(path) = &step.publish.path {
-                    escapes(path)
-                } else {
-                    match &step.op {
-                        Op::Compute(c) => {
-                            c.outputs.is_empty() || c.outputs.iter().any(|k| escapes(k))
-                        }
-                        Op::Lookup(t) => t.outputs.iter().any(|(k, _)| escapes(k)),
-                        Op::Call(_) => true,
-                        _ => false,
-                    }
-                };
-                if selected {
-                    result.origins(step, bodies, &mut visited);
-                }
-            }
-        }
-        result.receivers.sort_unstable();
-        result
-    }
 }
 
 impl Program {
-    pub fn link(bodies: Vec<Body>) -> Self {
+    pub fn link(mut bodies: Vec<Body>) -> Self {
         // Bottom-up proof. Recursive, cyclic and opaque functions stay
         // non-repeatable even if a particular invocation happens to be pure.
         let mut known = vec![false; bodies.len()];
-        let mut effects = vec![Effects::default(); bodies.len()];
+        let effects = Effects::link(&mut bodies);
         loop {
             let mut changed = false;
             for (id, body) in bodies.iter().enumerate() {
-                let next = Effects::derive(body, &bodies, &effects);
-                if effects[id] != next {
-                    effects[id] = next;
-                    changed = true;
-                }
                 if !known[id] && body.steps.iter().all(|s| s.stable(&known)) {
                     known[id] = true;
                     changed = true;
@@ -313,14 +159,11 @@ impl Program {
                 break;
             }
         }
-        let mutable = bodies
-            .iter()
-            .flat_map(|b| b.steps.iter())
-            .any(Step::mutates);
-        let functions = bodies
+        let mut functions: Vec<_> = bodies
             .into_iter()
+            .zip(effects)
             .enumerate()
-            .map(|(id, mut b)| {
+            .map(|(id, (mut b, effects))| {
                 for step in &mut b.steps {
                     if step.publish.mode == Write::Patch && step.map.is_none() {
                         if let Some(Selector::Expr(program)) = &step.select {
@@ -372,33 +215,17 @@ impl Program {
                             }
                         }
                     }
-                    let Some(map) = step.map.as_mut() else {
-                        continue;
-                    };
-                    map.barrier = match &step.op {
-                        Op::Call(target) => effects[*target].barrier,
-                        Op::Host(_) | Op::Validate(_) => true,
-                        op => op
-                            .programs()
-                            .iter()
-                            .any(|(p, _)| p.program().shared_writes || p.program().draws),
-                    };
                 }
-                Function::link(b, known[id], &known, mutable, &effects[id])
+                Function::link(b, known[id], &known, effects)
             })
             .collect();
-        Self { functions, mutable }
+        bindings::link(&mut functions);
+        Self { functions }
     }
 }
 
 impl Function {
-    fn link(
-        body: Body,
-        _repeatable: bool,
-        known: &[bool],
-        mutable: bool,
-        effects: &Effects,
-    ) -> Self {
+    fn link(body: Body, _repeatable: bool, known: &[bool], mut effects: Effects) -> Self {
         let mut size = body.result + 1;
         for step in &body.steps {
             size = size.max(step.dst + 1);
@@ -455,12 +282,25 @@ impl Function {
             }
             let mut reuse = None;
             calls.retain(|&(_, input, dst, _, _)| input != step.dst && dst != step.dst);
-            if !mutable && step.stable(known) && step.gate.is_none() {
+            if step.stable(known)
+                && step.access.writes.is_empty()
+                && step.publish.mode != Write::Assign
+                && step.gate.is_none()
+            {
                 if let (Op::Call(id), Some(src)) = (&step.op, step.src.direct()) {
                     let joined = matches!(&step.src, Source::Join(_));
+                    fn selector(op: &Step) -> Option<&str> {
+                        match &op.select {
+                            Some(Selector::Path(p)) => p.path(),
+                            _ => None,
+                        }
+                    }
                     if let Some(&(_, _, slot, pc, _)) =
-                        calls.iter().find(|&&(target, input, _, _, j)| {
-                            target == *id && input == src && joined == j
+                        calls.iter().find(|&&(target, input, _, pc, j)| {
+                            target == *id
+                                && input == src
+                                && joined == j
+                                && selector(&code[pc].step) == selector(step)
                         })
                     {
                         reuse = Some(slot);
@@ -471,6 +311,8 @@ impl Function {
                 }
             }
             code.push(Instruction {
+                branch: None,
+                block: None,
                 step: step.clone(),
                 stages: Vec::new(),
                 release: Vec::new(),
@@ -522,8 +364,20 @@ impl Function {
                 }
             }
         }
+        for op in &mut code {
+            for step in std::iter::once(&mut op.step).chain(&mut op.stages) {
+                step.inputs = registers::Layout::link(step);
+            }
+        }
         let flow = super::flow::Flow::link(&code, size);
+        if flow.as_ref().is_none_or(flow::Flow::ordered) {
+            registers::Branch::link(&mut code, size, body.result, &effects.receivers);
+        }
+        if flow.is_none() {
+            registers::Block::link(&mut code, &effects.receivers);
+        }
         Self {
+            writer: None,
             code,
             result: body.result,
             slots: size,
@@ -532,7 +386,8 @@ impl Function {
             flow,
             #[cfg(test)]
             barrier: effects.barrier,
-            receivers: effects.receivers.clone().into(),
+            receivers: std::mem::take(&mut effects.receivers).into(),
+            effects,
         }
     }
 
@@ -608,12 +463,20 @@ impl Function {
                 }
             }
         }
+        let mut access = (*step.access).clone();
+        for stage in &steps[1..] {
+            access.writes.extend_from_slice(&stage.access.writes);
+            access.items.extend_from_slice(&stage.access.items);
+        }
+        step.access = Arc::new(access);
         step.dst = steps.last()?.dst;
         step.op = Op::Compute(Compute {
             program: region.observed().ok()?,
             outputs,
         });
         Some(Instruction {
+            branch: None,
+            block: None,
             step,
             release: Vec::new(),
             stages: steps.to_vec(),

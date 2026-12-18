@@ -1,10 +1,13 @@
 //! A map owns the mapping from each compact child row to the row and local
 //! index in its immediate caller. Applying this same mapping at each call
 //! depth composes selection, zero-length lists, faults and observation.
-use super::data::{identity, masked};
+use super::bindings::Projection;
+use super::data::masked;
 use super::{Data, Key};
-use crate::compiled::core::list::Spans;
-use crate::compiled::leaf::{Bits, Leaf, Records, Store};
+use crate::compiled::census::Census;
+use crate::compiled::core::list::{Layout, Offsets, Positions};
+use crate::compiled::leaf::{Bits, Leaf, List, Records, Store};
+use crate::compiled::shred::Members;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -14,10 +17,7 @@ use zen_types::path::DotPath;
 
 pub(crate) struct Domain<'a> {
     pub items: Data<'a>,
-    pub owners: Rc<[usize]>,
-    pub ordinals: Vec<(usize, usize)>,
-    spans: Spans,
-    offsets: Vec<i32>,
+    pub(super) offsets: Rc<Offsets>,
     valid: Vec<u64>,
     singles: Vec<u64>,
     // Missing and explicit null singleton receivers have no child. An empty
@@ -106,19 +106,24 @@ impl Tracking {
     }
 }
 
-struct Lists<'a> {
-    children: Data<'a>,
-    ranges: Vec<Option<(usize, usize)>>,
+// Distinguish the physical arrays behind a stitched/masked projection
+// without asking a list for its Variable. Dynamic cells already hold handles.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    Native(*const (), bool),
+    Objects,
+    Other,
 }
 
-impl<'a> Lists<'a> {
-    fn native(column: Column<'a>, rows: impl Iterator<Item = usize>) -> Option<Self> {
+impl<'a> Domain<'a> {
+    fn native(column: Column<'a>, projection: Option<&Projection>) -> Option<Data<'a>> {
         let child = column.items()?.resolved();
         let children = match child.values {
             Values::Struct { fields, len } => {
                 let alive = child.validity.map(|(bits, at)| Bits::window(bits, at, len));
                 let fields = fields
                     .iter()
+                    .filter(|(key, _)| projection.is_none_or(|p| p.includes(&DotPath::escape(key))))
                     .map(|(key, field)| {
                         let leaf = Leaf::input(*field, len);
                         let leaf = match &alive {
@@ -137,23 +142,17 @@ impl<'a> Lists<'a> {
             }
             _ => Data::one(Key::from(""), Leaf::input(child, child.len())),
         };
-        let ranges = rows
-            .map(|row| {
-                let (start, end) = column.range(row).or_else(|| {
-                    (matches!(column.values, Values::List { .. }) && column.valid(row))
-                        .then_some((0, 0))
-                })?;
-                Some((start.min(children.rows), end.min(children.rows)))
-            })
-            .collect();
-        Some(Self { children, ranges })
+        Some(children)
     }
 
-    fn packed(records: &Records<'a>, rows: impl Iterator<Item = usize>) -> Self {
+    fn packed(records: &Records<'a>, projection: Option<&Projection>) -> Data<'a> {
         let count = records.count();
         let fields = records
             .fields()
             .iter()
+            .filter(|(name, _, _)| {
+                projection.is_none_or(|p| p.includes(&DotPath::escape(name.as_str())))
+            })
             .map(|(name, leaf, mask)| {
                 (
                     Key::from(DotPath::escape(name.as_str()).as_ref()),
@@ -171,6 +170,9 @@ impl<'a> Lists<'a> {
                 records
                     .ordered_fields()
                     .iter()
+                    .filter(|(key, _, _)| {
+                        projection.is_none_or(|p| p.includes(&DotPath::escape(key.as_str())))
+                    })
                     .map(|(key, _, mask)| {
                         (
                             Key::from(DotPath::escape(key.as_str()).as_ref()),
@@ -180,172 +182,310 @@ impl<'a> Lists<'a> {
                     .collect(),
             );
         }
-        children.nulls = records
-            .items()
-            .map(|mask| Bits::of(count, |row| !Bits::get(&mask, row)).into());
-        let ranges = rows.map(|row| records.range(row)).collect();
-        Self { children, ranges }
+        children.nulls = records.nulls();
+        children
     }
 
-    fn bind(leaf: &Leaf<'a>) -> Option<Self> {
-        Self::selected(leaf, None)
-    }
-
-    // Resolve only the spans that reach this operation. A picked list is
-    // often a small wave or a sparse arm of a much larger parent domain.
-    fn selected(leaf: &Leaf<'a>, selected: Option<&[usize]>) -> Option<Self> {
-        let rows = || {
-            (0..selected.map_or_else(|| leaf.len(), <[usize]>::len))
-                .map(|i| selected.map_or(i, |p| p[i]))
-        };
+    fn source(leaf: &Leaf<'a>) -> bool {
         match leaf {
-            Leaf::Input(input) => Self::native(input.column.resolved(), rows()),
-            Leaf::Typed(array) => match array.store() {
-                Store::List { offsets, child } => {
-                    let ranges = rows()
-                        .map(|r| {
-                            array
-                                .valid(r)
-                                .then(|| (offsets[r] as usize, offsets[r + 1] as usize))
-                        })
-                        .collect();
-                    Some(Self {
-                        children: Data::one("".into(), Leaf::Typed(child.clone())),
-                        ranges,
-                    })
-                }
-                _ => None,
-            },
-            Leaf::Records(records) => Some(Self::packed(records, rows())),
-            Leaf::Masked(mask) => {
-                let (base, bits) = mask.parts();
-                let mut lists = Self::selected(base, selected)?;
-                for (row, range) in rows().zip(&mut lists.ranges) {
-                    if !Bits::get(bits, row) {
-                        *range = None;
-                    }
-                }
-                Some(lists)
-            }
-            Leaf::Picked(pick) => {
-                let (base, picks) = pick.parts();
-                match selected {
-                    None => Self::selected(base, Some(picks)),
-                    Some(indices) => {
-                        let combined: Vec<_> = indices.iter().map(|&i| picks[i]).collect();
-                        Self::selected(base, Some(&combined))
-                    }
-                }
-            }
-            _ => leaf.records().map(|records| Self::packed(&records, rows())),
+            Leaf::Input(input) => input.column.resolved().items().is_some(),
+            Leaf::Typed(array) => matches!(array.store(), Store::List { .. }),
+            Leaf::Records(_) | Leaf::List(_) => true,
+            _ => false,
         }
     }
-}
 
-impl<'a> Domain<'a> {
+    // Resolve the actual source behind a join. Picking or masking a list
+    // never requires gathering the unselected children.
+    fn origin<'s>(leaf: &'s Leaf<'a>, row: usize) -> Option<(&'s Leaf<'a>, usize)> {
+        let (source, at) = leaf.origin(row)?;
+        match source {
+            Leaf::Dated(dated) => Self::origin(dated.dense(), at),
+            _ => Some((source, at)),
+        }
+    }
+
+    fn plain(item: &Variable, named: bool) -> bool {
+        let Variable::Object(object) = item else {
+            return false;
+        };
+        let object = object.borrow();
+        let plain = object.keys().all(|key| DotPath::plain(key.as_str()));
+        plain && (!named || !object.is_empty())
+    }
+
+    // A physical list can itself contain dynamic children. Named scopes
+    // also need a distinct receiver for a null item (it cannot be written).
+    fn irregular(leaf: &Leaf<'a>, named: bool, row: Option<usize>) -> bool {
+        let live = |len| row.and_then(|at| Self::span(leaf, at, len));
+        let cells = |column: Column<'_>| match column.values {
+            Values::Any(values) => {
+                row.is_none()
+                    || live(values.len()).is_some_and(|(a, b)| {
+                        (a..b).any(|i| !column.valid(i) || !Self::plain(&values[i], named))
+                    })
+            }
+            Values::Struct { len, .. } if named && column.validity.is_some() => {
+                row.is_none() || live(len).is_some_and(|(a, b)| (a..b).any(|i| !column.valid(i)))
+            }
+            _ => false,
+        };
+        match leaf {
+            Leaf::Input(input) => input.column.resolved().items().is_some_and(cells),
+            Leaf::Typed(array) => match array.store() {
+                Store::List { child, .. } => cells(child.column()),
+                _ => false,
+            },
+            Leaf::Records(records) if named => records.nulls().is_some_and(|nulls| {
+                row.is_none()
+                    || live(records.count()).is_some_and(|(a, b)| !Bits::range(&nulls, a, b, false))
+            }),
+            _ => false,
+        }
+    }
+
+    // Classify before issuing a child, including projections whose fields
+    // happen to be identical. A scalar can fault on an ordinary name read.
+    // Uniform inputs don't allocate a list of parent indices.
+    pub(super) fn groups(leaf: &Leaf<'a>, named: bool) -> Vec<Rc<[usize]>> {
+        if leaf.len() < 2
+            || leaf
+                .base()
+                .is_some_and(|base| Self::source(base) && !Self::irregular(base, named, None))
+        {
+            return Vec::new();
+        }
+        let class = |row| {
+            let Some((base, at)) = Self::origin(leaf, row) else {
+                return Source::Objects;
+            };
+            if Self::source(base) {
+                return Source::Native(
+                    std::ptr::from_ref(base).cast(),
+                    Self::irregular(base, named, Some(at)),
+                );
+            }
+            match base.get(at) {
+                Variable::Array(items) => {
+                    let objects = if named {
+                        Self::independent(&items, 2)
+                    } else {
+                        items.borrow().iter().all(|v| Self::plain(v, false))
+                    };
+                    if objects {
+                        Source::Objects
+                    } else {
+                        Source::Other
+                    }
+                }
+                _ if named => Source::Other,
+                // Invalid/null anonymous receivers have no items. Keep them
+                // alongside the ordinary rows, with separate validity.
+                _ => Source::Objects,
+            }
+        };
+        let first = class(0);
+        let mut ids = ahash::HashMap::default();
+        let mut parts = Vec::<Vec<usize>>::new();
+        for row in 1..leaf.len() {
+            let key = class(row);
+            if parts.is_empty() {
+                if first == key {
+                    continue;
+                }
+                parts.push((0..row).collect());
+                ids.insert(first, 0);
+            }
+            let id = *ids.entry(key).or_insert_with(|| {
+                parts.push(Vec::new());
+                parts.len() - 1
+            });
+            parts[id].push(row);
+        }
+        parts.into_iter().map(Rc::from).collect()
+    }
+
+    fn children(leaf: &Leaf<'a>, projection: Option<&Projection>) -> Option<Data<'a>> {
+        match leaf {
+            Leaf::Input(input) => Self::native(input.column.resolved(), projection),
+            Leaf::Typed(array) => match array.store() {
+                Store::List { child, .. } => Some(Data::one("".into(), Leaf::Typed(child.clone()))),
+                _ => None,
+            },
+            Leaf::Records(records) => Some(Self::packed(records, projection)),
+            Leaf::List(list) => Some(Data::one("".into(), list.child.clone())),
+            _ => None,
+        }
+    }
+
+    fn span(leaf: &Leaf<'a>, row: usize, len: usize) -> Option<(usize, usize)> {
+        let (start, end) = match leaf {
+            Leaf::Input(input) => {
+                let column = input.column.resolved();
+                column.range(row).or_else(|| {
+                    (matches!(column.values, Values::List { .. }) && column.valid(row))
+                        .then_some((0, 0))
+                })?
+            }
+            Leaf::Typed(array) => match array.store() {
+                Store::List { offsets, .. } if array.valid(row) => {
+                    (offsets[row] as usize, offsets[row + 1] as usize)
+                }
+                _ => return None,
+            },
+            Leaf::Records(records) => records.range(row)?,
+            Leaf::List(list) => list.range(row)?,
+            _ => return None,
+        };
+        Some((start.min(len), end.min(len)))
+    }
+
     // Promote only private, unaliased lists. Test ownership before gathering
     // rows, since the gather itself holds another reference to every item.
     // A second reference at any level can observe an in-place write. Keep
     // such receivers in their original form, including repeated members.
-    pub(super) fn exclusive_records(parent: &Data<'_>, path: &str) -> bool {
-        let Some(mut leaf) = parent
+    pub(super) fn exclusive_slot<'s>(parent: &'s Data<'_>, path: &str) -> Option<&'s [Variable]> {
+        let mut leaf = &parent
             .fields
             .iter()
-            .find(|(key, _)| key.as_ref() == path)
-            .map(|(_, leaf)| leaf)
-        else {
-            return false;
-        };
+            .find(|(key, _)| key.as_ref() == path)?
+            .1;
         if let Leaf::Masked(mask) = leaf {
             if Rc::strong_count(mask) != 1 {
-                return false;
+                return None;
             }
             leaf = mask.parts().0;
         }
-        let Leaf::Any(arrays) = leaf else {
-            return false;
-        };
-        Rc::strong_count(arrays) == 1
-            && arrays.iter().all(|array| match array {
-                Variable::Null => true,
-                Variable::Array(items) if Rc::strong_count(items) == 1 => {
-                    items.borrow().iter().all(|item| {
-                        let Variable::Object(object) = item else {
-                            return false;
-                        };
-                        Rc::strong_count(object) == 1
-                            && object.borrow().iter().all(|(key, v)| {
-                                DotPath::plain(key)
-                                    && !matches!(v, Variable::Array(_) | Variable::Object(_))
-                            })
+        let Leaf::Any(arrays) = leaf else { return None };
+        (Rc::strong_count(arrays) == 1).then_some(arrays)
+    }
+
+    fn independent(items: &Rc<RefCell<Vec<Variable>>>, handles: usize) -> bool {
+        (items.borrow().is_empty() || Rc::strong_count(items) == handles)
+            && items.borrow().iter().all(|item| {
+                let Variable::Object(object) = item else {
+                    return false;
+                };
+                Rc::strong_count(object) == 1
+                    && object.borrow().iter().all(|(key, value)| {
+                        DotPath::plain(key)
+                            && !matches!(value, Variable::Array(_) | Variable::Object(_))
                     })
-                }
+            })
+    }
+
+    pub(super) fn exclusive_records(parent: &Data<'_>, path: &str) -> bool {
+        if let Some((_, leaf @ Leaf::Stitched(_))) =
+            parent.fields.iter().find(|(key, _)| key.as_ref() == path)
+        {
+            return (0..parent.rows).all(|row| match leaf.get(row) {
+                Variable::Null => true,
+                Variable::Array(items) => Self::independent(&items, 2),
+                _ => false,
+            });
+        }
+        Self::exclusive_slot(parent, path).is_some_and(|arrays| {
+            arrays.iter().all(|array| match array {
+                Variable::Null => true,
+                Variable::Array(items) => Self::independent(items, 1),
                 _ => false,
             })
+        })
     }
 
     pub(super) fn singleton(&self, row: usize) -> bool {
         Bits::get(&self.singles, row)
     }
 
+    #[cfg(test)]
     pub fn open(input: &Data<'a>, path: &str, singleton: bool) -> (Self, Vec<usize>) {
-        let rows = input.rows;
+        Self::open_fields(&input.read(path), singleton, None, false)
+    }
+
+    pub(super) fn open_fields(
+        leaf: &Leaf<'a>,
+        singleton: bool,
+        projection: Option<&Projection>,
+        borrow: bool,
+    ) -> (Self, Vec<usize>) {
+        let rows = leaf.len();
         let mut invalid = Vec::new();
         let mut singles = vec![0; rows.div_ceil(64)];
         let mut untouched = None;
-        let leaf = input.read(path);
         let present = singleton.then(|| leaf.presence(rows).unwrap_or_else(|| Bits::ones(rows)));
-        let (items, spans) = if let Some(source) = Lists::bind(&leaf) {
-            let parents: Vec<_> = (0..rows).collect();
-            let (spans, picks) = Spans::select(
-                &parents,
-                source.children.rows,
-                |row| source.ranges[row],
-                |row| {
-                    if !singleton {
-                        invalid.push(row);
-                    }
-                },
-            );
-            let data = match picks {
-                Some(picks) => source.children.pick(&picks),
-                None => source.children,
-            };
-            (data, spans)
-        } else {
-            // Opaque list cells already hold their item receivers. Borrow the
-            // handles so a later member write remains visible to prior aliases.
-            let mut spans = Spans::new(rows);
-            let mut values = Vec::new();
+        let mut layout = Layout::new(rows);
+        // An effect barrier can keep multiple stitched sources together.
+        // Only reuse a child buffer if every active span addresses it.
+        let source = leaf.base().or_else(|| {
+            let mut bases = (0..rows).filter_map(|i| Self::origin(leaf, i).map(|(base, _)| base));
+            let first = bases.next()?;
+            bases.all(|next| next.same(first)).then_some(first)
+        });
+        let native = source.and_then(|base| Self::children(base, projection));
+        let typed = native.is_some();
+        let mut items = if let Some(children) = native {
             for row in 0..rows {
-                match leaf.get(row) {
-                    Variable::Array(items) => values.extend(items.borrow().iter().cloned()),
-                    object @ Variable::Object(_) if singleton => {
-                        Bits::on(&mut singles, row);
-                        values.push(object);
-                    }
-                    Variable::Null if singleton => continue,
-                    _ if singleton => {
-                        untouched.get_or_insert_with(|| leaf.clone());
-                        continue;
-                    }
-                    _ => {
-                        invalid.push(row);
-                        continue;
-                    }
+                let span = Self::origin(leaf, row)
+                    .and_then(|(base, at)| Self::span(base, at, children.rows));
+                if !layout.push(span) || span.is_none() && !singleton {
+                    invalid.push(row);
                 }
-                spans.finish_row(row, values.len());
             }
-            (Data::whole(values), spans)
+            children
+        } else {
+            for row in 0..rows {
+                let start = layout.len();
+                let size = match leaf.get(row) {
+                    Variable::Array(items) => items.borrow().len(),
+                    Variable::Object(_) if singleton => {
+                        Bits::on(&mut singles, row);
+                        1
+                    }
+                    other => {
+                        if !singleton {
+                            invalid.push(row);
+                        } else if !matches!(other, Variable::Null) {
+                            untouched.get_or_insert_with(|| leaf.clone());
+                        }
+                        layout.push(None);
+                        continue;
+                    }
+                };
+                if !layout.push(Some((start, start.saturating_add(size)))) {
+                    invalid.push(row);
+                }
+            }
+            // get() owns the second array handle. Shared and repeated
+            // receivers stay live even if adjacent parents are independent.
+            let borrow = borrow
+                && (!singleton
+                    || (0..rows).all(|row| match leaf.get(row) {
+                        Variable::Null => true,
+                        Variable::Array(items) => Self::independent(&items, 2),
+                        _ => false,
+                    }));
+            Self::dynamic(leaf, &layout, singleton, borrow, projection)
         };
-        let ordinals = spans.items();
-        let owners = ordinals.iter().map(|&(parent, _)| parent).collect();
-        let (offsets, valid) = spans.layout(&vec![false; rows]);
+        let (offsets, valid, pick) = layout.finish(items.rows);
+        if let Some(pick) = pick {
+            items = items.select(&pick);
+        }
+        if typed && borrow {
+            if let Some(root) = items.root().filter(|root| {
+                root.base()
+                    .and_then(Leaf::borrowed)
+                    .is_some_and(|col| matches!(col.values, Values::Any(_)))
+            }) {
+                let mut members = Members::new(items.rows);
+                if (0..items.rows).all(|i| {
+                    members.push(&root.get(i), |k| projection.is_none_or(|p| p.includes(k)))
+                }) {
+                    items = Self::members(items.rows, members);
+                }
+            }
+        }
         let domain = Self {
             items,
-            owners,
-            ordinals,
-            spans,
             offsets,
             valid,
             singles,
@@ -357,20 +497,46 @@ impl<'a> Domain<'a> {
         (domain, invalid)
     }
 
-    pub(super) fn borrow_records(&mut self) {
-        let Some(Leaf::Any(values)) = self.items.root() else {
-            return;
+    fn members(count: usize, members: Members) -> Data<'a> {
+        Census::domain("list dynamic fields", count, 0);
+        let (fields, order) = members.finish();
+        let mut data = Data::from_fields(count, fields);
+        data.order = order;
+        data
+    }
+
+    fn dynamic(
+        leaf: &Leaf<'a>,
+        layout: &Layout,
+        singleton: bool,
+        borrow: bool,
+        projection: Option<&Projection>,
+    ) -> Data<'a> {
+        let count = layout.len();
+        let visit = |accept: &mut dyn FnMut(&Variable) -> bool| {
+            (0..leaf.len())
+                .filter(|&row| layout.valid(row))
+                .all(|row| match leaf.get(row) {
+                    Variable::Array(items) => items.borrow().iter().all(&mut *accept),
+                    object @ Variable::Object(_) if singleton => accept(&object),
+                    _ => true,
+                })
         };
-        if values.is_empty() || !values.iter().all(Variable::is_object) {
-            return;
+        if borrow {
+            let mut members = Members::new(count);
+            if visit(&mut |item| members.push(item, |k| projection.is_none_or(|p| p.includes(k)))) {
+                return Self::members(count, members);
+            }
         }
-        let Some(fields) = crate::compiled::shred::Shredder::pack(values) else {
-            return;
-        };
-        if fields.first().is_some_and(|(key, _)| key.is_empty()) {
-            return;
-        }
-        self.items = Data::from_fields(values.len(), fields);
+        // An irregular receiver can fault on a name read. A writable one
+        // must keep the same handles across repeated members and calls.
+        let mut values = Vec::with_capacity(count);
+        visit(&mut |item| {
+            values.push(item.clone());
+            true
+        });
+        Census::domain("list item handles", values.len(), size_of::<Variable>());
+        Data::whole(values)
     }
 
     pub(super) fn allow_empty(&mut self, row: usize) {
@@ -381,32 +547,81 @@ impl<'a> Domain<'a> {
     }
 
     pub fn range(&self, parent: usize) -> Range<usize> {
-        match (self.offsets.get(parent), self.offsets.get(parent + 1)) {
-            (Some(&a), Some(&b)) => a as usize..b as usize,
-            _ => 0..0,
-        }
+        self.offsets.range(parent)
     }
 
-    pub fn batches(&self, writes: bool) -> Vec<Range<usize>> {
-        if self.items.rows == 0 {
+    // A common read-only object does not order two items. Split a
+    // request only if one of the shared handles can actually be written.
+    // Keep disjoint requests together even when one row has duplicates.
+    pub(super) fn conflicts(&self, writes: &[super::effects::Target]) -> Vec<Rc<[usize]>> {
+        use super::identity::{self, Handles};
+        if self.items.rows <= 1
+            || !self
+                .items
+                .fields
+                .iter()
+                .any(|(_, leaf)| super::data::contains_handles(leaf))
+        {
             return Vec::new();
         }
-        if !writes
-            || self.items.rows == 1
-            || self.items.fields.iter().all(|(_, leaf)| leaf.scalar())
-        {
-            return vec![0..self.items.rows];
+        let candidates = identity::Candidates::new(&self.items, writes);
+        if candidates.empty() {
+            return Vec::new();
         }
-        let values: Vec<_> = (0..self.items.rows)
-            .map(|row| self.items.row(row))
-            .collect();
-        self.spans.batches(&values, true).collect()
+        let mut waves: Vec<Vec<usize>> = Vec::new();
+        let mut read = Handles::default();
+        let mut changed = Handles::default();
+        for row in 0..self.offsets.rows() {
+            let mut wave = 0;
+            read.clear();
+            changed.clear();
+            let range = self.range(row);
+            if range.len() <= 1 {
+                if !waves.is_empty() {
+                    waves[0].extend(range);
+                }
+                continue;
+            }
+            for item in range {
+                let targets = candidates.targets(item);
+                let all = identity::handles(&self.items, item);
+                if !changed.is_disjoint(&all) || !read.is_disjoint(&targets) {
+                    read.clear();
+                    changed.clear();
+                    wave += 1;
+                    if waves.is_empty() {
+                        waves.push((0..item).collect());
+                    }
+                    if waves.len() <= wave {
+                        waves.push(Vec::new());
+                    }
+                }
+                changed.extend(targets);
+                read.extend(all);
+                if !waves.is_empty() {
+                    waves[wave].push(item);
+                }
+            }
+        }
+        if !waves.is_empty() {
+            Census::domain("alias waves", waves.len(), 0);
+        }
+        waves.into_iter().map(Rc::from).collect()
+    }
+
+    pub(super) fn staged(&self) -> bool {
+        self.staged.get()
+    }
+
+    pub(super) fn parents(&self, parent: &Data<'a>) -> Data<'a> {
+        Census::domain("list parent view", self.items.rows, 0);
+        parent.select(&Positions::ranges(self.offsets.clone(), None))
     }
 
     // Bind a named item beside the caller fields. Inject a parent reference
     // only where the item does not declare that field, including explicit null.
     pub fn scope(&self, parent: &Data<'a>, name: &str, owner: Option<&(Key, Key)>) -> Data<'a> {
-        Self::wrap(parent.pick(&self.owners), self.items.clone(), name, owner)
+        Self::wrap(self.parents(parent), self.items.clone(), name, owner)
     }
 
     pub(super) fn scope_at(
@@ -416,7 +631,7 @@ impl<'a> Domain<'a> {
         owner: Option<&(Key, Key)>,
         at: &Rc<[usize]>,
     ) -> Data<'a> {
-        let owners = at.iter().map(|&i| self.owners[i]).collect();
+        let owners = at.iter().map(|&i| self.offsets.owner(i)).collect();
         Self::wrap(parent.pick(&owners), self.items.pick(at), name, owner)
     }
 
@@ -570,7 +785,7 @@ impl<'a> Domain<'a> {
 
     pub fn collect(&self, output: Data<'a>) -> Leaf<'a> {
         debug_assert_eq!(output.rows, self.items.rows);
-        let rows = self.offsets.len() - 1;
+        let rows = self.offsets.rows();
         if Bits::none(&self.singles)
             && output.root().is_none()
             && self.present.as_ref().is_none_or(|bits| {
@@ -579,10 +794,11 @@ impl<'a> Domain<'a> {
                     .all(|(&present, &valid)| (present & !valid) == 0)
             })
         {
+            Census::domain("list record output", output.rows, 0);
             let (fields, order) = output.record_fields();
             let records = Records::new(
                 rows,
-                self.offsets.clone(),
+                self.offsets.ends.clone(),
                 self.valid.clone(),
                 fields,
                 output.nulls,
@@ -590,12 +806,25 @@ impl<'a> Domain<'a> {
             .with_order(order);
             return Leaf::Records(Rc::new(records));
         }
-        if Bits::full(&self.singles, 0, rows) && identity(rows, &self.owners) {
+        if self.present.is_none() && output.nulls.is_none() {
+            if let [(key, child)] = output.fields.as_slice() {
+                if key.is_empty() {
+                    Census::domain("list value output", output.rows, 0);
+                    return List::leaf(
+                        child.clone(),
+                        self.offsets.ends.clone(),
+                        self.valid.clone().into(),
+                    );
+                }
+            }
+        }
+        if Bits::full(&self.singles, 0, rows) {
             return output.read("");
         }
         // Lists with heterogeneous root types or singleton receivers in the
         // same domain have no single struct layout. Only the result cell is
         // assembled here. The body is never re-executed to obtain another layout.
+        Census::domain("list cell output", rows, size_of::<Variable>());
         let values = (0..rows)
             .map(|row| {
                 if !Bits::get(&self.valid, row) {
@@ -667,9 +896,18 @@ mod tests {
         assert!(errors.is_empty());
         let (b, _) = Domain::open(&a.items, "b", false);
         let (c, _) = Domain::open(&b.items, "c", false);
-        assert_eq!(a.ordinals, [(0, 0), (1, 0), (1, 1)]);
-        assert_eq!(b.ordinals, [(0, 0), (0, 1), (2, 0)]);
-        assert_eq!(c.ordinals, [(1, 0), (2, 0), (2, 1)]);
+        assert_eq!(
+            a.offsets.pairs().collect::<Vec<_>>(),
+            [(0, 0), (1, 0), (1, 1)]
+        );
+        assert_eq!(
+            b.offsets.pairs().collect::<Vec<_>>(),
+            [(0, 0), (0, 1), (2, 0)]
+        );
+        assert_eq!(
+            c.offsets.pairs().collect::<Vec<_>>(),
+            [(1, 0), (2, 0), (2, 1)]
+        );
         let inner = c.collect(c.items.clone());
         assert!(inner.records().is_some());
         let middle = b.collect(Data::one("c".into(), inner));

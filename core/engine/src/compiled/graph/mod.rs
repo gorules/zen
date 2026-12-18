@@ -25,7 +25,7 @@ use zen_types::decision::DecisionNode;
 pub struct CompiledGraph {
     body: Body,
     nodes: Vec<Arc<DecisionNode>>,
-    pub(in crate::compiled) parents: Vec<Vec<Edge>>,
+    pub(in crate::compiled) parents: Arc<[Vec<Edge>]>,
     targets: Vec<Key>,
     degraded: Vec<(Key, Key)>,
     dictionaries: bool,

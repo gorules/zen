@@ -100,6 +100,58 @@ impl Flow {
         .then_some(flow)
     }
 
+    // A pruned route can use the linked order only if every live arm
+    // reaches the same continuation. The first arm is chosen by outgoing
+    // rank. The rest are pulled from the join's dependency stack in reverse
+    // incoming order. Check that both choices agree, even after pruning the
+    // previous first arm. Collapse inner forks before checking outer ones.
+    pub fn ordered(&self) -> bool {
+        if self.entry != 0 {
+            return false;
+        }
+        let mut exit = vec![None; self.outgoing.len()];
+        for (pc, next) in self.outgoing.iter().enumerate().rev() {
+            if (self.incoming[pc].is_empty() != (pc == self.entry))
+                || (next.is_empty() != (pc + 1 == self.outgoing.len()))
+                || next.iter().any(|e| e.pc <= pc)
+            {
+                return false;
+            }
+            if next.len() <= 1 {
+                exit[pc] = next.first().map(|e| e.pc);
+                continue;
+            }
+            let mut previous = pc;
+            let mut join = None;
+            for (i, edge) in next.iter().rev().enumerate() {
+                let mut node = edge.pc;
+                if next.len() > 2 && node <= previous {
+                    return false;
+                }
+                previous = node;
+                let mut parent = pc;
+                while self.incoming[node].len() == 1
+                    || (parent != pc && self.outgoing[parent].len() > 1)
+                {
+                    parent = node;
+                    let Some(end) = exit[node] else { return false };
+                    node = end;
+                }
+                let parents = &self.incoming[node];
+                if parents.len() != next.len()
+                    || next.len() > 2
+                        && (parent == pc || parents[parents.len() - i - 1].pc != parent)
+                    || join.is_some_and(|j| j != node)
+                {
+                    return false;
+                }
+                join = Some(node);
+            }
+            exit[pc] = join;
+        }
+        true
+    }
+
     fn walk(&self, live: &[bool], enabled: impl Fn(Pc, Option<usize>) -> bool) -> Vec<Pc> {
         let mut visited = vec![false; self.incoming.len()];
         let active = |pc| live.is_empty() || live[pc];

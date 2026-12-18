@@ -1,27 +1,68 @@
 //! Decode physical observations using graph source metadata. Child events
 //! remain shared across callers and need no execution to render a trace.
-use super::collect::{Fact, Level, NodeT, Record, Slot};
+use super::collect::{Fact, Level, NodeT, Record, Slot, Template};
 use super::native::Kind;
 use crate::compiled::graph::link::Bundle;
-use crate::compiled::runtime::{Event, Facts};
-use crate::compiled::CompiledGraph;
+use crate::compiled::runtime::{Edge, Event, Facts, Reader};
 use std::rc::Rc;
+use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::decision::{DecisionNodeKind, DecisionTableHitPolicy, TransformExecutionMode};
 
-pub(in crate::compiled) fn recorded(
-    bundle: &Bundle<'_>,
-    root: &CompiledGraph,
-    events: &[Event],
+// A batch can outlive the loader, the program and the root graph.
+struct Sites {
+    start: usize,
+    template: Arc<Template>,
+    parents: Arc<[Vec<Edge>]>,
+}
+
+pub(super) struct Recorded<'a> {
+    sites: Vec<Sites>,
+    pub rows: Vec<Vec<Event<'a>>>,
+    logs: Vec<Option<Variable>>,
+}
+
+impl<'a> Recorded<'a> {
+    pub fn new(
+        bundle: &Bundle<'_>,
+        rows: Vec<Vec<Event<'a>>>,
+        logs: Vec<Option<Variable>>,
+    ) -> Self {
+        let sites = bundle
+            .graphs()
+            .map(|(start, graph)| Sites {
+                start,
+                template: graph.template().clone(),
+                parents: graph.parents.clone(),
+            })
+            .collect();
+        Self { sites, rows, logs }
+    }
+
+    pub fn level(&self, row: usize) -> Level {
+        recorded(
+            &self.sites,
+            &self.sites[0],
+            &self.rows[row],
+            self.logs[row].as_ref(),
+        )
+    }
+}
+
+fn recorded<'a>(
+    sites: &[Sites],
+    root: &Sites,
+    events: &[Event<'a>],
     failed_host: Option<&Variable>,
 ) -> Level {
-    let mut level = Level::with_capacity(root.template().clone(), events.len());
-    let mut previous: Vec<Option<&Event>> = vec![None; root.parents.len()];
+    let mut reader = Reader::default();
+    let mut level = Level::with_capacity(root.template.clone(), events.len());
+    let mut previous: Vec<Option<&Event<'a>>> = vec![None; root.parents.len()];
     let mut children = ahash::HashMap::default();
     for event in events {
-        let (_, index) = bundle.coordinate(event.site);
+        let index = event.site - root.start;
         let slot = index as Slot;
-        let template = root.template().node(slot).expect("recorded graph site");
+        let template = root.template.node(slot).expect("recorded graph site");
         let (kind, attrs) = Kind::of(&template.node);
         let parents = root.parents[index]
             .iter()
@@ -38,13 +79,13 @@ pub(in crate::compiled) fn recorded(
             .collect();
         let looped =
             attrs.is_some_and(|a| matches!(a.execution_mode, TransformExecutionMode::Loop));
-        let mut observe = |f: &Facts| {
+        let mut observe = |f: &Facts<'a>| {
             let Some(first) = f.children.first() else {
                 return fact(template, f);
             };
             let level = children.entry(f.children.as_ptr()).or_insert_with(|| {
-                let (child, _) = bundle.coordinate(first.site);
-                Rc::new(recorded(bundle, child, &f.children, failed_host))
+                let owner = sites.partition_point(|graph| graph.start <= first.site) - 1;
+                Rc::new(recorded(sites, &sites[owner], &f.children, failed_host))
             });
             Fact::Sub {
                 level: level.clone(),
@@ -77,12 +118,12 @@ pub(in crate::compiled) fn recorded(
             input: if kind == Kind::Input {
                 Variable::Null
             } else {
-                event.input.clone()
+                reader.get(&event.input)
             },
             output: if kind == Kind::Output || event.failed {
                 Variable::Null
             } else {
-                event.output.clone()
+                reader.get(&event.output)
             },
         });
         previous[index] = Some(event);
@@ -93,11 +134,11 @@ pub(in crate::compiled) fn recorded(
 // V1 uses the general row encoding when a batch mixes lists of records
 // with scalar items. In particular, a null field may be a short deletion
 // from input + items + results. Classify the frozen inputs only once.
-pub(super) fn mixed_loops(traces: &[Level]) -> Vec<bool> {
-    if traces.len() <= 1 {
+pub(super) fn mixed_loops(traces: &Recorded<'_>) -> Vec<bool> {
+    if traces.rows.len() <= 1 {
         return Vec::new();
     }
-    let template = &traces[0].template;
+    let template = &traces.sites[0].template;
     let paths: Vec<_> = template
         .nodes
         .iter()
@@ -117,27 +158,26 @@ pub(super) fn mixed_loops(traces: &[Level]) -> Vec<bool> {
         return Vec::new();
     }
     let mut shapes = vec![0u8; paths.len()];
-    for record in traces.iter().flat_map(|level| &level.records) {
-        let slot = record.slot as usize;
-        let Some(path) = paths[slot] else { continue };
+    for record in traces.rows.iter().flatten() {
+        let slot = record.site;
+        if paths[slot].is_none() {
+            continue;
+        }
         if shapes[slot] == 3 {
             continue;
         }
-        if let Some(Variable::Array(list)) = super::native::dotted_get(Some(&record.input), path) {
-            let list = list.borrow();
-            if !list.is_empty() {
-                shapes[slot] |= if list.iter().all(Variable::is_object) {
-                    1
-                } else {
-                    2
-                };
-            }
+        if !record.facts.is_empty() {
+            shapes[slot] |= if record.facts.iter().all(|item| item.record_item) {
+                1
+            } else {
+                2
+            };
         }
     }
     shapes.into_iter().map(|shape| shape == 3).collect()
 }
 
-fn fact(node: &NodeT, facts: &Facts) -> Fact {
+fn fact(node: &NodeT, facts: &Facts<'_>) -> Fact {
     let hits = || facts.hits.iter().map(|&index| index as u32).collect();
     match &node.node.kind {
         DecisionNodeKind::SwitchNode { .. } => Fact::Branches(hits()),
@@ -145,7 +185,7 @@ fn fact(node: &NodeT, facts: &Facts) -> Fact {
             node.exprs
                 .iter()
                 .map(|(_, key)| key.clone())
-                .zip(facts.values.iter().cloned())
+                .zip(facts.values.iter())
                 .collect(),
         ),
         DecisionNodeKind::DecisionTableNode { content } => {

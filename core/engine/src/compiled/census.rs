@@ -83,6 +83,15 @@ impl Census {
         }
     }
 
+    #[inline]
+    pub fn domain(operation: &'static str, rows: usize, width: usize) {
+        Self::movement(operation, rows, rows.saturating_mul(width));
+        #[cfg(test)]
+        super::runtime::inspect::column(super::runtime::inspect::ColumnEvent::Domain(
+            operation, rows,
+        ));
+    }
+
     #[cold]
     fn accumulate(operation: &'static str, rows: usize, bytes: usize) {
         if let Ok(mut volumes) = Self::volumes().lock() {

@@ -1,13 +1,19 @@
 //! Physical programs are closed over executable operands. Site numbers
 //! are observation coordinates. Execution never resolves source definitions.
+mod bindings;
 mod data;
 mod domain;
+mod effects;
 mod execute;
 mod flow;
+mod identity;
 #[cfg(test)]
 pub(crate) mod inspect;
 mod kernel;
 mod link;
+mod observation;
+pub(crate) use observation::Reader;
+mod registers;
 mod scratch;
 pub(crate) use flow::sequence;
 pub(crate) mod lookup;
@@ -160,6 +166,12 @@ pub(crate) enum Op {
 
 #[derive(Clone)]
 pub(crate) struct Step {
+    access: Arc<effects::Access>,
+    // Serialized service arguments cannot expose a live receiver.
+    pub by_value: bool,
+    inputs: Option<Arc<registers::Layout>>,
+    call: Option<Arc<bindings::Call>>,
+    writer: Option<Arc<bindings::Writer>>,
     pub site: Option<Site>,
     // None captures the full transition. A projection captures only facts
     // and, in enhanced mode, the named operands at their publication point.
@@ -186,6 +198,11 @@ pub(crate) struct Step {
 impl Step {
     pub fn new(src: Slot, dst: Slot, op: Op) -> Self {
         Self {
+            access: Arc::default(),
+            by_value: false,
+            inputs: None,
+            call: None,
+            writer: None,
             site: None,
             observe: None,
             src: Source::Slot(src),
@@ -220,9 +237,10 @@ pub(crate) struct Body {
 }
 pub(crate) struct Program {
     functions: Vec<Function>,
-    mutable: bool,
 }
 struct Function {
+    effects: effects::Effects,
+    writer: Option<Arc<bindings::Writer>>,
     code: Vec<Instruction>,
     result: Slot,
     slots: usize,
@@ -234,6 +252,8 @@ struct Function {
     receivers: Arc<[Key]>,
 }
 struct Instruction {
+    branch: Option<Box<registers::Branch>>,
+    block: Option<Box<registers::Block>>,
     step: Step,
     release: Vec<Slot>,
     stages: Vec<Step>,
@@ -259,27 +279,28 @@ pub(crate) struct Failure {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Facts {
+pub(crate) struct Facts<'a> {
     pub ordinal: Option<usize>,
     pub skipped: bool,
     pub hits: Vec<usize>,
     pub cells: Vec<(usize, usize)>,
     pub passes: Vec<u8>,
     pub writes: Vec<(Key, Variable)>,
-    pub values: Vec<Variable>,
+    pub values: observation::Results<'a>,
     pub host: Option<Variable>,
-    pub children: Rc<[Event]>,
+    pub children: Rc<[Event<'a>]>,
     pub reused: bool,
     pub singleton: bool,
+    pub record_item: bool,
     pub operands: Vec<(Key, Variable)>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Event {
+pub(crate) struct Event<'a> {
     pub site: Site,
-    pub input: Variable,
-    pub output: Variable,
-    pub facts: Vec<Facts>,
+    pub input: observation::Sample<'a>,
+    pub output: observation::Sample<'a>,
+    pub facts: Vec<Facts<'a>>,
     pub ns: u64,
     pub failed: bool,
 }
@@ -312,7 +333,7 @@ pub(super) fn tiles<'a>(
         .collect::<Option<Vec<_>>>()?;
     let context = context.clone();
     Some(parts.into_iter().map(move |(columns, range)| {
-        Census::movement("program tile", range.len(), 0);
+        Census::domain("program tile", range.len(), 0);
         (columns, Selection::new(range.collect(), &context))
     }))
 }

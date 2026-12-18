@@ -19,7 +19,7 @@ impl PolicyPlan {
         &self,
         artifact: &Artifact,
         entry: &Key,
-        events: &[Event],
+        events: &[Event<'_>],
         context: &EvaluationContext,
         enhanced: bool,
     ) -> PolicyTrace {

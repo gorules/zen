@@ -1,4 +1,5 @@
 use super::{Bits, Leaf, Store};
+use crate::compiled::core::list::{Layout, Positions};
 use std::cell::OnceCell;
 use std::rc::Rc;
 use zen_expression::lane::{Column, Dictionary, Values};
@@ -14,7 +15,7 @@ type Lanes = (Vec<Vec<u64>>, Option<Vec<u64>>, bool);
 #[derive(Debug)]
 pub(crate) struct Records<'a> {
     pub(super) rows: usize,
-    pub(super) offsets: Vec<i32>,
+    pub(super) offsets: Rc<[i32]>,
     pub(super) valid: Vec<u64>,
     pub(super) fields: Vec<Field<'a>>,
     // A sparse patch can place the same key at different positions.
@@ -166,18 +167,14 @@ impl<'a> Records<'a> {
         })
     }
 
-    fn selected_order(&self, fields: &[Field<'a>], picks: &[usize]) -> Option<Vec<Field<'a>>> {
+    fn selected_order(&self, fields: &[Field<'a>], picks: &Positions) -> Option<Vec<Field<'a>>> {
         let order = self.order.as_deref()?;
         Some(
             order
                 .iter()
                 .map(|(name, _, mask)| {
                     let field = fields.iter().find(|f| &f.0 == name).expect("ordered field");
-                    (
-                        name.clone(),
-                        field.1.clone(),
-                        Bits::gather(mask, picks).into(),
-                    )
+                    (name.clone(), field.1.clone(), picks.gather(mask).into())
                 })
                 .collect(),
         )
@@ -226,39 +223,51 @@ impl<'a> Records<'a> {
         })
     }
 
-    pub fn pick(&self, positions: &[usize]) -> Records<'a> {
+    pub fn pick(&self, positions: &[usize]) -> Option<Records<'a>> {
+        self.select(&Positions::Rows(Rc::from(positions)))
+    }
+
+    pub(super) fn select(&self, positions: &Positions) -> Option<Self> {
         let rows = positions.len();
-        let mut offsets = Vec::with_capacity(rows + 1);
-        let mut valid = vec![0u64; rows.div_ceil(64)];
-        let mut items: Vec<usize> = Vec::new();
-        offsets.push(0i32);
-        for (at, &row) in positions.iter().enumerate() {
-            if let Some((start, end)) = self.range(row) {
-                Bits::set(&mut valid, at, true);
-                items.extend(start..end);
+        let mut layout = Layout::new(rows);
+        for row in positions.iter() {
+            if !layout.push(self.range(row)) {
+                return None;
             }
-            offsets.push(i32::try_from(items.len()).unwrap_or(i32::MAX));
         }
-        let items: Rc<[usize]> = items.into();
+        let (offsets, valid, items) = layout.finish(self.count());
+        let Some(items) = items else {
+            return Some(Self {
+                order: self.order.clone(),
+                ..Self::new(
+                    rows,
+                    offsets.ends.clone(),
+                    valid,
+                    self.fields.clone(),
+                    self.nulled.clone(),
+                )
+            });
+        };
         let fields: Vec<_> = self
             .fields
             .iter()
             .map(|(key, leaf, present)| {
                 (
                     key.clone(),
-                    leaf.pick(&items),
-                    Rc::from(Bits::gather(present, &items)),
+                    leaf.select(&items),
+                    items.gather(present).into(),
                 )
             })
             .collect();
-        let nulled = self
-            .nulled
-            .as_ref()
-            .map(|nulled| Rc::from(Bits::gather(nulled, &items)));
-        Records {
+        let nulled = self.nulled.as_ref().map(|bits| items.gather(bits).into());
+        Some(Self {
             order: self.selected_order(&fields, &items).map(Rc::from),
-            ..Records::new(rows, offsets, valid, fields, nulled)
-        }
+            ..Self::new(rows, offsets.ends.clone(), valid, fields, nulled)
+        })
+    }
+
+    pub(crate) fn nulls(&self) -> Option<Rc<[u64]>> {
+        self.nulled.clone()
     }
 
     pub(super) fn labels(&self) -> Option<&[Box<str>]> {
@@ -280,14 +289,14 @@ impl<'a> Records<'a> {
 
     pub fn new(
         rows: usize,
-        offsets: Vec<i32>,
+        offsets: impl Into<Rc<[i32]>>,
         valid: Vec<u64>,
         fields: Vec<Field<'a>>,
         nulled: Option<Rc<[u64]>>,
     ) -> Records<'a> {
         Records {
             rows,
-            offsets,
+            offsets: offsets.into(),
             valid,
             fields,
             order: None,
@@ -486,7 +495,7 @@ impl<'a> Records<'a> {
                 (
                     key.as_str(),
                     Column {
-                        values: leaf.column().values,
+                        values: leaf.lane_column().values,
                         validity: Some((bits.as_slice(), 0)),
                     },
                 )
@@ -525,11 +534,6 @@ impl<'a> Records<'a> {
 
     pub fn validity(&self) -> &[u64] {
         &self.valid
-    }
-
-    pub fn items(&self) -> Option<Rc<[u64]>> {
-        let (_, alive, _) = self.lanes();
-        alive.as_deref().map(Rc::from)
     }
 
     pub fn object(fields: &[Field<'a>], item: usize) -> Variable {
@@ -574,8 +578,14 @@ impl<'a> Records<'a> {
     }
 
     pub(super) fn dense(&self) -> &Rc<[Variable]> {
-        self.dense
-            .get_or_init(|| (0..self.rows).map(|row| self.get(row)).collect())
+        self.dense.get_or_init(|| {
+            crate::compiled::census::Census::domain(
+                "list dense records",
+                self.rows,
+                size_of::<Variable>(),
+            );
+            (0..self.rows).map(|row| self.get(row)).collect()
+        })
     }
 }
 

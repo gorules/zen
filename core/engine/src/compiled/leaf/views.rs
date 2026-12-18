@@ -1,13 +1,59 @@
 use super::{Bits, Items, Leaf, Records};
+use crate::compiled::core::list::Positions;
 use std::cell::OnceCell;
 use std::rc::Rc;
 use zen_expression::lane::{Column, Values};
 use zen_expression::Variable;
 
+// Unlike Records, the immediate child of this list is a single value
+// (possibly another list). Consumers can open it without decoding cells.
+#[derive(Debug)]
+pub(crate) struct List<'a> {
+    pub child: Leaf<'a>,
+    pub offsets: Rc<[i32]>,
+    pub valid: Rc<[u64]>,
+    dense: OnceCell<Vec<Variable>>,
+}
+
+impl<'a> List<'a> {
+    pub fn leaf(child: Leaf<'a>, offsets: Rc<[i32]>, valid: Rc<[u64]>) -> Leaf<'a> {
+        Leaf::List(Rc::new(Self {
+            child,
+            offsets,
+            valid,
+            dense: OnceCell::new(),
+        }))
+    }
+
+    pub fn range(&self, row: usize) -> Option<(usize, usize)> {
+        Bits::get(&self.valid, row)
+            .then(|| (self.offsets[row] as usize, self.offsets[row + 1] as usize))
+    }
+
+    pub fn get(&self, row: usize) -> Variable {
+        match self.range(row) {
+            Some((a, b)) => Variable::from_array((a..b).map(|i| self.child.get(i)).collect()),
+            None => Variable::Null,
+        }
+    }
+
+    pub(super) fn dense(&self) -> &[Variable] {
+        self.dense.get_or_init(|| {
+            let rows = self.offsets.len() - 1;
+            crate::compiled::census::Census::domain(
+                "list dense cells",
+                rows,
+                size_of::<Variable>(),
+            );
+            (0..rows).map(|row| self.get(row)).collect()
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Picked<'a> {
     pub(super) source: Leaf<'a>,
-    pub(super) positions: Rc<[usize]>,
+    pub(super) positions: Positions,
     pub(super) codes: OnceCell<Option<Rc<[i32]>>>,
     pub(super) validity: OnceCell<Rc<[u64]>>,
     pub(super) dense: OnceCell<Leaf<'a>>,
@@ -35,7 +81,7 @@ pub(crate) struct Masked<'a> {
 }
 
 impl<'a> Picked<'a> {
-    pub(crate) fn parts(&self) -> (&Leaf<'a>, &Rc<[usize]>) {
+    pub(crate) fn parts(&self) -> (&Leaf<'a>, &Positions) {
         (&self.source, &self.positions)
     }
 }

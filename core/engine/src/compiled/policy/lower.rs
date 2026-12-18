@@ -282,7 +282,7 @@ fn bindings(
     let mut ordered = false;
     let mut inspect = |program: &LaneProgram, escapes: bool| {
         let p = program.program();
-        if p.shared_writes || (escapes && program.effects(0).is_some_and(|e| e.reads_root())) {
+        if escapes && program.effects(0).is_some_and(|e| e.reads_root()) {
             ordered = true;
             expose.push(Key::from(""));
         }

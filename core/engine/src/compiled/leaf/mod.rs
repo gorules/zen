@@ -13,5 +13,5 @@ pub(crate) use column::Leaf;
 pub(crate) use dict::Dict;
 pub(crate) use json::Json;
 pub(crate) use records::{Field, Items, Records};
-pub(crate) use views::{Dated, Dating, Input, Masked, Picked, Scattered, Stitched};
+pub(crate) use views::{Dated, Dating, Input, List, Masked, Picked, Scattered, Stitched};
 pub(crate) use zen_expression::lane::Bits;

@@ -8,13 +8,13 @@ use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::plan::run::{trace::Source, PlanTrace};
 use crate::compiled::graph::plan::{EachChild, Layout, Plan, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Host};
+use crate::compiled::graph::{CompiledGraph, Host, Kind};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::compiled::leaf::{Bits, Field, Items, Leaf, Mask, Nested, Records, Segments};
 use crate::compiled::trace::collect::Fact;
-use crate::model::DecisionNodeKind;
 use std::rc::Rc;
 use std::sync::Arc;
+use zen_expression::lane::Values;
 use zen_expression::Variable;
 use zen_types::decision::DecisionNodeContent;
 use zen_types::path::DotPath;
@@ -24,6 +24,99 @@ struct ItemColumns<'a> {
     spans: Spans,
     fields: Vec<Field<'a>>,
     layout: Layout,
+}
+
+impl<'a> ItemColumns<'a> {
+    // A scalar, array or heterogeneous item is one whole receiver. Its
+    // presence differs from validity: even a null receiver exists.
+    fn whole(spans: Spans, items: Leaf<'a>) -> Self {
+        let mask = Bits::ones(spans.len()).into();
+        let shape = items
+            .borrowed()
+            .as_ref()
+            .map(Plan::tag)
+            .unwrap_or(crate::compiled::graph::plan::view::Shape::Dyn);
+        Self {
+            spans,
+            fields: vec![(Symbol::from(""), items, mask)],
+            layout: Layout {
+                clean: false,
+                columns: vec![(Arc::from(""), shape)],
+                order: Vec::new(),
+            },
+        }
+    }
+
+    // Bind directly to both incoming and computed child buffers. A sparse
+    // parent selection needs indices but never a new buffer of item values.
+    fn listed(list: &Leaf<'a>, at: &[usize]) -> Option<Self> {
+        let mut source = list;
+        while let Leaf::Masked(mask) = source {
+            let (inner, present) = mask.parts();
+            if at.iter().any(|&row| !Bits::get(present, row)) {
+                return None;
+            }
+            source = inner;
+        }
+        let (source, parents) = match source {
+            Leaf::Picked(picked) => {
+                let (source, parents) = picked.parts();
+                (source, Some(parents))
+            }
+            _ => (source, None),
+        };
+        let child = match source {
+            Leaf::Input(input) => {
+                let items = input.column.items()?;
+                // Structs have a field-addressable calling convention.
+                if matches!(items.values, Values::Struct { .. }) {
+                    return None;
+                }
+                Leaf::input(items, items.len())
+            }
+            Leaf::Typed(array) => {
+                let crate::compiled::leaf::Store::List { child, .. } = array.store() else {
+                    return None;
+                };
+                Leaf::Typed(child.clone())
+            }
+            _ => return None,
+        };
+        // Prefer field bindings when dynamic child values describe a
+        // homogeneous record. Keep their original layout if that fails.
+        if !child.scalar() && child.objects() {
+            return None;
+        }
+        let column = source.column();
+        let len = child.len();
+        let invalid = std::cell::Cell::new(false);
+        let (spans, picks) = Spans::select(
+            at,
+            len,
+            |row| {
+                let range = column.range(parents.map_or(row, |p| p[row]))?;
+                if range.1 > len {
+                    invalid.set(true);
+                    return None;
+                }
+                Some(range)
+            },
+            |_| {},
+        );
+        if invalid.get() || spans.len() > i32::MAX as usize {
+            return None;
+        }
+        Census::movement(
+            "bound item buffer",
+            spans.len(),
+            picks.as_deref().map_or(0, std::mem::size_of_val),
+        );
+        let child = match picks {
+            Some(picks) => child.pick(&picks),
+            None => child,
+        };
+        Some(Self::whole(spans, child))
+    }
 }
 
 struct Batch<'a> {
@@ -43,7 +136,7 @@ impl<'a> Run<'_, 'a> {
         let Some(step) = self.graph.step_at(op.node) else {
             return;
         };
-        let DecisionNodeKind::DecisionNode { content } = &step.node.kind else {
+        let Kind::Decision(content) = &step.kind else {
             return;
         };
         let at: Rc<[usize]> = positions
@@ -51,7 +144,7 @@ impl<'a> Run<'_, 'a> {
             .unwrap_or_else(|| (0..self.store.rows).collect());
         let list = self.store.value(seg, op.list);
         let batch = Call::compiled(&op.content).ok().and_then(|graph| {
-            self.bind_items(seg, graph, content, &list, &at)
+            self.bind_items(seg, graph, op, &list, &at)
                 .map(|batch| (graph, batch))
         });
         let leaf = if let Some((graph, batch)) = batch {
@@ -74,7 +167,9 @@ impl<'a> Run<'_, 'a> {
                 &nodes,
                 &scoped,
                 walked.as_mut(),
-                true,
+                crate::compiled::graph::batched::CallBoundary::SelectedItems,
+                Ok(&op.content),
+                seg.nested.subgraphs.as_ref(),
             ))
             .await;
             let values = self.settle(results, &at);
@@ -90,7 +185,7 @@ impl<'a> Run<'_, 'a> {
         &mut self,
         seg: &SegPlan,
         graph: &CompiledGraph,
-        content: &DecisionNodeContent,
+        op: &EachChild,
         list: &Leaf<'a>,
         at: &[usize],
     ) -> Option<Batch<'a>> {
@@ -109,20 +204,24 @@ impl<'a> Run<'_, 'a> {
             spans,
             fields,
             layout,
-        } = self
-            .item_columns(&input, at)
+        } = ItemColumns::listed(&input, at)
+            .or_else(|| self.item_columns(&input, at))
             .or_else(|| Self::whole_items(&input, at))?;
-        let nested = &seg.nested;
-        let stack = nested
-            .stack
-            .iter()
-            .cloned()
-            .chain([content.key.clone()])
-            .collect();
-        let (layout, bound) = graph
-            .plan()
-            .nested(graph, layout, nested.subgraphs.as_ref()?, stack);
-        let root = bound.as_ref().as_ref().ok()?.clone();
+        let (layout, root) = match op.body.get().filter(|(shape, _)| shape.as_ref() == &layout) {
+            Some(bound) => bound.clone(),
+            None => {
+                let (layout, body) = graph.plan().nested(
+                    graph,
+                    layout,
+                    seg.nested.subgraphs.as_ref()?,
+                    op.stack.clone(),
+                );
+                let root = body.as_ref().as_ref().ok()?.clone();
+                let _ = op.body.set((layout.clone(), root.clone()));
+                (layout, root)
+            }
+        };
+        Census::movement("linked map call", spans.len(), 0);
         Some(Batch {
             spans,
             fields,
@@ -132,14 +231,21 @@ impl<'a> Run<'_, 'a> {
     }
 
     fn item_columns(&mut self, input: &Leaf<'a>, at: &[usize]) -> Option<ItemColumns<'a>> {
-        let source = match input.items() {
-            Some(source) => source,
+        let (source, parents) = match input {
+            Leaf::Picked(picked) => {
+                let (source, parents) = picked.parts();
+                (source.items(), Some(parents))
+            }
+            _ => (input.items(), None),
+        };
+        let (source, parents) = match source {
+            Some(source) => (source, parents),
             None => {
                 let (items, odd, reordered) = self.shredded(input, self.store.rows)?;
                 if reordered || at.iter().any(|&row| Bits::get(&odd, row)) {
                     return None;
                 }
-                Items::Records(items)
+                (Items::Records(items), None)
             }
         };
         // A null item has a different root from an empty object.
@@ -152,14 +258,13 @@ impl<'a> Run<'_, 'a> {
                 return None;
             }
         }
-        let mut missing = false;
         let (spans, picks) = Spans::select(
             at,
             source.count(),
-            |row| source.range(row),
-            |_| missing = true,
+            |row| source.range(parents.map_or(row, |p| p[row])),
+            |_| {},
         );
-        if missing || spans.len() > i32::MAX as usize {
+        if spans.len() > i32::MAX as usize {
             return None;
         }
         let mut fields = source.fields()?;
@@ -206,7 +311,9 @@ impl<'a> Run<'_, 'a> {
         let mut values = Vec::new();
         for &row in at {
             let value = list.get(row);
-            let array = value.as_array()?;
+            let Some(array) = value.as_array() else {
+                continue;
+            };
             let items = array.borrow();
             if items.len() > i32::MAX as usize - values.len() {
                 return None;
@@ -214,24 +321,31 @@ impl<'a> Run<'_, 'a> {
             values.extend(items.iter().cloned());
             spans.finish_row(row, values.len());
         }
-        let mask = Bits::ones(values.len()).into();
         Census::movement(
             "whole child items",
             values.len(),
             std::mem::size_of_val(values.as_slice()),
         );
-        Some(ItemColumns {
-            spans,
-            fields: vec![(Symbol::from(""), Leaf::Any(values.into()), mask)],
-            layout: Layout {
-                clean: false,
-                columns: vec![(
-                    Arc::from(""),
-                    crate::compiled::graph::plan::view::Shape::Dyn,
-                )],
-                order: Vec::new(),
-            },
-        })
+        Some(ItemColumns::whole(spans, Leaf::Any(values.into())))
+    }
+
+    // A missing range means a rejected selector. A zero-length range
+    // means the selector produced an empty list. Restore facts to parent
+    // coordinates, keeping these two cases distinct even on failed rows.
+    fn mapped_facts(&mut self, op: &EachChild, at: Rc<[usize]>, spans: &Spans, facts: Vec<Fact>) {
+        let facts = if at.len() == spans.ranges().len() {
+            facts
+        } else {
+            let mut values = spans.ranges().iter().zip(facts).peekable();
+            at.iter()
+                .map(|row| {
+                    values
+                        .next_if(|(span, _)| span.0 == *row)
+                        .map_or(Fact::None, |(_, fact)| fact)
+                })
+                .collect()
+        };
+        self.child_facts(op.node, at, facts);
     }
 
     async fn execute_items(
@@ -249,10 +363,24 @@ impl<'a> Run<'_, 'a> {
             root,
         } = batch;
         let count = spans.len();
+        let step = self.graph.step_at(op.node).expect("bound decision");
+        if at.len() != spans.ranges().len() {
+            // Validate once after binding succeeds. An invalid selector
+            // cannot force its siblings through the row adapter or cause
+            // a child to run twice.
+            let mut valid = spans.ranges().iter().peekable();
+            for &row in at.iter() {
+                if valid.next_if(|span| span.0 == row).is_none() {
+                    self.store
+                        .errors
+                        .fail(row, &step.node, Rc::from("Expected an array"));
+                }
+            }
+        }
         if count == 0 {
             if self.trace.is_some() {
-                let empty = vec![Fact::Items(Rc::from([])); at.len()];
-                self.child_facts(op.node, at, empty);
+                let empty = vec![Fact::Items(Rc::from([])); spans.ranges().len()];
+                self.mapped_facts(op, at, &spans, empty);
             }
             let (offsets, valid) = spans.layout(&vec![false; self.store.rows]);
             return Leaf::Records(Rc::new(Records::new(
@@ -263,7 +391,6 @@ impl<'a> Run<'_, 'a> {
                 None,
             )));
         }
-        let step = self.graph.step_at(op.node).expect("bound decision");
         let call = Call {
             node: &step.node.id,
             key: &content.key,
@@ -279,7 +406,7 @@ impl<'a> Run<'_, 'a> {
         let present = fields.iter().map(|(_, _, bits)| bits.clone()).collect();
         let store = Store::bound(&root, count, &values, present);
         let whole = match fields.as_slice() {
-            [(name, Leaf::Any(items), _)] if name.is_empty() => Some(items),
+            [(name, items, _)] if name.is_empty() => Some(items),
             _ => None,
         };
         let trace = self.trace.is_some().then(|| {
@@ -287,7 +414,10 @@ impl<'a> Run<'_, 'a> {
                 return Box::new(PlanTrace::new(
                     graph.steps.len(),
                     Source::Rows {
-                        requests: items.clone(),
+                        requests: match items {
+                            Leaf::Any(values) => values.clone(),
+                            _ => (0..count).map(|at| items.get(at)).collect(),
+                        },
                         shared: true,
                     },
                     true,
@@ -323,7 +453,7 @@ impl<'a> Run<'_, 'a> {
             Some(snapshots[row].get_or_init(|| history.row(row)).clone())
         };
         let (store, facts) = self
-            .invoke(Invocation {
+            .run_child(Invocation {
                 graph,
                 layout: &layout,
                 root: &root,
@@ -371,10 +501,18 @@ impl<'a> Run<'_, 'a> {
             }
         }
         if let Some(walked) = walked {
-            self.child_facts(op.node, at, walked);
+            self.mapped_facts(op, at, &spans, walked);
         }
         let pass = content.transform_attributes.pass_through;
         let projected = match (pass, whole) {
+            // Patching an object onto a scalar replaces the scalar. Keep
+            // object results as columns when all items have that property.
+            // An unknown or object base still needs ordered patch semantics.
+            (true, Some(items))
+                if items.scalar() || matches!(items, Leaf::Any(_) if !items.objects()) =>
+            {
+                Self::item_fields(&store, &fields, false)
+            }
             (true, Some(_)) => None,
             _ => Self::item_fields(&store, &fields, pass),
         };
@@ -400,7 +538,7 @@ impl<'a> Run<'_, 'a> {
                         return value;
                     }
                     if let Some(items) = whole {
-                        return Attributes::item(true, &items[item], value);
+                        return Attributes::item(true, &items.get(item), value);
                     }
                     let input = Variable::empty_object();
                     for (key, leaf, mask) in &fields {
@@ -468,12 +606,20 @@ impl<'a> Run<'_, 'a> {
         }
         let mut result = fields.to_vec();
         for (key, leaf, bits) in output {
-            let Some((_, original, present)) = result.iter_mut().find(|(name, _, _)| *name == key)
-            else {
+            let Some(index) = result.iter().position(|(name, _, _)| *name == key) else {
                 result.push((key, leaf, bits));
                 continue;
             };
+            if !Records::patch_order(&result, index, &bits) {
+                return None;
+            }
+            let (_, original, present) = &mut result[index];
             if original.same(&leaf) {
+                if !Rc::ptr_eq(&bits, present) {
+                    for (old, extra) in Rc::make_mut(present).iter_mut().zip(bits.iter()) {
+                        *old |= extra;
+                    }
+                }
                 continue;
             }
             if !original.scalar() || !leaf.scalar() {
@@ -487,5 +633,189 @@ impl<'a> Run<'_, 'a> {
             }
         }
         Some((result, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiled::leaf::{Array, Store as Buffer};
+    use crate::compiled::vm::{
+        tests::{chain, expression, instructions, record},
+        Inst,
+    };
+    use crate::{loader::MemoryLoader, model::DecisionContent, Decision, EvaluationOptions};
+    use serde_json::{json, Value};
+    use zen_expression::lane::{Column, Dictionary};
+
+    #[test]
+    fn nested_maps_share_nullable_values_and_select_without_gathering() {
+        let numbers = [7i64, 9, 11];
+        let cells = Column::with_validity(Values::I64(&numbers), &[0b101], 0);
+        let inner = Column::new(Values::List {
+            offsets: &[0, 2, 2, 3],
+            child: Dictionary::Column(&cells),
+        });
+        let outer = Column::new(Values::List {
+            offsets: &[0, 2, 3],
+            child: Dictionary::Column(&inner),
+        });
+        let first = ItemColumns::listed(&Leaf::input(outer, 2), &[0, 1]).unwrap();
+        let list = &first.fields[0].1;
+        let next = ItemColumns::listed(list, &[0, 1, 2]).unwrap();
+        assert_eq!(next.spans.ranges(), &[(0, 0, 2), (1, 2, 2), (2, 2, 3)]);
+        let (_, field, present) = &next.fields[0];
+        let Values::I64(borrowed) = field.column().values else {
+            panic!("a dense nested list lost its numeric storage");
+        };
+        assert!(std::ptr::eq(borrowed, numbers.as_slice()));
+        assert!(Bits::get(present, 1));
+        assert!(matches!(field.get(1), Variable::Null));
+        let selected = ItemColumns::listed(list, &[1, 2]).unwrap();
+        assert_eq!(selected.spans.ranges(), &[(1, 0, 0), (2, 0, 1)]);
+        assert!(matches!(&selected.fields[0].1, Leaf::Picked(_)));
+        assert_eq!(selected.fields[0].1.get(0).to_value(), json!(11));
+
+        let first = ItemColumns::listed(&Leaf::input(outer, 2), &[1]).unwrap();
+        let second = ItemColumns::listed(&first.fields[0].1, &[0]).unwrap();
+        assert_eq!(second.spans.ranges(), &[(0, 0, 1)]);
+        assert!(matches!(&second.fields[0].1, Leaf::Picked(_)));
+        assert_eq!(second.fields[0].1.get(0).to_value(), json!(11));
+    }
+
+    #[test]
+    fn a_computed_list_lends_its_child_buffer_to_the_next_map() {
+        let cells = Array::from_values(vec![json!(7).into(), Variable::Null, json!(11).into()]);
+        let list = Leaf::typed(Array::lists(vec![0, 1, 3], cells));
+        let Leaf::Typed(parent) = &list else {
+            unreachable!()
+        };
+        let Buffer::List { child, .. } = parent.store() else {
+            unreachable!()
+        };
+        let binding = ItemColumns::listed(&list, &[0, 1]).unwrap();
+        let Leaf::Typed(bound) = &binding.fields[0].1 else {
+            panic!("the computed child buffer was converted to rows");
+        };
+        assert!(Rc::ptr_eq(child, bound));
+    }
+
+    fn map(key: &str, path: &str) -> Value {
+        json!({"type":"decisionNode","id":"map","name":"map","content":{
+            "key":key,"inputField":path,"executionMode":"loop","outputPath":"out"
+        }})
+    }
+
+    #[tokio::test]
+    async fn invalid_selectors_preserve_neighboring_nested_maps() {
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add(
+            "leaf",
+            DecisionContent::Graph(chain(vec![expression("inc", "(x ?? 0) + 1")])),
+        );
+        loader.add(
+            "sub",
+            DecisionContent::Graph(chain(vec![map("leaf", "xs ?? []")])),
+        );
+        let graph = Decision::from(chain(vec![map("sub", "items ?? []")]))
+            .with_loader(loader)
+            .compiled_engine();
+        let input = [
+            json!({"items":[{"xs":[{"x":2}]}]}).into(),
+            json!({"items":"invalid"}).into(),
+            json!({"items":[null, 1, {}, {"xs":[]}]}).into(),
+            json!({"items":[{"xs":4}]}).into(),
+            json!({"items":[]}).into(),
+            json!({"items":[{"xs":[{"x":0},{"x":-1}]}]}).into(),
+        ];
+        let baseline = graph
+            .interpreted()
+            .evaluate_batch(&input, Default::default())
+            .await;
+        assert!(baseline[0].is_ok() && baseline[1].is_err() && baseline[5].is_ok());
+        for trace in [false, true] {
+            record();
+            let actual = graph
+                .evaluate_batch(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let ops = instructions();
+            assert_eq!(
+                ops.iter()
+                    .filter(|op| matches!(op, Inst::MapCall(_)))
+                    .count(),
+                2,
+                "{ops:?}"
+            );
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op, Inst::Host(_) | Inst::Invoke(_))),
+                "{ops:?}"
+            );
+            for (at, (row, expected)) in actual.iter().zip(&baseline).enumerate() {
+                assert_eq!(row.is_ok(), expected.is_ok(), "row {at}");
+                if let (Ok(row), Ok(expected)) = (row, expected) {
+                    assert_eq!(
+                        row.result.to_value(),
+                        expected.result.to_value(),
+                        "row {at}"
+                    );
+                    assert_eq!(row.trace.is_some(), trace);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_object_keeps_write_order_across_invocations() {
+        let loader = Arc::new(MemoryLoader::default());
+        let patch = json!({"type":"expressionNode","id":"patch","name":"patch","content":{
+            "expressions":[
+                {"id":"read","key":"before","value":"base.rate ?? -1"},
+                {"id":"write","key":"after","value":"v = base; v.rate = step; v.rate"}
+            ]
+        }});
+        loader.add("patch", DecisionContent::Graph(chain(vec![patch])));
+        let graph = Decision::from(chain(vec![map(
+            "patch",
+            "[{base:a,step:1},{base:b,step:2},{base:a,step:3}]",
+        )]))
+        .with_loader(loader)
+        .compiled_engine();
+        let input = vec![Variable::from(json!({"a":{}, "b":{}})); 3];
+        for trace in [false, true] {
+            record();
+            let batch = graph
+                .evaluate_batch(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let ops = instructions();
+            assert!(
+                ops.iter().any(|op| matches!(op, Inst::Invoke(_))),
+                "{ops:?}"
+            );
+            assert!(!ops.iter().any(|op| matches!(op, Inst::Host(_))), "{ops:?}");
+            for row in batch {
+                assert_eq!(
+                    row.unwrap().result.to_value(),
+                    json!({"out":[
+                        {"before":-1,"after":1},
+                        {"before":-1,"after":2},
+                        {"before":1,"after":3}
+                    ]})
+                );
+            }
+            assert_eq!(input[0].to_value(), json!({"a":{}, "b":{}}));
+        }
     }
 }

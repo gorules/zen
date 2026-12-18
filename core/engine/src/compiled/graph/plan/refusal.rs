@@ -4,7 +4,6 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Hosted {
     Function,
-    Decision,
     Custom,
     OutputSchema,
 }
@@ -56,7 +55,6 @@ impl fmt::Display for Hosted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Hosted::Function => "function",
-            Hosted::Decision => "decision",
             Hosted::Custom => "custom",
             Hosted::OutputSchema => "output schema",
         })

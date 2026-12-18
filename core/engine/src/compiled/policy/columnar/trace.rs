@@ -4,7 +4,7 @@ use crate::compiled::core::list::Frame;
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::policy::artifact::{Artifact, Iteration};
 use crate::compiled::policy::blocks::{MatchSelection, TableSelection};
-use crate::compiled::policy::schedule::Event;
+use crate::compiled::policy::schedule::Segment;
 use crate::compiled::policy::site::Pick;
 use crate::compiled::policy::{Native, PolicyPlan};
 use crate::compiled::table::Table;
@@ -26,7 +26,7 @@ pub(super) struct Recorder {
     // original row numbers and copy only selected commits out of operators.
     requested: Option<Vec<u64>>,
     extras: bool,
-    walked: SmallVec<[(SmallVec<[Event; 8]>, Live); 1]>,
+    walked: SmallVec<[(SmallVec<[usize; 8]>, Live); 1]>,
     commits: Vec<Commit>,
     open: bool,
     arms: Vec<(usize, usize, Rc<[usize]>, Vec<bool>)>,
@@ -161,23 +161,25 @@ impl Recorder {
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
-    fn extras(&self) -> bool {
+    pub(super) fn extras(&self) -> bool {
         self.trace.as_ref().is_some_and(|recorder| recorder.extras)
     }
 
-    pub(super) fn walked(&mut self, events: &[Event], rows: &[usize]) {
+    pub(super) fn walked(&mut self, segment: &Segment, rows: &[usize]) {
         self.trace.record(|recorder| {
             let selected = recorder.selected(rows);
             if !selected.is_empty() {
-                recorder.walked.push((events.into(), selected));
+                recorder
+                    .walked
+                    .push((segment.commits().collect(), selected));
             }
         });
     }
 
-    pub(super) fn recorded(&mut self, event: Event, rows: &[usize]) {
+    pub(super) fn recorded(&mut self, commit: Option<usize>, rows: &[usize]) {
         self.trace.record(|recorder| {
-            recorder.open = matches!(event, Event::Commit(_));
-            if let Event::Commit(block) = event {
+            recorder.open = commit.is_some();
+            if let Some(block) = commit {
                 let rows = recorder.selected(rows);
                 recorder.commits.push(Commit {
                     block,
@@ -367,16 +369,18 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    pub(super) fn inputs_tested(&mut self, block: usize, table: &Table, units: &Units) {
-        if !self.extras() {
-            return;
-        }
+    pub(super) fn inputs_tested(
+        &mut self,
+        block: usize,
+        table: &Table,
+        units: &Units,
+        passed: &[Vec<u64>],
+    ) {
         let plan = self.plan;
         let BlockKind::DecisionTable(ir) = &plan.rule(block).kind else {
             return;
         };
-        let compiled: Vec<_> = table.inputs().collect();
-        let Some(columns) = Self::table_columns(ir, compiled.len()) else {
+        let Some(columns) = Self::table_columns(ir, passed.len()) else {
             return;
         };
         let count = units.units.len();
@@ -384,93 +388,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         let rules = table
             .picked()
             .first()
-            .map_or(words * 64, |output| output.cells.len());
-        let cell = |rule: usize, column: usize| -> Option<Arc<str>> {
-            let rule = ir.rules.get(table.origin(rule) as usize)?;
-            rule.get(&ir.inputs[columns[column]].id)
-                .filter(|cell| !cell.is_empty())
-                .cloned()
-        };
-        let mut passed: Vec<Vec<u64>> = Vec::with_capacity(compiled.len());
-        for &(input, field) in &compiled {
-            let mut matching = table.matching(count);
-            let blank = table.blank(input).to_vec();
-            let mut exact: Vec<usize> = Vec::new();
-            match field {
-                Some(field) => {
-                    let (leaf, failed) = self.attempt(units, field);
-                    self.faults.clear();
-                    table.matched(
-                        self.runner,
-                        &self.state.context,
-                        input,
-                        &leaf,
-                        &mut matching,
-                    );
-                    let mut values: Vec<(usize, usize, Variable)> = Vec::new();
-                    for at in 0..count {
-                        if failed.get(at).copied().unwrap_or(false) {
-                            exact.push(at);
-                        } else if matching.host[at] {
-                            exact.push(at);
-                            values.push((at, input, leaf.get(at)));
-                        }
-                    }
-                    for &at in &exact {
-                        matching.all[at * words..(at + 1) * words].copy_from_slice(&blank);
-                    }
-                    for (at, _, rule, outcome) in self.cells_tested(&mut values, rules, &cell) {
-                        if matches!(outcome, Ok(true)) {
-                            Bits::set(&mut matching.all[at * words..(at + 1) * words], rule, true);
-                        }
-                    }
-                }
-                None => {
-                    table.plain(input, &mut matching, |program, locals| {
-                        let out = self.attempt(&units.subset(locals), program);
-                        self.faults.clear();
-                        out
-                    });
-                    exact = (0..count).filter(|&at| matching.host[at]).collect();
-                    for &at in &exact {
-                        matching.all[at * words..(at + 1) * words].copy_from_slice(&blank);
-                    }
-                    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
-                    for rule in (0..rules).filter(|&rule| !Bits::get(&blank, rule)) {
-                        let Some(program) = table.program(input, rule) else {
-                            continue;
-                        };
-                        let id = program.program().id;
-                        match groups.iter_mut().find(|(seen, _)| *seen == id) {
-                            Some((_, rules)) => rules.push(rule),
-                            None => groups.push((id, vec![rule])),
-                        }
-                    }
-                    if !exact.is_empty() {
-                        let subset = units.subset(&exact);
-                        for (_, group) in &groups {
-                            let Some(program) = table.program(input, group[0]) else {
-                                continue;
-                            };
-                            let (leaf, failed) = self.attempt(&subset, program);
-                            self.faults.clear();
-                            for (i, &at) in exact.iter().enumerate() {
-                                if !failed.get(i).copied().unwrap_or(false) && leaf.truthy(i) {
-                                    for &rule in group {
-                                        Bits::set(
-                                            &mut matching.all[at * words..(at + 1) * words],
-                                            rule,
-                                            true,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            passed.push(matching.all);
-        }
+            .map_or(ir.rules.len(), |output| output.cells.len());
         let same = |a: usize, b: usize| {
             ir.inputs
                 .iter()
@@ -567,20 +485,14 @@ impl Facts {
             .map(|(at, commit)| (commit.block, at))
             .collect();
         commits.sort_unstable();
-        for (events, rows) in &self.recorder.walked {
-            let blocks = || {
-                events.iter().filter_map(|event| match event {
-                    Event::Commit(block) => Some(*block),
-                    Event::Select(_) => None,
-                })
-            };
-            let count = blocks().count();
+        for (blocks, rows) in &self.recorder.walked {
+            let count = blocks.len();
             for &row in rows {
                 let Some(store) = &stores[row] else {
                     continue;
                 };
                 executions[row].reserve(count);
-                for block in blocks() {
+                for &block in blocks {
                     let first = commits.partition_point(|&(b, _)| b < block);
                     if let Some(commit) = commits[first..]
                         .iter()

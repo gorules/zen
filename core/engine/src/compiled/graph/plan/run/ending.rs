@@ -1,7 +1,6 @@
 //! V1 merges terminal nodes into one accumulator. A write to an object
 //! already held elsewhere in the result is observable at both paths.
 //! Keep the input, sibling rows and recorded node values immutable.
-use crate::compiled::host::graph::walker::GraphWalker;
 use crate::compiled::merge::Merge;
 use std::rc::Rc;
 use zen_expression::Variable;
@@ -10,7 +9,7 @@ type Changes = ahash::HashMap<usize, Variable>;
 
 pub(super) fn merge(parts: &[Variable]) -> Variable {
     if parts.len() < 2 {
-        return GraphWalker::merge_ending(parts.iter());
+        return crate::compiled::merge::merge_ending(parts.iter());
     }
     let mut current = Variable::empty_object();
     let mut changes = Changes::default();

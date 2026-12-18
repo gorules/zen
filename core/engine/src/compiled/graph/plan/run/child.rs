@@ -7,11 +7,10 @@ use crate::compiled::graph::call::Call;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::plan::view::{Shape, M};
 use crate::compiled::graph::plan::{ChildOp, Plan, SegPlan};
-use crate::compiled::graph::{CompiledGraph, Host};
+use crate::compiled::graph::{CompiledGraph, Host, Kind};
 use crate::compiled::host::{NodeError, NodeHandlerExtensions};
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::trace::{batch::Traces, collect::Fact};
-use crate::model::DecisionNodeKind;
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -58,12 +57,12 @@ impl<'a> Run<'_, 'a> {
         let Some(step) = graph.step_at(op.node) else {
             return;
         };
-        let DecisionNodeKind::DecisionNode { content } = &step.node.kind else {
+        let Kind::Decision(content) = &step.kind else {
             return;
         };
         let count = positions.map_or(self.store.rows, |at| at.len());
         if self.trace.is_none() && self.store.errors.generation() == 0 {
-            if let Some(super::Op::Child(previous)) = op.previous.map(|index| &seg.ops[index]) {
+            if let Some(previous) = op.previous.map(|index| &seg.pool.call[index]) {
                 // Each call still has its own node, output slots and patch.
                 // Share only immutable leaf handles in this invocation.
                 for (from, to) in previous.keys.iter().zip(&op.keys) {
@@ -98,6 +97,9 @@ impl<'a> Run<'_, 'a> {
                 Some(leaves) => {
                     Census::mark("columnar");
                     Census::movement("bound child", count, 0);
+                    if content.transform_attributes.input_field.is_some() {
+                        Census::movement("projected argument", count, 0);
+                    }
                     self.nested(seg, op, &step.node.id, content, positions, leaves)
                         .await
                 }
@@ -239,7 +241,7 @@ impl<'a> Run<'_, 'a> {
             Box::new(super::PlanTrace::new(graph.steps.len(), source, false))
         });
         let (mut store, walked) = self
-            .invoke(Invocation {
+            .run_child(Invocation {
                 graph,
                 layout: &op.layout,
                 root: &op.root,
@@ -301,7 +303,7 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    async fn invoke(&mut self, frame: Invocation<'_, 'a>) -> (Store<'a>, Option<Vec<Fact>>) {
+    async fn run_child(&mut self, frame: Invocation<'_, 'a>) -> (Store<'a>, Option<Vec<Fact>>) {
         let Invocation {
             graph,
             layout,
@@ -327,7 +329,7 @@ impl<'a> Run<'_, 'a> {
             whole: !direct,
             nested: direct,
         };
-        Box::pin(run.walk(root.clone())).await;
+        Box::pin(run.execute(root.clone())).await;
         self.runner = run.runner;
         let walked = run.trace.and_then(|trace| {
             if let Some(reason) = trace.refused {
@@ -354,7 +356,8 @@ impl<'a> Run<'_, 'a> {
         positions: Option<&Rc<[usize]>>,
         at: &Rc<[usize]>,
     ) -> Produced<'a> {
-        let (_, inputs, nodes) = self.inputs(seg, Some(&op.view), &op.nodes, positions);
+        let source = op.caller.as_deref().unwrap_or(&op.view);
+        let (_, inputs, nodes) = self.inputs(seg, Some(source), &op.nodes, positions);
         let step = self.graph.step_at(op.node);
         let Some(step) = step else {
             return Produced {
@@ -368,16 +371,32 @@ impl<'a> Run<'_, 'a> {
             .extensions
             .scoped(self.host.extensions.context.picked(at.clone()));
         let mut walked = self.trace.is_some().then(Vec::new);
-        let results = Box::pin(CompiledGraph::nested_results(
-            step,
-            content,
-            &op.content,
-            &inputs,
-            &nodes,
-            &scoped,
-            walked.as_mut(),
-        ))
-        .await;
+        let results = if op.caller.is_some() {
+            Box::pin(CompiledGraph::nested(
+                step,
+                content,
+                &inputs,
+                &nodes,
+                &scoped,
+                walked.as_mut(),
+                crate::compiled::graph::batched::CallBoundary::SelectArgument,
+                Ok(&op.content),
+                seg.nested.subgraphs.as_ref(),
+            ))
+            .await
+        } else {
+            Box::pin(CompiledGraph::nested_results(
+                step,
+                content,
+                &op.content,
+                seg.nested.subgraphs.as_ref(),
+                &inputs,
+                &nodes,
+                &scoped,
+                walked.as_mut(),
+            ))
+            .await
+        };
         if let Some(walked) = walked {
             self.child_facts(op.node, at.clone(), walked);
         }

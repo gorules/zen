@@ -2,7 +2,7 @@ use super::store::{Columned, Store};
 use super::Run;
 use crate::compiled::graph::data::Data;
 use crate::compiled::graph::plan::view::Node;
-use crate::compiled::graph::plan::{LaneOp, Op, Program, SegPlan};
+use crate::compiled::graph::plan::{LaneOp, Program, SegPlan};
 use crate::compiled::graph::schedule::End;
 use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::{Bits, Leaf};
@@ -251,27 +251,24 @@ impl<'a> Run<'_, 'a> {
     }
 
     #[inline]
-    pub(super) fn begin_unit(&mut self, op: &Op) -> Option<(NodeIndex, Instant)> {
+    pub(super) fn begin_unit(
+        &mut self,
+        node: NodeIndex,
+        program: Option<Program>,
+    ) -> Option<Instant> {
         let trace = self.trace.as_mut()?;
-        let node = match op {
-            Op::Lane(lane) => lane.node,
-            Op::Table(table) => table.node,
-            Op::Loop { node, .. } => *node,
-            _ => return None,
-        };
         let start = Instant::now();
-        let step = self.graph.step_at(node);
-        let unprobed = match op {
-            Op::Lane(lane) => {
-                !matches!(lane.program, Program::Expression)
-                    || step
-                        .and_then(CompiledGraph::results)
-                        .is_some_and(|results| results.named)
-            }
+        let probe = match program {
+            Some(Program::Expression) => !self
+                .graph
+                .step_at(node)
+                .and_then(CompiledGraph::results)
+                .is_some_and(|results| results.named),
+            None => true,
             _ => false,
         };
-        trace.probe = (!unprobed).then(Probe::new);
-        Some((node, start))
+        trace.probe = probe.then(Probe::new);
+        Some(start)
     }
 
     pub(super) fn finish_unit(
@@ -690,7 +687,7 @@ impl<'a> Run<'_, 'a> {
                     }
                 }
                 Kind::Switch { .. } | Kind::Fail(_) => continue,
-                Kind::Host(_) => {
+                Kind::Host(_) | Kind::Decision(_) => {
                     let Some((values, facts)) = hosted_partial(&mut self.trace, event.node, &rows)
                     else {
                         self.refuse("hosted node");

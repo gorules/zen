@@ -3,107 +3,110 @@ use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Leaf};
 use crate::compiled::policy::blocks::TableSelection;
 use crate::compiled::policy::schedule::Demand;
 use crate::compiled::policy::site::Pick;
-use crate::compiled::table::{Matching, Picked, Table};
+use crate::compiled::table::{Picked, Table};
 use crate::policy::blocks::{BlockKind, DecisionTableIr};
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Fault, LaneProgram};
 use zen_expression::vm::VMError;
-use zen_expression::Variable;
-use zen_expression::{IsolateError, Scope};
 
-type Faulted = (usize, (usize, usize), Option<Fault>);
-
-type Outcome = Option<Result<bool, Fault>>;
-
-#[derive(Default)]
-struct Suspects {
-    fields: Vec<(usize, usize, Fault)>,
-    hosted: Vec<(usize, usize)>,
-    values: Vec<(usize, usize, Variable)>,
-    plains: Vec<(usize, u64, usize, Outcome)>,
-}
-
-enum Verdict {
-    Kept,
-    Failed(Arc<str>, Fault),
-    Unknown,
+struct Faulted {
+    row: usize,
+    member: usize,
+    rule: usize,
+    column: usize,
+    fault: Option<Fault>,
 }
 
 impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn table_select(&mut self, block: usize, table: &Table, units: &Units) {
         let count = units.units.len();
         let words = table.words();
-        let mut matching = table.matching(count);
-        let mut suspects = Suspects::default();
+        let mut matching = table.matching(count, self.extras());
         for (input, tested) in table.inputs() {
-            let (leaf, faults) = match table.field(input) {
-                None => (None, Vec::new()),
-                Some(field) => match self
+            let leaf = table.field(input).map(|field| {
+                if let Some(leaf) = self
                     .direct(units, field)
                     .filter(|leaf| tested.is_none() || Self::plain(leaf))
                 {
-                    Some(leaf) => (Some(leaf), Vec::new()),
-                    None => {
-                        let (leaf, faults) = self.field_values(units, field);
-                        (Some(leaf), faults)
-                    }
-                },
-            };
-            let held = (!faults.is_empty()).then(|| matching.host.clone());
-            let values = match (tested, leaf) {
+                    return leaf;
+                }
+                let (leaf, failed) = self.attempt(units, field);
+                let mut faults = std::mem::take(&mut self.faults);
+                for (local, _) in failed.iter().enumerate().filter(|(_, failed)| **failed) {
+                    let fault = faults
+                        .iter()
+                        .position(|(i, _, _)| *i == local)
+                        .map(|found| faults.swap_remove(found).2)
+                        .unwrap_or(Fault::Unsupported("policy field"));
+                    matching.field_failure(table, local, input, fault);
+                }
+                leaf
+            });
+            match (tested, leaf) {
                 (Some(_), Some(leaf)) => {
                     let context = match table.draws {
-                        true => self.state.context.rows(&units.owners),
+                        true => self.state.context.picked(units.owners.clone()),
                         false => self.state.context.clone(),
                     };
                     table.matched(self.runner, &context, input, &leaf, &mut matching);
-                    Some(leaf)
                 }
                 (_, leaf) => {
                     if let Some(leaf) = leaf {
                         self.hold(units, input, leaf);
                     }
-                    let plains = &mut suspects.plains;
                     table.plain(input, &mut matching, |program, locals| {
                         let (leaf, failed) = self.attempt(&units.subset(locals), program);
-                        let mut faults = std::mem::take(&mut self.faults);
-                        let source = program.program().id;
-                        for (at, &local) in locals.iter().enumerate() {
-                            if !failed.get(at).copied().unwrap_or(false) {
-                                continue;
-                            }
-                            let outcome = faults
-                                .iter()
-                                .position(|(i, _, _)| *i == at)
-                                .map(|found| faults.swap_remove(found).2)
-                                .filter(|fault| {
-                                    !matches!(fault, Fault::Vm(VMError::NumberConversionError))
-                                })
-                                .map(Err);
-                            plains.push((input, source, local, outcome));
-                        }
-                        (leaf, failed)
+                        (leaf, failed, std::mem::take(&mut self.faults))
                     });
-                    None
-                }
-            };
-            if let Some(held) = held {
-                for (local, fault) in faults {
-                    matching.host[local] = held[local];
-                    suspects.fields.push((local, input, fault));
                 }
             }
-            Self::unhost(&mut matching, input, &mut suspects, values.as_ref());
         }
-        if !suspects.fields.is_empty() || !suspects.hosted.is_empty() {
-            let inputs = table.inputs();
-            let prefixes: Vec<Vec<u64>> = inputs
-                .map(|(input, _)| table.before(&matching, input))
-                .collect();
-            self.table_suspects(block, table, units, &matching, &prefixes, suspects);
+        // A diagnostic consumes the original source and the fault saved at
+        // the failing lane. Neither diagnostics nor trace rerun predicates.
+        let plan = self.plan;
+        let mut columns = None;
+        matching.report(table, |local, rule, input, field, fault| {
+            let BlockKind::DecisionTable(ir) = &plan.blocks.rules[block].kind else {
+                unreachable!("table source")
+            };
+            let source = if field {
+                table
+                    .field(input)
+                    .and_then(LaneProgram::source)
+                    .map(Arc::from)
+            } else {
+                let columns = columns.get_or_insert_with(|| {
+                    Self::table_columns(ir, table.inputs().count()).unwrap_or_default()
+                });
+                columns.get(input).and_then(|&at| {
+                    ir.rules
+                        .get(table.origin(rule) as usize)?
+                        .get(&ir.inputs[at].id)
+                        .cloned()
+                })
+            };
+            let row = units.owners[local];
+            if let Some(source) = source {
+                let fault = match fault {
+                    Fault::Unsupported("Parse") => {
+                        let error = if table.field(input).is_some() {
+                            LaneProgram::unary(&source).err()
+                        } else {
+                            LaneProgram::standard(&source).err()
+                        };
+                        Self::unparsed(error.map(|e| e.to_string()).unwrap_or_default())
+                    }
+                    fault => fault,
+                };
+                self.blame(block, row, source, fault);
+            }
+            self.faulted(row, "table failed");
+        });
+        if let Some(passed) = matching.tested.as_deref() {
+            self.inputs_tested(block, table, units, passed);
         }
-        let Matching { all, .. } = matching;
+        let all = matching.all;
         let outputs = table.picked().len();
         let total = match units.member {
             Some(at) => self.sheet.entities[at].frame.children,
@@ -130,52 +133,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 chosen.matched[unit * words..(unit + 1) * words].copy_from_slice(rules);
             }
         }
-        self.inputs_tested(block, table, units);
         self.evaluated.clear();
-    }
-
-    fn unhost(
-        matching: &mut Matching,
-        input: usize,
-        suspects: &mut Suspects,
-        leaf: Option<&Leaf<'a>>,
-    ) {
-        for (local, host) in matching.host.iter_mut().enumerate() {
-            if !*host {
-                continue;
-            }
-            *host = false;
-            suspects.hosted.push((local, input));
-            if let Some(leaf) = leaf {
-                suspects.values.push((local, input, leaf.get(local)));
-            }
-        }
-    }
-
-    fn field_values(
-        &mut self,
-        units: &Units,
-        field: &LaneProgram,
-    ) -> (Leaf<'a>, Vec<(usize, Fault)>) {
-        let (leaf, mut failed) = self.attempt(units, field);
-        let mut faults = std::mem::take(&mut self.faults);
-        let mut kept = Vec::new();
-        for (at, failed) in failed.iter_mut().enumerate().filter(|(_, f)| **f) {
-            let fault = faults
-                .iter()
-                .position(|(i, _, _)| *i == at)
-                .map(|found| faults.swap_remove(found).2)
-                .filter(|fault| !matches!(fault, Fault::Vm(VMError::NumberConversionError)));
-            if let Some(fault) = fault {
-                kept.push((at, fault));
-                *failed = false;
-            }
-        }
-        match units.member {
-            None => self.fail(&units.units, &failed),
-            Some(_) => self.member_fail(&units.owners, &failed),
-        }
-        (leaf, kept)
     }
 
     pub(super) fn table_columns(ir: &DecisionTableIr, compiled: usize) -> Option<Vec<usize>> {
@@ -191,220 +149,6 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .collect(),
         };
         (kept.len() == compiled).then_some(kept)
-    }
-
-    pub(super) fn cells_tested(
-        &mut self,
-        values: &mut [(usize, usize, Variable)],
-        rules: usize,
-        cell: &dyn Fn(usize, usize) -> Option<Arc<str>>,
-    ) -> Vec<(usize, usize, usize, Result<bool, Fault>)> {
-        let mut diagnosed = Vec::new();
-        values.sort_by_key(|(local, input, _)| (*input, *local));
-        for group in values.chunk_by(|a, b| a.1 == b.1) {
-            let input = group[0].1;
-            let scopes: Vec<Scope> = group
-                .iter()
-                .map(|(_, _, value)| {
-                    let mut scope = Scope::new(Variable::Null);
-                    scope.set_local(Variable::dollar_key(), value.clone());
-                    scope
-                })
-                .collect();
-            let mut sources: Vec<Arc<str>> =
-                (0..rules).filter_map(|rule| cell(rule, input)).collect();
-            sources.sort();
-            sources.dedup();
-            for source in sources {
-                let program = match LaneProgram::unary(&source) {
-                    Ok(program) => program,
-                    Err(error) => {
-                        let fault = Self::unparsed(error);
-                        for rule in
-                            (0..rules).filter(|&rule| cell(rule, input) == Some(source.clone()))
-                        {
-                            for &(local, _, _) in group {
-                                diagnosed.push((local, input, rule, Err(fault.clone())));
-                            }
-                        }
-                        continue;
-                    }
-                };
-                let mut outcomes: Vec<(usize, Result<bool, Fault>)> = Vec::new();
-                self.runner
-                    .evaluate_with(&program, &self.state.context, &scopes, |at, result| {
-                        let outcome = match result {
-                            Ok(value) => Some(Ok(matches!(value, Variable::Bool(true)))),
-                            Err(IsolateError::VMError { source }) => match source {
-                                VMError::NumberConversionError => None,
-                                source => Some(Err(Fault::Vm(source))),
-                            },
-                            Err(_) => None,
-                        };
-                        if let Some(outcome) = outcome {
-                            outcomes.push((at, outcome));
-                        }
-                    });
-                let matching: Vec<usize> = (0..rules)
-                    .filter(|&rule| cell(rule, input).as_deref() == Some(&*source))
-                    .collect();
-                for (at, outcome) in outcomes {
-                    for &rule in &matching {
-                        diagnosed.push((group[at].0, input, rule, outcome.clone()));
-                    }
-                }
-            }
-        }
-        diagnosed
-    }
-
-    fn table_suspects(
-        &mut self,
-        block: usize,
-        table: &Table,
-        units: &Units,
-        matching: &Matching,
-        prefixes: &[Vec<u64>],
-        mut suspects: Suspects,
-    ) {
-        let BlockKind::DecisionTable(ir) = &self.plan.blocks.rules[block].kind else {
-            return;
-        };
-        let ir = ir.clone();
-        let words = table.words();
-        let tested: Vec<bool> = table.inputs().map(|(_, field)| field.is_some()).collect();
-        let mut locals: Vec<usize> = suspects
-            .fields
-            .iter()
-            .map(|&(local, _, _)| local)
-            .chain(suspects.hosted.iter().map(|&(local, _)| local))
-            .collect();
-        locals.sort_unstable();
-        locals.dedup();
-        let Some(columns) = Self::table_columns(&ir, tested.len()) else {
-            let mut rows: Vec<usize> = locals.iter().map(|&local| units.owners[local]).collect();
-            rows.dedup();
-            Pass::dropped("table cell hosted", rows.len());
-            rows.into_iter()
-                .for_each(|row| self.faulted(row, "table cell needs per-row evaluation"));
-            return;
-        };
-        let rules = table
-            .picked()
-            .first()
-            .map_or(words * 64, |output| output.cells.len());
-        let cell = |rule: usize, column: usize| -> Option<Arc<str>> {
-            let rule = ir.rules.get(table.origin(rule) as usize)?;
-            rule.get(&ir.inputs[columns[column]].id)
-                .filter(|cell| !cell.is_empty())
-                .cloned()
-        };
-        let diagnosed = self.cells_tested(&mut suspects.values, rules, &cell);
-        let outputs = table.picked();
-        let collects = outputs.iter().any(|output| output.collect);
-        let mut errors: Vec<(usize, Arc<str>, Fault)> = Vec::new();
-        let mut unknown: Vec<usize> = Vec::new();
-        for local in locals {
-            let span = local * words..(local + 1) * words;
-            let field = |input: usize| {
-                suspects
-                    .fields
-                    .iter()
-                    .find(|&&(l, i, _)| l == local && i == input)
-                    .map(|(_, _, fault)| fault.clone())
-            };
-            let outcome = |input: usize, rule: usize| -> Outcome {
-                if tested[input] {
-                    return diagnosed
-                        .iter()
-                        .find(|(l, i, r, _)| *l == local && *i == input && *r == rule)
-                        .map(|(_, _, _, outcome)| outcome.clone());
-                }
-                let source = cell(rule, input)?;
-                if table.unparsed(input, rule) {
-                    let error = LaneProgram::standard(&source).err();
-                    return Some(Err(Self::unparsed(
-                        error.map(|e| e.to_string()).unwrap_or_default(),
-                    )));
-                }
-                let compiled = table.program(input, rule).map(|p| p.program().id);
-                if let Some((_, _, _, outcome)) = suspects
-                    .plains
-                    .iter()
-                    .find(|(i, s, l, _)| *i == input && *l == local && Some(*s) == compiled)
-                {
-                    return outcome.clone();
-                }
-                let next = prefixes.get(input + 1).unwrap_or(&matching.all);
-                Some(Ok(Bits::get(&next[span.clone()], rule)))
-            };
-            let verdict = {
-                let finals = &matching.all[span.clone()];
-                let mut pending = outputs.iter().filter(|output| !output.collect).count();
-                let mut taken = vec![false; outputs.len()];
-                let mut any = false;
-                let mut verdict = Verdict::Kept;
-                'rules: for rule in 0..rules {
-                    if !collects && pending == 0 && any {
-                        break;
-                    }
-                    for input in 0..tested.len() {
-                        if !Bits::get(&prefixes[input][span.clone()], rule) {
-                            continue 'rules;
-                        }
-                        if Bits::get(table.blank(input), rule) {
-                            continue;
-                        }
-                        if let Some(fault) = field(input) {
-                            let source = table.field(input).and_then(LaneProgram::source);
-                            verdict = Verdict::Failed(Arc::from(source.unwrap_or_default()), fault);
-                            break 'rules;
-                        }
-                        if !suspects.hosted.contains(&(local, input)) {
-                            continue;
-                        }
-                        match outcome(input, rule) {
-                            Some(Ok(_)) => {}
-                            Some(Err(fault)) => {
-                                verdict =
-                                    Verdict::Failed(cell(rule, input).unwrap_or_default(), fault);
-                                break 'rules;
-                            }
-                            None => {
-                                verdict = Verdict::Unknown;
-                                break 'rules;
-                            }
-                        }
-                    }
-                    if !Bits::get(finals, rule) {
-                        continue;
-                    }
-                    any = true;
-                    for (at, output) in outputs.iter().enumerate() {
-                        if output.fills(rule) && !output.collect && !taken[at] {
-                            taken[at] = true;
-                            pending -= 1;
-                        }
-                    }
-                }
-                verdict
-            };
-            match verdict {
-                Verdict::Kept => {}
-                Verdict::Failed(source, fault) => errors.push((units.owners[local], source, fault)),
-                Verdict::Unknown => unknown.push(units.owners[local]),
-            }
-        }
-        for (row, source, fault) in errors {
-            self.blame(block, row, source, fault);
-            self.faulted(row, "table failed");
-        }
-        if !unknown.is_empty() {
-            Pass::dropped("table cell hosted", unknown.len());
-        }
-        for row in unknown {
-            self.faulted(row, "table cell needs per-row evaluation");
-        }
     }
 
     fn unparsed(error: impl std::fmt::Display) -> Fault {
@@ -440,7 +184,13 @@ impl<'s, 'a> Pass<'s, 'a> {
                 .iter()
                 .position(|(i, _, _)| *i == at)
                 .map(|found| faults.swap_remove(found).2);
-            faulted.push((subset.owners[at], (rule, column), fault));
+            faulted.push(Faulted {
+                row: subset.owners[at],
+                member: subset.units[at],
+                rule,
+                column,
+                fault,
+            });
         }
         leaf
     }
@@ -485,13 +235,24 @@ impl<'s, 'a> Pass<'s, 'a> {
         ColumnBuilder::woven(&sources, located.into_iter())
     }
 
-    fn cells_failed(&mut self, block: usize, table: &Table, faulted: Vec<Faulted>) {
-        for (row, (rule, column), fault) in faulted {
+    fn cells_failed(&mut self, block: usize, table: &Table, mut faulted: Vec<Faulted>) {
+        // Physical output groups are column-major. The policy publishes
+        // members, then rules, then cells in declaration order.
+        faulted.sort_unstable_by_key(|f| (f.row, f.member, f.rule, f.column));
+        faulted.dedup_by_key(|f| f.row);
+        for Faulted {
+            row,
+            rule,
+            column,
+            fault,
+            ..
+        } in faulted
+        {
             let cell = match &self.plan.blocks.rules[block].kind {
                 BlockKind::DecisionTable(ir) => table
                     .picked()
                     .get(column)
-                    .and_then(|output| ir.rules.get(rule)?.get(&output.id))
+                    .and_then(|output| ir.rules.get(table.origin(rule) as usize)?.get(&output.id))
                     .cloned(),
                 _ => None,
             };

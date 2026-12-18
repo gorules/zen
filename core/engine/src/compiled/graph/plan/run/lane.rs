@@ -5,15 +5,16 @@ use crate::compiled::bound::{Bound, Outs, Scopes};
 use crate::compiled::graph::plan::{LaneOp, Program, Scoped, SegPlan};
 use crate::compiled::graph::{Body, CompiledGraph, Condition, Kind};
 use crate::compiled::leaf::{Array, Leaf, Records};
+use crate::compiled::vm::Vector;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Column, Columns, LaneProgram};
+use zen_expression::lane::{Columns, LaneProgram};
 use zen_expression::Scope;
 
 impl<'a> Run<'_, 'a> {
     const SPECIALIZE_ROWS: usize = 2;
 
-    fn program<'g>(
+    pub(super) fn program<'g>(
         graph: &'g CompiledGraph,
         op: &'g LaneOp,
     ) -> Option<(&'g LaneProgram, Entries<'g>)> {
@@ -90,19 +91,21 @@ impl<'a> Run<'_, 'a> {
                 .collect(),
             false => Vec::new(),
         };
-        let parts: Vec<Option<Vec<(&str, Column)>>> = match held.iter().any(Option::is_some) {
-            true => held.iter().map(|r| r.as_ref().map(|r| r.parts())).collect(),
-            false => Vec::new(),
+        let domains: Vec<_> = if held.iter().any(Option::is_some) {
+            held.iter()
+                .map(|r| r.as_ref().map(|r| r.domain()))
+                .collect()
+        } else {
+            Vec::new()
         };
-        let items: Vec<Option<Column>> = held
+        let items: Vec<_> = domains
             .iter()
-            .zip(&parts)
-            .map(|(r, p)| Some(r.as_ref()?.item(p.as_ref()?)))
+            .map(|d| d.as_ref().map(|d| d.item()))
             .collect();
         let mut columns = Columns::with_capacity(input_rows, op.reads.len());
         for (at, ((key, _), leaf)) in op.reads.iter().zip(&leaves).enumerate() {
             let view = match (
-                held.get(at).and_then(Option::as_ref),
+                domains.get(at).and_then(Option::as_ref),
                 items.get(at).and_then(Option::as_ref),
             ) {
                 (Some(record), Some(item)) => record.list(item),
@@ -157,16 +160,30 @@ impl<'a> Run<'_, 'a> {
             (false, Some((reps, _))) => Some(&reps[..]),
             (false, None) => input_positions,
         };
-        self.runner.evaluate_sites(
+        // Keep the original selector fault. Re-evaluating to obtain its
+        // message would repeat a draw or a write on a failing row.
+        let field = report && matches!(op.program, Program::Field);
+        let mut messages: Vec<Option<Rc<str>>> = Vec::new();
+        Vector {
             program,
-            &self.host.extensions.context,
-            scopes.slice(),
-            &columns,
-            &op.bound,
-            subset,
-            &mut outs,
-            |row, stage, _| failures.push((row, stage)),
-        );
+            context: &self.host.extensions.context,
+            scopes: scopes.slice(),
+            columns: &columns,
+            sites: &op.bound,
+            selection: subset,
+        }
+        .run(&mut self.runner, &mut outs, |row, stage, fault| {
+            failures.push((row, stage));
+            if field {
+                if messages.is_empty() {
+                    messages.resize(subset.map_or(local, <[usize]>::len), None);
+                }
+                messages[row].get_or_insert_with(|| {
+                    let error = zen_expression::IsolateError::VMError { source: fault.vm() };
+                    Rc::from(crate::compiled::exact::Failure::input(error))
+                });
+            }
+        });
         if uniform {
             let stages: Vec<usize> = failures.iter().map(|(_, stage)| *stage).collect();
             failures = stages
@@ -222,9 +239,16 @@ impl<'a> Run<'_, 'a> {
         let graph = self.graph;
         match (report, op.program, graph.step_at(op.node), entries) {
             (true, Program::Field, Some(step), _) => {
-                if let Some((source, _)) = Self::program(graph, op) {
-                    let scoped = op.scope.is_some().then(|| scopes.slice());
-                    self.fielded(step, source, &columns, scoped, positions, &failures);
+                for &(at, _) in &failures {
+                    let row = positions.map_or(at, |p| p[at]);
+                    let source = match (uniform, &keyed) {
+                        (true, _) => 0,
+                        (_, Some((_, ids))) => ids[at] as usize,
+                        _ => at,
+                    };
+                    if let Some(message) = &messages[source] {
+                        self.store.errors.fail(row, &step.node, message.clone());
+                    }
                 }
             }
             (true, _, Some(step), Some(entries)) => {
@@ -233,41 +257,6 @@ impl<'a> Run<'_, 'a> {
             _ => {}
         }
         self.failures = failures;
-    }
-
-    fn fielded(
-        &mut self,
-        step: &crate::compiled::graph::Step,
-        source: &LaneProgram,
-        columns: &Columns,
-        scoped: Option<&[Scope]>,
-        positions: Option<&Rc<[usize]>>,
-        failures: &[(usize, usize)],
-    ) {
-        for &(at, _) in failures {
-            let row = positions.map_or(at, |p| p.get(at).copied().unwrap_or(at));
-            if !self.store.errors.ok(row) {
-                continue;
-            }
-            let scope = match scoped.and_then(|scopes| scopes.get(row)) {
-                Some(scope) => scope.clone(),
-                None => Scope::new(columns.row(row)),
-            };
-            let message = match self
-                .runner
-                .evaluate(
-                    source,
-                    &self.host.extensions.context.at(row),
-                    std::slice::from_ref(&scope),
-                )
-                .into_iter()
-                .next()
-            {
-                Some(Err(e)) => crate::compiled::exact::Failure::input(e),
-                _ => crate::compiled::exact::Failure::EXPRESSION.to_string(),
-            };
-            self.store.errors.fail(row, &step.node, Rc::from(message));
-        }
     }
 
     pub(super) fn scoped(

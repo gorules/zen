@@ -1,50 +1,132 @@
-use super::store::Branch;
+use super::store::Flat;
 use super::Run;
-use crate::compiled::graph::plan::{Cond, SegPlan};
+use crate::compiled::graph::plan::SegPlan;
+use crate::compiled::graph::{Body, Kind};
 use crate::compiled::leaf::Bits;
+use crate::compiled::vm::Edges;
 use std::rc::Rc;
 
 impl<'a> Run<'_, 'a> {
+    // Assembly normally visits groups in first-hit DFS order. Recover the
+    // first path that writes each field without rebuilding those groups.
+    pub(super) fn order_columns(&mut self, seg: &SegPlan, leaves: &mut Vec<Flat<'a>>) {
+        let mut paths = vec![0u64; self.store.rows];
+        for (i, d) in seg.order.iter().enumerate() {
+            let right = self.store.mask(seg, d.active[1]);
+            let bit = 1u64 << (seg.order.len() - i - 1);
+            for row in Bits::rows(&right) {
+                paths[row] |= bit;
+            }
+        }
+        if self.store.errors.generation() != 0 {
+            paths = paths
+                .into_iter()
+                .enumerate()
+                .filter_map(|(row, path)| self.store.errors.ok(row).then_some(path))
+                .collect();
+        }
+        let mut first = ahash::HashMap::default();
+        for (i, d) in seg.order.iter().enumerate() {
+            let bit = 1u64 << (seg.order.len() - i - 1);
+            let mut earliest = [None; 2];
+            for &path in &paths {
+                let at = &mut earliest[usize::from(path & bit != 0)];
+                *at = Some(path.min(at.unwrap_or(path)));
+            }
+            first.extend(d.arms.into_iter().zip(earliest));
+        }
+        let common = paths.into_iter().min().unwrap_or_default();
+        let mut order = ahash::HashMap::default();
+        for (index, (key, _)) in self.layout.columns.iter().enumerate() {
+            order.insert(key.clone(), (common, index));
+        }
+        let mut next = order.len();
+        for &(node, _) in &seg.views {
+            let Some(step) = self.graph.step_at(node) else {
+                continue;
+            };
+            let Kind::Node {
+                body: Body::Expression { keys, .. },
+                transform,
+            } = &step.kind
+            else {
+                continue;
+            };
+            if !transform.pass_through {
+                order.clear();
+            }
+            let Some(path) = first.get(&node).copied().unwrap_or(Some(common)) else {
+                continue;
+            };
+            for key in keys.iter() {
+                let rank = (path, next);
+                let entry = order.entry(key.clone()).or_insert(rank);
+                *entry = (*entry).min(rank);
+                next += 1;
+            }
+        }
+        if self.store.errors.generation() != 0 {
+            leaves.retain(|(key, _, _)| order.contains_key(key));
+        }
+        leaves.sort_by_key(|(key, _, _)| order.get(key).copied());
+    }
+
+    fn joined_branch(
+        &mut self,
+        seg: &SegPlan,
+        positions: Option<&Rc<[usize]>>,
+        truths: &[Option<Rc<[u64]>>],
+        reach: &[u64],
+    ) -> Option<(std::sync::Arc<SegPlan>, Option<Rc<[usize]>>)> {
+        let [Some(take), Some(rest)] = truths else {
+            return None;
+        };
+        // Keep uniform outcomes on the ordinary single-child path. A real
+        // split must also cover every live row, with no third (miss) group.
+        if Rc::ptr_eq(take, &self.store.ones)
+            || !reach.iter().zip(take.iter()).any(|(&r, &a)| r & a != 0)
+            || !reach.iter().zip(take.iter()).any(|(&r, &a)| r & !a != 0)
+        {
+            return None;
+        }
+        if !Rc::ptr_eq(rest, &self.store.ones)
+            && reach
+                .iter()
+                .zip(take.iter().zip(rest.iter()))
+                .any(|(&rows, (&a, &b))| rows & !(a | b) != 0)
+        {
+            return None;
+        }
+        let (child, split) = seg.joined(self.graph, self.layout)?;
+        // An entirely absent input column can acquire its first visible
+        // position on just one arm. Leave that ordering to group assembly.
+        if seg.order.is_empty()
+            && !child.order.is_empty()
+            && (0..self.layout.columns.len()).any(|i| self.store.absent(seg, i as super::SlotId))
+        {
+            return None;
+        }
+        self.store.produce(split, take.clone());
+        crate::compiled::census::Census::movement(
+            "reconverged switch",
+            positions.map_or(self.store.rows, |p| p.len()),
+            0,
+        );
+        Some((child, positions.cloned()))
+    }
+
     pub(super) fn fan_out(
         &mut self,
         seg: &SegPlan,
         positions: Option<&Rc<[usize]>>,
         first: bool,
-        conditions: &[Cond],
+        truths: &[Option<Rc<[u64]>>],
         ids: &[std::sync::Arc<str>],
-        children: &mut Vec<Branch>,
+        children: &mut Edges<Self>,
     ) {
         let start = std::time::Instant::now();
         let rows = self.store.rows;
-        let truths: Vec<Option<Rc<[u64]>>> = conditions
-            .iter()
-            .map(|condition| match condition {
-                Cond::Always => Some(self.store.ones.clone()),
-                Cond::Never => None,
-                Cond::Lane(op) => {
-                    let uniform = op.uniform;
-                    let first: Rc<[usize]>;
-                    let local = match uniform {
-                        true => {
-                            first =
-                                Rc::from([positions.and_then(|p| p.first().copied()).unwrap_or(0)]);
-                            Some(&first)
-                        }
-                        false => positions,
-                    };
-                    self.lane(seg, op, local, false);
-                    let slot = op.outs.first().copied().unwrap_or_default();
-                    let leaf = self.store.leaf(slot);
-                    match (uniform, leaf.scatter_parts()) {
-                        (true, Some((inner, _))) => {
-                            inner.truthy(0).then(|| self.store.ones.clone())
-                        }
-                        _ => Some(leaf.truths(rows).into()),
-                    }
-                }
-            })
-            .collect();
-        let words = conditions.len().div_ceil(64).max(1);
+        let words = truths.len().div_ceil(64).max(1);
         let ones = self.store.ones.clone();
         let owned: Vec<u64>;
         let reach_bits: &[u64] = match positions {
@@ -56,11 +138,17 @@ impl<'a> Run<'_, 'a> {
                 &owned
             }
         };
+        if first && self.trace.is_none() && !self.nested {
+            if let Some(branch) = self.joined_branch(seg, positions, truths, reach_bits) {
+                children.push(branch);
+                return;
+            }
+        }
         let uniform = truths
             .iter()
             .all(|t| t.as_ref().is_none_or(|t| Rc::ptr_eq(t, &ones)));
-        let mut keys: Vec<u64> = Vec::with_capacity(words * (conditions.len() + 1));
-        let mut sets: Vec<Vec<usize>> = Vec::with_capacity(conditions.len() + 1);
+        let mut keys: Vec<u64> = Vec::with_capacity(words * (truths.len() + 1));
+        let mut sets: Vec<Vec<usize>> = Vec::with_capacity(truths.len() + 1);
         let members = |bits: &[u64]| -> Vec<usize> {
             let mut found =
                 Vec::with_capacity(bits.iter().map(|word| word.count_ones() as usize).sum());
@@ -208,10 +296,7 @@ impl<'a> Run<'_, 'a> {
                 (false, true) => None,
                 (false, false) => Some(members.into()),
             };
-            children.push(Branch {
-                seg: child.clone(),
-                positions: members,
-            });
+            children.push((child.clone(), members));
         }
     }
 }

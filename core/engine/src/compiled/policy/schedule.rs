@@ -1,54 +1,30 @@
+//! Link imported block symbols and lower the reachable goal program.
+//! Unresolved conditional dependencies are terminators. A continuation
+//! carries the compiler worklist, including the matching pending commit.
+//! Resolving a branch never walks the already compiled prefix again.
+use super::BlockPlan;
 use crate::compiled::core::segments::{BranchBudget, Children};
 use crate::compiled::policy::artifact::Artifact as EvalArtifact;
-use crate::policy::blocks::{Block, BlockKind, BlockReadPlan, ConditionalReads};
+use crate::compiled::vm::{Code, Exit, Inst};
+use crate::policy::blocks::{Block, BlockKind, ConditionalReads};
 use crate::workspace::types::BlockRef;
 use ahash::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) type Demand = Arc<[Arc<str>]>;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Event {
-    Select(usize),
-    Commit(usize),
-}
-
-pub(crate) enum End {
-    Finish,
-    Branch {
-        block: usize,
-        children: Children<Demand, Arc<Segment>>,
-    },
-}
-
-pub(crate) struct Segment {
-    pub(crate) path: Arc<[Demand]>,
-    pub(crate) start: usize,
-    pub(crate) events: Vec<Event>,
-    pub(crate) end: End,
-}
-
-impl Segment {
-    pub(crate) fn finished() -> Self {
-        Self {
-            path: Arc::from([]),
-            start: 0,
-            events: Vec::new(),
-            end: End::Finish,
-        }
-    }
-}
-
 pub(crate) struct Blocks {
     pub(crate) refs: Vec<BlockRef>,
     pub(crate) rules: Vec<Arc<Block>>,
-    index: HashMap<BlockRef, usize>,
+    direct: Vec<Targets>,
+    conditional: Vec<Targets>,
+    symbols: HashMap<Arc<str>, Targets>,
     pub(super) dependencies: Vec<Demand>,
     derived: HashSet<Arc<str>>,
 }
 
 impl Blocks {
-    pub(crate) fn new(artifact: &EvalArtifact) -> Self {
+    pub(crate) fn new(artifact: &EvalArtifact, roots: &[Arc<str>]) -> (Self, Targets) {
         let mut entries: Vec<(&BlockRef, &Arc<Block>)> = artifact.rules().collect();
         entries.sort_by(|(a, _), (b, _)| {
             (a.policy_path.as_ref(), a.block_id.as_ref())
@@ -56,34 +32,76 @@ impl Blocks {
         });
         let refs: Vec<BlockRef> = entries.iter().map(|(r, _)| (*r).clone()).collect();
         let rules = entries.iter().map(|(_, b)| (*b).clone()).collect();
-        let index = refs
+        let index: HashMap<_, _> = refs
             .iter()
             .enumerate()
             .map(|(i, r)| (r.clone(), i))
             .collect();
-        // Share the exact same alias-expanded paths with the scheduler
-        // and the optimizer. Conditional reads stay on Select until chosen.
-        let dependencies = refs
-            .iter()
-            .map(|r| {
-                artifact
-                    .read_plans
-                    .get(r)
-                    .map_or_else(|| Arc::from([]), |plan| plan.unconditional.clone())
-            })
-            .collect();
+        // Resolve imports, alias expansion and longest-prefix reads once.
+        // The runtime works with local writer IDs, including on a branch
+        // whose continuation has never been visited before.
+        let resolve = |path: &str| -> Targets {
+            artifact
+                .writers_of_longest_prefix(path)
+                .iter()
+                .filter_map(|owner| index.get(owner).map(|&id| id as u32))
+                .collect()
+        };
+        let entry = roots.iter().flat_map(|key| resolve(key)).collect();
+        let mut direct = Vec::with_capacity(refs.len());
+        let mut conditional = Vec::with_capacity(refs.len());
+        let mut symbols: HashMap<Arc<str>, Targets> = HashMap::default();
+        let mut dependencies = Vec::<Demand>::with_capacity(refs.len());
+        for owner in &refs {
+            let mut readers = Targets::new();
+            let mut required = Targets::new();
+            if let Some(plan) = artifact.read_plans.get(owner) {
+                dependencies.push(plan.unconditional.clone());
+                required.extend(plan.unconditional.iter().flat_map(|key| resolve(key)));
+                let mut link = |reads: &[Arc<str>]| {
+                    for key in reads {
+                        let ids = symbols.entry(key.clone()).or_insert_with(|| resolve(key));
+                        readers.extend(ids.iter().copied());
+                    }
+                };
+                match &plan.conditional {
+                    ConditionalReads::None => {}
+                    ConditionalReads::Match(arms) => {
+                        for arm in arms.iter() {
+                            link(&arm.value_reads);
+                        }
+                    }
+                    ConditionalReads::DecisionTable(cells) => {
+                        for cell in cells.iter() {
+                            link(&cell.cell_reads);
+                        }
+                    }
+                }
+            } else {
+                dependencies.push(Arc::from([]));
+            }
+            readers.sort_unstable();
+            readers.dedup();
+            conditional.push(readers);
+            direct.push(required);
+        }
         let derived = artifact
             .eval_graph
             .writers()
             .map(|(path, _)| path.clone())
             .collect();
-        Self {
-            refs,
-            rules,
-            index,
-            dependencies,
-            derived,
-        }
+        (
+            Self {
+                refs,
+                rules,
+                direct,
+                conditional,
+                symbols,
+                dependencies,
+                derived,
+            },
+            entry,
+        )
     }
 
     pub(super) fn derived(&self, path: &str) -> bool {
@@ -98,163 +116,172 @@ impl Blocks {
             }
         }
     }
+}
 
-    pub(crate) fn idle(
-        &self,
-        artifact: &EvalArtifact,
-        owner: &BlockRef,
-        plan: &BlockReadPlan,
-    ) -> bool {
-        let mut demanded: Option<Vec<&BlockRef>> = None;
-        let mut quiet = |paths: &[Arc<str>]| {
-            paths.iter().all(|path| {
-                let writers = artifact.writers_of_longest_prefix(path);
-                if writers.is_empty() {
-                    return true;
-                }
-                let before = demanded.get_or_insert_with(|| self.demanded(artifact, plan));
-                !before.contains(&owner) && writers.iter().all(|writer| before.contains(&writer))
-            })
+/// A continuation key only contains distinct writers that still have work.
+/// Different arms may read different paths yet share the exact same code
+/// when those paths are inputs or are supplied by the same writer.
+pub(super) type Targets = smallvec::SmallVec<[u32; 2]>;
+
+#[derive(Clone, Copy)]
+enum Task {
+    Visit(u32),
+    Emit(u32),
+    Publish(u32),
+}
+
+#[derive(Clone, Default)]
+struct Cursor {
+    work: Vec<Task>,
+    // A writer is marked on entry so cycles are cut at their first back edge.
+    seen: Vec<bool>,
+    rank: u32,
+}
+
+struct Branch {
+    block: usize,
+    resume: Cursor,
+    children: Children<Targets, Arc<Segment>>,
+}
+
+pub(super) struct Segment {
+    pub code: Code,
+    pub templates: super::columnar::Templates,
+    ranks: Box<[(usize, u32)]>,
+    pub end_rank: u32,
+    branch: Option<Box<Branch>>,
+}
+
+impl Segment {
+    pub fn compile(blocks: &Blocks, plans: &[BlockPlan], goals: Targets) -> Arc<Self> {
+        let mut cursor = Cursor {
+            seen: vec![false; plans.len()],
+            ..Default::default()
         };
-        match &plan.conditional {
-            ConditionalReads::None => true,
-            ConditionalReads::Match(arms) => arms.iter().all(|arm| quiet(&arm.value_reads)),
-            ConditionalReads::DecisionTable(cells) => {
-                cells.iter().all(|cell| quiet(&cell.cell_reads))
-            }
-        }
+        cursor.enqueue(&goals);
+        cursor.lower(blocks, plans, BranchBudget::default())
     }
 
-    fn demanded<'a>(
-        &'a self,
-        artifact: &'a EvalArtifact,
-        plan: &'a BlockReadPlan,
-    ) -> Vec<&'a BlockRef> {
-        let mut seen: Vec<&BlockRef> = Vec::new();
-        let mut paths: Vec<&Arc<str>> = plan.unconditional.iter().collect();
-        while let Some(path) = paths.pop() {
-            for writer in artifact.writers_of_longest_prefix(path) {
-                if seen.contains(&writer) {
+    pub fn rank(&self, block: usize) -> u32 {
+        self.ranks
+            .binary_search_by_key(&block, |&(b, _)| b)
+            .map_or(u32::MAX, |i| self.ranks[i].1)
+    }
+
+    pub fn branch(&self) -> usize {
+        self.branch.as_ref().expect("conditional terminator").block
+    }
+
+    pub fn targets(&self, blocks: &Blocks, demand: &[Arc<str>]) -> Targets {
+        let cursor = &self.branch.as_ref().expect("conditional terminator").resume;
+        let mut ids = Targets::new();
+        for path in demand {
+            let Some(writers) = blocks.symbols.get(path) else {
+                continue;
+            };
+            for &block in writers {
+                if !cursor.seen[block as usize] && !ids.contains(&block) {
+                    ids.push(block);
+                }
+            }
+        }
+        ids
+    }
+
+    pub fn child(&self, plan: &super::PolicyPlan, targets: Targets) -> Arc<Self> {
+        let branch = self.branch.as_ref().expect("conditional terminator");
+        branch.children.get(&targets, |budget| {
+            let mut cursor = branch.resume.clone();
+            cursor.enqueue(&targets);
+            cursor.lower(&plan.blocks, &plan.plans, budget)
+        })
+    }
+
+    /// List only published fields in semantic order. Physical fusion and
+    /// reordering must not reorder observations.
+    pub fn commits(&self) -> impl Iterator<Item = usize> + '_ {
+        self.code
+            .instructions()
+            .iter()
+            .filter_map(|inst| match *inst {
+                Inst::Compute(b) | Inst::Assert(b) | Inst::Commit(b) | Inst::Write(b) => {
+                    Some(b as usize)
+                }
+                _ => None,
+            })
+    }
+}
+
+impl Cursor {
+    fn enqueue(&mut self, ids: &[u32]) {
+        self.work.extend(ids.iter().rev().copied().map(Task::Visit));
+    }
+
+    fn lower(mut self, blocks: &Blocks, plans: &[BlockPlan], budget: BranchBudget) -> Arc<Segment> {
+        let mut ops = Vec::new();
+        let mut ranks = Vec::new();
+        let mut stopped = None;
+        while let Some(task) = self.work.pop() {
+            let (id, publishing) = match task {
+                Task::Visit(id) => {
+                    let block = id as usize;
+                    if !std::mem::replace(&mut self.seen[block], true) {
+                        self.work.push(Task::Emit(id));
+                        self.enqueue(&blocks.direct[block]);
+                    }
                     continue;
                 }
-                seen.push(writer);
-                if let Some(next) = artifact.read_plans.get(writer) {
-                    paths.extend(next.unconditional.iter());
+                Task::Emit(id) => (id, false),
+                Task::Publish(id) => (id, true),
+            };
+            let block = id as usize;
+            let op = match (&blocks.rules[block].kind, publishing) {
+                (BlockKind::Expression(_), _) => Inst::Compute(id),
+                (BlockKind::Assertion(_), _) => Inst::Assert(id),
+                (BlockKind::Match(_), false) => Inst::Match(id),
+                (BlockKind::Match(_), true) => Inst::Commit(id),
+                (BlockKind::DecisionTable(_), false) => Inst::Lookup(id),
+                (BlockKind::DecisionTable(_), true) => Inst::Write(id),
+            };
+            ranks.push((block, self.rank));
+            self.rank = self.rank.saturating_add(1);
+            if plans[block].iteration.is_some() {
+                ops.extend([Inst::Enter(id), op, Inst::Leave(id)]);
+            } else {
+                ops.push(op);
+            }
+            if matches!(op, Inst::Match(_) | Inst::Lookup(_)) {
+                self.work.push(Task::Publish(id));
+                if blocks.conditional[block]
+                    .iter()
+                    .any(|&id| !self.seen[id as usize])
+                {
+                    stopped = Some(block);
+                    break;
                 }
             }
         }
-        seen
-    }
-
-    pub(crate) fn selects(rule: &Block) -> bool {
-        matches!(rule.kind, BlockKind::Match(_) | BlockKind::DecisionTable(_))
-    }
-}
-
-struct Stop;
-
-struct Sim<'a> {
-    artifact: &'a EvalArtifact,
-    blocks: &'a Blocks,
-    script: &'a [Demand],
-    used: usize,
-    start: usize,
-    ran: HashSet<usize>,
-    in_progress: HashSet<usize>,
-    events: Vec<Event>,
-    stopped: Option<usize>,
-}
-
-impl Sim<'_> {
-    fn demand(&mut self, prop: &str) -> Result<(), Stop> {
-        let artifact = self.artifact;
-        for owner in artifact.writers_of_longest_prefix(prop) {
-            self.run_block(owner)?;
-        }
-        Ok(())
-    }
-
-    fn run_block(&mut self, owner: &BlockRef) -> Result<(), Stop> {
-        let Some(&block) = self.blocks.index.get(owner) else {
-            return Ok(());
-        };
-        if self.ran.contains(&block) || !self.in_progress.insert(block) {
-            return Ok(());
-        }
-        let result = self.inner(owner, block);
-        self.in_progress.remove(&block);
-        if result.is_ok() {
-            self.ran.insert(block);
-        }
-        result
-    }
-
-    fn inner(&mut self, owner: &BlockRef, block: usize) -> Result<(), Stop> {
-        let plan = self.artifact.read_plans.get(owner);
-        for path in self.blocks.dependencies[block].iter() {
-            self.demand(path)?;
-        }
-        let rule = &self.blocks.rules[block];
-        if Blocks::selects(rule) {
-            self.events.push(Event::Select(block));
-            let conditional = plan.is_some_and(|p| !self.blocks.idle(self.artifact, owner, p));
-            if conditional {
-                let Some(demand) = self.script.get(self.used) else {
-                    self.stopped = Some(block);
-                    return Err(Stop);
-                };
-                self.used += 1;
-                if self.used == self.script.len() {
-                    self.start = self.events.len();
-                }
-                for path in demand.iter() {
-                    self.demand(path)?;
-                }
-            }
-        }
-        self.events.push(Event::Commit(block));
-        Ok(())
-    }
-}
-
-pub(crate) struct Replay<'a> {
-    pub(crate) artifact: &'a EvalArtifact,
-    pub(crate) blocks: &'a Blocks,
-    pub(crate) roots: &'a [Arc<str>],
-}
-
-impl Replay<'_> {
-    pub(crate) fn segment(&self, script: &[Demand], budget: BranchBudget) -> Segment {
-        let mut sim = Sim {
-            artifact: self.artifact,
-            blocks: self.blocks,
-            script,
-            used: 0,
-            start: 0,
-            ran: HashSet::default(),
-            in_progress: HashSet::default(),
-            events: Vec::new(),
-            stopped: None,
-        };
-        let finished = self
-            .roots
-            .iter()
-            .try_for_each(|root| sim.demand(root))
-            .is_ok();
-        let start = sim.start.min(sim.events.len());
-        let events = sim.events.split_off(start);
-        let end = match (finished, sim.stopped) {
-            (false, Some(block)) => End::Branch {
+        ranks.sort_unstable();
+        ranks.dedup_by_key(|r| r.0);
+        let end_rank = self.rank;
+        let branch = stopped.map(|block| {
+            Box::new(Branch {
                 block,
+                resume: self,
                 children: Children::new(budget),
-            },
-            _ => End::Finish,
+            })
+        });
+        let exit = if branch.is_some() {
+            Exit::Branch
+        } else {
+            Exit::Return
         };
-        Segment {
-            path: script.into(),
-            start,
-            events,
-            end,
-        }
+        Arc::new(Segment {
+            templates: super::columnar::Templates::link(&ops),
+            code: Code::new(ops, exit, &[]),
+            ranks: ranks.into(),
+            end_rank,
+            branch,
+        })
     }
 }

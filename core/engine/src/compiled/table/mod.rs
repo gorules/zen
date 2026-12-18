@@ -19,8 +19,8 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
+pub(crate) use strict::Picked;
 use strict::Strict;
-pub(crate) use strict::{Matching, Picked};
 use zen_expression::lane::{
     Binding, CellEnv, CellSet, Column as LaneColumn, LaneProgram, LaneRunner, Term, Values,
 };
@@ -574,31 +574,25 @@ impl Table {
     }
 
     pub fn programs_into<'t>(&'t self, programs: &mut impl Extend<&'t LaneProgram>) {
-        if let Some(strict) = &self.strict {
-            programs.extend(self.columns.iter().filter_map(Column::field));
-            for column in &self.columns {
-                if let Column::Plain { cells, .. } = column {
-                    programs.extend(cells.iter().filter_map(|(p, _)| p.as_ref()));
-                }
-            }
-            programs.extend(strict.cells());
-            return;
+        if self.strict.is_none() {
+            programs.extend(self.guards.steps.iter().filter_map(|guard| match guard {
+                Guard::Test(program) => Some(program.as_ref()),
+                Guard::Bound(_) => None,
+            }));
         }
-        programs.extend(self.guards.steps.iter().filter_map(|guard| match guard {
-            Guard::Test(program) => Some(program.as_ref()),
-            Guard::Bound(_) => None,
-        }));
+        // Both dialects can read, draw or write inside a unary cell.
         for column in &self.columns {
+            programs.extend(column.field());
             match column {
-                Column::Field { field, cells, .. } => {
-                    programs.extend(std::iter::once(field.as_ref()));
-                    programs.extend(cells.programs());
-                }
-                Column::Plain { cells, field, .. } => {
-                    programs.extend(field.as_deref());
+                Column::Field { cells, .. } => programs.extend(cells.programs()),
+                Column::Plain { cells, .. } => {
                     programs.extend(cells.iter().filter_map(|(p, _)| p.as_ref()))
                 }
             }
+        }
+        if let Some(strict) = &self.strict {
+            programs.extend(strict.cells());
+            return;
         }
         for outputs in &self.outputs {
             programs.extend(outputs.full.iter());

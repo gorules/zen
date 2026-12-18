@@ -115,28 +115,19 @@ pub(super) struct Group<'a> {
     pub positions: Option<Rc<[usize]>>,
     pub leaves: Vec<Flat<'a>>,
 }
-pub(super) struct Branch {
-    pub seg: Arc<SegPlan>,
-    pub positions: Option<Rc<[usize]>>,
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Mark {
     pub slots: usize,
     pub masks: usize,
 }
 
-pub(super) struct Pending {
-    pub branch: Branch,
-    pub parent: Option<Mark>,
-}
 pub(super) type Flat<'a> = (Arc<str>, Leaf<'a>, Option<Rc<[u64]>>);
 pub(super) type Layered<'a> = (Arc<str>, Leaf<'a>, Rc<[u64]>);
 
 // Top-level validity comes from the external buffers. A nested call inherits
 // structural presence from its caller, including present nulls.
-enum Presence<'a> {
-    External(&'a Columns<'a>),
+enum Presence {
+    External,
     Bound(Vec<Rc<[u64]>>),
 }
 
@@ -151,7 +142,7 @@ pub(crate) struct Store<'a> {
     records: Vec<Record<'a>>,
     pub(super) rows: usize,
     pub(super) words: usize,
-    presence: Presence<'a>,
+    presence: Presence,
     pub(super) slots: Vec<Option<Leaf<'a>>>,
     inputs: Vec<Option<(Column<'a>, std::cell::OnceCell<Leaf<'a>>)>>,
     arena: Vec<u64>,
@@ -186,13 +177,9 @@ impl<'a> Store<'a> {
         static POOL: std::cell::RefCell<(Vec<u64>, Vec<u32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
 
-    pub(super) fn new(
-        seg: &SegPlan,
-        input: &'a Columns<'a>,
-        dated: Vec<(usize, Leaf<'a>)>,
-    ) -> Self {
+    pub(super) fn new(seg: &SegPlan, input: &Columns<'a>, dated: Vec<(usize, Leaf<'a>)>) -> Self {
         let rows = input.rows;
-        let mut store = Self::empty(seg, rows, Presence::External(input));
+        let mut store = Self::empty(seg, rows, Presence::External);
         store.inputs = seg
             .slots
             .iter()
@@ -228,7 +215,7 @@ impl<'a> Store<'a> {
         store
     }
 
-    fn empty(seg: &SegPlan, rows: usize, presence: Presence<'a>) -> Self {
+    fn empty(seg: &SegPlan, rows: usize, presence: Presence) -> Self {
         let words = rows.div_ceil(64);
         let (mut arena, mut offsets) = Self::POOL.with_borrow_mut(std::mem::take);
         let ones: Rc<[u64]> = Bits::ones(rows).into();
@@ -261,6 +248,15 @@ impl<'a> Store<'a> {
     pub(super) fn enter(&mut self, seg: &SegPlan) {
         self.slots.resize(seg.slots.len(), None);
         self.offsets.resize(seg.masks.exprs.len(), Self::NONE);
+    }
+
+    pub(super) fn release(&mut self, slot: SlotId) {
+        self.slots[slot as usize] = None;
+        if !self.masked.is_empty() {
+            self.masked.retain(|r, _| r.slot != slot);
+        }
+        self.hints.retain(|(s, ..)| *s != slot);
+        self.records.retain(|r| r.slot != slot);
     }
 
     pub(super) fn rewind(&mut self, Mark { slots, masks }: Mark) {
@@ -374,19 +370,26 @@ impl<'a> Store<'a> {
         }
     }
 
-    fn absent(&self, seg: &SegPlan, slot: SlotId) -> bool {
+    pub(super) fn absent(&self, seg: &SegPlan, slot: SlotId) -> bool {
         let Some(Source::Input(index)) = seg.slots.get(slot as usize).map(|info| &info.source)
         else {
             return false;
         };
-        self.input_mask(*index)
+        self.input_mask(slot, *index)
             .is_some_and(|(bits, offset)| Bits::range(bits, offset, offset + self.rows, false))
     }
 
-    fn input_mask(&self, index: usize) -> Option<(&[u64], usize)> {
+    fn input_mask(&self, slot: SlotId, index: usize) -> Option<(&[u64], usize)> {
         match &self.presence {
             Presence::Bound(bits) => Some((&bits[index], 0)),
-            Presence::External(input) => input.get(index)?.1.resolved_validity(),
+            // Read through the bound input slot. Resolving the validity of an
+            // unused decimal or temporal column could convert its whole buffer.
+            Presence::External => self
+                .inputs
+                .get(slot as usize)?
+                .as_ref()?
+                .0
+                .resolved_validity(),
         }
     }
 
@@ -417,7 +420,7 @@ impl<'a> Store<'a> {
         let words = self.words;
         let at = match seg.masks.exprs[id as usize] {
             Expr::Validity(slot) => match seg.slots[slot as usize].source {
-                Source::Input(index) => match self.input_mask(index) {
+                Source::Input(index) => match self.input_mask(slot, index) {
                     Some((bits, offset)) => self.push(&Bits::window(bits, offset, self.rows)),
                     None => Self::ONES,
                 },

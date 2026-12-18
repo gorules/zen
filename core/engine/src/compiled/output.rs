@@ -194,6 +194,55 @@ impl<'a> OutputColumn<'a> {
         self.0.get(row)
     }
 
+    pub(super) fn stitch(
+        parts: &[crate::compiled::ColumnarOutput<'a>],
+        rows: usize,
+    ) -> Option<Vec<(Arc<str>, Self)>> {
+        let layout = &parts.first()?.columns;
+        if !parts.iter().all(|p| {
+            p.columns.len() == layout.len()
+                && p.columns
+                    .iter()
+                    .zip(layout)
+                    .all(|((key, a), (name, b))| key == name && a.2 == b.2)
+        }) {
+            return None;
+        }
+        let located: std::rc::Rc<[(usize, usize)]> = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(part, p)| (0..p.rows).map(move |row| (part, row)))
+            .collect();
+        let mut columns = Vec::with_capacity(layout.len());
+        for (index, (key, column)) in layout.iter().enumerate() {
+            let pieces: Vec<_> = parts.iter().map(|p| &p.columns[index].1).collect();
+            let presence = if column.kept(key) {
+                let bits: Vec<_> = pieces
+                    .iter()
+                    .zip(parts)
+                    .map(|(c, p)| c.1.get_or_init(|| c.0.presence(p.rows)).as_deref())
+                    .collect();
+                bits.iter().any(Option::is_some).then(|| {
+                    Bits::of(rows, |row| {
+                        let (part, at) = located[row];
+                        bits[part].is_none_or(|b| Bits::get(b, at))
+                    })
+                    .into()
+                })
+            } else {
+                None
+            };
+            let leaves: Vec<_> = pieces.iter().map(|c| c.0.clone()).collect();
+            let leaf = crate::compiled::leaf::Records::concatenate(&leaves, &located)
+                .unwrap_or_else(|| Leaf::stitched(leaves, located.clone()));
+            columns.push((
+                key.clone(),
+                Self::planned(leaf, presence, column.2 == Nulls::Kept),
+            ));
+        }
+        Some(columns)
+    }
+
     pub(crate) fn exact(leaf: Leaf<'a>) -> Self {
         OutputColumn(leaf, std::cell::OnceCell::new(), Nulls::Kept)
     }
@@ -230,6 +279,20 @@ impl<'a> OutputColumn<'a> {
             .is_none_or(|bits| Bits::get(bits, row))
     }
 
+    // Both row output and scatter across different layouts must omit a
+    // planned top-level null. A retained (explicit) null still has a key.
+    #[inline]
+    pub(super) fn visible(&self, path: &str, row: usize) -> Option<Variable> {
+        let kept = self.kept(path);
+        if kept && !self.present(row) {
+            return None;
+        }
+        match self.get(row) {
+            Variable::Null if !kept || path.is_empty() => None,
+            value => Some(value),
+        }
+    }
+
     const WIDE: usize = 32;
 
     #[inline(always)]
@@ -239,15 +302,11 @@ impl<'a> OutputColumn<'a> {
         mut sink: impl FnMut(&'c str, Variable),
     ) -> Option<Variable> {
         for (path, column) in columns {
-            let kept = column.kept(path);
-            if kept && !column.present(row) {
-                continue;
-            }
-            match (path.is_empty(), column.get(row)) {
-                (true, Variable::Null) => {}
-                (_, Variable::Null) if !kept => {}
-                (true, value) => return Some(value),
-                (false, value) => sink(path, value),
+            if let Some(value) = column.visible(path, row) {
+                if path.is_empty() {
+                    return Some(value);
+                }
+                sink(path, value);
             }
         }
         None

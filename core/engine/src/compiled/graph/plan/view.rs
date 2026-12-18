@@ -635,6 +635,28 @@ impl Node {
         })
     }
 
+    // Exclusive parents never patch each other. Use only the two
+    // single-parent regions of a merge, including for explicit nulls.
+    pub fn exclusive(
+        a: &Node,
+        b: &Node,
+        [left, right]: [M; 2],
+        masks: &mut Masks,
+        slots: &mut dyn Slots,
+    ) -> Node {
+        let mut out = Node::root(M::All);
+        out.fields = Self::fields(
+            a,
+            b,
+            [M::None, right, left],
+            M::None,
+            Level::Join,
+            masks,
+            slots,
+        );
+        out
+    }
+
     // Dotted outputs can be thousands of objects deep. Check stack
     // space at object boundaries, outside the per-row execution path.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
@@ -666,6 +688,11 @@ impl Node {
                 .iter()
                 .find(|(k, _)| k == key)
                 .map_or(&empty, |(_, n)| n);
+            // A pass-through diamond often shares almost its entire input.
+            if parts[0] == M::None && masks.negates(parts[1], parts[2]) && ca == cb {
+                out.push((key.clone(), ca.clone()));
+                continue;
+            }
             // Preserve patch intent only along structural paths. Values
             // copied from the input keep the ordinary nested merge rules.
             let nested = if level == Level::Patch

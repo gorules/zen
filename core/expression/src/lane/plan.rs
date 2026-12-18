@@ -2,6 +2,7 @@
 //! effects and draw positions before choosing instructions for any layout.
 //! Ids refer to this plan only. Projection can share the whole arena.
 mod bindings;
+mod embed;
 use super::compile::LaneCompiler;
 use super::effect::{Effect, Literal};
 use super::{Const, Hints, Kind, Program, Term};
@@ -90,7 +91,7 @@ pub(super) struct Id {
 
 type Pairs = Box<[(Id, Id)]>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub(super) enum Expr {
     Null,
     Bool(bool),
@@ -154,6 +155,11 @@ pub(super) enum Expr {
 pub(super) struct Tree {
     nodes: Vec<Expr>,
     links: Vec<(u32, Link)>,
+    // Output projection here is physical. Even a dead stage must execute
+    // in source order, since it can raise a row-local fault.
+    pub(super) exports: Option<Box<[bool]>>,
+    pub(super) retire: Vec<Vec<usize>>,
+    pub(super) observe_prefix: bool,
 }
 
 impl std::ops::Index<Id> for Tree {
@@ -655,6 +661,105 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn local_assignments(&self) -> Option<Vec<&str>> {
+        let tree: &Tree = match &self.input {
+            Input::Single { tree, .. } => tree,
+            Input::Entries { tree, .. } => tree,
+        };
+        let mut names: Vec<&str> = Vec::new();
+        // Projection can share an arena with additional outputs. Including
+        // their assignments is conservative and avoids revisiting shared
+        // subtrees for each root.
+        for node in &tree.nodes {
+            let Expr::Assignments { list, .. } = node else {
+                continue;
+            };
+            for &(key, _) in list.iter() {
+                let Expr::String(name) = &tree[key] else {
+                    return None;
+                };
+                let mut chars = name.chars();
+                if !chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                    || !chars.all(|c| c == '_' || c.is_alphanumeric())
+                {
+                    return None;
+                }
+                if !names.contains(&name.as_ref()) {
+                    names.push(name.as_ref());
+                }
+            }
+        }
+        Some(names)
+    }
+
+    pub(super) fn observes_local(&self, name: &str) -> bool {
+        let tree: &Tree = match &self.input {
+            Input::Single { tree, .. } => tree,
+            Input::Entries { tree, .. } => tree,
+        };
+        // A subtree may be shared by unrelated scopes. Compute whether it
+        // needs the incoming binding, then discharge that requirement only
+        // when a preceding unconditional assignment protects every use.
+        let mut free = Vec::with_capacity(tree.nodes.len());
+        for node in &tree.nodes {
+            let reads = |id: &Id| free[id.slot as usize];
+            let observed = match node {
+                Expr::Null
+                | Expr::Bool(_)
+                | Expr::Number(_)
+                | Expr::String(_)
+                | Expr::Pointer(_) => false,
+                Expr::Root | Expr::Error => true,
+                Expr::Identifier(key) => key.as_ref() == name || key.as_ref() == "$root",
+                Expr::Assignments { list, output } => {
+                    let mut incoming = true;
+                    let mut used = false;
+                    for &(key, value) in list.iter() {
+                        let Expr::String(target) = &tree[key] else {
+                            return true;
+                        };
+                        if !zen_types::path::DotPath::plain(target) {
+                            return true;
+                        }
+                        used |= incoming && reads(&value);
+                        incoming &= target.as_ref() != name;
+                    }
+                    used || (incoming && output.as_ref().is_some_and(reads))
+                }
+                Expr::Object(pairs) => pairs.iter().any(|(k, v)| reads(k) || reads(v)),
+                Expr::TemplateString(ids)
+                | Expr::Array(ids)
+                | Expr::FunctionCall { arguments: ids, .. } => ids.iter().any(reads),
+                Expr::MethodCall {
+                    this, arguments, ..
+                } => reads(this) || arguments.iter().any(reads),
+                Expr::Closure(id) | Expr::Parenthesized(id) | Expr::Unary { node: id, .. } => {
+                    reads(id)
+                }
+                Expr::Member { node, property } => reads(node) || reads(property),
+                Expr::Slice { node, from, to } => {
+                    reads(node)
+                        || from.as_ref().is_some_and(reads)
+                        || to.as_ref().is_some_and(reads)
+                }
+                Expr::Interval { left, right, .. } | Expr::Binary { left, right, .. } => {
+                    reads(left) || reads(right)
+                }
+                Expr::Conditional {
+                    condition,
+                    on_true,
+                    on_false,
+                } => reads(condition) || reads(on_true) || reads(on_false),
+            };
+            free.push(observed);
+        }
+        let reads = |id: &Id| free[id.slot as usize] || id.effects.reads_root();
+        match &self.input {
+            Input::Single { root, .. } => reads(root),
+            Input::Entries { roots, .. } => roots.iter().any(|(_, root)| reads(root)),
+        }
+    }
+
     pub(super) fn compile_node(
         root: &Node,
         hints: Option<&Hints>,
@@ -871,5 +976,65 @@ impl Tree {
             return None;
         };
         Some((*input, separator.clone(), index.to_usize()?))
+    }
+}
+
+impl Plan {
+    pub(super) fn link(
+        &mut self,
+        env: Option<&[super::region::Environment]>,
+        exports: &[bool],
+        observe_prefix: bool,
+    ) -> Result<(), CompilerError> {
+        let invalid = CompilerError::UnexpectedErrorNode;
+        let Input::Entries {
+            tree,
+            roots,
+            stages,
+        } = &mut self.input
+        else {
+            return Err(invalid);
+        };
+        if exports.len() != roots.len() || !exports.contains(&true) {
+            return Err(invalid);
+        }
+        // Isolated stages revive rows after an error. A load or call
+        // cached after the fault need not have run on those rows. Keep
+        // explicit output edges but never forward implicit temporaries.
+        stages.private_locals |= stages.isolated;
+        if observe_prefix && (stages.isolated || exports.contains(&false)) {
+            return Err(invalid);
+        }
+        let tree = Arc::get_mut(tree).ok_or(invalid)?;
+        tree.observe_prefix = observe_prefix;
+        if let Some(env) = env {
+            let mut start = 0;
+            for (stage, (_, root)) in roots.iter().enumerate() {
+                tree.connect(start, root.slot, stage, &env[stage])?;
+                start = root.slot + 1;
+            }
+            tree.links.sort_unstable_by_key(|(slot, _)| *slot);
+        }
+        tree.propagate(roots);
+        if exports.contains(&false) {
+            let mut last: Vec<usize> = (0..roots.len()).collect();
+            let mut user = 0;
+            for (slot, link) in &tree.links {
+                while roots[user].1.slot < *slot {
+                    user += 1;
+                }
+                if let Link::Output { stage, .. } = link {
+                    last[*stage] = user;
+                }
+            }
+            tree.retire.resize_with(roots.len(), Vec::new);
+            for (stage, end) in last.into_iter().enumerate() {
+                if !exports[stage] {
+                    tree.retire[end].push(stage);
+                }
+            }
+            tree.exports = Some(exports.into());
+        }
+        Ok(())
     }
 }

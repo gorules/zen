@@ -592,8 +592,10 @@ impl Shredder {
         for (path, field) in &output.columns {
             let node = self.path(path);
             for (at, &row) in rows.iter().enumerate() {
-                if field.present(at) && output.errors.get(at).is_none_or(Option::is_none) {
-                    self.kept(&field.get(at), node, row);
+                if output.errors.get(at).is_none_or(Option::is_none) {
+                    if let Some(value) = field.visible(path, at) {
+                        self.kept(&value, node, row);
+                    }
                 }
             }
         }
@@ -662,32 +664,26 @@ impl Normalizer {
         let dated = DeclaredDates::dated;
         let nested = match column.values {
             Values::Any(values) => values.iter().take(rows).any(dated),
-            Values::Dict {
-                values: Dictionary::Any(values),
+            Values::List {
+                child: Dictionary::Any(values),
                 ..
             }
-            | Values::List {
-                child: Dictionary::Any(values),
+            | Values::Dict {
+                values: Dictionary::Any(values),
                 ..
             } => values.iter().any(dated),
             Values::List {
-                child:
-                    Dictionary::Text { .. }
-                    | Dictionary::Scaled { .. }
-                    | Dictionary::Dec { .. }
-                    | Dictionary::Bool { .. },
-                ..
-            } => false,
-            Values::List {
                 child: Dictionary::Column(child),
                 ..
-            } if Self::scalar_struct(child) => false,
-            Values::Struct { .. } if Self::scalar_struct(&column) => false,
-            Values::List { .. }
+            }
             | Values::Dict {
-                values: Dictionary::Column(_),
+                values: Dictionary::Column(child),
                 ..
-            } => (0..rows).any(|row| dated(&column.variable(row))),
+            } => {
+                // The descriptor can contain unselected items. Inspect logical
+                // rows only after finding a possible source-text date.
+                Self::has_source(child) && (0..rows).any(|row| dated(&column.variable(row)))
+            }
             _ => false,
         };
         match nested {
@@ -704,22 +700,37 @@ impl Normalizer {
         }
     }
 
-    fn scalar_struct(column: &Column) -> bool {
-        match column.values {
-            Values::Struct { fields, .. } => fields.iter().all(|(_, field)| {
-                !matches!(
-                    field.values,
-                    Values::Any(_)
-                        | Values::List { .. }
-                        | Values::Struct { .. }
-                        | Values::Dict {
-                            values: Dictionary::Any(_) | Dictionary::Column(_),
-                            ..
-                        }
-                )
-            }),
-            _ => false,
+    // Only dynamic leaves can retain a date's original spelling. Looking
+    // through the physical schema avoids reconstructing every nested array
+    // or record merely to decide whether a conversion could be necessary.
+    fn has_source(root: &Column<'_>) -> bool {
+        let mut pending: smallvec::SmallVec<[&Column<'_>; 8]> = smallvec::smallvec![root];
+        while let Some(column) = pending.pop() {
+            match column.values {
+                Values::Struct { fields, .. } => {
+                    pending.extend(fields.iter().map(|(_, field)| field))
+                }
+                Values::List {
+                    child: Dictionary::Column(next),
+                    ..
+                }
+                | Values::Dict {
+                    values: Dictionary::Column(next),
+                    ..
+                } => pending.push(next),
+                Values::Any(values)
+                | Values::List {
+                    child: Dictionary::Any(values),
+                    ..
+                }
+                | Values::Dict {
+                    values: Dictionary::Any(values),
+                    ..
+                } if values.iter().any(DeclaredDates::dated) => return true,
+                _ => {}
+            }
         }
+        false
     }
 
     fn validated<'a>(column: Column<'a>, rows: usize) -> Column<'a> {

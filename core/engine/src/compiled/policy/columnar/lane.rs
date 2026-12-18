@@ -1,12 +1,46 @@
-use super::{Bind, Extent, Failed, Fields, Leaves, Origin, Pass, Sheet, Slot};
+use super::{Bind, Failed, Fields, Leaves, Origin, Pass, Sheet, Slot};
 use crate::compiled::bound::Outs;
 use crate::compiled::leaf::{Dated, Leaf};
 use crate::compiled::policy::entity::Entity;
 use crate::compiled::shred::Shred;
+use crate::compiled::vm::Vector;
 use smallvec::{smallvec, SmallVec};
 use std::sync::Arc;
-use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneProgram, Values};
+use zen_expression::lane::{Binding, Columns, Dictionary, LaneProgram, Values};
 use zen_expression::{Scope, Variable};
+
+// Resolve repeated read sites once in the compiled region. Column
+// numbers are local to Inputs, never indices into a particular Sheet.
+pub(super) struct Inputs {
+    keys: Vec<Arc<str>>,
+    segmented: Vec<bool>,
+    sites: Vec<Binding>,
+}
+
+impl Inputs {
+    pub(super) fn compile(program: &LaneProgram) -> Option<Self> {
+        let p = program.program();
+        let mut keys: Vec<Arc<str>> = Vec::new();
+        let mut sites = Vec::new();
+        for key in p.read_sites() {
+            let key = key?;
+            let i = keys
+                .iter()
+                .position(|k| k.as_ref() == key)
+                .unwrap_or_else(|| {
+                    keys.push(Arc::from(key));
+                    keys.len() - 1
+                });
+            sites.push(Binding::Column(i));
+        }
+        let segmented = keys.iter().map(|k| p.itemized(k)).collect();
+        Some(Self {
+            keys,
+            sites,
+            segmented,
+        })
+    }
+}
 
 impl<'s, 'a> Pass<'s, 'a> {
     pub(super) fn run(&mut self, program: &LaneProgram, positions: &[usize]) -> (Leaf<'a>, Failed) {
@@ -229,54 +263,18 @@ impl<'s, 'a> Pass<'s, 'a> {
             true => listed[part.entity].entity.as_ref(),
             false => entities.get(part.entity),
         };
-        let shapes: Vec<Extent<'_>> = parts
-            .iter()
-            .filter_map(|part| {
-                let entity = owner(part)?;
-                Some(Extent {
-                    len: entity.frame.children,
-                    offsets: entity.frame.offsets.as_ref(),
-                    validity: entity.frame.validity.as_deref().map(|bits| (bits, 0)),
-                    items: entity.items(),
-                })
-            })
-            .collect();
-        let fields: Vec<Vec<(&str, Column)>> = parts
+        let domains: Vec<_> = parts
             .iter()
             .map(|part| {
-                part.leaves
-                    .iter()
-                    .map(|(n, l)| (n.as_ref(), l.column()))
-                    .collect()
+                let entity = owner(part).expect("bound entity");
+                (entity.path.as_ref(), entity.domain(&part.leaves))
             })
             .collect();
-        let structs: Vec<Column> = fields
+        let items: Vec<_> = domains.iter().map(|(_, d)| d.item()).collect();
+        let lists: Vec<_> = domains
             .iter()
-            .zip(&shapes)
-            .map(|(f, shape)| Column {
-                values: Values::Struct {
-                    fields: f,
-                    len: shape.len,
-                },
-                validity: shape.items,
-            })
-            .collect();
-        let lists: Vec<(&str, Column)> = structs
-            .iter()
-            .zip(&shapes)
-            .zip(&parts)
-            .filter_map(|((child, shape), part)| {
-                Some((
-                    owner(part)?.path.as_ref(),
-                    Column {
-                        values: Values::List {
-                            offsets: shape.offsets,
-                            child: Dictionary::Column(child),
-                        },
-                        validity: shape.validity,
-                    },
-                ))
-            })
+            .zip(&items)
+            .map(|((key, d), item)| (*key, d.list(item)))
             .collect();
         let (mut next_view, mut next_list) = (views.iter(), lists.iter());
         let mut columns = Columns::with_capacity(self.sheet.rows, used.len());
@@ -295,28 +293,127 @@ impl<'s, 'a> Pass<'s, 'a> {
                 }
             }
         }
-        let mut outs = Outs::take();
-        let subset = (positions.len() != self.sheet.rows).then_some(positions);
         let special = self.plan.special(program, &columns);
-        let program = special.as_deref().unwrap_or(program);
-        Self::prefer_codes(program, &mut outs);
-        let mut faults = Vec::new();
-        self.runner.evaluate_sites(
-            program,
+        Self::execute_columns(
+            self.runner,
+            &mut self.faults,
             &self.state.context,
-            scopes.slice(),
+            special.as_deref().unwrap_or(program),
+            positions,
             &columns,
             &bound,
-            subset,
-            &mut outs,
-            |at, stage, fault| {
-                if let Some(f) = failed.get_mut(at) {
-                    *f = true;
+            scopes.slice(),
+        )
+    }
+
+    pub(super) fn run_direct(
+        &mut self,
+        program: &LaneProgram,
+        inputs: &Inputs,
+        positions: &[usize],
+    ) -> Option<(Leaves<'a>, Failed)> {
+        if !self.evaluated.is_empty() {
+            return None;
+        }
+        // A segmented read borrows the current member registers. Never
+        // substitute the original input list after a member commit.
+        let mut views: SmallVec<[(usize, Leaf<'a>); 8]> = SmallVec::new();
+        let mut segments: SmallVec<[_; 1]> = SmallVec::new();
+        for (site, key) in inputs.keys.iter().enumerate() {
+            if inputs.segmented[site] {
+                let entity = self
+                    .sheet
+                    .entities
+                    .iter()
+                    .find(|e| e.active && e.path == *key)?;
+                if entity.cached() || !entity.flat() {
+                    return None;
                 }
-                faults.push((at, stage, fault));
-            },
-        );
-        self.faults = faults;
+                segments.push((site, entity, entity.read(program.program())));
+                continue;
+            }
+            if self
+                .sheet
+                .entities
+                .iter()
+                .any(|e| e.active && Sheet::related(&e.path, key).is_some())
+            {
+                return None;
+            }
+            let Bind::Column(index) = self.sheet.bind(key, positions, false) else {
+                return None;
+            };
+            let entry = &self.sheet.entries[index];
+            views.push((
+                site,
+                entry
+                    .leaf
+                    .instants(Some(positions), || program.program().dated(key)),
+            ));
+        }
+        let domains: SmallVec<[_; 1]> = segments
+            .iter()
+            .map(|(_, entity, fields)| entity.domain(fields))
+            .collect();
+        let items: SmallVec<[_; 1]> = domains.iter().map(|d| d.item()).collect();
+        let mut scalar = views.iter().peekable();
+        let mut segmented = domains.iter().zip(&items);
+        let mut columns = Columns::with_capacity(self.sheet.rows, inputs.keys.len());
+        for (site, key) in inputs.keys.iter().enumerate() {
+            let column = match scalar.next_if(|(at, _)| *at == site) {
+                Some((_, leaf)) => leaf.lane_column(),
+                None => {
+                    let (domain, item) = segmented.next()?;
+                    domain.list(item)
+                }
+            };
+            columns = columns.column(key, column);
+        }
+        let scopes = crate::compiled::bound::Bound::blank(self.sheet.rows);
+        crate::compiled::census::Census::movement("linked policy inputs", positions.len(), 0);
+        let special = self.plan.special(program, &columns);
+        Some(Self::execute_columns(
+            self.runner,
+            &mut self.faults,
+            &self.state.context,
+            special.as_deref().unwrap_or(program),
+            positions,
+            &columns,
+            &inputs.sites,
+            scopes.slice(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_columns(
+        runner: &mut zen_expression::lane::LaneRunner,
+        faults: &mut Vec<(usize, usize, zen_expression::lane::Fault)>,
+        context: &zen_expression::context::EvaluationContext,
+        program: &LaneProgram,
+        positions: &[usize],
+        columns: &Columns,
+        bound: &[Binding],
+        scopes: &[Scope],
+    ) -> (Leaves<'a>, Failed) {
+        let mut outs = Outs::take();
+        let subset = (positions.len() != scopes.len()).then_some(positions);
+        let mut failed: Failed = smallvec![false; positions.len()];
+        Self::prefer_codes(program, &mut outs);
+        faults.clear();
+        Vector {
+            program,
+            columns,
+            sites: bound,
+            context,
+            scopes,
+            selection: subset,
+        }
+        .run(runner, &mut outs, |at, stage, fault| {
+            if let Some(f) = failed.get_mut(at) {
+                *f = true;
+            }
+            faults.push((at, stage, fault));
+        });
         let leaves = outs.iter_mut().map(Leaf::output).collect();
         outs.iter_mut()
             .for_each(zen_expression::lane::Output::prefer_text);

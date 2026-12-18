@@ -583,6 +583,7 @@ pub struct Program {
     pub memos: u32,
     pub layout: Option<Layout>,
     pub isolated: bool,
+    pub(super) observe_prefix: bool,
     pub draws: bool,
     pub sealed: bool,
     pub items: Memo<Arc<[Option<Arc<SourceItems>>]>>,

@@ -4,7 +4,7 @@ use crate::compiled::policy::Native;
 use crate::policy::blocks::{AssertionIr, MatchIr};
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Fault, LaneProgram, Scaled, Values};
+use zen_expression::lane::{LaneProgram, Scaled, Values};
 use zen_expression::Variable;
 
 impl<'s, 'a> Pass<'s, 'a> {
@@ -13,9 +13,17 @@ impl<'s, 'a> Pass<'s, 'a> {
         block: usize,
         key: &Arc<str>,
         program: &LaneProgram,
+        inputs: Option<&super::lane::Inputs>,
         positions: &[usize],
     ) {
-        let (leaf, failed) = self.run(program, positions);
+        let (leaf, failed) =
+            match inputs.and_then(|inputs| self.run_direct(program, inputs, positions)) {
+                Some((mut leaves, failed)) => (
+                    leaves.pop().unwrap_or_else(|| Leaf::nulls(positions.len())),
+                    failed,
+                ),
+                None => self.run(program, positions),
+            };
         self.raise(&[block], positions, &failed);
         self.write(key, leaf, positions);
     }
@@ -169,19 +177,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut chosen: Vec<Option<usize>> = vec![None; self.sheet.rows];
         if let Some(pick) = pick {
             let (leaf, failed) = self.run(pick, positions);
-            if failed.contains(&true) {
-                let faulted: Vec<usize> = positions
-                    .iter()
-                    .zip(&failed)
-                    .filter(|(_, &f)| f)
-                    .map(|(&row, _)| row)
-                    .collect();
-                self.diagnose(
-                    block,
-                    conditions,
-                    faulted.into_iter().map(|row| (row, None)).collect(),
-                );
-            }
             self.fail(positions, &failed);
             Self::arms_each(&leaf, positions.len(), |at, arm| {
                 chosen[positions[at]] = arm
@@ -205,6 +200,9 @@ impl<'s, 'a> Pass<'s, 'a> {
             self.conditioned(block, arm, &open, &failed);
             let mut next = Vec::with_capacity(open.len());
             for (at, &row) in open.iter().enumerate() {
+                if failed[at] {
+                    continue;
+                }
                 match leaf.truthy(at) {
                     true => chosen[row] = Some(arm),
                     false => next.push(row),
@@ -215,44 +213,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         match self.arms.get_mut(block) {
             Some(arms) => positions.iter().for_each(|&row| arms[row] = chosen[row]),
             None => self.arms.insert(block, chosen),
-        }
-    }
-
-    pub(super) fn diagnose(
-        &mut self,
-        block: usize,
-        conditions: &[Option<LaneProgram>],
-        mut open: Vec<(usize, Option<Fault>)>,
-    ) {
-        for (arm, condition) in conditions.iter().enumerate() {
-            if open.is_empty() {
-                break;
-            }
-            let Some(program) = condition.as_ref() else {
-                for (row, fault) in open {
-                    if let Some(fault) = fault {
-                        self.evaluated(block, arm, row, fault);
-                    }
-                }
-                return;
-            };
-            let rows: Vec<usize> = open.iter().map(|&(row, _)| row).collect();
-            let (leaf, failed) = self.run(program, &rows);
-            self.conditioned(block, arm, &rows, &failed);
-            let mut next = Vec::with_capacity(open.len());
-            for (at, (row, fault)) in open.into_iter().enumerate() {
-                if failed[at] {
-                    continue;
-                }
-                if !leaf.truthy(at) {
-                    next.push((row, fault));
-                    continue;
-                }
-                if let Some(fault) = fault {
-                    self.evaluated(block, arm, row, fault);
-                }
-            }
-            open = next;
         }
     }
 

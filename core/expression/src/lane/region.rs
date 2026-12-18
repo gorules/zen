@@ -1,0 +1,396 @@
+//! Link an ordered sequence before choosing typed instructions. Names
+//! belong to the front end. The VM sees external columns and stage numbers.
+use super::{ExpressionKind, IsolateError, LaneProgram, Plan, Term};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wire {
+    Column(Arc<str>),
+    Stage(usize),
+    Missing,
+}
+
+pub(super) type Environment = Vec<(Arc<str>, Wire)>;
+
+pub(super) enum Source {
+    Term(Term),
+    Compiled(Arc<Plan>, usize),
+}
+
+enum Failure {
+    Stop,
+    ObservePrefix,
+    Independent,
+}
+
+#[derive(Default)]
+pub struct Region {
+    entries: Vec<(String, Source)>,
+    environments: Vec<Environment>,
+}
+
+impl Region {
+    pub fn push(&mut self, term: Term, inputs: Environment) -> usize {
+        let stage = self.entries.len();
+        self.entries.push((String::new(), Source::Term(term)));
+        self.environments.push(inputs);
+        stage
+    }
+
+    /// Splice a previously parsed expression into a new register scope.
+    pub fn embed(
+        &mut self,
+        key: &str,
+        program: &LaneProgram,
+        index: usize,
+        inputs: Environment,
+    ) -> usize {
+        let stage = self.entries.len();
+        self.entries.push((
+            key.to_owned(),
+            Source::Compiled(program.plan.clone(), index),
+        ));
+        self.environments.push(inputs);
+        stage
+    }
+
+    pub fn synthetic(&mut self, key: String, term: Term) {
+        self.entries.push((key, Source::Term(term)));
+        self.environments.push(Vec::new());
+    }
+
+    pub fn commits(self) -> Result<LaneProgram, IsolateError> {
+        let exports = vec![true; self.entries.len()];
+        Self::lower(&self.entries, None, &exports, Failure::Independent)
+    }
+
+    /// Resolve graph-local names once, before specialization. Faults
+    /// stop the affected row at the first failing stage.
+    pub fn compile(self, exports: &[bool]) -> Result<LaneProgram, IsolateError> {
+        Self::lower(
+            &self.entries,
+            Some(&self.environments),
+            exports,
+            Failure::Stop,
+        )
+    }
+
+    /// Preserve values produced before each row's first fault. Every
+    /// observed output denotes one stage, including intermediate writes.
+    pub fn observed(self) -> Result<LaneProgram, IsolateError> {
+        let exports = vec![true; self.entries.len()];
+        Self::lower(
+            &self.entries,
+            Some(&self.environments),
+            &exports,
+            Failure::ObservePrefix,
+        )
+    }
+
+    /// Policy commits form a lexical sequence. Keep the original stage
+    /// numbers for ranking independent failures, including hidden outputs.
+    pub fn named(
+        entries: &[(String, Term)],
+        exports: &[bool],
+    ) -> Result<LaneProgram, IsolateError> {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(k, t)| (k.clone(), Source::Term(t.clone())))
+            .collect();
+        Self::lower(&entries, None, exports, Failure::Independent)
+    }
+
+    /// Switch tests have independent faults. The caller clears each
+    /// failing predicate without dropping the row from later tests.
+    pub fn predicates(self) -> Result<LaneProgram, IsolateError> {
+        let exports = vec![true; self.entries.len()];
+        Self::lower(
+            &self.entries,
+            Some(&self.environments),
+            &exports,
+            Failure::Independent,
+        )
+    }
+
+    fn lower(
+        entries: &[(String, Source)],
+        env: Option<&[Environment]>,
+        exports: &[bool],
+        failure: Failure,
+    ) -> Result<LaneProgram, IsolateError> {
+        let mut plan = Plan::embed(entries, matches!(failure, Failure::Independent))?;
+        plan.link(env, exports, matches!(failure, Failure::ObservePrefix))?;
+        let program = plan.lower(None)?;
+        if program.draws || program.writes_env || program.needs_scope() {
+            return Err(LaneProgram::unsupported("an observable operation"));
+        }
+        Ok(LaneProgram {
+            program: Arc::new(program),
+            kind: ExpressionKind::Standard,
+            plan: Arc::new(plan),
+            constant: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::EvaluationContext;
+    use crate::lane::{Binding, Column, Columns, LaneRunner, Output, Values};
+    use crate::{Scope, Variable};
+
+    fn run(
+        program: LaneProgram,
+        x: &[i64],
+        selected: Option<&[usize]>,
+    ) -> (Vec<Output>, Vec<(usize, usize)>) {
+        let cols = Columns::new(x.len()).column("x", Column::new(Values::I64(x)));
+        let program = program.specialize_columns(&cols).unwrap();
+        let sites: Vec<_> = program
+            .program()
+            .read_sites()
+            .map(|key| {
+                assert_eq!(key, Some("x"));
+                Binding::Column(0)
+            })
+            .collect();
+        let mut outs = Vec::new();
+        let mut faults = Vec::new();
+        LaneRunner::new().evaluate_sites(
+            &program,
+            &EvaluationContext::default(),
+            &vec![Scope::default(); x.len()],
+            &cols,
+            &sites,
+            selected,
+            &mut outs,
+            |row, stage, _| faults.push((row, stage)),
+        );
+        (outs, faults)
+    }
+
+    #[test]
+    fn incoming_local_is_read_only_before_its_assignment() {
+        for source in [
+            "work = acct.seed * 2; work",
+            "sum(map(acct.list, (work = #; work + 445)))",
+            "map(acct.list as work, work.price)",
+        ] {
+            assert!(
+                !LaneProgram::standard(source)
+                    .unwrap()
+                    .observes_local("work"),
+                "{source}"
+            );
+        }
+        for source in [
+            "work = work + 1; work",
+            "work.score",
+            "acct.flag ? work : 0",
+            "sum(map(acct.list, (work = #; work + 445))) + work",
+            "$root",
+        ] {
+            assert!(
+                LaneProgram::standard(source)
+                    .unwrap()
+                    .observes_local("work"),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn assignment_targets_include_closure_writes_but_reject_path_aliases() {
+        let plain = LaneProgram::standard("acct.seed + 1").unwrap();
+        assert_eq!(plain.local_assignments(), Some(vec![]));
+        let local = LaneProgram::standard("sum(map(acct.list, (work = #; work + 1)))").unwrap();
+        assert_eq!(local.local_assignments(), Some(vec!["work"]));
+        let alias = LaneProgram::standard("tmp = acct; tmp.score = 1; tmp").unwrap();
+        assert_eq!(alias.local_assignments(), None);
+    }
+
+    #[test]
+    fn relocation_rebases_projected_trees_and_propagates_literals() {
+        let source = LaneProgram::compile_many(
+            &[("unused", "x - 9"), ("calc", "x > 1 ? x * 3 : x + 7")],
+            false,
+        )
+        .unwrap();
+        let projected = source.project_outputs(&[1]).unwrap();
+        let constant = LaneProgram::standard("2").unwrap();
+        let consumer = LaneProgram::standard("price * factor").unwrap();
+        let mut body = Region::default();
+        let scale = body.embed("", &constant, 0, vec![]);
+        let calc = body.embed(
+            "",
+            &projected,
+            0,
+            vec![("x".into(), Wire::Column("x".into()))],
+        );
+        body.embed(
+            "",
+            &consumer,
+            0,
+            vec![
+                ("price".into(), Wire::Stage(calc)),
+                ("factor".into(), Wire::Stage(scale)),
+            ],
+        );
+        let (output, failed) = run(
+            body.compile(&[false, false, true]).unwrap(),
+            &[1, 2, 3],
+            Some(&[2, 0]),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(
+            output[0].variable(0).unwrap().unwrap().to_value(),
+            serde_json::json!(18)
+        );
+        assert_eq!(
+            output[0].variable(1).unwrap().unwrap().to_value(),
+            serde_json::json!(16)
+        );
+    }
+
+    #[test]
+    fn windows_preserve_nonzero_validity_and_text_offsets() {
+        let bits = [0b101100u64];
+        let offsets = [0, 1, 3, 6, 10];
+        let columns = Columns::new(4).column(
+            "s",
+            Column::with_validity(
+                Values::Text {
+                    offsets: &offsets,
+                    data: "abbcccdddd",
+                },
+                &bits,
+                2,
+            ),
+        );
+        let tile = columns.window(1..4).unwrap();
+        for row in 0..3 {
+            assert_eq!(tile.row(row), columns.row(row + 1));
+        }
+        assert!(columns.window(2..5).is_none());
+    }
+
+    #[test]
+    fn links_qualified_names_and_recycles_only_after_last_use() {
+        let mut r = Region::default();
+        let first = r.push(
+            Term::text("item.value + 1"),
+            vec![(Arc::from("item.value"), Wire::Column(Arc::from("x")))],
+        );
+        let mut last = first;
+        for _ in 0..40 {
+            last = r.push(
+                Term::text("value + 1"),
+                vec![(Arc::from("value"), Wire::Stage(last))],
+            );
+        }
+        r.push(
+            Term::text("value + $.start"),
+            vec![
+                (Arc::from("value"), Wire::Stage(last)),
+                (Arc::from("$.start"), Wire::Stage(first)),
+            ],
+        );
+        let mut exports = [false; 42];
+        exports[41] = true;
+        let program = r.compile(&exports).unwrap();
+        assert!(program.program().regs < 12);
+        let x: Vec<i64> = (1..1026).collect();
+        let order: Vec<usize> = (0..x.len()).rev().step_by(2).collect();
+        let (outs, failures) = run(program, &x, Some(&order));
+        assert!(failures.is_empty());
+        assert_eq!(outs.len(), 1);
+        for (row, &source) in order.iter().enumerate() {
+            assert_eq!(
+                outs[0].variable(row).unwrap().unwrap(),
+                Variable::Number((2 * x[source] + 42).into())
+            );
+        }
+    }
+
+    #[test]
+    fn observation_keeps_committed_registers_before_each_rows_first_fault() {
+        let mut body = Region::default();
+        for source in [
+            "x + 10",
+            "x == 0 ? 1 + {} : x + 20",
+            "x == 1 ? 1 + {} : x + 30",
+        ] {
+            body.push(
+                Term::text(source),
+                vec![("x".into(), Wire::Column("x".into()))],
+            );
+        }
+        let (outs, mut failures) = run(body.observed().unwrap(), &[0, 1, 2], Some(&[1, 2, 0]));
+        failures.sort_unstable();
+        assert_eq!(failures, [(0, 2), (2, 1)]);
+        for (row, value, committed) in [(0, 1i64, 2), (1, 2, 3), (2, 0, 1)] {
+            for (i, out) in outs.iter().enumerate().take(committed) {
+                assert_eq!(
+                    out.variable(row).unwrap().unwrap(),
+                    Variable::Number((value + (i as i64 + 1) * 10).into())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_failures_have_the_original_stage_number() {
+        let mut r = Region::default();
+        r.push(Term::text("1"), vec![]);
+        r.push(
+            Term::text("divisor == 0 ? 1 + {} : 1"),
+            vec![(Arc::from("divisor"), Wire::Column(Arc::from("x")))],
+        );
+        r.push(Term::text("42"), vec![]);
+        let (outputs, failures) = run(r.compile(&[false, false, true]).unwrap(), &[1, 0, 2], None);
+        assert_eq!(failures, [(1, 1)]);
+        assert_eq!(
+            outputs[0].variable(2).unwrap().unwrap(),
+            Variable::Number(42.into())
+        );
+    }
+
+    #[test]
+    fn named_commits_keep_independent_failure_semantics() {
+        let program = Region::named(
+            &[
+                ("a".into(), Term::text("x == 0 ? 1 + {} : 1")),
+                ("b".into(), Term::text("x + 3")),
+                ("c".into(), Term::text("b * 2")),
+            ],
+            &[true, true, true],
+        )
+        .unwrap();
+        let (outputs, failures) = run(program, &[0, 1], None);
+        assert_eq!(failures, [(0, 0)]);
+        assert_eq!(
+            outputs[2].variable(0).unwrap().unwrap(),
+            Variable::Number(6.into())
+        );
+    }
+
+    #[test]
+    fn failed_predicates_cannot_supply_cached_calls_to_later_tests() {
+        let mut r = Region::default();
+        for test in ["len(a) > 3", "len(a) > 0"] {
+            r.push(Term::text(test), vec![(Arc::from("a"), Wire::Missing)]);
+        }
+        let (_, mut faults) = run(r.predicates().unwrap(), &[1], None);
+        faults.sort_unstable();
+        assert_eq!(faults, [(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn rejects_forward_references_and_observable_assignments() {
+        let mut r = Region::default();
+        r.push(Term::text("x"), vec![(Arc::from("x"), Wire::Stage(0))]);
+        assert!(r.compile(&[true]).is_err());
+        assert!(Region::named(&[("y".into(), Term::text("x = 1; x"))], &[true]).is_err());
+    }
+}

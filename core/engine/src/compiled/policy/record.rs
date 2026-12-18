@@ -1,15 +1,19 @@
 //! A block operating on an object store. Selection retains its original
 //! receivers while the scheduler evaluates any conditional dependencies.
 use crate::policy::blocks::{
-    Block, BlockKind, BlockReadPlan, BlockWrites, DecisionTableIr, ExecutionContext,
-    ExecutionError, PropertyRead,
+    Block, BlockReadPlan, BlockWrites, DecisionTableIr, ExecutionContext, ExecutionError,
+    PropertyRead,
 };
-use crate::policy::evaluator::{Driver, EvalArtifact, InstanceSlot, PhaseScope, Pick};
-use crate::workspace::types::{BlockExecution, BlockRef};
+use crate::policy::evaluator::{EvalArtifact, InstanceSlot, PhaseScope, Pick};
+use crate::workspace::types::{BlockExecution, BlockRef, BlockTrace};
 use ahash::HashMap;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use zen_expression::{Isolate, Variable};
 use zen_types::{rccell::RcCell, symbol::Symbol, variable::VariableMap};
+
+pub(super) type Selector<'a> = dyn Fn(&ExecutionContext<'_>) -> Result<Pick, ExecutionError> + 'a;
+pub(super) type Publisher<'a> =
+    dyn Fn(&ExecutionContext<'_>, &Pick) -> Result<BlockTrace, ExecutionError> + 'a;
 
 pub(crate) type Iteration = (Arc<str>, Arc<str>, Option<Arc<str>>);
 pub(crate) struct Record<'a> {
@@ -175,11 +179,12 @@ impl Record<'_> {
         owner: &BlockRef,
         rule: &Block,
         iteration: Option<&Iteration>,
+        select: Option<&Selector<'_>>,
     ) -> Result<Selection, ExecutionError> {
         let Some((entity, iter_path, owner_name)) = iteration else {
-            if !matches!(rule.kind, BlockKind::Match(_) | BlockKind::DecisionTable(_)) {
+            let Some(select) = select else {
                 return Ok(Selection::One(Pick::Unconditional));
-            }
+            };
             self.bind_env(self.isolate);
             let ctx = ExecutionContext {
                 store: self.store,
@@ -192,7 +197,7 @@ impl Record<'_> {
                 env_mirror: Some(&self.env),
                 isolate: self.isolate,
             };
-            return Driver::select_pick(rule, &ctx).map(Selection::One);
+            return select(&ctx).map(Selection::One);
         };
         let Some(target) = self.store.dot(iter_path.as_ref()) else {
             return Ok(Selection::Empty);
@@ -211,36 +216,35 @@ impl Record<'_> {
         });
         let entity_key: Rc<str> = Rc::from(entity.as_ref());
 
-        let picks: Vec<Pick> =
-            if matches!(rule.kind, BlockKind::Match(_) | BlockKind::DecisionTable(_)) {
-                let phase = PhaseScope::new(self.store, entity_key.clone());
-                let isolate = self.isolate;
-                isolate
-                    .borrow_mut()
-                    .set_environment(phase.scoped.shallow_clone());
-                let mut picks = Vec::with_capacity(instances.len());
-                for instance in &instances {
-                    let Some(_slot) = phase.bind(instance, &owner_binding) else {
-                        picks.push(Pick::Unconditional);
-                        continue;
-                    };
-                    let ctx = ExecutionContext {
-                        store: &phase.scoped,
-                        policy_path: &owner.policy_path,
-                        block_id: &rule.id,
-                        trace: self.trace,
-                        extras: self.extras,
-                        writes: None,
-                        write_log: None,
-                        env_mirror: None,
-                        isolate,
-                    };
-                    picks.push(Driver::select_pick(rule, &ctx)?);
-                }
-                picks
-            } else {
-                instances.iter().map(|_| Pick::Unconditional).collect()
-            };
+        let picks: Vec<Pick> = if let Some(select) = select {
+            let phase = PhaseScope::new(self.store, entity_key.clone());
+            let isolate = self.isolate;
+            isolate
+                .borrow_mut()
+                .set_environment(phase.scoped.shallow_clone());
+            let mut picks = Vec::with_capacity(instances.len());
+            for instance in &instances {
+                let Some(_slot) = phase.bind(instance, &owner_binding) else {
+                    picks.push(Pick::Unconditional);
+                    continue;
+                };
+                let ctx = ExecutionContext {
+                    store: &phase.scoped,
+                    policy_path: &owner.policy_path,
+                    block_id: &rule.id,
+                    trace: self.trace,
+                    extras: self.extras,
+                    writes: None,
+                    write_log: None,
+                    env_mirror: None,
+                    isolate,
+                };
+                picks.push(select(&ctx)?);
+            }
+            picks
+        } else {
+            instances.iter().map(|_| Pick::Unconditional).collect()
+        };
 
         Ok(Selection::Members {
             path: iter_path.clone(),
@@ -256,6 +260,7 @@ impl Record<'_> {
         owner: &BlockRef,
         rule: &Block,
         selection: Selection,
+        publish: &Publisher<'_>,
     ) -> Result<(), ExecutionError> {
         let (iter_path, entity_key, single, instances, owner_binding, picks) = match selection {
             Selection::Empty => return Ok(()),
@@ -276,7 +281,7 @@ impl Record<'_> {
                 };
 
                 self.bind_env(isolate);
-                let bt = Driver::commit_pick(rule, &ctx, &pick)?;
+                let bt = publish(&ctx, &pick)?;
 
                 if self.trace {
                     let trace_policy_path =
@@ -335,7 +340,7 @@ impl Record<'_> {
                 env_mirror: None,
                 isolate,
             };
-            let result = Driver::commit_pick(rule, &ctx, &picks[idx]);
+            let result = publish(&ctx, &picks[idx]);
             let operand_values = match (&result, self.trace) {
                 (Ok(_), true) => {
                     Block::operand_values(self.extras, self.reads_for(owner), &phase.scoped)

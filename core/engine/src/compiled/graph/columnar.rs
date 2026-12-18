@@ -36,6 +36,10 @@ pub struct ColumnarOutput<'a> {
 pub(crate) enum Traced<'a> {
     Columns(Rc<crate::compiled::trace::TraceBatch<'a>>),
     Rendered(Rc<Rendered>),
+    Tiles {
+        rows: usize,
+        parts: Rc<[Option<Traced<'a>>]>,
+    },
 }
 
 pub(crate) struct Rendered {
@@ -62,6 +66,7 @@ pub struct ColumnarTraces<'o, 'a>(&'o Traced<'a>);
 impl ColumnarTraces<'_, '_> {
     pub fn len(&self) -> usize {
         match self.0 {
+            Traced::Tiles { rows, .. } => *rows,
             Traced::Columns(batch) => batch.len(),
             Traced::Rendered(rendered) => rendered.documents.len(),
         }
@@ -73,6 +78,10 @@ impl ColumnarTraces<'_, '_> {
 
     pub fn json(&self, row: usize) -> Option<String> {
         match self.0 {
+            Traced::Tiles { parts, .. } => {
+                let width = crate::compiled::vm::WIDTH;
+                ColumnarTraces(parts.get(row / width)?.as_ref()?).json(row % width)
+            }
             Traced::Columns(batch) => batch.json(row),
             Traced::Rendered(rendered) => rendered.json(row),
         }
@@ -80,20 +89,23 @@ impl ColumnarTraces<'_, '_> {
 
     pub fn document(&self, row: usize) -> Option<crate::compiled::trace::TraceDocument> {
         match self.0 {
+            Traced::Tiles { parts, .. } => {
+                let width = crate::compiled::vm::WIDTH;
+                ColumnarTraces(parts.get(row / width)?.as_ref()?).document(row % width)
+            }
             Traced::Columns(batch) => batch.document(row),
             Traced::Rendered(rendered) => rendered.documents.get(row).cloned().flatten(),
         }
     }
 
     pub fn write_all(&self, out: &mut String) -> Vec<usize> {
-        let rendered = match self.0 {
-            Traced::Columns(batch) => return batch.write_all(out),
-            Traced::Rendered(rendered) => rendered,
-        };
-        let rows = rendered.documents.len();
+        if let Traced::Columns(batch) = self.0 {
+            return batch.write_all(out);
+        }
+        let rows = self.len();
         let mut ends = Vec::with_capacity(rows);
         for row in 0..rows {
-            match rendered.json(row) {
+            match self.json(row) {
                 Some(text) => out.push_str(&text),
                 None => out.push_str("null"),
             }
@@ -105,6 +117,45 @@ impl ColumnarTraces<'_, '_> {
 }
 
 impl<'a> ColumnarOutput<'a> {
+    pub(in crate::compiled) fn concatenate(mut parts: Vec<Self>) -> Self {
+        let rows = parts.iter().map(|p| p.rows).sum();
+        let mut errors = Vec::with_capacity(rows);
+        let mut paths = Paths::default();
+        let traces = parts
+            .iter()
+            .any(|p| p.traces.is_some())
+            .then(|| Traced::Tiles {
+                rows,
+                parts: parts.iter_mut().map(|p| p.traces.take()).collect(),
+            });
+        let columns = if let Some(columns) = OutputColumn::stitch(&parts, rows) {
+            columns
+        } else {
+            // Different branch schemas cannot be zipped by ordinal.
+            let mut shredder = Shredder::new(rows);
+            let mut start = 0;
+            for part in &parts {
+                let end = start + part.rows;
+                shredder.scatter(part, &(start..end).collect::<Vec<_>>());
+                start = end;
+            }
+            shredder.exact()
+        };
+        for mut part in parts {
+            paths.hosted += part.paths.hosted;
+            paths.laned += part.paths.laned;
+            part.errors.resize_with(part.rows, || None);
+            errors.append(&mut part.errors);
+        }
+        Self {
+            rows,
+            columns,
+            errors,
+            paths,
+            traces,
+        }
+    }
+
     pub fn traces(&self) -> Option<ColumnarTraces<'_, 'a>> {
         self.traces.as_ref().map(ColumnarTraces)
     }
@@ -452,6 +503,7 @@ impl CompiledGraph {
         inputs: &[Variable],
         parents: &[Option<Variable>],
         walked: Option<&mut Vec<crate::compiled::trace::collect::Fact>>,
+        links: Option<&Arc<super::plan::subgraphs::Subgraphs>>,
     ) -> Vec<Result<Variable, Rc<EvaluationError>>> {
         // Shredding a child into fresh fields would sever the references
         // a nested write must share with its parent's pass-through data.
@@ -468,7 +520,10 @@ impl CompiledGraph {
             content,
             extensions,
             Input::rows(&columns, inputs, &shelved, &extensions.context),
-            Some(&parents),
+            Some(super::plan::Receiver {
+                parents: &parents,
+                links,
+            }),
             walked.is_some(),
         ))
         .await;
@@ -610,8 +665,8 @@ impl CompiledGraph {
         &self,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
-        input: Input<'a, 'a, '_>,
-        parents: Option<crate::compiled::graph::plan::Parents<'_>>,
+        input: Input<'a, '_, '_>,
+        receiver: Option<super::plan::Receiver<'_>>,
         traced: bool,
     ) -> ColumnarOutput<'a> {
         let columns = input.columns;
@@ -646,7 +701,7 @@ impl CompiledGraph {
         let admitted = self.planned_input(content, extensions, input).await;
         match Box::pin(
             self.plan()
-                .evaluate(self, content, extensions, input, admitted, traced, parents),
+                .evaluate(self, content, extensions, input, admitted, traced, receiver),
         )
         .await
         {

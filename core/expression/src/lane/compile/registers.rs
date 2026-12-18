@@ -9,12 +9,23 @@ pub(super) struct Registers {
     free: [SmallVec<[Reg; 4]>; 6],
     pinned: Vec<Reg>,
     fixed: Vec<Reg>,
+    borrowed: Vec<Reg>,
     nulls: Vec<Reg>,
 }
 
 impl Registers {
     pub(super) fn retain(&mut self, r: Reg) {
         self.pinned.push(r);
+    }
+
+    // The allocator may recycle this register after its last instruction.
+    // Earlier instructions still need non-consuming reads in Frame::take.
+    pub(super) fn retire(&mut self, r: Reg) {
+        let at = self.pinned.iter().position(|&p| p == r).unwrap();
+        self.pinned.swap_remove(at);
+        self.borrowed.push(r);
+        self.nulls.retain(|&n| n != r);
+        self.release(r);
     }
 
     pub(super) fn retained(&self, r: Reg) -> bool {
@@ -56,7 +67,7 @@ impl Registers {
         program.regs = self.kinds.len() as u32;
         program.kinds = self.kinds;
         program.pinned = vec![false; program.regs as usize];
-        for r in &self.pinned {
+        for r in self.pinned.iter().chain(&self.borrowed) {
             program.pinned[*r as usize] = true;
         }
         program.fixed = vec![false; program.regs as usize];

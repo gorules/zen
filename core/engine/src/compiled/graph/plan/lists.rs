@@ -1,6 +1,6 @@
 //! A projection is a property of the parsed input expression, independent
 //! of the physical list encoding. Keep the original program for other data.
-use super::{Builder, Node, NodeIndex, Op, Origin, Program, Read, Reduced, Ref, Shape, M};
+use super::{Builder, Node, NodeIndex, Origin, Program, Read, Reduced, Ref, Shape, M};
 use zen_expression::functions::{ClosureFunction, FunctionKind};
 use zen_expression::intellisense::IntelliSense;
 use zen_expression::lane::LaneProgram;
@@ -131,13 +131,14 @@ impl Builder<'_> {
         decision: bool,
     ) -> Ref {
         let out = self.slot(Shape::List);
-        let mut op = self.lane(
-            node,
-            Program::Field,
-            program,
-            Origin::View(view, None),
-            vec![out],
-        );
+        // A whole receiver can be a scalar or list. A plain column
+        // projection would turn lookup errors into missing values.
+        let origin = match view.leaf {
+            Some(value) if view.obj.is_none() && view.fields.is_empty() => Origin::List(value),
+            Some(_) => Origin::List(self.whole(view)),
+            None => Origin::View(view, None),
+        };
+        let mut op = self.lane(node, Program::Field, program, origin, vec![out]);
         // A decision's transform lives on the host node, unlike an ordinary
         // transform whose Lane program is already on the compiled step.
         if decision {
@@ -146,14 +147,18 @@ impl Builder<'_> {
                 entries: Box::new([]),
             }));
         }
-        if let Read::Column(input) = self.read(view, &source.path, None) {
+        let field = match origin {
+            Origin::View(_, _) => self.read(view, &source.path, None),
+            Origin::List(_) | Origin::Value(_) => Read::Row,
+        };
+        if let Read::Column(input) = field {
             op.list = Some(Box::new(Projection {
                 input,
                 empty: source.empty,
                 fields: source.fields,
             }));
         }
-        self.catalog.ops.push(Op::Lane(Box::new(op)));
+        self.catalog.emit(op);
         Ref {
             slot: out,
             present: M::All,

@@ -43,6 +43,89 @@ type Decoded = (Rc<[i32]>, Vec<Variable>);
 impl<'a> Records<'a> {
     pub const LANE_VIEW: bool = true;
 
+    // Rebase list offsets at tile boundaries. The flat payloads still
+    // belong to the individual tiles and use one shared child index.
+    pub fn concatenate(leaves: &[Leaf<'a>], rows: &Rc<[(usize, usize)]>) -> Option<Leaf<'a>> {
+        let parts = leaves
+            .iter()
+            .map(|leaf| match leaf {
+                Leaf::Records(part) if part.layout.is_none() => Some(part.as_ref()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let first = parts.first()?;
+        if !parts.iter().all(|part| {
+            part.fields
+                .iter()
+                .map(|f| &f.0)
+                .eq(first.fields.iter().map(|f| &f.0))
+        }) {
+            return None;
+        }
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        offsets.push(0i32);
+        for part in &parts {
+            let base = *offsets.last()?;
+            for &offset in &part.offsets[1..] {
+                offsets.push(base.checked_add(offset)?);
+            }
+        }
+        let valid = Bits::of(rows.len(), |i| {
+            let (part, at) = rows[i];
+            parts[part].valid(at)
+        });
+        let items: Rc<[(usize, usize)]> = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(n, part)| (0..part.count()).map(move |i| (n, i)))
+            .collect();
+        let mask = |f: &dyn Fn(&Self, usize) -> bool| -> Rc<[u64]> {
+            Bits::of(items.len(), |i| {
+                let (part, at) = items[i];
+                f(parts[part], at)
+            })
+            .into()
+        };
+        let nulled = parts
+            .iter()
+            .any(|p| p.nulled.is_some())
+            .then(|| mask(&|p, i| p.nulled.as_ref().is_some_and(|bits| Bits::get(bits, i))));
+        let fields = first
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _, _))| {
+                let leaves = parts.iter().map(|p| p.fields[index].1.clone()).collect();
+                let present = mask(&|p, i| Bits::get(&p.fields[index].2, i));
+                (name.clone(), Leaf::stitched(leaves, items.clone()), present)
+            })
+            .collect();
+        Some(Leaf::Records(Rc::new(Self::new(
+            rows.len(),
+            offsets,
+            valid,
+            fields,
+            nulled,
+        ))))
+    }
+
+    // A patch updates an existing field in place but appends a missing
+    // field. One shared field order works only if no later field is
+    // already present on a row where the patch would insert this key.
+    pub fn patch_order(fields: &[Field<'a>], index: usize, patch: &[u64]) -> bool {
+        let later = &fields[index + 1..];
+        later.is_empty()
+            || fields[index]
+                .2
+                .iter()
+                .zip(patch)
+                .enumerate()
+                .all(|(word, (&old, &new))| {
+                    let added = new & !old;
+                    added == 0 || later.iter().all(|(_, _, bits)| bits[word] & added == 0)
+                })
+    }
+
     pub fn spread(&self, positions: &[usize], rows: usize) -> Option<Records<'a>> {
         if positions.len() != self.rows
             || positions.windows(2).any(|w| w[0] >= w[1])
@@ -327,7 +410,18 @@ impl<'a> Records<'a> {
         self.lanes().2
     }
 
-    pub fn parts(&self) -> Vec<(&str, Column<'_>)> {
+    pub(in crate::compiled) fn domain(&self) -> crate::compiled::vm::Domain<'_> {
+        let (_, alive, _) = self.lanes();
+        crate::compiled::vm::Domain {
+            fields: self.parts(),
+            children: self.count(),
+            offsets: &self.offsets,
+            present: Some((&self.valid, 0)),
+            items: alive.as_ref().map(|bits| (bits.as_slice(), 0)),
+        }
+    }
+
+    fn parts(&self) -> Vec<(&str, Column<'_>)> {
         let (valid, _, _) = self.lanes();
         self.fields
             .iter()
@@ -342,27 +436,6 @@ impl<'a> Records<'a> {
                 )
             })
             .collect()
-    }
-
-    pub fn item<'c>(&'c self, fields: &'c [(&'c str, Column<'c>)]) -> Column<'c> {
-        let (_, alive, _) = self.lanes();
-        Column {
-            values: Values::Struct {
-                fields,
-                len: self.count(),
-            },
-            validity: alive.as_ref().map(|bits| (bits.as_slice(), 0)),
-        }
-    }
-
-    pub fn list<'c>(&'c self, item: &'c Column<'c>) -> Column<'c> {
-        Column {
-            values: Values::List {
-                offsets: &self.offsets,
-                child: Dictionary::Column(item),
-            },
-            validity: Some((&self.valid, 0)),
-        }
     }
 
     pub fn valid(&self, row: usize) -> bool {

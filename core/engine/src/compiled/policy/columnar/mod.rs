@@ -1,6 +1,7 @@
 mod access;
 mod blocks;
 mod by_block;
+mod bytecode;
 mod evaluate;
 mod fuse;
 mod gate;
@@ -13,7 +14,7 @@ mod sheet;
 mod table;
 mod trace;
 
-use super::schedule::{Demand, End, Event, Segment};
+use super::schedule::{Demand, Segment};
 use super::{Native, PolicyPlan, Refused, Rows};
 use crate::compiled::core::list::Kin;
 use crate::compiled::diagnostics::Paths;
@@ -23,7 +24,7 @@ use crate::compiled::policy::blocks::MatchSelection;
 use crate::compiled::policy::site::Pick;
 use crate::policy::blocks::{BlockKind, ExecutionError};
 use by_block::{ByBlock, Chosen, Fallback};
-pub(super) use fuse::Fusions;
+pub(super) use fuse::{Fusions, Templates};
 use sheet::{Bind, Sheet, Slot, Units};
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -36,7 +37,7 @@ pub(super) type Live = smallvec::SmallVec<[usize; 4]>;
 
 enum Stage {
     Expression(usize),
-    Match(usize),
+    InfallibleMatch,
     Condition(usize, usize),
 }
 
@@ -63,21 +64,9 @@ struct Listed<'a> {
     entity: Option<crate::compiled::policy::entity::Entity<'a>>,
 }
 
-struct Extent<'p> {
-    len: usize,
-    offsets: &'p [i32],
-    validity: Option<(&'p [u64], usize)>,
-    items: Option<(&'p [u64], usize)>,
-}
-
-enum Step {
-    Segment(Arc<Segment>),
-    Chained(usize, Arc<Vec<Event>>),
-}
-
 struct Pass<'s, 'a> {
     plan: &'s PolicyPlan,
-    step: Step,
+    step: Arc<Segment>,
     artifact: &'s EvalArtifact,
     sheet: Sheet<'a>,
     runner: &'s mut LaneRunner,
@@ -145,10 +134,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         self.fallback.fall(row, why);
     }
 
-    fn delegate(&mut self, event: Event, positions: &[usize]) {
-        let block = match event {
-            Event::Select(block) | Event::Commit(block) => block,
-        };
+    fn delegate(&mut self, block: usize, positions: &[usize]) {
         let rank = self.rank(block);
         if let Some(Refused::Unparsed(expression)) = self.plan.flat(block).refused() {
             for &row in positions {
@@ -187,23 +173,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    pub(super) fn quiet(&self, block: usize) -> bool {
-        let quiet = self.plan.quiet.get_or_init(|| {
-            self.plan
-                .blocks
-                .refs
-                .iter()
-                .map(|owner| {
-                    self.artifact
-                        .read_plans
-                        .get(owner)
-                        .is_none_or(|plan| self.plan.blocks.idle(self.artifact, owner, plan))
-                })
-                .collect()
-        });
-        quiet.get(block).copied().unwrap_or(false)
-    }
-
     fn retire(&mut self, at: usize) {
         if self.sheet.tied(at) {
             Pass::dropped("linked list retired", self.sheet.rows);
@@ -237,16 +206,7 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn rank(&self, block: usize) -> u32 {
-        let (start, events) = match &self.step {
-            Step::Segment(segment) => (segment.start, segment.events.as_slice()),
-            Step::Chained(start, events) => (*start, events.as_slice()),
-        };
-        events
-            .iter()
-            .position(
-                |event| matches!(event, Event::Select(at) | Event::Commit(at) if *at == block),
-            )
-            .map_or(u32::MAX, |at| (start + at) as u32)
+        self.step.rank(block)
     }
 
     fn blame(&mut self, block: usize, row: usize, expression: Arc<str>, fault: Fault) {
@@ -274,7 +234,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         for &block in blocks {
             match Self::native(self.plan, block)? {
                 Native::Expression { .. } => stages.push(Stage::Expression(block)),
-                Native::Match { .. } => stages.push(Stage::Match(block)),
+                Native::Match { .. } => stages.push(Stage::InfallibleMatch),
                 Native::Assertion { ir, .. } => {
                     stages.extend((0..ir.conditions.len()).map(|at| Stage::Condition(block, at)))
                 }
@@ -283,48 +243,25 @@ impl<'s, 'a> Pass<'s, 'a> {
         Some(stages)
     }
 
-    fn staged(&mut self, blocks: &[usize], positions: &[usize]) -> Vec<(usize, usize, Fault)> {
-        let mut faults = std::mem::take(&mut self.faults);
-        let mut pending = Vec::new();
+    fn staged(&mut self, blocks: &[usize], positions: &[usize]) {
+        let faults = std::mem::take(&mut self.faults);
         let Some(stages) = (!faults.is_empty()).then(|| self.stages(blocks)).flatten() else {
-            return pending;
+            return;
         };
-        faults.retain(|(_, _, fault)| !matches!(fault, Fault::Vm(VMError::NumberConversionError)));
         for (at, stage, fault) in faults {
             let Some(&row) = positions.get(at) else {
                 continue;
             };
             match stages.get(stage) {
                 Some(&Stage::Expression(block)) => self.expressed(block, row, fault),
-                Some(&Stage::Match(block)) => pending.push((block, row, fault)),
                 Some(&Stage::Condition(block, at)) => self.asserted(block, at, row, fault),
-                None => {}
-            }
-        }
-        pending
-    }
-
-    fn diagnosed(&mut self, mut pending: Vec<(usize, usize, Fault)>) {
-        pending.sort_by_key(|&(block, row, _)| (block, row));
-        let plan = self.plan;
-        for group in pending.chunk_by(|a, b| a.0 == b.0) {
-            let block = group[0].0;
-            if let Some(Native::Match { conditions, .. }) = plan.flat(block).native() {
-                self.diagnose(
-                    block,
-                    conditions,
-                    group
-                        .iter()
-                        .map(|(_, row, fault)| (*row, Some(fault.clone())))
-                        .collect(),
-                );
+                Some(Stage::InfallibleMatch) | None => {}
             }
         }
     }
 
     fn raise(&mut self, blocks: &[usize], positions: &[usize], failed: &[bool]) {
-        let pending = self.staged(blocks, positions);
-        self.diagnosed(pending);
+        self.staged(blocks, positions);
         self.fail(positions, failed);
     }
 
@@ -436,136 +373,5 @@ impl<'s, 'a> Pass<'s, 'a> {
             demanded.dedup();
         }
         demanded.into()
-    }
-
-    fn event(&mut self, event: Event, positions: &[usize]) {
-        let plan = self.plan;
-        let block = match event {
-            Event::Select(block) | Event::Commit(block) => block,
-        };
-        self.recorded(event, positions);
-        if let Some(owner) = &self.owners[block] {
-            if self.absent.contains(owner) {
-                return;
-            }
-            let selected = self.members.has(block) || self.chosen.has(block);
-            if let Some(at) = self.entity_of(block) {
-                if self.supported(at, block) {
-                    return self.member(at, block, event, positions);
-                }
-                if selected || self.sheet.entities[at].cached() {
-                    Pass::dropped("member block unsupported after selection", positions.len());
-                    positions.iter().for_each(|&row| {
-                        self.fall(row, "member block unsupported after selection")
-                    });
-                    return;
-                }
-                self.retire(at);
-            }
-            if selected {
-                Pass::dropped(
-                    "member block without entity after selection",
-                    positions.len(),
-                );
-                positions
-                    .iter()
-                    .for_each(|&row| self.fall(row, "member block without entity after selection"));
-                return;
-            }
-            return self.delegate(event, positions);
-        }
-        if let Some(table) = &plan.flat(block).table {
-            let units = |rows: &[usize]| {
-                let rows: Rc<[usize]> = rows.into();
-                Units {
-                    member: None,
-                    units: rows.clone(),
-                    owners: rows,
-                }
-            };
-            return match event {
-                Event::Select(block) => self.table_select(block, table, &units(positions)),
-                Event::Commit(block) => self.table_commit(block, table, &units(positions)),
-            };
-        }
-        match (event, plan.flat(block).native()) {
-            (
-                Event::Select(block),
-                Some(Native::Match {
-                    conditions, pick, ..
-                }),
-            ) => {
-                self.select(block, conditions, pick.as_deref(), positions);
-                self.rows_tested(block, positions);
-            }
-            (
-                Event::Commit(block),
-                Some(Native::Match {
-                    ir,
-                    values,
-                    constants,
-                    ..
-                }),
-            ) => self.commit(block, ir, values, constants, positions),
-            (Event::Commit(block), Some(Native::Expression { key, program })) => {
-                self.expression(block, key, program, positions)
-            }
-            (Event::Commit(block), Some(Native::Assertion { ir, conditions })) => {
-                self.assertion(block, ir, conditions, positions)
-            }
-            _ => self.delegate(event, positions),
-        }
-    }
-
-    fn walk(&mut self, root: Arc<Segment>, live: Live) {
-        let mut stack: smallvec::SmallVec<[(Arc<Segment>, Live); 4]> =
-            smallvec::smallvec![(root, live)];
-        while let Some((segment, mut rows)) = stack.pop() {
-            let segment = self.events(segment, &mut rows);
-            let End::Branch { block, .. } = &segment.end else {
-                continue;
-            };
-            if rows.is_empty() {
-                continue;
-            }
-            if self.quiet(*block) {
-                stack.push((
-                    self.plan.child(self.artifact, &segment, Arc::from([])),
-                    rows,
-                ));
-                continue;
-            }
-            if let [row] = rows[..] {
-                let demand = self.demand(*block, row);
-                stack.push((self.plan.child(self.artifact, &segment, demand), rows));
-                continue;
-            }
-            let mut groups: Vec<(Demand, Live)> = Vec::new();
-            let mut memo: ahash::HashMap<Vec<u32>, usize> = ahash::HashMap::default();
-            for &row in &rows {
-                let key = self.selection(*block, row);
-                if let Some(&at) = key.as_ref().and_then(|key| memo.get(key)) {
-                    groups[at].1.push(row);
-                    continue;
-                }
-                let demand = self.demand(*block, row);
-                let at = match groups.iter().position(|(d, _)| *d == demand) {
-                    Some(at) => {
-                        groups[at].1.push(row);
-                        at
-                    }
-                    None => {
-                        groups.push((demand, smallvec::smallvec![row]));
-                        groups.len() - 1
-                    }
-                };
-                if let Some(key) = key {
-                    memo.insert(key, at);
-                }
-            }
-            for (demand, members) in groups.into_iter().rev() {
-                stack.push((self.plan.child(self.artifact, &segment, demand), members));
-            }
-        }
     }
 }

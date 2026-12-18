@@ -3,7 +3,7 @@ use crate::compiled::bound::Outs;
 use crate::compiled::core::list::Kin;
 use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Leaf, Literal};
 use crate::compiled::policy::blocks::MatchSelection;
-use crate::compiled::policy::schedule::{Demand, Event};
+use crate::compiled::policy::schedule::Demand;
 use crate::compiled::policy::site::Pick;
 use crate::compiled::policy::{Native, PolicyPlan};
 use crate::compiled::table::Table;
@@ -12,7 +12,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::Fault;
 use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneProgram, Values};
-use zen_expression::vm::VMError;
 use zen_expression::{Scope, Variable};
 use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
@@ -409,7 +408,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         })
     }
 
-    fn waves(
+    pub(super) fn waves(
         &self,
         at: usize,
         kids: &[usize],
@@ -465,7 +464,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         Leaf::Any(values.into())
     }
 
-    fn member_run(
+    pub(super) fn member_run(
         &mut self,
         at: usize,
         program: &LaneProgram,
@@ -692,48 +691,32 @@ impl<'s, 'a> Pass<'s, 'a> {
             views.push((name, leaf));
             Binding::Column(views.len() - 1)
         }));
-        let parts: smallvec::SmallVec<[Vec<(&str, Column)>; 1]> = outer
+        let domains: SmallVec<[_; 1]> = outer
             .iter()
             .map(|(_, outer)| match outer {
-                Outer::Entry(_) => Vec::new(),
-                Outer::Entity(_, fields) | Outer::Listed(_, fields) => fields
-                    .iter()
-                    .map(|(name, leaf)| (name.as_ref(), leaf.column()))
-                    .collect(),
+                Outer::Entry(_) => None,
+                Outer::Entity(at, fields) => Some(self.sheet.entities[*at].domain(fields)),
+                Outer::Listed(at, fields) => Some(
+                    self.listed[*at]
+                        .entity
+                        .as_ref()
+                        .expect("listed entity")
+                        .domain(fields),
+                ),
             })
             .collect();
-        let owner = |outer: &Outer<'a>| match outer {
-            Outer::Entry(_) => None,
-            Outer::Entity(list, _) => self.sheet.entities.get(*list),
-            Outer::Listed(list, _) => self.listed[*list].entity.as_ref(),
-        };
-        let items: smallvec::SmallVec<[Column; 1]> = outer
+        let items: SmallVec<[Column; 1]> = domains
             .iter()
-            .zip(&parts)
-            .map(|((_, outer), fields)| match (outer, owner(outer)) {
-                (Outer::Entry(leaf), _) => leaf.column(),
-                (_, entity) => Column {
-                    values: Values::Struct {
-                        fields,
-                        len: entity.map_or(0, |entity| entity.frame.children),
-                    },
-                    validity: entity.and_then(|entity| entity.items()),
-                },
+            .zip(&outer)
+            .map(|(domain, (_, outer))| match outer {
+                Outer::Entry(leaf) => leaf.lane_column(),
+                _ => domain.as_ref().expect("entity domain").item(),
             })
             .collect();
-        let lists: smallvec::SmallVec<[Column; 1]> = outer
+        let lists: SmallVec<[Column; 1]> = domains
             .iter()
             .zip(&items)
-            .map(|((_, outer), item)| match owner(outer) {
-                None => *item,
-                Some(entity) => Column {
-                    values: Values::List {
-                        offsets: &entity.frame.offsets,
-                        child: Dictionary::Column(item),
-                    },
-                    validity: entity.frame.validity.as_deref().map(|bits| (bits, 0)),
-                },
-            })
+            .map(|(domain, item)| domain.as_ref().map_or(*item, |d| d.list(item)))
             .collect();
         let rows = |outer: &Outer<'a>| match outer {
             Outer::Listed(..) => kids,
@@ -782,21 +765,20 @@ impl<'s, 'a> Pass<'s, 'a> {
             false => self.state.context.clone(),
         };
         let mut faults = Vec::new();
-        self.runner.evaluate_sites(
+        crate::compiled::vm::Vector {
             program,
-            &context,
-            scopes.slice(),
-            &columns,
-            &bound,
-            None,
-            &mut outs,
-            |child, stage, fault| {
-                if let Some(f) = failed.get_mut(child) {
-                    *f = true;
-                }
-                faults.push((child, stage, fault));
-            },
-        );
+            context: &context,
+            scopes: scopes.slice(),
+            columns: &columns,
+            sites: &bound,
+            selection: None,
+        }
+        .run(self.runner, &mut outs, |child, stage, fault| {
+            if let Some(f) = failed.get_mut(child) {
+                *f = true;
+            }
+            faults.push((child, stage, fault));
+        });
         self.faults = faults;
         let leaves = outs.iter_mut().map(Leaf::output).collect();
         outs.iter_mut()
@@ -805,69 +787,8 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     pub(super) fn member_raise(&mut self, blocks: &[usize], parents: &[usize], failed: &[bool]) {
-        self.member_staged(blocks, parents);
+        self.staged(blocks, parents);
         self.member_fail(parents, failed);
-    }
-
-    pub(super) fn member_diagnosed(
-        &mut self,
-        at: usize,
-        mut pending: Vec<(usize, usize, Fault)>,
-        kids: &Rc<[usize]>,
-        parents: &Rc<[usize]>,
-    ) {
-        pending.sort_by_key(|&(block, local, _)| (block, local));
-        let plan = self.plan;
-        let total = self.sheet.entities[at].frame.children;
-        for group in pending.chunk_by(|a, b| a.0 == b.0) {
-            let block = group[0].0;
-            if let Some(Native::Match { conditions, .. }) = Self::native(plan, block) {
-                let mut open: Vec<usize> = group.iter().map(|&(_, local, _)| local).collect();
-                let valued = group
-                    .iter()
-                    .map(|(_, local, fault)| (*local, fault.clone()))
-                    .collect();
-                let mut scratch: Vec<Option<usize>> = vec![None; total];
-                self.member_chose(
-                    at,
-                    block,
-                    conditions,
-                    kids,
-                    parents,
-                    &mut open,
-                    &mut scratch,
-                    valued,
-                );
-            }
-        }
-    }
-
-    pub(super) fn member_staged(
-        &mut self,
-        blocks: &[usize],
-        parents: &[usize],
-    ) -> Vec<(usize, usize, Fault)> {
-        let mut pending = Vec::new();
-        let mut faults = std::mem::take(&mut self.faults);
-        if let Some(stages) = (!faults.is_empty()).then(|| self.stages(blocks)).flatten() {
-            faults.retain(|(_, _, fault)| {
-                !matches!(fault, Fault::Vm(VMError::NumberConversionError))
-            });
-            for (at, stage, fault) in faults {
-                let Some(&row) = parents.get(at) else {
-                    continue;
-                };
-                match stages.get(stage) {
-                    Some(&super::Stage::Expression(block)) => self.expressed(block, row, fault),
-                    Some(&super::Stage::Condition(block, at)) => {
-                        self.asserted(block, at, row, fault)
-                    }
-                    Some(&super::Stage::Match(block)) => pending.push((block, at, fault)),
-                    None => {}
-                }
-            }
-        }
-        pending
     }
 
     fn members_raised(
@@ -922,246 +843,196 @@ impl<'s, 'a> Pass<'s, 'a> {
         typed.map_or(leaf, Leaf::typed)
     }
 
-    pub(super) fn member(&mut self, at: usize, block: usize, event: Event, positions: &[usize]) {
-        let (kids, parents) = self.kids(at, positions);
-        match event {
-            Event::Commit(_) if self.sequential(at, block) => {
-                for (kids, parents) in self.waves(at, &kids, &parents) {
-                    self.member_on(at, block, event, kids, parents);
-                }
-            }
-            _ => self.member_on(at, block, event, kids, parents),
-        }
-    }
-
-    fn member_on(
+    pub(super) fn member_assertion(
         &mut self,
         at: usize,
         block: usize,
-        event: Event,
-        kids: Rc<[usize]>,
-        parents: Rc<[usize]>,
+        units: &Units,
+        ir: &crate::policy::blocks::AssertionIr,
+        conditions: &[LaneProgram],
     ) {
-        let plan = self.plan;
-        if let (None, Some(table)) = (Self::native(plan, block), &plan.flat(block).table) {
-            let units = Units {
-                member: Some(at),
-                units: kids,
-                owners: parents,
-            };
-            return match event {
-                Event::Select(block) => self.table_select(block, table, &units),
-                Event::Commit(block) => self.table_commit(block, table, &units),
-            };
+        let (kids, parents) = (&units.units, &units.owners);
+        let mut truths: Vec<Vec<u64>> = Vec::with_capacity(conditions.len());
+        let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
+        let mut failing = vec![false; parents.len()];
+        for (condition, program) in conditions.iter().enumerate() {
+            let (leaf, failed) = self.member_run(at, program, kids, parents);
+            if failed.contains(&true) {
+                let raised = std::mem::take(&mut self.faults);
+                faults.extend(raised.into_iter().map(|(kid, _, f)| (kid, condition, f)));
+                failing.iter_mut().zip(&failed).for_each(|(f, &x)| *f |= x);
+            }
+            truths.push(leaf.truths(kids.len()));
         }
-        match (event, Self::native(plan, block)) {
-            (Event::Commit(_), Some(Native::Expression { key, program })) => {
-                let (leaf, failed) = self.member_run(at, program, &kids, &parents);
-                self.member_raise(&[block], &parents, &failed);
-                self.member_write(at, key, leaf, &kids);
-            }
-            (Event::Commit(_), Some(Native::Assertion { ir, conditions })) => {
-                let mut truths: Vec<Vec<u64>> = Vec::with_capacity(conditions.len());
-                let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
-                let mut failing = vec![false; parents.len()];
-                for (condition, program) in conditions.iter().enumerate() {
-                    let (leaf, failed) = self.member_run(at, program, &kids, &parents);
-                    if failed.contains(&true) {
-                        let raised = std::mem::take(&mut self.faults);
-                        faults.extend(raised.into_iter().map(|(kid, _, f)| (kid, condition, f)));
-                        failing.iter_mut().zip(&failed).for_each(|(f, &x)| *f |= x);
-                    }
-                    truths.push(leaf.truths(kids.len()));
+        self.members_raised(block, parents, faults, Self::asserted);
+        self.member_fail(parents, &failing);
+        self.tested(&truths, kids, Some(at));
+        let bits = Self::folded(ir, &truths, kids.len());
+        let leaf = Leaf::typed(Array::parts(
+            crate::compiled::leaf::Store::Bool(bits),
+            None,
+            kids.len(),
+        ));
+        self.member_write(at, &ir.output, leaf, kids);
+    }
+
+    pub(super) fn member_match(
+        &mut self,
+        at: usize,
+        block: usize,
+        units: &Units,
+        conditions: &[Option<LaneProgram>],
+        pick: Option<&LaneProgram>,
+    ) {
+        let (kids, parents) = (&units.units, &units.owners);
+        if let Some(pick) = pick.filter(|p| !self.split(at, p, conditions, parents)) {
+            let total = self.sheet.entities[at].frame.children;
+            let (leaf, failed) = self.member_run(at, pick, kids, parents);
+            self.member_fail(parents, &failed);
+            let mut picked = Self::arms_of(&leaf, kids.len());
+            picked
+                .iter_mut()
+                .zip(&failed)
+                .filter(|(_, failed)| **failed)
+                .for_each(|(arm, _)| *arm = None);
+            match self.members.get_mut(block) {
+                Some(arms) => {
+                    kids.iter()
+                        .zip(picked)
+                        .for_each(|(&child, arm)| arms[child] = arm);
                 }
-                self.members_raised(block, &parents, faults, Self::asserted);
-                self.member_fail(&parents, &failing);
-                self.tested(&truths, &kids, Some(at));
-                let bits = Self::folded(ir, &truths, kids.len());
-                let leaf = Leaf::typed(Array::parts(
-                    crate::compiled::leaf::Store::Bool(bits),
-                    None,
-                    kids.len(),
-                ));
-                self.member_write(at, &ir.output, leaf, &kids);
-            }
-            (
-                Event::Select(_),
-                Some(Native::Match {
-                    pick: Some(pick),
-                    conditions,
-                    ..
-                }),
-            ) if !self.split(at, pick, conditions, &parents) => {
-                let total = self.sheet.entities[at].frame.children;
-                let (leaf, failed) = self.member_run(at, pick, &kids, &parents);
-                if failed.contains(&true) {
-                    let faulted: Vec<usize> = (0..kids.len()).filter(|&i| failed[i]).collect();
-                    let mut scratch: Vec<Option<usize>> = vec![None; total];
-                    self.member_select(
-                        at,
-                        block,
-                        conditions,
-                        &kids,
-                        &parents,
-                        faulted,
-                        &mut scratch,
-                    );
-                }
-                self.member_fail(&parents, &failed);
-                let mut picked = Self::arms_of(&leaf, kids.len());
-                picked
-                    .iter_mut()
-                    .zip(&failed)
-                    .filter(|(_, failed)| **failed)
-                    .for_each(|(arm, _)| *arm = None);
-                match self.members.get_mut(block) {
-                    Some(arms) => {
-                        kids.iter()
-                            .zip(picked)
-                            .for_each(|(&child, arm)| arms[child] = arm);
-                    }
-                    None => {
-                        let chosen = match self.identity(at, &kids) {
-                            true => picked,
-                            false => {
-                                let mut chosen: Vec<Option<usize>> = vec![None; total];
-                                kids.iter()
-                                    .zip(picked)
-                                    .for_each(|(&child, arm)| chosen[child] = arm);
-                                chosen
-                            }
-                        };
-                        self.members.insert(block, chosen);
-                    }
-                }
-            }
-            (Event::Select(_), Some(Native::Match { conditions, .. })) => {
-                let total = self.sheet.entities[at].frame.children;
-                let mut chosen: Vec<Option<usize>> = vec![None; total];
-                let open: Vec<usize> = (0..kids.len()).collect();
-                self.member_select(at, block, conditions, &kids, &parents, open, &mut chosen);
-                match self.members.get_mut(block) {
-                    Some(arms) => kids.iter().for_each(|&child| arms[child] = chosen[child]),
-                    None => self.members.insert(block, chosen),
-                }
-            }
-            (
-                Event::Commit(_),
-                Some(Native::Match {
-                    ir,
-                    values,
-                    constants,
-                    ..
-                }),
-            ) if Self::constant(values, constants) => {
-                let codes: Vec<i32> = match self.members.get(block) {
-                    Some(arms) => kids
-                        .iter()
-                        .map(|&child| Self::code(arms.get(child).copied().flatten(), values))
-                        .collect(),
-                    None => vec![-1; kids.len()],
-                };
-                self.member_write(
-                    at,
-                    &ir.key,
-                    Self::coded(&Self::fixed(constants), codes),
-                    &kids,
-                );
-            }
-            (
-                Event::Commit(_),
-                Some(Native::Match {
-                    ir,
-                    values,
-                    constants,
-                    ..
-                }),
-            ) => {
-                let arms = self.members.get(block).cloned().unwrap_or_default();
-                let mut out: Vec<Option<(usize, usize)>> = vec![None; kids.len()];
-                let mut leaves: Vec<Leaf<'a>> = Vec::new();
-                let mut groups: Vec<Vec<usize>> = vec![Vec::new(); ir.arms.len()];
-                for (local, &child) in kids.iter().enumerate() {
-                    if let Some(arm) = arms
-                        .get(child)
-                        .copied()
-                        .flatten()
-                        .filter(|&arm| values[arm].is_some())
-                    {
-                        groups[arm].push(local);
-                    }
-                }
-                if groups.iter().enumerate().all(|(arm, locals)| {
-                    locals.is_empty() || constants.get(arm).is_some_and(Option::is_some)
-                }) {
-                    let values: Vec<Variable> = constants
-                        .iter()
-                        .map(|c| c.as_ref().map_or(Variable::Null, Literal::variable))
-                        .collect();
-                    let mut codes = vec![-1i32; kids.len()];
-                    for (arm, locals) in groups.iter().enumerate() {
-                        locals.iter().for_each(|&local| codes[local] = arm as i32);
-                    }
-                    self.member_write(at, &ir.key, Self::coded(&values, codes), &kids);
-                    return;
-                }
-                let fixed: Vec<(usize, Variable)> = constants
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(arm, c)| Some((arm, c.as_ref()?.variable())))
-                    .collect();
-                if !fixed.is_empty() {
-                    let mut builder = ColumnBuilder::with_capacity(fixed.len());
-                    fixed
-                        .iter()
-                        .for_each(|(_, value)| builder.push_variable(value.clone()));
-                    let table = Leaf::typed(builder.finish());
-                    for (slot, (arm, _)) in fixed.iter().enumerate() {
-                        groups[*arm]
-                            .drain(..)
-                            .for_each(|local| out[local] = Some((leaves.len(), slot)));
-                    }
-                    leaves.push(table);
-                }
-                let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
-                let mut failing = vec![false; kids.len()];
-                for (arm, locals) in groups.into_iter().enumerate() {
-                    let Some(program) = values[arm].as_ref().filter(|_| !locals.is_empty()) else {
-                        continue;
+                None => {
+                    let chosen = match self.identity(at, kids) {
+                        true => picked,
+                        false => {
+                            let mut chosen: Vec<Option<usize>> = vec![None; total];
+                            kids.iter()
+                                .zip(picked)
+                                .for_each(|(&child, arm)| chosen[child] = arm);
+                            chosen
+                        }
                     };
-                    let subset: Rc<[usize]> = locals.iter().map(|&local| kids[local]).collect();
-                    let owners: Rc<[usize]> = locals.iter().map(|&local| parents[local]).collect();
-                    let (leaf, failed) = self.member_run(at, program, &subset, &owners);
-                    if failed.contains(&true) {
-                        let raised = std::mem::take(&mut self.faults);
-                        faults.extend(raised.into_iter().map(|(i, _, f)| (locals[i], arm, f)));
-                        failed
-                            .iter()
-                            .zip(&locals)
-                            .for_each(|(&f, &local)| failing[local] |= f);
-                    }
-                    for (i, &local) in locals.iter().enumerate() {
-                        out[local] = Some((leaves.len(), i));
-                    }
-                    leaves.push(leaf);
+                    self.members.insert(block, chosen);
                 }
-                self.members_raised(block, &parents, faults, Self::evaluated);
-                self.member_fail(&parents, &failing);
-                let columns: Vec<Column> = leaves.iter().map(Leaf::column).collect();
-                let mut builder = ColumnBuilder::with_capacity(out.len());
-                for cell in &out {
-                    match cell {
-                        Some((leaf, i)) => builder.push_cell(&columns[*leaf], *i),
-                        None => builder.push_null(),
-                    }
-                }
-                self.member_write(at, &ir.key, Leaf::typed(builder.finish()), &kids);
             }
-            _ => {}
+        } else {
+            let total = self.sheet.entities[at].frame.children;
+            let mut chosen: Vec<Option<usize>> = vec![None; total];
+            let open: Vec<usize> = (0..kids.len()).collect();
+            self.member_select(at, block, conditions, kids, parents, open, &mut chosen);
+            match self.members.get_mut(block) {
+                Some(arms) => kids.iter().for_each(|&child| arms[child] = chosen[child]),
+                None => self.members.insert(block, chosen),
+            }
         }
-        if let Event::Select(_) = event {
-            self.members_tested(at, block, kids, parents);
+        self.members_tested(at, block, kids.clone(), parents.clone());
+    }
+
+    pub(super) fn member_commit(
+        &mut self,
+        at: usize,
+        block: usize,
+        units: &Units,
+        ir: &crate::policy::blocks::MatchIr,
+        values: &[Option<LaneProgram>],
+        constants: &[Option<Literal>],
+    ) {
+        let (kids, parents) = (&units.units, &units.owners);
+        if Self::constant(values, constants) {
+            let codes: Vec<i32> = match self.members.get(block) {
+                Some(arms) => kids
+                    .iter()
+                    .map(|&child| Self::code(arms.get(child).copied().flatten(), values))
+                    .collect(),
+                None => vec![-1; kids.len()],
+            };
+            self.member_write(
+                at,
+                &ir.key,
+                Self::coded(&Self::fixed(constants), codes),
+                kids,
+            );
+            return;
         }
+        let arms = self.members.get(block).cloned().unwrap_or_default();
+        let mut out: Vec<Option<(usize, usize)>> = vec![None; kids.len()];
+        let mut leaves: Vec<Leaf<'a>> = Vec::new();
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); ir.arms.len()];
+        for (local, &child) in kids.iter().enumerate() {
+            if let Some(arm) = arms
+                .get(child)
+                .copied()
+                .flatten()
+                .filter(|&arm| values[arm].is_some())
+            {
+                groups[arm].push(local);
+            }
+        }
+        if groups.iter().enumerate().all(|(arm, locals)| {
+            locals.is_empty() || constants.get(arm).is_some_and(Option::is_some)
+        }) {
+            let values: Vec<Variable> = constants
+                .iter()
+                .map(|c| c.as_ref().map_or(Variable::Null, Literal::variable))
+                .collect();
+            let mut codes = vec![-1i32; kids.len()];
+            for (arm, locals) in groups.iter().enumerate() {
+                locals.iter().for_each(|&local| codes[local] = arm as i32);
+            }
+            self.member_write(at, &ir.key, Self::coded(&values, codes), kids);
+            return;
+        }
+        let fixed: Vec<(usize, Variable)> = constants
+            .iter()
+            .enumerate()
+            .filter_map(|(arm, c)| Some((arm, c.as_ref()?.variable())))
+            .collect();
+        if !fixed.is_empty() {
+            let mut builder = ColumnBuilder::with_capacity(fixed.len());
+            fixed
+                .iter()
+                .for_each(|(_, value)| builder.push_variable(value.clone()));
+            let table = Leaf::typed(builder.finish());
+            for (slot, (arm, _)) in fixed.iter().enumerate() {
+                groups[*arm]
+                    .drain(..)
+                    .for_each(|local| out[local] = Some((leaves.len(), slot)));
+            }
+            leaves.push(table);
+        }
+        let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
+        let mut failing = vec![false; kids.len()];
+        for (arm, locals) in groups.into_iter().enumerate() {
+            let Some(program) = values[arm].as_ref().filter(|_| !locals.is_empty()) else {
+                continue;
+            };
+            let subset: Rc<[usize]> = locals.iter().map(|&local| kids[local]).collect();
+            let owners: Rc<[usize]> = locals.iter().map(|&local| parents[local]).collect();
+            let (leaf, failed) = self.member_run(at, program, &subset, &owners);
+            if failed.contains(&true) {
+                let raised = std::mem::take(&mut self.faults);
+                faults.extend(raised.into_iter().map(|(i, _, f)| (locals[i], arm, f)));
+                failed
+                    .iter()
+                    .zip(&locals)
+                    .for_each(|(&f, &local)| failing[local] |= f);
+            }
+            for (i, &local) in locals.iter().enumerate() {
+                out[local] = Some((leaves.len(), i));
+            }
+            leaves.push(leaf);
+        }
+        self.members_raised(block, parents, faults, Self::evaluated);
+        self.member_fail(parents, &failing);
+        let columns: Vec<Column> = leaves.iter().map(Leaf::column).collect();
+        let mut builder = ColumnBuilder::with_capacity(out.len());
+        for cell in &out {
+            match cell {
+                Some((leaf, i)) => builder.push_cell(&columns[*leaf], *i),
+                None => builder.push_null(),
+            }
+        }
+        self.member_write(at, &ir.key, Leaf::typed(builder.finish()), kids);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1174,30 +1045,6 @@ impl<'s, 'a> Pass<'s, 'a> {
         parents: &Rc<[usize]>,
         mut open: Vec<usize>,
         chosen: &mut [Option<usize>],
-    ) {
-        self.member_chose(
-            at,
-            block,
-            conditions,
-            kids,
-            parents,
-            &mut open,
-            chosen,
-            Vec::new(),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn member_chose(
-        &mut self,
-        at: usize,
-        block: usize,
-        conditions: &[Option<LaneProgram>],
-        kids: &Rc<[usize]>,
-        parents: &Rc<[usize]>,
-        open: &mut Vec<usize>,
-        chosen: &mut [Option<usize>],
-        valued: Vec<(usize, Fault)>,
     ) {
         let mut faults: Vec<(usize, usize, Fault)> = Vec::new();
         let mut failing: Failed = smallvec::smallvec![false; kids.len()];
@@ -1223,19 +1070,17 @@ impl<'s, 'a> Pass<'s, 'a> {
             }
             let mut next = Vec::with_capacity(open.len());
             for (i, &local) in open.iter().enumerate() {
+                if failed[i] {
+                    continue;
+                }
                 match leaf.truthy(i) {
                     true => chosen[kids[local]] = Some(arm),
                     false => next.push(local),
                 }
             }
-            *open = next;
+            open = next;
         }
         self.members_raised(block, parents, faults, Self::matched);
-        for (local, fault) in valued {
-            if let (Some(arm), Some(&row)) = (chosen[kids[local]], parents.get(local)) {
-                self.evaluated(block, arm, row, fault);
-            }
-        }
         self.member_fail(parents, &failing);
     }
 

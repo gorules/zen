@@ -213,6 +213,21 @@ impl<M: LaneSet> Frame<M> {
         ) {
             (true, Some(layout), Some(out)) => self.export_shape(layout, out, start, n, failed),
             (true, None, Some(out)) => self.export_value(program.out, out, start, n, failed),
+            _ if program.observe_prefix && !failed.is_empty() => {
+                // An observed region exports one register per stage. Later
+                // faults cannot invalidate a value already seen by a probe.
+                // Keep the terminal mask intact for the fault callback.
+                for (stage, (&reg, out)) in program.outputs.iter().zip(outs.iter_mut()).enumerate()
+                {
+                    let mut unavailable = failed;
+                    for lane in Lanes::of(failed) {
+                        if stage < self.stages[lane] as usize {
+                            unavailable.unset(lane);
+                        }
+                    }
+                    self.export_value(reg, out, start, n, unavailable);
+                }
+            }
             _ => {
                 for (reg, out) in program.outputs.iter().zip(outs.iter_mut()) {
                     self.export_value(*reg, out, start, n, failed);

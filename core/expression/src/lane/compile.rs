@@ -278,6 +278,12 @@ impl<'a> LaneCompiler<'a> {
             };
             compiler.top().registers.retain(out);
             compiler.outputs.push(out);
+            if let Some(retire) = tree.retire.get(index) {
+                for &stage in retire {
+                    let reg = compiler.outputs[stage];
+                    compiler.top().registers.retire(reg);
+                }
+            }
             if dynamic {
                 // Only a descendant written AFTER its parent can change an
                 // earlier value. Reads cached before that write may be stale.
@@ -301,6 +307,10 @@ impl<'a> LaneCompiler<'a> {
                 }
             }
         }
+        if let Some(exports) = &tree.exports {
+            let mut keep = exports.iter();
+            compiler.outputs.retain(|_| *keep.next().unwrap());
+        }
         if compiler.outputs.is_empty() {
             let out = compiler.constant(Const::Null);
             compiler.outputs.push(out);
@@ -313,6 +323,7 @@ impl<'a> LaneCompiler<'a> {
         builder.program.chain = dynamic;
         builder.program.assembled = stages.exports == Exports::Object;
         builder.program.isolated = stages.isolated;
+        builder.program.observe_prefix = tree.observe_prefix;
         let mut program = builder.seal();
         program.keys = compiler.keys;
         let sites = compiler.site_keys.len() as u32;

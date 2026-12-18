@@ -12,8 +12,6 @@ pub(crate) struct RowErrors<E> {
 }
 
 impl<E> RowErrors<E> {
-    const COMPACT: usize = 7;
-
     pub fn new(rows: usize) -> Self {
         Self {
             rows,
@@ -63,24 +61,31 @@ impl<E> RowErrors<E> {
             return positions;
         }
         *seen = self.failed;
-        let rows = self.rows;
-        let total = positions.as_ref().map_or(rows, |p| p.len());
-        let live = match &positions {
-            Some(p) => p.iter().filter(|&&row| self.ok(row)).count(),
-            None => self.errors.iter().filter(|error| error.is_none()).count(),
-        };
-        match (live + live / Self::COMPACT < total, live == rows) {
-            (true, _) => {
-                let mut kept = Vec::with_capacity(live);
-                match &positions {
-                    Some(p) => kept.extend(p.iter().copied().filter(|&row| self.ok(row))),
-                    None => kept.extend((0..rows).filter(|&row| self.ok(row))),
-                }
-                Some(kept.into())
+        // A failure removes the row from subsequent instructions, even
+        // when the active batch is almost dense. A later call may write
+        // through an alias, draw a value or invoke an external function.
+        let kept = match &positions {
+            Some(rows) => {
+                let Some(first) = rows.iter().position(|&row| !self.ok(row)) else {
+                    return positions;
+                };
+                let mut kept = Vec::with_capacity(rows.len() - 1);
+                kept.extend_from_slice(&rows[..first]);
+                kept.extend(
+                    rows[first + 1..]
+                        .iter()
+                        .copied()
+                        .filter(|&row| self.ok(row)),
+                );
+                kept
             }
-            (false, true) => None,
-            (false, false) => positions,
-        }
+            None => {
+                let mut kept = Vec::with_capacity(self.rows - self.failed);
+                kept.extend((0..self.rows).filter(|&row| self.ok(row)));
+                kept
+            }
+        };
+        Some(kept.into())
     }
 }
 
@@ -177,5 +182,29 @@ impl SharedErrors {
         if self.ok(row) {
             self.rows.set(row, error.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_fault_retires_only_its_row_before_the_next_call() {
+        let mut errors = RowErrors::new(1024);
+        let mut seen = 0;
+        errors.set(31, ());
+        let live = errors.alive(None, &mut seen).unwrap();
+        assert_eq!(live.len(), 1023);
+        assert_eq!(live[31], 32);
+
+        let mut seen = 0;
+        let subset: Rc<[usize]> = (20..70).collect();
+        let subset = errors.alive(Some(subset), &mut seen).unwrap();
+        assert_eq!(subset.len(), 49);
+        assert_eq!(subset[11], 32);
+        errors.set(90, ());
+        let next = errors.alive(Some(subset.clone()), &mut seen).unwrap();
+        assert!(Rc::ptr_eq(&next, &subset));
     }
 }

@@ -284,6 +284,22 @@ impl<'a> Entity<'a> {
         }
     }
 
+    pub fn domain<'p>(
+        &'p self,
+        fields: &'p [(Arc<str>, Leaf<'a>)],
+    ) -> crate::compiled::vm::Domain<'p> {
+        crate::compiled::vm::Domain {
+            children: self.frame.children,
+            offsets: &self.frame.offsets,
+            present: self.frame.validity.as_deref().map(|m| (m, 0)),
+            items: self.items(),
+            fields: fields
+                .iter()
+                .map(|(name, leaf)| (name.as_ref(), leaf.lane_column()))
+                .collect(),
+        }
+    }
+
     pub fn read(&self, program: &Program) -> Vec<(Arc<str>, Leaf<'a>)> {
         let read = program
             .source_items(&self.path)

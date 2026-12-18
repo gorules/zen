@@ -1,6 +1,6 @@
 use crate::compiled::content::Content;
 use crate::compiled::graph::plan::refusal::Hosted;
-use crate::compiled::graph::schedule::Replay;
+use crate::compiled::graph::schedule::Segment;
 use crate::compiled::graph::{CompiledGraph, Invalid};
 use crate::compiled::host::graph::graph::DecisionGraph;
 use crate::compiled::pinning::Located;
@@ -22,7 +22,6 @@ pub(super) enum Body {
         program: Box<LaneProgram>,
         empty: Box<[bool]>,
         entries: Box<[(Arc<str>, Arc<str>)]>,
-        fragments: Box<[Arc<str>]>,
         overlapping: bool,
         opaque: bool,
         keys: Arc<[Arc<str>]>,
@@ -50,13 +49,13 @@ pub(super) enum Kind {
         body: Body,
         transform: Box<Transform>,
     },
+    Decision(DecisionNodeContent),
     Host(External),
     Fail(Arc<str>),
 }
 
 pub(super) enum External {
     Function(FunctionNodeContent),
-    Decision(DecisionNodeContent),
     Custom(CustomNodeContent),
 }
 
@@ -64,7 +63,6 @@ impl External {
     pub(super) fn hosted(&self) -> Hosted {
         match self {
             External::Function(_) => Hosted::Function,
-            External::Decision(_) => Hosted::Decision,
             External::Custom(_) => Hosted::Custom,
         }
     }
@@ -83,6 +81,13 @@ pub(super) struct Slot {
     preceding_index: Option<crate::nodes::decision_table::index::TableIndex>,
 }
 
+fn selector_assignment(attributes: &TransformAttributes) -> bool {
+    attributes
+        .input_field
+        .as_deref()
+        .is_some_and(|s| s.contains('='))
+}
+
 impl Slot {
     pub(super) fn shared_writes(&self) -> bool {
         // Avoid compiling ordinary expressions on otherwise lazy branches.
@@ -92,21 +97,16 @@ impl Slot {
                     .expressions
                     .iter()
                     .any(|e| e.key.contains('.') || e.value.contains('='))
-                    || content
-                        .transform_attributes
-                        .input_field
-                        .as_deref()
-                        .is_some_and(|s| s.contains('='))
+                    || selector_assignment(&content.transform_attributes)
+            }
+            DecisionNodeKind::DecisionNode { content } => {
+                selector_assignment(&content.transform_attributes)
             }
             DecisionNodeKind::SwitchNode { content } => {
                 content.statements.iter().any(|s| s.condition.contains('='))
             }
             DecisionNodeKind::DecisionTableNode { content } => {
-                content
-                    .transform_attributes
-                    .input_field
-                    .as_deref()
-                    .is_some_and(|s| s.contains('='))
+                selector_assignment(&content.transform_attributes)
                     || content
                         .inputs
                         .iter()
@@ -157,84 +157,39 @@ pub(super) struct Step {
 }
 
 impl Step {
-    pub(super) fn programs(&self) -> &Arc<Programs> {
-        self.programs.get_or_init(|| {
-            let mut sources: Vec<(&str, ExpressionKind)> = Vec::new();
-            match &self.node.kind {
-                DecisionNodeKind::ExpressionNode { content } => {
-                    sources.extend(
-                        content
-                            .expressions
-                            .iter()
-                            .filter(|e| !e.key.is_empty() && !e.value.is_empty())
-                            .map(|e| (e.value.as_ref(), ExpressionKind::Standard)),
-                    );
-                    sources.extend(
-                        content
-                            .transform_attributes
-                            .input_field
-                            .iter()
-                            .map(|f| (f.as_ref(), ExpressionKind::Standard)),
-                    );
-                }
-                DecisionNodeKind::DecisionTableNode { content } => {
-                    for rule in content.rules.iter() {
-                        for input in content.inputs.iter() {
-                            if let Some(cell) = rule.get(&input.id).filter(|c| !c.is_empty()) {
-                                let kind = match input.field.is_some() {
-                                    true => ExpressionKind::Unary,
-                                    false => ExpressionKind::Standard,
-                                };
-                                sources.push((cell.as_ref(), kind));
-                            }
-                        }
-                        for output in content.outputs.iter() {
-                            if let Some(cell) = rule.get(&output.id).filter(|c| !c.is_empty()) {
-                                sources.push((cell.as_ref(), ExpressionKind::Standard));
-                            }
-                        }
-                    }
-                    sources.extend(
-                        content
-                            .inputs
-                            .iter()
-                            .filter_map(|i| i.field.as_deref())
-                            .map(|f| (f, ExpressionKind::Standard)),
-                    );
-                    sources.extend(
-                        content
-                            .transform_attributes
-                            .input_field
-                            .iter()
-                            .map(|f| (f.as_ref(), ExpressionKind::Standard)),
-                    );
-                }
-                DecisionNodeKind::DecisionNode { content } => {
-                    sources.extend(
-                        content
-                            .transform_attributes
-                            .input_field
-                            .iter()
-                            .map(|f| (f.as_ref(), ExpressionKind::Standard)),
-                    );
-                }
-                DecisionNodeKind::SwitchNode { content } => {
-                    sources.extend(
-                        content
-                            .statements
-                            .iter()
-                            .filter(|s| !s.condition.is_empty())
-                            .map(|s| (s.condition.as_ref(), ExpressionKind::Standard)),
-                    );
-                }
-                _ => {}
-            }
-            Arc::new(Programs::compile(sources))
+    // A selector executes in the caller before dispatch, including when
+    // the callee is missing. Use its session program for effect analysis
+    // and for map lowering so both paths see the same operations.
+    pub(super) fn decision_selector(&self) -> Option<&LaneProgram> {
+        let Kind::Decision(content) = &self.kind else {
+            return None;
+        };
+        let field = content.transform_attributes.input_field.as_deref()?;
+        self.programs().get(field, &ExpressionKind::Standard)?
+    }
+
+    fn selector_programs<'a>(
+        cache: &'a OnceLock<Arc<Programs>>,
+        content: &DecisionNodeContent,
+    ) -> &'a Arc<Programs> {
+        cache.get_or_init(|| {
+            Arc::new(Programs::compile(
+                content
+                    .transform_attributes
+                    .input_field
+                    .iter()
+                    .map(|field| (field.as_ref(), ExpressionKind::Standard)),
+            ))
         })
     }
-}
 
-impl Step {
+    pub(super) fn programs(&self) -> &Arc<Programs> {
+        let Kind::Decision(content) = &self.kind else {
+            unreachable!("only decision selectors need a row session")
+        };
+        Self::selector_programs(&self.programs, content)
+    }
+
     pub(super) fn label(&self) -> &'static str {
         match &self.node.kind {
             DecisionNodeKind::InputNode { .. } => "input",
@@ -282,7 +237,7 @@ impl CompiledGraph {
             });
         }
 
-        let root = Arc::new(Replay::new(&graph).segment(&[], Default::default()));
+        let root = Arc::new(Segment::entry(&graph));
         Ok(Self {
             graph,
             steps,
@@ -384,10 +339,6 @@ impl CompiledGraph {
             .iter()
             .map(|(_, _, fragment)| fragment.trim() == "{}")
             .collect();
-        let fragments: Box<[Arc<str>]> = expanded
-            .iter()
-            .map(|(_, _, fragment)| fragment.clone())
-            .collect();
         let entries: Box<[(Arc<str>, Arc<str>)]> = expanded
             .into_iter()
             .map(|(key, source, _)| (key, source))
@@ -399,7 +350,6 @@ impl CompiledGraph {
                 program: Box::new(program),
                 keys: entries.iter().map(|(k, _)| k.clone()).collect(),
                 entries,
-                fragments,
                 empty,
                 overlapping,
                 opaque,
@@ -517,9 +467,7 @@ impl CompiledGraph {
             DecisionNodeKind::FunctionNode { content } => {
                 Kind::Host(External::Function(content.clone()))
             }
-            DecisionNodeKind::DecisionNode { content } => {
-                Kind::Host(External::Decision(content.clone()))
-            }
+            DecisionNodeKind::DecisionNode { content } => Kind::Decision(content.clone()),
             DecisionNodeKind::CustomNode { content } => {
                 Kind::Host(External::Custom(content.clone()))
             }
@@ -539,6 +487,7 @@ impl CompiledGraph {
                 }
             }
         }
+        let session = OnceLock::new();
         let mut programs: Vec<&LaneProgram> = Vec::new();
         match &kind {
             Kind::Switch { conditions, .. } => {
@@ -554,6 +503,16 @@ impl CompiledGraph {
                     Body::Invalid(_) => {}
                 }
                 programs.extend(transform.input_field.iter().map(|(p, _)| p));
+            }
+            Kind::Decision(content) => {
+                if let Some(field) = content.transform_attributes.input_field.as_deref() {
+                    // Plain selectors stay lazy. A potential assignment must
+                    // participate in the caller's input ownership analysis.
+                    if selector_assignment(&content.transform_attributes) {
+                        let compiled = Step::selector_programs(&session, content);
+                        programs.extend(compiled.get(field, &ExpressionKind::Standard).flatten());
+                    }
+                }
             }
             Kind::Input | Kind::Output | Kind::Host(_) | Kind::Fail(_) => {}
         }
@@ -602,10 +561,10 @@ impl CompiledGraph {
         Step {
             shared_writes: programs.iter().any(|p| p.program().shared_writes),
             node: node.clone(),
-            programs: OnceLock::new(),
+            programs: session,
             item_keys: OnceLock::new(),
             results: OnceLock::new(),
-            nodes: matches!(kind, Kind::Host(_)) || reads.nodes,
+            nodes: matches!(kind, Kind::Host(_) | Kind::Decision(_)) || reads.nodes,
             root: match &kind {
                 Kind::Node {
                     body: Body::Expression { program, .. },

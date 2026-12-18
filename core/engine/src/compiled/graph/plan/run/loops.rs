@@ -125,8 +125,7 @@ impl<'a> Run<'_, 'a> {
         let mut native: Option<(Leaf<'a>, Vec<usize>)> = None;
         let mut head = None;
         let draws = CompiledGraph::draws(body);
-        let row_items =
-            draws || step.shared_writes || (seg.nested.shared_writes && transform.pass_through);
+        let row_items = step.shared_writes || (seg.nested.shared_writes && transform.pass_through);
         #[cfg(test)]
         let row_items = row_items || crate::compiled::controls::Controls::get().row_loops;
         let project = !row_items && CompiledGraph::item_keys(step, body).is_some();
@@ -141,15 +140,19 @@ impl<'a> Run<'_, 'a> {
                 if let Some((records, odd, reordered)) = self.shredded(&leaf, rows) {
                     let (rest, lifted): (Vec<usize>, Vec<usize>) =
                         at.iter().partition(|&&row| Bits::get(&odd, row));
-                    if self.native_loop(
-                        step,
-                        body,
-                        transform.pass_through,
-                        &Items::Records(records),
-                        reordered.then_some(&leaf),
-                        out,
-                        &lifted,
-                    ) {
+                    // Preserve draw order if an irregular list would split
+                    // this invocation into two different evaluation orders.
+                    if (!draws || rest.is_empty())
+                        && self.native_loop(
+                            step,
+                            body,
+                            transform.pass_through,
+                            &Items::Records(records),
+                            reordered.then_some(&leaf),
+                            out,
+                            &lifted,
+                        )
+                    {
                         if rest.is_empty() {
                             return;
                         }
@@ -190,6 +193,7 @@ impl<'a> Run<'_, 'a> {
         // Scoped item reads need row inputs, not row outputs. Keep the
         // original snapshot path for a whole root carrying parent history.
         if !row_items
+            && !draws
             && !transform.pass_through
             && native.is_none()
             && !items.is_empty()
@@ -398,9 +402,14 @@ impl<'a> Run<'_, 'a> {
                 .fail(row, &step.node, Rc::from("Expected an array"));
         }
         let probe = self.probe();
+        let context = &self.host.extensions.context;
+        let streams = CompiledGraph::draws(body).then(|| context.items(&spans.items()));
         let result = CompiledGraph::item_run(
             &mut self.runner,
-            crate::compiled::graph::state::Lane::new(&self.host.extensions.context, probe.as_ref()),
+            crate::compiled::graph::state::Lane::new(
+                streams.as_ref().unwrap_or(context),
+                probe.as_ref(),
+            ),
             step,
             body,
             &data,
@@ -562,7 +571,7 @@ impl<'a> Run<'_, 'a> {
                 None => merged.push((Symbol::from(path.as_ref()), leaf, valued.into())),
                 Some(at) => {
                     let (name, item, present) = merged[at].clone();
-                    if !scalar(&item) {
+                    if !scalar(&item) || !Records::patch_order(&merged, at, &valued) {
                         return None;
                     }
                     let (patch, base) = (leaf.column(), item.column());

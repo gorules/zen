@@ -18,7 +18,7 @@ use crate::compiled::table::{Table, TableIr};
 use crate::policy::blocks::Block;
 use crate::policy::blocks::{AssertionIr, BlockKind, MatchIr};
 use crate::workspace::EvaluationError;
-use schedule::{Blocks, Demand, End, Replay, Segment};
+use schedule::{Blocks, Segment};
 use std::cell::RefCell;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
@@ -78,11 +78,13 @@ impl Native {
     }
 
     fn pick(ir: &MatchIr, conditions: &[Option<LaneProgram>]) -> Option<Box<LaneProgram>> {
-        // Keep scoped arms separate. The selector evaluates only the rows
-        // left open by earlier arms, each with its original program and label.
+        // Fallible arms keep their own expression and source label. Never
+        // rerun conditions to diagnose a failed synthetic selector.
         if conditions.iter().flatten().any(|condition| {
             let program = condition.program();
-            program.needs_scope() || !program.stable()
+            program.needs_scope()
+                || !program.stable()
+                || condition.effects(0).is_none_or(|e| e.may_fail())
         }) {
             return None;
         }
@@ -171,11 +173,9 @@ impl BlockPlan {
 pub(crate) struct PolicyPlan {
     blocks: Blocks,
     plans: Vec<BlockPlan>,
-    roots: Vec<Arc<str>>,
     root: Arc<Segment>,
     special: Shared<(u64, u64), Option<Arc<LaneProgram>>>,
     safe: std::sync::OnceLock<Vec<Iteration>>,
-    quiet: std::sync::OnceLock<Vec<bool>>,
     owners: std::sync::OnceLock<Vec<Option<Arc<str>>>>,
     records: std::sync::OnceLock<bool>,
     record_programs: std::sync::OnceLock<Arc<zen_expression::lane::Programs>>,
@@ -246,15 +246,7 @@ impl PolicyPlan {
     }
 
     pub(crate) fn compile(artifact: &EvalArtifact, roots: Vec<Arc<str>>) -> Self {
-        let blocks = Blocks::new(artifact);
-        let root = Arc::new(
-            Replay {
-                artifact,
-                blocks: &blocks,
-                roots: &roots,
-            }
-            .segment(&[], Default::default()),
-        );
+        let (blocks, entry) = Blocks::new(artifact, &roots);
         let plans = blocks
             .rules
             .iter()
@@ -269,6 +261,7 @@ impl PolicyPlan {
                 iteration: artifact.iteration(rule),
             })
             .collect::<Vec<BlockPlan>>();
+        let root = Segment::compile(&blocks, &plans, entry);
         let (rooted, gates) = rooted::Rooted::compile(artifact, &blocks.rules, &plans);
         Self {
             links: artifact
@@ -280,13 +273,11 @@ impl PolicyPlan {
             gates,
             blocks,
             plans,
-            roots,
             root,
             special: Shared::default(),
             records: Default::default(),
             record_programs: Default::default(),
             safe: std::sync::OnceLock::new(),
-            quiet: std::sync::OnceLock::new(),
             owners: std::sync::OnceLock::new(),
             referable: std::sync::OnceLock::new(),
             fusions: columnar::Fusions::default(),
@@ -325,24 +316,6 @@ impl PolicyPlan {
         let key = (program.program().id, Self::signature(columns));
         self.special.get_or_build(&key, || {
             program.specialize_columns(columns).ok().map(Arc::new)
-        })
-    }
-
-    fn child(&self, artifact: &EvalArtifact, segment: &Segment, demand: Demand) -> Arc<Segment> {
-        let End::Branch { children, .. } = &segment.end else {
-            return Arc::new(Segment::finished());
-        };
-        children.get(&demand, |budget| {
-            let mut path = segment.path.to_vec();
-            path.push(demand.clone());
-            Arc::new(
-                Replay {
-                    artifact,
-                    blocks: &self.blocks,
-                    roots: &self.roots,
-                }
-                .segment(&path, budget),
-            )
         })
     }
 }

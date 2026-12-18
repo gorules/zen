@@ -35,6 +35,12 @@ pub(crate) struct Masked<'a> {
     pub(super) bits: OnceCell<Rc<[u64]>>,
 }
 
+impl<'a> Picked<'a> {
+    pub(crate) fn parts(&self) -> (&Leaf<'a>, &Rc<[usize]>) {
+        (&self.source, &self.positions)
+    }
+}
+
 impl<'a> Masked<'a> {
     pub(crate) fn parts(&self) -> (&Leaf<'a>, &Rc<[u64]>) {
         (&self.inner, &self.mask)

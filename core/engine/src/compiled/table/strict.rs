@@ -1,8 +1,10 @@
 use super::{Column, Table, TableIr};
 use crate::compiled::leaf::{Bits, Leaf, Literal};
-use std::sync::Arc;
-use zen_expression::lane::{Binding, CellEnv, CellSet, Columns, LaneProgram, LaneRunner, Values};
-use zen_expression::Variable;
+use std::sync::{Arc, OnceLock};
+use zen_expression::lane::{
+    Binding, CellEnv, CellSet, Columns, Fault, LaneProgram, LaneRunner, Values,
+};
+use zen_expression::{IsolateError, Variable};
 
 pub(crate) struct Picked {
     pub id: Arc<str>,
@@ -13,22 +15,130 @@ pub(crate) struct Picked {
     filled: Vec<u64>,
 }
 
+/// A strict policy tests columns in vector order but observes errors in
+/// rule order. Save the first reachable fault per unit as cells execute.
+/// A later input can still disqualify an earlier rule, so defer reporting
+/// until all scalar outputs have resolved their first writer.
 pub(crate) struct Matching {
     pub all: Vec<u64>,
-    pub host: Vec<bool>,
-    tested: Vec<(usize, Vec<u64>)>,
+    pub tested: Option<Vec<Vec<u64>>>,
+    faults: Vec<Option<Failure>>,
+    excluded: Vec<bool>,
     count: usize,
+    words: usize,
+}
+
+struct Failure {
+    rule: usize,
+    input: usize,
+    field: bool,
+    fault: Fault,
 }
 
 impl Matching {
-    fn narrow(&mut self, input: usize, bits: Vec<u64>) {
+    fn narrow(&mut self, mut bits: Vec<u64>, blank: &[u64]) {
+        if !self.excluded.is_empty() {
+            for (row, excluded) in bits.chunks_exact_mut(self.words).zip(&self.excluded) {
+                if *excluded {
+                    row.copy_from_slice(blank);
+                }
+            }
+            self.excluded.clear();
+        }
         Bits::and(&mut self.all, &bits);
-        self.tested.push((input, bits));
+        if let Some(tested) = &mut self.tested {
+            tested.push(bits);
+        }
+    }
+
+    fn open(&self, row: usize) -> &[u64] {
+        &self.all[row * self.words..(row + 1) * self.words]
+    }
+
+    fn active(&self, row: usize, rules: &[u64]) -> bool {
+        !self.excluded.get(row).copied().unwrap_or(false)
+            && (self.tested.is_some() || self.open(row).iter().zip(rules).any(|(a, r)| a & r != 0))
+    }
+
+    fn note(&mut self, row: usize, rule: usize, input: usize, field: bool, fault: Fault) {
+        if !Bits::get(self.open(row), rule) {
+            return;
+        }
+        if self.faults.is_empty() {
+            self.faults.resize_with(self.count, || None);
+        }
+        let slot = &mut self.faults[row];
+        if slot
+            .as_ref()
+            .is_none_or(|old| (rule, input) < (old.rule, old.input))
+        {
+            *slot = Some(Failure {
+                rule,
+                input,
+                field,
+                fault,
+            });
+        }
+    }
+
+    fn cell_failure(&mut self, row: usize, input: usize, rules: &[u64], fault: Fault) {
+        if let Some(rule) = Table::next(self.open(row), Some(rules), 0) {
+            self.note(row, rule, input, false, fault);
+        }
+    }
+
+    pub fn field_failure(&mut self, table: &Table, row: usize, input: usize, fault: Fault) {
+        if self.excluded.is_empty() {
+            self.excluded.resize(self.count, false);
+        }
+        self.excluded[row] = true;
+        let blank = table.blank(input);
+        let rule = Bits::rows(self.open(row)).find(|&rule| !Bits::get(blank, rule));
+        if let Some(rule) = rule {
+            self.note(row, rule, input, true, fault);
+        }
+    }
+
+    pub fn report(&self, table: &Table, mut raise: impl FnMut(usize, usize, usize, bool, Fault)) {
+        if self.faults.is_empty() {
+            return;
+        }
+        for (row, failure) in self.faults.iter().enumerate() {
+            let Some(failure) = failure else { continue };
+            let hits = self.open(row);
+            // A first-hit table can stop only after a match AND all scalar
+            // outputs have a value. Later failures are trace-only cells.
+            if !table.gathers()
+                && Table::next(hits, None, 0).is_some_and(|r| r < failure.rule)
+                && table
+                    .picked()
+                    .iter()
+                    .all(|out| out.first(hits) < failure.rule as u32)
+            {
+                continue;
+            }
+            raise(
+                row,
+                failure.rule,
+                failure.input,
+                failure.field,
+                failure.fault.clone(),
+            );
+        }
     }
 }
 
+/// Ranges are indexed for numbers. Only an irregular input needs an exact
+/// unary test for the indexed cells. Other expressions keep their original
+/// compiled programs and run exactly once, including on mixed columns.
+struct Exact {
+    rule: usize,
+    source: Arc<str>,
+    program: OnceLock<Option<Box<LaneProgram>>>,
+}
+
 pub(super) struct Strict {
-    ordered: Vec<bool>,
+    exact: Vec<Vec<Exact>>,
     outputs: Vec<Picked>,
 }
 
@@ -104,7 +214,29 @@ impl Strict {
                 filled,
             });
         }
-        Ok(Strict { ordered, outputs })
+        let exact = ir
+            .inputs
+            .iter()
+            .zip(ordered)
+            .map(|(input, ranged)| {
+                if !ranged {
+                    return Vec::new();
+                }
+                ir.cells(input.id)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(rule, cell)| {
+                        let source = cell?.source()?;
+                        Some(Exact {
+                            rule,
+                            source: Arc::from(source),
+                            program: OnceLock::new(),
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Strict { exact, outputs })
     }
 }
 
@@ -127,24 +259,6 @@ impl Table {
             })
     }
 
-    pub fn program(&self, input: usize, rule: usize) -> Option<&LaneProgram> {
-        match self.columns.get(input) {
-            Some(Column::Plain { cells, owners, .. }) => {
-                cells.get((*owners.get(rule)?)?)?.0.as_ref()
-            }
-            _ => None,
-        }
-    }
-
-    pub fn unparsed(&self, input: usize, rule: usize) -> bool {
-        match self.columns.get(input) {
-            Some(Column::Plain { owners, empty, .. }) => {
-                !Bits::get(empty, rule) && owners.get(rule).is_some_and(Option::is_none)
-            }
-            _ => false,
-        }
-    }
-
     pub fn blank(&self, input: usize) -> &[u64] {
         match self.columns.get(input) {
             Some(Column::Field { empty, .. } | Column::Plain { empty, .. }) => empty,
@@ -156,67 +270,59 @@ impl Table {
         &self,
         input: usize,
         matching: &mut Matching,
-        mut run: impl FnMut(&LaneProgram, &[usize]) -> (Leaf<'l>, F),
+        mut run: impl FnMut(&LaneProgram, &[usize]) -> (Leaf<'l>, F, Vec<(usize, usize, Fault)>),
     ) {
         let Some(Column::Plain { cells, empty, .. }) = self.columns.get(input) else {
             return;
         };
         let words = self.words;
-        let Matching {
-            all, host, count, ..
-        } = &mut *matching;
-        let count = *count;
+        let count = matching.count;
         let mut bits = vec![0u64; count * words];
         bits.chunks_exact_mut(words)
             .for_each(|row| Bits::or(row, empty));
         for (program, rules) in cells {
             let locals: Vec<usize> = (0..count)
-                .filter(|&local| {
-                    !host[local]
-                        && all[local * words..(local + 1) * words]
-                            .iter()
-                            .zip(rules)
-                            .any(|(a, r)| a & r != 0)
-                })
+                .filter(|&local| matching.active(local, rules))
                 .collect();
             if locals.is_empty() {
                 continue;
             }
             let Some(program) = program else {
-                locals.iter().for_each(|&local| host[local] = true);
+                for local in locals {
+                    matching.cell_failure(local, input, rules, Fault::Unsupported("Parse"));
+                }
                 continue;
             };
-            let (leaf, failed) = run(program, &locals);
+            let (leaf, failed, mut faults) = run(program, &locals);
             for (i, &local) in locals.iter().enumerate() {
                 if failed.get(i).copied().unwrap_or(false) {
-                    host[local] = true;
+                    let fault = faults
+                        .iter()
+                        .position(|(at, _, _)| *at == i)
+                        .map(|at| faults.swap_remove(at).2)
+                        .unwrap_or(Fault::Unsupported("policy input"));
+                    matching.cell_failure(local, input, rules, fault);
                 } else if matches!(leaf.get(i), Variable::Bool(true)) {
                     Bits::or(&mut bits[local * words..(local + 1) * words], rules);
                 }
             }
         }
-        matching.narrow(input, bits);
+        matching.narrow(bits, empty);
     }
 
     pub fn picked(&self) -> &[Picked] {
         self.strict.as_ref().map_or(&[], |strict| &strict.outputs)
     }
 
-    pub fn matching(&self, count: usize) -> Matching {
+    pub fn matching(&self, count: usize, extras: bool) -> Matching {
         Matching {
             all: self.open(count),
-            host: vec![false; count],
-            tested: Vec::new(),
+            tested: extras.then(|| Vec::with_capacity(self.columns.len())),
+            faults: Vec::new(),
+            excluded: Vec::new(),
+            words: self.words,
             count,
         }
-    }
-
-    pub fn before(&self, matching: &Matching, input: usize) -> Vec<u64> {
-        let mut all = self.open(matching.count);
-        for (_, bits) in matching.tested.iter().filter(|(at, _)| *at < input) {
-            Bits::and(&mut all, bits);
-        }
-        all
     }
 
     pub fn matched(
@@ -227,41 +333,44 @@ impl Table {
         leaf: &Leaf,
         matching: &mut Matching,
     ) {
-        let Matching {
-            all, host, count, ..
-        } = &mut *matching;
-        let count = *count;
-        let (Some(Column::Field { cells, .. }), Some(strict)) =
+        let (Some(Column::Field { cells, empty, .. }), Some(strict)) =
             (self.columns.get(input), &self.strict)
         else {
             return;
         };
+        let count = matching.count;
         let words = self.words;
         let column = leaf.column();
+        let mut bits = Vec::new();
+        cells.indexed_column(&column, count, &mut bits, context);
         let numeric = matches!(
             column.values,
             Values::Scaled { .. } | Values::I64(_) | Values::Dec(_)
         ) && column.validity.is_none();
-        if strict.ordered.get(input).copied().unwrap_or(false) && !numeric {
-            for (local, hosted) in host.iter_mut().enumerate() {
-                if !column.valid(local) || column.number(local).is_none() {
-                    *hosted = true;
+        let exact = &strict.exact[input];
+        let mut irregular = Vec::new();
+        if !numeric && !exact.is_empty() {
+            for local in 0..count {
+                if !matching.excluded.get(local).copied().unwrap_or(false)
+                    && (!column.valid(local) || column.number(local).is_none())
+                {
+                    irregular.push(local);
+                    bits[local * words..(local + 1) * words].copy_from_slice(empty);
                 }
             }
         }
         if cells.broken().iter().any(|&word| word != 0) {
-            for (local, hosted) in host.iter_mut().enumerate() {
-                if all[local * words..(local + 1) * words]
-                    .iter()
-                    .zip(cells.broken())
-                    .any(|(a, b)| a & b != 0)
-                {
-                    *hosted = true;
+            for local in 0..count {
+                if matching.active(local, cells.broken()) {
+                    matching.cell_failure(
+                        local,
+                        input,
+                        cells.broken(),
+                        Fault::Unsupported("Parse"),
+                    );
                 }
             }
         }
-        let mut bits = Vec::new();
-        cells.indexed_column(&column, count, &mut bits, context);
         let columns = Columns::new(count);
         let env = CellEnv {
             context,
@@ -270,41 +379,83 @@ impl Table {
             bind: &|_| Binding::Row,
         };
         let mut scopes = None;
-        for other in 0..cells.others() {
-            let Some((_, rules)) = cells.other(other) else {
-                continue;
-            };
-            let locals: Vec<usize> = (0..count)
-                .filter(|&local| {
-                    all[local * words..(local + 1) * words]
-                        .iter()
-                        .zip(rules)
-                        .any(|(a, r)| a & r != 0)
-                })
-                .collect();
-            if locals.is_empty() {
-                continue;
-            }
+        let mut test = |program: &LaneProgram,
+                        locals: &[usize],
+                        sink: &mut dyn FnMut(usize, Result<bool, Fault>)| {
             let scopes = scopes.get_or_insert_with(|| {
                 CellSet::scopes(
                     &(0..count).map(|local| leaf.get(local)).collect::<Vec<_>>(),
                     &env,
                 )
             });
-            cells.test(
-                runner,
-                other,
+            runner.evaluate_bound(
+                program,
+                context,
                 scopes,
-                &env,
-                &locals,
-                |local, pass| match pass {
-                    None => host[local] = true,
-                    Some(true) => Bits::or(&mut bits[local * words..(local + 1) * words], rules),
-                    Some(false) => {}
+                &columns,
+                env.bind,
+                Some(locals),
+                |local, result| {
+                    let outcome = match result {
+                        Ok(values) => Ok(matches!(values.as_slice(), [Variable::Bool(true)])),
+                        Err((_, IsolateError::VMError { source })) => Err(Fault::Vm(source)),
+                        Err(_) => Err(Fault::Unsupported("policy unary input")),
+                    };
+                    sink(local, outcome);
                 },
             );
+        };
+        if !irregular.is_empty() {
+            for check in exact {
+                let rule = check.rule;
+                if cells.owner(rule).is_some() || Bits::get(cells.broken(), rule) {
+                    continue;
+                }
+                let locals: Vec<usize> = irregular
+                    .iter()
+                    .copied()
+                    .filter(|&local| {
+                        matching.tested.is_some() || Bits::get(matching.open(local), rule)
+                    })
+                    .collect();
+                if locals.is_empty() {
+                    continue;
+                }
+                let program = check
+                    .program
+                    .get_or_init(|| LaneProgram::unary(&check.source).ok().map(Box::new));
+                let Some(program) = program else {
+                    for local in locals {
+                        matching.note(local, rule, input, false, Fault::Unsupported("Parse"));
+                    }
+                    continue;
+                };
+                test(program, &locals, &mut |local, outcome| match outcome {
+                    Ok(true) => {
+                        Bits::set(&mut bits[local * words..(local + 1) * words], rule, true)
+                    }
+                    Ok(false) => {}
+                    Err(fault) => matching.note(local, rule, input, false, fault),
+                });
+            }
         }
-        matching.narrow(input, bits);
+        for other in 0..cells.others() {
+            let Some((program, rules)) = cells.other(other) else {
+                continue;
+            };
+            let locals: Vec<usize> = (0..count)
+                .filter(|&local| matching.active(local, rules))
+                .collect();
+            if locals.is_empty() {
+                continue;
+            }
+            test(program, &locals, &mut |local, outcome| match outcome {
+                Ok(true) => Bits::or(&mut bits[local * words..(local + 1) * words], rules),
+                Ok(false) => {}
+                Err(fault) => matching.cell_failure(local, input, rules, fault),
+            });
+        }
+        matching.narrow(bits, empty);
     }
 
     pub fn gathers(&self) -> bool {

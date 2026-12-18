@@ -1,7 +1,6 @@
 use super::collect::{Fact, Level, Record, Slot, Template};
 use super::rows::RowWriter;
 use crate::compiled::graph::data::{Data, Keys, Layer};
-use crate::compiled::host::graph::walker::GraphWalker;
 use crate::compiled::merge::Merge;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -535,7 +534,7 @@ impl<'a> Traces<'a> {
                 .collect();
             let merged = event.input_projection(
                 position,
-                GraphWalker::merge_values(
+                crate::compiled::merge::merge_values(
                     parents
                         .iter()
                         .filter_map(|p| outputs.get(*p as usize)?.as_ref()),
@@ -1742,7 +1741,7 @@ impl<'a> Traces<'a> {
             .iter()
             .filter_map(|p| self.value(walk, *p))
             .collect();
-        GraphWalker::merge_values(values.iter())
+        crate::compiled::merge::merge_values(values.iter())
     }
 
     fn decoded(&self, walk: &mut Walk, slots: &[Slot]) -> Option<Variable> {

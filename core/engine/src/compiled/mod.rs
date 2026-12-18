@@ -85,3 +85,5 @@ impl Engine {
         self == Engine::Compiled
     }
 }
+
+mod vm;

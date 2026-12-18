@@ -20,9 +20,6 @@ impl CompiledGraph {
         mut walked: Option<&mut Vec<Fact>>,
     ) -> Vec<Result<Variable, NodeError>> {
         let responses = match external {
-            External::Decision(content) => {
-                return Self::nested(step, content, inputs, nodes, extensions, walked, false).await;
-            }
             External::Function(content) => {
                 let config = NodeContextConfig {
                     trace: walked.is_some(),

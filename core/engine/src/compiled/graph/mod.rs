@@ -12,7 +12,7 @@ mod schedule;
 mod schema;
 
 use crate::compiled::content::Content;
-use crate::compiled::host::graph::walker::StableDiDecisionGraph;
+use crate::compiled::host::graph::graph::StableDiDecisionGraph;
 use crate::{DecisionGraphValidationError, EvaluationError};
 use schedule::Segment;
 use state::Host;

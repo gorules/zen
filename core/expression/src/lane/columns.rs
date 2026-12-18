@@ -648,6 +648,67 @@ impl<'a> std::ops::Index<usize> for Columns<'a> {
 }
 
 impl<'a> Columns<'a> {
+    /// Borrow a range of a dense physical layout. Dictionary keys are
+    /// local to the window. The dictionary and string payloads stay shared.
+    /// Struct and list descriptors have their own child coordinates and
+    /// stay on the segmented execution path.
+    pub fn window(&self, rows: std::ops::Range<usize>) -> Option<Self> {
+        if rows.start > rows.end || rows.end > self.rows {
+            return None;
+        }
+        let mut result = Self::with_capacity(rows.len(), self.len());
+        let a = rows.start;
+        let b = rows.end;
+        for &(name, column) in self.iter() {
+            use Values::*;
+            let column = column.resolved();
+            if column.len() < b {
+                return None;
+            }
+            let validity = match column.validity {
+                Some((bits, offset)) => Some((bits, offset.checked_add(a)?)),
+                None => None,
+            };
+            let values = match column.values {
+                Dec(v) => Dec(&v[a..b]),
+                I64(v) => I64(&v[a..b]),
+                F64(v) => F64(&v[a..b]),
+                Date(v) => Date(&v[a..b]),
+                Scaled { mant, scale } => Scaled {
+                    mant: &mant[a..b],
+                    scale: scale.get(a..b)?,
+                },
+                Bool { bits, offset } => Bool {
+                    bits: &bits[..(offset + b).div_ceil(64)],
+                    offset: offset + a,
+                },
+                Utf8 { offsets, data } => Utf8 {
+                    offsets: offsets.get(a..=b)?,
+                    data,
+                },
+                LargeUtf8 { offsets, data } => LargeUtf8 {
+                    offsets: offsets.get(a..=b)?,
+                    data,
+                },
+                Text { offsets, data } => Text {
+                    offsets: offsets.get(a..=b)?,
+                    data,
+                },
+                Strs(v) => Strs(&v[a..b]),
+                Dict { keys, values } => Dict {
+                    keys: &keys[a..b],
+                    values,
+                },
+                Any(v) => Any(&v[a..b]),
+                List { .. } | Struct { .. } | Decimal128(_) | Temporal(_) | Float64(_) => {
+                    return None
+                }
+            };
+            result.columns.push((name, Column { values, validity }));
+        }
+        Some(result)
+    }
+
     pub fn new(rows: usize) -> Self {
         Self::with_capacity(rows, 0)
     }

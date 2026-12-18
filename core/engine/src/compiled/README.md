@@ -10,6 +10,20 @@ The same flag applies to single, batch and native column calls. A bulk caller th
 
 A selection maps compact rows to their original positions. Use that mapping both to pick the evaluation context, including random streams, and to place results, failures and traces. The graph and policy schedules share this contract while keeping their own traversal rules.
 
+## Executable program
+
+The [VM](vm.rs) dispatches an array of instructions indexed into typed operand pools. It enters a frame with a row selection, advances the program counter, retires registers after their last read and transfers control at a branch or return. A failed row leaves the active set. Graph and policy compilers decide which instruction to emit. The storage bindings implement individual instructions.
+
+| Producer | Execution state | Control transfer |
+|---|---|---|
+| [Graph linker](graph/plan/run/tape.rs) | [Registers, masks and prior results](graph/plan/run/machine.rs) | Switch outcomes select successor blocks. Calls return result slots to the caller. |
+| [Policy compiler](policy/schedule.rs) | [Columns and member offsets](policy/columnar/bytecode.rs) | A selected arm or rule demands a set of writers before publication. |
+| The same policy compiler | [Identity-preserving receivers](policy/columnar/records.rs) | A pending selection stays with its receiver during a demand. The shared program counter issues each instruction for the remaining receivers. |
+
+An unobserved graph can embed stable Lane code across a direct call. [Last uses](graph/plan/run/liveness.rs) include reads through masks and outputs visible to the caller. Tracing or a tighter depth limit can require separate instructions. The frame selects its code before starting. A compilation refusal can change the physical representation. A runtime error cannot restart the block.
+
+The input adapter can split independent work into aligned tiles. Every tile carries its original random-stream coordinates. [Output assembly](output.rs) joins compatible tiles by position and rebases offsets for lists of records. Different layouts preserve the distinction between an omitted field and a retained null.
+
 ## Where a change belongs
 
 | Concern | Owner |
@@ -27,7 +41,7 @@ Prefer an operation on a selection of columns. When a consumer needs an object, 
 
 ## Graphs
 
-The schedule emits steps and their immediate predecessors until a switch requires a choice. Rows with the same choice can share a continuation. The visible history is a prefix of the execution order. Storing each step's entire prefix would retain 499,500 preceding IDs for 1,000 straight-line steps.
+The graph compiler holds an immutable source graph and a cursor over reachable edges. It emits steps and their immediate predecessors until a switch requires a choice. Rows with the same choice can share a continuation. [Exclusive branches](graph/plan/diamonds.rs) can reconverge through masked instructions when their continuation cannot distinguish the branch histories. Multi-hit, observable history and ordered effects retain separate paths. The visible history is a prefix of the execution order. Storing each step's entire prefix would retain 499,500 preceding IDs for 1,000 straight-line steps.
 
 [Views](graph/plan/view.rs) describe the object the next node can read. The [store](graph/plan/run/store.rs) supplies values and masks. A nullable column alone cannot distinguish a missing path, an explicit null and a present object with no surviving leaves. Keep structural presence when projecting a child or flattening a record. Field insertion order can affect `keys()` and must survive joins even when serialized object order is irrelevant.
 
@@ -79,6 +93,8 @@ Dense graph loops reuse the source order. A gap requires a gather, and a consume
 
 ### Borrowing across calls
 
+[Resolution](graph/plan/subgraphs.rs) binds each reachable decision key once per invocation. A failed lookup faults only a call that reaches it. A recursive definition cannot own a cache entry that points back to itself. `Call` passes bound columns, `MapCall` adds item offsets, and `Invoke` adapts a dynamic receiver. All three carry the enclosing program's definitions into the child. A dynamic receiver can need owned rows and a new layout specialization.
+
 A compiled child binds the parent’s leaf handles and presence masks to its input slots. Returned leaves have the same lifetime as the caller. A projection of an unchanged field can therefore return the input buffer directly. The child owns its execution state, errors and trace events. Bind parent history only when a child can read it.
 
 [Scalar projections](leaf/projection.rs) pass dictionary indices and compact validity to Lane for supported encodings. A kernel computing selection flags receives a consuming view with private storage. It cannot get a row or a dense buffer through that view. Use `borrowed()` to inspect an existing buffer, `lane_column()` for a Lane input, and `column()` when a consumer needs contiguous values. An indexed view can still allocate indices and masks. A host call, an unsupported encoding or an observable shared write can still require owned values.
@@ -91,7 +107,7 @@ Use the isolated `columnar_composition` test for movement assertions. The ignore
 
 Single calls, batches, imports and column calls reuse the policy artifact validated for the current database snapshot. A different snapshot must validate the import closure again. A homogeneous batch borrows its original requests. A mixed batch keeps first-seen policy order and maps results to original positions.
 
-The read plan expands unconditional dependencies. A `Select` determines which arm or cells apply. Their conditional dependencies become eligible only after that choice. A `Commit` writes the selected units. A read of a reference can observe an update to the target without demanding every writer that could later change that target.
+The compiler resolves imported names and longest-prefix dependencies to local writer indices. The read plan expands unconditional dependencies. A `Match` or `Lookup` determines which arm or cells apply. Their conditional dependencies become eligible only after that choice. `Commit` or `Write` publishes the selected units. A read of a reference can observe an update to the target without demanding every writer that could later change that target.
 
 [Access](policy/columnar/access.rs) combines the scheduler's dependencies with owner, member and reference effects to decide which events may cross each other. Overlapping writes and reads preserve their order. Gates, draws, unknown scopes and unresolved member sharing constrain movement. [Fusion](policy/columnar/fuse.rs) checks whether a group can execute together. Adjacent fusion and movement have different preconditions. A rejected optimization leaves the original schedule available on columns.
 
@@ -114,6 +130,7 @@ Graph layout caches and continuation trees have admission limits. A full budget 
 
 ## Checking a change
 
+* [Instruction tests](vm/tests.rs) assert the executed paths as well as results, including dynamic loaders, observed calls, conditional imports, nested lists and tile boundaries.
 * [Compiled API tests](../../tests/compiled_api.rs) cover version routing, dynamic imports and irregular columns. [Subdecision tests](../../tests/columnar_subdecisions.rs) cover child calls with tracing on and off.
 * [Test controls](controls.rs) compare physical paths against the same logical answers. They are thread-local and test-only. Poll the full evaluation future on the same thread.
 * [Version parity](../../tests/version_parity.rs) and [policy parity](../../tests/policy_parity.rs) exercise public entry points. Check equivalent inputs, neighboring failures, repeated calls, trace settings and mask boundaries. Compare arrays in order and distinguish missing from null. A success on only one side is a finding.

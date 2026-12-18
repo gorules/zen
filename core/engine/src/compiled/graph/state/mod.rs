@@ -6,7 +6,6 @@ mod trace;
 use crate::compiled::bound::{Bound, Scopes};
 use crate::compiled::content::Content;
 use crate::compiled::graph::data::Data;
-use crate::compiled::graph::schedule::{End, Outcome, Replay, Segment};
 use crate::compiled::graph::step::Slot;
 use crate::compiled::graph::{data, CompiledGraph, Step};
 use crate::compiled::host::NodeHandlerExtensions;
@@ -41,21 +40,6 @@ impl<'r> Lane<'r> {
 }
 
 impl CompiledGraph {
-    pub(in crate::compiled::graph) fn child(
-        &self,
-        segment: &Segment,
-        outcome: Outcome,
-    ) -> Arc<Segment> {
-        let End::Switch { children, .. } = &segment.end else {
-            return self.root.clone();
-        };
-        children.get(&outcome, |budget| {
-            let mut path = segment.path.to_vec();
-            path.push(outcome.clone());
-            Arc::new(Replay::new(&self.graph).segment(&path, budget))
-        })
-    }
-
     pub(in crate::compiled::graph) fn step_at(&self, nid: NodeIndex) -> Option<&Step> {
         self.steps.get(nid.index())?.as_ref().map(Slot::step)
     }

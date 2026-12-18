@@ -1,5 +1,6 @@
 use super::call::Row;
 use super::call::{Call, Load};
+use super::plan::subgraphs::Subgraphs;
 use super::{CompiledGraph, Step};
 use crate::compiled::content::Content;
 use crate::compiled::core::list::Spans;
@@ -14,6 +15,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::decision::{CustomNodeContent, DecisionNodeContent, TransformExecutionMode};
+
+// A native plan owns the output merge. It may also have selected the
+// argument already. Keep selection and commit ownership explicit so that
+// a row adapter can never run either transformation twice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallBoundary {
+    Node,
+    SelectArgument,
+    SelectedItems,
+}
 
 pub(crate) enum Failure {
     Loader(LoaderError),
@@ -41,13 +52,6 @@ impl Failure {
 }
 
 impl CompiledGraph {
-    pub(super) async fn resolve(
-        content: &DecisionNodeContent,
-        extensions: &NodeHandlerExtensions,
-    ) -> Result<Arc<Content>, Failure> {
-        Self::resolve_key(&content.key, extensions).await
-    }
-
     pub(super) async fn resolve_key(
         key: &str,
         extensions: &NodeHandlerExtensions,
@@ -71,6 +75,7 @@ impl CompiledGraph {
         step: &Step,
         content: &DecisionNodeContent,
         graph: &Arc<Content>,
+        links: Option<&Arc<Subgraphs>>,
         inputs: &[Variable],
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
@@ -110,7 +115,7 @@ impl CompiledGraph {
             function_runtime: Default::default(),
             ..call.sub_extensions(&content, &extensions.context)
         };
-        Box::pin(compiled.nested_rows(&content, &extensions, inputs, nodes, walked))
+        Box::pin(compiled.nested_rows(&content, &extensions, inputs, nodes, walked, links))
             .await
             .into_iter()
             .map(|result| result.map_err(|error| fault(error.to_string().into())))
@@ -124,9 +129,9 @@ impl CompiledGraph {
         nodes: &[Option<Variable>],
         extensions: &NodeHandlerExtensions,
         walked: Option<&mut Vec<Fact>>,
-        // A planned loop already selected the list and will commit the
-        // wrapped result through its normal column merge.
-        selected_lists: bool,
+        boundary: CallBoundary,
+        linked: Result<&Arc<Content>, &Arc<Failure>>,
+        links: Option<&Arc<Subgraphs>>,
     ) -> Vec<Result<Variable, NodeError>> {
         let attributes = &content.transform_attributes;
         let looped = matches!(attributes.execution_mode, TransformExecutionMode::Loop);
@@ -136,7 +141,11 @@ impl CompiledGraph {
         let mut spans = Spans::new(inputs.len());
         for (row, input) in inputs.iter().enumerate() {
             let parent = nodes.get(row).cloned().flatten();
-            let source = match attributes.input_field.as_ref().filter(|_| !selected_lists) {
+            let source = match attributes
+                .input_field
+                .as_ref()
+                .filter(|_| boundary != CallBoundary::SelectedItems)
+            {
                 None => input.clone(),
                 Some(_) => {
                     let caller = Row {
@@ -177,10 +186,15 @@ impl CompiledGraph {
             spans.finish_row(row, calls.len());
             results.push(Ok(Variable::Null));
         }
-        let graph = match calls.is_empty() {
-            true => None,
-            false => Some(Self::resolve(content, extensions).await),
-        };
+        // Dynamic arguments and row-owned receivers change the call
+        // convention, not the target. Use the same linked definition
+        // chosen when binding the enclosing program.
+        let graph = (!calls.is_empty()).then(|| {
+            if linked.is_ok() {
+                crate::compiled::census::Census::movement("linked row call", calls.len(), 0);
+            }
+            linked.cloned()
+        });
         let mut child_facts = walked.as_ref().map(|_| Vec::with_capacity(calls.len()));
         let outputs = match graph {
             None => Vec::new(),
@@ -210,6 +224,7 @@ impl CompiledGraph {
                         step,
                         content,
                         &graph,
+                        links,
                         &calls[batch.clone()],
                         &parents[batch],
                         &scoped,
@@ -270,7 +285,7 @@ impl CompiledGraph {
             };
             produced.for_each(drop);
             results[row] = value.map(|value| {
-                if selected_lists {
+                if boundary != CallBoundary::Node {
                     return value;
                 }
                 Attributes::finish(

@@ -14,6 +14,9 @@ mod ops;
 mod output;
 mod plan;
 mod program;
+mod region;
+#[doc(hidden)]
+pub use region::{Region, Wire};
 pub(crate) mod scaled;
 mod session;
 mod source;
@@ -113,6 +116,20 @@ impl LaneProgram {
     /// Properties of the original expression or output before specialization.
     pub fn effects(&self, index: usize) -> Option<Effects> {
         self.plan.effects(index)
+    }
+
+    /// Conservative set of plain assignment targets, including writes in
+    /// closures and guarded branches. A caller still needs to prove that
+    /// these names cannot escape its expression scope. Dotted, computed or
+    /// reserved targets have no such representation.
+    pub fn local_assignments(&self) -> Option<Vec<&str>> {
+        self.plan.local_assignments()
+    }
+
+    /// Can a read observe a binding supplied by an earlier expression?
+    /// Assignments shadow only subsequent reads in that same sequence.
+    pub fn observes_local(&self, name: &str) -> bool {
+        self.plan.observes_local(name)
     }
 
     pub fn labels(&self) -> &[u64] {

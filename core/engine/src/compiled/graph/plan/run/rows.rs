@@ -3,7 +3,7 @@ use super::Run;
 use crate::compiled::census::Census;
 use crate::compiled::graph::data::{Data, Layer};
 use crate::compiled::graph::plan::view::{Node, Ref, M};
-use crate::compiled::graph::plan::{RowsOp, SegPlan};
+use crate::compiled::graph::plan::{Invoke, RowsOp, SegPlan};
 use crate::compiled::graph::{CompiledGraph, External, Kind};
 use crate::compiled::host::NodeError;
 use crate::compiled::leaf::Mask;
@@ -292,6 +292,40 @@ impl<'r, 'a> Run<'r, 'a> {
             None => Vec::new(),
         };
         (at, inputs, objects)
+    }
+
+    // Row-owned aliases, schema validation and dynamic selectors require
+    // whole receivers. Bind them once, then call the linked graph program.
+    pub(super) async fn receiver(
+        &mut self,
+        seg: &SegPlan,
+        call: &Invoke,
+        positions: Option<&Rc<[usize]>>,
+    ) {
+        let op = &call.receiver;
+        let step = self.graph.step_at(op.node).expect("bound decision");
+        let (at, inputs, nodes) = self.inputs(seg, Some(&op.view), &op.nodes, positions);
+        let extensions = self.host.extensions;
+        let scoped = extensions.scoped(extensions.context.rows(&at));
+        let mut walked = self.trace.is_some().then(|| Vec::with_capacity(at.len()));
+        let results = CompiledGraph::nested(
+            step,
+            &call.target,
+            &inputs,
+            &nodes,
+            &scoped,
+            walked.as_mut(),
+            crate::compiled::graph::batched::CallBoundary::Node,
+            call.callee.as_ref(),
+            seg.nested.subgraphs.as_ref(),
+        )
+        .await;
+        let values: Rc<[Variable]> = self.settle(results, &at).into();
+        if let Some(walked) = walked {
+            let output = Data::plain((0..values.len()).collect(), values.clone());
+            self.hosted_rows(op.node, &at, &output, walked);
+        }
+        self.store.slots[op.out as usize] = Some(self.store.place(Leaf::Any(values), positions));
     }
 
     pub(super) async fn rows(

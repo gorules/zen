@@ -447,21 +447,22 @@ impl Plan {
         graph: &CompiledGraph,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
-        input: crate::compiled::input::Input<'a, 'a, '_>,
+        input: crate::compiled::input::Input<'a, '_, '_>,
         admitted: Admitted<'a>,
         traced: bool,
-        parents: Option<super::Parents<'_>>,
+        receiver: Option<crate::compiled::graph::plan::Receiver<'_>>,
     ) -> PlanOutcome<'a> {
         let columns = input.columns;
         let given = input.originals;
-        let whole = given.is_some();
         let Admitted { failures, dated } = admitted;
         let indexes: Vec<usize> = dated.iter().map(|(index, _)| *index).collect();
-        let subgraphs = match Subgraphs::wanted(graph) {
-            true => Some(Arc::new(
+        let parents = receiver.as_ref().map(|r| r.parents);
+        let subgraphs = match (Subgraphs::wanted(graph), receiver.and_then(|r| r.links)) {
+            (false, _) => None,
+            (true, Some(links)) => Some(links.clone()),
+            (true, None) => Some(Arc::new(
                 Box::pin(Subgraphs::resolve(graph, extensions)).await,
             )),
-            false => None,
         };
         let Some((layout, root)) = self.root(
             graph,
@@ -480,34 +481,90 @@ impl Plan {
         if top {
             crate::compiled::trace::count_run();
         }
-        let opaque = root.ops.iter().any(|op| {
-            matches!(
-                op,
-                crate::compiled::graph::plan::Op::Rows(_)
-                    | crate::compiled::graph::plan::Op::Child(_)
-                    | crate::compiled::graph::plan::Op::EachChild(_)
+        // Bind loaders and validate inputs once, outside the tile loop.
+        // Opaque calls may observe execution order across rows. Batched
+        // traces use a single TraceBatch as their public response.
+        if top
+            && columns.rows > crate::compiled::vm::WIDTH
+            && (!traced || given.is_none())
+            && failures.is_empty()
+            && dated.is_empty()
+            && !root.nested.shared_writes
+            && Subgraphs::independent(graph, subgraphs.as_deref())
+        {
+            if let Some(tiles) = crate::compiled::vm::tiles(columns, input.context) {
+                let mut parts = Vec::new();
+                let mut start = 0;
+                for (tile, selection) in tiles {
+                    let scoped = extensions.scoped(selection.context);
+                    let originals = given.map(|rows| &rows[start..start + tile.rows]);
+                    parts.push(
+                        Self::run_function(
+                            graph,
+                            content,
+                            &scoped,
+                            &layout,
+                            root,
+                            &tile,
+                            originals,
+                            Admitted::default(),
+                            traced,
+                            None,
+                        )
+                        .await,
+                    );
+                    start += tile.rows;
+                }
+                return PlanOutcome::Done(ColumnarOutput::concatenate(parts));
+            }
+        }
+        PlanOutcome::Done(
+            Self::run_function(
+                graph,
+                content,
+                extensions,
+                &layout,
+                root,
+                columns,
+                given,
+                Admitted { failures, dated },
+                traced,
+                parents,
             )
-        });
+            .await,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_function<'a>(
+        graph: &CompiledGraph,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        layout: &super::Layout,
+        root: &Arc<super::SegPlan>,
+        columns: &Columns<'a>,
+        given: Option<&[zen_expression::Variable]>,
+        admitted: Admitted<'a>,
+        traced: bool,
+        parents: Option<super::Parents<'_>>,
+    ) -> ColumnarOutput<'a> {
+        let whole = given.is_some();
+        let top = parents.is_none() && extensions.depth == 0;
+        let Admitted { failures, dated } = admitted;
+        let plain = dated.is_empty();
+        let opaque = root.pool.opaque();
         // Host calls can observe aliases, and a merge treats a shared
         // receiver differently from two equal snapshots (notably for nulls).
         // Reuse snapshots only when no operation can observe their identity.
         let read_only = top && !root.nested.shared_writes;
-        let share_snapshots = read_only
-            && !opaque
-            && !root.ops.iter().any(|op| {
-                use crate::compiled::graph::plan::Op;
-                matches!(
-                    op,
-                    Op::MergeRows { .. } | Op::Join { .. } | Op::Equal { .. }
-                )
-            });
+        let share_snapshots = read_only && !opaque && !root.pool.structural();
         let mut store = Store::new(root, columns, dated);
         for (row, error) in failures {
             store.errors.set(row, error);
         }
         let mut run = Run {
             graph,
-            layout: &layout,
+            layout,
             read_only,
             share_snapshots,
             runner: CompiledGraph::RUNNER
@@ -537,7 +594,7 @@ impl Plan {
                     });
                 let hosted_rows = opaque || graph.compiled_steps().any(|step| step.nodes);
                 let lazy = !overlapping && !hosted_rows;
-                let source = match (given, lazy && indexes.is_empty(), indexes.is_empty()) {
+                let source = match (given, lazy && plain, plain) {
                     (Some(given), _, plain) => super::trace::Source::Rows {
                         requests: if parents.is_some() && root.nested.shared_writes {
                             // A child writes into the parent's row. Snapshot
@@ -566,7 +623,7 @@ impl Plan {
             nested: false,
         };
         if run.trace.is_some() || run.store.errors.generation() < run.store.rows {
-            run.walk(root.clone()).await;
+            run.execute(root.clone()).await;
         }
         let Run {
             runner,
@@ -594,7 +651,7 @@ impl Plan {
             }
             _ => output,
         };
-        PlanOutcome::Done(output)
+        output
     }
 }
 

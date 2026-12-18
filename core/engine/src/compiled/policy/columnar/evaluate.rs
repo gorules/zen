@@ -287,6 +287,38 @@ impl PolicyPlan {
         if columns.rows != 0 && !self.needs_records(artifact) && layout::irregular(self, columns) {
             return self.evaluate_layouts(artifact, policy_path, goals, columns, context, traced);
         }
+        if let Some(tiles) = crate::compiled::vm::tiles(columns, context) {
+            let mut parts = Vec::new();
+            let mut observations = Vec::new();
+            for (tile, selection) in tiles {
+                let (output, mut traces) = self.execute_tile(
+                    artifact,
+                    policy_path,
+                    goals,
+                    &tile,
+                    &selection.context,
+                    traced,
+                );
+                if traced {
+                    traces.resize_with(tile.rows, || None);
+                    observations.append(&mut traces);
+                }
+                parts.push(output);
+            }
+            return (ColumnarOutput::concatenate(parts), observations);
+        }
+        self.execute_tile(artifact, policy_path, goals, columns, context, traced)
+    }
+
+    fn execute_tile<'a>(
+        &self,
+        artifact: &EvalArtifact,
+        policy_path: &Arc<str>,
+        goals: &[Arc<str>],
+        columns: &Columns<'a>,
+        context: &EvaluationContext,
+        traced: bool,
+    ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
         let uniform = |_| traced;
         let tracing = traced.then_some(Tracing {
             extras: false,
@@ -570,7 +602,7 @@ impl PolicyPlan {
             let runner = &mut runner;
             let mut pass = Pass {
                 plan: self,
-                step: super::Step::Chained(0, Arc::new(Vec::new())),
+                step: self.root.clone(),
                 artifact,
                 sheet,
                 runner,
@@ -607,7 +639,8 @@ impl PolicyPlan {
                         .collect()
                 }),
             };
-            pass.walk(self.root.clone(), live);
+            crate::compiled::vm::execute_sync(&mut pass, self.root.clone(), live)
+                .expect("policy kernels report row errors in the frame");
             for &(row, why) in pass.fallback.reasons() {
                 if pass.state.failures.is_none(row) {
                     pass.state

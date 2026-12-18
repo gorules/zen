@@ -6,26 +6,14 @@ use zen_expression::Variable;
 
 #[derive(Debug)]
 pub(crate) enum Store {
-    Scaled {
-        mant: Vec<i64>,
-        scale: Vec<u8>,
-    },
+    Scaled { mant: Vec<i64>, scale: Vec<u8> },
     Dec(Vec<Decimal>),
     Bool(Vec<u64>),
-    Text {
-        offsets: Vec<i32>,
-        data: String,
-    },
-    Coded {
-        codes: Rc<[i32]>,
-        dict: Rc<Dict>,
-    },
+    Text { offsets: Vec<i32>, data: String },
+    Coded { codes: Rc<[i32]>, dict: Rc<Dict> },
     Any(Vec<Variable>),
     Date(Vec<Option<chrono::DateTime<chrono_tz::Tz>>>),
-    List {
-        offsets: Vec<i32>,
-        child: Box<Array>,
-    },
+    List { offsets: Vec<i32>, child: Rc<Array> },
 }
 
 impl Store {
@@ -141,7 +129,7 @@ impl Array {
         };
         Some(Store::List {
             offsets: ends(out.offsets())?,
-            child: Box::new(child),
+            child: Rc::new(child),
         })
     }
 
@@ -253,7 +241,7 @@ impl Array {
             rows: offsets.len() - 1,
             values: Store::List {
                 offsets,
-                child: Box::new(child),
+                child: Rc::new(child),
             },
             valid: None,
         }
@@ -346,7 +334,7 @@ impl Array {
         }
         Some(Store::List {
             offsets: ends,
-            child: Box::new(Self::gather(&child.column(), &items)),
+            child: Rc::new(Self::gather(&child.column(), &items)),
         })
     }
 

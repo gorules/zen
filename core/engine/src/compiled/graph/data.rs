@@ -1,4 +1,3 @@
-use crate::compiled::host::graph::walker::GraphWalker;
 use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf, Mask};
 use crate::compiled::leaf::{Nest, Nested, Segments};
 use crate::compiled::merge::Merge;
@@ -1083,7 +1082,9 @@ impl<'a> Data<'a> {
             _ => {
                 let materialized = Self::shared(&parents);
                 let values: Col = (0..rows.len())
-                    .map(|row| GraphWalker::merge_values(materialized.iter().map(|m| &m[row])))
+                    .map(|row| {
+                        crate::compiled::merge::merge_values(materialized.iter().map(|m| &m[row]))
+                    })
                     .collect();
                 Data::plain(rows.clone(), values)
             }

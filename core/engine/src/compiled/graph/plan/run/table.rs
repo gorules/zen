@@ -78,21 +78,23 @@ impl<'a> Run<'_, 'a> {
                 .collect(),
             false => Vec::new(),
         };
-        let parts: Vec<Option<Vec<(&str, Column)>>> = match held.iter().any(Option::is_some) {
-            true => held.iter().map(|r| r.as_ref().map(|r| r.parts())).collect(),
-            false => Vec::new(),
+        let domains: Vec<_> = if held.iter().any(Option::is_some) {
+            held.iter()
+                .map(|r| r.as_ref().map(|r| r.domain()))
+                .collect()
+        } else {
+            Vec::new()
         };
-        let items: Vec<Option<Column>> = held
+        let items: Vec<_> = domains
             .iter()
-            .zip(&parts)
-            .map(|(r, p)| Some(r.as_ref()?.item(p.as_ref()?)))
+            .map(|d| d.as_ref().map(|d| d.item()))
             .collect();
         let views: Vec<Option<Column>> = leaves
             .iter()
             .enumerate()
             .map(|(at, leaf)| {
                 match (
-                    held.get(at).and_then(Option::as_ref),
+                    domains.get(at).and_then(Option::as_ref),
                     items.get(at).and_then(Option::as_ref),
                 ) {
                     (Some(record), Some(item)) => Some(record.list(item)),

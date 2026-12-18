@@ -3,6 +3,7 @@
 use super::*;
 use crate::compiled::graph::plan;
 use crate::compiled::vm::{Code, Edges, Machine};
+use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ pub(super) struct Activation {
     // Inside an arm this is its execution mask. At a first-hit terminator
     // it contains only the rows that still need another predicate.
     selected: Option<Rc<[usize]>>,
-    hits: Vec<Option<Rc<[u64]>>>,
+    hits: SmallVec<[Option<Rc<[u64]>>; 2]>,
 }
 
 impl Activation {
@@ -44,9 +45,9 @@ impl<'a> Machine for Run<'_, 'a> {
         let live = self.alive(entered.clone(), &mut seen);
         let specialized = seg.specialized(self);
         let hits = match &seg.end {
-            SegEnd::Finish(_) => Vec::new(),
+            SegEnd::Finish(_) => SmallVec::new(),
             SegEnd::Switch { ids, always, .. } => {
-                let mut hits = vec![None; ids.len()];
+                let mut hits = SmallVec::from_elem(None, ids.len());
                 for &index in always {
                     hits[index] = Some(self.store.ones.clone());
                 }
@@ -232,20 +233,37 @@ impl<'a> Machine for Run<'_, 'a> {
         // next instruction reuses the lane's failure scratch.
         let mut remaining = None;
         for (stage, &slot) in test.outs.iter().enumerate() {
-            let mut bits = self.store.leaf(slot).truths(self.store.rows);
-            for &(at, failed) in &self.failures {
-                if failed == stage {
-                    Bits::set(&mut bits, positions.map_or(at, |p| p[at]), false);
+            let value = self.store.leaf(slot);
+            // Uniform answers share the all-rows mask or have no hits.
+            // For a scalar call the predicate itself is the entire mask.
+            let hit = if self.store.rows == 1 {
+                (value.truthy(0) && !self.failures.iter().any(|&(_, failed)| failed == stage))
+                    .then(|| self.store.ones.clone())
+            } else {
+                let mut bits = value.truths(self.store.rows);
+                for &(at, failed) in &self.failures {
+                    if failed == stage {
+                        Bits::set(&mut bits, positions.map_or(at, |p| p[at]), false);
+                    }
+                }
+                if Bits::none(&bits) {
+                    None
+                } else if bits.as_slice() == self.store.ones.as_ref() {
+                    Some(self.store.ones.clone())
+                } else {
+                    Some(bits.into())
+                }
+            };
+            if *first && index + 1 < seg.pool.predicate.len() {
+                if let Some(bits) = &hit {
+                    let missed = |&row: &usize| !Bits::get(bits, row);
+                    remaining = Some(match positions {
+                        None => (0..self.store.rows).filter(missed).collect(),
+                        Some(rows) => rows.iter().copied().filter(missed).collect(),
+                    });
                 }
             }
-            if *first && index + 1 < seg.pool.predicate.len() && !Bits::none(&bits) {
-                let missed = |&row: &usize| !Bits::get(&bits, row);
-                remaining = Some(match positions {
-                    None => (0..self.store.rows).filter(missed).collect(),
-                    Some(rows) => rows.iter().copied().filter(missed).collect(),
-                });
-            }
-            frame.hits[tests[index + stage]] = Some(bits.into());
+            frame.hits[tests[index + stage]] = hit;
         }
         if let Some(rows) = remaining {
             frame.selected = Some(rows);

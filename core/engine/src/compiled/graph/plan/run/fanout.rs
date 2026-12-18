@@ -125,10 +125,38 @@ impl<'a> Run<'_, 'a> {
         ids: &[std::sync::Arc<str>],
         children: &mut Edges<Self>,
     ) {
-        let start = std::time::Instant::now();
+        let start = self.trace.is_some().then(std::time::Instant::now);
         let rows = self.store.rows;
         let words = truths.len().div_ceil(64).max(1);
         let ones = self.store.ones.clone();
+        // The original selection is the complete continuation when every
+        // predicate is uniform. No partition or row gather is required.
+        if truths
+            .iter()
+            .all(|t| t.as_ref().is_none_or(|t| Rc::ptr_eq(t, &ones)))
+        {
+            let mut key = smallvec::SmallVec::<[u64; 1]>::from_elem(0, words);
+            for (index, truth) in truths.iter().enumerate() {
+                if truth.is_some() {
+                    key[index / 64] |= 1 << (index % 64);
+                    if first {
+                        break;
+                    }
+                }
+            }
+            if let Some(start) = start {
+                let groups = [(key.to_vec(), None)];
+                self.trace_switch(
+                    seg,
+                    positions,
+                    ids,
+                    Routes::Groups(&groups),
+                    start.elapsed().as_nanos() as u64,
+                );
+            }
+            self.follow(seg, &key, positions.cloned(), children);
+            return;
+        }
         let owned: Vec<u64>;
         let reach_bits: &[u64] = match positions {
             None => &ones,
@@ -141,7 +169,7 @@ impl<'a> Run<'_, 'a> {
         };
         if first && !self.nested {
             if let Some(branch) = self.joined_branch(seg, positions, truths, reach_bits) {
-                if self.trace.is_some() {
+                if let Some(start) = start {
                     if let [Some(take), _] = truths {
                         self.trace_switch(
                             seg,
@@ -156,9 +184,6 @@ impl<'a> Run<'_, 'a> {
                 return;
             }
         }
-        let uniform = truths
-            .iter()
-            .all(|t| t.as_ref().is_none_or(|t| Rc::ptr_eq(t, &ones)));
         let mut keys: Vec<u64> = Vec::with_capacity(words * (truths.len() + 1));
         let mut sets: Vec<Vec<usize>> = Vec::with_capacity(truths.len() + 1);
         let members = |bits: &[u64]| -> Vec<usize> {
@@ -167,7 +192,7 @@ impl<'a> Run<'_, 'a> {
             found.extend(Bits::rows(bits));
             found
         };
-        if uniform || first {
+        if first {
             let mut remaining = reach_bits.to_vec();
             let mut hits = vec![0u64; remaining.len()];
             for (index, truth) in truths.iter().enumerate() {
@@ -183,16 +208,6 @@ impl<'a> Run<'_, 'a> {
                 }
                 let at = keys.len();
                 keys.resize(at + words, 0);
-                if uniform && !first {
-                    for (i, t) in truths.iter().enumerate() {
-                        if t.is_some() {
-                            keys[at + i / 64] |= 1 << (i % 64);
-                        }
-                    }
-                    sets.push(members(hit));
-                    remaining.fill(0);
-                    break;
-                }
                 keys[at + index / 64] |= 1 << (index % 64);
                 remaining
                     .iter_mut()
@@ -267,7 +282,7 @@ impl<'a> Run<'_, 'a> {
                 None => (0..rows).for_each(&mut visit),
             }
         }
-        if self.trace.is_some() {
+        if let Some(start) = start {
             let groups: Box<super::trace::Groups> = keys
                 .chunks_exact(words)
                 .zip(&sets)
@@ -282,33 +297,40 @@ impl<'a> Run<'_, 'a> {
             self.trace_switch(seg, positions, ids, Routes::Groups(&groups), ns);
         }
         for (key, members) in keys.chunks_exact(words).zip(sets) {
-            let child = seg.child(self.graph, self.layout, key);
-            let child = match child.as_ref() {
-                Ok(child) => child,
-                Err(refusal) => {
-                    let error = Rc::new(
-                        crate::compiled::host::NodeError::new(
-                            std::sync::Arc::from(""),
-                            refusal.to_string(),
-                        )
-                        .failure(),
-                    );
-                    let rows: Vec<usize> = match members.is_empty() {
-                        true => positions.map_or_else(|| (0..rows).collect(), |p| p.to_vec()),
-                        false => members,
-                    };
-                    for row in rows {
-                        self.store.errors.share(row, &error);
-                    }
-                    continue;
-                }
-            };
             let members: Option<Rc<[usize]>> = match (members.is_empty(), members.len() == rows) {
                 (true, _) => positions.cloned(),
                 (false, true) => None,
                 (false, false) => Some(members.into()),
             };
-            children.push((child.clone(), members));
+            self.follow(seg, key, members, children);
+        }
+    }
+
+    fn follow(
+        &mut self,
+        seg: &SegPlan,
+        key: &[u64],
+        rows: Option<Rc<[usize]>>,
+        children: &mut Edges<Self>,
+    ) {
+        let child = seg.child(self.graph, self.layout, key);
+        match child.as_ref() {
+            Ok(child) => children.push((child.clone(), rows)),
+            Err(refusal) => {
+                let error = Rc::new(
+                    crate::compiled::host::NodeError::new(
+                        std::sync::Arc::from(""),
+                        refusal.to_string(),
+                    )
+                    .failure(),
+                );
+                let count = rows.as_ref().map_or(self.store.rows, |at| at.len());
+                for i in 0..count {
+                    self.store
+                        .errors
+                        .share(rows.as_ref().map_or(i, |at| at[i]), &error);
+                }
+            }
         }
     }
 }

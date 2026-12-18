@@ -90,3 +90,45 @@ async fn first_hit_restricts_shared_writes_and_later_tests_see_earlier_writes() 
     compare("first", &["x == 0", "", hit]).await;
     compare("collect", &["", hit]).await;
 }
+
+#[tokio::test]
+async fn uniform_switches_preserve_first_hits_and_wide_collections() {
+    for policy in ["first", "collect"] {
+        let mut conditions = vec!["x < 0"; 66];
+        conditions[1] = "x >= 0";
+        conditions[65] = "x > 1";
+        let graph = Decision::from(graph(policy, &conditions)).compiled_engine();
+        let options = EvaluationOptions {
+            trace: true,
+            ..Default::default()
+        };
+        let input = json!({"x":2,"base":{"rate":7}});
+        let single = graph
+            .evaluate_with_opts(input.clone().into(), options)
+            .await
+            .unwrap();
+        let expected = if policy == "first" {
+            json!({"arm1":7})
+        } else {
+            json!({"arm1":7,"arm65":7})
+        };
+        assert_eq!(single.result.to_value(), expected);
+        let base: Vec<Variable> = vec![input["base"].clone().into(); 71];
+        let cols = Columns::new(71)
+            .column("x", Column::new(Values::I64(&[2; 71])))
+            .column("base", Column::new(Values::Any(&base)));
+        let batch = graph.evaluate_columns(&cols, options).await;
+        assert!(batch.errors.iter().all(Option::is_none));
+        for row in [0, 63, 64, 70] {
+            assert_eq!(batch.row(row).to_value(), expected);
+            let trace: serde_json::Value =
+                serde_json::from_str(&batch.trace_json(row).unwrap()).unwrap();
+            let taken = if policy == "first" {
+                json!(["arm1"])
+            } else {
+                json!(["arm1", "arm65"])
+            };
+            assert_eq!(trace["nodes"][1]["branches"], taken);
+        }
+    }
+}

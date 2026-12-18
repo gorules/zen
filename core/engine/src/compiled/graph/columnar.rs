@@ -447,6 +447,14 @@ impl CompiledGraph {
         let mut output = self
             .columns_from(content, extensions, input, None, true)
             .await;
+        // This boundary consumes every row and sends the traces to the
+        // same writer. Share one materialization with that writer and any
+        // earlier row consumer. Public column reads still get fresh lists.
+        for (_, column) in &mut output.columns {
+            if let Leaf::Records(records) = &column.0 {
+                column.0 = Leaf::Any(records.dense().clone());
+            }
+        }
         let traces = output.traces.take();
         let results = (0..inputs.len())
             .map(|row| match output.errors.get(row).cloned().flatten() {

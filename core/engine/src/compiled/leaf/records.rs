@@ -38,6 +38,7 @@ pub(crate) struct Records<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Maker {
+    uniform: Option<Rc<zen_types::variable::Shape>>,
     shapes: std::cell::RefCell<Vec<(u64, Option<Rc<zen_types::variable::Shape>>)>>,
     cached: Vec<Option<Decoded>>,
 }
@@ -381,6 +382,18 @@ impl<'a> Records<'a> {
         })
     }
 
+    fn item_shape(fields: &[Field<'a>], pattern: u64) -> Option<Rc<zen_types::variable::Shape>> {
+        let mut map = VariableMap::with_capacity(fields.len());
+        for (at, (key, _, _)) in fields.iter().enumerate() {
+            if pattern >> at & 1 == 1 {
+                map.insert(key.clone(), Variable::Null);
+            }
+        }
+        map.shape()
+            .filter(|_| map.len() == pattern.count_ones() as usize)
+            .cloned()
+    }
+
     fn maker(&self) -> Option<&Maker> {
         self.maker
             .get_or_init(|| {
@@ -413,7 +426,23 @@ impl<'a> Records<'a> {
                         _ => None,
                     })
                     .collect();
+                // A dense record list has one map shape for every item.
+                // Prove it once over the bitmaps instead of rebuilding the
+                // presence pattern and searching the shape cache per item.
+                let uniform = if fields
+                    .iter()
+                    .all(|(_, _, bits)| Bits::full(bits, 0, self.count()))
+                {
+                    let pattern = 1u64
+                        .checked_shl(fields.len() as u32)
+                        .unwrap_or(0)
+                        .wrapping_sub(1);
+                    Self::item_shape(fields, pattern)
+                } else {
+                    None
+                };
                 Some(Maker {
+                    uniform,
                     shapes: std::cell::RefCell::new(Vec::new()),
                     cached,
                 })
@@ -436,6 +465,12 @@ impl<'a> Records<'a> {
             None => leaf.get(item),
         };
         let fields = self.ordered_fields();
+        if let Some(shape) = &maker.uniform {
+            return Variable::from_object(VariableMap::from_shape(
+                shape.clone(),
+                fields.iter().enumerate().map(value),
+            ));
+        }
         let pattern = fields
             .iter()
             .enumerate()
@@ -451,18 +486,7 @@ impl<'a> Records<'a> {
         let shape = match found {
             Some(shape) => shape,
             None => {
-                let mut map = VariableMap::with_capacity(fields.len());
-                fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(at, _)| pattern >> at & 1 == 1)
-                    .for_each(|(_, (key, _, _))| {
-                        map.insert(key.clone(), Variable::Null);
-                    });
-                let shape = map
-                    .shape()
-                    .filter(|_| map.len() == pattern.count_ones() as usize)
-                    .cloned();
+                let shape = Self::item_shape(fields, pattern);
                 maker.shapes.borrow_mut().push((pattern, shape.clone()));
                 shape
             }
@@ -643,7 +667,7 @@ impl<'a> Records<'a> {
         }
     }
 
-    pub(super) fn dense(&self) -> &Rc<[Variable]> {
+    pub(in crate::compiled) fn dense(&self) -> &Rc<[Variable]> {
         self.dense
             .get_or_init(|| (0..self.rows).map(|row| self.get(row)).collect())
     }

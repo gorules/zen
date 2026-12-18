@@ -192,6 +192,9 @@ pub(crate) enum Encoding<'a> {
     Request,
     Null,
     Passed,
+    // A single layer, indexed in the rows of an exclusive arm. Its base
+    // is the actual predecessor in this row's walk, not a gathered copy.
+    Patch,
     Touched(Option<Rc<Data<'a>>>),
     Checked(bool),
     Results(Option<Rc<[bool]>>),
@@ -591,6 +594,9 @@ impl<'a> Traces<'a> {
                 )
             };
             let output = match (&event.output, &event.encoding) {
+                (Some(Value::Data(data)), Encoding::Patch) => {
+                    merged.clone().patch_value(&data.materialize_row(position))
+                }
                 (Some(Value::Data(data)), Encoding::Touched(Some(input))) => data
                     .extends(input)
                     .and_then(|layer| Data::apply(layer, position, &merged))
@@ -1442,6 +1448,7 @@ impl<'a> Traces<'a> {
         parent: Option<Slot>,
     ) -> Option<&'d Layer<'a>> {
         match &event.encoding {
+            Encoding::Patch => data.sole(position),
             Encoding::Touched(input) => data.extends(input.as_deref()?),
             _ => {
                 let (at, at_position) = walk.ran(parent?)?;
@@ -2465,7 +2472,7 @@ impl<'a> Traces<'a> {
                     }
                 }
             }
-            Encoding::Touched(_) => {
+            Encoding::Patch | Encoding::Touched(_) => {
                 let free = match (&rowed, &packed) {
                     (Some(rowed), _) => {
                         rowed.iter().all(|(_, value)| super::rows::null_free(value))

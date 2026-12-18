@@ -431,7 +431,8 @@ impl<'a> Run<'_, 'a> {
             // A joined segment executes both arms under complementary masks.
             // Keep each event on its own rows, including when the other arm
             // failed. The common continuation already has a joined view.
-            let rows = match seg.diamond.and_then(|d| d.arm(event.node)) {
+            let arm = seg.diamond.and_then(|d| d.arm(event.node));
+            let rows = match arm {
                 Some(domain) => {
                     let bits = self.store.mask(seg, domain);
                     rows.iter()
@@ -499,7 +500,15 @@ impl<'a> Run<'_, 'a> {
             if rows.is_empty() {
                 continue;
             }
-            let joined_input = joined.map(|(_, view)| Rc::new(self.observed(seg, view, &rows)));
+            // A first-hit join has two static edges but only one predecessor
+            // per row. The trace already indexes that predecessor by row.
+            // Only a real merge needs an independent input snapshot.
+            let exclusive = seg.diamond.is_some_and(|d| {
+                event.parents.len() == 2 && d.arms.iter().all(|n| event.parents.contains(n))
+            });
+            let joined_input = joined
+                .filter(|_| !exclusive)
+                .map(|(_, view)| Rc::new(self.observed(seg, view, &rows)));
             let Some(trace) = self.trace.as_mut() else {
                 return;
             };
@@ -571,21 +580,28 @@ impl<'a> Run<'_, 'a> {
                         && (rows.len() > 1
                             || transform.pass_through && wide
                             || transform.looped && !transform.pass_through);
-                    let input = transform.pass_through.then(|| {
+                    let touched = graph.template().touched(slot).is_some();
+                    // An exclusive arm feeds only this join. Keep its flat
+                    // writes relative to the switch, without gathering the
+                    // entire receiver into a second set of selected columns.
+                    let patch = arm.is_some() && transform.pass_through && touched && lazy;
+                    let snapshot = transform.pass_through && exclusive;
+                    let input = (transform.pass_through && !snapshot && !patch).then(|| {
                         joined_input
                             .clone()
                             .unwrap_or_else(|| trace.input(&event.parents, &rows))
                     });
                     let columned = match lazy {
                         true => Store::columned(&self.store.shape(seg, own), &rows, total, |at| {
-                            input.as_ref().is_some_and(|input| input.object(at))
+                            patch
+                                || snapshot
+                                || input.as_ref().is_some_and(|input| input.object(at))
                         }),
                         false => None,
                     };
                     // Wrapped writes have a known output path. Keep the
                     // path-based encoder so nested nulls remain explicit.
                     let checked_join = joined && transform.output_path.is_none();
-                    let touched = graph.template().touched(slot).is_some();
                     let keys = |facts: &Facts| -> Option<Arc<ResultKeys>> {
                         match (facts, transform.pass_through, transform.looped) {
                             (Facts::Results((keys, _)), false, false) => Some(keys.clone()),
@@ -617,6 +633,7 @@ impl<'a> Run<'_, 'a> {
                                 }
                             };
                             let observe_view = fork
+                                || snapshot
                                 || joined
                                 || (transform.pass_through
                                     && columned.leaves.iter().any(Leaf::objects));
@@ -647,6 +664,7 @@ impl<'a> Run<'_, 'a> {
                                 (false, _, None) => Encoding::Checked(false),
                                 (true, true, _) if checked_join => Encoding::Checked(true),
                                 (true, true, _) if observe_view => Encoding::Touched(None),
+                                (true, true, _) if patch => Encoding::Patch,
                                 (true, true, _) => Encoding::Touched(input.clone()),
                                 (true, false, _) => Encoding::Checked(true),
                             };
@@ -672,7 +690,7 @@ impl<'a> Run<'_, 'a> {
                                     }
                                     values
                                 }
-                            } else if fork {
+                            } else if fork || snapshot || patch {
                                 self.captured(seg, committed, &rows)
                             } else {
                                 own.clone()
@@ -729,7 +747,7 @@ impl<'a> Run<'_, 'a> {
             };
             // Only successors read the stored value. A terminal output has no
             // value of its own and the writer already has its parent slots.
-            if consumed {
+            if consumed && !matches!(&encoding, Encoding::Patch) {
                 trace.values[slot as usize] = Some(match &output {
                     Value::Data(data) => data.clone(),
                     Value::Null => trace.input(&event.parents, &rows),

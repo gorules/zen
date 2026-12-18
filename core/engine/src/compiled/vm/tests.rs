@@ -160,7 +160,12 @@ pub(crate) fn instructions() -> Vec<Inst> {
     ISSUED.with_borrow_mut(|log| log.take().unwrap())
 }
 
-fn fork(output: &str) -> Arc<GraphContent> {
+fn fork(output: &str, pass: bool) -> Arc<GraphContent> {
+    let expr = |name: &str, text: &str| {
+        let mut node = expression(name, text);
+        node["content"]["passThrough"] = json!(pass);
+        node
+    };
     Arc::new(
         serde_json::from_value(json!({
             "nodes":[
@@ -170,9 +175,9 @@ fn fork(output: &str) -> Arc<GraphContent> {
                         {"id":"positive","condition":"x > 0"},
                         {"id":"other","condition":""}
                     ]}},
-                expression("left","100 / x"),
-                expression("right","x - 1"),
-                expression("result", output),
+                expr("left","100 / x"),
+                expr("right","x - 1"),
+                expr("result", output),
                 {"id":"output","name":"output","type":"outputNode"}
             ],
             "edges":[
@@ -196,7 +201,7 @@ async fn exclusive_arms_rejoin_with_per_row_trace_unless_the_program_reads_histo
         ("x + 2", [22, 1, 0, 12]),
         ("x + $nodes.input.x", [25, -1, -3, 20]),
     ] {
-        let graph = Decision::from(fork(expr)).compiled_engine();
+        let graph = Decision::from(fork(expr, false)).compiled_engine();
         for trace in [false, true, false] {
             record();
             let out = graph
@@ -229,6 +234,52 @@ async fn exclusive_arms_rejoin_with_per_row_trace_unless_the_program_reads_histo
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn exclusive_patches_retain_the_actual_row_in_both_trace_readers() {
+    use crate::compiled::graph::columnar::Traced;
+    let x = [5, 0, -1, 10];
+    let tag = [31, 32, 33, 34];
+    let columns = Columns::new(x.len())
+        .column("x", Column::new(Values::I64(&x)))
+        .column("tag", Column::new(Values::I64(&tag)));
+    let graph = Decision::from(fork("x + 2", true)).compiled_engine();
+    record();
+    let out = graph
+        .evaluate_columns(
+            &columns,
+            EvaluationOptions {
+                trace: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let ops = instructions();
+    assert_eq!(
+        ops.iter().filter(|op| matches!(op, Inst::Enter(_))).count(),
+        2,
+        "{ops:?}"
+    );
+    let Some(Traced::Columns(batch)) = &out.traces else {
+        panic!("expected columnar trace")
+    };
+    for (row, value) in [20, -1, -2, 10].into_iter().enumerate() {
+        let arm = json!({"x":value,"tag":tag[row]});
+        let joined = json!({"x":value+2,"tag":tag[row]});
+        let compact: Value = serde_json::from_str(&out.trace_json(row).unwrap()).unwrap();
+        assert_eq!(compact["nodes"][2]["results"]["x"], json!(value));
+        assert_eq!(compact["nodes"][3]["results"]["x"], json!(value + 2));
+        let level = batch.recorded(row);
+        assert_eq!(
+            level.records[2].input.to_value(),
+            columns.row(row).to_value()
+        );
+        assert_eq!(level.records[2].output.to_value(), arm);
+        assert_eq!(level.records[3].input.to_value(), arm);
+        assert_eq!(level.records[3].output.to_value(), joined);
+        assert_eq!(out.row(row).to_value(), joined);
     }
 }
 

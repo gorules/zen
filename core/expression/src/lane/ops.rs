@@ -31,19 +31,35 @@ impl Ops {
         Self::error(opcode, "Unsupported type")
     }
 
+    fn subscript(n: Decimal) -> VMResult<usize> {
+        n.to_usize()
+            .ok_or_else(|| Self::error("Fetch", "Failed to convert to usize"))
+    }
+
+    pub(super) fn list_item(
+        range: Option<(usize, usize)>,
+        key: Variable,
+        child: &crate::lane::columns::Column,
+    ) -> VMResult<Variable> {
+        let (Some((start, end)), Number(n)) = (range, key) else {
+            return Ok(Null);
+        };
+        let index = Self::subscript(n)?;
+        Ok(match start.checked_add(index) {
+            Some(item) if item < end => child.variable(item),
+            _ => Null,
+        })
+    }
+
     pub(crate) fn fetch(a: Variable, b: Variable) -> VMResult<Variable> {
         match (Date::textual(a), Date::textual(b)) {
             (Object(o), String(s)) => Ok(o.borrow().get_str(s.as_str()).cloned().unwrap_or(Null)),
             (Array(a), Number(n)) => {
-                let index = n
-                    .to_usize()
-                    .ok_or_else(|| Self::error("Fetch", "Failed to convert to usize"))?;
+                let index = Self::subscript(n)?;
                 Ok(a.borrow().get(index).cloned().unwrap_or(Null))
             }
             (String(str), Number(n)) => {
-                let index = n
-                    .to_usize()
-                    .ok_or_else(|| Self::error("Fetch", "Failed to convert to usize"))?;
+                let index = Self::subscript(n)?;
                 let slice = index.checked_add(1).and_then(|end| str.get(index..end));
                 Ok(slice.map_or(Null, |s| String(s.into())))
             }

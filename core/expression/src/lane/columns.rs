@@ -254,6 +254,21 @@ impl<'a> Column<'a> {
         }
     }
 
+    // Match variable(row) without constructing the list. A valid list
+    // with missing offsets decodes as empty, while a missing dictionary
+    // key or a null referenced list decodes as null.
+    #[inline]
+    pub(crate) fn list_range(&self, row: usize) -> Option<(usize, usize)> {
+        match self.values {
+            Values::Dict {
+                values: Dictionary::Column(list),
+                ..
+            } if self.valid(row) => list.list_range(self.code(row)?),
+            Values::List { .. } if self.valid(row) => Some(self.range(row).unwrap_or_default()),
+            _ => None,
+        }
+    }
+
     pub fn items(&self) -> Option<Column<'a>> {
         match self.values {
             Values::List { child, .. } => Some(child.column()),

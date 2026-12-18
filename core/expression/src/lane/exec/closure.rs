@@ -210,14 +210,14 @@ impl Executor {
         let (mut first, mut next, mut contiguous) = (None, 0usize, true);
         for lane in Lanes::of(active) {
             let row = ctx.base + f.rows[lane] as usize;
-            if !column.valid(row) {
-                match c.guarded {
-                    true => live.set(lane),
-                    false => f.fail(lane, Ops::unsupported("Begin")),
+            let (a, b) = match column.list_range(row) {
+                Some(range) => range,
+                None if c.guarded => (0, 0),
+                None => {
+                    f.fail(lane, Ops::unsupported("Begin"));
+                    continue;
                 }
-                continue;
-            }
-            let (a, b) = column.range(row).unwrap_or_default();
+            };
             live.set(lane);
             ranges[lane] = (a, b);
             if a == b {

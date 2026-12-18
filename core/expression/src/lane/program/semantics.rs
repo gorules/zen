@@ -135,7 +135,8 @@ impl Op {
             Op::RootEnv { dst } | Op::AssignBegin { dst } => {
                 S::write(*dst, Empty).access(Access::Scope)
             }
-            Op::LoadEq {
+            Op::IndexSource { dst, load, site }
+            | Op::LoadEq {
                 dst, load, site, ..
             } => S::write(*dst, Empty).access(Access::load(*site, load)),
             Op::LoadIn { dst, a, load, site } => {
@@ -144,7 +145,7 @@ impl Op {
             Op::LoadCall(c) => S::write(c.dst, Empty)
                 .access(Access::load(c.site, &c.load))
                 .builtin(Effect::function(&c.kind)),
-            Op::Fetch { dst, a, b }
+            Op::Fetch { dst, a, b, .. }
             | Op::Binary { dst, a, b, .. }
             | Op::Interval { dst, a, b, .. }
             | Op::Concat { dst, a, b } => S::write(*dst, Pair(*a, *b)),

@@ -953,10 +953,33 @@ impl Executor {
             } => {
                 Self::split_at(*dst, *src, separator, *index, active, f);
             }
-            Op::Fetch { dst, a, b } => {
-                for lane in Lanes::of(active) {
-                    let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
-                    f.settle(*dst, lane, r);
+            Op::IndexSource { dst, load, site } => match ctx.column(*site) {
+                Some(Some(column)) if column.items().is_some() => {}
+                Some(_) => Self::column_load(site, dst, active, f, ctx),
+                None => match load {
+                    crate::lane::program::Load::Env(key) => {
+                        Self::env(dst, key, site, active, f, ctx)
+                    }
+                    crate::lane::program::Load::Path(path) => {
+                        Self::path(dst, path, site, active, f, ctx)
+                    }
+                },
+            },
+            Op::Fetch { dst, a, b, source } => {
+                let list = source
+                    .and_then(|site| ctx.column(site).flatten())
+                    .and_then(|column| Some((column, column.items()?)));
+                if let Some((column, child)) = list {
+                    for lane in Lanes::of(active) {
+                        let row = ctx.base + f.rows[lane] as usize;
+                        let r = Ops::list_item(column.list_range(row), f.take(*b, lane), &child);
+                        f.settle(*dst, lane, r);
+                    }
+                } else {
+                    for lane in Lanes::of(active) {
+                        let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
+                        f.settle(*dst, lane, r);
+                    }
                 }
             }
             Op::Negate { dst, a } => Self::negate(*dst, *a, active, f),

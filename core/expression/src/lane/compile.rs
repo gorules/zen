@@ -1331,12 +1331,23 @@ impl<'a> LaneCompiler<'a> {
                         dst
                     }
                     _ => {
-                        let a = self.node(*n)?;
+                        // Keep this receiver private to its Fetch. A shared
+                        // load may also have a consumer that needs the list.
+                        let (a, source) =
+                            match self.load_of(*n).filter(|_| self.tree.site(*n).is_none()) {
+                                Some((load, Some(key))) => {
+                                    let dst = self.alloc();
+                                    let site = self.site(Some(key));
+                                    self.emit(Op::IndexSource { dst, load, site });
+                                    (dst, Some(site))
+                                }
+                                _ => (self.node(*n)?, None),
+                            };
                         let b = self.node(*property)?;
                         self.release(a);
                         self.release(b);
                         let dst = self.alloc();
-                        self.emit(Op::Fetch { dst, a, b });
+                        self.emit(Op::Fetch { dst, a, b, source });
                         dst
                     }
                 },

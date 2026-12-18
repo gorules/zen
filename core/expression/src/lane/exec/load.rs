@@ -358,7 +358,11 @@ impl Executor {
             },
             _ => match (col.items(), col.borrowed(row)) {
                 (Some(child), _) => {
-                    let (start, end) = col.range(row).unwrap_or_default();
+                    // Dictionary keys and the referenced list have their
+                    // own validity, independent of the outer column mask.
+                    let Some((start, end)) = col.list_range(row) else {
+                        return f(Arg::Null);
+                    };
                     f(Arg::List(ListView {
                         child: &child,
                         start,
@@ -1553,6 +1557,73 @@ impl Executor {
                     f.set(dst, lane, column.variable(row))
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dynamic_index {
+    use crate::context::EvaluationContext;
+    use crate::lane::{Column, Columns, LaneProgram, LaneRunner, Op, Values};
+    use crate::scope::Scope;
+
+    #[test]
+    fn dynamic_receivers_honor_offsets_masks_and_row_order() {
+        let fields = [("v", Column::new(Values::I64(&[2, 7, 9, 12, 15])))];
+        let child = Column::with_validity(
+            Values::Struct {
+                fields: &fields,
+                len: 5,
+            },
+            &[0b11101],
+            0,
+        );
+        let lists = Column::with_validity(
+            Values::List {
+                offsets: &[0, 2, 2, 3, 4, 5],
+                child: (&child).into(),
+            },
+            &[0b11011],
+            0,
+        );
+        let keys: Vec<_> = (0..1031).map(|i| i % 6 - 1).collect();
+        let indices: Vec<_> = (0..1031).map(|i| (i / 6) % 4 - 1).collect();
+        let columns = Columns::new(keys.len())
+            .column(
+                "a.items",
+                Column::new(Values::Dict {
+                    keys: &keys,
+                    values: (&lists).into(),
+                }),
+            )
+            .column("index", Column::new(Values::I64(&indices)));
+        let context = EvaluationContext::default();
+        let mut rows = LaneRunner::new();
+        let mut vector = LaneRunner::new();
+        for source in [
+            "a.items[index].v",
+            "a.items[len(a.items) - 1].v",
+            "index < 0 ? 0 : a.items[index].v",
+            "len(a.items)",
+            "len(a.items ?? [])",
+            "map(a.items, #.v)",
+            "map(a.items ?? [], #.v)",
+        ] {
+            let p = LaneProgram::standard(source).unwrap();
+            if source.contains("a.items[") {
+                assert!(p
+                    .program()
+                    .steps
+                    .iter()
+                    .any(|step| matches!(&step.op, Op::IndexSource { .. })));
+            }
+            let mut seen = 0;
+            vector.evaluate_columns(&p, &context, &columns, |row, actual| {
+                let expected = rows.evaluate_one(&p, &context, &Scope::new(columns.row(row)));
+                assert_eq!(actual.ok(), expected.ok(), "{source} row {row}");
+                seen += 1;
+            });
+            assert_eq!(seen, keys.len());
         }
     }
 }

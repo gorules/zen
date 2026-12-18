@@ -228,6 +228,10 @@ impl vm::Machine for Pass<'_, '_> {
             else {
                 return pass.delegate(block, rows);
             };
+            // Most complete matches lower directly into the enclosing
+            // region. Only a split select/commit needs arm indices.
+            let pick = pick
+                .get_or_init(|| zen_expression::lane::Region::selector(conditions).map(Box::new));
             if let Some(u) = domain {
                 pass.member_match(
                     u.member.expect("entered member domain"),
@@ -417,7 +421,9 @@ mod tests {
         for retained in [false, true] {
             let plan = PolicyPlan::compile(&artifact, goals.clone());
             if retained {
-                plan.records.set(true).expect("unset storage");
+                plan.storage
+                    .set(crate::compiled::policy::Storage::Retained)
+                    .expect("unset storage");
             }
             assert_eq!(plan.needs_records(&artifact), retained);
             assert_eq!(plan.root.code.exit(), Exit::Branch);
@@ -784,6 +790,125 @@ mod tests {
         assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
         for (row, expected) in [7, -1, 1].iter().enumerate() {
             assert_eq!(out.row(row).to_value()["result"], *expected);
+        }
+    }
+
+    #[test]
+    fn private_locals_keep_single_and_vector_requests_isolated() {
+        use crate::compiled::policy::Storage;
+        use crate::workspace::EvaluateRequest;
+        let artifact = policy(
+            json!({"id":"fees","type":"expression","props":{"data":{
+                "key":"acct.fee","value":"work = acct.seed * 2; work"
+            }}}),
+            json!({"id":"answer","type":"expression","props":{"data":{
+                "key":"acct.result","value":"work = acct.fee + 1; work"
+            }}}),
+        );
+        let goals = vec![Arc::<str>::from("acct.result")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        assert_eq!(plan.storage(&artifact), Storage::RowLocals);
+        assert!(!plan.needs_records(&artifact));
+        let context = EvaluationContext::default();
+        let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[3, 5])));
+        for trace in [false, true] {
+            let (out, _) =
+                plan.evaluate_columns(&artifact, &"main".into(), &goals, &columns, &context, trace);
+            let requests = [3, 5].map(|seed| EvaluateRequest {
+                policy_path: "main".into(),
+                goals: goals.clone(),
+                trace,
+                input: json!({"acct":{"seed":seed}}).into(),
+            });
+            let batch = artifact.evaluate_batch(&requests, &context);
+            for (row, request) in requests.iter().enumerate() {
+                let before = request.input.to_value();
+                let single = artifact
+                    .evaluate(request, &context)
+                    .expect("scalar receiver");
+                let expected = single.output.to_value();
+                assert_eq!(expected["acct"]["result"], [7, 11][row]);
+                assert!(expected.get("work").is_none());
+                assert_eq!(single.trace.is_some(), trace);
+                assert_eq!(request.input.to_value(), before);
+                assert_eq!(out.row(row).to_value(), expected);
+                assert_eq!(
+                    batch[row].as_ref().expect("batch").output.to_value(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_member_match_commits_directly_or_retains_traced_indices() {
+        use crate::compiled::shred::Shredder;
+        use zen_expression::Variable;
+        let mut db = Db::new();
+        let doc = json!({"blocks":[
+            {"id":"owner","type":"dataModel","props":{"data":{
+                "name":"acct","scope":"entity","properties":[
+                    {"id":"items","name":"items","type":"relationship","target":"item","array":true}
+                ]
+            }}},
+            {"id":"member","type":"dataModel","props":{"data":{
+                "name":"item","scope":"entity","properties":[
+                    {"id":"code","name":"code","type":"string"}
+                ]
+            }}},
+            {"id":"label","type":"match","props":{"data":{
+                "key":"item.label","arms":[
+                    {"id":"a","condition":"item.code == 'a'","value":"'first'"},
+                    {"id":"b","condition":"item.code == 'b'","value":"'second'"},
+                    {"id":"c","condition":"item.code == 'value'","value":"20 / (len(item.code) - 5) > 0"},
+                    {"id":"d","condition":"10 / (len(item.code) - 4) > 0","value":"'long'"},
+                    {"id":"e","condition":"","value":"'other'"}
+                ]
+            }}},
+            {"id":"total","type":"expression","props":{"data":{
+                "key":"acct.total","value":"len(filter(acct.items, #.label != 'other'))"
+            }}}
+        ]});
+        db.set_policy(
+            "main".into(),
+            Arc::new(serde_json::from_value(doc).expect("policy")),
+        );
+        let artifact = EvalArtifact::new(&db, "main", db.eval_artifact("main"));
+        let goals = vec![Arc::<str>::from("acct.total")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        let rows = [
+            Variable::from(json!({"acct":{"items":[{"code":"b"},{"code":"a"},{"code":"c"}]}})),
+            Variable::from(json!({"acct":{"items":[{"code":"c"}]}})),
+            // Member zero's value fails, but member one's predicate runs
+            // in the earlier selection phase and takes priority.
+            Variable::from(json!({"acct":{"items":[{"code":"value"},{"code":"test"}]}})),
+        ];
+        let built = Shredder::rows(&rows);
+        let columns = built.columns();
+        for trace in [false, true] {
+            vm::tests::record();
+            let (out, traces) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &goals,
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            let code = vm::tests::instructions();
+            let result = out.row(0).to_value();
+            assert_eq!(result["acct"]["total"], 2, "{code:?}");
+            assert_eq!(result["acct"]["items"][0]["label"], "second");
+            assert_eq!(result["acct"]["items"][1]["label"], "first");
+            assert_eq!(result["acct"]["items"][2]["label"], "other");
+            assert_eq!(out.row(1).to_value()["acct"]["total"], 0);
+            let error = out.errors[2].as_ref().expect("selection fault").to_string();
+            assert!(error.contains("10 / (len(item.code) - 4) > 0"), "{error}");
+            assert_eq!(code.iter().any(|op| matches!(op, Inst::Match(_))), trace);
+            assert_eq!(code.iter().any(|op| matches!(op, Inst::Fused(_))), !trace);
+            if trace {
+                assert!(traces[0].is_some() && traces[1].is_some());
+            }
         }
     }
 

@@ -17,6 +17,7 @@ pub(super) struct Select {
 }
 
 pub(super) struct Settle {
+    pub item_patch: bool,
     pub a: Ref,
     pub b: Ref,
     pub take: M,

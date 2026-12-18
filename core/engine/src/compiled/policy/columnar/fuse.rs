@@ -318,7 +318,13 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn several(plan: &PolicyPlan, block: usize) -> bool {
-        matches!(plan.flat(block).native(), Some(Native::Assertion { conditions, .. }) if conditions.len() > 1)
+        match plan.flat(block).native() {
+            Some(Native::Assertion { conditions, .. }) => conditions.len() > 1,
+            // A complete select/commit pair is itself a region. Without a
+            // branch between them the selected arm never needs storage.
+            Some(Native::Match { .. }) => true,
+            _ => false,
+        }
     }
 
     pub(super) fn bindings(&self, block: usize) -> Option<&'s Inputs> {

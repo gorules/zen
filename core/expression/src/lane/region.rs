@@ -20,8 +20,13 @@ pub(super) enum Source {
 
 pub(super) struct Arm {
     pub test: Option<Arc<Plan>>,
-    pub value: Option<Arc<Plan>>,
+    pub value: ArmValue,
     pub site: u32,
+}
+
+pub(super) enum ArmValue {
+    Result(Option<Arc<Plan>>),
+    Index(u32),
 }
 
 enum Failure {
@@ -75,17 +80,47 @@ impl Region {
         if tests.len() != values.len() {
             return None;
         }
+        self.push_choice(key, tests, |i| {
+            let site = u32::try_from(first.checked_add(i * 2)?).ok()?;
+            site.checked_add(1)?;
+            let value = values[i].as_ref().map(|p| p.plan.clone());
+            Some((site, ArmValue::Result(value)))
+        })
+    }
+
+    /// Stop at the first matching test, emitting its zero-based index or
+    /// null. Fault sites are test indices. No result expressions execute.
+    pub fn selector(tests: &[Option<LaneProgram>]) -> Option<LaneProgram> {
+        if tests.iter().flatten().any(|test| {
+            let p = test.program();
+            p.needs_scope() || !p.stable()
+        }) {
+            return None;
+        }
+        let mut region = Self::default();
+        region.push_choice("", tests, |i| {
+            let index = u32::try_from(i).ok()?;
+            Some((index, ArmValue::Index(index)))
+        })?;
+        region.commits().ok()
+    }
+
+    fn push_choice(
+        &mut self,
+        key: &str,
+        tests: &[Option<LaneProgram>],
+        outcome: impl Fn(usize) -> Option<(u32, ArmValue)>,
+    ) -> Option<()> {
         let mut arms = Vec::new();
-        for (i, (test, value)) in tests.iter().zip(values).enumerate() {
+        for (i, test) in tests.iter().enumerate() {
             // Deeper selections retain the iterative mask implementation.
             if i >= 128 && test.is_some() {
                 return None;
             }
-            let site = u32::try_from(first.checked_add(i * 2)?).ok()?;
-            site.checked_add(1)?;
+            let (site, value) = outcome(i)?;
             arms.push(Arm {
                 test: test.as_ref().map(|p| p.plan.clone()),
-                value: value.as_ref().map(|p| p.plan.clone()),
+                value,
                 site,
             });
             if test.is_none() {
@@ -207,6 +242,34 @@ mod tests {
             |row, stage, _| faults.push((row, stage)),
         );
         (outs, faults)
+    }
+
+    #[test]
+    fn selector_returns_indices_and_attributes_only_the_live_test() {
+        let tests = [
+            Some(LaneProgram::standard("x == 1").expect("first test")),
+            Some(LaneProgram::standard("1 / x > 0").expect("second test")),
+        ];
+        let selector = Region::selector(&tests).expect("selector");
+        let (output, faults) = run(selector, &[0, 1, -1, 2], Some(&[1, 3, 2, 0]));
+        assert_eq!(faults, [(3, 1)]);
+        for (row, expected) in [
+            serde_json::json!(0),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                output[0]
+                    .variable(row)
+                    .expect("output")
+                    .expect("value")
+                    .to_value(),
+                expected
+            );
+        }
     }
 
     #[test]

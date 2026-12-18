@@ -128,7 +128,15 @@ pub(super) type Layered<'a> = (Arc<str>, Leaf<'a>, Rc<[u64]>);
 // structural presence from its caller, including present nulls.
 enum Presence {
     External,
-    Bound(Vec<Rc<[u64]>>),
+    Bound(Vec<Rc<[u64]>>, InputDates),
+}
+
+// Normalization of an item list checks the complete subtree for dates
+// carrying a source spelling. Splitting it into fields preserves the proof.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputDates {
+    Normalized,
+    Unchecked,
 }
 
 // Project simple members before materializing a whole child object.
@@ -204,15 +212,33 @@ impl<'a> Store<'a> {
         rows: usize,
         values: &[Leaf<'a>],
         present: Vec<Rc<[u64]>>,
+        dates: InputDates,
     ) -> Self {
         debug_assert_eq!(values.len(), present.len());
-        let mut store = Self::empty(seg, rows, Presence::Bound(present));
+        let mut store = Self::empty(seg, rows, Presence::Bound(present, dates));
         for (slot, info) in store.slots.iter_mut().zip(&seg.slots) {
             if let Source::Input(index) = info.source {
                 *slot = Some(values[index].clone());
             }
         }
         store
+    }
+
+    pub(super) fn child_argument(&self, leaf: Leaf<'a>, inherited: bool) -> (Leaf<'a>, InputDates) {
+        if inherited && matches!(self.presence, Presence::Bound(_, InputDates::Normalized)) {
+            return (leaf, InputDates::Normalized);
+        }
+        let checked = Normalizer::child(leaf);
+        let dates = match &checked {
+            // Normalizer::child inspects these buffers recursively. An
+            // external input has already passed through Normalizer::input.
+            Leaf::Typed(_) | Leaf::Any(_) => InputDates::Normalized,
+            Leaf::Input(_) if inherited && matches!(self.presence, Presence::External) => {
+                InputDates::Normalized
+            }
+            _ => InputDates::Unchecked,
+        };
+        (checked, dates)
     }
 
     fn empty(seg: &SegPlan, rows: usize, presence: Presence) -> Self {
@@ -381,7 +407,7 @@ impl<'a> Store<'a> {
 
     fn input_mask(&self, slot: SlotId, index: usize) -> Option<(&[u64], usize)> {
         match &self.presence {
-            Presence::Bound(bits) => Some((&bits[index], 0)),
+            Presence::Bound(bits, _) => Some((&bits[index], 0)),
             // Read through the bound input slot. Resolving the validity of an
             // unused decimal or temporal column could convert its whole buffer.
             Presence::External => self

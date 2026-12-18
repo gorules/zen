@@ -446,8 +446,14 @@ impl<'a> Machine for Run<'_, 'a> {
         let op = &seg.pool.settle[index as usize];
         let (a, b) = (self.store.value(seg, op.a), self.store.value(seg, op.b));
         let take = self.store.mask(seg, op.take);
-        let rows = self.store.mask(seg, op.rows);
-        let take = Self::settled(&a, &b, take, &rows);
+        // Row kernels do not prove field equality. Keep the full comparison
+        // there and for lists from different sources.
+        let take = if op.item_patch && matches!(&b, Leaf::Records(_)) {
+            take
+        } else {
+            let rows = self.store.mask(seg, op.rows);
+            Self::settled(&a, &b, take, &rows)
+        };
         self.store.slots[op.out as usize] = Some(self.pick(a, b, take));
         Ok(())
     }

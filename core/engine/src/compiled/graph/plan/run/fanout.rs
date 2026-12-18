@@ -1,4 +1,5 @@
 use super::store::Flat;
+use super::trace::Routes;
 use super::Run;
 use crate::compiled::graph::plan::SegPlan;
 use crate::compiled::graph::{Body, Kind};
@@ -138,8 +139,19 @@ impl<'a> Run<'_, 'a> {
                 &owned
             }
         };
-        if first && self.trace.is_none() && !self.nested {
+        if first && !self.nested {
             if let Some(branch) = self.joined_branch(seg, positions, truths, reach_bits) {
+                if self.trace.is_some() {
+                    if let [Some(take), _] = truths {
+                        self.trace_switch(
+                            seg,
+                            positions,
+                            ids,
+                            Routes::Exclusive(take),
+                            start.elapsed().as_nanos() as u64,
+                        );
+                    }
+                }
                 children.push(branch);
                 return;
             }
@@ -267,7 +279,7 @@ impl<'a> Run<'_, 'a> {
                 })
                 .collect();
             let ns = start.elapsed().as_nanos() as u64;
-            self.trace_switch(seg, positions, ids, &groups, ns);
+            self.trace_switch(seg, positions, ids, Routes::Groups(&groups), ns);
         }
         for (key, members) in keys.chunks_exact(words).zip(sets) {
             let child = seg.child(self.graph, self.layout, key);

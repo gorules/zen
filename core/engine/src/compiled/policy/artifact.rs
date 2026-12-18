@@ -665,6 +665,10 @@ impl Artifact {
                 return std::iter::once(Err(error)).collect();
             }
             if let Variable::Object(_) | Variable::Null = request.input {
+                if plan.storage(self) != super::Storage::Columns {
+                    return std::iter::once(plan.receiver(self, request, context, extras))
+                        .collect();
+                }
                 let start = std::time::Instant::now();
                 let inputs = std::slice::from_ref(&request.input);
                 let shelved = input::policy(inputs);

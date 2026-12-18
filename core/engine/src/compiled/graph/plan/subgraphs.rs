@@ -1,7 +1,7 @@
 use crate::compiled::content::Content;
 use crate::compiled::graph::batched::Failure;
 use crate::compiled::graph::call::Call;
-use crate::compiled::graph::{CompiledGraph, Condition, Kind};
+use crate::compiled::graph::{CompiledGraph, Condition, Kind, Step};
 use crate::compiled::host::NodeHandlerExtensions;
 use crate::model::DecisionNodeKind;
 use std::sync::Arc;
@@ -138,6 +138,66 @@ impl Subgraphs {
         out
     }
 
+    // The caller's history is nested under the child's input snapshot.
+    // A statically bound field of a local snapshot only needs that child's
+    // slots. Exposing the snapshot itself can expose the caller as well.
+    fn outer_history(step: &Step) -> bool {
+        if step.dynamic || step.root {
+            return true;
+        }
+        if !step.nodes {
+            return false;
+        }
+        let mut local = false;
+        for site in &step.sites {
+            let Some(path) = site.as_deref() else {
+                return true;
+            };
+            if path == "$nodes" {
+                return true;
+            }
+            let Some(path) = path.strip_prefix("$nodes.") else {
+                continue;
+            };
+            let Some((name, field)) = path.split_once('.') else {
+                return true;
+            };
+            if name.is_empty()
+                || field
+                    .split('.')
+                    .any(|part| part.is_empty() || part == "$nodes")
+            {
+                return true;
+            }
+            local = true;
+        }
+        !local
+    }
+
+    // Only open objects whose descendants are actually addressed by
+    // the callee. Preserve other objects as one shared field.
+    pub(super) fn object_paths(graph: &CompiledGraph) -> Box<[Arc<str>]> {
+        let mut objects: Vec<Arc<str>> = Vec::new();
+        for step in graph.compiled_steps() {
+            for path in step.sites.iter().flatten() {
+                let path = match path.strip_prefix("$nodes.") {
+                    Some(rest) => match rest.split_once('.') {
+                        Some((_, suffix)) => suffix,
+                        None => continue,
+                    },
+                    None => path.as_ref(),
+                };
+                for (at, _) in path.match_indices('.') {
+                    let prefix = &path[..at];
+                    if !prefix.is_empty() && !objects.iter().any(|p| p.as_ref() == prefix) {
+                        objects.push(Arc::from(prefix));
+                    }
+                }
+            }
+        }
+        objects.into_boxed_slice()
+    }
+
     // The outermost map needs an item context only when some linked
     // instruction can observe a random stream or enter an opaque host.
     // Walk each target in the closure once, including recursive references.
@@ -164,7 +224,7 @@ impl Subgraphs {
                     }
                     continue;
                 }
-                effects.history |= step.nodes || step.dynamic;
+                effects.history |= Self::outer_history(step);
                 effects.item_context |= match &step.kind {
                     Kind::Node { body, transform } => {
                         CompiledGraph::draws(body)
@@ -264,6 +324,24 @@ mod tests {
     }
 
     #[test]
+    fn only_escaping_snapshots_require_the_invoker_history() {
+        for (source, expected) in [
+            ("$nodes.input.o.k", false),
+            ("$nodes.input", true),
+            ("$nodes.input.$nodes.outer.x", true),
+            ("keys($nodes)", true),
+        ] {
+            let child = expression(source);
+            let graph = Call::compiled(&child).unwrap();
+            assert_eq!(
+                Subgraphs::default().effects(graph).history,
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn traced_entry_preserves_calls_and_the_vector_entry_splices_nested_returns() {
         let leaf = expression("x * 3");
         let body = graph("decisionNode", json!({"key":"leaf"}));
@@ -274,6 +352,8 @@ mod tests {
         };
         let root = compiled(&parent, linked, "x", Shape::Num);
         assert_eq!(root.plain.instructions(), &[Inst::Call(0)]);
+        assert!(root.pool.call[0].inherited);
+        assert!(root.pool.call[0].root.pool.call[0].inherited);
         assert_eq!(
             root.pool.call[0].root.plain.instructions(),
             &[Inst::Call(0)]
@@ -282,6 +362,28 @@ mod tests {
         assert_eq!(*depth, 2);
         assert_eq!(fused.instructions(), &[Inst::Fused(0)]);
         assert_eq!(fused.exit(), Exit::Return);
+    }
+
+    #[test]
+    fn only_forwarded_input_lists_can_inherit_normalization() {
+        for (selector, inherited) in [
+            ("items", true),
+            ("items ?? []", true),
+            ("map(items ?? [], {x: #.v})", false),
+        ] {
+            let parent = graph(
+                "decisionNode",
+                json!({"key":"leaf", "executionMode":"loop", "inputField":selector, "outputPath":"out"}),
+            );
+            let linked = Subgraphs {
+                graphs: vec![("leaf".into(), expression("x + 1"))],
+                ..Default::default()
+            };
+            let root = compiled(&parent, linked, "items", Shape::Dyn);
+            let call = &root.pool.map_call[0];
+            assert_eq!(call.inherited, inherited, "{selector}");
+            assert_eq!(call.empty_default, selector == "items ?? []");
+        }
     }
 
     #[test]

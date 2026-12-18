@@ -233,6 +233,7 @@ pub(crate) struct Traces<'a> {
     pub(crate) events: Vec<BatchEvent<'a>>,
     pub(crate) slots: usize,
     rows: usize,
+    index: OnceCell<RowIndex>,
     plan: OnceCell<Box<Plan<'a>>>,
 }
 
@@ -294,10 +295,68 @@ struct Cache<'a> {
     fielded: bool,
 }
 
+// Straight-line plans share one event order across all rows. Branches
+// store only the visits that happened, in execution order. Use the same
+// index for nested traces, encoding and row reuse.
+enum RowIndex {
+    All(usize),
+    Selected {
+        offsets: Vec<usize>,
+        visits: Vec<(u32, u32)>,
+    },
+}
+
+impl RowIndex {
+    fn new(rows: usize, events: &[BatchEvent<'_>]) -> Self {
+        if events
+            .iter()
+            .all(|e| e.rows.len() == rows && e.rows.iter().copied().eq(0..rows))
+        {
+            return Self::All(events.len());
+        }
+        let mut offsets = vec![0; rows + 1];
+        for event in events {
+            for &row in event.rows.iter().filter(|&&row| row < rows) {
+                offsets[row] += 1;
+            }
+        }
+        for row in 1..=rows {
+            offsets[row] += offsets[row - 1];
+        }
+        // Consume each exclusive end backwards, leaving the start in place.
+        let mut visits = vec![(0, 0); offsets[rows]];
+        for (at, event) in events.iter().enumerate().rev() {
+            for (position, &row) in event.rows.iter().enumerate().rev() {
+                if row < rows {
+                    offsets[row] -= 1;
+                    visits[offsets[row]] = (at as u32, position as u32);
+                }
+            }
+        }
+        Self::Selected { offsets, visits }
+    }
+
+    fn row(
+        &self,
+        row: usize,
+    ) -> impl DoubleEndedIterator<Item = (usize, usize)> + ExactSizeIterator + '_ {
+        let range = match self {
+            Self::All(len) => 0..*len,
+            Self::Selected { offsets, .. } => offsets[row]..offsets[row + 1],
+        };
+        range.map(move |index| match self {
+            Self::All(_) => (index, row),
+            Self::Selected { visits, .. } => {
+                let (at, position) = visits[index];
+                (at as usize, position as usize)
+            }
+        })
+    }
+}
+
 struct Plan<'a> {
     caches: Vec<Cache<'a>>,
     heads: String,
-    positions: Vec<u32>,
     keys: std::cell::RefCell<Keys>,
     walk: std::cell::RefCell<Walk>,
     reuse: std::cell::RefCell<Reuse>,
@@ -480,6 +539,7 @@ impl<'a> Traces<'a> {
             events: Vec::new(),
             slots,
             rows,
+            index: OnceCell::new(),
             plan: OnceCell::new(),
         }
     }
@@ -488,59 +548,49 @@ impl<'a> Traces<'a> {
         self.rows
     }
 
-    pub(crate) fn level(&self, row: usize) -> Level {
-        self.build_level(row, &mut vec![None; self.slots], None)
+    fn index(&self) -> &RowIndex {
+        self.index
+            .get_or_init(|| RowIndex::new(self.rows, &self.events))
     }
 
-    // A nested invocation requests every row in order. Advance one cursor
-    // per sparse event and reuse scratch space for the entire child batch.
+    pub(crate) fn level(&self, row: usize) -> Level {
+        self.build_level(row, &mut vec![None; self.slots])
+    }
+
     pub(crate) fn levels(&self) -> impl Iterator<Item = Level> + use<'_, 'a> {
         let mut outputs = vec![None; self.slots];
-        let mut next = vec![0; self.events.len()];
         (0..self.rows).map(move |row| {
             outputs.fill(None);
-            self.build_level(row, &mut outputs, Some(&mut next))
+            self.build_level(row, &mut outputs)
         })
     }
 
-    fn build_level(
-        &self,
-        row: usize,
-        outputs: &mut [Option<Variable>],
-        mut cursors: Option<&mut [usize]>,
-    ) -> Level {
-        let mut level =
-            Level::with_capacity(self.template.clone(), self.events.len().min(self.slots));
-        for (index, event) in self.events.iter().enumerate() {
-            let position = if event.rows.len() == self.rows && event.rows.get(row) == Some(&row) {
-                row
-            } else if let Some(next) = &mut cursors {
-                let at = next[index];
-                if event.rows.get(at) != Some(&row) {
-                    continue;
-                }
-                next[index] += 1;
-                at
-            } else if let Ok(at) = event.rows.binary_search(&row) {
-                at
-            } else {
-                continue;
-            };
+    fn build_level(&self, row: usize, outputs: &mut [Option<usize>]) -> Level {
+        let visits = self.index().row(row);
+        let mut level = Level::with_capacity(self.template.clone(), visits.len());
+        for (index, position) in visits {
+            let event = &self.events[index];
             let parents: SmallVec<[Slot; 4]> = event
                 .parents
                 .iter()
                 .copied()
                 .filter(|p| outputs.get(*p as usize).is_some_and(Option::is_some))
                 .collect();
-            let merged = event.input_projection(
-                position,
-                crate::compiled::merge::merge_values(
-                    parents
-                        .iter()
-                        .filter_map(|p| outputs.get(*p as usize)?.as_ref()),
-                ),
-            );
-            let value = match (&event.output, &event.encoding) {
+            let merged = if !event.input
+                && event.output.is_some()
+                && !matches!(&event.encoding, Encoding::Touched(Some(_)))
+            {
+                Variable::Null
+            } else {
+                event.input_projection(
+                    position,
+                    crate::compiled::merge::merge_values(parents.iter().filter_map(|p| {
+                        let at = outputs[*p as usize]?;
+                        Some(&level.records[at].output)
+                    })),
+                )
+            };
+            let output = match (&event.output, &event.encoding) {
                 (Some(Value::Data(data)), Encoding::Touched(Some(input))) => data
                     .extends(input)
                     .and_then(|layer| Data::apply(layer, position, &merged))
@@ -548,14 +598,7 @@ impl<'a> Traces<'a> {
                 (Some(value), _) => value.row(position),
                 (None, _) => merged.clone(),
             };
-            let input = match event.input {
-                true => merged,
-                false => Variable::Null,
-            };
-            let output = match &event.output {
-                Some(Value::Null) => Variable::Null,
-                _ => value.clone(),
-            };
+            let input = if event.input { merged } else { Variable::Null };
             let fact = event.facts.at(position);
             level.push(Record {
                 slot: event.slot,
@@ -566,7 +609,7 @@ impl<'a> Traces<'a> {
                 fact,
             });
             if let Some(slot) = outputs.get_mut(event.slot as usize) {
-                *slot = Some(value);
+                *slot = Some(level.records.len() - 1);
             }
         }
         level
@@ -600,18 +643,10 @@ impl BatchEvent<'_> {
 impl<'a> Traces<'a> {
     fn plan(&self) -> &Plan<'a> {
         self.plan.get_or_init(|| {
-            let rows = self.rows();
-            let mut positions = vec![ABSENT; rows * self.events.len()];
             let mut heads = String::with_capacity(self.events.len() * 96);
             let writer = RowWriter::new(&self.template);
             let mut caches = Vec::with_capacity(self.events.len());
-            for (at, event) in self.events.iter().enumerate() {
-                let line = &mut positions[at * rows..(at + 1) * rows];
-                for (position, &row) in event.rows.iter().enumerate() {
-                    if let Some(slot) = line.get_mut(row) {
-                        *slot = position as u32;
-                    }
-                }
+            for event in &self.events {
                 caches.push(Cache {
                     head: heads.len(),
                     ..Cache::default()
@@ -626,7 +661,6 @@ impl<'a> Traces<'a> {
             Box::new(Plan {
                 caches,
                 heads,
-                positions,
                 keys: Default::default(),
                 walk: Default::default(),
                 reuse: Default::default(),
@@ -1801,17 +1835,10 @@ impl<'a> Traces<'a> {
             }
         }
         drop(reuse);
-        let last = failure.and_then(|_| {
-            (0..self.events.len())
-                .rev()
-                .find(|at| plan.positions[*at * rows + row] != ABSENT)
-        });
-        for (at, event) in self.events.iter().enumerate() {
-            let position = plan.positions[at * rows + row];
-            if position == ABSENT {
-                continue;
-            }
-            let position = position as usize;
+        let index = self.index();
+        let last = failure.and_then(|_| index.row(row).next_back().map(|(at, _)| at));
+        for (at, position) in index.row(row) {
+            let event = &self.events[at];
             let node = self.template.node(event.slot);
             let structural = node.is_some_and(|n| n.structural);
             let failed = last == Some(at) && matches!(event.output, Some(Value::Null));
@@ -2091,16 +2118,14 @@ impl<'a> Traces<'a> {
 
     fn row_key(&self, plan: &Plan<'a>, row: usize, out: &mut Vec<u64>) -> bool {
         out.clear();
-        let rows = self.rows();
         let mut ran: SmallVec<[(u32, u32); 16]> = SmallVec::from_elem((ABSENT, 0), self.slots);
         let mut first = true;
-        for (at, event) in self.events.iter().enumerate() {
-            let position = plan.positions[at * rows + row];
-            if position == ABSENT {
-                out.push(u64::MAX);
-                continue;
+        let index = self.index();
+        for (at, position) in index.row(row) {
+            let event = &self.events[at];
+            if matches!(index, RowIndex::Selected { .. }) {
+                out.push(at as u64);
             }
-            let position = position as usize;
             if self
                 .template
                 .node(event.slot)
@@ -2737,6 +2762,30 @@ mod tests {
     use super::union;
     use serde_json::json;
     use zen_expression::Variable;
+
+    #[test]
+    fn row_index_keeps_path_order_and_local_positions() {
+        use super::{BatchEvent, Encoding, Facts, RowIndex};
+        let event = |rows: &[usize]| BatchEvent {
+            slot: 0,
+            parents: Default::default(),
+            rows: rows.into(),
+            input: false,
+            joined_input: None,
+            output: None,
+            ns: 0,
+            facts: Facts::None,
+            encoding: Encoding::Passed,
+        };
+        let all = RowIndex::new(3, &[event(&[0, 1, 2]), event(&[0, 1, 2])]);
+        assert!(matches!(all, RowIndex::All(_)));
+        assert_eq!(all.row(2).collect::<Vec<_>>(), [(0, 2), (1, 2)]);
+        let index = RowIndex::new(4, &[event(&[0, 2]), event(&[1]), event(&[2, 1, 0])]);
+        assert_eq!(index.row(0).collect::<Vec<_>>(), [(0, 0), (2, 2)]);
+        assert_eq!(index.row(1).collect::<Vec<_>>(), [(1, 0), (2, 1)]);
+        assert_eq!(index.row(2).next_back(), Some((2, 0)));
+        assert_eq!(index.row(3).len(), 0);
+    }
 
     #[test]
     fn trace_union_only_accepts_order_independent_writes() {

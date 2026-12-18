@@ -21,6 +21,10 @@ pub(crate) struct Records<'a> {
     pub(super) offsets: Vec<i32>,
     pub(super) valid: Vec<u64>,
     pub(super) fields: Vec<Field<'a>>,
+    // A sparse patch can place the same key at different positions.
+    // Reads use fields, with one binding per key. Writers visit the
+    // ordered slots, sharing the values but with disjoint presence masks.
+    order: Option<Rc<[Field<'a>]>>,
     pub(super) nulled: Option<Rc<[u64]>>,
     // Nested records keep their path columns until a row consumer needs
     // objects. Their paths are not literal struct field names.
@@ -90,7 +94,7 @@ impl<'a> Records<'a> {
             .iter()
             .any(|p| p.nulled.is_some())
             .then(|| mask(&|p, i| p.nulled.as_ref().is_some_and(|bits| Bits::get(bits, i))));
-        let fields = first
+        let fields: Vec<Field<'a>> = first
             .fields
             .iter()
             .enumerate()
@@ -100,19 +104,39 @@ impl<'a> Records<'a> {
                 (name.clone(), Leaf::stitched(leaves, items.clone()), present)
             })
             .collect();
-        Some(Leaf::Records(Rc::new(Self::new(
-            rows.len(),
-            offsets,
-            valid,
-            fields,
-            nulled,
-        ))))
+        let mut output = Self::new(rows.len(), offsets, valid, fields, nulled);
+        if parts.iter().any(|part| part.order.is_some()) {
+            // Embed each tile's slots in the same sequence. A tile can
+            // skip slots introduced by an insertion in a different tile.
+            let mut slots: Vec<Field<'a>> = Vec::new();
+            let mut base = 0;
+            for part in &parts {
+                let mut next = 0;
+                for (name, _, mask) in part.ordered_fields() {
+                    let index = match slots[next..].iter().position(|f| &f.0 == name) {
+                        Some(at) => next + at,
+                        None => {
+                            let (_, values, _) = output.fields.iter().find(|f| &f.0 == name)?;
+                            let bits = vec![0u64; items.len().div_ceil(64)];
+                            slots.push((name.clone(), values.clone(), bits.into()));
+                            slots.len() - 1
+                        }
+                    };
+                    let present = Rc::make_mut(&mut slots[index].2);
+                    Bits::splice(present, base, mask, part.count());
+                    next = index + 1;
+                }
+                base += part.count();
+            }
+            output.order = Some(slots.into());
+        }
+        Some(Leaf::Records(Rc::new(output)))
     }
 
     // A patch updates an existing field in place but appends a missing
     // field. One shared field order works only if no later field is
     // already present on a row where the patch would insert this key.
-    pub fn patch_order(fields: &[Field<'a>], index: usize, patch: &[u64]) -> bool {
+    fn patch_order(fields: &[Field<'a>], index: usize, patch: &[u64]) -> bool {
         let later = &fields[index + 1..];
         later.is_empty()
             || fields[index]
@@ -124,6 +148,88 @@ impl<'a> Records<'a> {
                     let added = new & !old;
                     added == 0 || later.iter().all(|(_, _, bits)| bits[word] & added == 0)
                 })
+    }
+
+    // Call before replacing a logical field. Deletions clear its old
+    // slots, updates retain their position and new keys go at the end.
+    pub fn update_order(
+        order: &mut Option<Vec<Field<'a>>>,
+        fields: &[Field<'a>],
+        index: usize,
+        updated: &Field<'a>,
+    ) {
+        let Some((_, _, old)) = fields.get(index) else {
+            if let Some(slots) = order {
+                slots.push(updated.clone());
+            }
+            return;
+        };
+        let (name, values, present) = updated;
+        if order.is_none() && Self::patch_order(fields, index, present) {
+            return;
+        }
+        let slots = order.get_or_insert_with(|| fields.to_vec());
+        for slot in slots.iter_mut().filter(|f| &f.0 == name) {
+            slot.1 = values.clone();
+            if slot.2.iter().zip(present.iter()).any(|(a, b)| a & !b != 0) {
+                Bits::and(Rc::make_mut(&mut slot.2), present);
+            }
+        }
+        let added: Vec<u64> = present
+            .iter()
+            .zip(old.iter())
+            .map(|(a, b)| a & !b)
+            .collect();
+        if !Bits::none(&added) {
+            slots.push((name.clone(), values.clone(), added.into()));
+        }
+    }
+
+    pub fn with_order(mut self, order: Option<Vec<Field<'a>>>) -> Self {
+        self.order = order.map(Rc::from);
+        self
+    }
+
+    pub fn ordered_fields(&self) -> &[Field<'a>] {
+        self.order.as_deref().unwrap_or(&self.fields)
+    }
+
+    pub fn selected_order(
+        &self,
+        fields: &[Field<'a>],
+        picks: Option<&[usize]>,
+    ) -> Option<Vec<Field<'a>>> {
+        let order = self.order.as_deref()?;
+        let Some(picks) = picks else {
+            return Some(order.to_vec());
+        };
+        Some(
+            order
+                .iter()
+                .map(|(name, _, mask)| {
+                    let field = fields.iter().find(|f| &f.0 == name).expect("ordered field");
+                    (
+                        name.clone(),
+                        field.1.clone(),
+                        Bits::gather(mask, picks).into(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn masked(&self, valid: Vec<u64>) -> Self {
+        Self {
+            order: self.order.clone(),
+            layout: self.layout.clone(),
+            ..Self::new(
+                self.rows,
+                self.offsets.clone(),
+                valid,
+                self.fields.clone(),
+                self.nulled.clone(),
+            )
+        }
     }
 
     pub fn spread(&self, positions: &[usize], rows: usize) -> Option<Records<'a>> {
@@ -146,6 +252,7 @@ impl<'a> Records<'a> {
         offsets.resize(rows + 1, end);
         Some(Records {
             layout: self.layout.clone(),
+            order: self.order.clone(),
             ..Records::new(
                 rows,
                 offsets,
@@ -170,7 +277,7 @@ impl<'a> Records<'a> {
             offsets.push(i32::try_from(items.len()).unwrap_or(i32::MAX));
         }
         let items: Rc<[usize]> = items.into();
-        let fields = self
+        let fields: Vec<_> = self
             .fields
             .iter()
             .map(|(key, leaf, present)| {
@@ -187,6 +294,7 @@ impl<'a> Records<'a> {
             .map(|nulled| Rc::from(Bits::gather(nulled, &items)));
         Records {
             layout: self.layout.clone(),
+            order: self.selected_order(&fields, Some(&items)).map(Rc::from),
             ..Records::new(rows, offsets, valid, fields, nulled)
         }
     }
@@ -200,11 +308,11 @@ impl<'a> Records<'a> {
     }
 
     pub fn listing(&self) -> Option<Listing<'_>> {
-        if self.fields.len() >= 8 && !self.fresh() || self.fields.len() > 32 {
+        let ordered = self.ordered_fields();
+        if ordered.len() >= 8 && !self.fresh() || ordered.len() > 32 {
             return None;
         }
-        let fields = self
-            .fields
+        let fields = ordered
             .iter()
             .map(|(key, leaf, present)| {
                 let key = key.as_str();
@@ -227,7 +335,7 @@ impl<'a> Records<'a> {
     pub(super) fn labels(&self) -> Option<&[Box<str>]> {
         self.labels
             .get_or_init(|| {
-                self.fields
+                self.ordered_fields()
                     .iter()
                     .map(|(key, _, _)| {
                         DotPath::plain(key.as_str()).then(|| {
@@ -253,6 +361,7 @@ impl<'a> Records<'a> {
             offsets,
             valid,
             fields,
+            order: None,
             nulled,
             layout: None,
             dense: OnceCell::new(),
@@ -275,17 +384,16 @@ impl<'a> Records<'a> {
     fn maker(&self) -> Option<&Maker> {
         self.maker
             .get_or_init(|| {
+                let fields = self.ordered_fields();
                 if self.nulled.is_some()
-                    || self.fields.len() > 64
-                    || self
-                        .fields
+                    || fields.len() > 64
+                    || fields
                         .iter()
                         .any(|(key, _, _)| !DotPath::plain(key.as_str()))
                 {
                     return None;
                 }
-                let cached = self
-                    .fields
+                let cached = fields
                     .iter()
                     .map(|(_, leaf, _)| match leaf {
                         Leaf::Typed(array) => match (&array.values, &array.valid) {
@@ -327,8 +435,8 @@ impl<'a> Records<'a> {
                 .unwrap_or(Variable::Null),
             None => leaf.get(item),
         };
-        let pattern = self
-            .fields
+        let fields = self.ordered_fields();
+        let pattern = fields
             .iter()
             .enumerate()
             .fold(0u64, |bits, (at, (_, _, present))| {
@@ -343,8 +451,8 @@ impl<'a> Records<'a> {
         let shape = match found {
             Some(shape) => shape,
             None => {
-                let mut map = VariableMap::with_capacity(self.fields.len());
-                self.fields
+                let mut map = VariableMap::with_capacity(fields.len());
+                fields
                     .iter()
                     .enumerate()
                     .filter(|(at, _)| pattern >> at & 1 == 1)
@@ -359,8 +467,7 @@ impl<'a> Records<'a> {
                 shape
             }
         };
-        let present = self
-            .fields
+        let present = fields
             .iter()
             .enumerate()
             .filter(|(at, _)| pattern >> at & 1 == 1);
@@ -369,7 +476,7 @@ impl<'a> Records<'a> {
                 Variable::from_object(VariableMap::from_shape(shape, present.map(value)))
             }
             None => {
-                let mut map = VariableMap::with_capacity(self.fields.len());
+                let mut map = VariableMap::with_capacity(fields.len());
                 for (at, field) in present {
                     map.insert(field.0.clone(), value((at, field)));
                 }
@@ -407,7 +514,7 @@ impl<'a> Records<'a> {
     }
 
     pub fn viewable(&self) -> bool {
-        self.lanes().2
+        self.order.is_none() && self.lanes().2
     }
 
     pub(in crate::compiled) fn domain(&self) -> crate::compiled::vm::Domain<'_> {
@@ -527,7 +634,7 @@ impl<'a> Records<'a> {
                     .map(
                         |item| match self.nulled.as_ref().is_some_and(|n| Bits::get(n, item)) {
                             true => Variable::Null,
-                            false => Self::object(&self.fields, item),
+                            false => Self::object(self.ordered_fields(), item),
                         },
                     )
                     .collect(),
@@ -574,6 +681,15 @@ impl<'a> Items<'a> {
     }
 
     pub fn fields(&self) -> Option<Vec<Field<'a>>> {
+        if matches!(self, Items::Records(records) if records.order.is_some()) {
+            return None;
+        }
+        self.columns()
+    }
+
+    // A loop binding individual keys can use logical columns even when
+    // exposing the entire receiver would require a per-item field order.
+    pub fn columns(&self) -> Option<Vec<Field<'a>>> {
         match self {
             Items::Records(records) if records.nulled.is_some() => None,
             Items::Records(records) => Some(records.fields.clone()),
@@ -608,6 +724,62 @@ impl<'a> Items<'a> {
                         .collect(),
                 )
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sparse_order_survives_delete_reinsert_selection_and_concatenation() {
+        let field = |name: &str, value: i64, mask: u64| -> Field<'static> {
+            let values = vec![Variable::from(json!(value)); 2];
+            (
+                Symbol::from(name),
+                Leaf::Any(values.into()),
+                Rc::from([mask]),
+            )
+        };
+        let mut fields = vec![field("a", 1, 1), field("b", 2, 3)];
+        let mut order = None;
+        let mut write = |index: usize, update: Field<'static>| {
+            Records::update_order(&mut order, &fields, index, &update);
+            if index == fields.len() {
+                fields.push(update);
+            } else {
+                fields[index] = update;
+            }
+        };
+        write(0, field("a", 3, 3));
+        write(2, field("c", 4, 3));
+        write(0, field("a", 5, 2));
+        write(0, field("a", 6, 3));
+        let records = Records::new(2, vec![0, 1, 2], vec![3], fields, None).with_order(order);
+        let first = r#"[{"b":2,"c":4,"a":6}]"#;
+        let second = r#"[{"b":2,"a":6,"c":4}]"#;
+        let render = |v| serde_json::to_string(&v).unwrap();
+        assert_eq!(render(records.get(0)), first);
+        assert_eq!(render(records.get(1)), second);
+        assert_eq!(records.fields().len(), 3);
+        let selected = records.pick(&[1, 0]);
+        let spread = selected.spread(&[0, 2], 3).unwrap();
+        let masked = spread.masked(vec![4]);
+        assert_eq!(masked.get(0), Variable::Null);
+        assert_eq!(render(masked.get(2)), first);
+        let parts = [
+            Leaf::Records(Rc::new(records)),
+            Leaf::Records(Rc::new(selected)),
+        ];
+        let positions: Rc<[(usize, usize)]> = Rc::from([(0, 0), (0, 1), (1, 0), (1, 1)]);
+        let output = Records::concatenate(&parts, &positions).unwrap();
+        for (row, want) in [first, second, second, first].into_iter().enumerate() {
+            assert_eq!(render(output.get(row)), want);
+            let mut bytes = Vec::new();
+            super::super::Json::of(&output).write(row, &mut bytes);
+            assert_eq!(bytes.as_slice(), want.as_bytes());
         }
     }
 }

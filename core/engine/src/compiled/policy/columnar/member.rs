@@ -800,9 +800,12 @@ impl<'s, 'a> Pass<'s, 'a> {
         &mut self,
         block: usize,
         parents: &[usize],
-        faults: Vec<(usize, usize, Fault)>,
+        mut faults: Vec<(usize, usize, Fault)>,
         raise: fn(&mut Self, usize, usize, usize, Fault),
     ) {
+        // Physical groups are per expression. Report failures in the
+        // member-major order used by the selection or commit phase.
+        faults.sort_unstable_by_key(|&(at, part, _)| (at, part));
         for (at, part, fault) in faults {
             if let Some(&row) = parents.get(at) {
                 raise(self, block, part, row, fault);
@@ -893,7 +896,7 @@ impl<'s, 'a> Pass<'s, 'a> {
         if let Some(pick) = pick.filter(|p| !self.split(at, p, conditions, parents)) {
             let total = self.sheet.entities[at].frame.children;
             let (leaf, failed) = self.member_run(at, pick, kids, parents);
-            self.member_fail(parents, &failed);
+            self.conditioned(block, None, parents, &failed);
             let mut picked = Self::arms_of(&leaf, kids.len());
             picked
                 .iter_mut()

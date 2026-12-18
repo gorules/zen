@@ -51,13 +51,7 @@ impl<'a> Leaf<'a> {
                         .zip(masked.bits().iter())
                         .map(|(v, m)| v & m)
                         .collect();
-                    Some(Items::Records(Rc::new(Records::new(
-                        records.rows,
-                        records.offsets.clone(),
-                        valid,
-                        records.fields.clone(),
-                        records.nulled.clone(),
-                    ))))
+                    Some(Items::Records(Rc::new(records.masked(valid))))
                 }
                 _ => None,
             },
@@ -114,6 +108,11 @@ impl<'a> Leaf<'a> {
 
     pub fn masked(inner: Leaf<'a>, mask: &Rc<[u64]>) -> Leaf<'a> {
         let rows = inner.len();
+        // A full mask hides the record layout from list consumers and the
+        // JSON writer even though the record validity is already exact.
+        if matches!(&inner, Leaf::Records(_)) && Bits::full(mask, 0, rows) {
+            return inner;
+        }
         let trimmed = mask
             .last()
             .is_none_or(|w| rows.is_multiple_of(64) || w >> (rows % 64) == 0);

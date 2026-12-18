@@ -16,7 +16,7 @@ enum ObjectEdits {
 }
 
 pub struct RowWriter<'t> {
-    sources: Vec<(&'t str, Variable)>,
+    sources: SmallVec<[(&'t str, Variable); 2]>,
     template: &'t Template,
     open: SmallVec<[Slot; 8]>,
     count: usize,
@@ -56,7 +56,7 @@ impl crate::compiled::graph::data::EditSink for RowWriter<'_> {
 impl<'t> RowWriter<'t> {
     pub fn new(template: &'t Template) -> Self {
         Self {
-            sources: Vec::new(),
+            sources: SmallVec::new(),
             template,
             open: SmallVec::new(),
             count: 0,
@@ -1167,7 +1167,10 @@ impl Runs {
         match known {
             Some(_) => out.truncate(start),
             None => {
-                self.found.insert(text.into(), id);
+                // The first path is compared in place above.
+                if id != 0 {
+                    self.found.insert(text.into(), id);
+                }
                 self.texts.push(start..out.len());
             }
         }
@@ -1355,9 +1358,11 @@ pub struct Shown<'v> {
     pub failed: bool,
 }
 
-fn results_fact(fact: &Fact) -> Option<Vec<&[(std::sync::Arc<str>, Variable)]>> {
+type ResultSets<'a> = SmallVec<[&'a [(std::sync::Arc<str>, Variable)]; 1]>;
+
+fn results_fact(fact: &Fact) -> Option<ResultSets<'_>> {
     match fact {
-        Fact::Results(m) => Some(vec![m.as_slice()]),
+        Fact::Results(m) => Some(smallvec::smallvec![m.as_slice()]),
         Fact::Items(items) => present(items)
             .map(|f| match f {
                 Fact::Results(m) => Some(m.as_slice()),
@@ -1373,6 +1378,15 @@ impl<'t> RowWriter<'t> {
         self.rows.get()
     }
 
+    fn prefix(&self, slot: Slot, fact: &Fact) -> &'t str {
+        self.template
+            .node(slot)
+            .map_or("", |node| match node.bare.as_deref() {
+                Some(bare) if !function_log(fact) => bare,
+                _ => node.head.as_str(),
+            })
+    }
+
     pub fn head_of(
         &self,
         slot: Slot,
@@ -1381,24 +1395,31 @@ impl<'t> RowWriter<'t> {
         failed: Option<Option<&str>>,
     ) -> String {
         let mut head = String::new();
-        if let Some(node) = self.template.node(slot) {
-            head.push_str(match node.bare.as_deref() {
-                Some(bare) if !function_log(fact) => bare,
-                _ => node.head.as_str(),
-            });
-        }
+        self.append_head(self.prefix(slot, fact), ns, failed, &mut head);
+        head
+    }
+
+    fn append_head(
+        &self,
+        prefix: &str,
+        ns: Option<u64>,
+        failed: Option<Option<&str>>,
+        head: &mut String,
+    ) {
         match ns {
-            Some(ns) => perf(ns, &mut head),
-            None => head.truncate(head.len().saturating_sub(",\"perf\":".len())),
+            Some(ns) => {
+                head.push_str(prefix);
+                perf(ns, head);
+            }
+            None => head.push_str(prefix.strip_suffix(",\"perf\":").unwrap_or(prefix)),
         }
         if let Some(error) = failed {
             head.push_str(",\"failed\":true");
             if let Some(error) = error {
                 head.push_str(",\"error\":");
-                write_str(error, &mut head);
+                write_str(error, head);
             }
         }
-        head
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1546,59 +1567,68 @@ impl<'t> RowWriter<'t> {
             return false;
         };
         let (kind, attrs) = Kind::of(&node.node);
-        let mut tail = String::new();
-        let mut bases: Vec<(&'static str, Variable)> = Vec::new();
-        let mut ok = true;
-        let results = match kind {
-            Kind::Decision | Kind::Expression if empty_fact(shown.fact) => {
-                self.empty_loop(&mut tail);
-                false
+        let empty = matches!(kind, Kind::Decision | Kind::Expression) && empty_fact(shown.fact);
+        // Only expressions need their facts to choose an output base. A child
+        // decision can write its entire subtree directly into the final buffer.
+        if kind == Kind::Expression && !empty {
+            if let Some(found) = results_fact(shown.fact) {
+                let mut tail = String::new();
+                let mut bases = Vec::new();
+                let ok = self.result_facts(node, shown, found, &mut bases, &mut tail);
+                let default = if shown.failed { "null" } else { "results" };
+                let chosen = self.chosen(shown, kind, default, bases, out);
+                out.push_str(&tail);
+                if matches!(chosen, Some("items+results" | "input+items+results")) {
+                    out.push_str(node.items.as_deref().unwrap_or_default());
+                }
+                return ok && chosen != Some("");
             }
-            Kind::Expression if results_fact(shown.fact).is_some() => {
-                ok = self.result_facts(node, shown, &mut bases, &mut tail);
-                true
-            }
-            _ => {
-                ok = self.facts(kind, attrs, shown, &mut tail);
-                false
-            }
-        };
-        let default = match () {
+        }
+        let default = match kind {
             _ if shown.failed => "null",
-            _ if kind == Kind::Input => "request",
-            _ if kind == Kind::Output => "null",
-            _ if results => "results",
-            _ if kind == Kind::Function && function_log(shown.fact) => "empty",
+            Kind::Input => "request",
+            Kind::Output => "null",
+            Kind::Function if function_log(shown.fact) => "empty",
             _ => "input",
         };
-        if kind == Kind::Input {
-            bases.push(("request", shown.request.clone()));
-        }
-        let chosen = self.chosen(shown, default, bases, out);
-        out.push_str(&tail);
-        if matches!(chosen, Some("items+results" | "input+items+results")) {
-            out.push_str(node.items.as_deref().unwrap_or_default());
-        }
+        let chosen = self.chosen(shown, kind, default, Vec::new(), out);
+        let ok = if empty {
+            self.empty_loop(out);
+            true
+        } else {
+            self.facts(kind, attrs, shown, out)
+        };
         ok && chosen != Some("")
     }
 
     fn chosen(
         &mut self,
         shown: &Shown<'_>,
+        kind: Kind,
         default: &'static str,
         mut bases: Vec<(&'static str, Variable)>,
         out: &mut String,
     ) -> Option<&'static str> {
         let output = shown.output;
+        // Most records inherit their default value. Do not build candidate
+        // objects, or clone the source values, until an override is required.
+        let by_default = match default {
+            "null" => veq(&Variable::Null, output),
+            "request" => veq(shown.request, output),
+            "input" => veq(shown.input, output),
+            // result_facts builds alternatives only when the result differs.
+            "results" => bases.is_empty(),
+            _ => veq(&Variable::empty_object(), output),
+        };
+        if by_default {
+            return None;
+        }
+        if kind == Kind::Input {
+            bases.push(("request", shown.request.clone()));
+        }
         bases.push(("input", shown.input.clone()));
         bases.push(("empty", Variable::empty_object()));
         bases.push(("null", Variable::Null));
-        if bases
-            .iter()
-            .any(|(label, doc)| *label == default && veq(doc, output))
-        {
-            return None;
-        }
         let mark = out.len();
         let exact = bases
             .iter()
@@ -1669,16 +1699,14 @@ impl<'t> RowWriter<'t> {
         &mut self,
         node: &NodeT,
         shown: &Shown<'_>,
+        found: ResultSets<'_>,
         bases: &mut Vec<(&'static str, Variable)>,
         out: &mut String,
     ) -> bool {
-        let Some(found) = results_fact(shown.fact) else {
-            return false;
-        };
         let many = matches!(shown.fact, Fact::Items(_));
-        let sorted: Vec<Vec<(super::value::Key, Variable)>> =
+        let sorted: SmallVec<[Vec<(super::value::Key, Variable)>; 1]> =
             found.iter().map(|m| sorted_results(m)).collect();
-        let rows: Vec<Option<ResultRows>> = found
+        let rows: SmallVec<[Option<ResultRows>; 1]> = found
             .iter()
             .zip(&sorted)
             .map(|(m, s)| result_rows(node, m, many && row_shaped(s)))
@@ -1767,18 +1795,26 @@ impl<'t> RowWriter<'t> {
             true => v,
             false => place_at(&at, v),
         };
-        let built: Vec<Variable> = sorted.iter().map(|m| build_results(m)).collect();
-        let placed = match many {
-            true => place(Variable::from_array(built.clone())),
-            false => place(built.first().cloned().unwrap_or(Variable::Null)),
+        let built = if many {
+            Variable::from_array(sorted.iter().map(|m| build_results(m)).collect())
+        } else {
+            build_results(&sorted[0])
         };
-        bases.push(("input+results", deep_merge(shown.input, &placed)));
-        bases.insert(0, ("results", placed));
-        if let (true, Some(items_at)) = (many, node.items_at.as_deref()) {
+        let placed = place(built.clone());
+        if veq(shown.output, &placed) {
+            return ok;
+        }
+        let with_input = deep_merge(shown.input, &placed);
+        bases.push(("results", placed));
+        bases.push(("input+results", with_input));
+        if let (true, Variable::Array(built), Some(items_at)) =
+            (many, built, node.items_at.as_deref())
+        {
             if let Some(Variable::Array(list)) = vpath(shown.input, &super::core::dotted(items_at))
             {
                 let list = list.borrow();
                 let merged: Vec<Variable> = built
+                    .borrow()
                     .iter()
                     .enumerate()
                     .map(|(i, x)| match list.get(i) {
@@ -1873,8 +1909,8 @@ impl<'t> RowWriter<'t> {
         out: &mut String,
     ) -> bool {
         let is_loop = matches!(shown.fact, Fact::Items(_));
-        let subs: Option<Vec<&Level>> = match shown.fact {
-            Fact::Sub(level) => Some(vec![&**level]),
+        let subs: Option<SmallVec<[&Level; 1]>> = match shown.fact {
+            Fact::Sub(level) => Some(smallvec::smallvec![&**level]),
             Fact::Items(items) => present(items)
                 .map(|f| match f {
                     Fact::Sub(level) => Some(&**level),
@@ -1887,13 +1923,13 @@ impl<'t> RowWriter<'t> {
             return false;
         };
         let input = shown.input;
-        let mut items: Option<Vec<Variable>> = None;
+        let mut items = None;
         let mut scoped = input.clone();
         match (scope_of(input, attrs), is_loop) {
             (Some((p, Variable::Array(a))), true) => {
                 out.push_str(",\"items\":");
                 write_str(&p, out);
-                items = Some(a.borrow().clone());
+                items = Some(a);
             }
             (Some((p, v)), false) if !veq(&v, input) => {
                 out.push_str(",\"scope\":");
@@ -1912,31 +1948,33 @@ impl<'t> RowWriter<'t> {
             (false, false) => ",\"sub\":",
         });
         let mut runs = Runs::default();
+        let items = items.as_ref().map(|a| a.borrow());
         for (i, level) in subs.into_iter().enumerate() {
-            let request = match is_loop {
-                true => items
+            let request = if is_loop {
+                items
                     .as_ref()
                     .and_then(|a| a.get(i))
-                    .cloned()
-                    .unwrap_or(Variable::Null),
-                false => scoped.clone(),
+                    .unwrap_or(&Variable::Null)
+            } else {
+                &scoped
             };
             let start = out.len();
             let mut nested = RowWriter::new(&level.template);
             nested.hoist = hoist;
-            ok &= nested.level(level, &request, shown.failed && i + 1 == count, out);
+            ok &= nested.level(level, request, shown.failed && i + 1 == count, out);
             if nested.rows_used() {
                 self.rows.set(true);
             }
-            if hoist {
+            if hoist && is_loop {
                 runs.push(start, nested.timings, out);
+            } else if hoist {
+                self.timings.extend(nested.timings);
             }
         }
         match (is_loop, hoist) {
             (true, true) => self.iterations(runs, out),
             (true, false) => out.push(']'),
             (false, true) => {
-                self.timings.extend(runs.timings.into_iter().flatten());
                 out.push('}');
             }
             (false, false) => {}
@@ -1980,7 +2018,9 @@ impl<'t> RowWriter<'t> {
         failing: bool,
         out: &mut String,
     ) -> bool {
-        let mut outputs: Vec<Option<&Variable>> = vec![None; self.template.nodes.len()];
+        let mut outputs: SmallVec<[Option<&Variable>; 8]> =
+            SmallVec::from_elem(None, self.template.nodes.len());
+        let mut head = String::new();
         let merge = |outputs: &[Option<&Variable>], slots: &[Slot]| -> Option<Variable> {
             let mut merged: Option<Variable> = None;
             for slot in slots {
@@ -2003,9 +2043,13 @@ impl<'t> RowWriter<'t> {
                 .and_then(Result::ok);
             self.timings.extend(timing);
             let ns = timing.is_none().then_some(record.ns);
-            let head = self.head_of(record.slot, &record.fact, ns, failed.then_some(None));
-            let open = merge(&outputs, &self.open);
-            let merged = merge(&outputs, &record.parents);
+            head.clear();
+            self.append_head(
+                self.prefix(record.slot, &record.fact),
+                ns,
+                failed.then_some(None),
+                &mut head,
+            );
             self.sources(
                 request,
                 record
@@ -2013,15 +2057,37 @@ impl<'t> RowWriter<'t> {
                     .iter()
                     .filter_map(|p| Some((*p, (*outputs.get(*p as usize)?)?.clone()))),
             );
-            ok &= self.input(
-                &head,
-                &record.input,
-                open.as_ref(),
-                &record.parents,
-                merged.as_ref(),
-                request,
-                out,
-            );
+            // The decoder inherits the open outputs. Verify that projection
+            // directly and construct a merged object only for an explicit edit.
+            let same = self.open.as_slice() == record.parents.as_slice();
+            let inherited = same && self.count > 0 && {
+                let parts: SmallVec<[&Variable; 4]> = record
+                    .parents
+                    .iter()
+                    .filter_map(|p| outputs.get(*p as usize).copied().flatten())
+                    .collect();
+                parts.len() == record.parents.len()
+                    && super::native::merges_to(&parts, &record.input)
+            };
+            ok &= if inherited {
+                self.node(&head, &record.parents, out)
+            } else {
+                let open = merge(&outputs, &self.open);
+                let merged = if same {
+                    open.clone()
+                } else {
+                    merge(&outputs, &record.parents)
+                };
+                self.input(
+                    &head,
+                    &record.input,
+                    open.as_ref(),
+                    &record.parents,
+                    merged.as_ref(),
+                    request,
+                    out,
+                )
+            };
             self.retry();
             ok &= self.record(
                 &Shown {

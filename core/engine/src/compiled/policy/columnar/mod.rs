@@ -232,7 +232,16 @@ impl<'s, 'a> Pass<'s, 'a> {
     }
 
     fn staged(&mut self, sites: &[Stage], positions: &[usize]) {
-        for (at, site, fault) in std::mem::take(&mut self.faults) {
+        // The driver selects *all* members before committing any values.
+        // Block ranks still arbitrate between different blocks. For equal
+        // ranks the first fault wins, so preserve phase and member order.
+        let mut faults = std::mem::take(&mut self.faults);
+        if faults.len() > 1 {
+            faults.sort_unstable_by_key(|&(at, site, _)| {
+                (matches!(sites.get(site), Some(Stage::Value(..))), at, site)
+            });
+        }
+        for (at, site, fault) in faults {
             let Some(&row) = positions.get(at) else {
                 continue;
             };
@@ -246,11 +255,23 @@ impl<'s, 'a> Pass<'s, 'a> {
         }
     }
 
-    fn conditioned(&mut self, block: usize, arm: usize, positions: &[usize], failed: &[bool]) {
-        let faults = std::mem::take(&mut self.faults);
-        for (at, _, fault) in faults {
+    // A linked selector reports the arm as its fault site. The iterative
+    // implementation instead issues one program with a known arm.
+    fn conditioned(
+        &mut self,
+        block: usize,
+        arm: Option<usize>,
+        positions: &[usize],
+        failed: &[bool],
+    ) {
+        if !failed.contains(&true) {
+            return;
+        }
+        let mut faults = std::mem::take(&mut self.faults);
+        faults.sort_unstable_by_key(|&(at, site, _)| (at, site));
+        for (at, site, fault) in faults {
             if let Some(&row) = positions.get(at) {
-                self.matched(block, arm, row, fault);
+                self.matched(block, arm.unwrap_or(site), row, fault);
             }
         }
         self.fail(positions, failed);

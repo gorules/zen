@@ -3,7 +3,7 @@
 //! effect, and site information. Bind stage links in the destination.
 use super::{Effects, Expr, Id, Input, Link, Mode, Plan, Stages, Tree};
 use crate::compiler::CompilerError;
-use crate::lane::region::{Arm, Source};
+use crate::lane::region::{Arm, ArmValue, Source};
 use crate::lexer::{ComparisonOperator, Operator};
 use crate::IsolateError;
 use std::sync::Arc;
@@ -143,8 +143,11 @@ impl Tree {
                 None
             };
             let value = match &arm.value {
-                Some(value) => self.arm(value, arm.site + 1)?,
-                None => self.push_expr(Expr::Null, Effects::default())?,
+                ArmValue::Index(at) => {
+                    self.push_expr(Expr::Number((*at).into()), Effects::default())?
+                }
+                ArmValue::Result(Some(value)) => self.arm(value, arm.site + 1)?,
+                ArmValue::Result(None) => self.push_expr(Expr::Null, Effects::default())?,
             };
             let Some(condition) = condition else {
                 tail = Some(value);

@@ -8,7 +8,7 @@ use crate::compiled::graph::plan::view::{Ref, SlotId};
 use crate::compiled::graph::plan::SegPlan;
 use crate::compiled::graph::{Body, CompiledGraph, Kind};
 use crate::compiled::leaf::Mask;
-use crate::compiled::leaf::{Bits, ColumnBuilder, Field, Items, Leaf, Records};
+use crate::compiled::leaf::{Bits, Field, Items, Leaf, Records};
 use crate::compiled::merge::Merge;
 use crate::compiled::shred::Shred;
 use std::rc::Rc;
@@ -17,6 +17,12 @@ use zen_expression::lane::Values;
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
+
+struct PassThrough<'b, 'a> {
+    fields: &'b [Field<'a>],
+    order: Option<Vec<Field<'a>>>,
+    original: Option<&'b Leaf<'a>>,
+}
 
 impl<'a> Run<'_, 'a> {
     // Return None before making any writes when the input requires the
@@ -78,7 +84,11 @@ impl<'a> Run<'_, 'a> {
         if end != count {
             return None;
         }
-        let fields = source.fields()?;
+        let fields = source.columns()?;
+        let order = match &source {
+            Items::Records(records) if !projecting => records.selected_order(&fields, None),
+            _ => None,
+        };
         let output = if projecting {
             let mut projected = Vec::with_capacity(plan.fields.len());
             for (alias, key) in &plan.fields {
@@ -92,13 +102,8 @@ impl<'a> Run<'_, 'a> {
         } else {
             fields
         };
-        Some(Leaf::Records(Rc::new(Records::new(
-            rows,
-            offsets,
-            Bits::ones(rows),
-            output,
-            None,
-        ))))
+        let records = Records::new(rows, offsets, Bits::ones(rows), output, None);
+        Some(Leaf::Records(Rc::new(records.with_order(order))))
     }
 
     pub(super) fn looped(
@@ -329,13 +334,13 @@ impl<'a> Run<'_, 'a> {
         let Some(keys) = CompiledGraph::item_keys(step, body) else {
             return false;
         };
-        let Some(fields) = source.fields() else {
+        let Some(fields) = source.columns() else {
             return false;
         };
         let flat = fields.iter().all(|(name, leaf, _)| {
             !name.is_empty()
                 && !name.contains('.')
-                && (Self::scalar(leaf) || !keys.iter().any(|k| DotPath::under(k, name)))
+                && (!keys.iter().any(|k| DotPath::under(k, name)) || Self::scalar(leaf))
         });
         if !flat {
             return false;
@@ -414,13 +419,15 @@ impl<'a> Run<'_, 'a> {
             body,
             &data,
         );
-        self.store_items(
-            step,
-            spans,
-            out,
-            result,
-            pass_through.then_some((fields.as_slice(), original)),
-        );
+        let pass = pass_through.then(|| PassThrough {
+            fields: &fields,
+            order: match source {
+                Items::Input { .. } => None,
+                Items::Records(records) => records.selected_order(&fields, picks.as_deref()),
+            },
+            original,
+        });
+        self.store_items(step, spans, out, result, pass);
         true
     }
 
@@ -437,12 +444,12 @@ impl<'a> Run<'_, 'a> {
         spans: Spans,
         out: SlotId,
         (output, mut failures): (Data<'a>, Vec<(usize, String)>),
-        pass: Option<(&[Field<'a>], Option<&Leaf<'a>>)>,
+        pass: Option<PassThrough<'_, 'a>>,
     ) {
         let rows = self.store.rows;
         let count = spans.len();
         let pass_through = pass.is_some();
-        let (fields, original) = pass.unwrap_or_default();
+        let mut order = None;
         let probe = self.probe();
         if let Some(probe) = &probe {
             probe.record_spans(spans.ranges());
@@ -474,11 +481,11 @@ impl<'a> Run<'_, 'a> {
                 self.store.errors.fail(row, &step.node, Rc::from(message));
             }
         }
-        let merged: Option<Vec<Field<'a>>> = match (shaped, pass_through) {
+        let merged: Option<Vec<Field<'a>>> = match (shaped, &pass) {
             (false, _) => None,
             // A validated layout already indexes the leaves. Resolve each
             // column by position and share the dense mask across fields.
-            (true, false) if layout.is_some() => {
+            (true, None) if layout.is_some() => {
                 let mut all: Option<Rc<[u64]>> = None;
                 Some(
                     paths
@@ -497,7 +504,7 @@ impl<'a> Run<'_, 'a> {
                         .collect(),
                 )
             }
-            (true, false) => Some(
+            (true, None) => Some(
                 paths
                     .iter()
                     .map(|(path, _)| {
@@ -506,13 +513,17 @@ impl<'a> Run<'_, 'a> {
                     })
                     .collect(),
             ),
-            (true, true) if original.is_some() => None,
-            (true, true) => Self::passed(fields, &output, paths, count, &Self::scalar),
+            (true, Some(base)) if base.original.is_some() => None,
+            (true, Some(base)) => {
+                order = base.order.clone();
+                Self::passed(base.fields, &output, paths, count, &mut order)
+            }
         };
         let (offsets, valid) = spans.layout(&failed);
         let leaf = match merged {
             Some(fields) => {
-                let mut records = Records::new(rows, offsets, valid, fields, nulled);
+                let mut records =
+                    Records::new(rows, offsets, valid, fields, nulled).with_order(order);
                 records.layout = layout;
                 Leaf::Records(Rc::new(records))
             }
@@ -525,18 +536,24 @@ impl<'a> Run<'_, 'a> {
                     }
                     // Keep evaluating all items in lanes. Only reconstruction
                     // needs the original order when list field orders conflict.
-                    let input = original.map(|leaf| leaf.get(row));
+                    let input = pass
+                        .as_ref()
+                        .and_then(|p| p.original)
+                        .map(|leaf| leaf.get(row));
                     let items = input.as_ref().and_then(Variable::as_array);
                     let collected: Vec<Variable> = (start..end)
                         .map(|item| {
                             let value = values.get(item).cloned().unwrap_or(Variable::Null);
-                            match pass_through {
-                                true => items
+                            match &pass {
+                                Some(base) => items
                                     .as_ref()
                                     .and_then(|items| items.borrow().get(item - start).cloned())
-                                    .unwrap_or_else(|| Records::object(fields, item))
+                                    .unwrap_or_else(|| {
+                                        let fields = base.order.as_deref().unwrap_or(base.fields);
+                                        Records::object(fields, item)
+                                    })
                                     .patch_value(&value),
-                                false => value,
+                                None => value,
                             }
                         })
                         .collect();
@@ -553,57 +570,153 @@ impl<'a> Run<'_, 'a> {
         output: &Data<'a>,
         paths: &[(Arc<str>, Leaf<'a>)],
         count: usize,
-        scalar: &dyn Fn(&Leaf) -> bool,
+        order: &mut Option<Vec<Field<'a>>>,
     ) -> Option<Vec<Field<'a>>> {
         let mut merged: Vec<Field<'a>> = fields.to_vec();
         for (path, _) in paths {
             let (leaf, bits) = output.present(path);
-            let valued: Vec<u64> = leaf
-                .valued(count)
-                .iter()
-                .zip(&bits)
-                .map(|(v, b)| v & b)
-                .collect();
+            let mut valued = leaf.valued(count);
+            Bits::and(&mut valued, &bits);
             match merged
                 .iter()
                 .position(|(name, _, _)| name.as_str() == path.as_ref())
             {
-                None => merged.push((Symbol::from(path.as_ref()), leaf, valued.into())),
+                None => {
+                    let field = (Symbol::from(path.as_ref()), leaf, valued.into());
+                    Records::update_order(order, &merged, merged.len(), &field);
+                    merged.push(field);
+                }
                 Some(at) => {
                     let (name, item, present) = merged[at].clone();
-                    if !scalar(&item) || !Records::patch_order(&merged, at, &valued) {
+                    if !Self::scalar(&item)
+                        && !matches!(item.column().values, Values::Any(values)
+                            if values.iter().all(|v| !matches!(v, Variable::Object(_) | Variable::Array(_))))
+                    {
                         return None;
                     }
-                    let (patch, base) = (leaf.column(), item.column());
-                    let (now, was) = (patch.resolved(), base.resolved());
-                    let settles = Self::settles(&was, &now);
-                    let mut builder = ColumnBuilder::with_capacity(count);
-                    let mut kept = vec![0u64; count.div_ceil(64)];
-                    for i in 0..count {
-                        match (
-                            Bits::get(&valued, i),
-                            Bits::get(&bits, i),
-                            Bits::get(&present, i),
-                        ) {
-                            (true, _, true) if settles && Self::restated(&was, i, &now, i) => {
-                                builder.push_cell(&base, i);
-                                Bits::set(&mut kept, i, true);
-                            }
-                            (true, _, _) => {
-                                builder.push_cell(&patch, i);
-                                Bits::set(&mut kept, i, true);
-                            }
-                            (false, false, true) => {
-                                builder.push_cell(&base, i);
-                                Bits::set(&mut kept, i, true);
-                            }
-                            _ => builder.push_null(),
-                        }
+                    // A missing patch leaves the previous value alone. A
+                    // present null deletes it. Preserve the scale of equal
+                    // numbers before borrowing an entire replacement column.
+                    for ((kept, old), patch) in valued.iter_mut().zip(present.iter()).zip(&bits) {
+                        *kept |= old & !patch;
                     }
-                    merged[at] = (name, Leaf::typed(builder.finish()), kept.into());
+                    let take = Self::settled(&item, &leaf, bits.into(), &present);
+                    let values = if Bits::full(&take, 0, count) {
+                        leaf
+                    } else if Bits::none(&take) {
+                        item
+                    } else {
+                        Self::chosen(&item, &leaf, &take, count)
+                    };
+                    let field = (name, values, valued.into());
+                    Records::update_order(order, &merged, at, &field);
+                    merged[at] = field;
                 }
             }
         }
         Some(merged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Data, Field, Layer, Leaf, Mask, Records, Run};
+    use crate::compiled::vm::tests::chain;
+    use crate::{Decision, EvaluationOptions};
+    use serde_json::json;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use zen_expression::lane::{Column, Columns, Values};
+    use zen_expression::Variable;
+
+    #[test]
+    fn patch_removes_explicit_null_and_retains_missing_cells() {
+        let field = |key: &str, value: Variable, mask: u64| -> Field<'static> {
+            (
+                key.into(),
+                Leaf::Any(vec![value; 3].into()),
+                Rc::from([mask]),
+            )
+        };
+        let fields = vec![
+            field("x", json!(1).into(), 0b011),
+            field("y", Variable::Null, 0b111),
+        ];
+        let replacements = Leaf::Any(vec![Variable::Null, json!(7).into(), json!(8).into()].into());
+        let patch = Layer::new(
+            Arc::from([Arc::from("x")]),
+            vec![replacements],
+            Some(vec![Mask::Bits(Rc::from([0b101]))]),
+        );
+        let output = Data::record(&Rc::from([0, 1, 2]), patch, None);
+        let mut order = None;
+        let updated = Run::passed(&fields, &output, output.leaves(), 3, &mut order).unwrap();
+        let records = Records::new(1, vec![0, 3], vec![1], updated, None).with_order(order);
+        assert_eq!(
+            serde_json::to_string(&records.get(0)).unwrap(),
+            r#"[{"y":null},{"x":1,"y":null},{"y":null,"x":8}]"#
+        );
+    }
+
+    #[tokio::test]
+    async fn chained_sparse_table_patches_stay_in_columns_and_keep_key_order() {
+        let table = |name: &str, target: &str, value: &str| {
+            json!({"type":"decisionTableNode", "id":name, "name":name, "content":{
+                "executionMode":"loop", "passThrough":true, "hitPolicy":"first",
+                "inputField":"items", "outputPath":"items",
+                "inputs":[{"id":"i","field":"v"}], "outputs":[{"id":"o","field":target}],
+                "rules":[{"_id":"r1","i":"> 1","o":value},{"_id":"r2","i":"","o":"'d'"}]
+            }})
+        };
+        let graph = Decision::from(chain(vec![
+            table("set", "v", "v * 10"),
+            table("copy", "v2", "v"),
+        ]))
+        .compiled_engine();
+        let items: Vec<Variable> = vec![
+            json!([{"v":1,"w":{"x":1}},{"v":2}]).into(),
+            json!([{"v":3,"w":{}}]).into(),
+            json!([]).into(),
+            json!([{"w":{"x":null}}]).into(),
+        ];
+        let input = Columns::new(items.len()).column("items", Column::new(Values::Any(&items)));
+        let mut expected = Vec::new();
+        for list in &items {
+            let result = graph
+                .interpreted()
+                .evaluate(json!({"items":list}).into())
+                .await
+                .unwrap();
+            expected.push(serde_json::to_string(&result.result).unwrap());
+        }
+        for trace in [false, true] {
+            let out = graph
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(out.errors.iter().all(Option::is_none));
+            let (_, list) = out
+                .columns
+                .iter()
+                .find(|(key, _)| key.as_ref() == "items")
+                .unwrap();
+            let records = list
+                .records()
+                .expect("a sparse insertion must keep the list columnar");
+            assert_eq!(records.offsets, &[0, 2, 3, 3, 4]);
+            assert_eq!(records.fields.len(), 3);
+            let mut rows = String::new();
+            out.write_rows(&mut rows);
+            for (row, want) in expected.iter().enumerate() {
+                assert_eq!(serde_json::to_string(&out.row(row)).unwrap(), *want);
+                assert_eq!(rows.lines().nth(row), Some(want.as_str()));
+                assert_eq!(out.trace_json(row).is_some(), trace);
+            }
+        }
     }
 }

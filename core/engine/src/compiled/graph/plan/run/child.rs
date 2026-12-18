@@ -1,6 +1,7 @@
 mod fields;
 mod items;
-use super::store::Store;
+mod objects;
+use super::store::{InputDates, Store};
 use super::Run;
 use crate::compiled::census::Census;
 use crate::compiled::graph::call::Call;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use zen_expression::Variable;
 
 struct ChildInputs<'a> {
+    dates: InputDates,
     values: Vec<Leaf<'a>>,
     present: Vec<Rc<[u64]>>,
 }
@@ -165,10 +167,16 @@ impl<'a> Run<'_, 'a> {
             return None;
         }
         // The planner already bound these slots in child layout order.
+        let mut dates = InputDates::Normalized;
         let mut values = Vec::with_capacity(op.columns.len());
         let mut present = Vec::with_capacity(op.columns.len());
         for ((_, shape), column) in op.layout.columns.iter().zip(&op.columns) {
-            let mut leaf = crate::compiled::shred::Normalizer::child(self.store.leaf(column.slot));
+            let (mut leaf, checked) = self
+                .store
+                .child_argument(self.store.leaf(column.slot), op.inherited);
+            if checked == InputDates::Unchecked {
+                dates = InputDates::Unchecked;
+            }
             // Check the physical type before narrowing the row set. Asking
             // a picked leaf for a dense column here would gather unused fields.
             if matches!(shape, Shape::Num | Shape::Bool | Shape::Text)
@@ -187,7 +195,11 @@ impl<'a> Run<'_, 'a> {
             values.push(leaf);
             present.push(bits);
         }
-        Some(ChildInputs { values, present })
+        Some(ChildInputs {
+            values,
+            present,
+            dates,
+        })
     }
 
     async fn nested(
@@ -220,7 +232,13 @@ impl<'a> Run<'_, 'a> {
         };
         let history = self.history(&op.nodes);
         let parents = |row: usize| Some(history.as_ref()?.row(positions.map_or(row, |at| at[row])));
-        let mut store = Store::bound(&op.root, count, &inputs.values, inputs.present);
+        let mut store = Store::bound(
+            &op.root,
+            count,
+            &inputs.values,
+            inputs.present,
+            inputs.dates,
+        );
         for (&parent, &child) in op.order.iter().zip(&op.root.masks.input_order) {
             let bits = self.store.mask(seg, parent);
             let bits = match positions {

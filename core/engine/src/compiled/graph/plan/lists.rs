@@ -122,6 +122,23 @@ fn plain(name: &str) -> bool {
 }
 
 impl Builder<'_> {
+    // A nullish default on a bound argument is an empty segment, not
+    // a computed array. Whole receivers still need fallible Lane lookup.
+    pub(super) fn list_argument(
+        &mut self,
+        node: NodeIndex,
+        view: &Node,
+        source: Source,
+        program: &LaneProgram,
+    ) -> (Ref, bool) {
+        if view.leaf.is_none() && source.empty && source.fields.is_empty() {
+            if let Read::Column(input) = self.read(view, &source.path, None) {
+                return (input, true);
+            }
+        }
+        (self.list_field(node, view, source, program, true), false)
+    }
+
     pub(super) fn list_field(
         &mut self,
         node: NodeIndex,

@@ -189,7 +189,7 @@ fn fork(output: &str) -> Arc<GraphContent> {
 }
 
 #[tokio::test]
-async fn only_exclusive_unobserved_arms_rejoin() {
+async fn exclusive_arms_rejoin_with_per_row_trace_unless_the_program_reads_history() {
     let values = [5, 0, -1, 10];
     let columns = Columns::new(values.len()).column("x", Column::new(Values::I64(&values)));
     for (expr, expected) in [
@@ -210,14 +210,23 @@ async fn only_exclusive_unobserved_arms_rejoin() {
                 .await;
             let ops = instructions();
             let arms = ops.iter().filter(|op| matches!(op, Inst::Enter(_))).count();
-            assert_eq!(
-                arms,
-                if trace || expr.contains('$') { 0 } else { 2 },
-                "{ops:?}"
-            );
+            assert_eq!(arms, if expr.contains('$') { 0 } else { 2 }, "{ops:?}");
             assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
             for (row, x) in expected.iter().enumerate() {
                 assert_eq!(out.row(row).to_value(), json!({"x":x}));
+                if trace {
+                    let trace: Value = serde_json::from_str(&out.trace_json(row).unwrap()).unwrap();
+                    let nodes = trace["nodes"].as_array().unwrap();
+                    let (arm, branch) = if values[row] > 0 {
+                        ("left", "positive")
+                    } else {
+                        ("right", "other")
+                    };
+                    let ids: Vec<_> = nodes.iter().map(|n| n["id"].as_str().unwrap()).collect();
+                    assert_eq!(ids, ["input", "split", arm, "result", "output"]);
+                    assert_eq!(nodes[1]["branches"], json!([branch]));
+                    assert_eq!(nodes[3]["results"]["x"], json!(x));
+                }
             }
         }
     }

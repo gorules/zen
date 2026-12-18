@@ -173,6 +173,9 @@ pub(crate) struct EachChild {
     stack: Arc<[Arc<str>]>,
     node: NodeIndex,
     list: Ref,
+    empty_default: bool,
+    inherited: bool,
+    objects: Box<[Arc<str>]>,
     item_context: bool,
     nodes: Option<Vec<(Arc<str>, Ref)>>,
     content: Arc<Content>,
@@ -180,6 +183,7 @@ pub(crate) struct EachChild {
 }
 
 pub(crate) struct ChildOp {
+    inherited: bool,
     pub node: NodeIndex,
     pub view: Node,
     // A sparse object can be missing on some rows. The original input is
@@ -235,6 +239,9 @@ pub(crate) enum SegEnd {
 }
 
 pub(crate) struct SegPlan {
+    // The current split controls event visibility, even if a later projection
+    // discards the branch-specific column order.
+    diamond: Option<Diamond>,
     pool: Box<Pool>,
     // Unabridged code retains the registers and call boundaries visible in
     // traces. Specialization removes those boundaries for eligible callers.
@@ -255,6 +262,7 @@ pub(crate) struct SegPlan {
 
 #[derive(Clone, Default)]
 struct Nested {
+    independent: bool,
     shared_writes: bool,
     subgraphs: Option<Arc<Subgraphs>>,
     stack: Arc<[Arc<str>]>,
@@ -360,6 +368,7 @@ impl Slots for Catalog {
     fn settle(&mut self, a: Ref, b: Ref, take: M, rows: M) -> SlotId {
         let out = self.slot(self.picked(a, b));
         self.emit(Settle {
+            item_patch: false,
             a,
             b,
             take,
@@ -399,7 +408,7 @@ impl<'g> Builder<'g> {
                     .iter()
                     .any(|(_, child)| !child.fields.is_empty())
                     && Subgraphs::wanted(self.graph)
-                    && !Subgraphs::independent(self.graph, self.nested.subgraphs.as_deref()));
+                    && !self.nested.independent);
             return Ok(if retain { self.nested(&input) } else { input });
         }
         // The graph owns nested containers for the duration of this run.
@@ -1267,9 +1276,9 @@ impl<'g> Builder<'g> {
             &receiver
         };
         if matches!(attributes.execution_mode, TransformExecutionMode::Loop) {
-            let list = match attributes.input_field.as_deref() {
+            let (list, empty_default) = match attributes.input_field.as_deref() {
                 Some(field) if Self::plain(field) => match self.read(input, field, None) {
-                    Read::Column(list) => list,
+                    Read::Column(list) => (list, false),
                     _ => return Err(Refusal::Child(ChildRefusal::InputField)),
                 },
                 // Preserve the receiver for a potentially fallible lookup
@@ -1280,14 +1289,32 @@ impl<'g> Builder<'g> {
                     let program = step
                         .decision_selector()
                         .ok_or(Refusal::Child(ChildRefusal::InputField))?;
-                    self.list_field(node, input, shape, program, true)
+                    self.list_argument(node, input, shape, program)
                 }
-                None if input.leaf.is_some() && input.fields.is_empty() => input.leaf.unwrap(),
+                None if input.leaf.is_some() && input.fields.is_empty() => {
+                    (input.leaf.unwrap(), false)
+                }
                 _ => return Err(Refusal::Child(ChildRefusal::InputField)),
             };
             let out = self.slot(Shape::List);
             let nodes = if history { self.nodes(step) } else { None };
+            // The selected array can inherit a date proof only while the
+            // receiver is immutable. A derived list starts a new boundary.
+            let immutable = self.nested.independent;
+            let inherited = immutable
+                && matches!(
+                    self.catalog.slots[list.slot as usize].source,
+                    Source::Input(_)
+                );
+            let objects = if immutable && !history && !attributes.pass_through {
+                Subgraphs::object_paths(graph)
+            } else {
+                Box::default()
+            };
             self.catalog.emit(EachChild {
+                empty_default,
+                inherited,
+                objects,
                 body: OnceLock::new(),
                 stack: self
                     .nested
@@ -1454,7 +1481,15 @@ impl<'g> Builder<'g> {
         } else {
             None
         };
+        let inherited = self.nested.independent
+            && leaves.iter().all(|(_, column)| {
+                matches!(
+                    self.catalog.slots[column.slot as usize].source,
+                    Source::Input(_)
+                )
+            });
         self.catalog.emit(ChildOp {
+            inherited,
             previous,
             repeatable,
             node,
@@ -1652,16 +1687,25 @@ impl<'g> Builder<'g> {
         };
         let output = Node::wrap(leaf, path);
         self.results.push((node, output.clone()));
-        match transform.pass_through {
-            true => Node::merge(
-                input,
-                &output,
-                Level::Patch,
-                &mut self.masks,
-                &mut self.catalog,
-            ),
-            false => output,
+        if !transform.pass_through {
+            return output;
         }
+        let start = self.catalog.pool.settle.len();
+        let merged = Node::merge(
+            input,
+            &output,
+            Level::Patch,
+            &mut self.masks,
+            &mut self.catalog,
+        );
+        // A native pass-through map has already settled equal fields against
+        // its input. This holds only for a write back to that very list.
+        if !self.nested.shared_writes {
+            for check in &mut self.catalog.pool.settle[start..] {
+                check.item_patch = check.a == list && check.b.slot == out;
+            }
+        }
+        merged
     }
 
     fn view(&self, node: NodeIndex) -> Option<Arc<Node>> {
@@ -2068,6 +2112,7 @@ impl<'g> Builder<'g> {
             }
         };
         let mut plan = SegPlan {
+            diamond,
             order: Vec::new(),
             pool: self.catalog.pool,
             plain: Code::default(),
@@ -2316,6 +2361,7 @@ impl Plan {
         }
         let layout = Arc::new(Self::layout(columns, dated, clean)?);
         let nested = Nested {
+            independent: false,
             shared_writes: false,
             subgraphs: subgraphs.cloned(),
             stack: Arc::from([]),
@@ -2344,6 +2390,7 @@ impl Plan {
         }
         let layout = Arc::new(layout);
         let nested = Nested {
+            independent: false,
             shared_writes: false,
             subgraphs: Some(subgraphs.clone()),
             stack,
@@ -2373,6 +2420,8 @@ impl Plan {
             || closure.iter().any(|(_, child)| {
                 Call::compiled(child).is_ok_and(|graph| graph.plan().shared_writes)
             });
+        nested.independent = nested.subgraphs.is_some()
+            && Subgraphs::independent(graph, nested.subgraphs.as_deref());
         let builder = Builder {
             graph,
             masks: Masks::default(),

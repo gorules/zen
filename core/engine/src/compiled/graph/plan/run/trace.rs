@@ -59,6 +59,11 @@ struct Hosted {
 }
 pub(super) type Groups = [(Vec<u64>, Option<Rc<[usize]>>)];
 
+pub(super) enum Routes<'a> {
+    Groups(&'a Groups),
+    Exclusive(&'a [u64]),
+}
+
 enum Own<'o, 'a> {
     Values(&'o Rc<[Variable]>),
     Columns(
@@ -423,6 +428,19 @@ impl<'a> Run<'_, 'a> {
                 continue;
             };
             let rows = Self::event_rows(&live, &failed, index);
+            // A joined segment executes both arms under complementary masks.
+            // Keep each event on its own rows, including when the other arm
+            // failed. The common continuation already has a joined view.
+            let rows = match seg.diamond.and_then(|d| d.arm(event.node)) {
+                Some(domain) => {
+                    let bits = self.store.mask(seg, domain);
+                    rows.iter()
+                        .copied()
+                        .filter(|&row| Bits::get(&bits, row))
+                        .collect::<Rc<[usize]>>()
+                }
+                None => rows,
+            };
             let failing: Option<(Rc<[usize]>, Facts<'a>)> = {
                 let mut failing: Vec<usize> = failed
                     .iter()
@@ -884,7 +902,7 @@ impl<'a> Run<'_, 'a> {
         seg: &SegPlan,
         positions: Option<&Rc<[usize]>>,
         ids: &[std::sync::Arc<str>],
-        groups: &Groups,
+        routes: Routes<'_>,
         ns: u64,
     ) {
         if self.trace.as_ref().is_none_or(|t| t.refused.is_some()) {
@@ -913,17 +931,27 @@ impl<'a> Run<'_, 'a> {
         let statements: Vec<Option<u32>> =
             ids.iter().map(|id| template.statement(slot, id)).collect();
         let mut taken: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); rows.len()];
-        for (key, members) in groups {
-            let picked: SmallVec<[u32; 4]> = (0..ids.len())
-                .filter(|i| key.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0))
-                .filter_map(|i| statements[i])
-                .collect();
-            match members {
-                None => taken.iter_mut().for_each(|t| *t = picked.clone()),
-                Some(members) => {
-                    for row in members.iter() {
-                        if let Ok(at) = rows.binary_search(row) {
-                            taken[at] = picked.clone();
+        match routes {
+            Routes::Exclusive(take) => {
+                for (&row, selected) in rows.iter().zip(&mut taken) {
+                    let arm = usize::from(!Bits::get(take, row));
+                    selected.extend(statements[arm]);
+                }
+            }
+            Routes::Groups(groups) => {
+                for (key, members) in groups {
+                    let picked: SmallVec<[u32; 4]> = (0..ids.len())
+                        .filter(|i| key.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0))
+                        .filter_map(|i| statements[i])
+                        .collect();
+                    match members {
+                        None => taken.iter_mut().for_each(|t| *t = picked.clone()),
+                        Some(members) => {
+                            for row in members.iter() {
+                                if let Ok(at) = rows.binary_search(row) {
+                                    taken[at] = picked.clone();
+                                }
+                            }
                         }
                     }
                 }

@@ -22,7 +22,7 @@ use schedule::{Blocks, Segment};
 use std::cell::RefCell;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
-use zen_expression::lane::{LaneProgram, LaneRunner, Term};
+use zen_expression::lane::{LaneProgram, LaneRunner};
 use zen_expression::ExpressionKind;
 
 enum Native {
@@ -38,7 +38,7 @@ enum Native {
         ir: Arc<MatchIr>,
         conditions: Vec<Option<LaneProgram>>,
         values: Vec<Option<LaneProgram>>,
-        pick: Option<Box<LaneProgram>>,
+        pick: std::sync::OnceLock<Option<Box<LaneProgram>>>,
         constants: Vec<Option<Literal>>,
     },
 }
@@ -77,32 +77,6 @@ impl Native {
         }
     }
 
-    fn pick(ir: &MatchIr, conditions: &[Option<LaneProgram>]) -> Option<Box<LaneProgram>> {
-        // Fallible arms keep their own expression and source label. Never
-        // rerun conditions to diagnose a failed synthetic selector.
-        if conditions.iter().flatten().any(|condition| {
-            let program = condition.program();
-            program.needs_scope()
-                || !program.stable()
-                || condition.effects(0).is_none_or(|e| e.may_fail())
-        }) {
-            return None;
-        }
-        let end = ir.arms.iter().position(|arm| arm.condition.is_empty());
-        let count = end.unwrap_or(ir.arms.len());
-        // Very large matches use the iterative remaining-rows selector.
-        if count > 128 {
-            return None;
-        }
-        let index = |i: usize| Term::text(&i.to_string());
-        let tail = end.map_or_else(|| Term::text("null"), index);
-        let selector = (0..count).rev().fold(tail, |rest, i| {
-            let condition = Term::Text(ir.arms[i].condition.clone());
-            Term::choose(Term::truth(condition), index(i), rest)
-        });
-        LaneProgram::compile_term(&selector, 0).ok().map(Box::new)
-    }
-
     fn compile(block: &Block) -> Result<Self, Refused> {
         let id = &block.id;
         match &block.kind {
@@ -138,7 +112,7 @@ impl Native {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Native::Match {
                     ir: ir.clone(),
-                    pick: Self::pick(ir, &conditions),
+                    pick: Default::default(),
                     conditions,
                     values,
                     constants,
@@ -165,6 +139,14 @@ impl BlockPlan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    Columns,
+    // Locals are private, but a single row already has a suitable environment.
+    RowLocals,
+    Retained,
+}
+
 pub(crate) struct PolicyPlan {
     blocks: Blocks,
     plans: Vec<BlockPlan>,
@@ -172,7 +154,7 @@ pub(crate) struct PolicyPlan {
     special: Shared<(u64, u64), Option<Arc<LaneProgram>>>,
     safe: std::sync::OnceLock<Vec<Iteration>>,
     owners: std::sync::OnceLock<Vec<Option<Arc<str>>>>,
-    records: std::sync::OnceLock<bool>,
+    storage: std::sync::OnceLock<Storage>,
     record_programs: std::sync::OnceLock<Arc<zen_expression::lane::Programs>>,
     referable: std::sync::OnceLock<bool>,
     fusions: columnar::Fusions,
@@ -270,7 +252,7 @@ impl PolicyPlan {
             plans,
             root,
             special: Shared::default(),
-            records: Default::default(),
+            storage: Default::default(),
             record_programs: Default::default(),
             safe: std::sync::OnceLock::new(),
             owners: std::sync::OnceLock::new(),

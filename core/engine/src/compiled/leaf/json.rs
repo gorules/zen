@@ -16,7 +16,7 @@ impl<'c, 'a> Json<'c, 'a> {
                 return Json::List(
                     records,
                     records
-                        .fields
+                        .ordered_fields()
                         .iter()
                         .zip(labels)
                         .map(|((_, leaf, present), label)| (&**label, &**present, Json::of(leaf)))

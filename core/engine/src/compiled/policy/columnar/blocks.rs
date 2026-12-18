@@ -178,9 +178,9 @@ impl<'s, 'a> Pass<'s, 'a> {
         let mut chosen: Vec<Option<usize>> = vec![None; self.sheet.rows];
         if let Some(pick) = pick {
             let (leaf, failed) = self.run(pick, positions);
-            self.fail(positions, &failed);
+            self.conditioned(block, None, positions, &failed);
             Self::arms_each(&leaf, positions.len(), |at, arm| {
-                chosen[positions[at]] = arm
+                chosen[positions[at]] = arm.filter(|_| !failed[at])
             });
             match self.arms.get_mut(block) {
                 Some(arms) => positions.iter().for_each(|&row| arms[row] = chosen[row]),
@@ -198,7 +198,7 @@ impl<'s, 'a> Pass<'s, 'a> {
                 break;
             };
             let (leaf, failed) = self.run(program, &open);
-            self.conditioned(block, arm, &open, &failed);
+            self.conditioned(block, Some(arm), &open, &failed);
             let mut next = Vec::with_capacity(open.len());
             for (at, &row) in open.iter().enumerate() {
                 if failed[at] {

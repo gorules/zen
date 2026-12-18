@@ -2,12 +2,13 @@
 //! intact through the compiled schedule instead of projecting their fields into
 //! independent columns. Choose storage before execution, never retry a row.
 use super::{output::output, trace::Rendered};
-use super::{Live, PolicyPlan, Segment, Sheet};
+use super::{Live, Native, PolicyPlan, Segment, Sheet};
 use crate::compiled::diagnostics::Paths;
 use crate::compiled::input::Input;
 use crate::compiled::policy::artifact::Artifact;
 use crate::compiled::policy::record::{Publisher, Record, Selection, Selector};
 use crate::compiled::policy::validator::DateTexts;
+use crate::compiled::policy::Storage;
 use crate::compiled::shred::Shredder;
 use crate::compiled::trace::{
     Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument, Tracing, Write,
@@ -16,27 +17,31 @@ use crate::compiled::vm::{self, Code, Edges};
 use crate::compiled::ColumnarOutput;
 use crate::policy::{blocks::BlockKind, evaluator::Pick};
 use crate::workspace::types::{BlockExecution, BlockTrace, EvaluateRequest};
-use crate::workspace::EvaluationError;
+use crate::workspace::{EvaluationError, EvaluationResult};
+use smallvec::SmallVec;
 use std::convert::Infallible;
 use std::{cell::RefCell, sync::Arc};
+use zen_expression::context::EvaluationContext;
 use zen_expression::{Isolate, Variable};
 use zen_types::path::DotPath;
 
 impl PolicyPlan {
     pub(super) fn needs_records(&self, artifact: &Artifact) -> bool {
-        *self
-            .records
-            .get_or_init(|| self.retains_receivers(artifact))
+        self.storage(artifact) == Storage::Retained
     }
 
-    fn retains_receivers(&self, artifact: &Artifact) -> bool {
+    pub(in crate::compiled::policy) fn storage(&self, artifact: &Artifact) -> Storage {
+        *self.storage.get_or_init(|| self.classify(artifact))
+    }
+
+    fn classify(&self, artifact: &Artifact) -> Storage {
         use crate::compiled::policy::rooted::Rooted;
 
         // A nonempty entity schema with no anchor has no unique owner
         // domain for relationships. A schema-free policy has no such
         // receivers and remains eligible for native execution.
         if Self::unhydrated(artifact) || artifact.input_schema.rootless() {
-            return true;
+            return Storage::Retained;
         }
         // A map projection aliases its member only if a write descends into it.
         let mut receivers = std::collections::HashSet::new();
@@ -55,7 +60,7 @@ impl PolicyPlan {
         for (block, plan) in self.plans.iter().enumerate() {
             let rule = &self.blocks.rules[block].kind;
             if plan.native.is_err() && plan.table.is_none() {
-                return true;
+                return Storage::Retained;
             }
             let sites = rule.write_sites();
             for (at, site) in sites.iter().enumerate() {
@@ -66,7 +71,7 @@ impl PolicyPlan {
                         .iter()
                         .any(|p| p.path != site.path && DotPath::overlaps(&p.path, &site.path))
                 {
-                    return true;
+                    return Storage::Retained;
                 }
             }
             writes.extend(sites.iter().map(|s| s.path.clone()));
@@ -134,7 +139,7 @@ impl PolicyPlan {
                                     })
                                 }))) =>
                 {
-                    return true
+                    return Storage::Retained
                 }
                 BlockKind::Match(ir)
                     if ir
@@ -143,7 +148,7 @@ impl PolicyPlan {
                         .enumerate()
                         .any(|(i, a)| ir.arms[..i].iter().any(|b| a.id == b.id)) =>
                 {
-                    return true
+                    return Storage::Retained
                 }
                 _ => {}
             }
@@ -172,7 +177,7 @@ impl PolicyPlan {
                     .any(|a| needs_scope(&a.condition) || needs_scope(&a.value)),
                 BlockKind::Assertion(a) => a.conditions.iter().any(|c| needs_scope(&c.expression)),
             } {
-                return true;
+                return Storage::Retained;
             }
 
             let retains = |source: &str| {
@@ -220,7 +225,7 @@ impl PolicyPlan {
             if let Some(programs) = Rooted::programs(plan) {
                 for program in &programs {
                     let Some(names) = program.local_assignments() else {
-                        return true;
+                        return Storage::Retained;
                     };
                     temporaries.extend(names);
                 }
@@ -245,7 +250,7 @@ impl PolicyPlan {
                                 })
                         })
                 }) {
-                    return true;
+                    return Storage::Retained;
                 }
             }
             if escapes
@@ -254,7 +259,7 @@ impl PolicyPlan {
                         .any(|r| !artifact.input_schema.date_property(&r.path) && aliases(&r.path))
                 })
             {
-                return true;
+                return Storage::Retained;
             }
             if let Some((name, path, owner)) = &plan.iteration {
                 let root = path.split('.').next().unwrap_or_default();
@@ -271,7 +276,7 @@ impl PolicyPlan {
                     || (self.rooted[block].is_none()
                         && !self.safe(artifact).iter().any(|(_, p, _)| p == path))
                 {
-                    return true;
+                    return Storage::Retained;
                 }
                 if let Some(owner) = owner {
                     let observed = reads.is_some_and(|rs| {
@@ -297,19 +302,29 @@ impl PolicyPlan {
                                 .is_some_and(|p| DotPath::overlaps(p, owner))
                         })
                     {
-                        return true;
+                        return Storage::Retained;
                     }
                 }
             }
         }
-        temporaries.into_iter().any(|name| {
+        if temporaries.is_empty() {
+            return Storage::Columns;
+        }
+        if temporaries.into_iter().any(|name| {
             artifact.input_schema.anchor(name)
                 || writes.iter().any(|path| DotPath::overlaps(path, name))
                 || self.plans.iter().any(|plan| {
                     Rooted::programs(plan)
                         .is_none_or(|programs| programs.iter().any(|p| p.observes_local(name)))
                 })
-        })
+        }) {
+            Storage::Retained
+        } else if self.plans.iter().any(|plan| plan.iteration.is_some()) {
+            // A single parent can still supply an entire vector of members.
+            Storage::Columns
+        } else {
+            Storage::RowLocals
+        }
     }
 
     pub(super) fn records<'a>(
@@ -322,47 +337,8 @@ impl PolicyPlan {
         tracing: Option<&Tracing>,
     ) -> (ColumnarOutput<'a>, Rendered) {
         let rows = input.columns.rows;
-        let mut rendered = Rendered::default();
         let mut errors = Vec::with_capacity(rows);
         let mut values = Vec::with_capacity(rows);
-        // Record execution has its own expression sites and draw order.
-        // Share only programs, never the isolate or the row context.
-        let programs = self.record_programs.get_or_init(|| {
-            use crate::workspace::types::ExpressionKind;
-
-            let mut sources = Vec::new();
-            for rule in &self.blocks.rules {
-                sources.extend(
-                    rule.kind
-                        .expressions(&rule.id)
-                        .into_iter()
-                        .map(|loc| (loc.source, loc.kind)),
-                );
-                // A table's input selectors execute in addition to its cells.
-                if let BlockKind::DecisionTable(table) = &rule.kind {
-                    for input in &table.inputs {
-                        if let Some(field) = input.field.as_ref().filter(|field| !field.is_empty())
-                        {
-                            sources.push((field.clone(), ExpressionKind::Standard));
-                        }
-                    }
-                }
-            }
-            Arc::new(zen_expression::lane::Programs::compile(sources.iter().map(
-                |(source, kind)| {
-                    let kind = match kind {
-                        ExpressionKind::Standard => zen_expression::ExpressionKind::Standard,
-                        ExpressionKind::Unary => zen_expression::ExpressionKind::Unary,
-                    };
-                    (source.as_ref(), kind)
-                },
-            )))
-        });
-        let isolate = RefCell::new(
-            Isolate::new()
-                .with_owned_lane()
-                .with_lane_programs(programs.clone()),
-        );
         let texts = DateTexts::remembered(input.context.timezone());
         // Typed column rows own the objects reconstructed by row(). Native
         // Any columns and row adapters may still refer to caller-owned data.
@@ -374,7 +350,6 @@ impl PolicyPlan {
         if borrowed {
             crate::compiled::census::Census::movement("policy detached records", rows, 0);
         }
-        let mut live = Live::new();
         for row in 0..rows {
             let mut req = request(row);
             if borrowed {
@@ -382,7 +357,6 @@ impl PolicyPlan {
             }
             match artifact.stored(&req, &texts, false, validated) {
                 Ok((store, _)) => {
-                    live.push(row);
                     values.push(store);
                     errors.push(None);
                 }
@@ -392,55 +366,14 @@ impl PolicyPlan {
                 }
             }
         }
-        {
-            let receivers = values
-                .iter()
-                .enumerate()
-                .map(|(row, store)| {
-                    let trace = tracing.filter(|t| (t.traced)(row));
-                    Receiver {
-                        context: input.context.at(row),
-                        pending: Vec::new(),
-                        record: Record {
-                            artifact,
-                            store,
-                            env: store.depth_clone(1),
-                            entry,
-                            trace: trace.is_some(),
-                            extras: trace.is_some_and(|t| t.extras),
-                            isolate: &isolate,
-                            executions: Vec::new(),
-                        },
-                    }
-                })
-                .collect();
-            let mut batch = Batch {
-                artifact,
-                plan: self,
-                receivers,
-                errors: &mut errors,
-            };
-            vm::execute_sync(&mut batch, self.root.clone(), live)
-                .expect("record instructions report errors per lane");
-            if tracing.is_some() {
-                for (row, receiver) in batch.receivers.into_iter().enumerate() {
-                    let record = receiver.record;
-                    let traced = record.trace && batch.errors[row].is_none();
-                    rendered
-                        .stores
-                        .push(traced.then(|| (*record.store).clone()));
-                    rendered.traces.push(traced.then(|| {
-                        let executions: Vec<Execution> =
-                            record.executions.into_iter().map(execution).collect();
-                        let data = PolicyDocument {
-                            executions: &executions,
-                            evaluation: &crate::compiled::pinning::evaluation(&receiver.context),
-                        };
-                        PolicyTrace::V1(TraceDocument::new(data.write()))
-                    }));
-                }
-            }
-        }
+        let rendered = self.run_receivers(
+            artifact,
+            entry,
+            input.context,
+            tracing,
+            &values,
+            &mut errors,
+        );
         for (value, error) in values.iter_mut().zip(&errors) {
             if error.is_some() {
                 *value = Variable::Null;
@@ -469,6 +402,176 @@ impl PolicyPlan {
             ),
             rendered,
         )
+    }
+
+    /// A single object with private expression locals already has row
+    /// storage. A transpose would still require a scope for the only lane.
+    /// Use the same bytecode and receiver kernels as retained batches.
+    pub(in crate::compiled::policy) fn receiver(
+        &self,
+        artifact: &Artifact,
+        request: &EvaluateRequest,
+        context: &EvaluationContext,
+        extras: bool,
+    ) -> Result<EvaluationResult, EvaluationError> {
+        let start = std::time::Instant::now();
+        let texts = DateTexts::remembered(context.timezone());
+        let request = EvaluateRequest {
+            input: request.input.deep_clone(),
+            ..request.clone()
+        };
+        crate::compiled::census::Census::movement("policy detached records", 1, 0);
+        let (output, _) = artifact.stored(&request, &texts, false, true)?;
+        let mut errors = [None];
+        let mut rendered = self.run_receivers(
+            artifact,
+            &request.policy_path,
+            context,
+            request.trace.then_some(&Tracing {
+                extras,
+                traced: &|_| true,
+            }),
+            std::slice::from_ref(&output),
+            &mut errors,
+        );
+        if let [Some(error)] = errors {
+            return Err(error);
+        }
+        Ok(EvaluationResult {
+            output,
+            duration: start.elapsed(),
+            trace: rendered.traces.pop().flatten(),
+        })
+    }
+
+    fn run_receivers(
+        &self,
+        artifact: &Artifact,
+        entry: &Arc<str>,
+        context: &EvaluationContext,
+        tracing: Option<&Tracing>,
+        values: &[Variable],
+        errors: &mut [Option<EvaluationError>],
+    ) -> Rendered {
+        // Record execution has its own expression sites and draw order.
+        // Share only programs, never the isolate or the row context.
+        let programs = self.record_programs.get_or_init(|| {
+            use crate::workspace::types::ExpressionKind;
+
+            let mut programs = zen_expression::lane::Programs::new();
+            for (rule, plan) in self.blocks.rules.iter().zip(&self.plans) {
+                match (&rule.kind, plan.native()) {
+                    (BlockKind::Expression(ir), Some(Native::Expression { program, .. })) => {
+                        programs.insert_compiled(ir.value.clone(), program);
+                    }
+                    (_, Some(Native::Assertion { ir, conditions })) => {
+                        for (condition, program) in ir.conditions.iter().zip(conditions) {
+                            programs.insert_compiled(condition.expression.clone(), program);
+                        }
+                    }
+                    (
+                        _,
+                        Some(Native::Match {
+                            ir,
+                            conditions,
+                            values,
+                            ..
+                        }),
+                    ) => {
+                        for ((arm, test), value) in ir.arms.iter().zip(conditions).zip(values) {
+                            if let Some(program) = test {
+                                programs.insert_compiled(arm.condition.clone(), program);
+                            }
+                            if let Some(program) = value {
+                                programs.insert_compiled(arm.value.clone(), program);
+                            }
+                        }
+                    }
+                    _ => {
+                        // Table profiles can rewrite both selectors and cells.
+                        // A row session needs the original expressions.
+                        for loc in rule.kind.expressions(&rule.id) {
+                            let kind = match loc.kind {
+                                ExpressionKind::Standard => {
+                                    zen_expression::ExpressionKind::Standard
+                                }
+                                ExpressionKind::Unary => zen_expression::ExpressionKind::Unary,
+                            };
+                            programs.insert(&loc.source, kind);
+                        }
+                        if let BlockKind::DecisionTable(table) = &rule.kind {
+                            for input in &table.inputs {
+                                if let Some(field) =
+                                    input.field.as_ref().filter(|field| !field.is_empty())
+                                {
+                                    programs
+                                        .insert(field, zen_expression::ExpressionKind::Standard);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Arc::new(programs)
+        });
+        let isolate = RefCell::new(
+            Isolate::new()
+                .with_owned_lane()
+                .with_lane_programs(programs.clone()),
+        );
+        let mut rendered = Rendered::default();
+        let mut live = Live::new();
+        let receivers = values
+            .iter()
+            .enumerate()
+            .map(|(row, store)| {
+                if errors[row].is_none() {
+                    live.push(row);
+                }
+                let trace = tracing.filter(|t| (t.traced)(row));
+                Receiver {
+                    context: context.at(row),
+                    pending: Vec::new(),
+                    record: Record {
+                        artifact,
+                        store,
+                        env: store.depth_clone(1),
+                        entry,
+                        trace: trace.is_some(),
+                        extras: trace.is_some_and(|t| t.extras),
+                        isolate: &isolate,
+                        executions: Vec::new(),
+                    },
+                }
+            })
+            .collect();
+        let mut batch = Batch {
+            artifact,
+            plan: self,
+            receivers,
+            errors,
+        };
+        vm::execute_sync(&mut batch, self.root.clone(), live)
+            .expect("record instructions report errors per lane");
+        if tracing.is_some() {
+            for (row, receiver) in batch.receivers.into_iter().enumerate() {
+                let record = receiver.record;
+                let traced = record.trace && batch.errors[row].is_none();
+                rendered
+                    .stores
+                    .push(traced.then(|| (*record.store).clone()));
+                rendered.traces.push(traced.then(|| {
+                    let executions: Vec<Execution> =
+                        record.executions.into_iter().map(execution).collect();
+                    let data = PolicyDocument {
+                        executions: &executions,
+                        evaluation: &crate::compiled::pinning::evaluation(&receiver.context),
+                    };
+                    PolicyTrace::V1(TraceDocument::new(data.write()))
+                }));
+            }
+        }
+        rendered
     }
 }
 
@@ -534,7 +637,7 @@ struct Receiver<'a> {
 struct Batch<'a> {
     artifact: &'a Artifact,
     plan: &'a PolicyPlan,
-    receivers: Vec<Receiver<'a>>,
+    receivers: SmallVec<[Receiver<'a>; 1]>,
     errors: &'a mut [Option<EvaluationError>],
 }
 

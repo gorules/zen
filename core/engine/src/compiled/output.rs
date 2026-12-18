@@ -169,6 +169,20 @@ pub struct RecordsView<'c> {
 }
 
 impl<'a> OutputColumn<'a> {
+    // The runtime escapes an empty segment to keep it distinct from
+    // a root value. Public columns use the caller's dotted path again.
+    pub(crate) fn path(key: Arc<str>) -> Arc<str> {
+        if !key.contains('\\') || !key.contains('.') {
+            return key;
+        }
+        Arc::from(
+            key.split('.')
+                .map(|s| if s == "\\" { "" } else { s })
+                .collect::<Vec<_>>()
+                .join("."),
+        )
+    }
+
     pub fn column(&self) -> Column<'_> {
         self.0.column()
     }
@@ -192,6 +206,55 @@ impl<'a> OutputColumn<'a> {
 
     pub fn get(&self, row: usize) -> Variable {
         self.0.get(row)
+    }
+
+    pub(super) fn stitch(
+        parts: &[crate::compiled::ColumnarOutput<'a>],
+        rows: usize,
+    ) -> Option<Vec<(Arc<str>, Self)>> {
+        let layout = &parts.first()?.columns;
+        if !parts.iter().all(|p| {
+            p.columns.len() == layout.len()
+                && p.columns
+                    .iter()
+                    .zip(layout)
+                    .all(|((key, a), (name, b))| key == name && a.2 == b.2)
+        }) {
+            return None;
+        }
+        let located: std::rc::Rc<[(usize, usize)]> = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(part, p)| (0..p.rows).map(move |row| (part, row)))
+            .collect();
+        let mut columns = Vec::with_capacity(layout.len());
+        for (index, (key, column)) in layout.iter().enumerate() {
+            let pieces: Vec<_> = parts.iter().map(|p| &p.columns[index].1).collect();
+            let presence = if column.kept(key) {
+                let bits: Vec<_> = pieces
+                    .iter()
+                    .zip(parts)
+                    .map(|(c, p)| c.1.get_or_init(|| c.0.presence(p.rows)).as_deref())
+                    .collect();
+                bits.iter().any(Option::is_some).then(|| {
+                    Bits::of(rows, |row| {
+                        let (part, at) = located[row];
+                        bits[part].is_none_or(|b| Bits::get(b, at))
+                    })
+                    .into()
+                })
+            } else {
+                None
+            };
+            let leaves: Vec<_> = pieces.iter().map(|c| c.0.clone()).collect();
+            let leaf = crate::compiled::leaf::Records::concatenate(&leaves, &located)
+                .unwrap_or_else(|| Leaf::stitched(leaves, located.clone()));
+            columns.push((
+                key.clone(),
+                Self::planned(leaf, presence, column.2 == Nulls::Kept),
+            ));
+        }
+        Some(columns)
     }
 
     pub(crate) fn exact(leaf: Leaf<'a>) -> Self {
@@ -230,6 +293,20 @@ impl<'a> OutputColumn<'a> {
             .is_none_or(|bits| Bits::get(bits, row))
     }
 
+    // Both row output and scatter across different layouts must omit a
+    // planned top-level null. A retained (explicit) null still has a key.
+    #[inline]
+    pub(super) fn visible(&self, path: &str, row: usize) -> Option<Variable> {
+        let kept = self.kept(path);
+        if kept && !self.present(row) {
+            return None;
+        }
+        match self.get(row) {
+            Variable::Null if !kept || path.is_empty() => None,
+            value => Some(value),
+        }
+    }
+
     const WIDE: usize = 32;
 
     #[inline(always)]
@@ -239,15 +316,11 @@ impl<'a> OutputColumn<'a> {
         mut sink: impl FnMut(&'c str, Variable),
     ) -> Option<Variable> {
         for (path, column) in columns {
-            let kept = column.kept(path);
-            if kept && !column.present(row) {
-                continue;
-            }
-            match (path.is_empty(), column.get(row)) {
-                (true, Variable::Null) => {}
-                (_, Variable::Null) if !kept => {}
-                (true, value) => return Some(value),
-                (false, value) => sink(path, value),
+            if let Some(value) = column.visible(path, row) {
+                if path.is_empty() {
+                    return Some(value);
+                }
+                sink(path, value);
             }
         }
         None
@@ -308,21 +381,59 @@ impl<'a> OutputColumn<'a> {
         if let Some(root) = Self::each(columns, row, |path, value| values.push((path, value))) {
             return root;
         }
-        match values.iter().all(|(path, _)| !path.contains('.')) {
-            true => {
-                let mut map = zen_types::variable::VariableMap::with_capacity(values.len());
-                for (path, value) in values {
-                    map.insert_str(path, value);
-                }
-                Variable::from_object(map)
+        // Sibling fields share a single map, even under a dotted prefix.
+        // Keep the original write order when paths cross or overlap.
+        fn parent(path: &str) -> Option<&str> {
+            path.rsplit_once('.').map(|(head, _)| head)
+        }
+        let head = values.first().and_then(|(path, _)| parent(path));
+        if values.iter().all(|(path, _)| parent(path) == head) {
+            let mut map = zen_types::variable::VariableMap::with_capacity(values.len());
+            let offset = head.map_or(0, |prefix| prefix.len() + 1);
+            for (path, value) in values {
+                map.insert_str(&path[offset..], value);
             }
-            false => {
-                let object = Variable::empty_object();
-                for (path, value) in values {
-                    object.dot_insert(path, value);
-                }
-                object
+            let child = Variable::from_object(map);
+            let Some(head) = head else { return child };
+            let object = Variable::empty_object();
+            object.dot_insert(head, child);
+            object
+        } else {
+            let object = Variable::empty_object();
+            for (path, value) in values {
+                object.dot_insert(path, value);
             }
+            object
         }
     }
+}
+
+#[test]
+fn wide_rows_keep_sibling_keys_and_mixed_parent_order() {
+    let mut columns = Vec::new();
+    let expected = Variable::empty_object();
+    for i in 0..48 {
+        let path = format!("report.résumé.k{i}");
+        let value = Variable::from(serde_json::json!(i));
+        expected.dot_insert(&path, value.clone());
+        columns.push((
+            Arc::from(path),
+            OutputColumn::exact(Leaf::Any(vec![value].into())),
+        ));
+    }
+    assert_eq!(
+        OutputColumn::row(&columns, 0).to_value(),
+        expected.to_value()
+    );
+    for (path, value) in [("report.other", true), ("report.résumé.k0", false)] {
+        expected.dot_insert(path, Variable::Bool(value));
+        columns.push((
+            Arc::from(path),
+            OutputColumn::exact(Leaf::Any(vec![Variable::Bool(value)].into())),
+        ));
+    }
+    assert_eq!(
+        OutputColumn::row(&columns, 0).to_value(),
+        expected.to_value()
+    );
 }

@@ -1,0 +1,1269 @@
+use super::artifact::Artifact as EvalArtifact;
+use super::PolicyPlan;
+use crate::compiled::runtime::{inspect, inspect::Issued, Options};
+use crate::workspace::db::Db;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use zen_expression::context::EvaluationContext;
+use zen_expression::lane::{Column, Columns, Values};
+
+fn policy(library: Value, main: Value) -> EvalArtifact {
+    let mut db = Db::new();
+    let schema = json!({"type":"dataModel","id":"model","props":{"data":{
+        "name":"acct","scope":"entity","properties":[
+            {"id":"seed","name":"seed","type":"number","array":false,"optional":false}
+        ]
+    }}});
+    for (name, doc) in [
+        ("lib", json!({"blocks":[schema,library]})),
+        ("middle", json!({"imports":["lib"],"blocks":[]})),
+        ("main", json!({"imports":["middle"],"blocks":[main]})),
+    ] {
+        db.set_policy(
+            name.into(),
+            Arc::new(serde_json::from_value(doc).expect("policy")),
+        );
+    }
+    EvalArtifact::new(&db, "main", db.eval_artifact("main"))
+}
+
+#[test]
+fn different_arms_share_imported_table_but_retain_their_picks() {
+    let artifact = policy(
+        json!({"id":"fees","type":"decisionTable","props":{"data":{
+            "hitPolicy":"first","inputs":[{"id":"i","name":"","field":"acct.seed"}],
+            "outputs":[{"id":"o","name":"","field":"acct.fee"}],
+            "rules":[{"_id":"double","i":"","o":"acct.seed * 2"}]
+        }}}),
+        json!({"id":"answer","type":"match","props":{"data":{
+            "key":"acct.result","arms":[
+                {"id":"big","condition":"acct.seed > 2","value":"acct.fee + 1"},
+                {"id":"small","condition":"acct.seed > 0","value":"acct.fee"},
+                {"id":"none","condition":"","value":"0"}
+            ]
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let columns = Columns::new(4).column("acct.seed", Column::new(Values::I64(&[2, -1, 0, 3])));
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    for traced in [false, true, false] {
+        inspect::record();
+        let (result, traces) = plan.evaluate_columns(
+            &artifact,
+            &"main".into(),
+            &goals,
+            &columns,
+            &EvaluationContext::default(),
+            traced,
+        );
+        let issued = inspect::instructions();
+        assert_eq!(issued.iter().filter(|&&op| op == Issued::Lookup).count(), 1);
+        assert!(issued.contains(&Issued::Choose));
+        assert!(issued.contains(&Issued::Commit));
+        assert!(
+            result.errors.iter().all(Option::is_none),
+            "{:?}",
+            result.errors
+        );
+        for (row, expected) in [4, 0, 0, 7].iter().enumerate() {
+            let output = result.row(row).to_value();
+            assert_eq!(output["acct"]["result"], *expected);
+            assert_eq!(output["acct"].get("fee").is_some(), *expected != 0);
+            if traced {
+                assert!(traces[row].is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn linked_arms_report_the_original_predicate_or_value_without_replay() {
+    use crate::workspace::EvaluateRequest;
+    let artifact = policy(
+        json!({"id":"seed","type":"expression","props":{"data":{
+            "key":"acct.fee","value":"acct.seed"
+        }}}),
+        json!({"id":"choice","type":"match","props":{"data":{
+            "key":"acct.result","arms":[
+                {"id":"a","condition":"acct.fee == 1","value":"10 / (acct.fee - 1) > 0"},
+                {"id":"b","condition":"100 / acct.fee > 0","value":"20 / (acct.fee - 2) > 0"},
+                {"id":"c","condition":"","value":"30 / (acct.fee + 1) > 0"}
+            ]
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    let seeds = [1, 0, 2, -1, 3, -2];
+    let columns = Columns::new(6).column("acct.seed", Column::new(Values::I64(&seeds)));
+    for trace in [false, true] {
+        inspect::record();
+        let (out, _) = plan.evaluate_columns(
+            &artifact,
+            &"main".into(),
+            &goals,
+            &columns,
+            &EvaluationContext::default(),
+            trace,
+        );
+        let code = inspect::instructions();
+        assert!(code.contains(&Issued::Choose), "{code:?}");
+        // Division by zero returns null. It is the comparison of
+        // that null with a number that raises a type error.
+        for (row, seed) in seeds.iter().enumerate() {
+            let request = EvaluateRequest {
+                policy_path: "main".into(),
+                goals: goals.clone(),
+                trace,
+                input: json!({"acct":{"seed":seed}}).into(),
+            };
+            match artifact.base().evaluate(&request, false, None) {
+                Ok(expected) => {
+                    assert!(row >= 4 && out.errors[row].is_none(), "{row} {code:?}");
+                    assert_eq!(out.row(row).to_value(), expected.output.to_value());
+                }
+                Err(expected) => {
+                    assert!(row < 4, "{expected}");
+                    let Some(crate::EvaluationError::Policy(error)) = out.errors[row].as_deref()
+                    else {
+                        panic!("expected a policy error for {row} {code:?}");
+                    };
+                    assert_eq!(error.to_string(), expected.to_string(), "{row} {code:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn policy_table_preserves_predicate_errors_and_all_trace_cells() {
+    use crate::compiled::input::Input;
+    let artifact = policy(
+        json!({"id":"fees","type":"decisionTable","props":{"data":{
+            "hitPolicy":"first","inputs":[
+                {"id":"a","name":"","field":"acct.seed"},
+                {"id":"b","name":"","field":"acct.seed"}
+            ],
+            "outputs":[{"id":"o","name":"","field":"acct.fee"}],
+            "rules":[
+                {"_id":"first","a":"> 1","b":"","o":"11"},
+                {"_id":"second","a":"< 1","b":"100 / $ > 0","o":"22"},
+                {"_id":"third","a":"","b":"","o":"33"}
+            ]
+        }}}),
+        json!({"type":"expression","id":"answer","props":{"data":{
+            "key":"acct.result","value":"acct.fee"
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let columns = Columns::new(3).column("acct.seed", Column::new(Values::I64(&[2, 1, 0])));
+    let context = EvaluationContext::default();
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    for extras in [false, true] {
+        let (out, rendered) = plan.tile(
+            &artifact,
+            &"main".into(),
+            &goals,
+            Input::native(&columns, &context),
+            Options {
+                trace: true,
+                enhanced: extras,
+                ..Options::default()
+            },
+        );
+        assert_eq!(out.row(0).to_value()["acct"]["result"], 11);
+        assert_eq!(out.row(1).to_value()["acct"]["result"], 33);
+        let error = out.errors[2]
+            .as_ref()
+            .expect("division by zero")
+            .to_string();
+        assert!(
+            error.contains("100 / $ > 0") && error.contains("fees"),
+            "{error}"
+        );
+        // Each bit is one input predicate. Extras also observes b on
+        // the unselected second rule, without changing the chosen rule.
+        for (row, mask) in ["AwID", "AgID"].iter().enumerate() {
+            let trace = rendered[row]
+                .as_ref()
+                .expect("trace")
+                .as_v1()
+                .expect("compact")
+                .json();
+            assert_eq!(trace.contains(*mask), extras, "{trace}");
+        }
+    }
+}
+
+#[test]
+fn whitespace_predicates_pass_and_parse_faults_require_a_reached_rule() {
+    use crate::compiled::input::Input;
+    use crate::workspace::EvaluationError;
+    use zen_expression::vm::VMError;
+    use zen_expression::IsolateError;
+    let artifact = policy(
+        json!({"id":"fees","type":"decisionTable","props":{"data":{
+            "hitPolicy":"first","inputs":[
+                {"id":"a","name":"","field":"acct.seed"},
+                {"id":"b","name":"","field":"acct.seed"}
+            ],
+            "outputs":[{"id":"o","name":"","field":"acct.fee"}],
+            "rules":[
+                {"_id":"first","a":"> 1","b":" \t ","o":"11"},
+                {"_id":"later","a":"  ","b":"> > 1","o":"22"}
+            ]
+        }}}),
+        json!({"type":"expression","id":"answer","props":{"data":{
+            "key":"acct.result","value":"acct.fee"
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[2, 1])));
+    let context = EvaluationContext::default();
+    for enhanced in [false, true] {
+        let (out, traces) = plan.tile(
+            &artifact,
+            &"main".into(),
+            &goals,
+            Input::native(&columns, &context),
+            Options {
+                trace: true,
+                enhanced,
+                ..Options::default()
+            },
+        );
+        assert!(out.errors[0].is_none());
+        assert_eq!(out.row(0).to_value()["acct"]["result"], 11);
+        let trace = traces[0].as_ref().unwrap().as_v1().unwrap().json();
+        // Both first-row predicates pass. Only the wildcard passes on
+        // the second row, whose invalid predicate was diagnostic only.
+        assert_eq!(trace.contains("AwE="), enhanced, "{trace}");
+        let Some(crate::EvaluationError::Policy(EvaluationError::ExpressionFailed {
+            expression,
+            source:
+                IsolateError::VMError {
+                    source: VMError::OpcodeErr { opcode, .. },
+                },
+            partial_trace,
+            ..
+        })) = out.errors[1].as_deref()
+        else {
+            panic!("expected a reached parse fault: {:?}", out.errors[1]);
+        };
+        assert_eq!(expression.as_ref(), "> > 1");
+        assert_eq!(opcode, "Parse");
+        assert!(partial_trace.is_none());
+    }
+}
+
+#[test]
+fn enhanced_match_observes_later_date_tests_without_changing_the_selection() {
+    use crate::workspace::EvaluateRequest;
+    let artifact = policy(
+        json!({"type":"expression","id":"start","props":{"data":{
+            "key":"acct.start","value":"d('2019-12-31')"
+        }}}),
+        json!({"type":"match","id":"answer","props":{"data":{
+            "key":"acct.result","arms":[
+                {"id":"a","condition":"acct.start < d('2020-01-01')","value":"1"},
+                {"id":"b","condition":"acct.start < d('2025-01-01')","value":"2"},
+                {"id":"c","condition":"","value":"3"}
+            ]
+        }}}),
+    );
+    let request = EvaluateRequest {
+        policy_path: "main".into(),
+        input: json!({"acct":{"seed":1}}).into(),
+        goals: vec!["acct.result".into()],
+        trace: true,
+    };
+    let plan = PolicyPlan::compile(&artifact, request.goals.clone());
+    for enhanced in [false, true] {
+        let result = plan
+            .requests(
+                &artifact,
+                std::slice::from_ref(&request),
+                &EvaluationContext::default(),
+                enhanced,
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.output.to_value()["acct"]["result"], 1);
+        let trace = result.trace.unwrap();
+        let doc: Value = serde_json::from_str(trace.as_v1().unwrap().json()).unwrap();
+        let expected = if enhanced {
+            json!([true, true, true])
+        } else {
+            json!([true])
+        };
+        assert_eq!(doc["executions"][1]["arms"], expected);
+    }
+}
+
+#[test]
+fn enhanced_member_operands_see_prior_commits_through_a_filtered_list() {
+    use crate::workspace::EvaluateRequest;
+    let mut db = Db::new();
+    let doc = json!({"blocks":[
+        {"id":"account","type":"dataModel","props":{"data":{
+            "name":"account","scope":"entity","properties":[
+                {"id":"members","name":"members","type":"relationship","target":"member","array":true}
+            ]
+        }}},
+        {"id":"member","type":"dataModel","props":{"data":{
+            "name":"member","scope":"entity","properties":[
+                {"id":"qty","name":"qty","type":"number"}
+            ]
+        }}},
+        {"id":"filtered","type":"expression","props":{"data":{
+            "key":"account.weighted","value":"filter(account.members, #.qty > 1)"
+        }}},
+        {"id":"fees","type":"decisionTable","props":{"data":{
+            "hitPolicy":"first",
+            "inputs":[{"id":"i","name":"","field":"sum(map(account.weighted, #.qty))"}],
+            "outputs":[{"id":"o","name":"","field":"member.fee"}],
+            "rules":[{"_id":"r","i":"> 0","o":"member.qty + 1"}]
+        }}}
+    ]});
+    db.set_policy(
+        "main".into(),
+        Arc::new(serde_json::from_value(doc).unwrap()),
+    );
+    let artifact = EvalArtifact::new(&db, "main", db.eval_artifact("main"));
+    let request = EvaluateRequest {
+        policy_path: "main".into(),
+        input: json!({"account":{"members":[{"qty":3},{"qty":7}]}}).into(),
+        goals: vec!["member.fee".into()],
+        trace: true,
+    };
+    let plan = PolicyPlan::compile(&artifact, request.goals.clone());
+    let result = plan
+        .requests(&artifact, &[request], &EvaluationContext::default(), true)
+        .pop()
+        .unwrap()
+        .unwrap();
+    let trace = result.trace.unwrap();
+    let doc: Value = serde_json::from_str(trace.as_v1().unwrap().json()).unwrap();
+    let snapshots = &doc["executions"][1]["perMember"];
+    assert_eq!(
+        snapshots[0]["operands"]["/account/weighted"],
+        json!([{"qty":3},{"qty":7}])
+    );
+    assert_eq!(
+        snapshots[1]["operands"]["/account/weighted"],
+        json!([{"qty":3,"fee":4},{"qty":7}])
+    );
+    assert_eq!(
+        result.output.to_value()["account"]["weighted"],
+        json!([{"qty":3,"fee":4},{"qty":7,"fee":8}])
+    );
+}
+
+#[test]
+fn policy_table_outputs_see_commit_scope_even_after_an_import() {
+    use crate::workspace::EvaluateRequest;
+    for value in ["$ + 1", "($ ?? 0) + acct.base"] {
+        let artifact = policy(
+            json!({"type":"expression","id":"base","props":{"data":{
+                "key":"acct.base","value":"acct.seed * 2"
+            }}}),
+            json!({"id":"answer","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first","inputs":[{"id":"i","name":"","field":"acct.seed"}],
+                "outputs":[{"id":"o","name":"","field":"acct.result"}],
+                "rules":[{"_id":"fee","i":"> 0","o":value}]
+            }}}),
+        );
+        let goals = vec![Arc::<str>::from("acct.result")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[2, 7])));
+        let (out, _) = plan.evaluate_columns(
+            &artifact,
+            &"main".into(),
+            &goals,
+            &columns,
+            &EvaluationContext::default(),
+            true,
+        );
+        for (row, seed) in [2, 7].into_iter().enumerate() {
+            let request = EvaluateRequest {
+                policy_path: "main".into(),
+                goals: goals.clone(),
+                trace: true,
+                input: json!({"acct":{"seed":seed}}).into(),
+            };
+            match artifact.base().evaluate(&request, false, None) {
+                Ok(expected) => {
+                    assert!(out.errors[row].is_none(), "{:?}", out.errors[row]);
+                    assert_eq!(
+                        out.row(row).to_value(),
+                        expected.output.to_value(),
+                        "{value}"
+                    );
+                }
+                Err(_) => assert!(out.errors[row].is_some(), "{value}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn policy_cell_failures_follow_rule_order_and_survive_overwrites() {
+    for duplicate in [false, true] {
+        let other = if duplicate { "acct.a" } else { "acct.b" };
+        // Division by zero yields null. The following comparison is
+        // the fault, just as in the input predicate test.
+        let rules = if duplicate {
+            json!([{"_id":"first","i":">= 0","a":"11 / acct.seed > 0 ? 11 : 0","b":"99"}])
+        } else {
+            json!([
+                {"_id":"first","i":">= 0","a":"","b":"11 / acct.seed > 0 ? 11 : 0"},
+                {"_id":"later","i":">= 0","a":"22 / acct.seed > 0 ? 22 : 0","b":""}
+            ])
+        };
+        let artifact = policy(
+            json!({"id":"fees","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first","inputs":[{"id":"i","name":"","field":"acct.seed"}],
+                "outputs":[
+                    {"id":"a","name":"","field":"acct.a"},
+                    {"id":"b","name":"","field":other}
+                ],
+                "rules":rules
+            }}}),
+            json!({"type":"expression","id":"answer","props":{"data":{
+                "key":"acct.result","value":"acct.a"
+            }}}),
+        );
+        let goals = vec![Arc::<str>::from("acct.result")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[0, 1])));
+        for traced in [false, true] {
+            let (out, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &goals,
+                &columns,
+                &EvaluationContext::default(),
+                traced,
+            );
+            let request = crate::workspace::EvaluateRequest {
+                policy_path: "main".into(),
+                goals: goals.clone(),
+                trace: traced,
+                input: json!({"acct":{"seed":0}}).into(),
+            };
+            let reference = artifact
+                .base()
+                .evaluate(&request, false, None)
+                .err()
+                .expect("the first rule must fail in V1")
+                .to_string();
+            assert!(reference.contains("11 / acct.seed"), "{reference}");
+            let first = out.errors[0]
+                .as_ref()
+                .expect("the first rule must fail in V2")
+                .to_string();
+            assert!(first.contains("11 / acct.seed > 0 ? 11 : 0"), "{first}");
+            assert!(out.errors[1].is_none(), "{:?}", out.errors[1]);
+            assert_eq!(
+                out.row(1).to_value()["acct"]["result"],
+                if duplicate { 99 } else { 22 }
+            );
+        }
+    }
+}
+
+#[test]
+fn unary_table_locals_keep_their_original_environment() {
+    use crate::workspace::EvaluateRequest;
+    for cell in ["(limit = 2; $ > limit)", "value = $; value == 1"] {
+        let artifact = policy(
+            json!({"id":"fees","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first","inputs":[{"id":"i","name":"","field":"acct.seed"}],
+                "outputs":[{"id":"o","name":"","field":"acct.fee"}],
+                "rules":[{"_id":"some","i":cell,"o":"11"},{"_id":"rest","i":"","o":"0"}]
+            }}}),
+            json!({"type":"expression","id":"answer","props":{"data":{
+                "key":"acct.result","value":"acct.fee"
+            }}}),
+        );
+        let goals = vec![Arc::<str>::from("acct.result")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        let seeds = [1, 2, 3];
+        let columns =
+            Columns::new(seeds.len()).column("acct.seed", Column::new(Values::I64(&seeds)));
+        for trace in [false, true] {
+            let (out, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &goals,
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            for (row, seed) in seeds.iter().enumerate() {
+                let request = EvaluateRequest {
+                    policy_path: "main".into(),
+                    goals: goals.clone(),
+                    trace,
+                    input: json!({"acct":{"seed":seed}}).into(),
+                };
+                let reference = artifact
+                    .base()
+                    .evaluate(&request, false, None)
+                    .expect("valid unary assignment");
+                assert!(out.errors[row].is_none(), "{cell}: {:?}", out.errors[row]);
+                assert_eq!(
+                    out.row(row).to_value(),
+                    reference.output.to_value(),
+                    "{cell}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn schema_free_expressions_use_native_columns() {
+    let mut db = Db::new();
+    let doc = json!({"blocks":[
+        {"type":"expression","id":"double","props":{"data":{"key":"x","value":"seed * 2"}}},
+        {"type":"expression","id":"answer","props":{"data":{"key":"result","value":"x + 1"}}}
+    ]});
+    db.set_policy(
+        "main".into(),
+        Arc::new(serde_json::from_value(doc).expect("policy")),
+    );
+    let artifact = EvalArtifact::new(&db, "main", db.eval_artifact("main"));
+    let goals = vec![Arc::<str>::from("result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    assert!(!artifact.input_schema.rootless());
+    let columns = Columns::new(3).column("seed", Column::new(Values::I64(&[3, -1, 0])));
+    let (out, _) = plan.evaluate_columns(
+        &artifact,
+        &"main".into(),
+        &goals,
+        &columns,
+        &EvaluationContext::default(),
+        false,
+    );
+    assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+    for (row, expected) in [7, -1, 1].iter().enumerate() {
+        assert_eq!(out.row(row).to_value()["result"], *expected);
+    }
+}
+
+#[test]
+fn private_locals_keep_single_and_vector_requests_isolated() {
+    use crate::workspace::EvaluateRequest;
+    let artifact = policy(
+        json!({"id":"fees","type":"expression","props":{"data":{
+            "key":"acct.fee","value":"work = acct.seed * 2; work"
+        }}}),
+        json!({"id":"answer","type":"expression","props":{"data":{
+            "key":"acct.result","value":"work = acct.fee + 1; work"
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    let context = EvaluationContext::default();
+    let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[3, 5])));
+    for trace in [false, true] {
+        let (out, _) =
+            plan.evaluate_columns(&artifact, &"main".into(), &goals, &columns, &context, trace);
+        let requests = [3, 5].map(|seed| EvaluateRequest {
+            policy_path: "main".into(),
+            goals: goals.clone(),
+            trace,
+            input: json!({"acct":{"seed":seed}}).into(),
+        });
+        let batch = artifact.evaluate_batch(&requests, &context);
+        for (row, request) in requests.iter().enumerate() {
+            let before = request.input.to_value();
+            let single = artifact
+                .evaluate(request, &context)
+                .expect("scalar receiver");
+            let expected = single.output.to_value();
+            assert_eq!(expected["acct"]["result"], [7, 11][row]);
+            assert!(expected.get("work").is_none());
+            assert_eq!(single.trace.is_some(), trace);
+            assert_eq!(request.input.to_value(), before);
+            assert_eq!(out.row(row).to_value(), expected);
+            assert_eq!(
+                batch[row].as_ref().expect("batch").output.to_value(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn standalone_member_match_commits_directly_or_retains_traced_indices() {
+    use crate::compiled::shred::Shredder;
+    use zen_expression::Variable;
+    let mut db = Db::new();
+    let doc = json!({"blocks":[
+        {"id":"owner","type":"dataModel","props":{"data":{
+            "name":"acct","scope":"entity","properties":[
+                {"id":"items","name":"items","type":"relationship","target":"item","array":true}
+            ]
+        }}},
+        {"id":"member","type":"dataModel","props":{"data":{
+            "name":"item","scope":"entity","properties":[
+                {"id":"code","name":"code","type":"string"}
+            ]
+        }}},
+        {"id":"label","type":"match","props":{"data":{
+            "key":"item.label","arms":[
+                {"id":"a","condition":"item.code == 'a'","value":"'first'"},
+                {"id":"b","condition":"item.code == 'b'","value":"'second'"},
+                {"id":"c","condition":"item.code == 'value'","value":"20 / (len(item.code) - 5) > 0"},
+                {"id":"d","condition":"10 / (len(item.code) - 4) > 0","value":"'long'"},
+                {"id":"e","condition":"","value":"'other'"}
+            ]
+        }}},
+        {"id":"total","type":"expression","props":{"data":{
+            "key":"acct.total","value":"len(filter(acct.items, #.label != 'other'))"
+        }}}
+    ]});
+    db.set_policy(
+        "main".into(),
+        Arc::new(serde_json::from_value(doc).expect("policy")),
+    );
+    let artifact = EvalArtifact::new(&db, "main", db.eval_artifact("main"));
+    let goals = vec![Arc::<str>::from("acct.total")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    let rows = [
+        Variable::from(json!({"acct":{"items":[{"code":"b"},{"code":"a"},{"code":"c"}]}})),
+        Variable::from(json!({"acct":{"items":[{"code":"c"}]}})),
+        // Member zero's value fails, but member one's predicate runs
+        // in the earlier selection phase and takes priority.
+        Variable::from(json!({"acct":{"items":[{"code":"value"},{"code":"test"}]}})),
+    ];
+    let built = Shredder::rows(&rows);
+    let columns = built.columns();
+    for trace in [false, true] {
+        inspect::record();
+        let (out, traces) = plan.evaluate_columns(
+            &artifact,
+            &"main".into(),
+            &goals,
+            &columns,
+            &EvaluationContext::default(),
+            trace,
+        );
+        let code = inspect::instructions();
+        let result = out.row(0).to_value();
+        assert_eq!(result["acct"]["total"], 2, "{code:?}");
+        assert_eq!(result["acct"]["items"][0]["label"], "second");
+        assert_eq!(result["acct"]["items"][1]["label"], "first");
+        assert_eq!(result["acct"]["items"][2]["label"], "other");
+        assert_eq!(out.row(1).to_value()["acct"]["total"], 0);
+        let error = out.errors[2].as_ref().expect("selection fault").to_string();
+        assert!(error.contains("10 / (len(item.code) - 4) > 0"), "{error}");
+        assert!(code.contains(&Issued::Choose));
+        assert!(code.contains(&Issued::Commit));
+        if trace {
+            assert!(traces[0].is_some() && traces[1].is_some());
+        }
+    }
+}
+
+#[test]
+fn local_assignments_are_visible_only_in_the_expression_environment() {
+    let rule = |id: &str, key: &str, value: &str| json!({"type":"expression","id":id,"props":{"data":{"key":key,"value":value}}});
+    for (source, observed) in [
+        ("work = acct.fee + 1; work", false),
+        ("acct.fee + work", true),
+        ("work = work + acct.fee; work", true),
+    ] {
+        let artifact = policy(
+            rule("fees", "acct.fee", "work = acct.seed * 2; work"),
+            rule("answer", "acct.result", source),
+        );
+        let plan = PolicyPlan::compile(&artifact, vec!["acct.result".into()]);
+        // The driver validates free reads before running any writer.
+        // Seed a distinct value to separate that required input from the
+        // private local shadowing it during evaluation.
+        for supplied in [false, true] {
+            let mut columns =
+                Columns::new(2).column("acct.seed", Column::new(Values::I64(&[2, 5])));
+            if supplied {
+                columns = columns.column("work", Column::new(Values::I64(&[77, 77])));
+            }
+            let (out, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &["acct.result".into()],
+                &columns,
+                &EvaluationContext::default(),
+                false,
+            );
+            for (index, seed) in [2, 5].into_iter().enumerate() {
+                let mut input = json!({"acct":{"seed":seed}});
+                if supplied {
+                    input["work"] = json!(77);
+                }
+                let request = crate::workspace::EvaluateRequest {
+                    policy_path: "main".into(),
+                    goals: vec!["acct.result".into()],
+                    trace: false,
+                    input: input.into(),
+                };
+                let expected = artifact.base().evaluate(&request, false, None);
+                assert_eq!(
+                    out.errors[index].is_some(),
+                    expected.is_err(),
+                    "{source} {:?}",
+                    out.errors[index]
+                );
+                if let Ok(reference) = expected {
+                    let row = out.row(index).to_value();
+                    assert_eq!(row, reference.output.to_value(), "{source}");
+                    assert_eq!(
+                        row["acct"]["result"],
+                        if observed {
+                            77 + 2 * seed
+                        } else {
+                            2 * seed + 1
+                        },
+                        "{source}"
+                    );
+                    assert_eq!(row.get("work").cloned(), supplied.then(|| json!(77)));
+                } else {
+                    assert!(!supplied && observed, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn injected_owner_reads_observe_already_demanded_writes() {
+    use crate::workspace::EvaluateRequest;
+    let mut db = Db::new();
+    let doc = json!({"blocks":[
+        {"id":"owner","type":"dataModel","props":{"data":{
+            "name":"order","scope":"entity","properties":[
+                {"id":"seed","name":"seed","type":"number"},
+                {"id":"lines","name":"lines","type":"relationship","target":"line","array":true}
+            ]
+        }}},
+        {"id":"member","type":"dataModel","props":{"data":{
+            "name":"line","scope":"entity","properties":[
+                {"id":"quantity","name":"quantity","type":"number"},
+                {"id":"orderly","name":"orderly","type":"number"}
+            ]
+        }}},
+        {"id":"discount","type":"expression","props":{"data":{
+            "key":"order.discount","value":"{rate: order.seed * 2}"
+        }}},
+        {"id":"amount","type":"expression","props":{"data":{
+            "key":"line.amount","value":"line.quantity * line.order.discount.rate + line.orderly"
+        }}}
+    ]});
+    db.set_policy(
+        "main".into(),
+        Arc::new(serde_json::from_value(doc).unwrap()),
+    );
+    let artifact = EvalArtifact::new(&db, "main", db.eval_artifact("main"));
+    // Reading an injected owner observes writes already committed to it.
+    // It does not introduce a new demand for an otherwise unrelated goal.
+    for goals in [
+        vec!["order.discount", "line.amount"],
+        vec!["line.amount", "order.discount"],
+        vec!["line.amount"],
+    ] {
+        let request = || EvaluateRequest {
+            policy_path: "main".into(),
+            input: json!({"order":{"seed":3,"lines":[{"quantity":5,"orderly":1}]}}).into(),
+            goals: goals.iter().copied().map(Arc::from).collect(),
+            trace: true,
+        };
+        let expected = artifact.base().evaluate(&request(), false, None);
+        let actual = artifact.evaluate(&request(), &EvaluationContext::default());
+        if goals[0] == "order.discount" {
+            let row = actual.unwrap().output.to_value();
+            assert_eq!(row, expected.unwrap().output.to_value());
+            assert_eq!(row["order"]["lines"][0]["amount"], 31);
+            assert!(row["order"]["lines"][0].get("order").is_none());
+        } else {
+            let reference = expected.err().expect("owner has no discount").to_string();
+            let error = actual.err().expect("read before owner write").to_string();
+            assert!(
+                reference.contains("line.order.discount.rate"),
+                "{reference}"
+            );
+            assert!(error.contains("line.order.discount.rate"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn null_members_can_fault_in_rows_and_native_struct_lists() {
+    use crate::workspace::EvaluateRequest;
+    use zen_expression::lane::Dictionary;
+    let mut db = Db::new();
+    let doc = json!({"blocks":[
+        {"id":"owner","type":"dataModel","props":{"data":{
+            "name":"cart","scope":"entity","properties":[
+                {"id":"lines","name":"lines","type":"relationship","target":"line","array":true,"optional":true}
+            ]
+        }}},
+        {"id":"member","type":"dataModel","props":{"data":{
+            "name":"line","scope":"entity","properties":[
+                {"id":"n","name":"n","type":"number","optional":true}
+            ]
+        }}},
+        {"id":"price","type":"expression","props":{"data":{
+            "key":"line.price","value":"line.n * 2"
+        }}}
+    ]});
+    db.set_policy(
+        "main".into(),
+        Arc::new(serde_json::from_value(doc).unwrap()),
+    );
+    let artifact = EvalArtifact::new(&db, "main", db.eval_artifact("main"));
+    let goals = vec![Arc::<str>::from("line.price")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone());
+    let fields = [("n", Column::new(Values::I64(&[7, 3, 4])))];
+    let lines = Column::with_validity(
+        Values::Struct {
+            fields: &fields,
+            len: 3,
+        },
+        &[0b110],
+        0,
+    );
+    let columns = Columns::new(2).column(
+        "cart.lines",
+        Column::new(Values::List {
+            offsets: &[0, 2, 3],
+            child: Dictionary::Column(&lines),
+        }),
+    );
+    let context = EvaluationContext::default();
+    for trace in [false, true] {
+        let requests = [json!([null,{"n":3}]), json!([{"n":4}])].map(|items| EvaluateRequest {
+            policy_path: "main".into(),
+            input: json!({"cart":{"lines":items}}).into(),
+            goals: goals.clone(),
+            trace,
+        });
+        let baseline = EvaluateRequest {
+            input: requests[0].input.deep_clone(),
+            ..requests[0].clone()
+        };
+        let expected = artifact.base().evaluate(&baseline, false, None);
+        let single = artifact.evaluate(&requests[0], &context);
+        let batch = artifact.evaluate_batch(&requests, &context);
+        let (out, _) =
+            plan.evaluate_columns(&artifact, &"main".into(), &goals, &columns, &context, trace);
+        for error in [
+            expected.err().expect("driver").to_string(),
+            single.err().expect("single").to_string(),
+            batch[0].as_ref().err().expect("batch").to_string(),
+            out.errors[0].as_ref().expect("native").to_string(),
+        ] {
+            assert!(error.contains("line.n * 2"), "{error}");
+        }
+        let good = batch[1].as_ref().expect("valid sibling").output.to_value();
+        assert_eq!(good["cart"]["lines"][0]["price"], 8);
+        assert!(out.errors[1].is_none());
+        assert_eq!(out.row(1).to_value(), good);
+    }
+}
+
+#[test]
+fn mixed_root_columns_retain_hydrated_references() {
+    use crate::workspace::EvaluateRequest;
+    let mut db = Db::new();
+    let doc = include_str!("../../../tests/data/policy/fixtures/reference_iteration.json");
+    db.set_policy("main".into(), Arc::new(serde_json::from_str(doc).unwrap()));
+    let artifact = EvalArtifact::new(&db, "main", db.eval_artifact("main"));
+    let valid = json!({
+        "customer":{"name":"Alice","companies":["c1","c2"]},
+        "company":[{"id":"c1","revenue":300000},{"id":"c2","revenue":50000}]
+    });
+    for trace in [false, true] {
+        let requests =
+            [valid.clone(), json!({"customer":7,"company":[]})].map(|input| EvaluateRequest {
+                policy_path: "main".into(),
+                goals: Vec::new(),
+                trace,
+                input: input.into(),
+            });
+        let batch = artifact.evaluate_batch(&requests, &EvaluationContext::default());
+        let result = batch[0]
+            .as_ref()
+            .expect("hydrated customer")
+            .output
+            .to_value();
+        assert_eq!(result["customer"]["totalRevenue"], 350000);
+        assert_eq!(result["customer"]["companies"], result["company"]);
+        assert_eq!(result["company"][0]["riskLevel"], "low");
+        assert!(batch[1].is_err());
+        assert_eq!(requests[0].input.to_value(), valid);
+    }
+}
+
+#[test]
+fn wide_groups_preserve_ancestor_and_unreadable_write_barriers() {
+    use crate::compiled::leaf::Leaf;
+    use crate::compiled::runtime::Data;
+    let mut data = Data::empty(1);
+    for i in 0..48 {
+        data.write(
+            format!("client.f{i}.score").into(),
+            Leaf::Any(vec![json!(i).into()].into()),
+        );
+        if i == 3 {
+            data.write("client.f3".into(), Leaf::nulls(1));
+            data.write(
+                "client.f3.score".into(),
+                Leaf::Any(vec![json!(5).into()].into()),
+            );
+        }
+        if i >= 3 {
+            assert!(data.read("client.f3").null(0));
+            assert!(data.read("client.f3.score").null(0));
+            assert_eq!(data.read("client.f1.score").get(0).to_value(), 1);
+            assert!(!data.read("client.f1.scores").present_at(0));
+        }
+    }
+}
+
+#[test]
+fn wide_sheet_resolves_the_latest_live_relative() {
+    use crate::compiled::leaf::Leaf;
+    use crate::compiled::runtime::Data;
+    use zen_expression::Variable;
+    let mut data = Data::empty(1);
+    for i in 0..64 {
+        data.write(format!("p{i}").into(), Leaf::nulls(1));
+    }
+    let expected = Variable::empty_object();
+    for (index, key) in ["a.b", "a.c.d", "a", "a-b", "a.bc", "a.b", "a.b", "é.x"]
+        .iter()
+        .enumerate()
+    {
+        let value = if *key == "a" { json!({}) } else { json!(index) };
+        expected.dot_insert(key, value.clone().into());
+        data.write((*key).into(), Leaf::Any(vec![value.into()].into()));
+        for query in ["a", "a.b", "a.b.c", "a.c", "a.c.d", "é", "absent"] {
+            let got = data.read(query);
+            let wanted = expected.dot(query);
+            assert_eq!(got.present_at(0), wanted.is_some(), "{query} after {key}");
+            if let Some(wanted) = wanted {
+                assert_eq!(got.get(0), wanted, "{query} after {key}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_repeated_writes_follow_a_row_model() {
+    use crate::compiled::leaf::Leaf;
+    use crate::compiled::runtime::Data;
+    use zen_expression::Variable;
+    for rows in [63, 64, 65, 1024] {
+        let mut data = Data::empty(rows);
+        let mut expected = vec![None; rows];
+        for (positions, values) in [
+            (vec![0, 4, rows - 1], vec![1, 2, 3]),
+            (vec![4, 7], vec![0, 5]),
+            (vec![7, rows - 1], vec![6, 0]),
+        ] {
+            let cells: Vec<_> = values
+                .into_iter()
+                .map(|value| {
+                    if value == 0 {
+                        Variable::Null
+                    } else {
+                        json!(value).into()
+                    }
+                })
+                .collect();
+            for (&i, v) in positions.iter().zip(&cells) {
+                expected[i] = Some(v.shallow_clone());
+            }
+            data.scatter(
+                &positions.into(),
+                Data::one("score".into(), Leaf::Any(cells.into())),
+            );
+        }
+        let score = data.read("score");
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(score.present_at(i), want.is_some());
+            if let Some(value) = want {
+                assert_eq!(&score.get(i), value);
+            }
+        }
+    }
+}
+
+mod dialects {
+    use super::*;
+    use crate::workspace::EvaluateRequest;
+
+    fn documents(docs: &[(&str, Value)]) -> EvalArtifact {
+        let mut db = Db::new();
+        for (key, doc) in docs {
+            db.set_policy(
+                (*key).into(),
+                Arc::new(serde_json::from_value(doc.clone()).unwrap()),
+            );
+        }
+        EvalArtifact::new(&db, "main", db.eval_artifact("main"))
+    }
+
+    fn compare(
+        artifact: &EvalArtifact,
+        goals: &[&str],
+        inputs: &[Value],
+        columns: &Columns<'_>,
+    ) -> Vec<Value> {
+        let goals: Vec<Arc<str>> = goals.iter().copied().map(Arc::from).collect();
+        let plan = PolicyPlan::compile(artifact, goals.clone());
+        let context = EvaluationContext::default();
+        let requests = |trace| {
+            inputs
+                .iter()
+                .map(|input| EvaluateRequest {
+                    policy_path: "main".into(),
+                    input: input.clone().into(),
+                    goals: goals.clone(),
+                    trace,
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<_> = requests(false)
+            .iter()
+            .map(|req| {
+                artifact
+                    .base()
+                    .evaluate(req, false, None)
+                    .unwrap()
+                    .output
+                    .to_value()
+            })
+            .collect();
+        for trace in [false, true] {
+            let batch = requests(trace);
+            let results = artifact.evaluate_batch(&batch, &context);
+            let (out, _) =
+                plan.evaluate_columns(artifact, &"main".into(), &goals, columns, &context, trace);
+            for (i, req) in batch.iter().enumerate() {
+                let single = artifact.evaluate(req, &context).unwrap();
+                assert_eq!(single.output.to_value(), expected[i]);
+                assert_eq!(results[i].as_ref().unwrap().output.to_value(), expected[i]);
+                assert!(out.errors[i].is_none(), "{:?}", out.errors[i]);
+                assert_eq!(out.row(i).to_value(), expected[i]);
+                assert_eq!(req.input.to_value(), inputs[i]);
+            }
+        }
+        expected
+    }
+
+    #[test]
+    fn assignments_are_local_to_one_predicate_within_the_same_rule() {
+        let blocks = [
+            json!({"id":"answer","type":"match","props":{"data":{
+                "key":"acct.result","arms":[
+                    {"id":"a","condition":"(acct = {seed: 100}; acct.seed > 500)","value":"1"},
+                    {"id":"b","condition":"acct.seed > 50","value":"2"},
+                    {"id":"c","condition":"","value":"-1"}
+                ]
+            }}}),
+            json!({"id":"answer","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first","inputs":[
+                    {"id":"a","name":"","field":""},{"id":"b","name":"","field":""}
+                ],
+                "outputs":[{"id":"o","name":"","field":"acct.result"}],
+                "rules":[
+                    {"_id":"some","a":"(acct = {seed: 100}; true)","b":"acct.seed > 50","o":"2"},
+                    {"_id":"rest","a":"","b":"","o":"-1"}
+                ]
+            }}}),
+        ];
+        let inputs = [1, 60].map(|seed| json!({"acct":{"seed":seed}}));
+        let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[1, 60])));
+        for block in blocks {
+            let artifact = policy(
+                json!({"id":"unused","type":"expression","props":{"data":{
+                    "key":"acct.other","value":"0"
+                }}}),
+                block,
+            );
+            let rows = compare(&artifact, &["acct.result"], &inputs, &columns);
+            assert_eq!(rows[0]["acct"]["result"], -1);
+            assert_eq!(rows[1]["acct"]["result"], 2);
+        }
+    }
+
+    #[test]
+    fn duplicate_match_id_uses_the_first_value_and_its_dependencies() {
+        let artifact = policy(
+            json!({"id":"fee","type":"expression","props":{"data":{
+                "key":"acct.fee","value":"acct.seed * 2"
+            }}}),
+            json!({"id":"answer","type":"match","props":{"data":{
+                "key":"acct.result","arms":[
+                    {"id":"a","condition":"acct.seed > 5","value":"acct.fee"},
+                    {"id":"a","condition":"acct.seed > 0","value":"-1"},
+                    {"id":"b","condition":"","value":"0"}
+                ]
+            }}}),
+        );
+        let inputs = [3, 9, 0].map(|seed| json!({"acct":{"seed":seed}}));
+        let columns = Columns::new(3).column("acct.seed", Column::new(Values::I64(&[3, 9, 0])));
+        let rows = compare(&artifact, &["acct.result"], &inputs, &columns);
+        assert_eq!(rows[0]["acct"]["result"], 6);
+        assert_eq!(rows[1]["acct"]["result"], 18);
+        assert_eq!(rows[2]["acct"]["result"], 0);
+    }
+
+    #[test]
+    fn scalar_and_collection_sharing_a_cell_both_commit_every_hit() {
+        let artifact = policy(
+            json!({"id":"fees","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first","inputs":[{"id":"i","name":"","field":"acct.seed"}],
+                "outputs":[
+                    {"id":"o","name":"","field":"acct.a"},
+                    {"id":"o","name":"","field":"acct.b[]"}
+                ],
+                "rules":[
+                    {"_id":"one","i":"> 3","o":"'big'"},
+                    {"_id":"two","i":"> 0","o":"'pos'"},
+                    {"_id":"three","i":"","o":"'any'"}
+                ]
+            }}}),
+            json!({"id":"answer","type":"expression","props":{"data":{
+                "key":"acct.result","value":"acct.a"
+            }}}),
+        );
+        let inputs = [4, 0].map(|seed| json!({"acct":{"seed":seed}}));
+        let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[4, 0])));
+        let rows = compare(&artifact, &["acct.result"], &inputs, &columns);
+        assert_eq!(rows[0]["acct"]["a"], "any");
+        assert_eq!(rows[0]["acct"]["b"], json!(["big", "pos", "any"]));
+        assert_eq!(rows[1]["acct"]["b"], json!(["any"]));
+    }
+
+    #[test]
+    fn a_member_can_write_through_its_owner_without_publishing_the_binding() {
+        let doc = json!({"blocks":[
+            {"id":"owner","type":"dataModel","props":{"data":{
+                "name":"customer","scope":"entity","properties":[
+                    {"id":"companies","name":"companies","type":"relationship","target":"company","array":true}
+                ]
+            }}},
+            {"id":"member","type":"dataModel","props":{"data":{
+                "name":"company","scope":"entity","properties":[
+                    {"id":"rev","name":"rev","type":"number"}
+                ]
+            }}},
+            {"id":"set","type":"expression","props":{"data":{
+                "key":"company.customer.y","value":"company.rev"
+            }}},
+            {"id":"label","type":"match","props":{"data":{
+                "key":"company.m","arms":[
+                    {"id":"a","condition":"company.rev > 5","value":"'big'"},
+                    {"id":"a","condition":"company.rev > 0","value":"'pos'"},
+                    {"id":"b","condition":"","value":"'neg'"}
+                ]
+            }}}
+        ]});
+        let artifact = documents(&[("main", doc)]);
+        let companies = json!([{"rev":3},{"rev":9},{"rev":-2}]);
+        let inputs = [json!({"customer":{"companies":companies}})];
+        let values = [companies.into()];
+        let columns =
+            Columns::new(1).column("customer.companies", Column::new(Values::Any(&values)));
+        let rows = compare(
+            &artifact,
+            &["company.customer.y", "company.m"],
+            &inputs,
+            &columns,
+        );
+        assert_eq!(rows[0]["customer"]["y"], -2);
+        assert_eq!(
+            rows[0]["customer"]["companies"],
+            json!([{"rev":3,"m":"big"},{"rev":9,"m":"big"},{"rev":-2,"m":"neg"}])
+        );
+    }
+
+    #[test]
+    fn imported_member_writer_skips_a_scalar_and_keeps_the_original_value() {
+        let customer = |property: Value| {
+            json!({
+                "id":"model:customer","type":"dataModel","props":{"data":{
+                    "name":"customer","scope":"entity","properties":[
+                        {"id":"n","name":"n","type":"number","optional":true},property
+                    ]
+                }}
+            })
+        };
+        let scalar = customer(json!({"id":"p","name":"p","type":"number","optional":true}));
+        let nested = customer(
+            json!({"id":"p","name":"p","type":"relationship","target":"prof","optional":true}),
+        );
+        let artifact = documents(&[
+            ("alib", json!({"blocks":[scalar]})),
+            (
+                "blib",
+                json!({"blocks":[nested,
+                    {"id":"prof","type":"dataModel","props":{"data":{
+                        "name":"prof","scope":"entity","properties":[
+                            {"id":"a","name":"a","type":"number","optional":true}
+                        ]
+                    }}},
+                    {"id":"profile","type":"expression","props":{"data":{
+                        "key":"prof.k","value":"(prof.a ?? 0) + 1"
+                    }}}
+                ]}),
+            ),
+            (
+                "main",
+                json!({"imports":["alib","blib"],"blocks":[
+                    {"id":"result","type":"expression","props":{"data":{
+                        "key":"customer.r","value":"customer.n + 1"
+                    }}}
+                ]}),
+            ),
+        ]);
+        let inputs = [json!({"customer":{"n":1,"p":3}})];
+        let columns = Columns::new(1)
+            .column("customer.n", Column::new(Values::I64(&[1])))
+            .column("customer.p", Column::new(Values::I64(&[3])));
+        let rows = compare(&artifact, &["prof.k", "customer.r"], &inputs, &columns);
+        assert_eq!(rows[0], json!({"customer":{"n":1,"p":3,"r":2}}));
+    }
+
+    #[test]
+    fn trailing_empty_flat_column_is_a_member_key() {
+        let doc = json!({"blocks":[
+            {"id":"owner","type":"dataModel","props":{"data":{
+                "name":"customer","scope":"entity","properties":[
+                    {"id":"prof","name":"prof","type":"relationship","target":"prof","optional":true}
+                ]
+            }}},
+            {"id":"member","type":"dataModel","props":{"data":{
+                "name":"prof","scope":"entity","properties":[
+                    {"id":"p","name":"p","type":"number","optional":true}
+                ]
+            }}},
+            {"id":"lookup","type":"expression","props":{"data":{
+                "key":"prof.k","value":"string(prof[''])"
+            }}}
+        ]});
+        let artifact = documents(&[("main", doc)]);
+        let inputs = [json!({"customer":{"":7,"prof":{"":4,"p":1}}})];
+        let columns = Columns::new(1)
+            .column("customer.", Column::new(Values::I64(&[7])))
+            .column("customer.prof.", Column::new(Values::I64(&[4])))
+            .column("customer.prof.p", Column::new(Values::I64(&[1])));
+        let rows = compare(&artifact, &["prof.k"], &inputs, &columns);
+        assert_eq!(rows[0]["customer"]["prof"]["k"], "4");
+    }
+}

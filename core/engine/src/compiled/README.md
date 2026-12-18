@@ -4,104 +4,43 @@
 
 The same flag applies to single, batch and native column calls. A bulk caller that previously relied on automatic compilation must now select V2 explicitly. V1 evaluates each row in input order and adapts its results and legacy traces to the requested output. V2 resolves a dynamic policy and its imports once per nonempty batch. A later invocation can see updated documents.
 
-## From input to output
+## Execution model
 
-[Input](input.rs) borrows columns, their presence masks, the evaluation context and any original rows. Row adapters can specialize for a single input. A nested graph takes its layout from the current call so that a previous caller cannot change the order of its fields. A null policy request denotes an empty record.
+Both frontends build [bodies of typed steps](runtime/mod.rs). The [linker](runtime/link.rs) makes one function table. A step reads a slot, join or set of endings, optionally selects a field or opens a mapped domain, executes an operation and publishes its result. A slot contains a row domain and fields. A field can be borrowed, selected, sparse, computed or already materialized.
 
-A selection maps compact rows to their original positions. Use that mapping both to pick the evaluation context, including random streams, and to place results, failures and traces. The graph and policy schedules share this contract while keeping their own traversal rules.
+| Stage | Graph | Policy |
+| --- | --- | --- |
+| Resolve | [Bind child keys](graph/link.rs) to function IDs and external sites. A failed load faults when that site executes. | [Resolve imports](policy/artifact.rs) and map property reads to their writers in the current snapshot. |
+| Lower | [Emit operands](graph/lower.rs) with ranked edges, branch masks, selectors, history reads and publication modes. | [Emit operands](policy/lower.rs) in dependency order. Conditional reads demand functions only for the selected rows. |
+| Link | Compute effects through calls, bind output slots, fuse compatible Lane stages and retire dead slots. | Same linker. Writer visits are tracked per request when a writer can be reached through multiple demands. |
+| Execute | [Enter a function](runtime/execute.rs) with a row selection. A child returns its result slot, per-row errors and observations. | Same frame and kernels. A synchronous invocation has no external host services. |
+| Observe | [Graph traces](trace/collect.rs) use the input, output and facts for each visited site. | [Policy traces](policy/observe.rs) use ordered facts and writes. Enhanced traces additionally retain projected operands. |
 
-## Where a change belongs
+A [frame](runtime/execute.rs) owns local slots and maps selections back to request coordinates. A failed row leaves the active set. [Control flow](runtime/flow.rs) respects activated edges and their ordering, including late sinks. Dense execution can retire a slot after its last use. Other groups still using a slot must finish before it can be released.
 
-| Concern | Owner |
-|---|---|
-| Expression reads, scope, calls, stability and output kinds | Lane program queries in `zen-expression` |
-| A borrowed input, a generated column, a mask or a list | [Leaf storage](leaf/) and [list mappings](core/list.rs) |
-| Traversing the active edges of a graph | [Graph schedule](graph/schedule.rs) |
-| Choosing the policy writers required for a goal | [Policy schedule](policy/schedule.rs) and the artifact's read plans |
-| Evaluating rules | [Table compiler](table/) with a [dialect profile](table/profile.rs) |
-| Specializing programs and remembering continuations | [Specializations](core/special.rs) and [branch admission](core/segments.rs) |
-| Calls into the host | [Host boundary](host/) |
-| Turning execution facts into a document | [Trace formats](trace/) |
+[Lane](../../../expression/src/lane/mod.rs) owns expression semantics. The [kernel](runtime/kernel.rs) binds input sites to columns or row scopes and maps faults back to source stages. Each expression owns its private local variables. Shared object mutations remain visible within one request. A fused region uses Lane wires for intermediate results and keeps its source operations for tracing and cases where forwarding would bypass observable publication.
 
-Prefer an operation on a selection of columns. When a consumer needs an object, materialize the smallest scope it can observe. Keep the same logical row number through projection, validation, calculation, failure and trace recording. A row adapter can change physical layout without changing those decisions.
+[Lookup](runtime/lookup.rs) handles first-hit records, all matching records and ordered column assignments. Rule order, empty cells, repeated outputs and the point at which a write becomes visible are part of the operand. A match or table may need selected writers before committing its values. A runtime error never triggers a second evaluation.
 
-## Graphs
+## Storage and identity
 
-The schedule emits steps and their immediate predecessors until a switch requires a choice. Rows with the same choice can share a continuation. The visible history is a prefix of the execution order. Storing each step's entire prefix would retain 499,500 preceding IDs for 1,000 straight-line steps.
+[Input](input.rs) carries columns, presence information, original coordinates and context. The [row adapter](shred.rs) can project compatible objects into columns. A missing field differs from an explicit null. [Data](runtime/data.rs) preserves field presence and insertion order separately from validity. Selections retain their mapping to the source. Disjoint waves share a location map when they return compatible layouts.
 
-[Views](graph/plan/view.rs) describe the object the next node can read. The [store](graph/plan/run/store.rs) supplies values and masks. A nullable column alone cannot distinguish a missing path, an explicit null and a present object with no surviving leaves. Keep structural presence when projecting a child or flattening a record. Field insertion order can affect `keys()` and must survive joins even when serialized object order is irrelevant.
+Use a [leaf](leaf/column.rs) to carry physical values. Use `borrowed()` to inspect an existing buffer, `lane_column()` for a Lane input and `column()` when a consumer needs contiguous values. Index arrays, offsets and masks can still allocate. Public row consumption, host calls, dynamic scopes and identity-sensitive writes can require object materialization.
 
-| Event | Required behavior |
-|---|---|
-| Inactive branch or skipped rule | Make no write for that row. |
-| First-hit table miss with pass-through | Preserve the input. A missing write contributes no empty replacement object. |
-| Hit with a null | Record that the cell ran. Apply the enclosing patch or merge rule. A null value by itself is insufficient to infer a miss. |
-| Overlapping paths | Resolve writes in declaration order. Preserve observable failures in a shadowed cell. |
-| Empty object or list | Keep the container's presence independently of its children. |
-| Collect | Keep matched rule order and item positions, including equal values. |
-| Failure | Apply the dialect's failure policy. Propagate a terminal fault to the owning row. |
+The input boundary isolates mutable handles across requests while preserving aliases within one request. A patch may retain a shared object or delete a null field in a distinct object of the same shape. Preserve the relevant receiver before splitting the input between a child and its caller, multiple readers or history. Graph table outputs take independent snapshots. [Merge](merge.rs) handles overlapping values and representation-sensitive equality.
 
-Keep pass-through patches, joins, nested merges and final reserved-key cleanup distinct. The graph table profile resolves rows and writes objects. The policy profile resolves fields and has stricter error handling. A fast path must implement the corresponding profile.
+## Nested execution
 
-## Policy layouts and aliases
+A [domain](runtime/domain.rs) connects each item to its immediate owner and ordinal. Repeated offsets can denote an empty list. The selection, evaluation context, failures, trace and output must all use the same coordinates. Nested calls use the same function table. Depth and history travel with the call. A pure repeated call may reuse a result with identical bindings and selection, retaining a trace event for each call.
 
-[Layout grouping](policy/layout.rs) separates rows whose member paths would
-change the meaning of a read. Dense native columns stay together. On sparse
-input the sheet can keep a nullable leaf in the same run when its enclosing
-record is present throughout. A group carries its original indices through
-evaluation, failure reporting and trace placement.
+A named domain binds an item alongside its enclosing scope. An anonymous domain passes the item as the argument. Independent items execute together. If a later item can see a previous write, waves preserve ordinal order within each parent. Map results use [record columns](leaf/records.rs) where possible. Incompatible shapes can require assembling result objects. Decide the execution order before running any item.
 
-For irregular native columns, partition the rows by structural presence and
-shape. Project plain fields from the original buffers and gather typed leaves
-only for a subset. Repack complex fields where necessary and preserve an empty
-record even when every child is missing. Overlapping or escaped paths use the
-row adapter so path resolution retains its original order.
-
-A policy member commit is visible to earlier references to that member.
-Invalidate projected lists when a materialized member changes. A committed
-null remains enumerable, even in a condition returning a scalar.
-
-## Graph and expression writes
-
-A dotted write through an expression alias is visible to subsequent reads of
-the same object in that row. The graph plan owns writable containers at the
-input boundary, including when a child decision writes. A standalone expression
-owns its own scope. Neither path should modify another row or the caller's data.
-Overlapping graph outputs use the object assembled by the VM in source order.
-When loop items refer to the same writable object, the later item starts a
-new batch so it can see earlier writes.
-
-## Nested evaluation
-
-A `Frame` maps a parent to source offsets and validity. `Kin` carries explicit child and owner indices when a kernel needs them. `Spans` maps compact evaluation ranges to original parent rows. A repeated offset can represent an empty list. An absent range means the row did not participate. A repeated value or ID has no bearing on ownership.
-
-Dense graph loops reuse the source order. A gap requires a gather, and a consumer that needs per-item coordinates can expand the ranges. Use the same mapping for a child result, its error and its trace. See [loops](graph/plan/run/loops.rs) and [decisions](graph/plan/run/child.rs).
-
-## Policies
-
-The read plan expands unconditional dependencies. A `Select` determines which arm or cells apply. Their conditional dependencies become eligible only after that choice. A `Commit` writes the selected units. A read of a reference can observe an update to the target without demanding every writer that could later change that target.
-
-[Access](policy/columnar/access.rs) combines the scheduler's dependencies with owner, member and reference effects to decide which events may cross each other. Overlapping writes and reads preserve their order. Gates, draws, unknown scopes and unresolved member sharing constrain movement. [Fusion](policy/columnar/fuse.rs) checks whether a group can execute together. Adjacent fusion and movement have different preconditions. A rejected optimization leaves the original schedule available on columns.
-
-[Sheet](policy/columnar/sheet.rs) owns field versions and overlapping writes. Merge two small, ordered selections by row, with the later write winning an overlap. Use the dense path for wide or unordered selections. A member's offset belongs to its original parent even if neighboring parents have no items.
-
-## Observation and lifetime
-
-The running graph or policy owns an optional typed recorder. Use
-[`self.trace.record(|recorder| …)`](trace/record.rs) to build an event only
-when capture is enabled. Keep trace-only copies and timing inside the enabled
-path. Subdecisions use the same child calls and loop spans with tracing on or
-off. A failed loop reports the first failing child. A host function can still
-observe its trace configuration or the clock.
-
-Tracing consumes the chosen events and values. In a mixed batch, [policy capture](policy/columnar/trace.rs) selects commits and condition results for the requested rows and keeps their original identifiers. Rendering must not rerun a rule or change the result. Keep independent assertions on rule, value and ownership alongside golden comparisons.
-
-[JavaScript reuse](host/function/purity.rs) is conservative. A binding is local only in its lexical scope. Handlers that can carry shared state between calls require fresh execution state. Treat external effects, time and host integrations separately from row isolation.
-
-Graph layout caches and continuation trees have admission limits. A full budget still permits evaluation on a miss. Descendants share a branch budget with the root. Specializations rotate between two bounded generations. These limits count entries. Bytes vary with the program and layout.
+[Output](output.rs) joins compatible tiles by position and rebases list offsets. A row adapter, columnar consumer or trace encoder can request a different physical representation of the same execution. Trace encoding uses recorded facts and does not rerun expressions. [JavaScript reuse](host/function/purity.rs) requires a separate check of lexical state and observable effects.
 
 ## Checking a change
 
+* [Instruction tests](runtime/tests.rs), [normalized plans](equivalence.rs) and [composition tests](composition.rs) assert the executed paths as well as results, including dynamic loaders, observed calls, conditional imports, nested lists and tile boundaries.
 * [Compiled API tests](../../tests/compiled_api.rs) cover version routing, dynamic imports and irregular columns. [Subdecision tests](../../tests/columnar_subdecisions.rs) cover child calls with tracing on and off.
 * [Test controls](controls.rs) compare physical paths against the same logical answers. They are thread-local and test-only. Poll the full evaluation future on the same thread.
 * [Version parity](../../tests/version_parity.rs) and [policy parity](../../tests/policy_parity.rs) exercise public entry points. Check equivalent inputs, neighboring failures, repeated calls, trace settings and mask boundaries. Compare arrays in order and distinguish missing from null. A success on only one side is a finding.

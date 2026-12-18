@@ -1,4 +1,4 @@
-use super::{Array, Bits, Leaf, Literal, Store};
+use super::{Array, Bits, Leaf, Store};
 use rust_decimal::Decimal;
 use zen_expression::lane::{Column, Dictionary, Scaled, Values};
 use zen_expression::Variable;
@@ -222,8 +222,10 @@ impl ColumnBuilder {
         if self.kind.is_none() {
             self.start(Self::TEXT);
         }
-        if self.kind != Some(Self::TEXT) {
-            return self.push_variable(Variable::String(text.into()));
+        if self.kind != Some(Self::TEXT)
+            || i32::try_from(self.data.len().saturating_add(text.len())).is_err()
+        {
+            return self.push_any(Variable::String(text.into()));
         }
         let row = self.open();
         self.mark(row);
@@ -240,16 +242,6 @@ impl ColumnBuilder {
     fn mark(&mut self, row: usize) {
         if let Some(word) = self.valid.get_mut(row / 64) {
             *word |= 1 << (row % 64);
-        }
-    }
-
-    pub fn push_literal(&mut self, literal: &Literal) {
-        match literal {
-            Literal::Null => self.push_null(),
-            Literal::Array(_) | Literal::Object(_) => self.push_any(literal.variable()),
-            Literal::Num(n) => self.push_number(*n),
-            Literal::Str(text) => self.push_text(text),
-            Literal::Bool(b) => self.push_bool(*b),
         }
     }
 

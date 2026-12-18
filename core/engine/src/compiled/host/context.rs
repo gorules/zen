@@ -369,13 +369,6 @@ impl NodeContextBase {
         Err(self.make_error(error))
     }
 
-    pub fn success(&self, output: Variable) -> NodeResult {
-        Ok(NodeResponse {
-            output,
-            trace_data: self.trace.as_ref().map(|v| v.borrow().to_variable()),
-        })
-    }
-
     fn make_error<Error>(&self, error: Error) -> NodeError
     where
         Error: Into<Box<dyn std::error::Error>>,

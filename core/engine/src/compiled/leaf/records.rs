@@ -1,4 +1,4 @@
-use super::{Bits, Dict, Leaf, Store};
+use super::{Bits, Leaf, Store};
 use std::cell::OnceCell;
 use std::rc::Rc;
 use zen_expression::lane::{Column, Dictionary, Values};
@@ -9,10 +9,6 @@ use zen_types::variable::VariableMap;
 
 pub(crate) type Field<'a> = (Symbol, Leaf<'a>, Rc<[u64]>);
 
-pub(crate) struct Listing<'c> {
-    pub fields: Vec<(&'c str, &'c [u64], Column<'c>, u8)>,
-    pub nulled: Option<&'c [u64]>,
-}
 type Lanes = (Vec<Vec<u64>>, Option<Vec<u64>>, bool);
 
 #[derive(Debug)]
@@ -21,6 +17,10 @@ pub(crate) struct Records<'a> {
     pub(super) offsets: Vec<i32>,
     pub(super) valid: Vec<u64>,
     pub(super) fields: Vec<Field<'a>>,
+    // A sparse patch can place the same key at different positions.
+    // Reads use fields, with one binding per key. Writers visit the
+    // ordered slots, sharing the values but with disjoint presence masks.
+    order: Option<Rc<[Field<'a>]>>,
     pub(super) nulled: Option<Rc<[u64]>>,
     dense: OnceCell<Rc<[Variable]>>,
     lanes: OnceCell<Lanes>,
@@ -31,6 +31,7 @@ pub(crate) struct Records<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Maker {
+    uniform: Option<Rc<zen_types::variable::Shape>>,
     shapes: std::cell::RefCell<Vec<(u64, Option<Rc<zen_types::variable::Shape>>)>>,
     cached: Vec<Option<Decoded>>,
 }
@@ -38,7 +39,162 @@ pub(crate) struct Maker {
 type Decoded = (Rc<[i32]>, Vec<Variable>);
 
 impl<'a> Records<'a> {
-    pub const LANE_VIEW: bool = true;
+    // Rebase list offsets at tile boundaries. The flat payloads still
+    // belong to the individual tiles and use one shared child index.
+    pub fn concatenate(leaves: &[Leaf<'a>], rows: &Rc<[(usize, usize)]>) -> Option<Leaf<'a>> {
+        let parts = leaves
+            .iter()
+            .map(|leaf| match leaf {
+                Leaf::Records(part) => Some(part.as_ref()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let first = parts.first()?;
+        if !parts.iter().all(|part| {
+            part.fields
+                .iter()
+                .map(|f| &f.0)
+                .eq(first.fields.iter().map(|f| &f.0))
+        }) {
+            return None;
+        }
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        offsets.push(0i32);
+        for part in &parts {
+            let base = *offsets.last()?;
+            for &offset in &part.offsets[1..] {
+                offsets.push(base.checked_add(offset)?);
+            }
+        }
+        let valid = Bits::of(rows.len(), |i| {
+            let (part, at) = rows[i];
+            parts[part].valid(at)
+        });
+        let items: Rc<[(usize, usize)]> = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(n, part)| (0..part.count()).map(move |i| (n, i)))
+            .collect();
+        let mask = |f: &dyn Fn(&Self, usize) -> bool| -> Rc<[u64]> {
+            Bits::of(items.len(), |i| {
+                let (part, at) = items[i];
+                f(parts[part], at)
+            })
+            .into()
+        };
+        let nulled = parts
+            .iter()
+            .any(|p| p.nulled.is_some())
+            .then(|| mask(&|p, i| p.nulled.as_ref().is_some_and(|bits| Bits::get(bits, i))));
+        let fields: Vec<Field<'a>> = first
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _, _))| {
+                let leaves = parts.iter().map(|p| p.fields[index].1.clone()).collect();
+                let present = mask(&|p, i| Bits::get(&p.fields[index].2, i));
+                (name.clone(), Leaf::stitched(leaves, items.clone()), present)
+            })
+            .collect();
+        let mut output = Self::new(rows.len(), offsets, valid, fields, nulled);
+        if parts.iter().any(|part| part.order.is_some()) {
+            // Embed each tile's slots in the same sequence. A tile can
+            // skip slots introduced by an insertion in a different tile.
+            let mut slots: Vec<Field<'a>> = Vec::new();
+            let mut base = 0;
+            for part in &parts {
+                let mut next = 0;
+                for (name, _, mask) in part.ordered_fields() {
+                    let index = match slots[next..].iter().position(|f| &f.0 == name) {
+                        Some(at) => next + at,
+                        None => {
+                            let (_, values, _) = output.fields.iter().find(|f| &f.0 == name)?;
+                            let bits = vec![0u64; items.len().div_ceil(64)];
+                            slots.push((name.clone(), values.clone(), bits.into()));
+                            slots.len() - 1
+                        }
+                    };
+                    let present = Rc::make_mut(&mut slots[index].2);
+                    Bits::splice(present, base, mask, part.count());
+                    next = index + 1;
+                }
+                base += part.count();
+            }
+            output.order = Some(slots.into());
+        }
+        Some(Leaf::Records(Rc::new(output)))
+    }
+
+    pub fn with_order(mut self, order: Option<Vec<Field<'a>>>) -> Self {
+        self.order = order.map(Rc::from);
+        self
+    }
+
+    pub fn ordered_fields(&self) -> &[Field<'a>] {
+        self.order.as_deref().unwrap_or(&self.fields)
+    }
+
+    // A change to a payload must be visible through every insertion-order
+    // slot for its key. Leave the original record and its caches intact.
+    pub(crate) fn map_fields(&self, map: fn(Leaf<'a>) -> Leaf<'a>) -> Option<Self> {
+        let mut changed = None;
+        for (index, (_, field, _)) in self.fields.iter().enumerate() {
+            let next = map(field.clone());
+            if !next.same(field) {
+                changed.get_or_insert_with(|| self.fields.clone())[index].1 = next;
+            }
+        }
+        let fields = changed?;
+        let order = self.order.as_ref().map(|order| {
+            order
+                .iter()
+                .map(|(name, _, mask)| {
+                    let field = fields.iter().find(|f| &f.0 == name).expect("ordered field");
+                    (name.clone(), field.1.clone(), mask.clone())
+                })
+                .collect()
+        });
+        Some(Self {
+            order,
+            ..Self::new(
+                self.rows,
+                self.offsets.clone(),
+                self.valid.clone(),
+                fields,
+                self.nulled.clone(),
+            )
+        })
+    }
+
+    fn selected_order(&self, fields: &[Field<'a>], picks: &[usize]) -> Option<Vec<Field<'a>>> {
+        let order = self.order.as_deref()?;
+        Some(
+            order
+                .iter()
+                .map(|(name, _, mask)| {
+                    let field = fields.iter().find(|f| &f.0 == name).expect("ordered field");
+                    (
+                        name.clone(),
+                        field.1.clone(),
+                        Bits::gather(mask, picks).into(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn masked(&self, valid: Vec<u64>) -> Self {
+        Self {
+            order: self.order.clone(),
+            ..Self::new(
+                self.rows,
+                self.offsets.clone(),
+                valid,
+                self.fields.clone(),
+                self.nulled.clone(),
+            )
+        }
+    }
 
     pub fn spread(&self, positions: &[usize], rows: usize) -> Option<Records<'a>> {
         if positions.len() != self.rows
@@ -58,13 +214,16 @@ impl<'a> Records<'a> {
         }
         let end = self.offsets.last().copied().unwrap_or(0);
         offsets.resize(rows + 1, end);
-        Some(Records::new(
-            rows,
-            offsets,
-            valid,
-            self.fields.clone(),
-            self.nulled.clone(),
-        ))
+        Some(Records {
+            order: self.order.clone(),
+            ..Records::new(
+                rows,
+                offsets,
+                valid,
+                self.fields.clone(),
+                self.nulled.clone(),
+            )
+        })
     }
 
     pub fn pick(&self, positions: &[usize]) -> Records<'a> {
@@ -81,7 +240,7 @@ impl<'a> Records<'a> {
             offsets.push(i32::try_from(items.len()).unwrap_or(i32::MAX));
         }
         let items: Rc<[usize]> = items.into();
-        let fields = self
+        let fields: Vec<_> = self
             .fields
             .iter()
             .map(|(key, leaf, present)| {
@@ -96,43 +255,16 @@ impl<'a> Records<'a> {
             .nulled
             .as_ref()
             .map(|nulled| Rc::from(Bits::gather(nulled, &items)));
-        Records::new(rows, offsets, valid, fields, nulled)
-    }
-
-    pub fn fresh(&self) -> bool {
-        self.dense.get().is_none()
-    }
-
-    pub fn id(&self) -> usize {
-        self as *const Self as usize
-    }
-
-    pub fn listing(&self) -> Option<Listing<'_>> {
-        if self.fields.len() >= 8 && !self.fresh() || self.fields.len() > 32 {
-            return None;
+        Records {
+            order: self.selected_order(&fields, &items).map(Rc::from),
+            ..Records::new(rows, offsets, valid, fields, nulled)
         }
-        let fields = self
-            .fields
-            .iter()
-            .map(|(key, leaf, present)| {
-                let key = key.as_str();
-                if key.starts_with('$') || !DotPath::plain(key) {
-                    return None;
-                }
-                let (column, kind) = leaf.plain()?;
-                Some((key, &**present, column, kind))
-            })
-            .collect::<Option<_>>()?;
-        Some(Listing {
-            fields,
-            nulled: self.nulled.as_deref(),
-        })
     }
 
     pub(super) fn labels(&self) -> Option<&[Box<str>]> {
         self.labels
             .get_or_init(|| {
-                self.fields
+                self.ordered_fields()
                     .iter()
                     .map(|(key, _, _)| {
                         DotPath::plain(key.as_str()).then(|| {
@@ -158,6 +290,7 @@ impl<'a> Records<'a> {
             offsets,
             valid,
             fields,
+            order: None,
             nulled,
             dense: OnceCell::new(),
             lanes: OnceCell::new(),
@@ -176,26 +309,35 @@ impl<'a> Records<'a> {
         })
     }
 
+    fn item_shape(fields: &[Field<'a>], pattern: u64) -> Option<Rc<zen_types::variable::Shape>> {
+        let mut map = VariableMap::with_capacity(fields.len());
+        for (at, (key, _, _)) in fields.iter().enumerate() {
+            if pattern >> at & 1 == 1 {
+                map.insert(key.clone(), Variable::Null);
+            }
+        }
+        map.shape()
+            .filter(|_| map.len() == pattern.count_ones() as usize)
+            .cloned()
+    }
+
     fn maker(&self) -> Option<&Maker> {
         self.maker
             .get_or_init(|| {
+                let fields = self.ordered_fields();
                 if self.nulled.is_some()
-                    || self.fields.len() > 64
-                    || self
-                        .fields
+                    || fields.len() > 64
+                    || fields
                         .iter()
                         .any(|(key, _, _)| !DotPath::plain(key.as_str()))
                 {
                     return None;
                 }
-                let cached = self
-                    .fields
+                let cached = fields
                     .iter()
                     .map(|(_, leaf, _)| match leaf {
                         Leaf::Typed(array) => match (&array.values, &array.valid) {
-                            (Store::Coded { codes, dict }, None)
-                                if !matches!(**dict, Dict::Any(_)) =>
-                            {
+                            (Store::Coded { codes, dict }, None) => {
                                 let values = dict.dictionary();
                                 Some((
                                     codes.clone(),
@@ -209,7 +351,23 @@ impl<'a> Records<'a> {
                         _ => None,
                     })
                     .collect();
+                // A dense record list has one map shape for every item.
+                // Prove it once over the bitmaps instead of rebuilding the
+                // presence pattern and searching the shape cache per item.
+                let uniform = if fields
+                    .iter()
+                    .all(|(_, _, bits)| Bits::full(bits, 0, self.count()))
+                {
+                    let pattern = 1u64
+                        .checked_shl(fields.len() as u32)
+                        .unwrap_or(0)
+                        .wrapping_sub(1);
+                    Self::item_shape(fields, pattern)
+                } else {
+                    None
+                };
                 Some(Maker {
+                    uniform,
                     shapes: std::cell::RefCell::new(Vec::new()),
                     cached,
                 })
@@ -231,8 +389,14 @@ impl<'a> Records<'a> {
                 .unwrap_or(Variable::Null),
             None => leaf.get(item),
         };
-        let pattern = self
-            .fields
+        let fields = self.ordered_fields();
+        if let Some(shape) = &maker.uniform {
+            return Variable::from_object(VariableMap::from_shape(
+                shape.clone(),
+                fields.iter().enumerate().map(value),
+            ));
+        }
+        let pattern = fields
             .iter()
             .enumerate()
             .fold(0u64, |bits, (at, (_, _, present))| {
@@ -247,24 +411,12 @@ impl<'a> Records<'a> {
         let shape = match found {
             Some(shape) => shape,
             None => {
-                let mut map = VariableMap::with_capacity(self.fields.len());
-                self.fields
-                    .iter()
-                    .enumerate()
-                    .filter(|(at, _)| pattern >> at & 1 == 1)
-                    .for_each(|(_, (key, _, _))| {
-                        map.insert(key.clone(), Variable::Null);
-                    });
-                let shape = map
-                    .shape()
-                    .filter(|_| map.len() == pattern.count_ones() as usize)
-                    .cloned();
+                let shape = Self::item_shape(fields, pattern);
                 maker.shapes.borrow_mut().push((pattern, shape.clone()));
                 shape
             }
         };
-        let present = self
-            .fields
+        let present = fields
             .iter()
             .enumerate()
             .filter(|(at, _)| pattern >> at & 1 == 1);
@@ -273,7 +425,7 @@ impl<'a> Records<'a> {
                 Variable::from_object(VariableMap::from_shape(shape, present.map(value)))
             }
             None => {
-                let mut map = VariableMap::with_capacity(self.fields.len());
+                let mut map = VariableMap::with_capacity(fields.len());
                 for (at, field) in present {
                     map.insert(field.0.clone(), value((at, field)));
                 }
@@ -311,10 +463,21 @@ impl<'a> Records<'a> {
     }
 
     pub fn viewable(&self) -> bool {
-        self.lanes().2
+        self.order.is_none() && self.lanes().2
     }
 
-    pub fn parts(&self) -> Vec<(&str, Column<'_>)> {
+    pub(in crate::compiled) fn domain(&self) -> ListView<'_> {
+        let (_, alive, _) = self.lanes();
+        ListView {
+            fields: self.parts(),
+            children: self.count(),
+            offsets: &self.offsets,
+            present: Some((&self.valid, 0)),
+            items: alive.as_ref().map(|bits| (bits.as_slice(), 0)),
+        }
+    }
+
+    fn parts(&self) -> Vec<(&str, Column<'_>)> {
         let (valid, _, _) = self.lanes();
         self.fields
             .iter()
@@ -329,27 +492,6 @@ impl<'a> Records<'a> {
                 )
             })
             .collect()
-    }
-
-    pub fn item<'c>(&'c self, fields: &'c [(&'c str, Column<'c>)]) -> Column<'c> {
-        let (_, alive, _) = self.lanes();
-        Column {
-            values: Values::Struct {
-                fields,
-                len: self.count(),
-            },
-            validity: alive.as_ref().map(|bits| (bits.as_slice(), 0)),
-        }
-    }
-
-    pub fn list<'c>(&'c self, item: &'c Column<'c>) -> Column<'c> {
-        Column {
-            values: Values::List {
-                offsets: &self.offsets,
-                child: Dictionary::Column(item),
-            },
-            validity: Some((&self.valid, 0)),
-        }
     }
 
     pub fn valid(&self, row: usize) -> bool {
@@ -422,7 +564,7 @@ impl<'a> Records<'a> {
                     .map(
                         |item| match self.nulled.as_ref().is_some_and(|n| Bits::get(n, item)) {
                             true => Variable::Null,
-                            false => Self::object(&self.fields, item),
+                            false => Self::object(self.ordered_fields(), item),
                         },
                     )
                     .collect(),
@@ -469,6 +611,15 @@ impl<'a> Items<'a> {
     }
 
     pub fn fields(&self) -> Option<Vec<Field<'a>>> {
+        if matches!(self, Items::Records(records) if records.order.is_some()) {
+            return None;
+        }
+        self.columns()
+    }
+
+    // A loop binding individual keys can use logical columns even when
+    // exposing the entire receiver would require a per-item field order.
+    pub fn columns(&self) -> Option<Vec<Field<'a>>> {
         match self {
             Items::Records(records) if records.nulled.is_some() => None,
             Items::Records(records) => Some(records.fields.clone()),
@@ -503,6 +654,55 @@ impl<'a> Items<'a> {
                         .collect(),
                 )
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn record_rows_are_materialized_lazily_and_shared() {
+        let records = Records::new(1, vec![0, 1], vec![1], Vec::new(), None);
+        assert_eq!(records.get(0).to_value(), json!([{}]));
+        assert!(records.dense.get().is_none());
+        let rows = records.dense();
+        assert_eq!(rows[0].to_value(), json!([{}]));
+        assert!(Rc::ptr_eq(rows, records.dense()));
+    }
+}
+
+/// A flat member domain plus its parent offsets. The fields, membership,
+/// and parent validity can all have different physical owners. A selected
+/// parent can reference the same domain without copying its children.
+pub(in crate::compiled) struct ListView<'a> {
+    pub fields: Vec<(&'a str, Column<'a>)>,
+    pub children: usize,
+    pub offsets: &'a [i32],
+    pub present: Option<(&'a [u64], usize)>,
+    pub items: Option<(&'a [u64], usize)>,
+}
+
+impl ListView<'_> {
+    pub fn item(&self) -> Column<'_> {
+        Column {
+            values: Values::Struct {
+                fields: &self.fields,
+                len: self.children,
+            },
+            validity: self.items,
+        }
+    }
+
+    pub fn list<'b>(&'b self, item: &'b Column<'b>) -> Column<'b> {
+        Column {
+            values: Values::List {
+                offsets: self.offsets,
+                child: Dictionary::Column(item),
+            },
+            validity: self.present,
         }
     }
 }

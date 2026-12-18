@@ -8,6 +8,10 @@ use zen_types::decision::DecisionNodeKind;
 
 impl Level {
     pub(crate) fn script_trace(&self) -> EvaluationTrace {
+        self.script_level(false)
+    }
+
+    fn script_level(&self, reused: bool) -> EvaluationTrace {
         let mut nodes = ahash::HashMap::default();
         for record in &self.records {
             let Some(template) = self.template.node(record.slot) else {
@@ -30,9 +34,13 @@ impl Level {
                     id: node.id.clone(),
                     order,
                     performance: Some(
-                        format!("{:.1?}", std::time::Duration::from_nanos(record.ns)).into(),
+                        format!(
+                            "{:.1?}",
+                            std::time::Duration::from_nanos(if reused { 0 } else { record.ns })
+                        )
+                        .into(),
                     ),
-                    trace_data: data(&record.fact, template, &input),
+                    trace_data: data(&record.fact, template, &input, reused),
                     input,
                     output,
                 },
@@ -42,7 +50,7 @@ impl Level {
     }
 }
 
-fn data(fact: &Fact, node: &NodeT, input: &Variable) -> Option<Variable> {
+fn data(fact: &Fact, node: &NodeT, input: &Variable, reused: bool) -> Option<Variable> {
     let hit = |index: u32| -> Option<Value> {
         let DecisionNodeKind::DecisionTableNode { content } = &node.node.kind else {
             return None;
@@ -67,12 +75,9 @@ fn data(fact: &Fact, node: &NodeT, input: &Variable) -> Option<Variable> {
         Fact::Data(value) => return Some(value.clone()),
         Fact::Results(results) => {
             let mut out = json!({});
-            for (id, v) in results {
-                let key = node
-                    .exprs
-                    .iter()
-                    .find(|(expr, _)| expr == id)
-                    .map_or(id, |(_, key)| key);
+            // Results already carry output keys. An independent expression
+            // can have the same text as its id.
+            for (key, v) in results {
                 out[key.as_ref()] = json!({"result":v});
             }
             out
@@ -80,13 +85,40 @@ fn data(fact: &Fact, node: &NodeT, input: &Variable) -> Option<Variable> {
         Fact::Branches(selected) => {
             json!({"statements":selected.iter().filter_map(|i|node.statements.get(*i as usize).map(|id|json!({"id":id}))).collect::<Vec<_>>()})
         }
-        Fact::Sub(level) => json!(level.script_trace()),
+        Fact::Sub {
+            level,
+            reused: child,
+        } => json!(level.script_level(reused || *child)),
         Fact::Items(items) => json!(items
             .iter()
-            .map(|f| data(f, node, input))
+            .map(|f| data(f, node, input, reused))
             .collect::<Vec<_>>()),
         Fact::Hit(i) => hit(*i)?,
         Fact::Hits(indices) => Value::Array(indices.iter().filter_map(|i| hit(*i)).collect()),
     };
     Some(value.into())
+}
+
+#[test]
+fn a_script_reads_results_by_output_key_even_when_it_matches_an_expression_id() {
+    use super::collect::Template;
+    use std::sync::Arc;
+
+    let node = serde_json::from_value(json!({
+        "id":"calc","name":"calc","type":"expressionNode","content":{"expressions":[
+            {"id":"second","key":"first","value":"true"},
+            {"id":"other","key":"second","value":"false"}
+        ]}
+    }))
+    .unwrap();
+    let template = Template::new([Some(Arc::new(node))]);
+    let results = Fact::Results(vec![
+        ("first".into(), Variable::Bool(true)),
+        ("second".into(), Variable::Bool(false)),
+    ]);
+    let payload = data(&results, template.node(0).unwrap(), &Variable::Null, false).unwrap();
+    assert_eq!(
+        payload.to_value(),
+        json!({"first":{"result":true},"second":{"result":false}})
+    );
 }

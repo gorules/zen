@@ -3,6 +3,10 @@
 use std::rc::Rc;
 use zen_types::variable::{Variable, VariableMap};
 
+pub(crate) fn merge_ending<'a>(values: impl Iterator<Item = &'a Variable>) -> Variable {
+    values.fold(Variable::empty_object(), |acc, data| acc.join_value(data))
+}
+
 pub(crate) trait Merge {
     fn join_value(&self, patch: &Variable) -> Variable;
     fn patch_value(&self, patch: &Variable) -> Variable;

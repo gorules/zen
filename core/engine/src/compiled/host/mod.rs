@@ -9,9 +9,10 @@ pub(crate) mod output;
 pub(crate) mod result;
 pub(crate) mod validator_cache;
 
-pub(crate) use crate::nodes::variable_json;
 pub(crate) use context::{NodeContext, NodeContextBase, NodeContextConfig, NodeContextExt};
 pub(crate) use definition::{NodeDataType, NodeHandler, TraceDataType};
 pub(crate) use extensions::{NodeHandlerExtensions, Settings};
 pub(crate) use function::http_handler;
 pub(crate) use result::{NodeError, NodeResponse, NodeResult};
+
+pub(crate) use crate::nodes::variable_json;

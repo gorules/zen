@@ -651,6 +651,24 @@ fn lane_struct_outputs_stay_typed() {
 }
 
 #[test]
+fn repeated_powers_preserve_each_lane_result_and_fault() {
+    let mut d = Differential::new(ExpressionKind::Standard);
+    let inputs = [
+        json!({"x":4, "y":0.5}),
+        json!({"x":4, "y":0.5}),
+        json!({"x":null, "y":0.5}),
+        json!({"x":4, "y":0.5}),
+        json!({"x":4, "y":2}),
+        json!({"x":-4, "y":3}),
+        json!({"x":-4, "y":3}),
+        json!({"x":-4, "y":"3"}),
+    ];
+    d.check("x ^ y", &inputs);
+    d.columns("x ^ y", &inputs);
+    d.assert();
+}
+
+#[test]
 fn lane_matches_stack_vm_special_cases() {
     let mut d = Differential::new(ExpressionKind::Standard);
     let inputs = vec![

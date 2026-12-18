@@ -430,7 +430,7 @@ impl Executor {
                 f.bits[d] = (f.bits[d] & !active) | bits;
                 f.boxed[d] = (f.boxed[d] & !active) | boxed;
             }
-            Op::Stage { index } => f.stage = *index,
+            Op::Stage { index } | Op::FaultSite { index } => f.stage = *index,
             Op::Num { dst, op, a, b } => Self::num(*op, *dst, *a, *b, active, f),
             Op::Quotient {
                 dst,
@@ -953,10 +953,33 @@ impl Executor {
             } => {
                 Self::split_at(*dst, *src, separator, *index, active, f);
             }
-            Op::Fetch { dst, a, b } => {
-                for lane in Lanes::of(active) {
-                    let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
-                    f.settle(*dst, lane, r);
+            Op::IndexSource { dst, load, site } => match ctx.column(*site) {
+                Some(Some(column)) if column.items().is_some() => {}
+                Some(_) => Self::column_load(site, dst, active, f, ctx),
+                None => match load {
+                    crate::lane::program::Load::Env(key) => {
+                        Self::env(dst, key, site, active, f, ctx)
+                    }
+                    crate::lane::program::Load::Path(path) => {
+                        Self::path(dst, path, site, active, f, ctx)
+                    }
+                },
+            },
+            Op::Fetch { dst, a, b, source } => {
+                let list = source
+                    .and_then(|site| ctx.column(site).flatten())
+                    .and_then(|column| Some((column, column.items()?)));
+                if let Some((column, child)) = list {
+                    for lane in Lanes::of(active) {
+                        let row = ctx.base + f.rows[lane] as usize;
+                        let r = Ops::list_item(column.list_range(row), f.take(*b, lane), &child);
+                        f.settle(*dst, lane, r);
+                    }
+                } else {
+                    for lane in Lanes::of(active) {
+                        let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
+                        f.settle(*dst, lane, r);
+                    }
                 }
             }
             Op::Negate { dst, a } => Self::negate(*dst, *a, active, f),
@@ -1008,6 +1031,12 @@ impl Executor {
                     f.write_bool(*dst, lane, Ops::equal(&x, &y, ctx.context));
                 }
             }
+            Op::Binary {
+                dst,
+                op: Binary::Exponent,
+                a,
+                b,
+            } => Self::exponent(*dst, *a, *b, active, f),
             Op::Binary { dst, op, a, b } => {
                 let done = match op {
                     Binary::In if Self::dated(f, *a) => {
@@ -1023,7 +1052,7 @@ impl Executor {
                         Binary::Multiply => Ops::multiply(x, y),
                         Binary::Divide => Ops::divide(x, y),
                         Binary::Modulo => Ops::modulo(x, y),
-                        Binary::Exponent => Ops::exponent(x, y),
+                        Binary::Exponent => unreachable!(),
                         Binary::Equal => Ok(Variable::Bool(Ops::equal(&x, &y, ctx.context))),
                         Binary::In => Ops::membership(x, &y, ctx.context).map(Variable::Bool),
                         Binary::Compare(c) => {
@@ -1407,6 +1436,7 @@ impl Executor {
             }
             Op::Branch { .. }
             | Op::Stage { .. }
+            | Op::FaultSite { .. }
             | Op::Num { .. }
             | Op::Quotient { .. }
             | Op::Cmp { .. }

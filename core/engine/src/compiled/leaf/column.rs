@@ -1,6 +1,6 @@
 use super::{
-    Array, Bits, ColumnBuilder, Dated, Dict, Input, Items, Literal, Masked, Picked, Records,
-    Scattered, Stitched, Store, Templated,
+    Array, Bits, ColumnBuilder, Dated, Input, Items, Masked, Picked, Records, Scattered, Stitched,
+    Store,
 };
 use rust_decimal::Decimal;
 use std::cell::OnceCell;
@@ -18,7 +18,6 @@ pub(crate) enum Leaf<'a> {
     Picked(Rc<Picked<'a>>),
     Stitched(Rc<Stitched<'a>>),
     Records(Rc<Records<'a>>),
-    Templated(Rc<Templated>),
     Dated(Rc<Dated<'a>>),
 }
 
@@ -49,13 +48,7 @@ impl<'a> Leaf<'a> {
                         .zip(masked.bits().iter())
                         .map(|(v, m)| v & m)
                         .collect();
-                    Some(Items::Records(Rc::new(Records::new(
-                        records.rows,
-                        records.offsets.clone(),
-                        valid,
-                        records.fields.clone(),
-                        records.nulled.clone(),
-                    ))))
+                    Some(Items::Records(Rc::new(records.masked(valid))))
                 }
                 _ => None,
             },
@@ -112,6 +105,20 @@ impl<'a> Leaf<'a> {
 
     pub fn masked(inner: Leaf<'a>, mask: &Rc<[u64]>) -> Leaf<'a> {
         let rows = inner.len();
+        if let Leaf::Masked(previous) = &inner {
+            let mut bits = Bits::window(&previous.mask, 0, rows);
+            Bits::and(&mut bits, mask);
+            bits.iter_mut().skip(mask.len()).for_each(|word| *word = 0);
+            if bits.as_slice() == previous.mask.as_ref() {
+                return inner;
+            }
+            return Self::masked(previous.inner.clone(), &bits.into());
+        }
+        // A full mask hides the record layout from list consumers and the
+        // JSON writer even though the record validity is already exact.
+        if matches!(&inner, Leaf::Records(_)) && Bits::full(mask, 0, rows) {
+            return inner;
+        }
         let trimmed = mask
             .last()
             .is_none_or(|w| rows.is_multiple_of(64) || w >> (rows % 64) == 0);
@@ -139,7 +146,15 @@ impl<'a> Leaf<'a> {
     }
 
     pub fn scattered(inner: Leaf<'a>, positions: Rc<[usize]>, rows: usize) -> Leaf<'a> {
+        if inner.contains_stitch() {
+            let mut map = vec![(1, 0); rows];
+            for (i, &row) in positions.iter().enumerate() {
+                map[row] = (0, i);
+            }
+            return Self::stitched(vec![inner, Self::missing()], map.into());
+        }
         Leaf::Scattered(Rc::new(Scattered {
+            present: OnceCell::new(),
             inner,
             positions,
             rows,
@@ -147,39 +162,23 @@ impl<'a> Leaf<'a> {
         }))
     }
 
-    pub fn coded_dict(&self) -> Option<&Rc<Dict>> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().coded_dict();
-        }
+    // A native struct is synthesized on access. Where an alias can
+    // observe identity, bind it once before sharing the selection.
+    pub fn reconstructs_object(&self) -> bool {
         match self {
-            Leaf::Typed(typed) => match &typed.values {
-                Store::Coded { dict, .. } => Some(dict),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub fn scatter_parts(&self) -> Option<(&Leaf<'a>, &Rc<[usize]>)> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().scatter_parts();
-        }
-        match self {
-            Leaf::Scattered(scattered) if scattered.dense.get().is_none() => {
-                Some((&scattered.inner, &scattered.positions))
+            Leaf::Input(i) => {
+                let mut column = i.column.resolved();
+                while let Values::Dict { values, .. } = column.values {
+                    column = values.column().resolved();
+                }
+                matches!(column.values, Values::Struct { .. })
             }
-            _ => None,
-        }
-    }
-
-    pub fn aliases(&self, other: &Leaf<'a>) -> bool {
-        self.unmasked().same(other.unmasked())
-    }
-
-    fn unmasked(&self) -> &Leaf<'a> {
-        match self {
-            Leaf::Masked(masked) => masked.inner.unmasked(),
-            _ => self,
+            Leaf::Stitched(s) => s.sources.iter().any(Leaf::reconstructs_object),
+            Leaf::Dated(d) => d.raw().reconstructs_object(),
+            Leaf::Picked(p) => p.source.reconstructs_object(),
+            Leaf::Masked(m) => m.inner.reconstructs_object(),
+            Leaf::Scattered(s) => s.inner.reconstructs_object(),
+            _ => false,
         }
     }
 
@@ -193,7 +192,6 @@ impl<'a> Leaf<'a> {
             (Leaf::Picked(a), Leaf::Picked(b)) => Rc::ptr_eq(a, b),
             (Leaf::Stitched(a), Leaf::Stitched(b)) => Rc::ptr_eq(a, b),
             (Leaf::Records(a), Leaf::Records(b)) => Rc::ptr_eq(a, b),
-            (Leaf::Templated(a), Leaf::Templated(b)) => Rc::ptr_eq(a, b),
             (Leaf::Dated(a), Leaf::Dated(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
@@ -208,15 +206,6 @@ impl<'a> Leaf<'a> {
             .and_then(|records| records.spread(positions, rows))
         {
             return Leaf::Records(Rc::new(spread));
-        }
-        if let Leaf::Templated(templated) = &scattered.inner {
-            let mut codes = vec![-1i32; rows];
-            for (at, &row) in positions.iter().enumerate() {
-                if let (Some(slot), Some(code)) = (codes.get_mut(row), templated.codes.get(at)) {
-                    *slot = *code;
-                }
-            }
-            return Templated::leaf(codes.into(), templated.templates.clone());
         }
         if let Leaf::Typed(typed) = &scattered.inner {
             if let Store::Coded { codes, dict } = &typed.values {
@@ -344,7 +333,71 @@ impl<'a> Leaf<'a> {
         }))
     }
 
+    fn missing() -> Self {
+        // A hole has no payload and must not make a scalar selection opaque.
+        Self::input(
+            Column::with_validity(
+                Values::Bool {
+                    bits: &[0],
+                    offset: 0,
+                },
+                &[0],
+                0,
+            ),
+            1,
+        )
+    }
+
+    fn contains_stitch(&self) -> bool {
+        match self {
+            Leaf::Stitched(_) => true,
+            Leaf::Picked(p) => p.source.contains_stitch(),
+            Leaf::Masked(m) => m.inner.contains_stitch(),
+            _ => false,
+        }
+    }
+
+    // A join must never retain two paths back to the same earlier join.
+    // Resolve the row through selections and masks together. Only a false
+    // presence bit denotes a missing field. A selected null stays present.
+    fn origin(&self, row: usize) -> Option<(&Self, usize)> {
+        match self {
+            Self::Masked(m) if !Bits::get(&m.mask, row) => None,
+            Self::Masked(m) => m.inner.origin(row),
+            Self::Picked(p) => p.source.origin(p.positions[row]),
+            Self::Stitched(s) => {
+                let (piece, at) = s.located[row];
+                s.sources[piece].origin(at)
+            }
+            _ => Some((self, row)),
+        }
+    }
+
     pub fn stitched(sources: Vec<Leaf<'a>>, located: Rc<[(usize, usize)]>) -> Leaf<'a> {
+        let (sources, located) = if sources.iter().any(Self::contains_stitch) {
+            let mut ids = ahash::HashMap::default();
+            let mut flat = Vec::new();
+            let mut missing = None;
+            let positions = located
+                .iter()
+                .map(|&(piece, row)| {
+                    let Some((leaf, at)) = sources[piece].origin(row) else {
+                        return *missing.get_or_insert_with(|| {
+                            flat.push(Self::missing());
+                            (flat.len() - 1, 0)
+                        });
+                    };
+                    let index = *ids.entry(std::ptr::from_ref(leaf)).or_insert_with(|| {
+                        flat.push(leaf.clone());
+                        flat.len() - 1
+                    });
+                    (index, at)
+                })
+                .collect();
+            (flat, positions)
+        } else {
+            (sources, located)
+        };
         Leaf::Stitched(Rc::new(Stitched {
             sources,
             located,
@@ -365,12 +418,13 @@ impl<'a> Leaf<'a> {
 
     pub fn get(&self, row: usize) -> Variable {
         match self {
+            Leaf::Masked(m) if !Bits::get(&m.mask, row) => Variable::Null,
+            Leaf::Masked(m) => m.inner.get(row),
             Leaf::Any(values) => values.get(row).cloned().unwrap_or(Variable::Null),
             Leaf::Picked(_) | Leaf::Stitched(_) => self
                 .source(row)
                 .map_or(Variable::Null, |(leaf, at)| leaf.get(at)),
             Leaf::Records(records) => records.get(row),
-            Leaf::Templated(templated) => templated.get(row),
             Leaf::Dated(dated) => dated.get(row),
             _ => self.column().variable(row),
         }
@@ -393,10 +447,6 @@ impl<'a> Leaf<'a> {
                 .fields
                 .iter()
                 .any(|(key, leaf, _)| key.as_str().starts_with('$') || leaf.objects()),
-            Leaf::Templated(templated) => templated
-                .templates
-                .iter()
-                .any(|literal| matches!(literal, Literal::Object(_))),
             Leaf::Masked(masked) if matches!(masked.inner, Leaf::Records(_)) => {
                 masked.inner.objects()
             }
@@ -429,20 +479,6 @@ impl<'a> Leaf<'a> {
                 .iter()
                 .any(|(key, leaf, _)| keys.contains(&key.as_str()) || leaf.holds_key(keys)),
             Leaf::Dated(dated) => dated.dense().holds_key(keys),
-            Leaf::Templated(templated) => templated
-                .templates
-                .iter()
-                .any(|literal| Self::literal_keyed(literal, keys)),
-        }
-    }
-
-    fn literal_keyed(literal: &Literal, keys: &[&str]) -> bool {
-        match literal {
-            Literal::Object(fields) => fields.iter().any(|(key, child)| {
-                keys.contains(&key.as_ref()) || Self::literal_keyed(child, keys)
-            }),
-            Literal::Array(items) => items.iter().any(|item| Self::literal_keyed(item, keys)),
-            _ => false,
         }
     }
 
@@ -501,7 +537,6 @@ impl<'a> Leaf<'a> {
             Leaf::Any(values) => plain(values),
             Leaf::Typed(typed) => match &typed.values {
                 Store::Any(values) => plain(values),
-                Store::Coded { dict, .. } => matches!(&**dict, Dict::Any(values) if plain(values)),
                 _ => false,
             },
             Leaf::Input(input) => match input.column.resolved().values {
@@ -512,16 +547,26 @@ impl<'a> Leaf<'a> {
                 } => plain(values),
                 _ => false,
             },
-            Leaf::Templated(templated) => !templated
-                .templates
-                .iter()
-                .any(|literal| matches!(literal, Literal::Object(_))),
             Leaf::Masked(masked) => masked.inner.objectless(),
             Leaf::Scattered(scattered) => scattered.inner.objectless(),
             Leaf::Picked(picked) => picked.source.objectless(),
             Leaf::Stitched(stitched) => stitched.sources.iter().all(Leaf::objectless),
             Leaf::Records(_) => false,
             Leaf::Dated(dated) => dated.dense().objectless(),
+        }
+    }
+
+    // Inspect the physical sources of a selection without gathering its
+    // payloads or materializing record rows.
+    pub(crate) fn any_storage(&self, test: fn(Column<'_>) -> bool) -> bool {
+        match self {
+            Leaf::Input(_) | Leaf::Any(_) | Leaf::Typed(_) => test(self.column()),
+            Leaf::Masked(masked) => masked.inner.any_storage(test),
+            Leaf::Scattered(scattered) => scattered.inner.any_storage(test),
+            Leaf::Picked(picked) => picked.source.any_storage(test),
+            Leaf::Stitched(stitched) => stitched.sources.iter().any(|s| s.any_storage(test)),
+            Leaf::Records(records) => records.fields.iter().any(|(_, f, _)| f.any_storage(test)),
+            Leaf::Dated(dated) => dated.dense().any_storage(test),
         }
     }
 
@@ -532,7 +577,7 @@ impl<'a> Leaf<'a> {
         match self {
             Leaf::Typed(typed) => match &typed.values {
                 Store::Scaled { .. } | Store::Dec(_) | Store::Bool(_) | Store::Text { .. } => true,
-                Store::Coded { dict, .. } => !matches!(**dict, Dict::Any(_)),
+                Store::Coded { .. } => true,
                 Store::Any(_) | Store::List { .. } | Store::Date(_) => false,
             },
             Leaf::Masked(masked) => masked.inner.scalar(),
@@ -561,7 +606,6 @@ impl<'a> Leaf<'a> {
                 Leaf::typed(Array::gather(&self.column(), positions))
             }
             Leaf::Records(records) => Leaf::Records(Rc::new(records.pick(positions))),
-            Leaf::Templated(templated) => templated.mapped(positions.iter().copied()),
             Leaf::Dated(dated) => dated.dense().dense(positions),
             Leaf::Picked(picked) => {
                 let composed: Vec<usize> = positions.iter().map(|&i| picked.positions[i]).collect();
@@ -576,95 +620,11 @@ impl<'a> Leaf<'a> {
         }
     }
 
-    pub fn expand(&self, ids: &[u32]) -> Leaf<'a> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().expand(ids);
-        }
-        match self {
-            Leaf::Typed(typed) => Leaf::typed(typed.expand(ids)),
-            Leaf::Any(values) => Leaf::typed(Array::from_values(values.to_vec()).expand(ids)),
-            Leaf::Templated(templated) => templated.mapped(ids.iter().map(|&id| id as usize)),
-            Leaf::Records(records) => {
-                let positions: Rc<[usize]> = ids.iter().map(|&id| id as usize).collect();
-                Leaf::Records(Rc::new(records.pick(&positions)))
-            }
-            other => {
-                let column = other.column();
-                Leaf::typed(
-                    Array::from_values((0..other.len()).map(|row| column.variable(row)).collect())
-                        .expand(ids),
-                )
-            }
-        }
-    }
-
-    pub fn regroup(&self, positions: &Rc<[usize]>) -> Leaf<'a> {
-        match self.records() {
-            Some(records) => Leaf::Records(Rc::new(records.pick(positions))),
-            None => self.pick(positions),
-        }
-    }
-
-    pub fn shared(&self, row: usize) -> Variable {
-        match self {
-            Leaf::Records(records) => records.dense().get(row).cloned().unwrap_or(Variable::Null),
-            Leaf::Templated(templated) => templated
-                .dense()
-                .get(row)
-                .cloned()
-                .unwrap_or(Variable::Null),
-            Leaf::Picked(_) | Leaf::Stitched(_) => self
-                .source(row)
-                .map_or(Variable::Null, |(leaf, at)| leaf.shared(at)),
-            _ => self.get(row),
-        }
-    }
-
-    pub fn listed(&self, row: usize) -> Option<(&Records<'a>, usize)> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().listed(row);
-        }
-        match self {
-            Leaf::Records(records) => Some((records, row)),
-            Leaf::Picked(_) | Leaf::Stitched(_) => {
-                let (leaf, at) = self.source(row)?;
-                leaf.listed(at)
-            }
-            _ => None,
-        }
-    }
-
-    pub fn plain(&self) -> Option<(Column<'_>, u8)> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().plain();
-        }
-        if matches!(self, Leaf::Any(_) | Leaf::Records(_) | Leaf::Templated(_)) {
-            return None;
-        }
-        let column = self.column();
-        let kind = match column.values {
-            Values::Utf8 { .. }
-            | Values::Text { .. }
-            | Values::LargeUtf8 { .. }
-            | Values::Strs(_) => 0,
-            Values::Dict { values, .. } => match values {
-                Dictionary::Text { .. } => 0,
-                Dictionary::Scaled { .. } => 1,
-                Dictionary::Bool { .. } => 2,
-                _ => return None,
-            },
-            Values::Scaled { .. } | Values::I64(_) | Values::Dec(_) => 1,
-            Values::Bool { .. } => 2,
-            _ => return None,
-        };
-        Some((column, kind))
-    }
-
     pub fn scalars(&self) -> Option<(Column<'_>, bool)> {
         if let Leaf::Dated(dated) = self {
             return dated.dense().scalars();
         }
-        if matches!(self, Leaf::Any(_) | Leaf::Records(_) | Leaf::Templated(_)) {
+        if matches!(self, Leaf::Any(_) | Leaf::Records(_)) {
             return None;
         }
         let column = self.column();
@@ -676,258 +636,33 @@ impl<'a> Leaf<'a> {
         (text || number).then_some((column, text))
     }
 
-    pub fn codes(&self, rows: usize) -> (Vec<u32>, u32) {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().codes(rows);
-        }
-        type Fast<K> =
-            std::collections::HashMap<K, u32, std::hash::BuildHasherDefault<ahash::AHasher>>;
-        fn intern<K: std::hash::Hash + Eq>(map: &mut Fast<K>, next: &mut u32, key: K) -> u32 {
-            *map.entry(key).or_insert_with(|| {
-                *next += 1;
-                *next - 1
-            })
-        }
-        let mut next = 0u32;
-        let mut fixed = [u32::MAX; 3];
-        let mut slot = |at: usize, next: &mut u32| {
-            if fixed[at] == u32::MAX {
-                fixed[at] = *next;
-                *next += 1;
-            }
-            fixed[at]
-        };
-        let typed = !matches!(self, Leaf::Any(_) | Leaf::Records(_) | Leaf::Templated(_));
-        let column = typed.then(|| self.column());
-        let null = |column: &Column, row: usize| ColumnBuilder::null_at(column, row);
-        let codes: Vec<u32> = match column.map(|column| (column, column.values)) {
-            Some((column, Values::Dict { values, .. }))
-                if !matches!(values, Dictionary::Any(_)) =>
-            {
-                let mut table: Vec<u32> = Vec::new();
-                let mut entries: Vec<u8> = Vec::new();
-                (0..rows)
-                    .map(|row| {
-                        let code = column.valid(row).then(|| column.code(row)).flatten();
-                        let Some(code) = code.filter(|&code| {
-                            if code >= entries.len() {
-                                entries.resize(code + 1, 0);
-                            }
-                            if entries[code] == 0 {
-                                entries[code] = 1 + u8::from(values.valid(code));
-                            }
-                            entries[code] == 2
-                        }) else {
-                            return slot(0, &mut next);
-                        };
-                        let code = code + 1;
-                        if code >= table.len() {
-                            table.resize(code + 1, u32::MAX);
-                        }
-                        if table[code] == u32::MAX {
-                            table[code] = next;
-                            next += 1;
-                        }
-                        table[code]
-                    })
-                    .collect()
-            }
-            Some((column, Values::Scaled { mant, scale })) => {
-                let mut numbers: Fast<(i64, u8)> =
-                    Fast::with_capacity_and_hasher(rows, Default::default());
-                (0..rows)
-                    .map(|row| match !column.valid(row) {
-                        true => slot(0, &mut next),
-                        false => intern(&mut numbers, &mut next, (mant[row], scale[row])),
-                    })
-                    .collect()
-            }
-            Some((column, Values::I64(values))) => {
-                let mut numbers: Fast<i64> =
-                    Fast::with_capacity_and_hasher(rows, Default::default());
-                (0..rows)
-                    .map(|row| match !column.valid(row) {
-                        true => slot(0, &mut next),
-                        false => intern(&mut numbers, &mut next, values[row]),
-                    })
-                    .collect()
-            }
-            Some((column, Values::F64(values))) => {
-                let mut numbers: Fast<u64> =
-                    Fast::with_capacity_and_hasher(rows, Default::default());
-                (0..rows)
-                    .map(|row| match null(&column, row) {
-                        true => slot(0, &mut next),
-                        false => intern(&mut numbers, &mut next, values[row].to_bits()),
-                    })
-                    .collect()
-            }
-            Some((column, Values::Bool { .. })) => (0..rows)
-                .map(
-                    |row| match column.valid(row).then(|| column.boolean(row)).flatten() {
-                        None => slot(0, &mut next),
-                        Some(flag) => slot(1 + usize::from(flag), &mut next),
-                    },
-                )
-                .collect(),
-            Some((
-                column,
-                Values::Utf8 { .. }
-                | Values::Text { .. }
-                | Values::LargeUtf8 { .. }
-                | Values::Strs(_),
-            )) => {
-                let mut texts: Fast<&str> =
-                    Fast::with_capacity_and_hasher(rows, Default::default());
-                (0..rows)
-                    .map(|row| match (column.valid(row), column.text(row)) {
-                        (false, _) => slot(0, &mut next),
-                        (true, Some(text)) => intern(&mut texts, &mut next, text),
-                        (true, None) => {
-                            next += 1;
-                            next - 1
-                        }
-                    })
-                    .collect()
-            }
-            _ => {
-                let mut numbers: Fast<(i128, u32)> = Default::default();
-                let mut texts: Fast<zen_types::symbol::Symbol> = Default::default();
-                let mut literals: Fast<(u64, u64)> = Default::default();
-                let mut containers = u32::MAX;
-                let mut dynamics = u32::MAX;
-                (0..rows)
-                    .map(|row| {
-                        if let Some((id, code, _)) = self.literal(row) {
-                            return intern(&mut literals, &mut next, (id, code));
-                        }
-                        let value = match self.listed(row) {
-                            Some((records, at)) => match records.range(at) {
-                                Some(_) => Variable::empty_array(),
-                                None => Variable::Null,
-                            },
-                            None => self.get(row),
-                        };
-                        let once = |cell: &mut u32, next: &mut u32| {
-                            if *cell == u32::MAX {
-                                *cell = *next;
-                                *next += 1;
-                            }
-                            *cell
-                        };
-                        match value {
-                            Variable::Null => slot(0, &mut next),
-                            Variable::Bool(flag) => slot(1 + usize::from(flag), &mut next),
-                            Variable::Array(_) | Variable::Object(_) => {
-                                once(&mut containers, &mut next)
-                            }
-                            Variable::Dynamic(_) => once(&mut dynamics, &mut next),
-                            Variable::Number(d) => {
-                                intern(&mut numbers, &mut next, (d.mantissa(), d.scale()))
-                            }
-                            Variable::String(text) => intern(&mut texts, &mut next, text),
-                        }
-                    })
-                    .collect()
-            }
-        };
-        (codes, next.max(1))
-    }
-
-    pub fn literal(&self, row: usize) -> Option<(u64, u64, bool)> {
-        match self {
-            Leaf::Templated(templated) => {
-                let code = u64::try_from(*templated.codes.get(row)?).ok()?;
-                let literal = templated.template(row)?;
-                let id = Rc::as_ptr(&templated.templates) as *const Literal as usize as u64;
-                let container = matches!(literal, Literal::Array(_) | Literal::Object(_));
-                Some((id, code, container))
-            }
-            Leaf::Picked(_) | Leaf::Stitched(_) => {
-                let (leaf, at) = self.source(row)?;
-                leaf.literal(at)
-            }
-            Leaf::Masked(masked) => match Bits::get(masked.bits(), row) {
-                true => masked.inner.literal(row),
-                false => None,
-            },
-            Leaf::Typed(typed) => match &typed.values {
-                super::array::Store::Coded { codes, dict } if typed.valid(row) => {
-                    let code = u64::try_from(*codes.get(row)?).ok()?;
-                    let container = match &**dict {
-                        Dict::Any(values) => matches!(
-                            values.get(code as usize)?,
-                            Variable::Array(_) | Variable::Object(_)
-                        ),
-                        _ => false,
-                    };
-                    Some((Rc::as_ptr(dict) as usize as u64, code, container))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub fn words(&self, row: usize, key: &mut Vec<u64>) -> bool {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().words(row, key);
-        }
-        if let Some((id, code, _)) = self.literal(row) {
-            key.extend_from_slice(&[5, id, code]);
-            return true;
-        }
-        if matches!(self, Leaf::Any(_) | Leaf::Records(_)) {
-            return false;
-        }
-        let column = self.column();
-        if ColumnBuilder::null_at(&column, row) {
-            return false;
-        }
-        match column.values {
-            Values::Dict { values, .. } if !matches!(values, Dictionary::Any(_)) => {
-                match column.code(row) {
-                    Some(code) => {
-                        key.extend_from_slice(&[1, code as u64]);
-                        true
-                    }
-                    None => false,
-                }
-            }
-            Values::Scaled { mant, scale } => match (mant.get(row), scale.get(row)) {
-                (Some(&mant), Some(&scale)) => {
-                    key.extend_from_slice(&[2, mant as u64, u64::from(scale)]);
-                    true
-                }
-                _ => false,
-            },
-            Values::I64(values) => match values.get(row) {
-                Some(&value) => {
-                    key.extend_from_slice(&[3, value as u64]);
-                    true
-                }
-                None => false,
-            },
-            _ => false,
-        }
-    }
-
     pub fn pick(&self, positions: &Rc<[usize]>) -> Leaf<'a> {
-        crate::compiled::census::Census::movement("gather view", positions.len(), 0);
-        match self {
-            Leaf::Picked(picked) => Leaf::Picked(Rc::new(Picked {
-                source: picked.source.clone(),
-                positions: positions.iter().map(|&i| picked.positions[i]).collect(),
-                dense: OnceCell::new(),
-            })),
-            other => Leaf::Picked(Rc::new(Picked {
-                source: other.clone(),
-                positions: positions.clone(),
-                dense: OnceCell::new(),
-            })),
-        }
+        self.indexed(positions, None)
     }
 
+    pub fn indexed(&self, positions: &Rc<[usize]>, codes: Option<Rc<[i32]>>) -> Leaf<'a> {
+        crate::compiled::census::Census::movement("gather view", positions.len(), 0);
+        let (source, positions, codes) = match self {
+            Leaf::Picked(picked) => (
+                picked.source.clone(),
+                positions.iter().map(|&i| picked.positions[i]).collect(),
+                None,
+            ),
+            other => (other.clone(), positions.clone(), codes),
+        };
+        Leaf::Picked(Rc::new(Picked {
+            source,
+            positions,
+            codes: codes
+                .map(|keys| OnceCell::from(Some(keys)))
+                .unwrap_or_default(),
+            validity: OnceCell::new(),
+            dense: OnceCell::new(),
+        }))
+    }
+
+    // Dense consumers explicitly opt into a gather. Lane kernels should
+    // use lane_column, and metadata probes should use borrowed instead.
     pub fn column(&self) -> Column<'_> {
         match self {
             Leaf::Input(input) => input.column.resolved(),
@@ -943,24 +678,21 @@ impl<'a> Leaf<'a> {
             Leaf::Typed(typed) => typed.column(),
             Leaf::Picked(picked) => picked
                 .dense
-                .get_or_init(|| picked.source.dense(&picked.positions))
+                .get_or_init(|| {
+                    crate::compiled::census::Census::movement(
+                        "dense gather",
+                        picked.positions.len(),
+                        0,
+                    );
+                    picked.source.dense(&picked.positions)
+                })
                 .column(),
             Leaf::Stitched(stitched) => stitched
                 .dense
                 .get_or_init(|| self.dense(&(0..stitched.located.len()).collect::<Vec<_>>()))
                 .column(),
             Leaf::Records(records) => Column::new(Values::Any(records.dense())),
-            Leaf::Templated(templated) => {
-                Column::with_validity(Values::Any(templated.dense()), &templated.valid, 0)
-            }
             Leaf::Dated(dated) => dated.dense().column(),
-        }
-    }
-
-    pub fn instants(&self, rows: Option<&[usize]>, dated: impl FnOnce() -> bool) -> Leaf<'a> {
-        match self {
-            Leaf::Dated(leaf) if dated() => leaf.instants(rows).unwrap_or(self).clone(),
-            leaf => leaf.clone(),
         }
     }
 
@@ -969,120 +701,13 @@ impl<'a> Leaf<'a> {
             return dated.raw().null(row);
         }
         match self {
+            Leaf::Masked(m) => !Bits::get(&m.mask, row) || m.inner.null(row),
             Leaf::Any(values) => values.get(row).is_none_or(|v| matches!(v, Variable::Null)),
             Leaf::Picked(_) | Leaf::Stitched(_) => {
                 self.source(row).is_none_or(|(leaf, at)| leaf.null(at))
             }
             Leaf::Records(records) => !records.valid(row),
-            Leaf::Templated(templated) => templated.template(row).is_none(),
             _ => ColumnBuilder::null_at(&self.column(), row),
-        }
-    }
-
-    pub fn keep_nulls(&self, rows: &mut [u64]) {
-        if let Some((source, positions)) = self.scatter_parts() {
-            let column = source.direct();
-            for (at, &row) in positions.iter().enumerate() {
-                if Bits::get(rows, row) && !source.null_in(column.as_ref(), at) {
-                    Bits::set(rows, row, false);
-                }
-            }
-            return;
-        }
-        let column = self.direct();
-        for at in 0..rows.len() {
-            let mut word = rows[at];
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                if !self.null_in(column.as_ref(), at * 64 + bit) {
-                    rows[at] &= !(1u64 << bit);
-                }
-            }
-        }
-    }
-
-    fn direct(&self) -> Option<Column<'_>> {
-        match self {
-            Leaf::Input(_) | Leaf::Typed(_) | Leaf::Masked(_) | Leaf::Scattered(_) => {
-                Some(self.column())
-            }
-            _ => None,
-        }
-    }
-
-    fn null_in(&self, column: Option<&Column>, row: usize) -> bool {
-        match column {
-            Some(column) => ColumnBuilder::null_at(column, row),
-            None => self.null(row),
-        }
-    }
-
-    pub fn kept(&self, row: usize, value: &Variable) -> Option<Variable> {
-        match self {
-            Leaf::Any(values) => {
-                let held = values.get(row)?;
-                (!Self::shares(held, value) && held == value).then(|| held.clone())
-            }
-            Leaf::Picked(_) | Leaf::Stitched(_) => {
-                let (leaf, at) = self.source(row)?;
-                leaf.kept(at, value)
-            }
-            Leaf::Templated(templated) => templated.equals(row, value).then(|| templated.get(row)),
-            Leaf::Records(_) | Leaf::Dated(_) => {
-                let held = self.get(row);
-                (held == *value).then_some(held)
-            }
-            _ => Self::holds(&self.column(), row, value).then(|| self.get(row)),
-        }
-    }
-
-    fn shares(a: &Variable, b: &Variable) -> bool {
-        match (a, b) {
-            (Variable::Array(x), Variable::Array(y)) => Rc::ptr_eq(x, y),
-            (Variable::Object(x), Variable::Object(y)) => Rc::ptr_eq(x, y),
-            _ => false,
-        }
-    }
-
-    fn holds(column: &Column, row: usize, value: &Variable) -> bool {
-        let column = column.resolved();
-        if !column.valid(row) {
-            return matches!(value, Variable::Null);
-        }
-        match (column.values, value) {
-            (Values::Any(values), _) => values
-                .get(row)
-                .map_or(matches!(value, Variable::Null), |held| held == value),
-            (Values::List { child, .. }, Variable::Array(items)) => {
-                let items = items.borrow();
-                let child = child.column();
-                column.range(row).is_some_and(|(start, end)| {
-                    end - start == items.len()
-                        && (start..end)
-                            .zip(items.iter())
-                            .all(|(at, item)| Self::holds(&child, at, item))
-                })
-            }
-            (Values::List { .. }, _) => false,
-            (Values::Struct { .. }, Variable::Object(_)) => column.variable(row) == *value,
-            (Values::Struct { .. }, _) => false,
-            (_, Variable::Number(number)) => column.number(row) == Some(*number),
-            _ => column.variable(row) == *value,
-        }
-    }
-
-    pub fn valid_at(&self, row: usize) -> bool {
-        match self {
-            Leaf::Input(input) => input.column.resolved().valid(row),
-            Leaf::Masked(masked) => Bits::get(masked.bits(), row),
-            Leaf::Scattered(_) => self.column().valid(row),
-            Leaf::Typed(typed) => typed.valid(row),
-            Leaf::Any(_) | Leaf::Records(_) => true,
-            Leaf::Templated(templated) => templated.template(row).is_some(),
-            Leaf::Picked(_) => self.source(row).is_some_and(|(leaf, at)| leaf.valid_at(at)),
-            Leaf::Stitched(_) => self.column().valid(row),
-            Leaf::Dated(dated) => dated.raw().valid_at(row),
         }
     }
 
@@ -1094,14 +719,18 @@ impl<'a> Leaf<'a> {
                 None => Bits::ones(rows),
             },
             Leaf::Any(_) | Leaf::Records(_) => Bits::ones(rows),
-            Leaf::Templated(templated) => Bits::window(&templated.valid, 0, rows),
             Leaf::Masked(masked) => Bits::window(masked.bits(), 0, rows),
             Leaf::Scattered(_) => Bits::present(self.column().validity, rows),
             Leaf::Picked(picked) => match picked.dense.get() {
                 Some(dense) => dense.validity(rows),
-                None => Bits::gather(
-                    &picked.source.validity(picked.source.len()),
-                    &picked.positions,
+                None => picked.selected_validity().map_or_else(
+                    || {
+                        Bits::gather(
+                            &picked.source.validity(picked.source.len()),
+                            &picked.positions,
+                        )
+                    },
+                    |bits| bits.to_vec(),
                 ),
             },
             Leaf::Stitched(_) => Bits::present(self.column().validity, rows),
@@ -1132,21 +761,9 @@ impl<'a> Leaf<'a> {
                 .source
                 .presence(picked.source.len())
                 .map(|bits| Bits::gather(&bits, &picked.positions)),
-            Leaf::Stitched(stitched) => {
-                let parts: Vec<Option<Vec<u64>>> = stitched
-                    .sources
-                    .iter()
-                    .map(|source| source.presence(source.len()))
-                    .collect();
-                parts.iter().any(Option::is_some).then(|| {
-                    Bits::of(rows, |row| {
-                        stitched.located.get(row).is_some_and(|&(piece, at)| {
-                            parts
-                                .get(piece)
-                                .is_some_and(|part| part.as_ref().is_none_or(|b| Bits::get(b, at)))
-                        })
-                    })
-                })
+            Leaf::Stitched(_) => {
+                let bits = Bits::of(rows, |row| self.present_at(row));
+                (!Bits::full(&bits, 0, rows)).then_some(bits)
             }
             Leaf::Dated(dated) => dated.raw().presence(rows),
             Leaf::Input(input) => input
@@ -1155,25 +772,51 @@ impl<'a> Leaf<'a> {
                 .validity
                 .map(|_| Bits::present(input.column.resolved().validity, rows)),
             Leaf::Records(records) => Some(Bits::window(records.validity(), 0, rows)),
-            Leaf::Any(_) | Leaf::Typed(_) | Leaf::Templated(_) => None,
+            Leaf::Any(_) | Leaf::Typed(_) => None,
         }
+    }
+
+    /// A literal object always contains its named fields. Projected
+    /// missing values become explicit nulls, without changing source masks.
+    pub fn explicit(self) -> Self {
+        let n = self.len();
+        let Some(present) = self.presence(n) else {
+            return self;
+        };
+        if Bits::full(&present, 0, n) {
+            return self;
+        }
+        if Bits::none(&present) {
+            return Self::nulls(n);
+        }
+        let mapping = (0..n)
+            .map(|row| {
+                if Bits::get(&present, row) {
+                    (0, row)
+                } else {
+                    (1, 0)
+                }
+            })
+            .collect();
+        Self::stitched(vec![self, Self::nulls(1)], mapping)
     }
 
     pub fn present_at(&self, row: usize) -> bool {
         match self {
             Leaf::Masked(masked) => Bits::get(&masked.mask, row) && masked.inner.present_at(row),
-            Leaf::Scattered(scattered) => scattered
-                .positions
-                .iter()
-                .enumerate()
-                .any(|(at, &target)| target == row && scattered.inner.present_at(at)),
+            Leaf::Scattered(scattered) => {
+                let mask = scattered
+                    .present
+                    .get_or_init(|| self.presence(scattered.rows).expect("sparse column"));
+                Bits::get(mask, row)
+            }
             Leaf::Picked(picked) => picked
                 .positions
                 .get(row)
                 .is_none_or(|&at| picked.source.present_at(at)),
             Leaf::Stitched(_) => self
-                .presence(self.len())
-                .is_none_or(|bits| Bits::get(&bits, row)),
+                .source(row)
+                .is_some_and(|(part, at)| part.present_at(at)),
             Leaf::Dated(dated) => dated.raw().present_at(row),
             Leaf::Input(input) => match input.column.resolved().validity {
                 None => true,
@@ -1181,7 +824,7 @@ impl<'a> Leaf<'a> {
                 Some((bits, offset)) => Bits::get(bits, offset + row),
             },
             Leaf::Records(records) => Bits::get(records.validity(), row),
-            Leaf::Any(_) | Leaf::Typed(_) | Leaf::Templated(_) => true,
+            Leaf::Any(_) | Leaf::Typed(_) => true,
         }
     }
 
@@ -1201,10 +844,12 @@ impl<'a> Leaf<'a> {
             }),
             Leaf::Picked(picked) => match picked.dense.get() {
                 Some(dense) => dense.valued(rows),
-                None => Bits::gather(
-                    &picked.source.valued(picked.source.len()),
-                    &picked.positions,
-                ),
+                None => picked.selected_values().unwrap_or_else(|| {
+                    Bits::gather(
+                        &picked.source.valued(picked.source.len()),
+                        &picked.positions,
+                    )
+                }),
             },
             Leaf::Stitched(stitched) => {
                 let parts: Vec<Vec<u64>> = stitched
@@ -1218,9 +863,8 @@ impl<'a> Leaf<'a> {
                     })
                 })
             }
-            Leaf::Records(_) | Leaf::Templated(_) => Bits::of(rows, |row| !self.null(row)),
-            Leaf::Typed(typed) if matches!(typed.values, Store::Coded { ref dict, .. } if !matches!(**dict, Dict::Any(_))) =>
-            {
+            Leaf::Records(_) => Bits::of(rows, |row| !self.null(row)),
+            Leaf::Typed(typed) if matches!(typed.values, Store::Coded { .. }) => {
                 let Store::Coded { codes, .. } = &typed.values else {
                     return Bits::of(rows, |row| !self.null(row));
                 };
@@ -1324,47 +968,11 @@ impl<'a> Leaf<'a> {
                 self.source(row).is_some_and(|(leaf, at)| leaf.truthy(at))
             }
             Leaf::Records(_) => false,
-            Leaf::Templated(templated) => {
-                matches!(templated.template(row), Some(Literal::Bool(true)))
-            }
             _ => {
                 let column = self.column();
                 column.valid(row) && column.boolean(row) == Some(true)
             }
         }
-    }
-
-    pub fn truths(&self, rows: usize) -> Vec<u64> {
-        if let Leaf::Dated(dated) = self {
-            return dated.dense().truths(rows);
-        }
-        if let Leaf::Scattered(scattered) = self {
-            if scattered.dense.get().is_none() {
-                let inner = scattered.inner.truths(scattered.positions.len());
-                let mut truths = vec![0u64; rows.div_ceil(64)];
-                scattered
-                    .positions
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| Bits::get(&inner, *i))
-                    .for_each(|(_, &row)| Bits::set(&mut truths, row, true));
-                return truths;
-            }
-        }
-        if let Leaf::Typed(_) | Leaf::Input(..) | Leaf::Masked(_) | Leaf::Scattered(_) = self {
-            let column = self.column();
-            if let Values::Bool { bits, offset } = column.values {
-                let mut truths = Bits::window(bits, offset, rows);
-                if let Some((valid, at)) = column.validity {
-                    truths
-                        .iter_mut()
-                        .zip(Bits::window(valid, at, rows))
-                        .for_each(|(t, v)| *t &= v);
-                }
-                return truths;
-            }
-        }
-        Bits::of(rows, |row| self.truthy(row))
     }
 
     pub fn len(&self) -> usize {
@@ -1377,8 +985,89 @@ impl<'a> Leaf<'a> {
             Leaf::Picked(picked) => picked.positions.len(),
             Leaf::Stitched(stitched) => stitched.located.len(),
             Leaf::Records(records) => records.rows,
-            Leaf::Templated(templated) => templated.codes.len(),
             Leaf::Dated(dated) => dated.raw().len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masked_rejoins_compose_positions_without_retaining_prior_joins() {
+        let input = Leaf::Any(Rc::from([
+            Variable::Bool(true),
+            Variable::Null,
+            Variable::Bool(false),
+        ]));
+        let mut value = Leaf::stitched(vec![input], Rc::from([(0, 0), (0, 1), (0, 2)]));
+        for _ in 0..32 {
+            let reversed = value.pick(&Rc::from([2, 1, 0]));
+            let right = Leaf::masked(reversed, &Rc::from([0b110]));
+            let left = Leaf::masked(value, &Rc::from([0b011]));
+            value = Leaf::stitched(vec![left, right], Rc::from([(1, 2), (0, 1), (1, 0)]));
+            let Leaf::Stitched(join) = &value else {
+                unreachable!()
+            };
+            assert!(!join.sources.iter().any(Leaf::contains_stitch));
+            assert!(join.dense.get().is_none());
+            assert_eq!(value.presence(3), Some(vec![3]));
+            assert_eq!(value.valued(3), vec![1]);
+            assert!(!value.reconstructs_object());
+        }
+        let out = Leaf::scattered(value, Rc::from([1, 65, 67]), 68);
+        assert_eq!(out.presence(68), Some(vec![2, 2]));
+        assert_eq!(out.valued(68), vec![2, 0]);
+        assert_eq!(out.get(1), Variable::Bool(true));
+        assert_eq!(out.get(65), Variable::Null);
+        assert_eq!(out.column().variable(1), Variable::Bool(true));
+    }
+
+    #[test]
+    fn sparse_scalar_joins_keep_scalar_metadata() {
+        let values = Leaf::input(
+            Column::new(Values::Bool {
+                bits: &[1],
+                offset: 0,
+            }),
+            2,
+        );
+        let join = Leaf::stitched(vec![values], Rc::from([(0, 1), (0, 0)]));
+        let out = Leaf::scattered(join, Rc::from([1, 3]), 4);
+        assert!(out.scalar());
+        assert_eq!(out.presence(4), Some(vec![10]));
+        assert_eq!(out.column().variable(3), Variable::Bool(true));
+        assert!(out.scalar());
+        let masked = Leaf::masked(out, &Rc::from([2]));
+        let next = Leaf::stitched(vec![masked], Rc::from([(0, 1), (0, 3)]));
+        assert!(next.scalar());
+        assert_eq!(next.presence(2), Some(vec![1]));
+        assert_eq!(next.column().variable(0), Variable::Bool(false));
+        assert!(next.scalar());
+    }
+
+    #[test]
+    fn stacked_masks_intersect_short_windows() {
+        let inner = Leaf::masked(
+            Leaf::Any(vec![Variable::Bool(true); 67].into()),
+            &Rc::from([3, 7]),
+        );
+        let outer = Leaf::masked(inner, &Rc::from([2]));
+        assert_eq!(outer.presence(67), Some(vec![2, 0]));
+        assert_eq!(outer.get(65), Variable::Null);
+    }
+
+    #[test]
+    fn masked_selection_keeps_scattered_objects_and_explicit_nulls() {
+        let positions: Rc<[usize]> = Rc::from([2, 65]);
+        let values = Leaf::Any(Rc::from([Variable::empty_object(), Variable::Null]));
+        let source = Leaf::scattered(values, positions.clone(), 66);
+        let masked = Leaf::masked(source, &Rc::from([4, 2]));
+        let selected = masked.pick(&positions);
+        assert_eq!(selected.presence(2), Some(vec![3]));
+        assert_eq!(selected.valued(2), vec![1]);
+        assert_eq!(selected.get(0), Variable::empty_object());
+        assert_eq!(selected.get(1), Variable::Null);
     }
 }

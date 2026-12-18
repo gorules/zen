@@ -2341,6 +2341,30 @@ fn successive_table_fields_observe_the_reference_at_the_reached_cell() {
 }
 
 #[test]
+fn array_loop_results_preserve_order_across_empty_and_uneven_rows() {
+    let decision = graph(json!({
+        "id": "node", "name": "node", "type": "expressionNode",
+        "content": {
+            "executionMode": "loop", "inputField": "items", "outputPath": "results",
+            "expressions": [
+                {"id": "a", "key": "first", "value": "$root[0]"},
+                {"id": "b", "key": "size", "value": "len($root)"},
+                {"id": "c", "key": "total", "value": "sum($root)"}
+            ]
+        }
+    }));
+    columns_match_version_one(
+        decision,
+        vec![
+            json!({"items":[[9], [5, 4], []]}),
+            json!({"items":[]}),
+            json!({"items":[[6, 7, 8]]}),
+            json!({"items":(0..70).map(|i| vec![i]).collect::<Vec<_>>()}),
+        ],
+    );
+}
+
+#[test]
 fn loop_root_snapshots_do_not_capture_subsequent_outputs_or_other_items() {
     let decision = graph(json!({
         "id": "node", "name": "node", "type": "expressionNode",
@@ -2361,4 +2385,90 @@ fn loop_root_snapshots_do_not_capture_subsequent_outputs_or_other_items() {
             json!({"items":[{"item":{"n":5}}]}),
         ],
     );
+}
+
+#[test]
+fn nested_loop_fields_keep_missing_nulls_and_item_order() {
+    let table = json!({"id":"t","name":"t","type":"decisionTableNode","content":{
+        "executionMode":"loop","inputField":"items","outputPath":"results",
+        "hitPolicy":"first","inputs":[{"id":"v","field":"v"}],
+        "outputs":[{"id":"n","field":"detail.value"},{"id":"s","field":"detail.sub.score"}],
+        "rules":[
+            {"_id":"pos","v":"> 0","n":"v","s":"v * 2"},
+            {"_id":"zero","v":"0","n":"null","s":""}
+        ]
+    }});
+    let rows = vec![
+        json!({"items":[{"v":3},{"v":0},{"v":-1},{"v":2},{"v":3}]}),
+        json!({"items":[]}),
+        json!({"items":[{"v":2}]}),
+    ];
+    columns_match_version_one(chain(vec![table.clone()]), rows.clone());
+    let reader = json!({"id":"read","name":"read","type":"expressionNode","content":{
+        "expressions":[{"id":"xs","key":"xs","value":"map(results, #.detail.value)"}]
+    }});
+    columns_match_version_one(chain(vec![table, reader]), rows);
+}
+
+#[test]
+fn interleaved_loop_writes_observe_first_present_key_on_each_item() {
+    let table = json!({"id":"t","name":"t","type":"decisionTableNode","content":{
+        "executionMode":"loop","inputField":"items","outputPath":"results",
+        "hitPolicy":"first","inputs":[{"id":"v","field":"v"}],
+        "outputs":[{"id":"x","field":"a.x"},{"id":"b","field":"b.x"},{"id":"y","field":"a.y"}],
+        "rules":[
+            {"_id":"full","v":"> 0","x":"v","b":"v * 2","y":"null"},
+            {"_id":"sparse","v":"0","x":"","b":"1","y":"2"}
+        ]
+    }});
+    let reader = json!({"id":"read","name":"read","type":"expressionNode","content":{
+        "expressions":[{"id":"a","key":"order","value":"map(results, keys(#))"},
+                       {"id":"b","key":"copy","value":"results"}]
+    }});
+    for items in [json!([{"v":1},{"v":2}]), json!([{"v":0},{"v":1},{"v":0}])] {
+        columns_match_version_one(
+            chain(vec![table.clone(), reader.clone()]),
+            vec![json!({"items":items})],
+        );
+    }
+}
+
+#[test]
+fn sparse_branches_keep_their_original_rows_at_nested_joins() {
+    let write = |id: &str, key: &str, value: &str| {
+        json!({
+            "id": id, "name": id, "type": "expressionNode", "content": {
+                "passThrough": true, "expressions": [{"id": id, "key": key, "value": value}]
+            }
+        })
+    };
+    let graph = json!({
+        "nodes": [
+            {"id":"in","name":"in","type":"inputNode"},
+            {"id":"s","name":"s","type":"switchNode","content":{"hitPolicy":"first","statements":[
+                {"id":"rare","condition":"rare == true"},{"id":"other","condition":""}
+            ]}},
+            write("a", "info.left", "n"),
+            write("b", "info.right", "n + 1"),
+            write("join", "info.total", "(info.left ?? 0) + (info.right ?? 0)"),
+            {"id":"out","name":"out","type":"outputNode"}
+        ],
+        "edges":[
+            {"id":"1","sourceId":"in","targetId":"s","type":"edge"},
+            {"id":"2","sourceId":"s","sourceHandle":"rare","targetId":"a","type":"edge"},
+            {"id":"3","sourceId":"s","sourceHandle":"other","targetId":"b","type":"edge"},
+            {"id":"4","sourceId":"a","targetId":"join","type":"edge"},
+            {"id":"5","sourceId":"b","targetId":"join","type":"edge"},
+            {"id":"6","sourceId":"join","targetId":"out","type":"edge"}
+        ]
+    });
+    let rows = (0..131)
+        .map(|n| {
+            json!({
+                "n": n, "rare": matches!(n, 2 | 63 | 64 | 129),
+                "info": {"left": null, "nested": {"id": n}}
+            })
+        })
+        .collect();
+    columns_match_version_one(graph, rows);
 }

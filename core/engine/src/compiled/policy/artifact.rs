@@ -1,19 +1,17 @@
-use crate::compiled::input::{self, Input, Selection};
-use crate::compiled::policy::private::{Owned, Privacy, Written};
-use crate::compiled::policy::validator::InputSchema;
+use crate::compiled::input::Selection;
+use crate::compiled::policy::validator::{DateTexts, InputSchema};
 use crate::compiled::policy::PolicyPlan;
-use crate::compiled::shred::Shelved;
 use crate::policy::evaluator::EvalArtifact;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 use zen_expression::context::EvaluationContext;
 
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ahash::{HashMap, HashMapExt, HashSet};
 use zen_expression::variable::Variable;
 
 use zen_expression::lane::Bits;
 
-use crate::compiled::trace::{PolicyTrace, Tracing};
+use crate::compiled::trace::PolicyTrace;
 use crate::policy::blocks::Block;
 use crate::policy::ir::PropertyPath;
 use crate::policy::queries::dependency::{DataModelPaths, WriteScope};
@@ -29,7 +27,6 @@ pub(crate) struct Artifact {
     goal_plans: Mutex<HashMap<Vec<Arc<str>>, Arc<PolicyPlan>>>,
     requirements: OnceLock<Requirements>,
     goal_checks: Mutex<HashMap<Vec<Arc<str>>, Arc<[Requirement]>>>,
-    privacy: OnceLock<Privacy>,
 }
 
 impl Deref for Artifact {
@@ -49,7 +46,6 @@ impl Artifact {
             goal_plans: Mutex::new(HashMap::new()),
             requirements: OnceLock::new(),
             goal_checks: Mutex::new(HashMap::new()),
-            privacy: OnceLock::new(),
         }
     }
 
@@ -58,17 +54,7 @@ impl Artifact {
     }
 }
 
-pub(crate) use super::record::Iteration;
-
-type Evaluated = Result<EvaluationResult, EvaluationError>;
-
-struct One(Option<Evaluated>);
-
-impl FromIterator<Evaluated> for One {
-    fn from_iter<I: IntoIterator<Item = Evaluated>>(iter: I) -> Self {
-        One(iter.into_iter().next())
-    }
-}
+pub(super) type Iteration = (Arc<str>, Arc<str>, Option<Arc<str>>);
 
 pub(crate) struct Requirements {
     goals: Vec<Arc<str>>,
@@ -418,6 +404,18 @@ impl Artifacts {
             .insert(policy.clone(), (snapshot, artifact.clone()));
     }
 
+    // Import resolution belongs to the workspace snapshot, independently
+    // of the request shape, goals, trace setting or execution mode.
+    fn resolve(&self, db: &Db, path: &Arc<str>) -> Result<Arc<Artifact>, EvaluationError> {
+        if let Some(artifact) = self.checked(db, path) {
+            return Ok(artifact);
+        }
+        Runtime::check_path(db, path)?;
+        let artifact = self.get(db, path);
+        self.check(db, path, &artifact);
+        Ok(artifact)
+    }
+
     pub(crate) fn get(&self, db: &Db, policy: &str) -> Arc<Artifact> {
         let base = db.eval_artifact(policy);
         if let Some(kept) = self.kept.borrow().get(policy) {
@@ -442,18 +440,7 @@ impl Runtime {
         req: &EvaluateRequest,
         context: &EvaluationContext,
     ) -> Result<EvaluationResult, EvaluationError> {
-        if let Some(artifact) = artifacts.checked(db, &req.policy_path) {
-            return artifact.evaluate(req, context);
-        }
-        if db.is_graph(&req.policy_path) {
-            return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
-        }
-        if db.raw_policy(&req.policy_path).is_none() {
-            return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
-        }
-        Self::check_imports_resolved(db, &req.policy_path)?;
-        let artifact = artifacts.get(db, &req.policy_path);
-        artifacts.check(db, &req.policy_path, &artifact);
+        let artifact = artifacts.resolve(db, &req.policy_path)?;
         artifact.evaluate(req, context)
     }
 
@@ -463,18 +450,12 @@ impl Runtime {
         req: &EvaluateRequest,
         context: &EvaluationContext,
     ) -> Result<EvaluationResult, EvaluationError> {
-        if db.is_graph(&req.policy_path) {
-            return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
-        }
-        if db.raw_policy(&req.policy_path).is_none() {
-            return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
-        }
-        Self::check_imports_resolved(db, &req.policy_path)?;
+        let artifact = artifacts.resolve(db, &req.policy_path)?;
         let req = EvaluateRequest {
             trace: true,
             ..req.clone()
         };
-        artifacts.get(db, &req.policy_path).enhanced(&req, context)
+        artifact.enhanced(&req, context)
     }
 
     pub(crate) fn evaluate_columns<'a>(
@@ -486,14 +467,7 @@ impl Runtime {
         context: &EvaluationContext,
         traced: bool,
     ) -> Result<crate::compiled::ColumnarOutput<'a>, EvaluationError> {
-        let probe = EvaluateRequest {
-            policy_path: policy_path.clone(),
-            input: Variable::Null,
-            goals: goals.to_vec(),
-            trace: false,
-        };
-        Self::check_evaluable(db, &probe)?;
-        let artifact = artifacts.get(db, policy_path);
+        let artifact = artifacts.resolve(db, policy_path)?;
         let (output, traces) = artifact.plan(goals).evaluate_columns(
             &artifact,
             policy_path,
@@ -517,20 +491,39 @@ impl Runtime {
         requests: &[EvaluateRequest],
         context: &EvaluationContext,
     ) -> Vec<Result<EvaluationResult, EvaluationError>> {
-        let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
-            (0..requests.len()).map(|_| None).collect();
-        let mut groups: Vec<(Arc<str>, Vec<usize>)> = Vec::new();
-        for (index, request) in requests.iter().enumerate() {
-            match Self::check_evaluable(db, request) {
-                Err(error) => results[index] = Some(Err(error)),
-                Ok(()) => match groups.iter_mut().find(|(p, _)| *p == request.policy_path) {
-                    Some((_, members)) => members.push(index),
-                    None => groups.push((request.policy_path.clone(), vec![index])),
-                },
+        let Some(first) = requests.first() else {
+            return Vec::new();
+        };
+        if requests.iter().all(|r| r.policy_path == first.policy_path) {
+            if let Ok(artifact) = artifacts.resolve(db, &first.policy_path) {
+                return artifact.evaluate_batch(requests, context);
             }
         }
-        for (path, members) in groups {
-            let artifact = artifacts.get(db, &path);
+        let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
+            (0..requests.len()).map(|_| None).collect();
+        // Keep first-appearance order for evaluation and preserve original
+        // coordinates when returning to the caller.
+        let mut groups: Vec<(Arc<Artifact>, Vec<usize>)> = Vec::new();
+        let mut by_path = HashMap::new();
+        for (index, request) in requests.iter().enumerate() {
+            let group = match by_path.get(&request.policy_path) {
+                Some(&group) => group,
+                None => match artifacts.resolve(db, &request.policy_path) {
+                    Err(error) => {
+                        results[index] = Some(Err(error));
+                        continue;
+                    }
+                    Ok(artifact) => {
+                        let group = groups.len();
+                        groups.push((artifact, Vec::new()));
+                        by_path.insert(request.policy_path.clone(), group);
+                        group
+                    }
+                },
+            };
+            groups[group].1.push(index);
+        }
+        for (artifact, members) in groups {
             let batch: Vec<EvaluateRequest> =
                 members.iter().map(|&i| requests[i].clone()).collect();
             let evaluated = artifact.evaluate_batch(&batch, &context.rows(&members));
@@ -545,13 +538,17 @@ impl Runtime {
     }
 
     pub(crate) fn check_evaluable(db: &Db, req: &EvaluateRequest) -> Result<(), EvaluationError> {
-        if db.is_graph(&req.policy_path) {
-            return Err(EvaluationError::GraphNotEvaluable(req.policy_path.clone()));
+        Self::check_path(db, &req.policy_path)
+    }
+
+    fn check_path(db: &Db, path: &Arc<str>) -> Result<(), EvaluationError> {
+        if db.is_graph(path) {
+            return Err(EvaluationError::GraphNotEvaluable(path.clone()));
         }
-        if db.raw_policy(&req.policy_path).is_none() {
-            return Err(EvaluationError::PolicyNotFound(req.policy_path.clone()));
+        if db.raw_policy(path).is_none() {
+            return Err(EvaluationError::PolicyNotFound(path.clone()));
         }
-        Self::check_imports_resolved(db, &req.policy_path)
+        Self::check_imports_resolved(db, path)
     }
 
     fn check_imports_resolved(db: &Db, entry: &Arc<str>) -> Result<(), EvaluationError> {
@@ -561,7 +558,7 @@ impl Runtime {
         {
             return Ok(());
         }
-        let mut visited: HashSet<Arc<str>> = HashSet::new();
+        let mut visited: HashSet<Arc<str>> = HashSet::default();
         let mut queue: Vec<Arc<str>> = vec![entry.clone()];
         visited.insert(entry.clone());
 
@@ -623,119 +620,10 @@ impl Artifact {
         context: &EvaluationContext,
         extras: bool,
     ) -> Result<EvaluationResult, EvaluationError> {
-        let plan = self.plan(&req.goals);
-        let requests = std::slice::from_ref(req);
-        let One(result) = self.columned::<One>(&plan, requests, context, extras);
-        result.unwrap_or_else(|| Err(EvaluationError::PolicyNotFound(req.policy_path.clone())))
-    }
-
-    fn columned<C: FromIterator<Evaluated>>(
-        &self,
-        plan: &PolicyPlan,
-        requests: &[EvaluateRequest],
-        context: &EvaluationContext,
-        extras: bool,
-    ) -> C {
-        let Some(first) = requests.first() else {
-            return std::iter::empty().collect();
-        };
-        if let Some(goal) = first
-            .goals
-            .iter()
-            .find(|goal| !self.eval_graph.contains(*goal))
-        {
-            return requests
-                .iter()
-                .map(|_| Err(EvaluationError::GoalNotFound(goal.clone())))
-                .collect();
-        }
-        if let [request] = requests {
-            if let Some(error) = self.invalid(request, context.timezone()) {
-                return std::iter::once(Err(error)).collect();
-            }
-            if let Variable::Object(_) | Variable::Null = request.input {
-                let start = std::time::Instant::now();
-                let inputs = std::slice::from_ref(&request.input);
-                let shelved = input::policy(inputs);
-                let validated = (true, extras);
-                return self.shredded(plan, requests, inputs, &shelved, context, start, validated);
-            }
-        }
-        if !matches!(first.input, Variable::Object(_) | Variable::Null) {
-            return requests
-                .iter()
-                .map(|req| {
-                    Err(EvaluationError::InputValidationFailed {
-                        errors: self.input_schema.validate(&req.input),
-                    })
-                })
-                .collect();
-        }
-        let start = std::time::Instant::now();
-        let inputs: Vec<Variable> = requests.iter().map(|r| r.input.clone()).collect();
-        let shelved = input::policy(&inputs);
-        let validated = (false, extras);
-        self.shredded(plan, requests, &inputs, &shelved, context, start, validated)
-    }
-
-    fn shredded<C: FromIterator<Evaluated>>(
-        &self,
-        plan: &PolicyPlan,
-        requests: &[EvaluateRequest],
-        inputs: &[Variable],
-        shelved: &Shelved,
-        context: &EvaluationContext,
-        start: std::time::Instant,
-        (validated, extras): (bool, bool),
-    ) -> C {
-        let Some(first) = requests.first() else {
-            return std::iter::empty().collect();
-        };
-        let columns = shelved.columns();
-        let traced = |row: usize| requests[row].trace;
-        let tracing = requests
-            .iter()
-            .any(|request| request.trace)
-            .then_some(Tracing {
-                extras,
-                traced: &traced,
-            });
-        let (mut output, rendered) = plan.evaluate_shredded(
-            self,
-            &first.policy_path,
-            &first.goals,
-            Input::rows(&columns, inputs, shelved, context),
-            validated,
-            tracing,
-        );
-        let mut errors = std::mem::take(&mut output.errors).into_iter();
-        let mut traces = rendered.traces.into_iter();
-        let mut stores = rendered.stores.into_iter();
-        let duration = start.elapsed();
-        (0..requests.len())
-            .map(|row| {
-                let store = stores.next().flatten();
-                match (errors.next().flatten(), traces.next().flatten()) {
-                    (None, trace) => Ok(EvaluationResult {
-                        output: match inputs[row] {
-                            Variable::Null => Variable::Null,
-                            _ => store.unwrap_or_else(|| output.row(row)),
-                        },
-                        duration,
-                        trace,
-                    }),
-                    (Some(error), _) => match std::rc::Rc::try_unwrap(error) {
-                        Ok(crate::EvaluationError::Policy(error)) => Err(error),
-                        Ok(other) => {
-                            Err(EvaluationError::Unsupported(Arc::from(other.to_string())))
-                        }
-                        Err(shared) => {
-                            Err(EvaluationError::Unsupported(Arc::from(shared.to_string())))
-                        }
-                    },
-                }
-            })
-            .collect()
+        self.plan(&req.goals)
+            .requests(self, std::slice::from_ref(req), context, extras)
+            .pop()
+            .expect("one result per request")
     }
 
     const GOAL_PLANS: usize = 32;
@@ -772,69 +660,54 @@ impl Artifact {
         requests: &[EvaluateRequest],
         context: &EvaluationContext,
     ) -> Vec<Result<EvaluationResult, EvaluationError>> {
-        let owned: Vec<EvaluateRequest> = requests
-            .iter()
-            .map(|request| EvaluateRequest {
-                input: request.input.deep_clone(),
-                ..request.clone()
-            })
-            .collect();
-        let requests = owned.as_slice();
-        let mut results: Vec<Option<Result<EvaluationResult, EvaluationError>>> =
-            (0..requests.len()).map(|_| None).collect();
-        let mut groups: Vec<(&[Arc<str>], Vec<usize>)> = Vec::new();
+        let mut results: Vec<_> = (0..requests.len()).map(|_| None).collect();
+        let mut groups: Vec<(&[Arc<str>], bool, Vec<usize>)> = Vec::new();
         for (index, request) in requests.iter().enumerate() {
-            match groups
-                .iter_mut()
-                .find(|(g, _)| *g == request.goals.as_slice())
-            {
-                Some((_, members)) => members.push(index),
-                None => groups.push((&request.goals, vec![index])),
+            match groups.iter_mut().find(|(goals, trace, _)| {
+                *goals == request.goals.as_slice() && *trace == request.trace
+            }) {
+                Some((_, _, rows)) => rows.push(index),
+                None => groups.push((&request.goals, request.trace, vec![index])),
             }
         }
-        for (goals, members) in groups {
+        for (goals, _, members) in groups {
             let plan = self.plan(goals);
-            let groups = super::layout::groups(members.iter().map(|&row| &requests[row].input));
-            for mut positions in groups {
-                for row in &mut positions {
-                    *row = members[*row];
-                }
-                let selection = Selection::new(positions, context);
-                let batch: Vec<_> = selection
-                    .rows
-                    .iter()
-                    .map(|&i| requests[i].clone())
-                    .collect();
-                let evaluated: Vec<Evaluated> =
-                    self.columned(&plan, &batch, &selection.context, false);
-                for (&index, result) in selection.rows.iter().zip(evaluated) {
+            for chunk in members.chunks(crate::compiled::runtime::WIDTH) {
+                let selection = Selection::new(chunk.to_vec(), context);
+                let batch: Vec<_> = chunk.iter().map(|&i| requests[i].clone()).collect();
+                let evaluated = plan.requests(self, &batch, &selection.context, false);
+                for (&index, result) in chunk.iter().zip(evaluated) {
                     results[index] = Some(result);
                 }
             }
         }
-        results.into_iter().flatten().collect()
+        results
+            .into_iter()
+            .map(|row| row.expect("one result per request"))
+            .collect()
     }
 
-    pub(crate) fn stored(
+    pub(super) fn validated(
         &self,
         req: &EvaluateRequest,
-        tz: zen_expression::context::Timezone,
-        private: bool,
-        validated: bool,
+        texts: &DateTexts,
     ) -> Result<Variable, EvaluationError> {
-        let input = self
-            .input_schema
-            .convert_dates(&req.input, tz)
-            .unwrap_or_else(|| req.input.clone());
-        match validated {
-            true => {
-                if let Some(goal) = req.goals.iter().find(|g| !self.eval_graph.contains(g)) {
-                    return Err(EvaluationError::GoalNotFound(goal.clone()));
-                }
-            }
-            false => self.validate_request(req, &input)?,
-        }
-        let store = self.store(&input, private);
+        let converted = self.input_schema.convert_input(&req.input, texts);
+        let input = converted.as_ref().unwrap_or(&req.input);
+        self.validate_request(req, input)?;
+        let store = if self.reference_fields.is_empty() {
+            input.shallow_clone()
+        } else {
+            let store = input.depth_clone(1);
+            let targets: HashSet<_> = self
+                .reference_fields
+                .iter()
+                .map(|f| f.target.clone())
+                .collect();
+            let pool_index = RefPoolIndex::from_input(&store, targets);
+            store.hydrate_references(&self.reference_fields, &pool_index);
+            store
+        };
         self.missing_inputs(req, &store)?;
         Ok(store)
     }
@@ -864,63 +737,6 @@ impl Artifact {
             goals: goals.clone(),
             missing,
         })
-    }
-
-    fn store(&self, input: &Variable, private: bool) -> Variable {
-        let store = input.depth_clone(1);
-        let ref_targets: HashSet<Arc<str>> = self
-            .reference_fields
-            .iter()
-            .map(|f| f.target.clone())
-            .collect();
-        let privacy = private.then(|| self.privacy());
-        let pools = privacy.map_or(&[][..], |privacy| privacy.pools.as_slice());
-        let mut owned = match pools.is_empty() {
-            true => Owned::default(),
-            false => Owned::tracked(),
-        };
-        for target in pools {
-            let Some(pool) = store.dot(target.as_ref()) else {
-                continue;
-            };
-            let Some(items) = pool.as_array() else {
-                continue;
-            };
-            let members: Vec<Variable> = items
-                .borrow()
-                .iter()
-                .map(|item| item.depth_clone(1))
-                .collect();
-            members.iter().for_each(|member| owned.own(member));
-            let copy = Variable::from_array(members);
-            owned.own(&copy);
-            store.unshared_insert(target.as_ref(), copy);
-        }
-        let pool_index = RefPoolIndex::from_input(&store, ref_targets);
-        store.hydrate_references(&self.reference_fields, &pool_index);
-        if let Some(privacy) = privacy {
-            privacy.written.apply(&mut owned, &store);
-        }
-        store
-    }
-
-    fn invalid(
-        &self,
-        request: &EvaluateRequest,
-        tz: zen_expression::context::Timezone,
-    ) -> Option<EvaluationError> {
-        let errors = self.input_schema.validate(&request.input);
-        if errors.is_empty() {
-            return None;
-        }
-        let errors = match self.input_schema.has_dates() {
-            true => match self.input_schema.convert_dates(&request.input, tz) {
-                Some(converted) => self.input_schema.validate(&converted),
-                None => errors,
-            },
-            false => errors,
-        };
-        (!errors.is_empty()).then_some(EvaluationError::InputValidationFailed { errors })
     }
 
     fn validate_request(
@@ -1024,12 +840,6 @@ impl Artifact {
         )
     }
 
-    pub(super) fn probes(&self, goals: &[Arc<str>], mut each: impl FnMut(&Probe)) {
-        if let Some(checks) = self.checks(goals) {
-            checks.iter().for_each(|check| each(&check.primary));
-        }
-    }
-
     fn checks_for(&self, goals: &[Arc<str>]) -> Vec<Requirement> {
         let visible = &self.members;
         let entity_form = EntityForm::new(&self.entity_sources);
@@ -1129,46 +939,6 @@ impl Artifact {
             .filter(|(key, _)| self.members.contains(&key.policy_path))
     }
 
-    fn privacy(&self) -> &Privacy {
-        self.privacy.get_or_init(|| {
-            let mut root = Written::default();
-            for (_, rule) in self.rules() {
-                let paths = rule.write_paths();
-                let Some((_, source, owner)) = self.iteration(rule) else {
-                    paths.iter().for_each(|path| root.parents(path));
-                    continue;
-                };
-                let owner_path = source.rsplit_once('.').map(|(path, _)| path);
-                for path in &paths {
-                    let Some((_, relative)) = path.split_once('.') else {
-                        continue;
-                    };
-                    if let (Some(name), Some(owner_path)) = (owner.as_deref(), owner_path) {
-                        if let Some(rest) = relative
-                            .strip_prefix(name)
-                            .and_then(|rest| rest.strip_prefix('.'))
-                        {
-                            root.parents(&format!("{owner_path}.{rest}"));
-                        }
-                    }
-                    root.at(&source).members().parents(relative);
-                }
-            }
-            let mut pools: Vec<Arc<str>> = self
-                .reference_fields
-                .iter()
-                .filter(|field| root.reaches(&field.target) || root.reaches(&field.path))
-                .map(|field| field.target.clone())
-                .collect();
-            pools.sort();
-            pools.dedup();
-            Privacy {
-                written: root,
-                pools,
-            }
-        })
-    }
-
     pub(crate) fn iteration(&self, rule: &Block) -> Option<Iteration> {
         match rule.write_scope(&self.classifier) {
             WriteScope::Entity(entity) => self
@@ -1265,14 +1035,6 @@ impl StoreOps for Variable {
     }
 }
 
-impl From<crate::policy::blocks::ExecutionError> for EvaluationError {
-    fn from(error: crate::policy::blocks::ExecutionError) -> Self {
-        <crate::workspace::types::EvaluationError>::from(error).into()
-    }
-}
-
-impl EvaluationError {}
-
 enum Planned<'p> {
     Shared(&'p Arc<PolicyPlan>),
     Owned(Arc<PolicyPlan>),
@@ -1291,12 +1053,13 @@ impl std::ops::Deref for Planned<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::EvalArtifact;
+    use super::{Artifact, EvalArtifact};
 
     const fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
     fn eval_artifact_is_send_sync() {
         assert_send_sync::<EvalArtifact>();
+        assert_send_sync::<Artifact>();
     }
 }

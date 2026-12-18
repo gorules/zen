@@ -22,6 +22,10 @@ impl InputSchema {
             DataModelIr::classify_roots(visible_dms.iter().map(|dm| dm.as_ref()));
         let dated = InputSchema::dated(&entities);
         InputSchema {
+            has_dates: !dated.is_empty()
+                || globals
+                    .values()
+                    .any(|p| matches!(p.kind, PropertyTypeIr::Date)),
             entities,
             globals,
             roots,
@@ -73,6 +77,7 @@ impl InputSchema {
 }
 
 pub(crate) struct InputSchema {
+    has_dates: bool,
     entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
     globals: HashMap<Arc<str>, Property>,
     roots: HashSet<Arc<str>>,
@@ -146,14 +151,6 @@ impl InputSchema {
         }
     }
 
-    pub(crate) fn convert_dates(
-        &self,
-        input: &Variable,
-        tz: zen_expression::context::Timezone,
-    ) -> Option<Variable> {
-        self.convert_input(input, &DateTexts::plain(tz))
-    }
-
     fn dates(&self) -> Dates<'_> {
         Dates {
             entities: &self.entities,
@@ -161,7 +158,10 @@ impl InputSchema {
         }
     }
 
-    fn convert_input(&self, input: &Variable, texts: &DateTexts) -> Option<Variable> {
+    pub(crate) fn convert_input(&self, input: &Variable, texts: &DateTexts) -> Option<Variable> {
+        if !self.has_dates {
+            return None;
+        }
         let dates = self.dates();
         DeclaredDates::rewrite_fields(input, |key, value| {
             if self.ref_targets.contains(key) {
@@ -176,6 +176,7 @@ impl InputSchema {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn rootless(&self) -> bool {
         self.roots.is_empty()
             && self.globals.is_empty()
@@ -183,58 +184,12 @@ impl InputSchema {
             && !self.entities.is_empty()
     }
 
-    pub(crate) fn anchor(&self, name: &str) -> bool {
-        self.root(name) || self.globals.contains_key(name) || self.ref_targets.contains(name)
-    }
-
     pub(crate) fn root(&self, name: &str) -> bool {
         self.roots.contains(name)
     }
 
-    pub(crate) fn single(&self, path: &str) -> bool {
-        let related = |property: &Property| match &property.kind {
-            PropertyTypeIr::Relationship { target }
-                if !property.array && self.entities.contains_key(target) =>
-            {
-                Some(target.clone())
-            }
-            _ => None,
-        };
-        let mut segments = path.split('.');
-        let Some(first) = segments.next() else {
-            return false;
-        };
-        let (mut entity, mut steps): (Arc<str>, usize) = if self.ref_targets.contains(first) {
-            return false;
-        } else if self.roots.contains(first) {
-            (Arc::from(first), 0)
-        } else {
-            match self.globals.get(first).and_then(related) {
-                Some(target) => (target, 1),
-                None => return false,
-            }
-        };
-        for segment in segments {
-            let Some(target) = self
-                .entities
-                .get(&entity)
-                .and_then(|model| model.properties.iter().find(|p| *p.name == *segment))
-                .and_then(related)
-            else {
-                return false;
-            };
-            entity = target;
-            steps += 1;
-        }
-        steps > 0
-    }
-
     pub(crate) fn has_dates(&self) -> bool {
-        !self.dated.is_empty()
-            || self
-                .globals
-                .values()
-                .any(|property| matches!(property.kind, PropertyTypeIr::Date))
+        self.has_dates
     }
 
     pub(crate) fn date_property(&self, path: &str) -> bool {
@@ -247,10 +202,6 @@ impl InputSchema {
 
     pub(crate) fn dates_at(&self, path: &str) -> Option<DatesAt> {
         self.dates_along(path.split('.'))
-    }
-
-    pub(crate) fn dates_within(&self, path: &str, field: &str) -> Option<DatesAt> {
-        self.dates_along(path.split('.').chain(field.split('.')))
     }
 
     fn dates_along<'p>(&self, mut segments: impl Iterator<Item = &'p str>) -> Option<DatesAt> {
@@ -390,17 +341,6 @@ impl Dating for DatingAt {
         self.dates().convert_at(&self.at, value, &self.texts)
     }
 
-    fn zone(&self) -> Option<zen_expression::context::Timezone> {
-        match &self.at {
-            DatesAt::Property(property, _)
-                if !property.array && matches!(property.kind, PropertyTypeIr::Date) =>
-            {
-                Some(self.texts.tz)
-            }
-            _ => None,
-        }
-    }
-
     fn within(&self, field: &str) -> Option<Rc<dyn Dating>> {
         let listed = match &self.at {
             DatesAt::Items(..) => true,
@@ -422,28 +362,21 @@ impl Dating for DatingAt {
 
 pub(crate) struct DateTexts {
     tz: zen_expression::context::Timezone,
-    seen: Option<RefCell<HashMap<Box<str>, Option<Variable>>>>,
+    seen: RefCell<HashMap<Box<str>, Option<Variable>>>,
 }
 
 impl DateTexts {
     const LIMIT: usize = 8192;
 
-    fn plain(tz: zen_expression::context::Timezone) -> Self {
-        Self { tz, seen: None }
-    }
-
     pub(crate) fn remembered(tz: zen_expression::context::Timezone) -> Self {
         Self {
             tz,
-            seen: Some(RefCell::new(HashMap::new())),
+            seen: RefCell::new(HashMap::new()),
         }
     }
 
     pub(crate) fn read(&self, text: &str) -> Option<Variable> {
-        let Some(seen) = &self.seen else {
-            return zen_expression::DateValue::read_in(text, self.tz);
-        };
-        let mut seen = seen.borrow_mut();
+        let mut seen = self.seen.borrow_mut();
         if let Some(known) = seen.get(text) {
             return known.clone();
         }

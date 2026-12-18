@@ -6,26 +6,14 @@ use zen_expression::Variable;
 
 #[derive(Debug)]
 pub(crate) enum Store {
-    Scaled {
-        mant: Vec<i64>,
-        scale: Vec<u8>,
-    },
+    Scaled { mant: Vec<i64>, scale: Vec<u8> },
     Dec(Vec<Decimal>),
     Bool(Vec<u64>),
-    Text {
-        offsets: Vec<i32>,
-        data: String,
-    },
-    Coded {
-        codes: Rc<[i32]>,
-        dict: Rc<Dict>,
-    },
+    Text { offsets: Vec<i32>, data: String },
+    Coded { codes: Rc<[i32]>, dict: Rc<Dict> },
     Any(Vec<Variable>),
     Date(Vec<Option<chrono::DateTime<chrono_tz::Tz>>>),
-    List {
-        offsets: Vec<i32>,
-        child: Box<Array>,
-    },
+    List { offsets: Vec<i32>, child: Rc<Array> },
 }
 
 impl Store {
@@ -141,7 +129,7 @@ impl Array {
         };
         Some(Store::List {
             offsets: ends(out.offsets())?,
-            child: Box::new(child),
+            child: Rc::new(child),
         })
     }
 
@@ -253,7 +241,7 @@ impl Array {
             rows: offsets.len() - 1,
             values: Store::List {
                 offsets,
-                child: Box::new(child),
+                child: Rc::new(child),
             },
             valid: None,
         }
@@ -279,10 +267,6 @@ impl Array {
         self.valid
             .as_deref()
             .is_none_or(|bits| Bits::get(bits, row))
-    }
-
-    pub fn validity_bits(&self) -> Option<&[u64]> {
-        self.valid.as_deref()
     }
 
     pub fn column(&self) -> Column<'_> {
@@ -346,7 +330,7 @@ impl Array {
         }
         Some(Store::List {
             offsets: ends,
-            child: Box::new(Self::gather(&child.column(), &items)),
+            child: Rc::new(Self::gather(&child.column(), &items)),
         })
     }
 
@@ -491,167 +475,12 @@ impl Array {
         }
     }
 
-    pub fn broadcast(&self, rows: usize) -> Option<Array> {
-        let valid = self.valid.as_deref().is_none_or(|bits| Bits::get(bits, 0));
-        let (dict, code) = match &self.values {
-            Store::Dec(_) | Store::List { .. } | Store::Date(_) => {
-                return Some(Self::gather(&self.column(), &vec![0; rows]))
-            }
-            Store::Scaled { mant, scale } => (
-                Rc::new(Dict::Scaled {
-                    mant: vec![*mant.first()?],
-                    scale: vec![*scale.first()?],
-                }),
-                0,
-            ),
-            Store::Bool(bits) => (Rc::new(Dict::Bool(vec![bits.first()? & 1])), 0),
-            Store::Text { offsets, data } => {
-                let text = data.get(*offsets.first()? as usize..*offsets.get(1)? as usize)?;
-                (
-                    Rc::new(Dict::Text {
-                        offsets: vec![0, i32::try_from(text.len()).ok()?],
-                        data: text.to_string(),
-                    }),
-                    0,
-                )
-            }
-            Store::Coded { codes, dict } => (dict.clone(), *codes.first()?),
-            Store::Any(values) => match values.first()? {
-                Variable::Array(items)
-                    if items.borrow().iter().all(|item| {
-                        matches!(
-                            item,
-                            Variable::Null
-                                | Variable::Bool(_)
-                                | Variable::Number(_)
-                                | Variable::String(_)
-                        )
-                    }) =>
-                {
-                    (Rc::new(Dict::Any(vec![values.first()?.clone()])), 0)
-                }
-                value @ (Variable::Array(_) | Variable::Object(_) | Variable::Dynamic(_)) => {
-                    return Some(Array {
-                        rows,
-                        values: Store::Any(
-                            (0..rows)
-                                .map(|_| {
-                                    if valid {
-                                        value.deep_clone()
-                                    } else {
-                                        Variable::Null
-                                    }
-                                })
-                                .collect(),
-                        ),
-                        valid: None,
-                    })
-                }
-                value => (Rc::new(Dict::Any(vec![value.clone()])), 0),
-            },
-        };
-        let code = if valid { code } else { -1 };
-        Some(Array {
-            rows,
-            values: Store::Coded {
-                codes: vec![code; rows].into(),
-                dict,
-            },
-            valid: None,
-        })
-    }
-
     pub fn coded_with(codes: Rc<[i32]>, dict: Rc<Dict>, valid: Vec<u64>) -> Array {
         Array {
             rows: codes.len(),
             values: Store::Coded { codes, dict },
             valid: Some(valid),
         }
-    }
-
-    pub fn expand(&self, ids: &[u32]) -> Array {
-        let code = |id: u32| match self.valid(id as usize) {
-            true => id as i32,
-            false => -1,
-        };
-        let shared = |value: &Variable| match value {
-            Variable::Array(items) => items.borrow().iter().all(|item| {
-                matches!(
-                    item,
-                    Variable::Null | Variable::Bool(_) | Variable::Number(_) | Variable::String(_)
-                )
-            }),
-            Variable::Object(_) | Variable::Dynamic(_) => false,
-            _ => true,
-        };
-        let dict = match &self.values {
-            Store::Scaled { mant, scale } => Dict::Scaled {
-                mant: mant.clone(),
-                scale: scale.clone(),
-            },
-            Store::Text { offsets, data } => Dict::Text {
-                offsets: offsets.clone(),
-                data: data.clone(),
-            },
-            Store::Coded { codes, dict } => {
-                let table: Vec<i32> = (0..self.rows)
-                    .map(|id| match self.valid(id) {
-                        true => codes.get(id).copied().unwrap_or(-1),
-                        false => -1,
-                    })
-                    .collect();
-                let codes: Rc<[i32]> = match table.as_slice() {
-                    [only] => vec![*only; ids.len()].into(),
-                    _ => ids
-                        .iter()
-                        .map(|&id| table.get(id as usize).copied().unwrap_or(-1))
-                        .collect(),
-                };
-                return Array::coded(codes, dict.clone());
-            }
-            Store::Any(values) if values.iter().all(shared) => Dict::Any(values.clone()),
-            Store::Any(values) => {
-                let values = ids
-                    .iter()
-                    .map(
-                        |&id| match (self.valid(id as usize), values.get(id as usize)) {
-                            (true, Some(value)) => value.deep_clone(),
-                            _ => Variable::Null,
-                        },
-                    )
-                    .collect();
-                return Array::from_values(values);
-            }
-            Store::List { .. } if ids.len() > self.rows => {
-                let column = self.column();
-                let values: Vec<Variable> = (0..self.rows)
-                    .map(|row| match self.valid(row) {
-                        true => column.variable(row),
-                        false => Variable::Null,
-                    })
-                    .collect();
-                match values.iter().all(shared) {
-                    true => Dict::Any(values),
-                    false => {
-                        let positions: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
-                        return self.pick(&positions);
-                    }
-                }
-            }
-            Store::Dec(_) | Store::Bool(_) | Store::List { .. } | Store::Date(_) => {
-                let positions: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
-                return self.pick(&positions);
-            }
-        };
-        let table: Vec<i32> = (0..self.rows as u32).map(code).collect();
-        let codes: Rc<[i32]> = match table.as_slice() {
-            [only] => vec![*only; ids.len()].into(),
-            _ => ids
-                .iter()
-                .map(|&id| table.get(id as usize).copied().unwrap_or(-1))
-                .collect(),
-        };
-        Array::coded(codes, Rc::new(dict))
     }
 
     pub fn pick(&self, positions: &[usize]) -> Array {

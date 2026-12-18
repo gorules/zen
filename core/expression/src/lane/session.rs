@@ -46,6 +46,22 @@ impl Programs {
         map.get(source).and_then(Option::as_ref)
     }
 
+    /// Register the unspecialized program compiled from this exact source.
+    /// Random draws have a static site on the column path and a dynamic
+    /// site in a session, so they require the session's unlabelled form.
+    #[doc(hidden)]
+    pub fn insert_compiled(&mut self, source: Arc<str>, program: &LaneProgram) {
+        if program.program().draws {
+            self.insert(&source, program.kind().clone());
+            return;
+        }
+        let map = match program.kind() {
+            ExpressionKind::Standard => &mut self.standard,
+            ExpressionKind::Unary => &mut self.unary,
+        };
+        map.entry(source).or_insert_with(|| Some(program.clone()));
+    }
+
     pub fn get(&self, source: &str, kind: &ExpressionKind) -> Option<Option<&LaneProgram>> {
         let map = match kind {
             ExpressionKind::Standard => &self.standard,

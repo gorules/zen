@@ -1,56 +1,15 @@
 use super::CompiledGraph;
 use crate::compiled::content::Content;
-use crate::compiled::host::{NodeError, NodeHandlerExtensions};
+use crate::compiled::host::NodeHandlerExtensions;
 use crate::compiled::pinning::Located;
 
 use crate::loader::LoaderError;
 use crate::EvaluationError;
 use std::cell::OnceCell;
 use std::error::Error;
-use std::ops::Deref;
 use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
-use zen_expression::lane::{Programs, Session};
 use zen_expression::Variable;
-use zen_types::decision::TransformAttributes;
-
-#[derive(Clone)]
-pub(crate) struct Row<'a> {
-    pub(crate) id: &'a Arc<str>,
-    pub(crate) input: Variable,
-    pub(crate) nodes: Option<Variable>,
-    pub(crate) programs: Option<&'a Arc<Programs>>,
-    pub(crate) context: EvaluationContext,
-}
-
-impl Row<'_> {
-    pub(crate) fn session(&self) -> Session {
-        let mut session = Session::with_environment(self.input.clone())
-            .with_programs(self.programs.cloned())
-            .with_context(self.context.clone());
-        if let Some(nodes) = &self.nodes {
-            session.set_local(Variable::nodes_key(), nodes.clone());
-        }
-        session
-    }
-
-    pub(crate) fn error(&self, source: impl Into<Box<dyn Error>>) -> NodeError {
-        NodeError::new(self.id.clone(), source)
-    }
-
-    pub(crate) fn source(&self, attributes: &TransformAttributes) -> Result<Variable, NodeError> {
-        match &attributes.input_field {
-            None => Ok(self.input.clone()),
-            Some(input_field) => {
-                let mut session = self.session();
-                session.locate(Located::input(self.id));
-                session
-                    .run_standard(input_field.deref())
-                    .map_err(|err| self.error(crate::compiled::exact::Failure::input(err)))
-            }
-        }
-    }
-}
 
 pub(crate) struct Call<'a> {
     pub(crate) node: &'a str,
@@ -120,19 +79,9 @@ impl Call<'_> {
         let compiled = Self::compiled(graph)?;
         let content = compiled.schemas(graph, self.extensions.loader()).await;
         let extensions = self.sub_extensions(&content, context);
-        let results = Box::pin(compiled.nested_rows(
-            &content,
-            &extensions,
-            std::slice::from_ref(&input),
-            &[parent],
-            None,
-        ))
-        .await;
-        match results.into_iter().next() {
-            Some(Ok(result)) => Ok(result),
-            Some(Err(error)) => Err(error.to_string().into()),
-            None => Ok(Variable::empty_object()),
-        }
+        Box::pin(compiled.nested(&content, &extensions, input, parent))
+            .await
+            .map_err(|error| error.to_string().into())
     }
 
     pub(crate) async fn documented(

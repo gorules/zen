@@ -1,4 +1,3 @@
-use crate::compiled::merge::Merge;
 use zen_expression::Variable;
 
 /// Search a read-only value once per shared container. Decision inputs can
@@ -50,36 +49,5 @@ impl Failure {
 
     pub fn input(error: impl std::fmt::Display) -> String {
         format!("{}: {error}", Self::EXPRESSION)
-    }
-}
-
-pub(crate) struct Attributes;
-
-impl Attributes {
-    pub fn item(pass_through: bool, item: &Variable, output: Variable) -> Variable {
-        match pass_through {
-            true => item.clone().patch_value(&output),
-            false => output,
-        }
-    }
-
-    pub fn finish(
-        output_path: Option<&str>,
-        pass_through: bool,
-        input: &Variable,
-        output: Variable,
-    ) -> Variable {
-        let output = match output_path {
-            Some(path) => {
-                let wrapped = Variable::empty_object();
-                wrapped.dot_insert(path, output);
-                wrapped
-            }
-            None => output,
-        };
-        match pass_through {
-            true => input.clone().patch_value(&output),
-            false => output,
-        }
     }
 }

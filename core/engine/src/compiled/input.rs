@@ -12,7 +12,6 @@ use zen_expression::Variable;
 pub(super) struct Input<'a, 'c, 's> {
     pub columns: &'c Columns<'a>,
     pub originals: Option<&'s [Variable]>,
-    pub shelved: Option<&'s Shelved>,
     // Carries the logical row mapping, including nested selections.
     pub context: &'s EvaluationContext,
 }
@@ -23,21 +22,18 @@ impl<'a, 'c, 's> Input<'a, 'c, 's> {
             columns,
             context,
             originals: None,
-            shelved: None,
         }
     }
 
     pub fn rows(
         columns: &'c Columns<'a>,
         originals: &'s [Variable],
-        shelved: &'s Shelved,
         context: &'s EvaluationContext,
     ) -> Self {
         debug_assert_eq!(columns.rows, originals.len());
         Self {
             columns,
             originals: Some(originals),
-            shelved: Some(shelved),
             context,
         }
     }
@@ -94,17 +90,6 @@ impl GraphLayouts {
     }
 }
 
-// A child may be called with unrelated shapes at different sites. Carrying
-// absent fields over from a previous call can change its pass-through order
-// and the representation of otherwise identical loop iterations.
-pub(super) fn nested(inputs: &[Variable]) -> Shelved {
-    match inputs {
-        [Variable::Null] => Shelved::whole(inputs),
-        [input] => Shredder::row(input),
-        _ => Shredder::rows(inputs),
-    }
-}
-
 pub(super) fn policy(inputs: &[Variable]) -> Shelved {
     // A null policy request is an empty record. The multi-row shredder
     // already skips null roots, so it can borrow the original slice.
@@ -113,19 +98,4 @@ pub(super) fn policy(inputs: &[Variable]) -> Shelved {
         [input] => Shredder::row(input),
         _ => Shredder::layered(inputs),
     }
-}
-
-// A path plus a descendant cannot be projected independently. Check all
-// prefixes (e.g. "a", "a-b", "a.c" need not be adjacent when sorted).
-pub(super) fn clashing(columns: &Columns<'_>) -> bool {
-    let mut paths: Vec<&str> = columns.iter().map(|(path, _)| *path).collect();
-    if paths.len() > 1 && paths.iter().any(|path| path.is_empty()) {
-        return true;
-    }
-    paths.sort_unstable();
-    paths.windows(2).any(|pair| pair[0] == pair[1])
-        || paths.iter().any(|path| {
-            path.match_indices('.')
-                .any(|(end, _)| paths.binary_search(&&path[..end]).is_ok())
-        })
 }

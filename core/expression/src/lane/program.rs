@@ -233,10 +233,18 @@ pub enum Op {
         separator: Arc<str>,
         index: usize,
     },
+    // A dynamic subscript evaluates its receiver before its key. A
+    // bound list can stay in the column until Fetch resolves the index.
+    IndexSource {
+        dst: Reg,
+        load: Load,
+        site: u32,
+    },
     Fetch {
         dst: Reg,
         a: Reg,
         b: Reg,
+        source: Option<u32>,
     },
     Negate {
         dst: Reg,
@@ -405,6 +413,10 @@ pub enum Op {
         b: u32,
     },
     Stage {
+        index: u32,
+    },
+    /// Change the diagnostic index without reviving a failed lane.
+    FaultSite {
         index: u32,
     },
     Rewind,
@@ -583,6 +595,7 @@ pub struct Program {
     pub memos: u32,
     pub layout: Option<Layout>,
     pub isolated: bool,
+    pub(super) observe_prefix: bool,
     pub draws: bool,
     pub sealed: bool,
     pub items: Memo<Arc<[Option<Arc<SourceItems>>]>>,

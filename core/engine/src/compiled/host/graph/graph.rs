@@ -1,4 +1,7 @@
-use crate::compiled::host::graph::walker::StableDiDecisionGraph;
+pub(crate) type StableDiDecisionGraph = petgraph::stable_graph::StableDiGraph<
+    std::sync::Arc<crate::model::DecisionNode>,
+    std::sync::Arc<crate::model::DecisionEdge>,
+>;
 use crate::compiled::host::{
     NodeContext, NodeContextBase, NodeDataType, NodeHandler, NodeResult, TraceDataType,
 };

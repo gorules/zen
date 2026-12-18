@@ -254,6 +254,21 @@ impl<'a> Column<'a> {
         }
     }
 
+    // Match variable(row) without constructing the list. A valid list
+    // with missing offsets decodes as empty, while a missing dictionary
+    // key or a null referenced list decodes as null.
+    #[inline]
+    pub(crate) fn list_range(&self, row: usize) -> Option<(usize, usize)> {
+        match self.values {
+            Values::Dict {
+                values: Dictionary::Column(list),
+                ..
+            } if self.valid(row) => list.list_range(self.code(row)?),
+            Values::List { .. } if self.valid(row) => Some(self.range(row).unwrap_or_default()),
+            _ => None,
+        }
+    }
+
     pub fn items(&self) -> Option<Column<'a>> {
         match self.values {
             Values::List { child, .. } => Some(child.column()),
@@ -648,6 +663,67 @@ impl<'a> std::ops::Index<usize> for Columns<'a> {
 }
 
 impl<'a> Columns<'a> {
+    /// Borrow a range of a dense physical layout. Dictionary keys are
+    /// local to the window. The dictionary and string payloads stay shared.
+    /// Struct and list descriptors have their own child coordinates and
+    /// stay on the segmented execution path.
+    pub fn window(&self, rows: std::ops::Range<usize>) -> Option<Self> {
+        if rows.start > rows.end || rows.end > self.rows {
+            return None;
+        }
+        let mut result = Self::with_capacity(rows.len(), self.len());
+        let a = rows.start;
+        let b = rows.end;
+        for &(name, column) in self.iter() {
+            use Values::*;
+            let column = column.resolved();
+            if column.len() < b {
+                return None;
+            }
+            let validity = match column.validity {
+                Some((bits, offset)) => Some((bits, offset.checked_add(a)?)),
+                None => None,
+            };
+            let values = match column.values {
+                Dec(v) => Dec(&v[a..b]),
+                I64(v) => I64(&v[a..b]),
+                F64(v) => F64(&v[a..b]),
+                Date(v) => Date(&v[a..b]),
+                Scaled { mant, scale } => Scaled {
+                    mant: &mant[a..b],
+                    scale: scale.get(a..b)?,
+                },
+                Bool { bits, offset } => Bool {
+                    bits: &bits[..(offset + b).div_ceil(64)],
+                    offset: offset + a,
+                },
+                Utf8 { offsets, data } => Utf8 {
+                    offsets: offsets.get(a..=b)?,
+                    data,
+                },
+                LargeUtf8 { offsets, data } => LargeUtf8 {
+                    offsets: offsets.get(a..=b)?,
+                    data,
+                },
+                Text { offsets, data } => Text {
+                    offsets: offsets.get(a..=b)?,
+                    data,
+                },
+                Strs(v) => Strs(&v[a..b]),
+                Dict { keys, values } => Dict {
+                    keys: &keys[a..b],
+                    values,
+                },
+                Any(v) => Any(&v[a..b]),
+                List { .. } | Struct { .. } | Decimal128(_) | Temporal(_) | Float64(_) => {
+                    return None
+                }
+            };
+            result.columns.push((name, Column { values, validity }));
+        }
+        Some(result)
+    }
+
     pub fn new(rows: usize) -> Self {
         Self::with_capacity(rows, 0)
     }

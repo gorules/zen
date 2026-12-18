@@ -1,4 +1,3 @@
-pub(crate) mod bound;
 pub(crate) mod census;
 pub(crate) mod content;
 #[cfg(test)]
@@ -19,7 +18,6 @@ pub(crate) mod policy;
 pub(crate) mod prepared;
 mod shred;
 pub(crate) mod switches;
-pub(crate) mod table;
 pub(crate) mod trace;
 
 pub use graph::ColumnarOutput;
@@ -85,3 +83,9 @@ impl Engine {
         self == Engine::Compiled
     }
 }
+
+#[cfg(test)]
+mod composition;
+#[cfg(test)]
+mod equivalence;
+mod runtime;

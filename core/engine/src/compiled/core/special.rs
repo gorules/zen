@@ -1,7 +1,6 @@
 use ahash::HashMap;
 use std::borrow::Borrow;
 use std::hash::Hash;
-use std::sync::RwLock;
 
 // Keep the previous policy cache's 4096-entry budget, also for per-worker
 // specializations. Rotate half at a time without duplicating variable-size keys.
@@ -46,36 +45,9 @@ impl<K: Hash + Eq, V: Clone, const N: usize> Specialized<K, V, N> {
     }
 }
 
-pub(crate) struct Shared<K, V>(RwLock<Specialized<K, V>>);
-
-impl<K, V> Default for Shared<K, V> {
-    fn default() -> Self {
-        Self(RwLock::default())
-    }
-}
-
-impl<K: Hash + Eq, V: Clone> Shared<K, V> {
-    pub fn get_or_build<Q>(&self, key: &Q, build: impl FnOnce() -> V) -> V
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
-    {
-        if let Some(hit) = self.0.read().ok().and_then(|cache| cache.get(key)) {
-            return hit;
-        }
-        // Compilation can be expensive. Recheck for a concurrent winner
-        // after building outside the lock, including cached failures.
-        let built = build();
-        match self.0.write() {
-            Ok(mut cache) => cache.get_or_insert_with(key.to_owned(), || built),
-            Err(_) => built,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Shared, Specialized};
+    use super::Specialized;
 
     #[test]
     fn rotates_only_the_oldest_generation_on_a_miss() {
@@ -90,17 +62,5 @@ mod tests {
         for key in 2..5 {
             assert_eq!(cache.get(&key), Some(key));
         }
-    }
-
-    #[test]
-    fn compilation_is_unlocked_and_keeps_the_first_cached_failure() {
-        let cache = Shared::<Vec<usize>, Option<usize>>::default();
-        let key = &[1, 2][..];
-        let value = cache.get_or_build(key, || {
-            assert_eq!(cache.get_or_build(key, || None), None);
-            Some(1)
-        });
-        assert_eq!(value, None);
-        assert_eq!(cache.get_or_build(key, || unreachable!()), None);
     }
 }

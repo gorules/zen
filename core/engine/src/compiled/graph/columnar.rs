@@ -1,28 +1,17 @@
-use crate::compiled::content::Content;
+use super::{link::Bundle, services::Services, CompiledGraph, Content};
 use crate::compiled::diagnostics::Paths;
-use crate::compiled::graph::data::{Data, Layer};
-use crate::compiled::graph::plan::PlanOutcome;
-use crate::compiled::graph::CompiledGraph;
-use crate::compiled::host::input::dates::DeclaredDates;
-use crate::compiled::host::{NodeError, NodeHandlerExtensions};
-use crate::compiled::input::Input;
-use crate::compiled::leaf::Bits;
+use crate::compiled::host::NodeHandlerExtensions;
 use crate::compiled::leaf::Leaf;
-use crate::compiled::leaf::Mask;
 use crate::compiled::output::OutputColumn;
+use crate::compiled::runtime::{self, Data, Options};
 use crate::compiled::shred::{Normalizer, Shredder};
+use crate::compiled::trace::{self, GraphResult, TraceBatch};
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::EvaluationError;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::Columns;
 use zen_expression::Variable;
-
-#[derive(Default)]
-pub(crate) struct Admitted<'a> {
-    pub failures: Vec<(usize, Rc<EvaluationError>)>,
-    pub dated: Vec<(usize, Leaf<'a>)>,
-}
 
 pub struct ColumnarOutput<'a> {
     pub rows: usize,
@@ -36,6 +25,10 @@ pub struct ColumnarOutput<'a> {
 pub(crate) enum Traced<'a> {
     Columns(Rc<crate::compiled::trace::TraceBatch<'a>>),
     Rendered(Rc<Rendered>),
+    Tiles {
+        rows: usize,
+        parts: Rc<[Option<Traced<'a>>]>,
+    },
 }
 
 pub(crate) struct Rendered {
@@ -43,12 +36,6 @@ pub(crate) struct Rendered {
 }
 
 impl Rendered {
-    fn of(batch: &crate::compiled::trace::TraceBatch<'_>) -> Self {
-        Self {
-            documents: (0..batch.len()).map(|row| batch.document(row)).collect(),
-        }
-    }
-
     fn json(&self, row: usize) -> Option<String> {
         self.documents
             .get(row)?
@@ -62,6 +49,7 @@ pub struct ColumnarTraces<'o, 'a>(&'o Traced<'a>);
 impl ColumnarTraces<'_, '_> {
     pub fn len(&self) -> usize {
         match self.0 {
+            Traced::Tiles { rows, .. } => *rows,
             Traced::Columns(batch) => batch.len(),
             Traced::Rendered(rendered) => rendered.documents.len(),
         }
@@ -73,6 +61,10 @@ impl ColumnarTraces<'_, '_> {
 
     pub fn json(&self, row: usize) -> Option<String> {
         match self.0 {
+            Traced::Tiles { parts, .. } => {
+                let width = runtime::WIDTH;
+                ColumnarTraces(parts.get(row / width)?.as_ref()?).json(row % width)
+            }
             Traced::Columns(batch) => batch.json(row),
             Traced::Rendered(rendered) => rendered.json(row),
         }
@@ -80,20 +72,23 @@ impl ColumnarTraces<'_, '_> {
 
     pub fn document(&self, row: usize) -> Option<crate::compiled::trace::TraceDocument> {
         match self.0 {
+            Traced::Tiles { parts, .. } => {
+                let width = runtime::WIDTH;
+                ColumnarTraces(parts.get(row / width)?.as_ref()?).document(row % width)
+            }
             Traced::Columns(batch) => batch.document(row),
             Traced::Rendered(rendered) => rendered.documents.get(row).cloned().flatten(),
         }
     }
 
     pub fn write_all(&self, out: &mut String) -> Vec<usize> {
-        let rendered = match self.0 {
-            Traced::Columns(batch) => return batch.write_all(out),
-            Traced::Rendered(rendered) => rendered,
-        };
-        let rows = rendered.documents.len();
+        if let Traced::Columns(batch) = self.0 {
+            return batch.write_all(out);
+        }
+        let rows = self.len();
         let mut ends = Vec::with_capacity(rows);
         for row in 0..rows {
-            match rendered.json(row) {
+            match self.json(row) {
                 Some(text) => out.push_str(&text),
                 None => out.push_str("null"),
             }
@@ -105,6 +100,45 @@ impl ColumnarTraces<'_, '_> {
 }
 
 impl<'a> ColumnarOutput<'a> {
+    pub(in crate::compiled) fn concatenate(mut parts: Vec<Self>) -> Self {
+        let rows = parts.iter().map(|p| p.rows).sum();
+        let mut errors = Vec::with_capacity(rows);
+        let mut paths = Paths::default();
+        let traces = parts
+            .iter()
+            .any(|p| p.traces.is_some())
+            .then(|| Traced::Tiles {
+                rows,
+                parts: parts.iter_mut().map(|p| p.traces.take()).collect(),
+            });
+        let columns = if let Some(columns) = OutputColumn::stitch(&parts, rows) {
+            columns
+        } else {
+            // Different branch schemas cannot be zipped by ordinal.
+            let mut shredder = Shredder::new(rows);
+            let mut start = 0;
+            for part in &parts {
+                let end = start + part.rows;
+                shredder.scatter(part, &(start..end).collect::<Vec<_>>());
+                start = end;
+            }
+            shredder.exact()
+        };
+        for mut part in parts {
+            paths.hosted += part.paths.hosted;
+            paths.laned += part.paths.laned;
+            part.errors.resize_with(part.rows, || None);
+            errors.append(&mut part.errors);
+        }
+        Self {
+            rows,
+            columns,
+            errors,
+            paths,
+            traces,
+        }
+    }
+
     pub fn traces(&self) -> Option<ColumnarTraces<'_, 'a>> {
         self.traces.as_ref().map(ColumnarTraces)
     }
@@ -212,163 +246,263 @@ impl ColumnarOutput<'_> {
     }
 }
 
-impl CompiledGraph {
-    pub(in crate::compiled::graph) fn input_data<'a>(columns: &Columns<'a>) -> Data<'a> {
-        let rows = columns.rows;
-        let mut paths: Vec<Arc<str>> = Vec::with_capacity(columns.len());
-        let mut leaves: Vec<Leaf<'a>> = Vec::with_capacity(columns.len());
-        for (path, column) in columns.iter() {
-            paths.push(Arc::from(*path));
-            leaves.push(Normalizer::input(*column, rows));
+struct Results<'a> {
+    data: Data<'a>,
+    errors: Vec<Option<Rc<EvaluationError>>>,
+    traces: Option<TraceBatch<'a>>,
+    paths: Paths,
+}
+
+impl<'a> Results<'a> {
+    // A hidden field still establishes the existence of every enclosing
+    // object. Fold just those branches before cleaning them, keeping the
+    // presence masks without decoding the hidden payloads.
+    fn preserve_containers(data: &mut Data<'a>) {
+        let mut roots = Vec::<Arc<str>>::new();
+        for (path, leaf) in &mut data.fields {
+            let Some((root, tail)) = path.split_once('.') else {
+                continue;
+            };
+            if root.is_empty()
+                || ZEN_RESERVED_PROPERTIES.contains(&root)
+                || !tail
+                    .split('.')
+                    .any(|segment| ZEN_RESERVED_PROPERTIES.contains(&segment))
+            {
+                continue;
+            }
+            let placeholder = Leaf::nulls(data.rows);
+            *leaf = match leaf.presence(data.rows) {
+                Some(mask) => Leaf::masked(placeholder, &mask.into()),
+                None => placeholder,
+            };
+            if !roots.iter().any(|key| key.as_ref() == root) {
+                roots.push(Arc::from(root));
+            }
         }
-        let masked = columns.iter().any(|(_, column)| column.validity.is_some());
-        let present = masked.then(|| {
-            columns
-                .iter()
-                .zip(&leaves)
-                .map(|((_, column), leaf)| match (leaf, column.validity) {
-                    (Leaf::Input(..), _) => Mask::Valid(leaf.clone()),
-                    (_, Some((bits, offset))) => {
-                        Mask::Bits(Bits::window(bits, offset, rows).into())
-                    }
-                    (_, None) => Mask::Bits(Bits::ones(rows).into()),
-                })
-                .collect()
-        });
-        let layer = Layer::new(paths.into(), leaves, present);
-        Data::record(&(0..rows).collect::<Rc<[usize]>>(), layer, None)
+        for root in roots {
+            let fields = data.read(&root);
+            data.write(root, fields);
+        }
     }
 
-    async fn planned_input<'a>(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        input: Input<'_, '_, '_>,
-    ) -> Admitted<'a> {
-        let Input {
-            columns,
-            originals: given,
-            context,
-            ..
-        } = input;
-        let Some(step) = self.input_step() else {
-            return Admitted::default();
-        };
-        let validator = Self::validator(step, content, extensions);
-        if validator.is_none() && !Self::schematic(step, content) {
-            return Admitted::default();
-        }
-        let data = match given {
-            Some([given]) => {
-                let values: Rc<[Variable]> = Rc::from([given.clone()]);
-                Data::plain(Rc::from([0usize]), values)
-            }
-            _ => {
-                let data = Self::input_data(columns);
-                if let Some(given) = given {
-                    data.seed(given.iter().cloned().collect());
+    fn columns(self) -> ColumnarOutput<'a> {
+        let Self {
+            mut data,
+            errors,
+            paths,
+            traces,
+        } = self;
+        let rows = data.rows;
+        let columns = if matches!(data.fields.as_slice(), [(key, leaf)] if key.is_empty() && leaf.objects())
+        {
+            // Host values and heterogeneous endings can return whole objects.
+            // Publish their fields once, here at the public column boundary.
+            let mut output = Shredder::new(rows);
+            for row in 0..rows {
+                if errors[row].is_none() {
+                    output.kept(&super::snapshot::snapshot(&data.row(row)), 0, row);
                 }
-                data
             }
-        };
-        let failures = Box::pin(self.validate_input(step, &data, &[], content, extensions)).await;
-        Admitted {
-            failures: failures
+            output.exact()
+        } else {
+            Self::preserve_containers(&mut data);
+            data.fields
                 .into_iter()
-                .map(|(row, message)| {
+                .filter(|(key, _)| {
+                    !ZEN_RESERVED_PROPERTIES.contains(&key.split('.').next().unwrap_or_default())
+                })
+                .map(|(key, leaf)| {
                     (
-                        row,
-                        Rc::new(NodeError::new(step.node.id.clone(), message).failure()),
+                        OutputColumn::path(key),
+                        OutputColumn::exact(CompiledGraph::cleaned(&leaf)),
                     )
                 })
-                .collect(),
-            dated: validator
-                .map(|(_, schema)| Self::dated(&schema, columns, context.timezone()))
-                .unwrap_or_default(),
+                .collect()
+        };
+        let output = ColumnarOutput {
+            rows,
+            columns,
+            errors,
+            paths,
+            traces: None,
+        };
+        match traces {
+            Some(batch) => output.traced(batch),
+            None => output,
         }
     }
+}
 
-    fn dated<'a>(
-        schema: &serde_json::Value,
-        columns: &Columns<'_>,
-        tz: zen_expression::context::Timezone,
-    ) -> Vec<(usize, Leaf<'a>)> {
-        if !DeclaredDates::mentions(schema) {
-            return Vec::new();
+type RowResult = Result<Variable, Box<EvaluationError>>;
+
+impl CompiledGraph {
+    async fn invoke<'a>(
+        &self,
+        bundle: &Bundle<'_>,
+        extensions: &NodeHandlerExtensions,
+        mut input: Data<'a>,
+        history: Option<Data<'a>>,
+        traced: bool,
+    ) -> Results<'a> {
+        let mut services = Services {
+            injected: Default::default(),
+            bundle,
+            extensions,
+            errors: Vec::new(),
+        };
+        let options = Options {
+            trace: traced,
+            depth: extensions.depth as usize,
+            max_depth: extensions.settings.max_depth as usize,
+            ..Options::default()
+        };
+        // Cross the public boundary with source text for declared dates.
+        // A schema can then interpret them in this invocation's own zone.
+        // Preserve external absence separately from explicit null.
+        for (_, leaf) in &mut input.fields {
+            *leaf = match &*leaf {
+                Leaf::Input(external) => {
+                    let normalized = Normalizer::input(external.column, external.rows);
+                    if matches!(normalized, Leaf::Input(_)) {
+                        normalized
+                    } else if let Some(bits) = leaf.presence(input.rows) {
+                        Leaf::masked(normalized, &bits.into())
+                    } else {
+                        normalized
+                    }
+                }
+                other => Normalizer::child(other.clone()),
+            };
         }
-        columns
+        let requests = traced.then(|| input.snapshot());
+        let run = bundle
+            .program
+            .run_with_history(
+                0,
+                input,
+                &extensions.context,
+                options,
+                &mut services,
+                history,
+            )
+            .await;
+        let errors: Vec<_> = run
+            .failures
             .iter()
-            .enumerate()
-            .filter_map(|(index, (path, column))| {
-                let schema =
-                    DeclaredDates::at(schema, path).filter(|s| DeclaredDates::mentions(s))?;
-                let values: Rc<[Variable]> = (0..columns.rows)
-                    .map(|row| {
-                        let value = column.variable(row);
-                        DeclaredDates::prepare(&value, Some(schema), tz).unwrap_or(value)
-                    })
-                    .collect();
-                Some((index, Leaf::Any(values)))
-            })
-            .collect()
-    }
-
-    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
-        let reserved = !leaf.scalar() && leaf.holds_key(ZEN_RESERVED_PROPERTIES);
-        if !reserved {
-            return leaf.clone();
-        }
-        let values: Vec<Variable> = (0..leaf.len())
-            .map(|row| crate::compiled::graph::snapshot::snapshot(&leaf.get(row)))
+            .map(|error| error.as_ref().map(|failure| services.error(failure)))
             .collect();
-        match leaf.presence(leaf.len()) {
-            Some(present) => Leaf::masked(Leaf::Any(values.into()), &present.into()),
-            None => Leaf::Any(values.into()),
+        let traces = requests.map(|requests| {
+            if extensions.depth == 0 {
+                trace::count_columnar(true, requests.rows);
+            }
+            let records = run
+                .events
+                .iter()
+                .zip(&run.failures)
+                .map(|(events, fault)| {
+                    let log = fault.as_ref().and_then(|error| services.host_trace(error));
+                    trace::batch::recorded(bundle, self, events, log.as_ref())
+                })
+                .collect();
+            let messages = errors
+                .iter()
+                .map(|error| error.as_ref().map(ToString::to_string))
+                .collect();
+            TraceBatch::new(records, requests, messages, &extensions.context)
+        });
+        Results {
+            data: run.data,
+            errors,
+            traces,
+            paths: Paths {
+                laned: run.laned,
+                hosted: run.hosted,
+            },
         }
     }
 
-    pub(crate) async fn evaluate_columns_traced<'a>(
+    fn rows(&self, inputs: &[Variable], bundle: &Bundle<'_>) -> Data<'static> {
+        // Mutable receivers need original container identity across aliases.
+        // The runtime privately copies these handles once per request.
+        if bundle.program.mutable() {
+            return Data::whole(inputs.to_vec());
+        }
+        let shelved = self.layouts.adapt(inputs);
+        let fields = (0..)
+            .map_while(|index| shelved.field(index).cloned())
+            .collect();
+        Data::from_fields(inputs.len(), fields)
+    }
+
+    async fn rows_with<R>(
         &self,
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
-        columns: &'a Columns<'a>,
-    ) -> ColumnarOutput<'a> {
-        self.columns_from(
+        inputs: &[Variable],
+        parent: Option<Variable>,
+        traced: bool,
+        finish: impl for<'b> FnOnce(Vec<RowResult>, Option<&TraceBatch<'b>>, &str) -> R,
+    ) -> R {
+        if extensions.depth >= extensions.settings.max_depth {
+            return finish(
+                inputs
+                    .iter()
+                    .map(|_| Err(Box::new(EvaluationError::DepthLimitExceeded)))
+                    .collect(),
+                None,
+                "",
+            );
+        }
+        let start = std::time::Instant::now();
+        let top = extensions.depth == 0;
+        if top {
+            trace::count_run();
+        }
+        let bundle = self.resolve(content, extensions).await;
+        let history = parent
+            .filter(|_| bundle.enabled)
+            .map(|p| Data::whole(vec![p]));
+        let input = self.rows(inputs, &bundle);
+        let result = self
+            .invoke(&bundle, extensions, input, history, traced)
+            .await;
+        let values = result
+            .errors
+            .into_iter()
+            .enumerate()
+            .map(|(row, error)| match error {
+                Some(error) => Err(Self::unshared(error)),
+                None => {
+                    let value = result.data.row(row);
+                    Ok(if top {
+                        super::snapshot::snapshot(&value)
+                    } else {
+                        value
+                    })
+                }
+            })
+            .collect();
+        let performance = trace::core::perf_text(start.elapsed().as_nanos() as u64, str::to_owned);
+        finish(values, result.traces.as_ref(), &performance)
+    }
+
+    pub(super) async fn nested(
+        &self,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        input: Variable,
+        parent: Option<Variable>,
+    ) -> RowResult {
+        self.rows_with(
             content,
             extensions,
-            Input::native(columns, &extensions.context),
-            None,
-            true,
+            &[input],
+            parent,
+            false,
+            |mut rows, _, _| rows.swap_remove(0),
         )
         .await
-    }
-
-    fn refused<T>(reason: &str, rows: usize) -> Vec<Result<T, Box<EvaluationError>>> {
-        (0..rows)
-            .map(|_| {
-                Err(Box::new(EvaluationError::NodeError {
-                    node_id: Arc::from(""),
-                    trace: None,
-                    source: reason.to_string().into(),
-                }))
-            })
-            .collect()
-    }
-
-    fn responses(
-        results: Vec<Result<Variable, Box<EvaluationError>>>,
-        performance: &str,
-    ) -> Vec<crate::compiled::trace::GraphResult> {
-        results
-            .into_iter()
-            .map(|result| {
-                result.map(|result| crate::DecisionGraphResponse {
-                    performance: performance.to_string(),
-                    result,
-                    trace: None,
-                })
-            })
-            .collect()
     }
 
     pub(crate) async fn traced_with<R>(
@@ -376,43 +510,10 @@ impl CompiledGraph {
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         inputs: &[Variable],
-        finish: impl for<'b> FnOnce(
-            Vec<Result<Variable, Box<EvaluationError>>>,
-            Option<&crate::compiled::trace::TraceBatch<'b>>,
-            &str,
-        ) -> R,
+        finish: impl for<'b> FnOnce(Vec<RowResult>, Option<&TraceBatch<'b>>, &str) -> R,
     ) -> R {
-        if extensions.depth >= extensions.settings.max_depth {
-            let results = inputs
-                .iter()
-                .map(|_| Err(Box::new(EvaluationError::DepthLimitExceeded)))
-                .collect();
-            return finish(results, None, "");
-        }
-        let start = std::time::Instant::now();
-        let shelved = self.layouts.adapt(inputs);
-        let columns = shelved.columns();
-        let input = Input::rows(&columns, inputs, &shelved, &extensions.context);
-        let mut output = self
-            .columns_from(content, extensions, input, None, true)
-            .await;
-        let traces = output.traces.take();
-        let results = (0..inputs.len())
-            .map(|row| match output.errors.get(row).cloned().flatten() {
-                Some(error) => Err(Self::unshared(error)),
-                None => Ok(output.row(row)),
-            })
-            .collect();
-        drop(output);
-        let performance =
-            crate::compiled::trace::core::perf_text(start.elapsed().as_nanos() as u64, |text| {
-                text.to_string()
-            });
-        let batch = match &traces {
-            Some(Traced::Columns(batch)) => Some(&**batch),
-            _ => None,
-        };
-        finish(results, batch, &performance)
+        self.rows_with(content, extensions, inputs, None, true, finish)
+            .await
     }
 
     pub(crate) async fn traced_inputs(
@@ -438,106 +539,11 @@ impl CompiledGraph {
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         inputs: &[Variable],
-    ) -> Vec<Result<crate::DecisionGraphResponse, Box<EvaluationError>>> {
-        let start = std::time::Instant::now();
-        let shelved = self.layouts.adapt(inputs);
-        self.shelved(content, extensions, shelved, inputs, start)
-            .await
-    }
-
-    pub(in crate::compiled::graph) async fn nested_rows(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        inputs: &[Variable],
-        parents: &[Option<Variable>],
-        walked: Option<&mut Vec<crate::compiled::trace::collect::Fact>>,
-    ) -> Vec<Result<Variable, Rc<EvaluationError>>> {
-        // Shredding a child into fresh fields would sever the references
-        // a nested write must share with its parent's pass-through data.
-        let shelved =
-            if self.plan().shared_writes || super::plan::subgraphs::Subgraphs::wanted(self)
-                || inputs.iter().any(|input| matches!(input, Variable::Object(o) if o.borrow().iter().any(|(_,v)| matches!(v,Variable::Object(_) | Variable::Array(_))))) {
-                crate::compiled::shred::Shelved::whole(inputs)
-            } else {
-                crate::compiled::input::nested(inputs)
-            };
-        let columns = shelved.columns();
-        let parents = |row: usize| parents.get(row).cloned().flatten();
-        let mut output = Box::pin(self.columns_from(
-            content,
-            extensions,
-            Input::rows(&columns, inputs, &shelved, &extensions.context),
-            Some(&parents),
-            walked.is_some(),
-        ))
-        .await;
-        if let (Some(walked), Some(Traced::Columns(batch))) = (walked, output.traces.take()) {
-            walked.extend((0..inputs.len()).map(|row| {
-                crate::compiled::trace::collect::Fact::Sub(Rc::new(batch.recorded(row)))
-            }));
-        }
-        let errors = std::mem::take(&mut output.errors);
-        (0..inputs.len())
-            .map(|row| match errors.get(row).cloned().flatten() {
-                Some(error) => Err(error),
-                None => Ok(output.row(row)),
-            })
-            .collect()
-    }
-
-    async fn shelved(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        shelved: crate::compiled::shred::Shelved,
-        inputs: &[Variable],
-        start: std::time::Instant,
-    ) -> Vec<Result<crate::DecisionGraphResponse, Box<EvaluationError>>> {
-        let columns = shelved.columns();
-        let mut output = self
-            .columns_from(
-                content,
-                extensions,
-                Input::rows(&columns, inputs, &shelved, &extensions.context),
-                None,
-                false,
-            )
-            .await;
-        let values: Vec<Option<Variable>> = (0..inputs.len())
-            .map(|row| {
-                output
-                    .errors
-                    .get(row)
-                    .is_none_or(Option::is_none)
-                    .then(|| output.row(row))
-            })
-            .collect();
-        let mut errors = std::mem::take(&mut output.errors).into_iter();
-        drop(output);
-        let performance =
-            crate::compiled::trace::core::perf_text(start.elapsed().as_nanos() as u64, |text| {
-                text.to_string()
-            });
-        values
-            .into_iter()
-            .map(|value| {
-                let error = errors.next().flatten();
-                match (value, error) {
-                    (_, Some(error)) => Err(Self::unshared(error)),
-                    (Some(result), None) => Ok(crate::DecisionGraphResponse {
-                        performance: performance.clone(),
-                        result,
-                        trace: None,
-                    }),
-                    (None, None) => Ok(crate::DecisionGraphResponse {
-                        performance: performance.clone(),
-                        result: Variable::Null,
-                        trace: None,
-                    }),
-                }
-            })
-            .collect()
+    ) -> Vec<GraphResult> {
+        self.rows_with(content, extensions, inputs, None, false, |rows, _, perf| {
+            Self::responses(rows, perf)
+        })
+        .await
     }
 
     pub(crate) async fn evaluate_row(
@@ -545,18 +551,93 @@ impl CompiledGraph {
         content: &Arc<Content>,
         extensions: &NodeHandlerExtensions,
         input: Variable,
-    ) -> Result<crate::DecisionGraphResponse, Box<EvaluationError>> {
-        let start = std::time::Instant::now();
-        let shelved = self.layouts.adapt(std::slice::from_ref(&input));
-        self.shelved(
-            content,
-            extensions,
-            shelved,
-            std::slice::from_ref(&input),
-            start,
-        )
-        .await
-        .swap_remove(0)
+    ) -> GraphResult {
+        self.evaluate_rows(content, extensions, &[input])
+            .await
+            .swap_remove(0)
+    }
+
+    pub(crate) async fn evaluate_columns<'a>(
+        &self,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        columns: &'a Columns<'a>,
+    ) -> ColumnarOutput<'a> {
+        self.columns_from(content, extensions, columns, false).await
+    }
+
+    pub(crate) async fn evaluate_columns_traced<'a>(
+        &self,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        columns: &'a Columns<'a>,
+    ) -> ColumnarOutput<'a> {
+        self.columns_from(content, extensions, columns, true).await
+    }
+
+    async fn columns_from<'a>(
+        &self,
+        content: &Arc<Content>,
+        extensions: &NodeHandlerExtensions,
+        columns: &Columns<'a>,
+        traced: bool,
+    ) -> ColumnarOutput<'a> {
+        if extensions.depth >= extensions.settings.max_depth {
+            return ColumnarOutput::from_results(
+                (0..columns.rows)
+                    .map(|_| Err(Box::new(EvaluationError::DepthLimitExceeded)))
+                    .collect(),
+            );
+        }
+        trace::count_run();
+        let bundle = self.resolve(content, extensions).await;
+        if !bundle.program.mutable() {
+            if let Some(tiles) = runtime::tiles(columns, &extensions.context) {
+                let mut parts = Vec::new();
+                for (part, selected) in tiles {
+                    let scope = extensions.scoped(selected.context);
+                    parts.push(
+                        self.invoke(&bundle, &scope, Data::input(&part), None, traced)
+                            .await
+                            .columns(),
+                    );
+                }
+                return ColumnarOutput::concatenate(parts);
+            }
+        }
+        self.invoke(&bundle, extensions, Data::input(columns), None, traced)
+            .await
+            .columns()
+    }
+
+    fn responses(
+        results: Vec<Result<Variable, Box<EvaluationError>>>,
+        performance: &str,
+    ) -> Vec<crate::compiled::trace::GraphResult> {
+        results
+            .into_iter()
+            .map(|result| {
+                result.map(|result| crate::DecisionGraphResponse {
+                    performance: performance.to_string(),
+                    result,
+                    trace: None,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
+        let reserved = !leaf.scalar() && leaf.holds_key(ZEN_RESERVED_PROPERTIES);
+        if !reserved {
+            return leaf.clone();
+        }
+        let values: Vec<Variable> = (0..leaf.len())
+            .map(|row| crate::compiled::graph::snapshot::snapshot(&leaf.get(row)))
+            .collect();
+        match leaf.presence(leaf.len()) {
+            Some(present) => Leaf::masked(Leaf::Any(values.into()), &present.into()),
+            None => Leaf::Any(values.into()),
+        }
     }
 
     fn unshared(error: Rc<EvaluationError>) -> Box<EvaluationError> {
@@ -587,73 +668,6 @@ impl CompiledGraph {
                     source: other.to_string().into(),
                 },
             }),
-        }
-    }
-
-    pub(crate) async fn evaluate_columns<'a>(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        columns: &'a Columns<'a>,
-    ) -> ColumnarOutput<'a> {
-        self.columns_from(
-            content,
-            extensions,
-            Input::native(columns, &extensions.context),
-            None,
-            false,
-        )
-        .await
-    }
-
-    async fn columns_from<'a>(
-        &self,
-        content: &Arc<Content>,
-        extensions: &NodeHandlerExtensions,
-        input: Input<'a, 'a, '_>,
-        parents: Option<crate::compiled::graph::plan::Parents<'_>>,
-        traced: bool,
-    ) -> ColumnarOutput<'a> {
-        let columns = input.columns;
-        if extensions.depth >= extensions.settings.max_depth {
-            return ColumnarOutput::from_results(
-                (0..columns.rows)
-                    .map(|_| Err(Box::new(EvaluationError::DepthLimitExceeded)))
-                    .collect(),
-            );
-        }
-        if input.originals.is_none() && crate::compiled::input::clashing(columns) {
-            let inputs = Self::input_data(columns).materialized();
-            if traced {
-                return Box::pin(self.traced_with(
-                    content,
-                    extensions,
-                    &inputs,
-                    |results, batch, _| {
-                        let output = ColumnarOutput::from_results(Self::responses(results, ""));
-                        match batch {
-                            Some(batch) => output.rendered(Rendered::of(batch)),
-                            None => output,
-                        }
-                    },
-                ))
-                .await;
-            }
-            return ColumnarOutput::from_results(
-                Box::pin(self.evaluate_rows(content, extensions, &inputs)).await,
-            );
-        }
-        let admitted = self.planned_input(content, extensions, input).await;
-        match Box::pin(
-            self.plan()
-                .evaluate(self, content, extensions, input, admitted, traced, parents),
-        )
-        .await
-        {
-            PlanOutcome::Done(output) => output,
-            PlanOutcome::Refused(reason) => {
-                ColumnarOutput::from_results(Self::refused(&reason, columns.rows))
-            }
         }
     }
 }

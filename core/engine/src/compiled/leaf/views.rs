@@ -1,14 +1,15 @@
-use super::{Array, Bits, Items, Leaf, Literal, Records, Store};
+use super::{Bits, Items, Leaf, Records};
 use std::cell::OnceCell;
 use std::rc::Rc;
-use zen_expression::context::Timezone;
 use zen_expression::lane::{Column, Values};
-use zen_expression::{DateValue, Variable};
+use zen_expression::Variable;
 
 #[derive(Debug)]
 pub(crate) struct Picked<'a> {
     pub(super) source: Leaf<'a>,
     pub(super) positions: Rc<[usize]>,
+    pub(super) codes: OnceCell<Option<Rc<[i32]>>>,
+    pub(super) validity: OnceCell<Rc<[u64]>>,
     pub(super) dense: OnceCell<Leaf<'a>>,
 }
 
@@ -33,7 +34,17 @@ pub(crate) struct Masked<'a> {
     pub(super) bits: OnceCell<Rc<[u64]>>,
 }
 
-impl Masked<'_> {
+impl<'a> Picked<'a> {
+    pub(crate) fn parts(&self) -> (&Leaf<'a>, &Rc<[usize]>) {
+        (&self.source, &self.positions)
+    }
+}
+
+impl<'a> Masked<'a> {
+    pub(crate) fn parts(&self) -> (&Leaf<'a>, &Rc<[u64]>) {
+        (&self.inner, &self.mask)
+    }
+
     pub(super) fn bits(&self) -> &Rc<[u64]> {
         self.bits.get_or_init(|| {
             let rows = self.inner.len();
@@ -49,74 +60,17 @@ impl Masked<'_> {
 
 #[derive(Debug)]
 pub(crate) struct Scattered<'a> {
+    pub(super) present: OnceCell<Vec<u64>>,
     pub(super) inner: Leaf<'a>,
     pub(super) positions: Rc<[usize]>,
     pub(super) rows: usize,
     pub(super) dense: OnceCell<Leaf<'a>>,
 }
 
-#[derive(Debug)]
-pub(crate) struct Templated {
-    pub(super) codes: Rc<[i32]>,
-    pub(super) templates: Rc<[Literal]>,
-    pub(super) valid: Vec<u64>,
-    dense: OnceCell<Rc<[Variable]>>,
-}
-
-impl Templated {
-    pub fn leaf<'a>(codes: Rc<[i32]>, templates: Rc<[Literal]>) -> Leaf<'a> {
-        let valid = Bits::of(codes.len(), |row| {
-            usize::try_from(codes[row])
-                .ok()
-                .and_then(|code| templates.get(code))
-                .is_some_and(|literal| !matches!(literal, Literal::Null))
-        });
-        Leaf::Templated(Rc::new(Templated {
-            codes,
-            templates,
-            valid,
-            dense: OnceCell::new(),
-        }))
-    }
-
-    pub(super) fn template(&self, row: usize) -> Option<&Literal> {
-        let code = usize::try_from(*self.codes.get(row)?).ok()?;
-        self.templates
-            .get(code)
-            .filter(|literal| !matches!(literal, Literal::Null))
-    }
-
-    pub(super) fn get(&self, row: usize) -> Variable {
-        self.template(row).map_or(Variable::Null, Literal::variable)
-    }
-
-    pub(super) fn equals(&self, row: usize, value: &Variable) -> bool {
-        match self.template(row) {
-            Some(literal) => literal.equals(value),
-            None => matches!(value, Variable::Null),
-        }
-    }
-
-    pub(super) fn mapped<'a>(&self, rows: impl Iterator<Item = usize>) -> Leaf<'a> {
-        Templated::leaf(
-            rows.map(|row| self.codes.get(row).copied().unwrap_or(-1))
-                .collect(),
-            self.templates.clone(),
-        )
-    }
-
-    pub(super) fn dense(&self) -> &Rc<[Variable]> {
-        self.dense
-            .get_or_init(|| (0..self.codes.len()).map(|row| self.get(row)).collect())
-    }
-}
-
 pub(crate) trait Dating {
     fn convert(&self, value: &Variable) -> Option<Variable>;
 
     fn within(&self, field: &str) -> Option<Rc<dyn Dating>>;
-
-    fn zone(&self) -> Option<Timezone>;
 }
 
 pub(crate) struct Dated<'a> {
@@ -124,8 +78,6 @@ pub(crate) struct Dated<'a> {
     len: usize,
     dating: Rc<dyn Dating>,
     dense: OnceCell<Leaf<'a>>,
-    marks: OnceCell<Vec<u64>>,
-    instants: OnceCell<Option<(Leaf<'a>, Option<Vec<u64>>)>>,
 }
 
 impl std::fmt::Debug for Dated<'_> {
@@ -144,17 +96,11 @@ impl<'a> Dated<'a> {
             len,
             dating,
             dense: OnceCell::new(),
-            marks: OnceCell::new(),
-            instants: OnceCell::new(),
         }))
     }
 
     pub fn raw(&self) -> &Leaf<'a> {
         &self.raw
-    }
-
-    pub fn settled(&self) -> bool {
-        self.dense.get().is_some()
     }
 
     pub fn get(&self, row: usize) -> Variable {
@@ -163,59 +109,6 @@ impl<'a> Dated<'a> {
         }
         let value = self.raw.get(row);
         self.dating.convert(&value).unwrap_or(value)
-    }
-
-    pub fn marks(&self) -> &[u64] {
-        let dense = self.dense();
-        self.marks.get_or_init(|| match dense {
-            Leaf::Records(records) => Bits::of(self.len, |row| {
-                records.range(row).is_some_and(|(a, b)| {
-                    records.fields().iter().any(|(_, leaf, _)| match leaf {
-                        Leaf::Dated(dated) => (a..b).any(|item| Bits::get(dated.marks(), item)),
-                        _ => false,
-                    })
-                })
-            }),
-            _ => Vec::new(),
-        })
-    }
-
-    pub fn instants(&self, rows: Option<&[usize]>) -> Option<&Leaf<'a>> {
-        let (leaf, odd) = self
-            .instants
-            .get_or_init(|| {
-                let zone = self.dating.zone()?;
-                let column = self.raw.column();
-                let mut valid = self.raw.validity(self.len);
-                Bits::trim(&mut valid, self.len);
-                let mut odd: Option<Vec<u64>> = None;
-                let dates: Vec<_> = DateValue::reading(zone, |read| {
-                    let parse = |row| {
-                        Bits::get(&valid, row).then_some(())?;
-                        let date = column.text(row).and_then(|text| read(text.as_bytes()));
-                        if date.is_none() {
-                            let odd = odd.get_or_insert_with(|| vec![0; valid.len()]);
-                            Bits::set(odd, row, true);
-                        }
-                        date
-                    };
-                    (0..self.len).map(parse).collect()
-                });
-                for (word, odd) in valid.iter_mut().zip(odd.iter().flatten()) {
-                    *word &= !odd;
-                }
-                let dates = Array::parts(Store::Date(dates), Some(valid), self.len);
-                Some((Leaf::typed(dates), odd))
-            })
-            .as_ref()?;
-        let clean = odd.as_ref().is_none_or(|odd| {
-            rows.is_some_and(|rows| !rows.iter().any(|&row| Bits::get(odd, row)))
-        });
-        clean.then_some(leaf)
-    }
-
-    pub fn within(&self, field: &str) -> Option<Rc<dyn Dating>> {
-        self.dating.within(field)
     }
 
     fn listed(&self) -> Option<Leaf<'a>> {
@@ -259,7 +152,6 @@ impl<'a> Dated<'a> {
             if let Some(listed) = self.listed() {
                 return listed;
             }
-            let mut marks = vec![0u64; self.len.div_ceil(64)];
             let mut changed = false;
             let values: Vec<Variable> = (0..self.len)
                 .map(|row| {
@@ -267,14 +159,12 @@ impl<'a> Dated<'a> {
                     match self.dating.convert(&value) {
                         Some(next) => {
                             changed = true;
-                            Bits::on(&mut marks, row);
                             next
                         }
                         None => value,
                     }
                 })
                 .collect();
-            let _ = self.marks.set(marks);
             if !changed {
                 return self.raw.clone();
             }

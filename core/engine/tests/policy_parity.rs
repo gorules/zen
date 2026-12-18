@@ -2494,6 +2494,24 @@ fn optional_rows() -> Vec<Value> {
 }
 
 #[test]
+fn reading_a_computed_field_from_an_indexed_member_keeps_lanes() {
+    let policy = r#"{
+        models: {customer: {companies: "company[]"}, company: {revenue: "number", name: "string?"}},
+        blocks: [
+            {expression: "company.doubled", value: "company.revenue * 2"},
+            {expression: "customer.last", value: "customer.companies[len(customer.companies) - 1].doubled ?? -1"},
+        ],
+    }"#;
+    let rows = vec![
+        json!({"customer":{"companies":[{"name":"first","revenue":2},{"revenue":7}]}}),
+        json!({"customer":{"companies":[]}}),
+        json!({"customer":{"companies":[{"revenue":0}]}}),
+    ];
+    everywhere_matches_version_one(policy, rows.clone(), true);
+    laned_like_version_one(&[(PATH, policy)], rows);
+}
+
+#[test]
 fn optional_fields_given_as_null_or_left_out_run_on_columns() {
     laned_like_version_one(&[(PATH, SPARSE_FIELDS)], optional_rows());
 }
@@ -3964,4 +3982,77 @@ fn a_date_fallback_remains_readable_without_replacing_a_null_entity() {
         }
     }
     assert!(output.errors[2].is_some());
+}
+
+#[test]
+fn compiled_imports_follow_workspace_snapshots_in_columns_and_batches() {
+    let main = r#"{imports:["prices"],blocks:[{expression:"cart.total",value:"cart.charge + 1"}]}"#;
+    let prices = r#"{models:{cart:{amount:"number"}},blocks:[{expression:"cart.charge",value:"cart.amount * 2"}]}"#;
+    let updated = prices.replace("* 2", "* 3");
+    let mut ws = workspace(&[(PATH, main), ("prices", prices)], EngineVersion::V2);
+    let other = workspace(&[("prices", &updated)], EngineVersion::V2);
+    let path = Arc::<str>::from(PATH);
+    let amounts = [7, 2, 0];
+    let columns = Columns::new(3).column("cart.amount", Column::new(Values::I64(&amounts)));
+    let requests = amounts.map(|amount| request(Variable::from(json!({"cart":{"amount":amount}}))));
+    let check = |ws: &PolicyWorkspace, factor: i64| {
+        let out = ws.evaluate_columns(&path, &[], &columns).unwrap();
+        let results = ws.evaluate_batch(&requests);
+        for (row, result) in results.into_iter().enumerate() {
+            let expected = json!(amounts[row] * factor + 1);
+            assert_eq!(out.row(row).to_value()["cart"]["total"], expected);
+            assert_eq!(result.unwrap().output.to_value()["cart"]["total"], expected);
+        }
+    };
+    check(&ws, 2);
+    ws.remove_path("prices");
+    assert!(ws.evaluate_columns(&path, &[], &columns).is_err());
+    assert!(ws.evaluate_batch(&requests).iter().all(Result::is_err));
+    ws.set_policy_arc("prices", other.get_policy("prices").unwrap());
+    check(&ws, 3);
+    let mut mixed = requests.to_vec();
+    mixed[1].policy_path = Arc::from("unknown");
+    let result = ws.evaluate_batch(&mixed);
+    assert!(result[0].is_ok() && result[1].is_err() && result[2].is_ok());
+}
+
+#[test]
+#[ignore = "manual composition benchmark"]
+fn inline_vs_imported_columns() {
+    let body = r#"{models:{cart:{amount:"number"}},blocks:[{expression:"cart.charge",value:"cart.amount * 2"}]}"#;
+    let inline = workspace(&[(PATH, body)], EngineVersion::V2);
+    let imported = workspace(
+        &[
+            (PATH, r#"{imports:["pricing"],blocks:[]}"#),
+            ("pricing", body),
+        ],
+        EngineVersion::V2,
+    );
+    let path = Arc::from(PATH);
+    for rows in [128, 1024] {
+        let values: Vec<i64> = (0..rows as i64).collect();
+        let columns = Columns::new(rows).column("cart.amount", Column::new(Values::I64(&values)));
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..=30 {
+            for i in [round % 2, 1 - round % 2] {
+                let ws = [&inline, &imported][i];
+                let start = std::time::Instant::now();
+                let out = ws.evaluate_columns(&path, &[], &columns).unwrap();
+                let elapsed = start.elapsed().as_nanos();
+                if round == 0 {
+                    for row in 0..rows {
+                        assert_eq!(out.row(row).to_value()["cart"]["charge"], json!(row * 2));
+                    }
+                } else {
+                    samples[i].push(elapsed);
+                    std::hint::black_box(out);
+                }
+            }
+        }
+        let [direct, nested] = samples.map(|mut ns| {
+            ns.sort_unstable();
+            ns[ns.len() / 2]
+        });
+        println!("rows={rows} inline_ns={direct} import_ns={nested}");
+    }
 }

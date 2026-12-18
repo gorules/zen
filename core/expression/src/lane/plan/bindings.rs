@@ -146,7 +146,7 @@ impl Tree {
         self.path(id.slot, dollar_bound)
     }
 
-    fn path(&self, mut slot: u32, dollar_bound: bool) -> Option<Vec<FetchFastTarget>> {
+    pub(super) fn path(&self, mut slot: u32, dollar_bound: bool) -> Option<Vec<FetchFastTarget>> {
         let mut path = Vec::with_capacity(3);
         while let Expr::Member { node, property } = self.nodes[slot as usize] {
             path.push(match &self[property] {
@@ -167,5 +167,63 @@ impl Tree {
         }
         path.reverse();
         Some(path)
+    }
+}
+
+impl Tree {
+    // Visit full static paths before their prefixes. Renaming a prefix
+    // first could turn an unrelated read into a read of the same column.
+    pub(super) fn connect(
+        &mut self,
+        start: u32,
+        end: u32,
+        stage: usize,
+        inputs: &super::super::region::Environment,
+    ) -> Result<(), crate::compiler::CompilerError> {
+        use super::super::Wire;
+        for slot in (start..=end).rev() {
+            if !matches!(
+                self.nodes[slot as usize],
+                Expr::Identifier(_) | Expr::Member { .. }
+            ) {
+                continue;
+            }
+            let Some(path) = self.path(slot, false) else {
+                continue;
+            };
+            let mut name = String::new();
+            for part in &path {
+                match part {
+                    FetchFastTarget::Begin => (),
+                    FetchFastTarget::String(s) if DotPath::plain(s) => {
+                        if !name.is_empty() {
+                            name.push('.');
+                        }
+                        name.push_str(s);
+                    }
+                    _ => {
+                        name.clear();
+                        break;
+                    }
+                }
+            }
+            let Some((_, source)) = inputs.iter().find(|(key, _)| key.as_ref() == name) else {
+                continue;
+            };
+            let target = match source {
+                Wire::Column(key) => {
+                    self.nodes[slot as usize] = Expr::Identifier(key.clone());
+                    continue;
+                }
+                Wire::Missing => Link::Missing,
+                Wire::Stage(index) if *index < stage => Link::Output {
+                    stage: *index,
+                    fields: Box::default(),
+                },
+                Wire::Stage(_) => return Err(crate::compiler::CompilerError::UnexpectedErrorNode),
+            };
+            self.links.push((slot, target));
+        }
+        Ok(())
     }
 }

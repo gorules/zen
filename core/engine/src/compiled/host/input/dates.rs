@@ -18,19 +18,6 @@ impl DeclaredDates {
         "deprecated",
     ];
 
-    pub(crate) fn mentions(schema: &Value) -> bool {
-        match schema {
-            Value::Object(map) => {
-                matches!(
-                    map.get("format").and_then(Value::as_str),
-                    Some("date" | "date-time")
-                ) || map.values().any(Self::mentions)
-            }
-            Value::Array(items) => items.iter().any(Self::mentions),
-            _ => false,
-        }
-    }
-
     pub(crate) fn declared(schema: &Value) -> bool {
         schema.as_object().is_some_and(Self::declared_map)
     }
@@ -84,20 +71,6 @@ impl DeclaredDates {
             }
             _ => None,
         }
-    }
-
-    pub(crate) fn at<'s>(schema: &'s Value, path: &str) -> Option<&'s Value> {
-        let mut current = schema;
-        for segment in path.split('.').filter(|_| !path.is_empty()) {
-            if Self::declared(current) {
-                return None;
-            }
-            let object = current.as_object()?;
-            current = Self::structure(object, "properties")?
-                .as_object()?
-                .get(segment)?;
-        }
-        Some(current)
     }
 
     pub(crate) fn dated(value: &Variable) -> bool {

@@ -13,19 +13,18 @@ pub struct Template {
 
 pub(crate) struct NodeT {
     pub(crate) node: Arc<DecisionNode>,
-    pub(crate) id: Arc<str>,
     pub(crate) rows: Vec<String>,
     pub(crate) statements: Vec<Arc<str>>,
     pub(crate) head: String,
     pub(crate) bare: Option<String>,
-    pub(crate) structural: bool,
     pub(crate) key: String,
     pub(crate) results_at: Option<String>,
-    pub(crate) touched: Option<Arc<[Arc<str>]>>,
     pub(crate) items: Option<String>,
     pub(crate) at: Option<Arc<str>>,
     pub(crate) items_at: Option<Arc<str>>,
     pub(crate) source: String,
+    pub(crate) distinct: bool,
+    pub(crate) extended: Vec<usize>,
     pub(crate) exprs: Vec<(Arc<str>, Arc<str>)>,
 }
 
@@ -47,15 +46,28 @@ impl NodeT {
             }
             _ => {}
         }
-        let exprs = match &node.kind {
-            DecisionNodeKind::ExpressionNode { content } => content
+        let mut exprs = Vec::new();
+        let mut distinct = true;
+        let mut extended = Vec::new();
+        if let DecisionNodeKind::ExpressionNode { content } = &node.kind {
+            // A copied object remains a live alias. Record which field
+            // snapshots may be extended by subsequent dotted writes.
+            let mut seen = ahash::HashMap::<&str, Option<usize>>::default();
+            for e in content
                 .expressions
                 .iter()
                 .filter(|e| !e.key.is_empty() && !e.value.is_empty())
-                .map(|e| (e.id.clone(), e.key.clone()))
-                .collect(),
-            _ => Vec::new(),
-        };
+            {
+                for (end, _) in e.key.match_indices('.') {
+                    if let Some(copy) = seen.get_mut(&e.key[..end]).and_then(Option::take) {
+                        extended.push(copy);
+                    }
+                }
+                let copy = super::native::plain_path(&e.value).then_some(exprs.len());
+                distinct &= seen.insert(&e.key, copy).is_none();
+                exprs.push((e.id.clone(), e.key.clone()));
+            }
+        }
         let (kind, attrs) = super::native::Kind::of(&node);
         let mut bare = String::with_capacity(64);
         bare.push_str("{\"id\":");
@@ -67,14 +79,6 @@ impl NodeT {
         let head = format!("{bare},\"type\":\"{}\",\"perf\":", kind.name());
         bare.push_str(",\"perf\":");
         let bare = (kind == super::native::Kind::Function).then_some(bare);
-        let structural = matches!(
-            kind,
-            super::native::Kind::Input
-                | super::native::Kind::Output
-                | super::native::Kind::Table
-                | super::native::Kind::Expression
-                | super::native::Kind::Switch
-        );
         let mut key = String::with_capacity(node.id.len() + 2);
         write_str(&node.id, &mut key);
         let results_at = attrs
@@ -86,7 +90,6 @@ impl NodeT {
                 write_str(&super::core::to_ptr(&segs), &mut text);
                 text
             });
-        let touched = Self::touched(&node);
         let mut source = String::from("nodes");
         super::core::escape_seg(&node.id, &mut source);
         source.push_str("/output");
@@ -103,20 +106,19 @@ impl NodeT {
                 text
             });
         Self {
-            id: node.id.clone(),
             node,
             rows,
             statements,
             head,
             bare,
-            structural,
             key,
             results_at,
-            touched,
             items,
             at,
             items_at,
             source,
+            distinct,
+            extended,
             exprs,
         }
     }
@@ -136,55 +138,6 @@ impl NodeT {
             }
         }
     }
-
-    fn touched(node: &DecisionNode) -> Option<Arc<[Arc<str>]>> {
-        let (attrs, fields): (&zen_types::decision::TransformAttributes, Vec<&str>) =
-            match &node.kind {
-                DecisionNodeKind::DecisionTableNode { content }
-                    if matches!(
-                        content.hit_policy,
-                        zen_types::decision::DecisionTableHitPolicy::First
-                    ) || content.transform_attributes.output_path.is_some() =>
-                {
-                    (
-                        &content.transform_attributes,
-                        content.outputs.iter().map(|o| o.write_path().0).collect(),
-                    )
-                }
-                DecisionNodeKind::ExpressionNode { content } => (
-                    &content.transform_attributes,
-                    content
-                        .expressions
-                        .iter()
-                        .filter(|e| !e.key.is_empty() && !e.value.is_empty())
-                        .map(|e| &*e.key)
-                        .collect(),
-                ),
-                _ => return None,
-            };
-        let single = matches!(
-            attrs.execution_mode,
-            zen_types::decision::TransformExecutionMode::Single
-        );
-        if !attrs.pass_through || (!single && attrs.output_path.is_none()) {
-            return None;
-        }
-        let fields: Vec<&str> = match attrs.output_path.as_deref() {
-            Some(path) => vec![path],
-            None => fields,
-        };
-        let mut tops: Vec<Arc<str>> = Vec::with_capacity(fields.len());
-        for field in fields {
-            let top = field.split('.').next().unwrap_or_default();
-            if top.is_empty() || top.starts_with('$') {
-                return None;
-            }
-            if !tops.iter().any(|t| &**t == top) {
-                tops.push(Arc::from(top));
-            }
-        }
-        Some(tops.into())
-    }
 }
 
 impl Template {
@@ -197,18 +150,6 @@ impl Template {
     pub(crate) fn node(&self, slot: Slot) -> Option<&NodeT> {
         self.nodes.get(slot as usize)?.as_ref()
     }
-
-    pub fn touched(&self, slot: Slot) -> Option<&Arc<[Arc<str>]>> {
-        self.node(slot)?.touched.as_ref()
-    }
-
-    pub fn statement(&self, slot: Slot, id: &str) -> Option<u32> {
-        self.node(slot)?
-            .statements
-            .iter()
-            .position(|s| &**s == id)
-            .map(|p| p as u32)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -220,7 +161,12 @@ pub enum Fact {
     Hit(u32),
     Hits(SmallVec<[u32; 4]>),
     Branches(SmallVec<[u32; 4]>),
-    Sub(Rc<Level>),
+    // A repeated call observes the original computation at a new call
+    // site. Its descendants have no additional execution time.
+    Sub {
+        level: Rc<Level>,
+        reused: bool,
+    },
     Items(Rc<[Fact]>),
 }
 

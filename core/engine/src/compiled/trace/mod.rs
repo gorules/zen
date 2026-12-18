@@ -2,7 +2,6 @@ pub mod api;
 pub(crate) mod batch;
 pub(crate) mod collect;
 mod format;
-pub(crate) mod record;
 mod script;
 mod v1;
 
@@ -21,11 +20,6 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::sync::Arc;
 use zen_expression::variable::{ToVariable, Variable};
-
-pub(crate) struct Tracing<'t> {
-    pub(crate) extras: bool,
-    pub(crate) traced: &'t dyn Fn(usize) -> bool,
-}
 
 #[derive(Debug)]
 struct Document {
@@ -158,60 +152,28 @@ pub fn columnar_traced() -> (usize, usize) {
     COUNTERS.with_borrow(|c| (c.planned, c.batched))
 }
 
-pub(crate) enum Requests<'a> {
-    Owned(std::rc::Rc<[Variable]>),
-    Derived {
-        data: std::rc::Rc<crate::compiled::graph::data::Data<'a>>,
-        rows: Vec<std::cell::OnceCell<Variable>>,
-    },
-}
-
-impl<'a> Requests<'a> {
-    pub(crate) fn derived(data: std::rc::Rc<crate::compiled::graph::data::Data<'a>>) -> Self {
-        let rows = (0..data.len()).map(|_| Default::default()).collect();
-        Requests::Derived { data, rows }
-    }
-
-    pub(crate) fn get(&self, row: usize) -> Option<Variable> {
-        match self {
-            Requests::Owned(rows) => rows.get(row).cloned(),
-            Requests::Derived { data, rows } => rows
-                .get(row)
-                .map(|cell| cell.get_or_init(|| data.materialize_row(row)).clone()),
-        }
-    }
-
-    fn has(&self, row: usize) -> bool {
-        match self {
-            Requests::Owned(rows) => row < rows.len(),
-            Requests::Derived { rows, .. } => row < rows.len(),
-        }
-    }
-}
-
 pub struct TraceBatch<'a> {
     hint: std::cell::Cell<usize>,
-    traces: batch::Traces<'a>,
-    requests: Requests<'a>,
-    owned: Vec<Variable>,
-    failures: Vec<Option<(Arc<str>, String)>>,
+    traces: Vec<collect::Level>,
+    mixed: std::cell::OnceCell<Vec<bool>>,
+    requests: crate::compiled::runtime::Data<'a>,
+    failures: Vec<Option<String>>,
     context: zen_expression::context::EvaluationContext,
     header: std::cell::OnceCell<String>,
 }
 
 impl<'a> TraceBatch<'a> {
-    pub(crate) fn with_failures(
-        traces: batch::Traces<'a>,
-        requests: Requests<'a>,
-        owned: Vec<Variable>,
-        failures: Vec<Option<(Arc<str>, String)>>,
+    pub(crate) fn new(
+        traces: Vec<collect::Level>,
+        requests: crate::compiled::runtime::Data<'a>,
+        failures: Vec<Option<String>>,
         context: &zen_expression::context::EvaluationContext,
     ) -> Self {
         Self {
             hint: std::cell::Cell::new(256),
             traces,
+            mixed: std::cell::OnceCell::new(),
             requests,
-            owned,
             failures,
             context: context.clone(),
             header: std::cell::OnceCell::new(),
@@ -232,27 +194,24 @@ impl<'a> TraceBatch<'a> {
     }
 
     fn write(&self, row: usize, out: &mut String) -> bool {
-        let Some(failure) = self.failures.get(row).filter(|_| self.requests.has(row)) else {
+        let Some(level) = self.traces.get(row) else {
             return false;
         };
-        let make = || self.requests.get(row).unwrap_or(Variable::Null);
-        let asked = batch::Asked::new(&make);
-        self.traces.write_row(
-            row,
-            &asked,
-            self.owned.get(row),
-            self.header(),
-            self.context.row_seed(row),
-            failure
-                .as_ref()
-                .map(|(node, message)| (&**node, message.as_str())),
+        let mut writer = rows::RowWriter::new(&level.template);
+        writer.begin(self.header(), self.context.row_seed(row), out);
+        writer.records(
+            level,
+            &self.requests.row(row),
+            self.failures[row].as_deref().map(Some),
+            self.mixed.get_or_init(|| batch::mixed_loops(&self.traces)),
             out,
         );
+        writer.finish(out);
         true
     }
 
     pub fn len(&self) -> usize {
-        self.traces.rows()
+        self.traces.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -260,16 +219,11 @@ impl<'a> TraceBatch<'a> {
     }
 
     pub(crate) fn recorded(&self, row: usize) -> collect::Level {
-        self.traces.level(row)
+        self.traces[row].clone()
     }
 
     pub fn document(&self, row: usize) -> Option<TraceDocument> {
-        let mut out = String::with_capacity(self.hint.get());
-        if !self.write(row, &mut out) {
-            return None;
-        }
-        self.hint.set(out.len() + out.len() / 8);
-        Some(TraceDocument::new(out))
+        self.json(row).map(TraceDocument::new)
     }
 
     pub fn trace(&self, row: usize) -> Option<EvaluationTrace> {
@@ -277,7 +231,12 @@ impl<'a> TraceBatch<'a> {
     }
 
     pub fn json(&self, row: usize) -> Option<String> {
-        self.document(row).map(|doc| doc.json().to_string())
+        let mut out = String::with_capacity(self.hint.get());
+        if !self.write(row, &mut out) {
+            return None;
+        }
+        self.hint.set(out.len() + out.len() / 8);
+        Some(out)
     }
 
     pub fn write_all(&self, out: &mut String) -> Vec<usize> {

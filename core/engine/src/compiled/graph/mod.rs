@@ -1,37 +1,37 @@
-mod batched;
+//! Graph frontend. Validation, lowering and source coordinates live here.
+//! Both row and column adapters invoke the same linked physical program.
 pub(crate) mod call;
-mod plan;
-mod snapshot;
-mod state;
-mod step;
-pub use columnar::ColumnarOutput;
 pub(super) mod columnar;
-pub(crate) mod data;
-pub(crate) mod errors;
-mod schedule;
-mod schema;
+pub use columnar::ColumnarOutput;
+pub(in crate::compiled) mod link;
+mod lower;
+mod projection;
+mod services;
+mod snapshot;
+#[cfg(test)]
+mod switches;
+#[cfg(test)]
+mod tests;
 
 use crate::compiled::content::Content;
-use crate::compiled::host::graph::walker::StableDiDecisionGraph;
+use crate::compiled::runtime::{Body, Edge, Key};
+use crate::compiled::trace::collect::Template;
 use crate::{DecisionGraphValidationError, EvaluationError};
-use schedule::Segment;
-use state::Host;
-
-use std::cell::RefCell;
 use std::fmt::{Debug, Formatter};
-use std::sync::{Arc, OnceLock};
-use step::{Body, Condition, External, Kind, Step, Transform};
+use std::sync::{Arc, Mutex, OnceLock};
 use zen_expression::lane::Columns;
-use zen_expression::lane::LaneRunner;
+use zen_types::decision::DecisionNode;
 
 pub struct CompiledGraph {
-    graph: StableDiDecisionGraph,
-    steps: Vec<Option<step::Slot>>,
-    root: Arc<Segment>,
+    body: Body,
+    nodes: Vec<Arc<DecisionNode>>,
+    pub(in crate::compiled) parents: Vec<Vec<Edge>>,
+    targets: Vec<Key>,
+    degraded: Vec<(Key, Key)>,
     dictionaries: bool,
-    plan: OnceLock<plan::Plan>,
-    template: OnceLock<Arc<crate::compiled::trace::collect::Template>>,
+    template: OnceLock<Arc<Template>>,
     layouts: super::input::GraphLayouts,
+    cache: Mutex<Option<link::Linked>>,
 }
 
 pub struct CompiledPlan(Result<CompiledGraph, Invalid>);
@@ -104,52 +104,27 @@ impl CompiledPlan {
 }
 
 impl CompiledGraph {
-    thread_local! {
-        static RUNNER: RefCell<LaneRunner> = RefCell::new(LaneRunner::new());
-    }
-
     pub(crate) fn census() -> Vec<(String, u64, u64, u128)> {
         crate::compiled::census::Census::take()
     }
 
-    pub(crate) fn degraded(&self) -> Vec<(Arc<str>, Arc<str>)> {
-        let mut out = Vec::new();
-        for step in self.compiled_steps() {
-            match &step.kind {
-                Kind::Fail(why) => out.push((step.node.id.clone(), why.clone())),
-                Kind::Switch { conditions, .. } => out.extend(conditions.iter().filter_map(
-                    |(_, condition)| match condition {
-                        Condition::Invalid(why) => Some((step.node.id.clone(), why.clone())),
-                        _ => None,
-                    },
-                )),
-                _ => {}
-            }
-        }
-        out
+    pub(crate) fn degraded(&self) -> Vec<(Key, Key)> {
+        self.degraded.clone()
     }
 
     pub(crate) fn warm(&self) {
-        self.compiled_steps().for_each(drop);
+        if self.targets.is_empty() {
+            self.local();
+        }
     }
 
-    fn plan(&self) -> &plan::Plan {
-        self.plan.get_or_init(|| plan::Plan::analyze(self))
+    pub(crate) fn template(&self) -> &Arc<Template> {
+        self.template
+            .get_or_init(|| Arc::new(Template::new(self.nodes.iter().cloned().map(Some))))
     }
 
-    pub(crate) fn template(&self) -> &Arc<crate::compiled::trace::collect::Template> {
-        self.template.get_or_init(|| {
-            Arc::new(crate::compiled::trace::collect::Template::new(
-                self.steps
-                    .iter()
-                    .map(|slot| slot.as_ref().map(|slot| slot.node.clone())),
-            ))
-        })
-    }
-
-    pub(crate) fn plan_verdict(&self, columns: &Columns) -> Result<(), String> {
-        self.plan()
-            .verdict(self, columns)
-            .map_err(|refusal| refusal.to_string())
+    pub(crate) fn plan_verdict(&self, _columns: &Columns) -> Result<(), String> {
+        self.warm();
+        Ok(())
     }
 }

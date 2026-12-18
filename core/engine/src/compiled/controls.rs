@@ -5,17 +5,15 @@ use std::cell::Cell;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Controls {
     pub separate_blocks: bool,
-    pub adjacent_only: bool,
     pub row_loops: bool,
     pub row_children: bool,
     pub batch_layout: bool,
-    pub dense_writes: bool,
 }
 
 thread_local! {
     static CURRENT: Cell<Controls> = const { Cell::new(Controls {
-        separate_blocks: false, adjacent_only: false, row_loops: false,
-        row_children: false, batch_layout: false, dense_writes: false,
+        separate_blocks: false, row_loops: false,
+        row_children: false, batch_layout: false,
     }) };
 }
 
@@ -87,7 +85,7 @@ fn derived_members_observe_the_same_commit_in_every_schedule() {
             ..Default::default()
         },
         Controls {
-            adjacent_only: true,
+            row_loops: true,
             ..Default::default()
         },
         Controls::default(),

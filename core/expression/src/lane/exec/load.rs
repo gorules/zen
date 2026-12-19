@@ -541,6 +541,7 @@ impl Executor {
         active: M,
         f: &mut Frame<M>,
         base: usize,
+        packed: Option<(&dyn crate::lane::PackedView, u32)>,
     ) {
         let (Some(child), [FetchFastTarget::Number(index), tail @ ..]) = (column.items(), path)
         else {
@@ -550,24 +551,39 @@ impl Executor {
             }
             return;
         };
-        let (value, rest) = match (child.values, tail) {
-            (Values::Struct { fields, .. }, [FetchFastTarget::String(key), rest @ ..]) => {
+        let projection = packed.and_then(|(view, site)| view.projection(site));
+        let (value, rest) = match (projection, child.values, tail) {
+            (Some(projected), _, _) => (None, &tail[projected.fields..]),
+            (None, Values::Struct { fields, .. }, [FetchFastTarget::String(key), rest @ ..]) => {
                 let mut matches = fields.iter().filter(|(name, _)| *name == key.as_ref());
                 match (matches.next(), matches.next()) {
-                    (Some((_, field)), None) => (*field, rest),
-                    _ => (child, tail),
+                    (Some((_, field)), None) => (Some(*field), rest),
+                    _ if packed.is_some() => return f.fill_null(dst, active),
+                    _ => (Some(child), tail),
                 }
             }
-            _ => (child, tail),
+            _ => (packed.is_none().then_some(child), tail),
         };
         for lane in Lanes::of(active) {
             let row = base + f.rows[lane] as usize;
             let item = column.list_range(row).and_then(|(start, end)| {
                 let n = start.checked_add(*index as usize)?;
-                (n < end && child.valid(n)).then_some(n)
+                (n < end && child.valid(n)).then_some((start, n))
             });
             let result = match item {
-                Some(n) => rest.iter().fold(value.variable(n), Ops::member),
+                Some((start, n)) => {
+                    let v = match value {
+                        Some(column) => column.variable(n),
+                        None => {
+                            let (view, _) = packed.expect("ordered item");
+                            match projection {
+                                Some(path) => path.variable(view, row, n),
+                                None => view.item(row, start, n),
+                            }
+                        }
+                    };
+                    rest.iter().fold(v, Ops::member)
+                }
                 None => Variable::Null,
             };
             f.set(dst, lane, result);
@@ -656,22 +672,32 @@ impl Executor {
             f.views.push(*dst);
             return;
         }
+        Self::element_column(f, (site, *dst), &parent, &field, active);
+    }
+
+    pub(super) fn element_column<M: LaneSet>(
+        f: &mut Frame<M>,
+        (site, dst): (u32, Reg),
+        parent: &Column,
+        field: &Column,
+        active: M,
+    ) {
         let at =
             |f: &Frame<M>, lane: usize| f.elements.get(lane).copied().unwrap_or_default() as usize;
-        if !Self::fill_codes(f, (site, *dst), &field, active, at) {
+        if !Self::fill_codes(f, (site, dst), field, active, at) {
             let dense = parent.validity.is_none() && active.count() * 2 >= f.width;
             if let (Some(origin), true) = (f.origin, dense) {
-                if Self::fill_dense(f, *dst, &field, origin) {
+                if Self::fill_dense(f, dst, field, origin) {
                     return;
                 }
             }
-            Self::fill_with(f, *dst, &field, active, at);
+            Self::fill_with(f, dst, field, active, at);
         }
         if parent.validity.is_some() {
             for lane in Lanes::of(active) {
                 let index = f.elements.get(lane).copied().unwrap_or_default() as usize;
                 if !parent.valid(index) {
-                    f.set(*dst, lane, Variable::Null);
+                    f.set(dst, lane, Variable::Null);
                 }
             }
         }

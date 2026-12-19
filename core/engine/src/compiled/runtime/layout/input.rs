@@ -93,9 +93,9 @@ impl Source {
     }
 }
 
-// Called only on a structural layout miss. A repeated name below a
-// dictionary or list also invalidates direct Lane field loads.
-fn layered(column: Column<'_>) -> bool {
+// A list starts a new item domain. Repeated names in that domain are
+// resolved on a field read or loop, never by loading the parent list.
+pub(super) fn layered(column: Column<'_>) -> bool {
     match column.values {
         Values::Struct { fields, .. } => {
             let repeated = if fields.len() <= super::INLINE {
@@ -109,7 +109,6 @@ fn layered(column: Column<'_>) -> bool {
             };
             repeated || fields.iter().any(|(_, child)| layered(*child))
         }
-        Values::List { child, .. } => layered(child.column()),
         Values::Dict { values, .. } => layered(values.column()),
         _ => false,
     }
@@ -263,7 +262,7 @@ fn lookup(columns: &Columns<'_>, nested: bool, shredded: bool) -> Rc<Input> {
             validity: None,
         } = col
         {
-            if len == columns.rows && fields.iter().any(|(_, field)| field.validity.is_none()) {
+            if len == columns.rows && fields.iter().any(|(_, field)| Leaf::unmasked(*field)) {
                 for &(key, field) in fields {
                     guard.push(Name::Member(key));
                     guard_source(field, nested, &mut guard);

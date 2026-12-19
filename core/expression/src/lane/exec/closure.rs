@@ -71,7 +71,9 @@ impl Executor {
         ranges.resize(f.width, (0, 0));
         let mut g = Self::gather(c, active, f, ctx, &mut scratch.picks, &mut ranges);
         scratch.parents.clear();
-        if !Self::pure(c) {
+        // A field that exposes an object needs its original logical
+        // parent even if the closure reads nothing from that parent.
+        if ctx.element_receivers || !Self::pure(c) {
             for lane in Lanes::of(g.live) {
                 let (a, b) = ranges[lane];
                 scratch
@@ -507,7 +509,7 @@ impl Executor {
             true => 1,
             false => M::LANES,
         };
-        let pure = Self::pure(c);
+        let pure = scratch.parents.is_empty();
         let blocks = {
             let (parents, rows) = (&scratch.parents, &f.rows);
             Executor::blocks(to - from, chunk, c.body.draws, ctx.context, |j| {
@@ -1106,7 +1108,7 @@ impl Executor {
         frame
             .elements
             .extend((0..width).map(|lane| index(lane) as u32));
-        if c.body.whole(element) {
+        if c.body.whole_element {
             Self::fill_with(frame, element, child, M::all(width), |_, lane| index(lane));
         }
         true
@@ -1202,11 +1204,11 @@ impl Executor {
             let range = match offsets {
                 Some(offsets) => match (offsets.get(row), offsets.get(row + 1)) {
                     (Some(&a), Some(&b)) if 0 <= a && a <= b => Some((a as usize, b as usize)),
-                    _ => column.range(row),
+                    _ => column.list_range(row),
                 },
-                None => column.range(row),
+                None => column.list_range(row),
             };
-            let range = match (range, op.guarded && !column.valid(row)) {
+            let range = match (range, op.guarded) {
                 (None, true) => Some((0, 0)),
                 (range, _) => range,
             };
@@ -1308,7 +1310,24 @@ impl Executor {
     ) -> Option<(Column<'c>, Column<'c>)> {
         let (_, site) = c.source.as_ref()?;
         match ctx.column(*site) {
-            Some(Some(column)) => Some((column.items()?, *column)),
+            Some(Some(column)) => {
+                let mut child = column.items()?;
+                if matches!(child.values, Values::Dict { .. })
+                    && matches!(
+                        ctx.record(*site),
+                        Some(crate::lane::RecordBinding::Packed(_))
+                    )
+                {
+                    // Every element load on this dictionary has a sealed
+                    // projection carrying its codes. Feed logical item
+                    // positions through the ordinary field-view path.
+                    child.values = Values::Struct {
+                        fields: &[],
+                        len: child.len(),
+                    };
+                }
+                Some((child, *column))
+            }
             _ => None,
         }
     }

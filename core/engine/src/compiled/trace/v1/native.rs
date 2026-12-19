@@ -1,5 +1,5 @@
 use super::collect::{Fact, NodeT};
-use super::core::{canonical_index, dot_to_ptr, dotted, Seg};
+use super::core::{canonical_index, dotted, Seg};
 use super::value::{from_variable, num_eq, write_num, write_str, Key};
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -55,6 +55,15 @@ impl Kind {
 }
 
 pub(crate) fn veq(a: &Variable, b: &Variable) -> bool {
+    equal::<true>(a, b)
+}
+
+// Guard checks may never invoke a host-defined DynamicVariable.
+pub(crate) fn stable_equal(a: &Variable, b: &Variable) -> bool {
+    equal::<false>(a, b)
+}
+
+fn equal<const DYNAMIC: bool>(a: &Variable, b: &Variable) -> bool {
     match (a, b) {
         (Variable::Null, Variable::Null) => true,
         (Variable::Bool(x), Variable::Bool(y)) => x == y,
@@ -65,7 +74,7 @@ pub(crate) fn veq(a: &Variable, b: &Variable) -> bool {
                 return true;
             }
             let (x, y) = (x.borrow(), y.borrow());
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| veq(p, q))
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal::<DYNAMIC>(p, q))
         }
         (Variable::Object(x), Variable::Object(y)) => {
             if Rc::ptr_eq(x, y) {
@@ -74,15 +83,18 @@ pub(crate) fn veq(a: &Variable, b: &Variable) -> bool {
             let (x, y) = (x.borrow(), y.borrow());
             if let (Some((sx, vx)), Some((sy, vy))) = (x.slots(), y.slots()) {
                 if std::ptr::eq(sx, sy) {
-                    return vx.iter().zip(vy.iter()).all(|(p, q)| veq(p, q));
+                    return vx
+                        .iter()
+                        .zip(vy.iter())
+                        .all(|(p, q)| equal::<DYNAMIC>(p, q));
                 }
             }
             x.len() == y.len()
                 && x.iter()
-                    .all(|(k, v)| y.get_str(k).is_some_and(|w| veq(v, w)))
+                    .all(|(k, v)| y.get_str(k).is_some_and(|w| equal::<DYNAMIC>(v, w)))
         }
         (Variable::Dynamic(_), _) | (_, Variable::Dynamic(_)) => {
-            super::value::eq(&from_variable(a), &from_variable(b))
+            DYNAMIC && super::value::eq(&from_variable(a), &from_variable(b))
         }
         _ => false,
     }
@@ -210,18 +222,6 @@ pub(crate) fn build_results(m: &[(Key, Variable)]) -> Variable {
         o = deep_merge(&o, &place_at(&dotted(k), v.clone()));
     }
     o
-}
-
-pub(crate) fn scope_of(
-    input: &Variable,
-    attrs: Option<&TransformAttributes>,
-) -> Option<(String, Variable)> {
-    let field = attrs?.input_field.as_deref()?;
-    if !plain_path(field) {
-        return None;
-    }
-    let v = dotted_get(Some(input), field)?;
-    Some((dot_to_ptr(field), v))
 }
 
 pub(crate) fn present(items: &[Fact]) -> impl Iterator<Item = &Fact> {

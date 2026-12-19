@@ -87,8 +87,6 @@ impl PolicyPlan {
         context: &EvaluationContext,
         traced: bool,
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
-        let resolved = columns.resolved();
-        let columns = resolved.as_ref().unwrap_or(columns);
         let options = Options {
             trace: traced,
             ..Options::default()
@@ -166,14 +164,18 @@ impl PolicyPlan {
             return output;
         }
         let Validated { data, live, hidden } = validated;
-        let mut run = self
+        let runtime::Run {
+            mut data,
+            failures,
+            events,
+            laned,
+            hosted,
+            ..
+        } = self
             .program
             .run_sync(runtime::Id::ROOT, data, &live.context, options);
-        output.paths = Paths {
-            laned: run.laned,
-            hosted: run.hosted,
-        };
-        for (local, failure) in run.failures.into_iter().enumerate() {
+        output.paths = Paths { laned, hosted };
+        for (local, failure) in failures.into_iter().enumerate() {
             let row = live.rows[local];
             // Compiled policy errors identify the failed expression. Only
             // successful requests publish a compact execution document.
@@ -183,30 +185,31 @@ impl PolicyPlan {
                 output.traces[row] = Some(self.trace(
                     artifact,
                     entry,
-                    &run.events[local],
+                    &events[local],
                     &live.context.at(local),
                     options.enhanced,
                 ));
             }
         }
+        // Policy documents already own their encoded trace. Release the
+        // temporary views before testing whether a result can be moved.
+        drop(events);
         for (name, nulls) in hidden {
-            let value = run.data.materialize_field(&name);
-            let mut present = Vec::with_capacity(value.len());
-            let values = (0..value.len())
+            // Restore only the explicitly null dates. Keep every other
+            // position in the original field, including absent members.
+            let value = data.materialize_field(&name);
+            let locations = (0..value.len())
                 .map(|row| {
-                    let hidden = Bits::get(&nulls, row);
-                    present.push(hidden || value.present_at(row));
-                    if hidden {
-                        Variable::Null
+                    if Bits::get(&nulls, row) {
+                        (1, 0)
                     } else {
-                        value.materialize(row)
+                        (0, row)
                     }
                 })
                 .collect();
-            let mask = Bits::of(value.len(), |row| present[row]).into();
-            run.data.write(name, Leaf::masked(Leaf::Any(values), &mask));
+            data.write(name, Leaf::stitched(vec![value, Leaf::nulls(1)], locations));
         }
-        output.data.scatter(&live.rows, run.data);
+        output.data.scatter(&live.rows, data);
         // Row and native results both escape here. Resolve the actual
         // receiver identities after selection and reference hydration.
         output.data.isolate_output(&[]);

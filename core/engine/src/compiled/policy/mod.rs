@@ -22,6 +22,7 @@ pub(crate) struct PolicyPlan {
 
 struct BlockSite {
     owner: BlockRef,
+    projection: std::sync::OnceLock<observe::Projection>,
     iteration: Option<Iteration>,
     expressions: Vec<Key>,
     invalid: Vec<(usize, zen_expression::IsolateError)>,

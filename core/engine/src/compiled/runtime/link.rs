@@ -40,7 +40,7 @@ impl LinkedStep {
             forwarded: false,
             binding: bindings::Binding::None,
             remember_arms: Vec::new(),
-            fork: false,
+            fork: None,
             retain: Vec::new(),
             expose: logical.shared,
         }
@@ -48,7 +48,7 @@ impl LinkedStep {
 
     fn composable(&self) -> Option<&Compute> {
         match &self.action.op {
-            Op::Compute(c) if !self.fork && self.proof.fusion() => Some(c),
+            Op::Compute(c) if self.fork.is_none() && self.proof.fusion() => Some(c),
             _ => None,
         }
     }
@@ -57,107 +57,86 @@ impl LinkedStep {
 impl Program {
     pub fn link(bodies: Vec<Body>) -> Self {
         let (bodies, dependencies) = Effects::link(bodies);
-        let mut functions: Vec<_> = bodies
+        let (mut functions, retire): (Vec<_>, Vec<_>) = bodies
             .into_iter()
-            .map(|(effects, mut b)| {
-                for step in &mut b.steps {
-                    if step.action.publish.mode == Write::Patch && step.action.map.is_none() {
-                        if let Some(Selector::Expr(program)) = &step.action.select {
-                            step.retain.extend(program.reads().map(Key::from));
-                        }
-                        let selector = match &step.action.select {
-                            Some(Selector::Path(p)) => p.path(),
-                            _ => None,
-                        };
-                        step.action.op.expressions(|program, output| {
-                            if !output {
-                                return;
-                            }
-                            for key in program.reads() {
-                                // Resolve the destination in the caller's coordinates.
-                                // A conditional can return a receiver, including one
-                                // nested inside a newly constructed output object.
-                                let overlaps = |field: &str| match &step.action.publish.path {
-                                    Some(root) => {
-                                        DotPath::tail(key, root)
-                                            .is_some_and(|tail| DotPath::overlaps(tail, field))
-                                            || DotPath::within(root, key)
-                                    }
-                                    None => DotPath::overlaps(key, field),
-                                };
-                                let aliases = match &step.action.op {
-                                    Op::Compute(c) => {
-                                        c.outputs.is_empty()
-                                            || c.outputs.iter().any(|k| overlaps(k))
-                                    }
-                                    Op::Lookup(t) => t.outputs.iter().any(|(k, _)| overlaps(k)),
-                                    _ => false,
-                                };
-                                if !aliases
-                                    && program.path().is_none()
-                                    && selector.is_none()
-                                    && key.contains('.')
-                                {
-                                    continue;
-                                }
-                                let path = if let Some(prefix) = selector {
-                                    Key::from(format!("{prefix}.{key}"))
-                                } else {
-                                    Key::from(key)
-                                };
-                                if !step.retain.contains(&path) {
-                                    step.retain.push(path);
-                                }
-                            }
-                        });
-                    }
+            .map(|(effects, body)| Function::link(body, effects))
+            .unzip();
+        // First allocate straight bodies so call binding can prove their
+        // contracts. Masked regions then compose those bodies with the
+        // original post-fusion slot lifetimes. A straight caller must not
+        // jump over a newly linked masked entry.
+        let calls = dependencies.called.contains(&true);
+        for (id, function) in functions.iter_mut().enumerate() {
+            if !dependencies.called[id] && !dependencies.demanded[id] {
+                plan::ItemReturn::link(function);
+                if function.effects.transitions && !function.effects.calls {
+                    let _ = function.link_register_entry();
                 }
-                Function::link(b, effects)
-            })
-            .collect();
+            }
+        }
         bindings::link(&mut functions, dependencies);
+        if calls {
+            registers::Inline::prepare(&mut functions);
+        }
+        for (id, uses) in retire.into_iter().enumerate() {
+            registers::Branch::link(&mut functions, Id(id), &uses);
+        }
+        if calls {
+            registers::Inline::link(&mut functions);
+        }
         Self { functions }
     }
 }
 
 impl Function {
-    fn link(mut body: Body<LinkedStep>, mut effects: Effects) -> Self {
+    // Share the straight interval proof with call binding. A graph with
+    // an input pass can carry its frozen version through the register
+    // interval to the output. Members, live receivers and routed joins
+    // never acquire this entry.
+    pub(super) fn link_register_entry(&mut self) -> Option<proof::RegisterCall> {
+        let entry = proof::RegisterCall::derive(self);
+        self.carry_trace |= self.effects.transitions && entry.is_some_and(|p| p.start() != 0);
+        entry
+    }
+
+    fn link(mut body: Body<LinkedStep>, mut effects: Effects) -> (Self, Vec<Option<usize>>) {
         let mut size = body.result.0 + 1;
         for step in &body.steps {
             size = size.max(step.action.dst.0 + 1);
             step.action.src.reads(|id| size = size.max(id.0 + 1));
         }
-        let mut readers = vec![0usize; size];
-        for step in &body.steps {
-            if let Source::Join(edges) = &step.action.src {
-                for edge in edges {
-                    readers[edge.slot.0] += 1;
-                }
-            }
-        }
         // A projection of unmodified input cannot acquire a new declared
-        // date. Follow only direct copies in a read-only activation. Schema
-        // validation, computes, joins and opaque calls break the proof.
+        // date. A switch without an output selects rows of the same
+        // parent, just like a copy. Validation, computes, multi-input
+        // joins and opaque calls break the proof.
         let mut forwarded = vec![false; size];
         forwarded[Slot::INPUT.0] = !effects.host && effects.writes.is_empty() && !effects.history;
         for step in &mut body.steps {
-            step.fork = readers[step.action.dst.0] > 1;
+            step.plan.history.specialize(&effects, false);
+            step.plan.selector_history.specialize(
+                &effects,
+                matches!(&step.action.select, Some(Selector::Path(_))),
+            );
+            step.plan.save = plan::Save::link(&step.action, &effects);
             // A single calculation has no later cell which could observe
             // a preceding write through the synthetic owner on dynamic rows.
             if step.proof.member.is_some() && step.composable().is_some() {
                 step.action.map.as_mut().unwrap().owner = None;
             }
-            let source = step.action.src.direct().is_some_and(|src| forwarded[src.0])
-                && step.action.needs.is_empty()
-                && !step.action.history;
+            let source = match step.plan.input {
+                plan::Input::Slot(src, _)
+                | plan::Input::Join(src, _)
+                | plan::Input::Arm(src, _, _) => forwarded[src.0],
+                _ => false,
+            } && step.action.needs.is_empty()
+                && !step.action.history.needed();
             step.forwarded = source
                 && matches!(step.action.op, Op::Call(_))
                 && !matches!(step.action.select, Some(Selector::Expr(_)))
                 && step.action.map.as_ref().is_none_or(|m| m.name.is_none());
             forwarded[step.action.dst.0] = source
-                && matches!(step.action.op, Op::Copy)
-                && step.action.select.is_none()
-                && step.action.map.is_none()
+                && matches!(step.plan.view, plan::ResultView::Parent)
+                && step.access.writes.is_empty()
                 && step.action.publish == Publish::default();
         }
         let mut last = vec![0; size];
@@ -165,7 +144,7 @@ impl Function {
             step.action.src.reads(|id| last[id.0] = at);
         }
         last[body.result.0] = usize::MAX;
-        let history = body.steps.iter().any(|step| step.action.history);
+        let history = body.steps.iter().any(|step| step.action.history.needed());
         let mut code = Vec::<Instruction>::new();
         // Borrow the remaining window to prove a fusion, then move the
         // original operations into the instruction or its fallback stages.
@@ -317,12 +296,12 @@ impl Function {
         }
         let flow = super::flow::Flow::link(&code, size);
         if flow.is_none() {
-            registers::Branch::link(&mut code, &uses);
             registers::Block::link(&mut code);
         }
         let scratch = scratch::Plan::link(size, &code);
-        Self {
-            observe_calls: false,
+        let function = Self {
+            // Projected calls can omit fields still visible in the trace.
+            carry_trace: effects.calls && effects.transitions && effects.frozen,
             demand_targets: plan::Targets::link(&effects.writes, effects.history),
             intake: plan::Intake::link(&effects),
             writer: None,
@@ -332,7 +311,8 @@ impl Function {
             flow,
             receivers: std::mem::take(&mut effects.receivers).into(),
             effects,
-        }
+        };
+        (function, uses)
     }
 
     fn fuse(steps: &[LinkedStep]) -> Option<LinkedStep> {
@@ -423,6 +403,7 @@ impl Function {
         for stage in &steps[1..] {
             access.writes.extend_from_slice(&stage.access.writes);
             access.items.extend_from_slice(&stage.access.items);
+            access.mutates_receivers |= stage.access.mutates_receivers;
             for key in &stage.retain {
                 if !retain.contains(key) {
                     retain.push(key.clone());

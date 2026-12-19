@@ -1,17 +1,35 @@
+use super::native::Kind;
 use super::value::write_str;
 use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_types::decision::{DecisionNode, DecisionNodeKind};
+use zen_types::decision::{
+    DecisionNode, DecisionNodeKind, DecisionTableHitPolicy, TransformExecutionMode,
+};
 use zen_types::variable::Variable;
 
 pub type Slot = u32;
 
 pub struct Template {
     pub(crate) nodes: Vec<Option<NodeT>>,
+    pub(super) mixed_candidates: bool,
+}
+
+// Expression results are read in source order, but written in wire key
+// order. Repeated keys and row-shaped records need the ordered row format.
+pub(super) struct ResultKey {
+    pub ordinal: usize,
+    pub prefix: String,
 }
 
 pub(crate) struct NodeT {
+    pub(super) kind: Kind,
+    pub(super) looped: bool,
+    pub(super) pass: bool,
+    pub(super) multiple: bool,
+    pub(super) order: Vec<ResultKey>,
+    pub(super) flat: bool,
+    pub(super) scope: Option<String>,
     pub(crate) node: Arc<DecisionNode>,
     pub(crate) rows: Vec<String>,
     pub(crate) statements: Vec<Arc<str>>,
@@ -32,8 +50,11 @@ impl NodeT {
     fn new(node: Arc<DecisionNode>) -> Self {
         let mut rows = Vec::new();
         let mut statements = Vec::new();
+        let mut multiple = false;
         match &node.kind {
             DecisionNodeKind::DecisionTableNode { content } => {
+                multiple = matches!(content.hit_policy, DecisionTableHitPolicy::Collect)
+                    || content.outputs.iter().any(|o| o.write_path().1);
                 rows = content
                     .rules
                     .iter()
@@ -69,6 +90,30 @@ impl NodeT {
             }
         }
         let (kind, attrs) = super::native::Kind::of(&node);
+        let looped =
+            attrs.is_some_and(|a| matches!(a.execution_mode, TransformExecutionMode::Loop));
+        let pass = attrs.is_some_and(|a| a.pass_through);
+        let flat = distinct
+            && !looped
+            && attrs.and_then(|a| a.output_path.as_ref()).is_none()
+            && !exprs.is_empty()
+            && exprs
+                .iter()
+                .all(|(_, key)| zen_types::path::DotPath::plain(key));
+        let mut order = Vec::new();
+        if flat {
+            let mut sorted: Vec<_> = (0..exprs.len()).collect();
+            sorted.sort_unstable_by(|&a, &b| exprs[a].1.cmp(&exprs[b].1));
+            for ordinal in sorted {
+                let mut prefix = String::new();
+                if !order.is_empty() {
+                    prefix.push(',');
+                }
+                write_str(&exprs[ordinal].1, &mut prefix);
+                prefix.push(':');
+                order.push(ResultKey { ordinal, prefix });
+            }
+        }
         let mut bare = String::with_capacity(64);
         bare.push_str("{\"id\":");
         write_str(&node.id, &mut bare);
@@ -97,15 +142,20 @@ impl NodeT {
         let items_at = attrs
             .and_then(|a| a.input_field.clone())
             .filter(|f| super::native::plain_path(f));
-        let items = attrs
-            .and_then(|a| a.input_field.as_deref())
-            .filter(|f| super::native::plain_path(f))
-            .map(|f| {
-                let mut text = String::from(",\"items\":");
-                write_str(&super::core::dot_to_ptr(f), &mut text);
-                text
-            });
+        let scope = items_at.as_deref().map(super::core::dot_to_ptr);
+        let items = scope.as_deref().map(|f| {
+            let mut text = String::from(",\"items\":");
+            write_str(f, &mut text);
+            text
+        });
         Self {
+            kind,
+            looped,
+            pass,
+            multiple,
+            order,
+            flat,
+            scope,
             node,
             rows,
             statements,
@@ -121,6 +171,10 @@ impl NodeT {
             extended,
             exprs,
         }
+    }
+
+    pub(super) fn check_mixed(&self) -> bool {
+        self.kind == Kind::Expression && self.pass && self.looped && self.items_at.is_some()
     }
 
     fn row(index: usize, id: Option<&Arc<str>>) -> String {
@@ -142,8 +196,11 @@ impl NodeT {
 
 impl Template {
     pub fn new<I: IntoIterator<Item = Option<Arc<DecisionNode>>>>(nodes: I) -> Self {
+        let nodes: Vec<_> = nodes.into_iter().map(|n| n.map(NodeT::new)).collect();
+        let mixed_candidates = nodes.iter().flatten().any(NodeT::check_mixed);
         Self {
-            nodes: nodes.into_iter().map(|n| n.map(NodeT::new)).collect(),
+            nodes,
+            mixed_candidates,
         }
     }
 
@@ -184,17 +241,7 @@ pub struct Record {
 pub struct Level {
     pub template: Arc<Template>,
     pub records: Vec<Record>,
-}
-
-impl Level {
-    pub fn with_capacity(template: Arc<Template>, capacity: usize) -> Self {
-        Self {
-            template,
-            records: Vec::with_capacity(capacity),
-        }
-    }
-
-    pub fn push(&mut self, record: Record) {
-        self.records.push(record);
-    }
+    // Only the compact writer requests an inherited suffix. Script traces
+    // always request full snapshots of every input and output.
+    pub(super) inherited: Option<Arc<[super::chain::Step]>>,
 }

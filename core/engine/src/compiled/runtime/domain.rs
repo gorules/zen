@@ -3,6 +3,7 @@
 //! depth composes selection, zero-length lists, faults and observation.
 use super::bindings::Projection;
 use super::data::masked;
+use super::effects::ItemShells;
 use super::layout::{self, Item};
 use super::{proof, Data, Key};
 use crate::compiled::census::Census;
@@ -28,6 +29,9 @@ pub(crate) struct Domain<'a> {
     member: Option<proof::Member>,
     pub(super) offsets: Rc<Offsets>,
     valid: Vec<u64>,
+    // A default makes the output span valid without proving the input
+    // field existed. A new occurrence needs the parent's insertion rank.
+    defaulted: bool,
     singles: Vec<u64>,
     // Missing and explicit null singleton receivers have no child. An empty
     // array also has no child, but is valid and must produce an empty array.
@@ -36,6 +40,21 @@ pub(crate) struct Domain<'a> {
     untouched: Option<Leaf<'a>>,
     staged: bool,
     pending: Vec<Deferred>,
+}
+
+// Keep both ends of the validated transfer borrowed until installation.
+// Neither the input slot nor its effective occurrence can be rebound.
+pub(super) struct ListReturn<'s, 'a> {
+    parent: &'s mut Data<'a>,
+    slot: usize,
+    packed: &'s Leaf<'a>,
+    defaulted: bool,
+}
+
+impl<'s, 'a> ListReturn<'s, 'a> {
+    pub(super) fn into_parts(self) -> (&'s mut Data<'a>, usize, &'s Leaf<'a>, bool) {
+        (self.parent, self.slot, self.packed, self.defaulted)
+    }
 }
 
 // A scope can wrap an actual mutable item to inject a parent. A reference
@@ -258,6 +277,14 @@ impl<'a> Domain<'a> {
         rows: NativeRows,
         projection: Option<&Projection>,
     ) -> Data<'a> {
+        if input.descriptor.layered_items(child) {
+            // An item directory cannot encode row-dependent precedence.
+            // Only selected spans belong to this activation.
+            let source = rows.bind(child);
+            Census::domain("duplicate member item rows", rows.len(), 0);
+            let cells = (0..rows.len()).map(|row| source.materialize(row)).collect();
+            return Data::one(Key::from(""), Leaf::Any(cells));
+        }
         match child.values {
             Values::Struct { fields, .. } => {
                 let len = rows.len();
@@ -319,7 +346,7 @@ impl<'a> Domain<'a> {
 
     fn source(leaf: &Leaf<'a>) -> bool {
         match leaf {
-            Leaf::Input(input) => input.column.resolved().items().is_some(),
+            Leaf::Input(input) => input.column.items().is_some(),
             Leaf::Typed(array) => matches!(array.store(), Store::List { .. }),
             Leaf::Records(_) | Leaf::List(_) => true,
             _ => false,
@@ -399,21 +426,18 @@ impl<'a> Domain<'a> {
                 if row.is_none() {
                     return column.validity.is_some()
                         || !fields.is_empty()
-                            && fields
-                                .iter()
-                                .all(|(_, field)| field.resolved().validity.is_some());
+                            && fields.iter().all(|(_, field)| !Leaf::unmasked(*field));
                 }
                 live().is_some_and(|(a, b)| {
                     (a..b).any(|i| {
-                        !column.valid(i)
-                            || fields.iter().all(|(_, field)| !field.resolved().valid(i))
+                        !column.valid(i) || fields.iter().all(|(_, field)| !field.valid(i))
                     })
                 })
             }
             _ => false,
         };
         match leaf {
-            Leaf::Input(input) => input.column.resolved().items().is_some_and(cells),
+            Leaf::Input(input) => input.column.items().is_some_and(cells),
             Leaf::Typed(array) => match array.store() {
                 Store::List { child, .. } => cells(child.column()),
                 _ => false,
@@ -537,7 +561,6 @@ impl<'a> Domain<'a> {
             Leaf::Records(_) => true,
             Leaf::Input(input) => input
                 .column
-                .resolved()
                 .items()
                 .is_some_and(|child| matches!(child.values, Values::Struct { .. })),
             _ => false,
@@ -725,7 +748,7 @@ impl<'a> Domain<'a> {
             bases.all(|next| next.same(first)).then_some(first)
         });
         let native = source.and_then(|base| match base {
-            Leaf::Input(input) => Some((input, input.column.items()?.resolved())),
+            Leaf::Input(input) => Some((input, input.column.items()?)),
             _ => None,
         });
         let (mut items, offsets, valid, typed) = if let Some((input, child)) = native {
@@ -809,6 +832,7 @@ impl<'a> Domain<'a> {
             items,
             offsets,
             valid,
+            defaulted: false,
             singles,
             present,
             untouched,
@@ -950,6 +974,7 @@ impl<'a> Domain<'a> {
     }
 
     pub(super) fn allow_empty(&mut self, row: usize) {
+        self.defaulted = true;
         Bits::on(&mut self.valid, row);
         if let Some(present) = &mut self.present {
             Bits::on(present, row);
@@ -1204,6 +1229,164 @@ impl<'a> Domain<'a> {
             .map(|row| receiver.update(row, output.materialize_row(row)))
             .collect();
         self.collect(Data::whole(values))
+    }
+
+    // A flat record item retains every scalar's form through a COW merge.
+    // A nullable item, hidden receiver or ordered write needs the ordinary
+    // comparison. Only ordinals and plain-key checks survive a layout hit.
+    pub(super) fn bind_return<'s>(
+        &self,
+        plan: &super::plan::ItemReturn,
+        parent: &'s mut Data<'a>,
+        output: &'s Data<'a>,
+    ) -> Option<ListReturn<'s, 'a>> {
+        use super::identity;
+        let [(key, packed @ Leaf::Records(records))] = output.fields.as_slice() else {
+            return None;
+        };
+        if parent.nulls.is_some()
+            || key.as_ref() != plan.source.path()
+            || self.items.nulls.is_some()
+            || !Bits::full(&self.valid, 0, parent.rows)
+        {
+            return None;
+        }
+        let path = plan.source.path();
+        let slot = (*plan.parent.bind(&parent.fields, || {
+            layout::count("list return parent bound", 1);
+            let slot = parent.fields.first_slot(path)?;
+            (parent.root().is_none()
+                && parent.fields.last_slot(path) == Some(slot)
+                && !parent.fields.below(path))
+            .then_some(slot)
+        }))?;
+        let fields = &self.items.fields;
+        if !*plan.items.bind(fields, || {
+            layout::count("list return item fields bound", fields.len());
+            fields
+                .iter()
+                .enumerate()
+                .all(|(i, (key, _))| DotPath::plain(key) && fields.first_slot(key) == Some(i))
+        }) {
+            return None;
+        }
+        // An untouched nested field is already the original version, even
+        // when its rank is sparse. A changed handle-bearing field can still
+        // require the old representation on equality.
+        let mut nested = false;
+        for (key, value) in fields {
+            if super::data::contains_handles(value) {
+                let field = records.descriptor.record_slot(records.fields(), key)?;
+                if !records.fields()[field].1.same(value) {
+                    return None;
+                }
+                nested = true;
+            }
+        }
+        let input = &parent.fields[slot].1;
+        let source = input.base()?;
+        match source {
+            Leaf::Records(_) => {}
+            Leaf::Input(i)
+                if i.column
+                    .items()
+                    .is_some_and(|child| matches!(child.values, Values::Struct { .. })) => {}
+            _ if source.stable_cells() => {
+                let column = source.native_storage()?;
+                let Values::Any(values) = column.values else {
+                    return None;
+                };
+                for row in 0..parent.rows {
+                    // A default has no receiver to retain. A real empty
+                    // array can still have a live alias and must be checked.
+                    if self.defaulted && self.range(row).is_empty() && input.null(row) {
+                        continue;
+                    }
+                    let (base, at) = input.origin(row)?;
+                    if !base.same(source) {
+                        return None;
+                    }
+                    let value = values.get(at)?;
+                    let Variable::Array(items) = value else {
+                        return None;
+                    };
+                    let items = items.borrow();
+                    if items.len() != self.range(row).len()
+                        || !identity::private_shells(
+                            parent,
+                            row,
+                            path,
+                            Some(value),
+                            &items,
+                            nested,
+                            None,
+                        )
+                    {
+                        Census::domain("list return alias guard rejected", 1, 0);
+                        return None;
+                    }
+                }
+                Census::domain("list return shells checked", self.items.rows, 0);
+            }
+            _ => return None,
+        }
+        Some(ListReturn {
+            parent,
+            slot,
+            packed,
+            defaulted: self.defaulted,
+        })
+    }
+
+    // A column-wise merge preserves unchanged members, but synthesizes
+    // fresh item records. An equal item keeps its receiver even when a
+    // different item changes and the parent must install a new array.
+    // Only revisit rows that can actually observe the original shells.
+    pub(super) fn restore_shells(
+        parent: &Data<'a>,
+        source: Leaf<'a>,
+        shells: &ItemShells,
+        caller: Option<super::identity::Observer<'_>>,
+        output: &mut Data<'a>,
+    ) {
+        let [(_, result)] = output.fields.as_slice() else {
+            return;
+        };
+        let mut positions = Vec::new();
+        let mut lists = Vec::new();
+        for row in 0..output.rows {
+            let _ = Self::objects(&source, row, |array, old| {
+                if old.is_empty() {
+                    return;
+                }
+                if let ItemShells::Replaced(path) = shells {
+                    if super::identity::private_shells(parent, row, path, array, old, true, caller)
+                    {
+                        return;
+                    }
+                }
+                let Variable::Array(mut items) = result.materialize(row) else {
+                    return;
+                };
+                // A packed row decodes into an owned array. Reuse it even
+                // when all its items changed, without a second decode.
+                let values = Rc::make_mut(&mut items).get_mut();
+                if values.len() != old.len() {
+                    return;
+                }
+                for (item, prior) in values.iter_mut().zip(old) {
+                    if *item == *prior {
+                        *item = prior.clone();
+                    }
+                }
+                positions.push(row);
+                lists.push(Variable::Array(items));
+            });
+        }
+        if !lists.is_empty() {
+            Census::domain("mapped item receivers", lists.len(), 0);
+            output.bind_lists(0, positions, lists);
+        }
     }
 
     pub fn collect(&self, output: Data<'a>) -> Leaf<'a> {

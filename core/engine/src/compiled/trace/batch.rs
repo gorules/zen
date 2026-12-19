@@ -7,7 +7,6 @@ use crate::compiled::runtime::{Event, Facts, Reader};
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
-use zen_types::decision::{DecisionNodeKind, DecisionTableHitPolicy, TransformExecutionMode};
 
 pub(super) struct Recorded<'a> {
     sites: Arc<[Sites]>,
@@ -26,14 +25,40 @@ impl<'a> Recorded<'a> {
     }
 
     pub fn level(&self, row: usize) -> Level {
+        self.project(row, false)
+    }
+
+    pub fn project(&self, row: usize, compact: bool) -> Level {
         recorded(
             &self.sites,
             &self.sites[0],
             &self.rows[row],
             self.logs[row].as_ref(),
             &mut Reader::default(),
+            compact,
+            true,
         )
     }
+}
+
+pub(super) fn parents<'a>(
+    root: &Sites,
+    index: usize,
+    previous: &[Option<&Event<'a>>],
+) -> smallvec::SmallVec<[Slot; 4]> {
+    root.parents[index]
+        .iter()
+        .filter_map(|edge| {
+            let parent = edge.slot.0 - 1;
+            let source = previous[parent]?;
+            if let Some(arm) = edge.arm {
+                if !source.facts.first()?.hits.contains(&arm) {
+                    return None;
+                }
+            }
+            Some(parent as Slot)
+        })
+        .collect()
 }
 
 fn recorded<'a>(
@@ -42,42 +67,67 @@ fn recorded<'a>(
     events: &[Event<'a>],
     failed_host: Option<&Variable>,
     reader: &mut Reader,
+    compact: bool,
+    top: bool,
 ) -> Level {
-    let mut level = Level::with_capacity(root.template.clone(), events.len());
+    let inherited = if compact {
+        super::chain::project(root, events, reader, top)
+    } else {
+        None
+    };
+    if inherited.is_some() {
+        let first = &events[0];
+        return Level {
+            template: root.template.clone(),
+            records: vec![Record {
+                slot: (first.site.0 - root.start.0) as Slot,
+                parents: Default::default(),
+                fact: Fact::None,
+                input: Variable::Null,
+                output: reader.get(&first.output),
+                ns: first.ns,
+            }],
+            inherited,
+        };
+    }
+    if compact {
+        crate::compiled::census::Census::domain(
+            "trace explicit transitions",
+            events.len(),
+            size_of::<Record>(),
+        );
+    }
+    let mut level = Level {
+        template: root.template.clone(),
+        records: Vec::with_capacity(events.len()),
+        inherited,
+    };
     let mut previous: Vec<Option<&Event<'a>>> = vec![None; root.parents.len()];
     let mut children = ahash::HashMap::default();
     for event in events {
         let index = event.site.0 - root.start.0;
         let slot = index as Slot;
         let template = root.template.node(slot).expect("recorded graph site");
-        let (kind, attrs) = Kind::of(&template.node);
-        let parents = root.parents[index]
-            .iter()
-            .filter_map(|edge| {
-                let parent = edge.slot.0 - 1;
-                let source = previous[parent]?;
-                if let Some(arm) = edge.arm {
-                    if !source.facts.first()?.hits.contains(&arm) {
-                        return None;
-                    }
-                }
-                Some(parent as Slot)
-            })
-            .collect();
-        let looped =
-            attrs.is_some_and(|a| matches!(a.execution_mode, TransformExecutionMode::Loop));
+        let kind = template.kind;
+        let parents = parents(root, index, &previous);
         let mut observe = |f: &Facts<'a>| {
             let Some(first) = f.children.first() else {
                 return fact(template, f);
             };
             let level = children.entry(f.children.as_ptr()).or_insert_with(|| {
-                let owner = sites.partition_point(|graph| graph.start <= first.site) - 1;
+                let owner = root.children[index].expect("executed linked child");
+                let child = &sites[owner.0];
+                debug_assert!(
+                    first.site >= child.start && first.site.0 - child.start.0 < child.parents.len()
+                );
                 Rc::new(recorded(
                     sites,
-                    &sites[owner],
+                    child,
                     &f.children,
                     failed_host,
                     reader,
+                    compact && !event.failed,
+                    false,
                 ))
             });
             Fact::Sub {
@@ -98,12 +148,12 @@ fn recorded<'a>(
                     .unwrap_or_default(),
                 _ => Fact::None,
             }
-        } else if looped {
+        } else if template.looped {
             Fact::Items(event.facts.iter().map(observe).collect())
         } else {
             event.facts.first().map(&mut observe).unwrap_or_default()
         };
-        level.push(Record {
+        level.records.push(Record {
             slot,
             parents,
             fact,
@@ -132,28 +182,13 @@ pub(super) fn mixed_loops(traces: &Recorded<'_>) -> Vec<bool> {
         return Vec::new();
     }
     let template = &traces.sites[0].template;
-    let paths: Vec<_> = template
-        .nodes
-        .iter()
-        .map(|entry| {
-            let node = entry.as_ref()?;
-            let (Kind::Expression, Some(attrs)) = Kind::of(&node.node) else {
-                return None;
-            };
-            if attrs.pass_through && matches!(attrs.execution_mode, TransformExecutionMode::Loop) {
-                node.items_at.as_deref()
-            } else {
-                None
-            }
-        })
-        .collect();
-    if paths.iter().all(Option::is_none) {
+    if !template.mixed_candidates {
         return Vec::new();
     }
-    let mut shapes = vec![0u8; paths.len()];
+    let mut shapes = vec![0u8; template.nodes.len()];
     for record in traces.rows.iter().flatten() {
-        let slot = record.site.0;
-        if paths[slot].is_none() {
+        let slot = record.site.0 - traces.sites[0].start.0;
+        if !template.node(slot as Slot).is_some_and(NodeT::check_mixed) {
             continue;
         }
         if shapes[slot] == 3 {
@@ -172,19 +207,17 @@ pub(super) fn mixed_loops(traces: &Recorded<'_>) -> Vec<bool> {
 
 fn fact(node: &NodeT, facts: &Facts<'_>) -> Fact {
     let hits = || facts.hits.iter().map(|&index| index as u32).collect();
-    match &node.node.kind {
-        DecisionNodeKind::SwitchNode { .. } => Fact::Branches(hits()),
-        DecisionNodeKind::ExpressionNode { .. } => Fact::Results(
+    match node.kind {
+        Kind::Switch => Fact::Branches(hits()),
+        Kind::Expression => Fact::Results(
             node.exprs
                 .iter()
                 .map(|(_, key)| key.clone())
                 .zip(facts.values.iter())
                 .collect(),
         ),
-        DecisionNodeKind::DecisionTableNode { content } => {
-            if matches!(content.hit_policy, DecisionTableHitPolicy::Collect)
-                || content.outputs.iter().any(|o| o.write_path().1)
-            {
+        Kind::Table => {
+            if node.multiple {
                 Fact::Hits(hits())
             } else {
                 facts

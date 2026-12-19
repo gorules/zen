@@ -3,13 +3,14 @@ use crate::compiled::core::list::{Layout, Positions};
 use crate::compiled::core::special::Specialized;
 use std::cell::OnceCell;
 use std::rc::Rc;
-use zen_expression::lane::{Column, Dictionary, Values};
+use zen_expression::lane::{Column, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
 pub(super) mod nested;
+pub(super) mod packed;
 
 // Names are the runtime's escaped physical paths. Literal names enter at
 // external struct boundaries and are decoded only for literal-member views.
@@ -28,7 +29,9 @@ pub(crate) struct Records<'a> {
     order: Option<Rc<[Field<'a>]>>,
     pub(super) nulled: Option<Rc<[u64]>>,
     dense: OnceCell<Rc<[Variable]>>,
-    exact: OnceCell<bool>,
+    aliases: OnceCell<std::cell::RefCell<packed::Aliases>>,
+    rebuilt: OnceCell<bool>,
+    independent: OnceCell<bool>,
     alive: OnceCell<Option<Vec<u64>>>,
     maker: OnceCell<Option<Maker>>,
     labels: OnceCell<Vec<Box<str>>>,
@@ -142,6 +145,30 @@ impl<'a> Records<'a> {
 
     pub fn ordered_fields(&self) -> &[Field<'a>] {
         self.order.as_deref().unwrap_or(&self.fields)
+    }
+
+    // The final publisher already holds each changing field. Retain just
+    // the layout for those fields until map_fields installs their results.
+    // Insertion slots and decoded caches can otherwise pin the old payload
+    // even after its last use in the program.
+    pub(crate) fn release_payloads(
+        &mut self,
+        slots: impl Iterator<Item = usize>,
+        empty: &Leaf<'a>,
+    ) {
+        self.dense.take();
+        self.aliases.take();
+        self.rebuilt.take();
+        self.nested.take();
+        self.maker.take();
+        for i in slots {
+            self.fields[i].1 = empty.clone();
+        }
+        if let Some(order) = self.order.as_mut().and_then(Rc::get_mut) {
+            for (_, field, _) in order {
+                *field = empty.clone();
+            }
+        }
     }
 
     // A change to a payload must be visible through every insertion-order
@@ -316,7 +343,9 @@ impl<'a> Records<'a> {
             order: None,
             nulled,
             dense: OnceCell::new(),
-            exact: OnceCell::new(),
+            aliases: OnceCell::new(),
+            rebuilt: OnceCell::new(),
+            independent: OnceCell::new(),
             alive: OnceCell::new(),
             maker: OnceCell::new(),
             labels: OnceCell::new(),
@@ -467,24 +496,7 @@ impl<'a> Records<'a> {
         }
     }
 
-    pub fn viewable(&self) -> bool {
-        if let Some(group) = self.nested() {
-            return group.uniform();
-        }
-        // When each present value is valid, its existing presence mask
-        // is already the exact field validity for a Lane struct.
-        self.order.is_none()
-            && *self.exact.get_or_init(|| {
-                self.fields.iter().all(|(_, leaf, present)| {
-                    leaf.validity(self.count())
-                        .iter()
-                        .zip(present.iter())
-                        .all(|(v, p)| p & !v == 0)
-                })
-            })
-    }
-
-    pub(in crate::compiled) fn domain(&self) -> ListView<'_> {
+    fn domain<'s>(&'s self, fields: Vec<(&'s str, Column<'s>)>) -> ListView<'s> {
         let count = self.count();
         let alive = self.alive.get_or_init(|| {
             self.nulled.as_ref().map(|nulled| {
@@ -494,29 +506,9 @@ impl<'a> Records<'a> {
                 bits
             })
         });
-        let fields = if let Some(group) = self.nested() {
-            crate::compiled::census::Census::domain("nested record view", count, 0);
-            group
-                .members
-                .iter()
-                .map(|m| (&*m.name, m.column(count)))
-                .collect()
-        } else {
-            self.fields
-                .iter()
-                .map(|(key, leaf, bits)| {
-                    (
-                        key.as_str(),
-                        Column::with_validity(leaf.materialize_lane_column().values, bits, 0),
-                    )
-                })
-                .collect()
-        };
         ListView {
             fields,
             children: count,
-            offsets: &self.offsets,
-            present: Some((&self.valid, 0)),
             items: alive.as_ref().map(|bits| (bits.as_slice(), 0)),
         }
     }
@@ -576,6 +568,63 @@ impl<'a> Records<'a> {
         Variable::from_object(map)
     }
 
+    fn independent(&self) -> bool {
+        self.order.is_none()
+            && *self.independent.get_or_init(|| {
+                self.fields.iter().enumerate().all(|(slot, (key, _, _))| {
+                    DotPath::plain(key.as_str())
+                        && self.descriptor.record_slot(&self.fields, key) == Some(slot)
+                })
+            })
+    }
+
+    // On compatible layouts, compare flat cells in place. An opaque value
+    // does not hide a later disproof, but prevents us from proving equality.
+    // A sparse insertion rank can differ from its field mask, so comparing
+    // these records requires their effective ordered objects.
+    pub(crate) fn scalar_equal(&self, row: usize, other: &Self, at: usize) -> Option<bool> {
+        let (a, b) = self.range(row)?;
+        let (x, y) = other.range(at)?;
+        if b - a != y - x {
+            return Some(false);
+        }
+        if a == b {
+            return Some(true);
+        }
+        if !self.independent() || !other.independent() || self.fields.len() != other.fields.len() {
+            return None;
+        }
+        let mut complete = true;
+        let mut checked = 0;
+        let result = (a..b).zip(x..y).all(|(i, j)| {
+            let null = self.nulled.as_ref().is_some_and(|bits| Bits::get(bits, i));
+            let other_null = other.nulled.as_ref().is_some_and(|bits| Bits::get(bits, j));
+            if null || other_null {
+                return null == other_null;
+            }
+            self.fields
+                .iter()
+                .zip(&other.fields)
+                .all(|((k, l, p), (name, r, q))| {
+                    if k != name {
+                        complete = false;
+                        return true;
+                    }
+                    checked += 1;
+                    match (Bits::get(p, i), Bits::get(q, j)) {
+                        (false, false) => true,
+                        (true, true) => l.scalar_equal(i, r, j).unwrap_or_else(|| {
+                            complete = false;
+                            true
+                        }),
+                        _ => false,
+                    }
+                })
+        });
+        crate::compiled::census::Census::domain("record comparison fields", checked, 0);
+        (!result || complete).then_some(result)
+    }
+
     // A changed list replaces the entire original. Detect a structural
     // difference without decoding item payloads. Matching keys alone
     // never establish equality (including aliases in later items).
@@ -587,10 +636,10 @@ impl<'a> Records<'a> {
             return true;
         };
         let items = items.borrow();
-        if start == end || items.len() != end - start {
+        if items.len() != end - start {
             return true;
         }
-        let fields = self.fields();
+        let fields = self.ordered_fields();
         (start..end).zip(items.iter()).any(|(i, value)| {
             if self.nulled.as_ref().is_some_and(|mask| Bits::get(mask, i)) {
                 return !matches!(value, Variable::Null);
@@ -599,7 +648,7 @@ impl<'a> Records<'a> {
                 return true;
             };
             let object = object.borrow();
-            fields.iter().any(|(key, _, present)| {
+            fields.iter().rev().any(|(key, _, present)| {
                 if !Bits::get(present, i) {
                     return false;
                 }
@@ -621,29 +670,25 @@ impl<'a> Records<'a> {
         })
     }
 
+    fn decode(&self, item: usize, maker: Option<&Maker>) -> Variable {
+        if let Some(maker) = maker {
+            return self.made(maker, item);
+        }
+        if self.nulled.as_ref().is_some_and(|n| Bits::get(n, item)) {
+            return Variable::Null;
+        }
+        match self.nested() {
+            Some(group) => group.object(item),
+            None => Self::object(self.ordered_fields(), item),
+        }
+    }
+
     pub fn materialize(&self, row: usize) -> Variable {
-        if let Some((start, end)) = self.range(row) {
+        self.range(row).map_or(Variable::Null, |(start, end)| {
+            let maker = self.maker();
             crate::compiled::census::Census::domain("record item objects", end - start, 0);
-        }
-        if let (Some(maker), Some((start, end))) = (self.maker(), self.range(row)) {
-            return Variable::from_array((start..end).map(|item| self.made(maker, item)).collect());
-        }
-        match self.range(row) {
-            Some((start, end)) => Variable::from_array(
-                (start..end)
-                    .map(
-                        |item| match self.nulled.as_ref().is_some_and(|n| Bits::get(n, item)) {
-                            true => Variable::Null,
-                            false => match self.nested() {
-                                Some(group) => group.object(item),
-                                None => Self::object(self.ordered_fields(), item),
-                            },
-                        },
-                    )
-                    .collect(),
-            ),
-            None => Variable::Null,
-        }
+            Variable::from_array((start..end).map(|item| self.decode(item, maker)).collect())
+        })
     }
 
     pub(super) fn dense(&self) -> &Rc<[Variable]> {
@@ -716,14 +761,11 @@ mod tests {
     }
 }
 
-/// A flat member domain plus its parent offsets. The fields, membership,
-/// and parent validity can all have different physical owners. A selected
-/// parent can reference the same domain without copying its children.
+/// The projected children are independent of the parent selection.
+/// A length-only read does not even construct this directory.
 pub(in crate::compiled) struct ListView<'a> {
     pub fields: Vec<(&'a str, Column<'a>)>,
     pub children: usize,
-    pub offsets: &'a [i32],
-    pub present: Option<(&'a [u64], usize)>,
     pub items: Option<(&'a [u64], usize)>,
 }
 
@@ -735,16 +777,6 @@ impl ListView<'_> {
                 len: self.children,
             },
             validity: self.items,
-        }
-    }
-
-    pub fn list<'b>(&'b self, item: &'b Column<'b>) -> Column<'b> {
-        Column {
-            values: Values::List {
-                offsets: self.offsets,
-                child: Dictionary::Column(item),
-            },
-            validity: self.present,
         }
     }
 }

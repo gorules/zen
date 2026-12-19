@@ -21,7 +21,7 @@ fn project(bits: impl ExactSizeIterator<Item = bool>) -> Vec<u64> {
 impl Picked<'_> {
     fn selected_source(&self) -> Option<Column<'_>> {
         match &self.source {
-            Leaf::Input(input) => Some(input.column.resolved()),
+            Leaf::Input(input) => Some(input.column),
             _ => self.source.native_storage(),
         }
     }

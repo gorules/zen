@@ -173,10 +173,7 @@ impl ColumnarOutput<'_> {
         results: Vec<Result<crate::DecisionGraphResponse, Box<EvaluationError>>>,
     ) -> Self {
         let rows = results.len();
-        let (columns, errors) =
-            Shredder::results(results, |response: &crate::DecisionGraphResponse| {
-                &response.result
-            });
+        let (columns, errors) = Shredder::results(results, |response| response.result);
         ColumnarOutput {
             rows,
             columns,
@@ -299,13 +296,14 @@ impl<'a> Results<'a> {
             // Host values and heterogeneous endings can return whole objects.
             // Publish their fields once, here at the public column boundary.
             let mut output = Shredder::new(rows);
-            for row in 0..rows {
-                if errors[row].is_none() {
-                    output.kept(
-                        &super::snapshot::snapshot(data.materialize_row(row)),
-                        0,
-                        row,
-                    );
+            let values = super::snapshot::rows(
+                data,
+                errors.iter().map(|error| error.as_ref().map(|_| ())),
+                true,
+            );
+            for (row, value) in values.into_iter().enumerate() {
+                if let Ok(value) = value {
+                    output.kept(&value, 0, row);
                 }
             }
             output.exact()
@@ -453,22 +451,14 @@ impl CompiledGraph {
         let result = self
             .invoke(&bundle, extensions, input, history, traced)
             .await;
-        let values = result
-            .errors
-            .into_iter()
-            .enumerate()
-            .map(|(row, error)| match error {
-                Some(error) => Err(Self::unshared(error)),
-                None => {
-                    let value = result.data.materialize_row(row);
-                    Ok(if top {
-                        super::snapshot::snapshot(value)
-                    } else {
-                        value
-                    })
-                }
-            })
-            .collect();
+        let values = super::snapshot::rows(
+            result.data,
+            result
+                .errors
+                .into_iter()
+                .map(|error| error.map(Self::unshared)),
+            top,
+        );
         let performance = trace::core::perf_text(start.elapsed().as_nanos() as u64, str::to_owned);
         finish(values, result.traces.as_ref(), &performance)
     }

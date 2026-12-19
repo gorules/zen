@@ -5,6 +5,7 @@ mod bindings;
 mod embed;
 use super::compile::LaneCompiler;
 use super::effect::{Effect, Literal};
+use super::program::RootBinding;
 use super::{Const, Hints, Kind, Program, Term};
 use crate::compiler::CompilerError;
 use crate::functions::{DateMethod, FunctionKind, InternalFunction, MethodKind};
@@ -15,6 +16,12 @@ use crate::variable::VariableType;
 pub(super) use bindings::Link;
 use rust_decimal::Decimal;
 use std::sync::Arc;
+
+// A field at the root must not acquire the meaning of a Lane local,
+// a positional argument, a dotted path or a list-element type hint.
+pub(super) fn record_key(key: &str) -> bool {
+    zen_types::path::DotPath::plain(key) && !key.starts_with(['$', '#']) && !key.contains("[]")
+}
 
 /// Conservative source properties, independent of runtime column types.
 /// A guarded expression can have effects that no row actually executes.
@@ -31,8 +38,15 @@ impl Effects {
     const DRAW: u16 = 1 << 6;
     const GUARDED: u16 = 1 << 7;
     const FAULT: u16 = 1 << 8;
-    const DYNAMIC_DOLLAR: u16 = 1 << 10;
     const NO_FOLD: u16 = 1 << 9;
+    const DYNAMIC_DOLLAR: u16 = 1 << 10;
+    // Discharged by a direct static field access. Keep ROOT even then:
+    // standalone scopes, history, snapshots and alias analysis still
+    // distinguish a root read from a lexical name.
+    const ROOT_SCOPE: u16 = 1 << 11;
+    // An explicit graph write owns its snapshot even if it is relocated
+    // into another region. This bit lives on the output, never on a load.
+    const SNAPSHOT: u16 = 1 << 12;
 
     pub fn reads_environment(self) -> bool {
         self.0 & Self::READ != 0
@@ -40,6 +54,10 @@ impl Effects {
 
     pub fn reads_root(self) -> bool {
         self.0 & Self::ROOT != 0
+    }
+
+    pub fn reads_root_scope(self) -> bool {
+        self.0 & Self::ROOT_SCOPE != 0
     }
 
     pub fn reads_dollar(self) -> bool {
@@ -72,8 +90,12 @@ impl Effects {
         self.0 & (Self::ROOT | Self::DYNAMIC_DOLLAR) != 0
     }
 
-    pub(super) fn reads_built(self) -> bool {
-        self.0 & (Self::ROOT | Self::BUILT) != 0
+    pub(super) fn snapshot(self, exports: Exports) -> bool {
+        self.0 & Self::SNAPSHOT != 0
+            || matches!(
+                exports,
+                Exports::Snapshots | Exports::DynamicDollar | Exports::Object
+            ) && self.0 & (Self::ROOT | Self::BUILT) != 0
     }
 
     pub(super) fn foldable(self) -> bool {
@@ -357,7 +379,7 @@ impl<'a> Capture<'a> {
                 Expr::Pointer(0)
             }
             Node::Root => {
-                self.effects.0 |= Effects::READ | Effects::ROOT;
+                self.effects.0 |= Effects::READ | Effects::ROOT | Effects::ROOT_SCOPE;
                 Expr::Root
             }
             Node::TemplateString(items) => {
@@ -386,6 +408,9 @@ impl<'a> Capture<'a> {
             Node::Member { node, property } => {
                 let base = self.save(node);
                 if let Node::String(field) = property {
+                    if matches!(self.tree[base], Expr::Root) && record_key(field) {
+                        self.effects.0 &= !Effects::ROOT_SCOPE;
+                    }
                     if matches!(node, Node::Identifier("$"))
                         && zen_types::path::DotPath::plain(field)
                     {
@@ -554,6 +579,9 @@ impl<'a> Capture<'a> {
 pub(super) enum Exports {
     None,
     Dollar,
+    // A chained graph with disjoint outputs and static root reads.
+    // Preserve detached results even when no later entry reads '$'.
+    Snapshots,
     DynamicDollar,
     Object,
     Named,
@@ -610,11 +638,17 @@ impl Stages {
             Mode::Outputs { chain } => {
                 let exports = if !chain {
                     Exports::None
-                } else if private_locals
-                    || nested(false)
-                    || roots.iter().any(|(_, id)| id.effects.dynamic_dollar())
-                {
+                } else if private_locals || nested(false) {
                     Exports::DynamicDollar
+                } else if roots.iter().any(|(_, id)| id.effects.dynamic_dollar()) {
+                    if roots
+                        .iter()
+                        .all(|(_, id)| !id.effects.reads_root_scope() && !id.effects.reads_dollar())
+                    {
+                        Exports::Snapshots
+                    } else {
+                        Exports::DynamicDollar
+                    }
                 } else {
                     Exports::Dollar
                 };
@@ -663,6 +697,43 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// No mutation can change the incoming scope and no read needs its
+    /// shape. Physical lowering still has to name every path it consumes.
+    pub(super) fn record_candidate(&self) -> bool {
+        let eligible = |id: &Id| !id.effects.assigns() && !id.effects.reads_root_scope();
+        match &self.input {
+            Input::Single { root, .. } => root.effects.reads_root() && eligible(root),
+            Input::Entries { stages, roots, .. } => {
+                matches!(stages.exports, Exports::None | Exports::Snapshots)
+                    && roots.iter().any(|(_, id)| id.effects.reads_root())
+                    && roots.iter().all(|(_, id)| eligible(id))
+            }
+        }
+    }
+
+    // Graph expressions copy the result when the source contains '$',
+    // including literal keys. Compiling the lexical rule here means a
+    // chain, a projected output and a fused stage all keep the same write.
+    pub(super) fn graph_writes(&mut self, entries: &[(&str, &str)]) {
+        let Input::Entries { roots, .. } = &mut self.input else {
+            unreachable!()
+        };
+        for ((_, root), (_, source)) in roots.iter_mut().zip(entries) {
+            root.effects.0 &= !Effects::BUILT;
+            if source.contains('$') {
+                root.effects.0 |= Effects::SNAPSHOT;
+            }
+        }
+    }
+
+    pub(super) fn snapshots(&self, index: usize) -> bool {
+        // An assembled result can still acquire an alias at a later
+        // descendant store. Region outputs can have hidden stages.
+        matches!(&self.input, Input::Entries { stages, roots, tree }
+            if stages.exports != Exports::Object && tree.exports.is_none()
+                && roots.get(index).is_some_and(|(_, id)| id.effects.snapshot(stages.exports)))
+    }
+
     pub(super) fn local_assignments(&self) -> Option<Vec<&str>> {
         let tree: &Tree = match &self.input {
             Input::Single { tree, .. } => tree,
@@ -771,7 +842,7 @@ impl Plan {
             ..Default::default()
         };
         let root = capture.save(root);
-        LaneCompiler::build(&capture.tree, root, hints, false, 0)
+        LaneCompiler::build(&capture.tree, root, hints, false, 0, RootBinding::Scope)
     }
 
     pub fn single(term: Term, root: &Node, label: u64, types: Option<&TypesProvider>) -> Self {
@@ -847,6 +918,14 @@ impl Plan {
     }
 
     pub fn lower(&self, hints: Option<&Hints>) -> Result<Program, CompilerError> {
+        self.lower_with(hints, RootBinding::Scope)
+    }
+
+    pub(super) fn lower_with(
+        &self,
+        hints: Option<&Hints>,
+        binding: RootBinding,
+    ) -> Result<Program, CompilerError> {
         match &self.input {
             Input::Single { tree, root, .. } => LaneCompiler::build(
                 tree,
@@ -854,12 +933,13 @@ impl Plan {
                 hints,
                 false,
                 self.labels.first().copied().unwrap_or_default(),
+                binding,
             ),
             Input::Entries {
                 stages,
                 tree,
                 roots,
-            } => LaneCompiler::stages(tree, roots, *stages, hints, &self.labels),
+            } => LaneCompiler::stages(tree, roots, *stages, hints, &self.labels, binding),
         }
     }
     pub fn project(&self, indices: &[usize]) -> Option<Self> {
@@ -908,7 +988,7 @@ impl Plan {
         else {
             return None;
         };
-        if !stages.projects_outputs() {
+        if !stages.projects_outputs() || self.snapshots(index) {
             return None;
         }
         let mut id = roots.get(index)?.1;

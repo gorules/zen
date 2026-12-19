@@ -2,9 +2,12 @@ use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::core::escape_seg;
 use super::native::{
     build_results, deep_merge, empty_fact, function_log, place_at, present, result_rows,
-    row_shaped, same_prim, scope_of, sorted_results, veq, vpath, write_variable, Kind, ResultRows,
+    row_shaped, same_prim, sorted_results, veq, vpath, write_variable, Kind, ResultRows,
 };
 use super::value::write_str;
+use crate::compiled::census::Census;
+use crate::compiled::trace::chain::{Edit, Paths, Series, Step};
+use crate::compiled::trace::frozen::{Part, Pending};
 use smallvec::SmallVec;
 use zen_types::variable::Variable;
 
@@ -71,6 +74,7 @@ impl Frontier {
 }
 
 pub(crate) struct RowWriter<'t> {
+    pub(in crate::compiled::trace) pending: Option<Pending>,
     sources: SmallVec<[(&'t str, Variable); 2]>,
     template: &'t Template,
     open: SmallVec<[Slot; 8]>,
@@ -91,6 +95,7 @@ pub(crate) struct RowWriter<'t> {
 impl<'t> RowWriter<'t> {
     pub fn new(template: &'t Template) -> Self {
         Self {
+            pending: None,
             sources: SmallVec::new(),
             template,
             open: SmallVec::new(),
@@ -862,22 +867,19 @@ impl Runs {
         self.timings.push(timings);
     }
 
-    fn paths(&self, base: usize, out: &mut String) {
+    fn paths(&self, base: usize, calls: &[Series], out: &mut String) {
         let body = out.split_off(base);
         let text = |id: usize| &body[self.texts[id].start - base..self.texts[id].end - base];
         out.truncate(base - "\"path\":".len());
         out.push_str("\"iterationPaths\":");
         let long = self.ids.len() >= COLUMNS_FROM;
         if long && self.texts.len() * 2 > self.ids.len() {
+            let mut paths = Paths::default();
+            let mut firsts = self.ids.iter().enumerate();
             let packed = (0..self.texts.len())
                 .map(|id| {
-                    let body = text(id);
-                    let path = super::value::parse(body).ok()?;
-                    if body.contains("\"$runs\"") || body.contains("\"$pick\"") {
-                        super::core::unpack(&path).ok()
-                    } else {
-                        Some(path)
-                    }
+                    let (item, _) = firsts.find(|(_, found)| **found as usize == id)?;
+                    paths.read(calls.get(item), self.timings[item].len(), text(id))
                 })
                 .collect::<Option<Vec<_>>>()
                 .map(|runs| {
@@ -1263,14 +1265,73 @@ impl<'t> RowWriter<'t> {
         }
     }
 
+    // The materialized writer also handles partial paths and siblings.
+    // Verify plain replacements or a pure union directly against the
+    // committed object. No temporary results object, deep merge or diff.
+    fn flat_results(&mut self, node: &NodeT, shown: &Shown<'_>, out: &mut String) -> bool {
+        let (Fact::Results(results), Variable::Object(output)) = (shown.fact, shown.output) else {
+            return false;
+        };
+        if shown.failed || !node.flat || results.len() != node.order.len() {
+            return false;
+        }
+        let output = output.borrow();
+        if !results.iter().all(|(key, value)| {
+            matches!(
+                value,
+                Variable::Bool(_) | Variable::Number(_) | Variable::String(_)
+            ) && output.get_str(key).is_some_and(|v| same_prim(value, v))
+        }) {
+            return false;
+        }
+        if node.pass && (shown.direct || output.len() != results.len()) {
+            let Variable::Object(input) = shown.input else {
+                return false;
+            };
+            let input = input.borrow();
+            let overlap = results
+                .iter()
+                .filter(|(key, _)| input.contains_key_str(key))
+                .count();
+            if output.len() != input.len() + results.len() - overlap
+                || !input.iter().all(|(key, v)| {
+                    output.get(key).is_some_and(|after| same_prim(v, after))
+                        || node
+                            .order
+                            .binary_search_by(|k| {
+                                node.exprs[k.ordinal].1.as_ref().cmp(key.as_str())
+                            })
+                            .is_ok()
+                })
+            {
+                return false;
+            }
+            if shown.direct {
+                self.output_from("input+results", out);
+            } else {
+                self.exact_output("input+results", shown.output, out);
+            }
+        } else if output.len() != results.len() {
+            return false;
+        }
+        Census::domain("trace verified results", results.len(), 0);
+        out.push_str(",\"results\":{");
+        for key in &node.order {
+            out.push_str(&key.prefix);
+            write_variable(&results[key.ordinal].1, true, out);
+        }
+        out.push('}');
+        true
+    }
+
     fn record(&mut self, shown: &Shown<'_>, out: &mut String) -> bool {
         let template = self.template;
         let Some(node) = template.node(shown.slot) else {
             return false;
         };
-        let (kind, attrs) = Kind::of(&node.node);
+        let kind = node.kind;
         let empty = matches!(kind, Kind::Decision | Kind::Expression) && empty_fact(shown.fact);
-        let pass = attrs.is_some_and(|attrs| attrs.pass_through);
+        let pass = node.pass;
         let patch = shown.direct && pass && shown.input.is_object() && shown.output.is_object();
         if shown.direct
             && !shown.failed
@@ -1286,11 +1347,14 @@ impl<'t> RowWriter<'t> {
                 self.empty_loop(out);
                 return ok;
             }
-            return self.facts(kind, attrs, shown, out) && ok;
+            return self.facts(kind, shown, out) && ok;
         }
         // Only expressions need their facts to choose an output base. A child
         // decision can write its entire subtree directly into the final buffer.
         if kind == Kind::Expression && !empty {
+            if self.flat_results(node, shown, out) {
+                return true;
+            }
             if let Some(found) = results_fact(shown.fact) {
                 let mut tail = String::new();
                 let mut bases = Vec::new();
@@ -1366,9 +1430,30 @@ impl<'t> RowWriter<'t> {
             self.empty_loop(out);
             true
         } else {
-            self.facts(kind, attrs, shown, out)
+            self.facts(kind, shown, out)
         };
         ok && chosen != Some("")
+    }
+
+    fn exact_output(
+        &mut self,
+        label: &'static str,
+        output: &Variable,
+        out: &mut String,
+    ) -> Option<&'static str> {
+        let mark = out.len();
+        self.output_from(label, out);
+        if !shorter(output, out.len() - mark - 10) {
+            return Some(label);
+        }
+        let at = out.len();
+        if self.output(output, out) && out.len() - at < at - mark {
+            out.drain(mark..at);
+            None
+        } else {
+            out.truncate(at);
+            Some(label)
+        }
     }
 
     fn chosen(
@@ -1393,30 +1478,30 @@ impl<'t> RowWriter<'t> {
         if by_default {
             return None;
         }
+        // Arrays cannot have object edits. For disjoint flat roots the
+        // input and empty alternatives would both repeat every field.
+        if default == "input"
+            && bases.is_empty()
+            && (matches!(
+                output,
+                Variable::Array(_) | Variable::Number(_) | Variable::Bool(_) | Variable::String(_)
+            ) || disjoint(shown.input, output))
+        {
+            Census::domain("trace direct literals", 1, 0);
+            return (!self.output(output, out)).then_some("");
+        }
         if kind == Kind::Input {
             bases.push(("request", shown.request.clone()));
         }
         bases.push(("input", shown.input.clone()));
         bases.push(("empty", Variable::empty_object()));
         bases.push(("null", Variable::Null));
-        let mark = out.len();
         let exact = bases
             .iter()
             .find(|(_, doc)| veq(doc, output))
             .map(|(label, _)| *label);
         if let Some(label) = exact {
-            self.output_from(label, out);
-            if !shorter(output, out.len() - mark - 10) {
-                return exact;
-            }
-            let mut text = String::new();
-            let ok = self.output(output, &mut text);
-            if ok && text.len() < out.len() - mark {
-                out.truncate(mark);
-                out.push_str(&text);
-                return None;
-            }
-            return exact;
+            return self.exact_output(label, output, out);
         }
         let mut best: Option<(&'static str, String)> = None;
         let mut text = String::new();
@@ -1601,13 +1686,7 @@ impl<'t> RowWriter<'t> {
         ok
     }
 
-    fn facts(
-        &mut self,
-        kind: Kind,
-        attrs: Option<&zen_types::decision::TransformAttributes>,
-        shown: &Shown<'_>,
-        out: &mut String,
-    ) -> bool {
+    fn facts(&mut self, kind: Kind, shown: &Shown<'_>, out: &mut String) -> bool {
         let data = match shown.fact {
             Fact::Data(data) => data,
             _ => &Variable::Null,
@@ -1636,7 +1715,7 @@ impl<'t> RowWriter<'t> {
                 self.table(shown, out)
             }
             Kind::Decision if matches!(shown.fact, Fact::Sub { .. } | Fact::Items(_)) => {
-                self.subs(attrs, shown, out)
+                self.subs(shown, out)
             }
             Kind::Input | Kind::Output | Kind::Custom if matches!(data, Variable::Array(a) if a.borrow().is_empty()) =>
             {
@@ -1673,12 +1752,7 @@ impl<'t> RowWriter<'t> {
         self.rows(shown.slot, rules, out)
     }
 
-    fn subs(
-        &mut self,
-        attrs: Option<&zen_types::decision::TransformAttributes>,
-        shown: &Shown<'_>,
-        out: &mut String,
-    ) -> bool {
+    fn subs(&mut self, shown: &Shown<'_>, out: &mut String) -> bool {
         let is_loop = matches!(shown.fact, Fact::Items(_));
         let subs: Option<SmallVec<[&Level; 1]>> = match shown.fact {
             Fact::Sub { level, .. } => Some(smallvec::smallvec![&**level]),
@@ -1696,15 +1770,19 @@ impl<'t> RowWriter<'t> {
         let input = shown.input;
         let mut items = None;
         let mut scoped = input.clone();
-        match (scope_of(input, attrs), is_loop) {
-            (Some((p, Variable::Array(a))), true) => {
-                out.push_str(",\"items\":");
-                write_str(&p, out);
+        let node = self.template.node(shown.slot).expect("decision site");
+        let selected = node
+            .items_at
+            .as_deref()
+            .and_then(|path| super::native::dotted_get(Some(input), path));
+        match (selected, is_loop) {
+            (Some(Variable::Array(a)), true) => {
+                out.push_str(node.items.as_deref().unwrap());
                 items = Some(a);
             }
-            (Some((p, v)), false) if !veq(&v, input) => {
+            (Some(v), false) if !veq(&v, input) => {
                 out.push_str(",\"scope\":");
-                write_str(&p, out);
+                write_str(node.scope.as_deref().unwrap(), out);
                 scoped = v;
             }
             _ => {}
@@ -1720,19 +1798,49 @@ impl<'t> RowWriter<'t> {
         });
         let mut runs = Runs::default();
         let items = items.as_ref().map(|a| a.borrow());
-        for (i, level) in subs.into_iter().enumerate() {
-            let request = if is_loop {
+        let request = |i: usize| {
+            if is_loop {
                 items
                     .as_ref()
                     .and_then(|a| a.get(i))
                     .unwrap_or(&Variable::Null)
             } else {
                 &scoped
-            };
+            }
+        };
+        let reused = self.reused || matches!(shown.fact, Fact::Sub { reused: true, .. });
+        // At the root no enclosing run needs to inspect the bytes or hoist
+        // timings until the consumer asks for the document. Keep a whole
+        // mapped group together. Irregular children use the ordinary loop.
+        if !shown.failed && (self.pending.is_some() || is_loop && count >= COLUMNS_FROM) {
+            let calls: Option<Vec<_>> = subs
+                .iter()
+                .enumerate()
+                .map(|(i, level)| Series::bind(level, request(i)))
+                .collect();
+            if let Some(calls) = calls {
+                if let Some(pending) = &mut self.pending {
+                    Census::domain("trace deferred children", calls.len(), size_of::<Series>());
+                    pending.push(
+                        out.len(),
+                        Part::Children {
+                            calls,
+                            looped: is_loop,
+                            reused,
+                        },
+                    );
+                } else {
+                    self.children(&calls, is_loop, reused, out);
+                }
+                return true;
+            }
+        }
+        for (i, level) in subs.into_iter().enumerate() {
+            let request = request(i);
             let start = out.len();
             let mut nested = RowWriter::new(&level.template);
             nested.hoist = hoist;
-            nested.reused = self.reused || matches!(shown.fact, Fact::Sub { reused: true, .. });
+            nested.reused = reused;
             ok &= nested.level(level, request, shown.failed && i + 1 == count, out);
             if nested.rows_used() {
                 self.rows.set(true);
@@ -1744,7 +1852,7 @@ impl<'t> RowWriter<'t> {
             }
         }
         match (is_loop, hoist) {
-            (true, true) => self.iterations(runs, out),
+            (true, true) => self.iterations(runs, &[], out),
             (true, false) => out.push(']'),
             (false, true) => {
                 out.push('}');
@@ -1754,11 +1862,39 @@ impl<'t> RowWriter<'t> {
         ok
     }
 
-    fn iterations(&mut self, runs: Runs, out: &mut String) {
+    pub(in crate::compiled::trace) fn children(
+        &mut self,
+        calls: &[Series],
+        looped: bool,
+        reused: bool,
+        out: &mut String,
+    ) {
+        let hoist = looped && calls.len() > 1;
+        let mut runs = Runs::default();
+        for call in calls {
+            let start = out.len();
+            let mut child = RowWriter::new(&call.template);
+            child.hoist = hoist;
+            child.reused = reused;
+            out.push_str("{\"nodes\":[");
+            child.series(call, out);
+            out.push_str("]}");
+            if hoist {
+                runs.push(start, child.timings, out);
+            }
+        }
+        if hoist {
+            self.iterations(runs, calls, out);
+        } else if looped {
+            out.push(']');
+        }
+    }
+
+    fn iterations(&mut self, runs: Runs, calls: &[Series], out: &mut String) {
         let rows = &runs.timings;
         let uniform = runs.texts.len() == 1;
         match runs.texts.as_slice() {
-            [first, _, ..] => runs.paths(first.start, out),
+            [first, _, ..] => runs.paths(first.start, calls, out),
             _ => {
                 out.push_str(",\"iterations\":");
                 push_digits(runs.ids.len(), out);
@@ -1816,7 +1952,7 @@ impl<'t> RowWriter<'t> {
         let from_input = self
             .template
             .node(parent)
-            .is_some_and(|n| Kind::of(&n.node).0 == Kind::Input);
+            .is_some_and(|n| n.kind == Kind::Input);
         if rest.is_empty() {
             // A sibling may have written through an alias since the input
             // node ran. The trace describes the original edge.
@@ -1853,6 +1989,52 @@ impl<'t> RowWriter<'t> {
         }
     }
 
+    fn timing(&mut self, ns: u64) -> Option<u64> {
+        let duration = if self.reused { 0 } else { ns };
+        let timing = self
+            .hoist
+            .then(|| super::core::duration_perf(std::time::Duration::from_nanos(duration)))
+            .and_then(Result::ok);
+        self.timings.extend(timing);
+        timing.is_none().then_some(duration)
+    }
+
+    pub(in crate::compiled::trace) fn series(&mut self, series: &Series, out: &mut String) {
+        let ns = self.timing(series.ns);
+        let node = self.template.node(series.slot).expect("input site");
+        self.append_head(&node.head, ns, None, out);
+        out.push('}');
+        self.inherited(&series.tail, out);
+    }
+
+    fn inherited(&mut self, steps: &[Step], out: &mut String) {
+        Census::domain("trace encoded edits", steps.len(), 0);
+        for step in steps {
+            out.push(',');
+            let ns = self.timing(step.ns);
+            let node = self.template.node(step.slot).expect("inherited site");
+            self.append_head(&node.head, ns, None, out);
+            match &step.edit {
+                Edit::Output => {}
+                Edit::Branches(hits) => {
+                    self.branches(step.slot, hits, out);
+                }
+                Edit::Results(values) => {
+                    if node.pass {
+                        self.output_from("input+results", out);
+                    }
+                    out.push_str(",\"results\":{");
+                    for key in &node.order {
+                        out.push_str(&key.prefix);
+                        values[key.ordinal].write(out);
+                    }
+                    out.push('}');
+                }
+            }
+            out.push('}');
+        }
+    }
+
     pub(crate) fn records(
         &mut self,
         level: &Level,
@@ -1861,6 +2043,14 @@ impl<'t> RowWriter<'t> {
         mixed: &[bool],
         out: &mut String,
     ) -> bool {
+        if let Some(series) = Series::bind(level, request) {
+            if let Some(pending) = &mut self.pending {
+                pending.push(out.len(), Part::Root(series));
+            } else {
+                self.series(&series, out);
+            }
+            return true;
+        }
         let mut outputs: SmallVec<[Option<&Variable>; 8]> =
             SmallVec::from_elem(None, self.template.nodes.len());
         let mut head = String::new();
@@ -1871,13 +2061,7 @@ impl<'t> RowWriter<'t> {
         for (at, record) in level.records.iter().enumerate() {
             let failed =
                 failure.is_some() && at + 1 == total && matches!(record.output, Variable::Null);
-            let duration = if self.reused { 0 } else { record.ns };
-            let timing = self
-                .hoist
-                .then(|| super::core::duration_perf(std::time::Duration::from_nanos(duration)))
-                .and_then(Result::ok);
-            self.timings.extend(timing);
-            let ns = timing.is_none().then_some(duration);
+            let ns = self.timing(record.ns);
             head.clear();
             self.append_head(
                 self.prefix(record.slot, &record.fact),
@@ -1952,6 +2136,9 @@ impl<'t> RowWriter<'t> {
             if let Some(slot) = outputs.get_mut(record.slot as usize) {
                 *slot = Some(&record.output);
             }
+        }
+        if let Some(steps) = &level.inherited {
+            self.inherited(steps, out);
         }
         ok
     }

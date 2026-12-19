@@ -854,7 +854,9 @@ impl CellSet {
                 out,
             ),
             Values::Dict { keys, values } if values.len() <= rows.saturating_mul(2) + 64 => {
-                let dictionary = values.column();
+                // The entire bounded dictionary is classified once. Bind
+                // its own mask here, independently of the outer codes.
+                let dictionary = values.column().resolved();
                 let size = dictionary.len();
                 let mut coded = vec![0u32; size];
                 self.classify(pieces, &dictionary, size, &mut coded, context);

@@ -71,6 +71,9 @@ impl<'c, 'a> Fields<'c, 'a> {
 
 impl<'c, 'a> Json<'c, 'a> {
     pub fn of(leaf: &'c Leaf<'a>) -> Self {
+        if let Leaf::Object(object) = leaf {
+            return Json::Object(Fields::nested(object.group()));
+        }
         if let Leaf::Records(records) = leaf {
             let fields = if let Some(group) = records.nested() {
                 Fields::nested(group)

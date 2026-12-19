@@ -15,6 +15,9 @@ pub(super) fn movement(operation: &'static str, count: usize, width: usize) {
 }
 
 fn freeze<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
+    if let Leaf::Dated(dated) = leaf {
+        return dated.snapshot(freeze);
+    }
     leaf.freeze_with(|_, value| value)
 }
 
@@ -22,7 +25,7 @@ fn freeze<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
 // a null can be a recorded result even when it deletes the destination.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Results<'a> {
-    columns: Rc<[Leaf<'a>]>,
+    columns: Option<Rc<[Leaf<'a>]>>,
     row: usize,
 }
 
@@ -34,13 +37,17 @@ impl<'a> Results<'a> {
 
     pub(super) fn at(columns: &Rc<[Leaf<'a>]>, row: usize) -> Self {
         Self {
-            columns: columns.clone(),
+            columns: Some(columns.clone()),
             row,
         }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = Variable> + use<'_, 'a> {
-        self.columns.iter().map(|leaf| leaf.materialize(self.row))
+        self.columns
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|leaf| leaf.materialize(self.row))
     }
 }
 
@@ -51,9 +58,21 @@ impl<'a> Results<'a> {
 pub(super) struct Writes<'a> {
     pub raw: Vec<Leaf<'a>>,
     pub merged: Vec<(Key, Leaf<'a>)>,
+    pub choice: Option<(kernel::Hits, Vec<Vec<u8>>)>,
+    pub operands: Vec<Vec<Leaf<'a>>>,
 }
 
 pub(super) type Positions = Vec<(usize, Rc<[u64]>)>;
+
+// A plain ranked edit overwrites whole roots. An escaped, dotted or
+// opaque base must retain the insertion-order reconstruction below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ranks {
+    Plain,
+    Ordered,
+}
+
+type Ranked<'a> = (Key, Leaf<'a>, Positions);
 
 #[derive(Debug)]
 enum Source<'a> {
@@ -72,7 +91,7 @@ enum Source<'a> {
     Committed(View<'a>, Vec<(Key, Leaf<'a>)>),
     // The register file supplies insertion ranks as well as the final value
     // for each changed root. A join does not need one copy of each arm.
-    Ranked(View<'a>, Vec<(Key, Leaf<'a>, Positions)>),
+    Ranked(View<'a>, Vec<Ranked<'a>>, Ranks),
     Patch(View<'a>, Data<'a>, Vec<(Key, Leaf<'a>)>),
     Assign(View<'a>, Data<'a>),
     Members {
@@ -279,11 +298,33 @@ impl<'a> View<'a> {
             fields.len(),
             size_of::<(Key, Leaf, Positions)>(),
         );
+        // A ranked write carries the complete committed root and all its
+        // insertion masks, including absence. An immediately shadowed
+        // version contributes nothing to this view. Earlier events still
+        // own their exact view, including the unselected part of a join.
+        let base = match self.0.as_deref() {
+            Some(Source::Ranked(parent, old, _)) if same_roots(old, &fields) => {
+                movement("trace shadowed rank versions", 1, 0);
+                parent
+            }
+            _ => self,
+        };
+        let plain = match base.0.as_deref() {
+            None => true,
+            Some(Source::Ranked(_, _, Ranks::Plain)) => true,
+            Some(Source::Columns(data)) => data.nulls.is_none() && data.fields.plain_trace_fields(),
+            _ => false,
+        };
+        let ranks = if plain && fields.iter().all(|(key, ..)| DotPath::plain(key)) {
+            Ranks::Plain
+        } else {
+            Ranks::Ordered
+        };
         let fields = fields
             .into_iter()
             .map(|(k, v, p)| (k, freeze(&v), p))
             .collect();
-        Self::new(Source::Ranked(self.clone(), fields))
+        Self::new(Source::Ranked(base.clone(), fields, ranks))
     }
 
     fn change(
@@ -321,6 +362,168 @@ impl<'a> View<'a> {
             ),
             Write::Assign => Source::Assign(self.clone(), values),
         })
+    }
+}
+
+impl View<'_> {
+    fn same(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+fn scalar(value: &Variable, expected: &Variable) -> bool {
+    match (value, expected) {
+        (Variable::Bool(a), Variable::Bool(b)) => a == b,
+        (Variable::Number(a), Variable::Number(b)) => a == b,
+        (Variable::String(a), Variable::String(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn same_roots(a: &[Ranked<'_>], b: &[Ranked<'_>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0)
+}
+
+fn ranked_value(field: &Ranked<'_>, row: usize) -> Option<Variable> {
+    field
+        .2
+        .iter()
+        .any(|(_, bits)| Bits::get(bits, row))
+        .then(|| field.1.materialize(row))
+}
+
+impl<'a> Sample<'a> {
+    // A fault can narrow the next instruction to surviving rows. Follow
+    // coordinate changes only. A join, a publication or a missing scatter
+    // row has its own value, even if just one predecessor is still live.
+    fn origin(&self) -> (&View<'a>, usize) {
+        let (mut view, mut row) = (&self.view, self.row);
+        loop {
+            match view.0.as_deref() {
+                Some(Source::Pick(parent, at)) => {
+                    view = parent;
+                    row = at[row];
+                }
+                Some(Source::Scatter(parent, at, part)) => match at.binary_search(&row) {
+                    Ok(local) => {
+                        view = part;
+                        row = local;
+                    }
+                    Err(_) if parent.present() => view = parent,
+                    Err(_) => break,
+                },
+                _ => break,
+            }
+        }
+        (view, row)
+    }
+
+    // A masked join can use an arbitrary predecessor as the source of all
+    // shared roots. When the arms override the same roots, check their
+    // actual selected, committed values against the common parent.
+    pub(crate) fn inherits(&self, prior: &Self) -> bool {
+        if self.row == prior.row && self.view.same(&prior.view) {
+            return true;
+        }
+        let (view, row) = self.origin();
+        let (old, previous_row) = prior.origin();
+        if row != previous_row {
+            return false;
+        }
+        if view.same(old) {
+            return true;
+        }
+        let (
+            Some(Source::Ranked(base, writes, Ranks::Plain)),
+            Some(Source::Ranked(before, previous, Ranks::Plain)),
+        ) = (view.0.as_deref(), old.0.as_deref())
+        else {
+            return false;
+        };
+        base.same(before)
+            && same_roots(writes, previous)
+            && writes.iter().zip(previous).all(|(field, old)| {
+                matches!((ranked_value(field, row), ranked_value(old, row)),
+                    (Some(a), Some(b)) if scalar(&a, &b))
+            })
+    }
+
+    // The writer can inherit a flat result or a non-null root patch only
+    // when the published fields agree with the raw result columns. Caller
+    // proves distinct plain names and, for a patch, an object receiver.
+    pub(crate) fn publishes(
+        &self,
+        prior: &Self,
+        keys: &[(Key, Key)],
+        values: &[Variable],
+        patch: bool,
+    ) -> bool {
+        if self.row != prior.row || keys.len() != values.len() {
+            return false;
+        }
+        let row = self.row;
+        let fields =
+            |data: &Data<'_>| {
+                data.order.is_none()
+                    && data.nulls.is_none()
+                    && data.fields.len() == keys.len()
+                    && data.fields.iter().zip(keys).zip(values).all(
+                        |(((key, leaf), (_, name)), v)| {
+                            key == name && leaf.present_at(row) && scalar(&leaf.materialize(row), v)
+                        },
+                    )
+            };
+        match self.view.0.as_deref() {
+            Some(Source::Ranked(base, writes, Ranks::Plain)) => {
+                let parent = if patch {
+                    base.same(&prior.view)
+                        || matches!(prior.view.0.as_deref(), Some(Source::Ranked(old, fields, Ranks::Plain))
+                            if base.same(old) && same_roots(fields, writes))
+                } else {
+                    !base.present()
+                };
+                parent
+                    && writes.len() == keys.len()
+                    && writes
+                        .iter()
+                        .zip(keys)
+                        .zip(values)
+                        .all(|((field, (_, name)), v)| {
+                            &field.0 == name
+                                && ranked_value(field, row).is_some_and(|x| scalar(&x, v))
+                        })
+            }
+            Some(Source::Columns(data)) => !patch && fields(data),
+            Some(Source::Overlay(base, value)) => {
+                patch
+                    && base.same(&prior.view)
+                    && matches!(value.0.as_deref(), Some(Source::Columns(data)) if fields(data))
+            }
+            Some(Source::Patch(base, data, merged)) => {
+                patch && merged.is_empty() && base.same(&prior.view) && fields(data)
+            }
+            Some(Source::Committed(base, writes)) => {
+                let parent = if patch {
+                    base.same(&prior.view)
+                } else {
+                    !base.present()
+                };
+                parent
+                    && writes.len() == keys.len()
+                    && writes
+                        .iter()
+                        .zip(keys)
+                        .zip(values)
+                        .all(|(((key, leaf), (_, name)), v)| {
+                            key == name && leaf.present_at(row) && scalar(&leaf.materialize(row), v)
+                        })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -513,7 +716,11 @@ impl Reader {
         let mut next = view;
         let mut changed = HashSet::default();
         let mut fields = Vec::new();
-        while let Some(Source::Ranked(parent, writes)) = next.0.as_deref() {
+        let mut ancestors = 0;
+        let mut consulted = 0;
+        while let Some(Source::Ranked(parent, writes, _)) = next.0.as_deref() {
+            ancestors += 1;
+            consulted += writes.len();
             for (key, value, positions) in writes {
                 if changed.insert(key) {
                     if let Some((rank, _)) = positions.iter().find(|(_, bits)| Bits::get(bits, row))
@@ -525,6 +732,10 @@ impl Reader {
             next = parent;
         }
         if let Some(Source::Columns(data)) = next.0.as_deref() {
+            consulted += data
+                .order
+                .as_ref()
+                .map_or(data.fields.len(), |order| order.len());
             if let Some(order) = &data.order {
                 for (rank, (key, bits)) in order.iter().enumerate() {
                     if Bits::get(bits, row) && !changed.contains(key) {
@@ -541,6 +752,8 @@ impl Reader {
                 }
             }
         }
+        movement("trace ranked ancestors", ancestors, 0);
+        movement("trace ranked fields consulted", consulted, 0);
         fields.sort_unstable_by_key(|(rank, ..)| *rank);
         let record = Variable::empty_object();
         for (_, key, value) in fields {
@@ -548,6 +761,27 @@ impl Reader {
         }
         record
     }
+}
+
+// Inherited inputs and graph terminals have a transition but no
+// expression facts, both in a fresh activation and in a caller's mask.
+pub(super) fn pass<'a>(
+    step: &LinkedStep,
+    events: &mut Vec<Event<'a>>,
+    before: &View<'a>,
+    row: usize,
+    ns: u64,
+) {
+    let Some(site) = step.observation.site() else {
+        return;
+    };
+    let transition = step.observation.full() && (step.action.inherit || step.action.terminal);
+    let facts = if transition {
+        Vec::new()
+    } else {
+        vec![Facts::default()]
+    };
+    push(events, site, before, before, row, facts, ns, false);
 }
 
 pub(super) fn push<'a>(
@@ -656,6 +890,44 @@ impl ProbePlan {
     }
 }
 
+// Results and nested events are compact. Failures are owned by the
+// register file, while a selected interval may itself have been gathered
+// from a larger VM frame. Never use the event index as a fault position.
+#[derive(Clone, Copy)]
+pub(super) struct FaultRows<'r> {
+    errors: &'r [Option<Failure>],
+    positions: Option<&'r [usize]>,
+}
+
+impl<'r> FaultRows<'r> {
+    pub fn dense(errors: &'r [Option<Failure>]) -> Self {
+        Self {
+            errors,
+            positions: None,
+        }
+    }
+
+    fn len(self) -> usize {
+        self.positions.map_or(self.errors.len(), <[usize]>::len)
+    }
+
+    fn row(self, local: usize) -> usize {
+        self.positions.map_or(local, |positions| positions[local])
+    }
+
+    fn get(self, local: usize) -> Option<&'r Failure> {
+        self.errors[self.row(local)].as_ref()
+    }
+}
+
+pub(super) struct CallRows<'r> {
+    pub join_entry: bool,
+    pub selected: Option<&'r Rc<[usize]>>,
+    pub outer: Option<&'r [usize]>,
+    pub failures: &'r Faults,
+    pub failed: bool,
+}
+
 pub(super) struct Probes<'a> {
     graph: bool,
     current: View<'a>,
@@ -663,6 +935,16 @@ pub(super) struct Probes<'a> {
 }
 
 impl<'a> Probes<'a> {
+    // A replacing activation reads operands for projected diagnostics
+    // only after its first write. No copy of the input scope is needed.
+    pub fn replacing(current: View<'a>, operands: bool) -> Self {
+        Self {
+            graph: true,
+            current,
+            scope: operands.then(|| Data::empty(0)),
+        }
+    }
+
     pub fn open(
         plan: &ProbePlan,
         parent: &Data<'a>,
@@ -704,6 +986,12 @@ impl<'a> Probes<'a> {
         self.current.clone()
     }
 
+    pub fn replace(&mut self, view: View<'a>) {
+        // All uses after an embedded call are replacements. The enhanced
+        // operand scope is overwritten by the next source before capture.
+        self.current = view;
+    }
+
     pub fn compute(
         &mut self,
         events: &mut [Vec<Event<'a>>],
@@ -713,7 +1001,7 @@ impl<'a> Probes<'a> {
         active: Option<&[usize]>,
         domain: Option<&Domain<'a>>,
         writes: &Writes<'a>,
-        failures: &[Option<Failure>],
+        failures: FaultRows<'_>,
         item_faults: &[Option<usize>],
         ns: u64,
     ) {
@@ -737,34 +1025,30 @@ impl<'a> Probes<'a> {
             if !self.graph && self.scope.is_none() && source.observation.site().is_none() {
                 continue;
             }
-            let Op::Compute(c) = &source.action.op else {
-                unreachable!()
-            };
+            let keys = source.action.op.columns_written();
             let columns = Results::columns(if fused {
                 &values[stage..=stage]
             } else {
                 values
             });
             let count = domain.map_or(rows, |d| d.items.rows);
-            let patch = Data::from_fields(
-                count,
-                c.outputs
-                    .iter()
-                    .cloned()
-                    .zip(columns.iter().cloned())
-                    .collect(),
-            );
             let prior = self.current.clone();
-            if self.graph {
-                self.current = prior.change(source, patch.clone(), domain, &writes.merged);
-            }
-            if let Some(scope) = &mut self.scope {
-                match source.action.publish.mode {
-                    Write::Replace => *scope = patch,
-                    Write::Patch => *scope = scope.patch(&patch),
-                    Write::Assign => {
-                        for (key, value) in patch.fields {
-                            scope.write(key, value);
+            if self.graph || self.scope.is_some() {
+                let patch = Data::from_fields(
+                    count,
+                    keys.iter().cloned().zip(columns.iter().cloned()).collect(),
+                );
+                if self.graph {
+                    self.current = prior.change(source, patch.clone(), domain, &writes.merged);
+                }
+                if let Some(scope) = &mut self.scope {
+                    match source.action.publish.mode {
+                        Write::Replace => *scope = patch,
+                        Write::Patch => *scope = scope.patch(&patch),
+                        Write::Assign => {
+                            for (key, value) in patch.fields {
+                                scope.write(key, value);
+                            }
                         }
                     }
                 }
@@ -772,13 +1056,22 @@ impl<'a> Probes<'a> {
             let Some(site) = source.observation.site() else {
                 continue;
             };
-            let operands = self
-                .scope
-                .as_ref()
-                .map_or_else(Vec::new, |scope| source.observed(scope, None));
+            let operands = if let Some(bound) = writes.operands.get(stage) {
+                source
+                    .observation
+                    .operands()
+                    .unwrap_or_default()
+                    .iter()
+                    .zip(bound.iter().cloned())
+                    .collect()
+            } else {
+                self.scope
+                    .as_ref()
+                    .map_or_else(Vec::new, |scope| source.observed(scope, None))
+            };
             for local in 0..active.map_or(rows, <[usize]>::len) {
                 let row = active.map_or(local, |rows| rows[local]);
-                let fault = failures[row].as_ref();
+                let fault = failures.get(row);
                 if fused && fault.is_some_and(|e| e.stage < stage) {
                     continue;
                 }
@@ -787,7 +1080,9 @@ impl<'a> Probes<'a> {
                 let mut facts = Vec::with_capacity(range.len());
                 let mut skipped = domain.is_none() && failed;
                 for (ordinal, item) in range.enumerate() {
-                    skipped |= item_faults.get(item).is_some_and(|e| *e == Some(stage));
+                    skipped |= item_faults
+                        .get(item)
+                        .is_some_and(|e| e.is_some_and(|at| !fused || at == stage));
                     let mut fact = Facts {
                         skipped,
                         singleton: domain.is_some_and(|d| d.singleton(row)),
@@ -795,8 +1090,16 @@ impl<'a> Probes<'a> {
                         values: Results::at(&columns, item),
                         ..Default::default()
                     };
-                    if source.observation.operands().is_some() && !skipped {
-                        fact.writes = c.outputs.iter().cloned().zip(fact.values.iter()).collect();
+                    if let Some((hits, passes)) = &writes.choice {
+                        fact.hits.extend_from_slice(hits.row(item));
+                        if let Some(flags) = passes.get(item) {
+                            fact.passes = flags.clone();
+                        }
+                    }
+                    if (source.observation.operands().is_some() || writes.choice.is_some())
+                        && !skipped
+                    {
+                        fact.writes = keys.iter().cloned().zip(fact.values.iter()).collect();
                         for &(key, ref value) in &operands {
                             if value.present_at(item) {
                                 fact.operands
@@ -819,6 +1122,190 @@ impl<'a> Probes<'a> {
                     failed,
                 );
             }
+        }
+    }
+}
+
+// A logical frame for one replacing child. Its entry and every subsequent
+// source see precisely the surviving cells from the previous issue. Only
+// the final caller view needs to bridge back to the file's coordinates.
+pub(super) struct ChildTrace<'a> {
+    input: View<'a>,
+    probes: Probes<'a>,
+    events: Vec<Vec<Event<'a>>>,
+    elapsed: u64,
+}
+
+impl<'a> ChildTrace<'a> {
+    pub fn issue(
+        activation: &mut Option<Self>,
+        functions: &[Function],
+        stage: proof::CallStage,
+        caller: &LinkedStep,
+        input: impl FnOnce() -> View<'a>,
+        normalized: bool,
+        enhanced: bool,
+        rows: CallRows<'_>,
+        writes: &Writes<'a>,
+        events: &mut [Vec<Event<'a>>],
+        traces: &mut scratch::Rows<Vec<Event<'a>>>,
+        elapsed: u64,
+    ) -> Option<View<'a>> {
+        let faults = FaultRows {
+            errors: rows.failures,
+            positions: rows.selected.map(AsRef::as_ref),
+        };
+        let len = faults.len();
+        if stage.first {
+            let input = input().pick(rows.selected);
+            let argument = match &caller.action.select {
+                Some(Selector::Path(p)) => input.path(p.path().expect("linked path")),
+                _ => input.clone(),
+            };
+            let view = argument.child(!(normalized && caller.forwarded));
+            let mut nested = traces.take(len);
+            movement("trace child event slots", len, size_of::<Vec<Event>>());
+            if let Some(entry) = stage.entry(functions) {
+                for (local, log) in nested.iter_mut().enumerate() {
+                    pass(entry, log, &view, local, 0);
+                }
+            }
+            // A null selected input is visible at the input node. Its
+            // outgoing edge supplies an empty record to the first body.
+            let view = if rows.join_entry {
+                view.joined(false)
+            } else {
+                view
+            };
+            let operands = enhanced
+                && (stage.operands(functions)
+                    || caller.observation.operands().is_some_and(|p| !p.is_empty()));
+            *activation = Some(Self {
+                input,
+                probes: Probes::replacing(view, operands),
+                events: nested,
+                elapsed: 0,
+            });
+        }
+        let child = activation.as_mut().expect("linked child entry");
+        debug_assert_eq!(child.events.len(), len);
+        debug_assert!(writes.raw.iter().all(|field| field.len() == len));
+        child.elapsed += elapsed;
+        movement("trace child result rows", len, 0);
+        child.probes.compute(
+            &mut child.events,
+            &stage.instruction(functions).step,
+            &[],
+            None,
+            None,
+            None,
+            writes,
+            faults,
+            &[],
+            elapsed,
+        );
+        if !stage.last && !rows.failed {
+            return None;
+        }
+        let terminal = stage.terminal(functions);
+        let raw = child.probes.current();
+        // The terminal sees explicit nulls. Only its silent ending
+        // removes them, before the caller wraps the result.
+        let output = (if stage.ending {
+            raw.joined(true)
+        } else {
+            raw.clone()
+        })
+        .publish(&child.input, &caller.action.publish);
+        let observed = if stage.last
+            && enhanced
+            && caller
+                .observation
+                .operands()
+                .is_some_and(|paths| !paths.is_empty())
+        {
+            let mut data = child.probes.scope.take().expect("observed child result");
+            if stage.ending {
+                data = data.into_ending();
+            }
+            if let Some(path) = &caller.action.publish.path {
+                data = data.into_prefix(path, None);
+            }
+            caller.observed(&data, None)
+        } else {
+            Vec::new()
+        };
+        for (local, log) in child.events.iter_mut().enumerate() {
+            let failed = faults.get(local).is_some();
+            if !failed {
+                if !stage.last {
+                    continue;
+                }
+                if let Some(terminal) = terminal {
+                    pass(terminal, log, &raw, local, 0);
+                }
+            }
+            if let Some(site) = caller.observation.site() {
+                let mut fact = Facts {
+                    skipped: failed,
+                    children: Children::Owned(std::mem::take(log)),
+                    ..Default::default()
+                };
+                if !failed {
+                    for &(key, ref field) in &observed {
+                        if field.present_at(local) {
+                            fact.operands
+                                .push((key.clone(), field.materialize(local).deep_clone()));
+                        }
+                    }
+                }
+                let row = faults.row(local);
+                let event = rows.outer.map_or(row, |at| at[row]);
+                let silent = View::default();
+                let (before, after) = if caller.observation.full() {
+                    (&child.input, &output)
+                } else {
+                    (&silent, &silent)
+                };
+                push(
+                    &mut events[event],
+                    site,
+                    before,
+                    after,
+                    local,
+                    vec![fact],
+                    child.elapsed,
+                    failed,
+                );
+            }
+        }
+        if !stage.last {
+            // Compact in original order. The immutable samples emitted
+            // above still refer to the previous local row numbers.
+            let kept: Rc<[usize]> = (0..len).filter(|&i| faults.get(i).is_none()).collect();
+            movement("trace child survivors", kept.len(), 0);
+            let mut index = 0;
+            child.events.retain(|_| {
+                let keep = faults.get(index).is_none();
+                index += 1;
+                keep
+            });
+            child.input = child.input.pick(Some(&kept));
+            child.probes.replace(raw.pick(Some(&kept)));
+            if !kept.is_empty() {
+                return None;
+            }
+        }
+        traces.recycle(activation.take().unwrap().events);
+        if !stage.last {
+            return None;
+        }
+        if let Some(selected) = rows.selected {
+            let mut view = View::default();
+            view.scatter(selected, output);
+            Some(view)
+        } else {
+            Some(output)
         }
     }
 }

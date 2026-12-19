@@ -3,15 +3,15 @@ use crate::compiled::host::graph::graph::{DecisionGraph, StableDiDecisionGraph a
 use crate::compiled::pinning::Located;
 use crate::compiled::runtime::lookup::{Cell, Lookup, Mode, Rule};
 use crate::compiled::runtime::{
-    Body, Choice, Compute, Data, Edge, Key, Map, Observation, Op, Publish, Selector, Site, Slot,
-    Source, Step, Test, Write,
+    Body, Choice, Compute, Data, Edge, HistoryRead, Key, Map, Observation, Op, Publish, Selector,
+    Site, Slot, Source, Step, Test, Write,
 };
 use crate::compiled::switches::SWITCHES;
 use petgraph::prelude::NodeIndex;
 use petgraph::visit::EdgeRef;
 use petgraph::{Incoming, Outgoing};
 use std::sync::Arc;
-use zen_expression::lane::{LaneProgram, SourceInfo};
+use zen_expression::lane::LaneProgram;
 use zen_expression::{ExpressionKind, IsolateError};
 use zen_types::decision::{
     DecisionNode, DecisionNodeKind as Kind, DecisionTableContent, DecisionTableHitPolicy,
@@ -128,11 +128,6 @@ fn edges(graph: &Graph, id: NodeIndex) -> Vec<Edge> {
         .collect()
 }
 
-fn history(source: &str, unary: bool) -> bool {
-    let reads = SourceInfo::reads(source, unary);
-    reads.nodes || reads.root
-}
-
 fn lower(
     step: &mut Step<Target>,
     node: &DecisionNode,
@@ -146,7 +141,7 @@ fn lower(
             // JavaScript receives serialized values. A custom handler gets
             // the live nested handles and may also return one of them.
             step.by_value = matches!(node.kind, Kind::FunctionNode { .. });
-            step.action.history = true;
+            step.action.history.body = HistoryRead::Whole;
             Op::Host(step.observation.site().expect("node coordinate"))
         }
         Kind::ExpressionNode { content } => {
@@ -171,7 +166,7 @@ fn lower(
                     if s.condition.is_empty() {
                         return Test::Always;
                     }
-                    step.action.history |= history(&s.condition, false);
+                    projection::history(&mut step.action.history.body, &s.condition, false);
                     match LaneProgram::located(
                         &s.condition,
                         ExpressionKind::Standard,
@@ -196,6 +191,7 @@ fn lower(
             })
         }
     };
+    step.action.resolve_history();
     Ok(())
 }
 
@@ -206,7 +202,7 @@ fn transform(
 ) -> Result<(), IsolateError> {
     let looped = matches!(attrs.execution_mode, TransformExecutionMode::Loop);
     if let Some(field) = &attrs.input_field {
-        step.action.history = history(field, false);
+        projection::history(&mut step.action.history.selector, field, false);
         let program = LaneProgram::located(field, ExpressionKind::Standard, Located::input(id))?;
         step.action.select = Some(if program.path().is_some() {
             Selector::Path(program.into())
@@ -242,8 +238,9 @@ fn expression(
         .filter(|e| !e.key.is_empty() && !e.value.is_empty())
         .map(|e| (e.key.as_ref(), e.value.as_ref()))
         .collect();
-    let selector_history = step.action.history;
-    step.action.history |= entries.iter().any(|(_, source)| history(source, false));
+    for (_, source) in &entries {
+        projection::history(&mut step.action.history.body, source, false);
+    }
     let labels: Vec<_> = entries
         .iter()
         .map(|(key, _)| Located::expression(id, key))
@@ -258,29 +255,24 @@ fn expression(
     });
     let (program, outputs) = if entries.is_empty() {
         (LaneProgram::standard("{}")?, Vec::new())
-    } else if entries.len() == 1 && !overlap {
-        let (key, source) = entries[0];
-        (
-            LaneProgram::located(source, ExpressionKind::Standard, labels[0])?,
-            vec![Key::from(key)],
-        )
     } else if overlap {
         (LaneProgram::compile_object(&entries, &labels)?, Vec::new())
     } else {
         (
-            LaneProgram::compile_many_located(&entries, true, &labels)?,
+            LaneProgram::compile_writes(&entries, &labels)?,
             entries.iter().map(|(key, _)| Key::from(*key)).collect(),
         )
     };
     let program = crate::compiled::runtime::Expression::from(program);
-    if step.action.history && !selector_history && !outputs.is_empty() && !program.shared() {
-        step.action.history_fields = projection::history(&entries);
+    if step.action.history.body.needed() && outputs.is_empty() {
+        // Ordered object assembly can write through an earlier alias.
+        step.action.history.body = HistoryRead::Whole;
     }
     Ok(Op::Compute(Compute { program, outputs }))
 }
 
 fn cell(step: &mut Step<Target>, source: &str, unary: bool, label: u64, stage: usize) -> Cell {
-    step.action.history |= history(source, unary);
+    projection::history(&mut step.action.history.body, source, unary);
     let kind = if unary {
         ExpressionKind::Unary
     } else {

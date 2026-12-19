@@ -3,8 +3,12 @@
 //! the same field always receives a different register, including in-place
 //! policy writes. Only the last visible version escapes the block.
 mod branches;
+mod inline;
 pub(in crate::compiled::runtime) use branches::{Branch, Masked};
+use inline::Code;
+pub(super) use inline::Inline;
 
+use super::effects::{Retention, Storage};
 use super::scratch::Bound;
 use super::*;
 use crate::compiled::leaf::{Bits, Leaf};
@@ -14,6 +18,25 @@ use zen_types::path::DotPath;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Reg(pub(super) usize);
+
+#[derive(Default)]
+enum RecordRequirement {
+    #[default]
+    Lexical,
+    Independent,
+}
+
+impl RecordRequirement {
+    fn include(&mut self, program: &Expression) {
+        if program.record_roots() {
+            *self = Self::Independent;
+        }
+    }
+
+    fn admits(&self, input: &Data<'_>) -> bool {
+        matches!(self, Self::Lexical) || input.fields.record_layout()
+    }
+}
 
 // A physical argument is just the register for each distinct read. Site
 // indices, length proofs and hint mappings stay on the expression.
@@ -63,6 +86,8 @@ enum StoreMode {
 
 struct Store {
     reg: Reg,
+    // A later operand and the carried version may both escape.
+    record: Storage,
     // Only the first definition of a visible path allocates its position.
     // It exports the final version, which can be a later definition.
     publish: Option<Reg>,
@@ -71,9 +96,84 @@ struct Store {
     mode: StoreMode,
 }
 
+enum Programs {
+    Compute(Arguments),
+    // Use the source stage for both tests and values. An invalid or
+    // empty cell has no Lane operands even when it is selected.
+    Choice(Box<[Option<Arguments>]>),
+}
+
+fn choose<'a>(
+    cells: &[Option<Arguments>],
+    choice: &Choice,
+    file: &File<'a>,
+    kernel: &mut Kernel<'_, 'a>,
+    active: Option<&Rc<[usize]>>,
+    domain: Option<&Domain<'a>>,
+    observed: &mut observation::Writes<'a>,
+) -> Leaf<'a> {
+    let mut hits = kernel::Hits::empty(true, file.rows);
+    let prior = kernel.failures.count();
+    let at = active.map_or_else(|| (0..file.rows).collect(), |a| a.to_vec());
+    let passes = kernel.route(
+        choice,
+        file.rows,
+        at,
+        kernel.enhanced,
+        |k, p, rows, stage, suppress| {
+            let args = cells[stage].as_ref().expect("linked predicate");
+            Census::domain("register choice predicate", rows.len(), 0);
+            #[cfg(test)]
+            inspect::column(inspect::ColumnEvent::Operand {
+                reads: args.columns.to_vec(),
+                rows: rows.len(),
+            });
+            args.evaluate(k, p, file, Some(rows), stage, suppress)
+        },
+        |row, arm| hits.push(row, arm),
+    );
+    // A member match tests the entire sibling set before committing
+    // values. Even a value fault at item zero must not take precedence
+    // over a later sibling's predicate fault.
+    if let Some(domain) = domain.filter(|_| kernel.failures.count() != prior) {
+        let kernel::Hits::First(arms) = &mut hits else {
+            unreachable!()
+        };
+        // Faults arrive in item order. Earlier issues transferred all
+        // their item errors before narrowing the next live selection.
+        let mut through = 0;
+        for (i, fault) in kernel.failures.iter().enumerate() {
+            if i >= through && fault.is_some() {
+                let range = domain.range(domain.offsets.owner(i));
+                through = range.end;
+                Census::domain("choice cancelled items", range.len(), 0);
+                arms[range].fill(None);
+            }
+        }
+    }
+    let result = kernel.values(choice, file.rows, &hits, |k, p, rows, stage| {
+        let args = cells[stage].as_ref().expect("linked value");
+        let count = rows.map_or(file.rows, <[usize]>::len);
+        Census::domain("register choice value", count, 0);
+        #[cfg(test)]
+        inspect::column(inspect::ColumnEvent::Operand {
+            reads: args.columns.to_vec(),
+            rows: count,
+        });
+        args.evaluate(k, p, file, rows, stage, false)
+    });
+    if kernel.trace {
+        observed.choice = Some((hits, passes));
+    }
+    #[cfg(test)]
+    inspect::committed();
+    result
+}
+
 pub(super) struct Issue {
     project: Vec<(Reg, Key, Reg)>,
-    inputs: Arguments,
+    inputs: Programs,
+    observed: Vec<Box<[Reg]>>,
     // When a patch may merge a pre-existing value, retain the original
     // stage bindings. They share the same versions, stores and lifetime.
     stages: Vec<Arguments>,
@@ -85,7 +185,7 @@ pub(super) struct Issue {
 #[derive(Default)]
 struct Linear {
     reject: bool,
-    objects: layout::Slots,
+    objects: smallvec::SmallVec<[(usize, Storage); 4]>,
     separate: layout::Slots,
     overwritten: smallvec::SmallVec<[(usize, Reg); 2]>,
 }
@@ -93,8 +193,11 @@ struct Linear {
 #[derive(Default)]
 pub(super) struct Block {
     admission: layout::Site<Linear>,
+    record: RecordRequirement,
     operands: layout::Site<layout::Reads>,
     pub probes: observation::ProbePlan,
+    pub members: Option<Box<Members>>,
+    scope_probes: bool,
     pub inplace: bool,
     imports: HashMap<Key, Reg>,
     optional: HashSet<Reg>,
@@ -105,7 +208,7 @@ pub(super) struct Block {
     // Guard the assumptions used to resolve paths before executing Lane.
     destinations: HashMap<Key, bool>,
     ancestors: HashSet<Prefix>,
-    retain: HashSet<Key>,
+    retain: HashMap<Key, Storage>,
     pub issues: Vec<Issue>,
     registers: usize,
     replace: bool,
@@ -115,6 +218,52 @@ pub(super) struct Block {
     exports: HashMap<Key, Reg>,
     repeated: bool,
     dotted_patch: bool,
+}
+
+// Only external reads need parent positions. All other registers address
+// the items of this single collection throughout the block.
+pub(super) struct Members {
+    pub proof: proof::Member,
+    pub residual: bindings::Writer,
+    parents: bindings::Projection,
+    enhanced: bindings::Projection,
+}
+
+// Keep the exact offsets whose item fields passed admission. A plain
+// row binding cannot start a member block or borrow a different list.
+pub(super) struct BoundMembers<'p, 'a> {
+    pub block: BoundBlock<'p, 'a, 'p>,
+    pub domain: Domain<'a>,
+}
+
+impl<'p, 'a> BoundMembers<'p, 'a> {
+    pub fn bind(
+        code: &'p [Instruction],
+        parent: &Data<'a>,
+        group: Option<&Rc<[usize]>>,
+        enhanced: bool,
+    ) -> Option<Self> {
+        let block = code.first()?.block.as_deref()?;
+        let members = block.members.as_deref()?;
+        // The proof covers one slot on the actual parent. A split must
+        // keep its selection on that slot, including validity and offsets.
+        let domain = members.proof.bind(parent)?.open(group)?;
+        let name = members.proof.name();
+        let imports = if enhanced {
+            &members.enhanced
+        } else {
+            &members.parents
+        };
+        let parents = imports.bind(parent, group);
+        let mut scope = if parents.fields.is_empty() {
+            domain.items.clone().prefix_fields(name, None)
+        } else {
+            domain.scope(&parents, name, None)
+        };
+        let code = Code::local(&code[..block.issues.len()]);
+        let block = BoundBlock::admit(block, code, &mut scope, None, plan::Ownership::Take, None)?;
+        Some(Self { block, domain })
+    }
 }
 
 // Independent stores may be selected in advance, in publication order.
@@ -136,10 +285,13 @@ impl Exports {
 
 #[derive(Default)]
 struct Allocator {
+    parents: HashSet<Prefix>,
+    read_parents: HashSet<Prefix>,
     plan: Block,
     // Reads of a projected path share one import or projection until a
     // write to that path or an ancestor invalidates the binding.
     reads: HashMap<Key, Reg>,
+    retained: HashMap<Reg, Storage>,
     last: Vec<usize>,
 }
 
@@ -180,7 +332,9 @@ impl Allocator {
                 self.plan.imports.insert(Key::from(key), reg);
                 reg
             };
-            self.reads.insert(Key::from(key), reg);
+            let key = Key::from(key);
+            self.read_parents.extend(Prefix::ancestors(&key));
+            self.reads.insert(key, reg);
             reg
         };
         self.last[reg.0] = self.plan.issues.len();
@@ -188,26 +342,44 @@ impl Allocator {
     }
 
     fn push(&mut self, op: &Instruction) -> bool {
-        if !op.schedule.linear() {
+        let step = &op.step;
+        if matches!(op.schedule, proof::Schedule::Members) {
+            if !op.release.is_empty() || op.sources().iter().any(|s| s.observation.full()) {
+                return false;
+            }
+            let member = step.proof.member.as_ref().unwrap();
+            if let Some(plan) = &self.plan.members {
+                if &plan.proof != member {
+                    return false;
+                }
+            } else if self.plan.issues.is_empty() {
+                self.plan.members = Some(Box::new(Members {
+                    proof: member.clone(),
+                    residual: Default::default(),
+                    parents: Default::default(),
+                    enhanced: Default::default(),
+                }));
+            } else {
+                return false;
+            }
+        } else if !op.schedule.linear() || self.plan.members.is_some() {
             return false;
         }
-        let step = &op.step;
-        let Op::Compute(c) = &step.action.op else {
-            unreachable!("linear schedule");
-        };
+        let keys = step.action.op.columns_written();
         let mode = step.action.publish.mode;
+        // Repeated stores assign ranks during issue. Dotted patches can
+        // fold siblings into a single slot, so rank them during publication.
+        // A mixed issue can introduce both conditions at once.
+        let dotted_patch = mode == Write::Patch && keys.iter().any(|k| k.contains('.'));
         if mode != Write::Replace
-            && (self.plan.dotted_patch
-                && c.outputs.iter().any(|k| self.plan.exports.contains_key(k))
-                || mode == Write::Patch
-                    && self.plan.repeated
-                    && c.outputs.iter().any(|k| k.contains('.')))
+            && (self.plan.dotted_patch || dotted_patch)
+            && (self.plan.repeated || keys.iter().any(|k| self.plan.exports.contains_key(k)))
         {
             return false;
         }
         if self.plan.dotted_patch
             && mode == Write::Assign
-            && c.outputs.iter().any(|key| key.contains('.'))
+            && keys.iter().any(|key| key.contains('.'))
         {
             // A preceding nested patch may have collapsed the destination
             // to a shared parent. Recheck assignment after publication.
@@ -217,12 +389,16 @@ impl Allocator {
         // computed receiver or forwarding a recursively merged patch calls
         // for a publication boundary. Reads *below* a result are projections.
         let fields = &self.plan.exports;
-        if c.program
-            .reads()
-            .any(|k| fields.keys().any(|w| DotPath::under(w, k)))
+        let mut parent_read = false;
+        step.action.op.expressions(|program, _| {
+            parent_read |= program.reads().any(|k| self.parents.contains(k));
+        });
+        if parent_read
             || mode != Write::Replace
-                && c.outputs.iter().any(|k| {
-                    fields.keys().any(|w| DotPath::nested(w, k))
+                && keys.iter().any(|k| {
+                    self.parents.contains(k.as_ref())
+                        || k.match_indices('.')
+                            .any(|(i, _)| fields.contains_key(&k[..i]))
                         || (mode == Write::Patch
                             && (op.fusion.is_some() || k.contains('.'))
                             && fields.contains_key(k))
@@ -231,28 +407,64 @@ impl Allocator {
             return false;
         }
         let mut project = Vec::new();
-        let inputs = Arguments::link(c.program.columns().expect("linear inputs"), |key| {
-            self.read(key, &mut project)
-        });
-        if !self.plan.replace {
-            self.plan.retain.extend(step.retain.iter().cloned());
+        let mut link = |program: &Expression| {
+            self.plan.record.include(program);
+            Arguments::link(program.columns().expect("linear inputs"), |key| {
+                self.read(key, &mut project)
+            })
+        };
+        let inputs = match &step.action.op {
+            Op::Compute(c) => Programs::Compute(link(&c.program)),
+            Op::Choose(c) => {
+                let mut cells = Vec::with_capacity(c.tests.len() + c.values.len());
+                for test in &c.tests {
+                    cells.push(match test {
+                        Test::Expr(p) => Some(link(p)),
+                        _ => None,
+                    });
+                }
+                for value in &c.values {
+                    cells.push(value.as_ref().map(&mut link));
+                }
+                Programs::Choice(cells.into())
+            }
+            _ => unreachable!("linear schedule"),
+        };
+        // Bind retention to the definition visible at this issue. A prior
+        // replacement may itself have forwarded a structural argument.
+        // Checking the entry layout cannot protect that new version.
+        for Retention(key, mode) in &step.retain {
+            let source = self.plan.exports.get(key).or_else(|| {
+                key.match_indices('.')
+                    .find_map(|(end, _)| self.plan.exports.get(&key[..end]))
+            });
+            if let Some(&reg) = source {
+                let prior = self.retained.entry(reg).or_insert(*mode);
+                *prior = (*prior).max(*mode);
+            } else if !self.plan.replace {
+                let prior = self.plan.retain.entry(key.clone()).or_insert(*mode);
+                *prior = (*prior).max(*mode);
+            }
         }
         if mode == Write::Replace {
             self.reads.clear();
+            self.parents.clear();
+            self.read_parents.clear();
             self.plan.exports.clear();
             self.plan.replace = true;
             self.plan.repeated = false;
             self.plan.dotted_patch = false;
             self.plan.visible = self.plan.issues.len();
         }
-        let mut outputs = Vec::with_capacity(c.outputs.len());
+        let mut outputs = Vec::with_capacity(keys.len());
+        let mut observed = Vec::new();
         let mut stages = Vec::new();
         let guarded = mode == Write::Patch
             && !self.plan.replace
             && op.fusion.is_some()
-            && c.outputs.iter().any(|k| !k.contains('.'));
-        let mut group_patch = false;
-        for (i, key) in c.outputs.iter().enumerate() {
+            && keys.iter().any(|k| !k.contains('.'));
+        self.plan.dotted_patch |= dotted_patch;
+        for (i, key) in keys.iter().enumerate() {
             if guarded {
                 let Op::Compute(stage) = &op.stages()[i].action.op else {
                     unreachable!()
@@ -262,14 +474,12 @@ impl Allocator {
                     |k| self.read(k, &mut project),
                 ));
             }
-            let dotted = mode == Write::Patch && key.contains('.');
-            self.plan.dotted_patch |= dotted;
+            let dotted = dotted_patch && key.contains('.');
             if !self.plan.replace {
                 self.plan.ancestors.extend(Prefix::ancestors(key));
                 *self.plan.destinations.entry(key.clone()).or_default() |= dotted;
             }
             let store = if dotted {
-                group_patch = op.fusion.is_none();
                 StoreMode::Nested
             } else if mode == Write::Patch {
                 let merge = if let Some(&old) = self.reads.get(key) {
@@ -289,19 +499,36 @@ impl Allocator {
                 StoreMode::Direct
             };
             let reg = self.alloc();
-            self.reads.retain(|path, _| !DotPath::nested(path, key));
+            // Most policy fields are siblings. Invalidate a projected
+            // subtree only when that receiver has actually been read.
+            if self.read_parents.remove(key.as_ref()) {
+                self.reads.retain(|path, _| !DotPath::under(path, key));
+            }
+            for (end, _) in key.match_indices('.') {
+                self.reads.remove(&key[..end]);
+            }
             self.reads.insert(key.clone(), reg);
+            self.parents.extend(Prefix::ancestors(key));
+            if !op.stages().is_empty() {
+                self.observe(&op.stages()[i], &mut observed);
+            }
             let first = self.plan.exports.insert(key.clone(), reg).is_none();
             self.plan.repeated |= !first;
             outputs.push(Store {
                 reg,
+                record: Storage::Borrowed,
                 mode: store,
                 publish: first.then_some(reg),
             });
         }
+        // Lowering and fusion emit only disjoint patch outputs.
+        debug_assert!(!self.plan.dotted_patch || !self.plan.repeated);
+        if op.stages().is_empty() {
+            self.observe(step, &mut observed);
+        }
         if guarded {
             let mut paths = Some(Vec::new());
-            for (store, key) in outputs.iter().zip(&c.outputs) {
+            for (store, key) in outputs.iter().zip(keys) {
                 if let StoreMode::Merge(Some(reg)) = store.mode {
                     if !self.plan.optional.contains(&reg) {
                         paths = None;
@@ -315,31 +542,79 @@ impl Allocator {
         self.plan.issues.push(Issue {
             project,
             inputs,
+            observed,
             stages,
             outputs,
-            group_patch,
+            group_patch: dotted_patch && op.fusion.is_none(),
             retire: vec![],
         });
         true
     }
 
-    fn finish(mut self, code: &[Instruction]) -> Block {
-        self.plan.probes = observation::ProbePlan::link(code.iter().flat_map(Instruction::sources));
+    fn observe(&mut self, step: &LinkedStep, observed: &mut Vec<Box<[Reg]>>) {
+        if self.plan.scope_probes {
+            return;
+        }
+        // Enhanced capture follows publication. Bind to that version when
+        // possible. Whole records and observation-only paths retain the
+        // existing scope projection without widening ordinary execution.
+        let keys = step.observation.operands().unwrap_or_default();
+        if keys.is_empty() {
+            observed.push(Box::default());
+            return;
+        }
+        let fields: Option<Box<[Reg]>> = keys
+            .iter()
+            .map(|key| self.reads.get(key).copied())
+            .collect();
+        if let Some(fields) = fields.filter(|_| step.action.publish.mode == Write::Assign) {
+            for reg in &fields {
+                self.last[reg.0] = self.plan.issues.len();
+            }
+            observed.push(fields);
+        } else {
+            self.plan.scope_probes = true;
+        }
+    }
+
+    fn finish(mut self, code: Code<'_>) -> Block {
+        let outer = code.outer();
+        if !code.replacing() {
+            self.plan.probes =
+                observation::ProbePlan::link(outer.iter().flat_map(Instruction::sources));
+        }
+        if let Some(member) = &mut self.plan.members {
+            for key in self.plan.imports.keys() {
+                if !DotPath::under(key, member.proof.name()) {
+                    member.parents.add(key);
+                }
+            }
+            member.enhanced = member.parents.clone();
+            if self.plan.scope_probes {
+                for source in outer.iter().flat_map(Instruction::sources) {
+                    for key in source.observation.operands().into_iter().flatten() {
+                        if !DotPath::under(key, member.proof.name()) {
+                            member.enhanced.add(key);
+                        }
+                    }
+                }
+            }
+            member.residual =
+                bindings::Writer::members(&member.proof, &member.parents, &member.enhanced);
+        }
         self.plan.inplace =
-            code[0].step.plan.input.direct().0 == code.last().unwrap().step.action.dst;
+            outer[0].step.action.src.direct() == Some(outer.last().unwrap().step.action.dst);
         self.plan.registers = self.last.len();
-        for (issue, op) in self
-            .plan
-            .issues
-            .iter_mut()
-            .zip(code)
-            .skip(self.plan.visible)
-        {
-            let Op::Compute(c) = &op.step.action.op else {
-                unreachable!()
-            };
-            for (store, key) in issue.outputs.iter_mut().zip(&c.outputs) {
-                if store.publish.is_some() {
+        for (i, (issue, op)) in self.plan.issues.iter_mut().zip(code.iter()).enumerate() {
+            for (store, key) in issue
+                .outputs
+                .iter_mut()
+                .zip(op.step.action.op.columns_written())
+            {
+                if let Some(&storage) = self.retained.get(&store.reg) {
+                    store.record = storage;
+                }
+                if i >= self.plan.visible && store.publish.is_some() {
                     store.publish = Some(self.plan.exports[key]);
                 }
             }
@@ -365,7 +640,7 @@ impl Block {
             while let Some(op) = code.get(end) {
                 if end != pc {
                     let prev = &code[end - 1].step;
-                    if prev.fork
+                    if prev.fork.is_some()
                         || op.step.action.src.direct() != Some(prev.action.dst)
                         || (op.step.action.dst != prev.action.dst
                             && !op.release.contains(&prev.action.dst))
@@ -381,8 +656,11 @@ impl Block {
             if end == pc {
                 pc += 1;
             } else {
-                let block = alloc.finish(&code[pc..end]);
-                code[pc].block = Some(Box::new(block));
+                // A single mapped issue already owns its domain.
+                if end > pc + 1 || alloc.plan.members.is_none() {
+                    let block = alloc.finish(Code::local(&code[pc..end]));
+                    code[pc].block = Some(Box::new(block));
+                }
                 pc = end;
             }
         }
@@ -398,7 +676,7 @@ impl Block {
                     || self.destinations.get(key) == Some(&true)
                     || key.match_indices('.').any(|(at, _)| {
                         self.destinations.contains_key(&key[..at])
-                            || self.retain.contains(&key[..at])
+                            || self.retain.contains_key(&key[..at])
                     })
                 {
                     plan.reject = true;
@@ -416,8 +694,10 @@ impl Block {
                         plan.overwritten.push((slot, reg));
                     }
                 }
-                if self.retain.iter().any(|path| DotPath::within(path, key)) {
-                    plan.objects.push(slot);
+                if let Some(&storage) = self.retain.get(key) {
+                    plan.objects.push((slot, storage));
+                } else if self.retain.keys().any(|path| DotPath::under(path, key)) {
+                    plan.objects.push((slot, Storage::Shared));
                 }
             }
             if !plan.reject {
@@ -434,8 +714,15 @@ impl Block {
         })
     }
 
-    fn admit(&self, data: &Data<'_>, selected: Option<&[usize]>) -> Option<layout::Bound<Linear>> {
-        if data.nulls.is_some()
+    fn admit(
+        &self,
+        data: &Data<'_>,
+        selected: Option<&[usize]>,
+        joined: bool,
+    ) -> Option<layout::Bound<Linear>> {
+        // A projected record can be absent on some rows. Its first
+        // graph join masks just those rows before operands are opened.
+        if data.nulls.is_some() && (!joined || data.root().is_some())
             || data.tracking.is_some()
             || self.dotted_patch && !self.replace && data.order.is_some()
         {
@@ -444,7 +731,16 @@ impl Block {
         if let Some(root) = data.root() {
             // An opaque record can supply read-only imports. Only the
             // active receivers can fault on an ordinary Lane name read.
-            let irregular = |i| root.read().shape(i).irregular();
+            let irregular = |i| {
+                let shape = root.read().shape(i);
+                // A sole graph edge treats scalars as empty objects. A
+                // list stays a list and can still fault on a named read.
+                if joined {
+                    matches!(shape, crate::compiled::leaf::Shape::List(_))
+                } else {
+                    shape.irregular()
+                }
+            };
             if !self.replace
                 || !self.destinations.is_empty()
                 || data.fields.len() != 1
@@ -456,12 +752,21 @@ impl Block {
                 return None;
             }
         }
+        // A replacing block with no patch before it needs only the
+        // operand positions. Its outputs cannot collide with any input.
+        if self.replace
+            && self.destinations.is_empty()
+            && self.retain.is_empty()
+            && self.guards.is_empty()
+        {
+            return Some(layout::Bound::Inline(Linear::default()));
+        }
         let plan = self.layout(data);
         (!plan.reject
             && !plan
                 .objects
                 .iter()
-                .any(|&i| data.fields[i].1.reconstructs_object()))
+                .any(|&(i, storage)| storage.required(&data.fields[i].1)))
         .then_some(plan)
     }
 }
@@ -475,7 +780,7 @@ enum Access<'s> {
 }
 
 pub(super) struct BoundBlock<'p, 'a, 's> {
-    code: &'p [Instruction],
+    code: Code<'p>,
     block: &'p Block,
     input: Data<'a>,
     access: Access<'s>,
@@ -490,14 +795,46 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
         scope: Option<&'s mut bindings::Scope>,
     ) -> Option<Self> {
         let block = code.first()?.block.as_deref()?;
-        let code = &code[..block.issues.len()];
+        if block.members.is_some() {
+            return None;
+        }
+        let code = Code::local(&code[..block.issues.len()]);
+        Self::admit(block, code, input, selected, ownership, scope)
+    }
+
+    fn admit(
+        block: &'p Block,
+        code: Code<'p>,
+        input: &mut Data<'a>,
+        selected: Option<&Rc<[usize]>>,
+        ownership: plan::Ownership,
+        scope: Option<&'s mut bindings::Scope>,
+    ) -> Option<Self> {
+        let joined = matches!(code.op(0).step.plan.input, plan::Input::Join(..));
+        // Includes composed child code and the indexed writer convention.
+        // The ordinary block guard below handles sole opaque receivers.
+        if !block.record.admits(input) {
+            layout::count("linear root overlay", 1);
+            return None;
+        }
         let index = scope
             .filter(|_| selected.is_none() && !block.replace && block.optional.is_empty())
             .and_then(|scope| scope.refresh(input));
         let access = match index {
+            // The writer index proves exact names, not scalar storage.
+            // A native object can occupy a formerly numeric exact slot.
+            Some(index)
+                if block.retain.iter().any(|(key, storage)| {
+                    index
+                        .slot(key)
+                        .is_some_and(|i| storage.required(&input.fields[i].1))
+                }) =>
+            {
+                return None
+            }
             Some(index) => Access::Indexed(index),
             None => {
-                let Some(layout) = block.admit(input, selected.map(AsRef::as_ref)) else {
+                let Some(layout) = block.admit(input, selected.map(AsRef::as_ref), joined) else {
                     layout::count("linear layout rejected", 1);
                     return None;
                 };
@@ -521,11 +858,15 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
         &self.input
     }
 
+    pub fn prepare_argument(&mut self, call: &bindings::Call, mapped: bool, normalized: bool) {
+        call.prepare(&mut self.input, mapped, normalized);
+    }
+
     pub fn into_input(self) -> Data<'a> {
         self.input
     }
 
-    pub fn code(&self) -> &'p [Instruction] {
+    pub fn code(&self) -> Code<'p> {
         self.code
     }
 
@@ -537,24 +878,49 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
         enhanced: bool,
         scratch: &mut Scratch<'a>,
     ) -> (Live<'p, 'a, 's>, Option<observation::Probes<'a>>) {
-        if matches!(self.code[0].step.plan.input, plan::Input::Join(..)) {
-            self.input = execute::joined(self.input, view);
+        if matches!(self.code.op(0).step.plan.input, plan::Input::Join(..)) {
+            // Admission ruled out array receivers. On a sole dynamic
+            // root a named read on a scalar and on its empty joined
+            // object is equally absent. Keep the original cells. A full
+            // trace still sees the logical join through its frozen view.
+            if self.code.replacing() && self.input.nulls.is_some() {
+                // The linked child joins a nullable projected receiver.
+                // The outer view still describes the unprojected caller.
+                self.input = self.input.into_join();
+            } else if (!trace || view.present() && !enhanced)
+                && self.input.root().is_some_and(Leaf::stable_cells)
+            {
+                Census::domain("joined receiver view", self.input.rows, 0);
+                *view = view.joined(false);
+            } else {
+                self.input = execute::joined(self.input, view);
+            }
         }
         let (plan, index) = match self.access {
             Access::Independent(plan) => (Some(plan), None),
             Access::Indexed(index) => (None, Some(index)),
         };
-        let probes = (trace && self.block.probes.needed(view)).then(|| {
-            observation::Probes::open(
+        let probes = if trace && self.code.replacing() {
+            // A caller with graph transitions already holds the full
+            // immutable view. Projected diagnostics see the replacing
+            // output, never an eager snapshot of the argument.
+            Some(observation::Probes::replacing(
+                view.clone(),
+                enhanced && self.block.scope_probes,
+            ))
+        } else if trace && self.block.probes.needed(view) {
+            Some(observation::Probes::open(
                 &self.block.probes,
                 &self.input,
                 &self.input,
                 view,
                 index.as_deref(),
                 host,
-                enhanced,
-            )
-        });
+                enhanced && self.block.scope_probes,
+            ))
+        } else {
+            None
+        };
         let live = self.block.open(self.code, self.input, plan, index, scratch);
         (live, probes)
     }
@@ -563,14 +929,14 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
 pub(super) fn width(op: &Instruction) -> usize {
     let file = op.step.inputs.as_ref().map_or(0, |layout| layout.width);
     let straight = op.block.as_ref().map_or(0, |b| b.registers);
-    let masked = op.branch.as_ref().map_or(0, |b| b.registers);
-    file.max(straight).max(masked)
+    file.max(straight)
 }
 
 #[derive(Default)]
 pub(super) struct Scratch<'a> {
     width: usize,
     values: Vec<Option<Leaf<'a>>>,
+    members: HashMap<Reg, MemberRead<'a>>,
 }
 
 impl<'a> Scratch<'a> {
@@ -587,26 +953,187 @@ impl<'a> Scratch<'a> {
             "register storage reused",
         );
         values.resize_with(count, || None);
-        File { rows, values }
+        File {
+            rows,
+            values,
+            members: std::mem::take(&mut self.members),
+        }
     }
 
     pub fn release(&mut self, mut file: File<'a>) {
         // Discard optional imports and live registers even on a fault.
         file.values.clear();
         self.values = file.values;
+        file.members.clear();
+        self.members = file.members;
     }
 }
 
 pub(super) struct File<'a> {
     pub rows: usize,
     values: Vec<Option<Leaf<'a>>>,
+    // Only non-direct imports need an activation-local binding. Capturing
+    // the source version here lets its register retire normally.
+    members: HashMap<Reg, MemberRead<'a>>,
+}
+
+struct MemberRead<'a> {
+    source: Leaf<'a>,
+    // A direct date argument also borrows its source until the gather.
+    // It has no member path and never needs a temporary field name.
+    member: Option<(Key, usize)>,
+    normalize: bool,
+    dense: std::cell::OnceCell<Leaf<'a>>,
+}
+
+impl<'a> MemberRead<'a> {
+    fn read(&self, selected: Option<&Rc<[usize]>>) -> Leaf<'a> {
+        let source = selected.map(|at| self.source.pick(at));
+        let leaf = source.as_ref().unwrap_or(&self.source);
+        let mut value = match &self.member {
+            Some((path, start)) => {
+                Census::domain("register member rows", leaf.len(), 0);
+                Data::materialize_member(leaf, &path[*start..])
+            }
+            None => leaf.clone(),
+        };
+        if self.normalize {
+            Census::domain("child argument rows normalized", value.len(), 0);
+            crate::compiled::shred::Normalizer::normalize(&mut value);
+        }
+        value
+    }
 }
 
 impl<'a> File<'a> {
+    fn optional(&self, reg: Reg) -> Option<&Leaf<'a>> {
+        self.values[reg.0].as_ref().or_else(|| {
+            let member = self.members.get(&reg)?;
+            Some(member.dense.get_or_init(|| member.read(None)))
+        })
+    }
+
     pub fn get(&self, reg: Reg) -> &Leaf<'a> {
-        self.values[reg.0]
-            .as_ref()
-            .expect("retired column register")
+        self.optional(reg).expect("retired column register")
+    }
+
+    pub fn deferred(&self, reg: Reg) -> bool {
+        self.values[reg.0].is_none()
+            && self
+                .members
+                .get(&reg)
+                .is_some_and(|m| m.dense.get().is_none())
+    }
+
+    pub fn selected(&self, reg: Reg, at: &Rc<[usize]>) -> Leaf<'a> {
+        if self.deferred(reg) {
+            return self.members[&reg].read(Some(at));
+        }
+        self.get(reg).pick(at)
+    }
+
+    fn retire(&mut self, reg: Reg) -> bool {
+        self.values[reg.0].take().is_some() || self.members.remove(&reg).is_some()
+    }
+
+    fn member(&mut self, dst: Reg, source: Leaf<'a>, path: Key, start: usize) {
+        self.members.insert(
+            dst,
+            MemberRead {
+                source,
+                member: Some((path, start)),
+                normalize: false,
+                dense: Default::default(),
+            },
+        );
+    }
+
+    // A masked call has a private argument register. Preserve a deferred
+    // member through that register until its actual child mask is known.
+    fn lend(&mut self, src: Reg, dst: Reg) {
+        if self.deferred(src) {
+            let member = &self.members[&src];
+            let binding = MemberRead {
+                source: member.source.clone(),
+                member: member.member.clone(),
+                normalize: member.normalize,
+                dense: Default::default(),
+            };
+            self.members.insert(dst, binding);
+        } else {
+            self.values[dst.0] = Some(self.get(src).clone());
+        }
+    }
+
+    fn import(&mut self, dst: Reg, key: &Key, data: &Data<'a>, read: &data::Read) {
+        match read {
+            data::Read::Member(slot, start) => {
+                self.member(dst, data.fields[*slot].1.clone(), key.clone(), *start);
+            }
+            _ => self.values[dst.0] = Some(data.borrowed_operand(key, read, None)),
+        }
+    }
+
+    // Each register here is private to this invocation. A straight
+    // interval consumes its arguments. A branch borrows the handles
+    // into local versions so sibling masks cannot see normalization.
+    fn enter(
+        &mut self,
+        args: &Arguments,
+        _first: &LinkedStep,
+        normalized: bool,
+        rows: usize,
+        strategy: &'static str,
+    ) {
+        let count = args.columns.len();
+        Census::domain(strategy, rows, 0);
+        Census::domain("register child", rows, 0);
+        Census::domain("call argument fields", count, 0);
+        if normalized {
+            Census::domain("call normalized view", count, 0);
+        } else {
+            Census::domain("call normalize fields", count, 0);
+            for reg in args.columns.iter() {
+                if self.deferred(*reg) {
+                    self.members.get_mut(reg).expect("bound argument").normalize = true;
+                    continue;
+                }
+                if self.values[reg.0].is_none() {
+                    self.values[reg.0] = Some(self.get(*reg).clone());
+                    self.members.remove(reg);
+                }
+                use crate::compiled::shred::Normalizer;
+                let value = self.values[reg.0].as_mut().expect("live call operand");
+                if rows < self.rows {
+                    if Normalizer::may_convert(value) {
+                        Census::domain("child argument rows deferred", rows, 0);
+                        Census::domain("child argument rows bypassed", self.rows - rows, 0);
+                        self.members.insert(
+                            *reg,
+                            MemberRead {
+                                source: self.values[reg.0].take().unwrap(),
+                                member: None,
+                                normalize: true,
+                                dense: Default::default(),
+                            },
+                        );
+                    }
+                    continue;
+                }
+                Census::domain("child argument rows normalized", rows, 0);
+                Normalizer::normalize(value);
+            }
+        }
+        #[cfg(test)]
+        {
+            let Op::Compute(c) = &_first.action.op else {
+                unreachable!()
+            };
+            inspect::column(inspect::ColumnEvent::CallInput {
+                keys: c.program.reads().map(Key::from).collect(),
+                rows,
+            });
+        }
     }
 
     fn take(&mut self, reg: Reg) -> Leaf<'a> {
@@ -624,12 +1151,11 @@ impl<'a> File<'a> {
         scratch: &mut Scratch<'a>,
     ) -> Self {
         let mut file = scratch.open(data.rows, registers);
-        let values = &mut file.values;
         if let Some(index) = index {
             Census::domain("writer register imports", imports.len(), 0);
             for (key, &reg) in imports {
                 if !optional.contains(&reg) {
-                    values[reg.0] = Some(index.bind_field(data, key));
+                    file.values[reg.0] = Some(index.bind_field(data, key));
                     #[cfg(test)]
                     inspect::column(inspect::ColumnEvent::Bind(key.clone(), reg));
                 }
@@ -645,28 +1171,29 @@ impl<'a> File<'a> {
                 if !matches!(read, data::Read::Field(_)) && optional.contains(&reg) {
                     continue;
                 }
-                values[reg.0] = Some(data.materialize_operand(key, read));
+                file.import(reg, key, data, read);
                 #[cfg(test)]
                 inspect::column(inspect::ColumnEvent::Bind(key.clone(), reg));
             }
         }
         if let Some(reg) = missing {
-            values[reg.0] = Some(data::absent(data.rows));
+            file.values[reg.0] = Some(data::absent(data.rows));
         }
         file
     }
 }
 
 // Untouched columns have no register traffic. Keep them only when the
-// function's next consumer can see them. Remove overwritten payloads now,
-// retaining positions and, only for sparse updates, their presence masks.
+// function's next consumer can see them. Exact overwrites keep their
+// positions. Only sparse overwrites and repeated stores need rank lookup.
 pub(super) struct Live<'p, 'a, 's> {
     block: &'p Block,
-    code: &'p [Instruction],
+    code: Code<'p>,
     index: Option<&'s mut bindings::Index>,
     file: File<'a>,
     carry: Data<'a>,
-    overwritten: smallvec::SmallVec<[(usize, Key, Reg); 2]>,
+    overwritten: smallvec::SmallVec<[(usize, Reg); 2]>,
+    ranks: HashMap<Key, layout::Slots>,
     separate: layout::Slots,
 }
 
@@ -685,11 +1212,12 @@ impl<'a> Live<'_, 'a, '_> {
         part: Option<usize>,
         kernel: &mut Kernel<'_, 'a>,
         active: Option<&Rc<[usize]>>,
+        domain: Option<&Domain<'a>>,
     ) -> observation::Writes<'a> {
         let (block, code) = (self.block, self.code);
-        let op = &code[i];
+        let op = code.op(i);
         let step = part.map_or(&op.step, |n| &op.stages()[n]);
-        block.issue(i, part, self, step, kernel, active)
+        block.issue(i, part, self, step, kernel, active, domain)
     }
 
     pub fn publish(self, scratch: &mut Scratch<'a>, demand: Option<&bindings::Return>) -> Data<'a> {
@@ -704,7 +1232,7 @@ impl<'a> Live<'_, 'a, '_> {
 impl Block {
     fn open<'p, 'a, 's>(
         &'p self,
-        code: &'p [Instruction],
+        code: Code<'p>,
         data: Data<'a>,
         plan: Option<layout::Bound<Linear>>,
         index: Option<&'s mut bindings::Index>,
@@ -729,6 +1257,7 @@ impl Block {
                 file,
                 carry: data,
                 overwritten: Default::default(),
+                ranks: Default::default(),
                 separate: Default::default(),
                 block: self,
                 code,
@@ -740,32 +1269,31 @@ impl Block {
         } else {
             data
         };
-        let mut overwritten = smallvec::SmallVec::<[(usize, Key, Reg); 2]>::new();
+        let mut overwritten = smallvec::SmallVec::<[(usize, Reg); 2]>::new();
         let mut ordered = self.repeated;
         if let Some(plan) = &plan {
             for &(slot, reg) in &plan.overwritten {
-                let (key, leaf) = &carry.fields[slot];
-                overwritten.push((slot, key.clone(), reg));
+                let (_, leaf) = &carry.fields[slot];
+                overwritten.push((slot, reg));
                 ordered |= leaf.presence(carry.rows).is_some();
             }
         }
         if ordered && carry.order.is_none() {
             carry.order = Some(carry.slots());
         }
-        if !overwritten.is_empty() {
-            // Compact surviving payloads without searching the export map.
-            let mut removed = overwritten.iter().peekable();
-            let mut at = 0;
-            carry.fields.retain(|_| {
-                let take = removed.next_if(|entry| entry.0 == at).is_some();
-                at += 1;
-                !take
-            });
+        let mut ranks = HashMap::<Key, layout::Slots>::default();
+        if let Some(order) = carry.order.as_ref().filter(|_| !overwritten.is_empty()) {
+            for (rank, (key, _)) in order.iter().enumerate() {
+                if self.exports.contains_key(key) {
+                    ranks.entry(key.clone()).or_default().push(rank);
+                }
+            }
         }
         Live {
             file,
             carry,
             overwritten,
+            ranks,
             separate: plan.map_or_else(Default::default, |p| p.separate.clone()),
             block: self,
             code,
@@ -781,15 +1309,13 @@ impl Block {
         step: &LinkedStep,
         kernel: &mut Kernel<'_, 'a>,
         active: Option<&Rc<[usize]>>,
+        domain: Option<&Domain<'a>>,
     ) -> observation::Writes<'a> {
         let file = &mut live.file;
         let issue = &self.issues[i];
-        let Op::Compute(c) = &step.action.op else {
-            unreachable!()
-        };
         if part.unwrap_or(0) == 0 {
             for &(src, ref path, dst) in &issue.project {
-                file.values[dst.0] = Some(Data::materialize_member(file.get(src), path));
+                file.member(dst, file.get(src).clone(), path.clone(), 0);
                 #[cfg(test)]
                 inspect::column(inspect::ColumnEvent::Project {
                     source: src,
@@ -798,39 +1324,59 @@ impl Block {
                 });
             }
         }
-        let (inputs, outputs) = match part {
-            None => (&issue.inputs, issue.outputs.as_slice()),
-            Some(n) => (&issue.stages[n], &issue.outputs[n..=n]),
-        };
+        let outputs = part.map_or(issue.outputs.as_slice(), |n| &issue.outputs[n..=n]);
         let count = active.map_or(file.rows, |s| s.len());
         Census::movement("register issue", count, 0);
-        #[cfg(test)]
-        inspect::issue(step);
-        let values = inputs.evaluate(
-            kernel,
-            &c.program,
-            file,
-            active.map(|rows| rows.as_ref()),
-            0,
-            false,
-        );
-        #[cfg(test)]
-        inspect::column(inspect::ColumnEvent::Issue {
-            reads: inputs.columns.to_vec(),
-            writes: outputs.iter().map(|s| s.reg).collect(),
-            rows: count,
-        });
-        debug_assert_eq!(values.len(), outputs.len());
         let mut observed = observation::Writes::default();
-        for ((store, mut value), key) in outputs.iter().zip(values).zip(&c.outputs) {
-            if let Some(active) = active {
-                value = Leaf::scattered(value, active.clone(), file.rows);
+        let (values, ending, scatter) = match (&issue.inputs, &step.action.op) {
+            (Programs::Compute(args), Op::Compute(c)) => {
+                let inputs = part.map_or(args, |n| &issue.stages[n]);
+                let ending = live.code.enter(i, inputs, file, count);
+                let values = inputs.evaluate(
+                    kernel,
+                    &c.program,
+                    file,
+                    active.map(AsRef::as_ref),
+                    0,
+                    false,
+                );
+                #[cfg(test)]
+                inspect::column(inspect::ColumnEvent::Issue {
+                    reads: inputs.columns.to_vec(),
+                    writes: outputs.iter().map(|s| s.reg).collect(),
+                    rows: count,
+                });
+                (values, ending, active)
             }
-            if kernel.trace {
+            (Programs::Choice(cells), Op::Choose(choice)) => {
+                Census::domain("register choice rows", count, 0);
+                let value = choose(cells, choice, file, kernel, active, domain, &mut observed);
+                // The disjoint-arm mapping already uses file coordinates.
+                (vec![value], false, None)
+            }
+            _ => unreachable!("linked register kernel"),
+        };
+        debug_assert_eq!(values.len(), outputs.len());
+        let compact = kernel.trace && live.code.child(i).is_some();
+        for ((store, mut value), key) in outputs
+            .iter()
+            .zip(values)
+            .zip(step.action.op.columns_written())
+        {
+            if compact {
                 observed.raw.push(value.clone());
             }
+            if let Some(active) = scatter {
+                value = Leaf::scattered(value, active.clone(), file.rows);
+            }
+            if kernel.trace && !compact {
+                observed.raw.push(value.clone());
+            }
+            if ending && !key.contains('.') {
+                value = Data::field(None, &value);
+            }
             if let StoreMode::Merge(merge) = store.mode {
-                let old = merge.and_then(|reg| file.values[reg.0].as_ref());
+                let old = merge.and_then(|reg| file.optional(reg));
                 value = Data::field(old, &value);
                 if kernel.trace && old.is_some() && merge != self.missing {
                     observed.merged.push((key.clone(), value.clone()));
@@ -845,24 +1391,40 @@ impl Block {
                 let mut added = value
                     .presence(file.rows)
                     .unwrap_or_else(|| Bits::ones(file.rows));
-                for (_, mask) in slots.iter_mut().filter(|(k, _)| k == key) {
+                for &rank in live.ranks.get(key).into_iter().flatten() {
+                    let mask = &mut slots[rank].1;
                     for (was, now) in Rc::make_mut(mask).iter_mut().zip(&mut added) {
                         *was &= *now;
                         *now &= !*was;
                     }
                 }
                 if !Bits::none(&added) {
+                    if self.repeated {
+                        live.ranks.entry(key.clone()).or_default().push(slots.len());
+                    }
                     slots.push((key.clone(), added.into()));
                 }
             }
-            file.values[store.reg.0] = Some(value);
+            file.values[store.reg.0] = Some(
+                store
+                    .record
+                    .bind(value, kernel.runner.active_packed_owner()),
+            );
+        }
+        if kernel.enhanced && !self.scope_probes && issue.observed.iter().any(|f| !f.is_empty()) {
+            let stages = part.map_or(issue.observed.as_slice(), |n| &issue.observed[n..=n]);
+            for fields in stages {
+                observed
+                    .operands
+                    .push(fields.iter().map(|&reg| file.get(reg).clone()).collect());
+            }
         }
         if part.is_some_and(|n| n + 1 < issue.stages.len()) {
             return observed;
         }
         let mut retired = 0;
         for &reg in &issue.retire {
-            if file.values[reg.0].take().is_some() {
+            if file.retire(reg) {
                 retired += 1;
                 #[cfg(test)]
                 inspect::column(inspect::ColumnEvent::Retire(reg));
@@ -877,15 +1439,20 @@ impl Block {
     }
 
     pub fn exports(&self, code: &[Instruction]) -> Option<Exports> {
+        self.stores(Code::local(code))
+    }
+
+    fn stores(&self, code: Code<'_>) -> Option<Exports> {
         if self.dotted_patch {
             return None;
         }
         let mut stores = Vec::with_capacity(self.exports.len());
-        for (issue, op) in self.issues.iter().zip(code).skip(self.visible) {
-            let Op::Compute(c) = &op.step.action.op else {
-                unreachable!()
-            };
-            for (store, key) in issue.outputs.iter().zip(&c.outputs) {
+        for (issue, op) in self.issues.iter().zip(code.iter()).skip(self.visible) {
+            for (store, key) in issue
+                .outputs
+                .iter()
+                .zip(op.step.action.op.columns_written())
+            {
                 if let Some(reg) = store.publish {
                     stores.push((key.clone(), reg));
                 }
@@ -902,8 +1469,9 @@ impl Block {
     ) -> Data<'a> {
         let mut output = live.carry;
         let mut index = live.index;
-        for (at, key, reg) in live.overwritten {
-            output.fields.insert(at, (key, live.file.take(reg)));
+        debug_assert!(!self.dotted_patch || index.is_some() || output.order.is_none());
+        for (at, reg) in live.overwritten {
+            *output.fields.leaf_mut(at) = live.file.take(reg);
         }
         if let Some((fields, stores)) =
             demand.and_then(|d| d.exports.as_ref().map(|e| (&d.fields, &e.0)))
@@ -932,12 +1500,13 @@ impl Block {
         // Replay only escaping fields. Nested patches may collapse a whole
         // subtree, and a later sibling can delete a null from that subtree.
         // Keep source patch boundaries for those merges.
-        for (issue, op) in self.issues.iter().zip(live.code).skip(self.visible) {
-            let Op::Compute(c) = &op.step.action.op else {
-                unreachable!()
-            };
+        for (issue, op) in self.issues.iter().zip(live.code.iter()).skip(self.visible) {
             let mut group = Vec::new();
-            for (store, key) in issue.outputs.iter().zip(&c.outputs) {
+            for (store, key) in issue
+                .outputs
+                .iter()
+                .zip(op.step.action.op.columns_written())
+            {
                 let Some(reg) = store.publish else { continue };
                 let Some(value) = live.file.values[reg.0].take() else {
                     continue;
@@ -947,13 +1516,18 @@ impl Block {
                 } else if issue.group_patch {
                     group.push((key.clone(), value));
                 } else if matches!(store.mode, StoreMode::Nested) {
-                    output = output.patch(&Data::one(key.clone(), value));
+                    output = output.into_patch(&Data::one(key.clone(), value));
+                } else if self.dotted_patch {
+                    // The merge above can introduce explicit ranks. Append
+                    // this already-merged value once, in source order.
+                    output.append(key.clone(), value);
                 } else {
                     output.fields.push((key.clone(), value));
                 }
             }
             if !group.is_empty() {
-                output = output.patch(&Data::from_fields(output.rows, group));
+                let patch = Data::from_fields(output.rows, group);
+                output = output.into_patch(&patch);
             }
         }
         debug_assert!(live.file.values.iter().all(Option::is_none));
@@ -1033,14 +1607,17 @@ impl Layout {
     pub fn refresh<'a>(&self, input: &Data<'a>, file: &mut File<'a>) {
         file.rows = input.rows;
         file.values.fill_with(|| None);
+        file.members.clear();
     }
 
     pub fn reference<'a>(&self, file: &mut File<'a>, value: &Leaf<'a>) {
         if let Some(reg) = self.reference {
             file.values[reg.0] = Some(value.clone());
+            file.members.remove(&reg);
         }
         for &reg in &self.members {
             file.values[reg.0] = None;
+            file.members.remove(&reg);
         }
     }
 
@@ -1049,14 +1626,22 @@ impl Layout {
         program: &Expression,
         file: &mut File<'a>,
         data: &Data<'a>,
+        header: Option<kernel::HeaderArgument<'_, 'a>>,
+        checked: Option<&expression::Positions>,
     ) -> Option<&Arguments> {
         let args = self.programs.get(&program.lane().program().id)?;
         let mut positions = None;
-        for (i, (key, &reg)) in program.reads().zip(&args.columns).enumerate() {
-            file.values[reg.0].get_or_insert_with(|| {
-                let reads = positions.get_or_insert_with(|| program.positions(data));
-                data.materialize_operand(key, &reads[i])
-            });
+        for (i, &reg) in args.columns.iter().enumerate() {
+            if header.is_some_and(|header| header.replaces(i)) {
+                continue;
+            }
+            if file.values[reg.0].is_none() && !file.members.contains_key(&reg) {
+                let reads: &expression::Positions = match checked {
+                    Some(checked) => checked,
+                    None => positions.get_or_insert_with(|| program.positions(data)),
+                };
+                file.import(reg, program.key(i), data, &reads[i]);
+            }
         }
         Some(args)
     }
@@ -1075,8 +1660,8 @@ mod access_tests {
             1,
             vec![("x".into(), Leaf::nulls(1)), ("x".into(), Leaf::nulls(1))],
         );
-        assert!(block.admit(&one, None).is_some());
-        assert!(block.admit(&duplicate, None).is_none());
+        assert!(block.admit(&one, None, false).is_some());
+        assert!(block.admit(&duplicate, None, false).is_none());
     }
 
     #[test]
@@ -1090,9 +1675,9 @@ mod access_tests {
             Variable::Bool(true),
             Variable::Null,
         ]);
-        assert!(block.admit(&input, Some(&[0, 2])).is_some());
-        assert!(block.admit(&input, Some(&[1])).is_none());
-        assert!(block.admit(&input, None).is_none());
-        assert!(block.admit(&input, Some(&[2, 0, 0])).is_some());
+        assert!(block.admit(&input, Some(&[0, 2]), false).is_some());
+        assert!(block.admit(&input, Some(&[1]), false).is_none());
+        assert!(block.admit(&input, None, false).is_none());
+        assert!(block.admit(&input, Some(&[2, 0, 0]), false).is_some());
     }
 }

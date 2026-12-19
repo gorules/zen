@@ -54,13 +54,17 @@ impl Shape {
             Values::Any(values) => values.get(row).map_or(Self::Null, Self::of),
             _ if column.null(row) => Self::Null,
             Values::Bool { .. } => Self::Boolean,
-            Values::Scaled { .. } | Values::Dec(_) | Values::I64(_) | Values::F64(_) => {
-                Self::Number
-            }
+            Values::Scaled { .. }
+            | Values::Dec(_)
+            | Values::I64(_)
+            | Values::F64(_)
+            | Values::Decimal128(_)
+            | Values::Float64(_) => Self::Number,
             Values::Text { .. }
             | Values::Utf8 { .. }
             | Values::LargeUtf8 { .. }
-            | Values::Strs(_) => Self::String,
+            | Values::Strs(_)
+            | Values::Temporal(_) => Self::String,
             _ => Self::Other,
         }
     }
@@ -68,7 +72,6 @@ impl Shape {
 
 fn resolve<'a>(mut column: Column<'a>, mut row: usize) -> Option<(Column<'a>, usize)> {
     loop {
-        column = column.resolved();
         if !column.valid(row) {
             return None;
         }
@@ -77,6 +80,54 @@ fn resolve<'a>(mut column: Column<'a>, mut row: usize) -> Option<(Column<'a>, us
         };
         row = column.code(row)?;
         column = values.column();
+    }
+}
+
+// Value equality for merges, not Lane's coercing comparison. A decimal
+// compares numerically and its previous representation survives equality.
+// Unknown cells, including dates and containers, confer no such proof.
+#[derive(PartialEq)]
+enum Scalar<'s> {
+    Null,
+    Number(rust_decimal::Decimal),
+    Bool(bool),
+    Text(&'s str),
+}
+
+impl Leaf<'_> {
+    fn scalar_at(&self, row: usize) -> Option<Scalar<'_>> {
+        let Some((base, at)) = self.origin(row) else {
+            return Some(Scalar::Null);
+        };
+        let Some((column, at)) = resolve(base.native_storage()?, at) else {
+            return Some(Scalar::Null);
+        };
+        Some(match column.values {
+            Values::Any(values) => match values.get(at) {
+                None | Some(Variable::Null) => Scalar::Null,
+                Some(Variable::Number(n)) => Scalar::Number(*n),
+                Some(Variable::Bool(b)) => Scalar::Bool(*b),
+                Some(Variable::String(s)) => Scalar::Text(s.as_ref()),
+                _ => return None,
+            },
+            Values::Bool { .. } => Scalar::Bool(column.boolean(at)?),
+            Values::Scaled { .. }
+            | Values::I64(_)
+            | Values::Dec(_)
+            | Values::F64(_)
+            | Values::Decimal128(_)
+            | Values::Float64(_) => column.number(at).map_or(Scalar::Null, Scalar::Number),
+            Values::Strs(_)
+            | Values::Text { .. }
+            | Values::Utf8 { .. }
+            | Values::LargeUtf8 { .. }
+            | Values::Temporal(_) => column.text(at).map_or(Scalar::Null, Scalar::Text),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn scalar_equal(&self, row: usize, other: &Self, at: usize) -> Option<bool> {
+        Some(self.scalar_at(row)? == other.scalar_at(at)?)
     }
 }
 
@@ -116,6 +167,7 @@ impl Borrowed<'_, '_> {
         };
         match base {
             Leaf::Any(values) => values.get(row).map_or(Shape::Null, Shape::of),
+            Leaf::Object(_) => Shape::Object,
             Leaf::Input(input) => Shape::column(input.column, row),
             Leaf::Typed(array) => Shape::column(array.column(), row),
             Leaf::Records(records) => records
@@ -138,6 +190,9 @@ impl Borrowed<'_, '_> {
         let Some((base, at)) = self.0.origin(row) else {
             return Shape::Null;
         };
+        if let Leaf::Object(object) = base {
+            return object.shape(at, path);
+        }
         if let Leaf::Dated(dated) = base {
             // A dated wrapper is a value boundary even when its raw
             // representation happens to be a native struct.
@@ -210,7 +265,13 @@ fn project<'s>(
     };
     let mut row = row;
     loop {
-        direct &= !matches!(column.resolved().values, Values::Dict { .. });
+        // A scalar cannot satisfy a remaining member path. Reject it
+        // before checking any value-dependent conversion or presence.
+        match column.values {
+            Values::Dict { .. } => direct = false,
+            Values::Struct { .. } | Values::Any(_) => {}
+            _ => return None,
+        }
         (column, row) = resolve(column, row)?;
         match column.values {
             Values::Struct { fields, .. } => {
@@ -224,7 +285,7 @@ fn project<'s>(
                     fields
                         .iter()
                         .rev()
-                        .find(|(name, child)| *name == key.as_ref() && child.resolved().valid(row))?
+                        .find(|(name, child)| *name == key.as_ref() && child.valid(row))?
                         .1
                 };
                 if rest.is_empty() {
@@ -246,6 +307,9 @@ impl Leaf<'_> {
     // selected cell. Dating still owns its conversion and identity rules.
     pub(crate) fn materialize_member_at(&self, row: usize, path: &str) -> Option<Variable> {
         let (base, at) = self.origin(row)?;
+        if let Leaf::Object(object) = base {
+            return object.member(at, path);
+        }
         if let Leaf::Dated(dated) = base {
             if base.read().shape(at) != Shape::Object {
                 return None;

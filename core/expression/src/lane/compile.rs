@@ -12,7 +12,7 @@ use crate::lane::effect::Effect;
 use crate::lane::ops::Ops;
 use crate::lane::program::{
     Binary, ClosureOp, Const, Input, Kind, Layout, Load, LoadCall, MaskId, NumCmp, NumOp,
-    ObjectKey, Op, Operand, Program, Reg, Step, Subject, SwitchOp,
+    ObjectKey, Op, Operand, Program, Reg, RootBinding, Step, Subject, SwitchOp,
 };
 use crate::lexer::{ArithmeticOperator, ComparisonOperator, LogicalOperator, Operator};
 use crate::parser::Node;
@@ -84,6 +84,7 @@ pub struct LaneCompiler<'a> {
     sources: Vec<(String, u32)>,
     shared: Option<Vec<(Shared<'a>, Reg)>>,
     exports: Exports,
+    roots: RootBinding,
     outputs: Vec<Reg>,
     folding: bool,
     label: u64,
@@ -102,6 +103,7 @@ impl<'a> LaneCompiler<'a> {
             sources: Vec::new(),
             shared: None,
             exports: Exports::None,
+            roots: RootBinding::Scope,
             outputs: Vec::new(),
             folding,
             label: 0,
@@ -142,8 +144,10 @@ impl<'a> LaneCompiler<'a> {
         hints: Option<&'a Hints>,
         folding: bool,
         label: u64,
+        binding: RootBinding,
     ) -> Result<Program> {
         let mut compiler = Self::new(tree, hints, folding);
+        compiler.roots = binding;
         compiler.label = label;
         let (out, layout) = match compiler.shaped(root) {
             true => {
@@ -153,6 +157,7 @@ impl<'a> LaneCompiler<'a> {
             false => (compiler.node(root)?, None),
         };
         let mut builder = compiler.stack.pop().unwrap_or_default();
+        builder.program.roots = binding;
         builder.program.out = out;
         builder.program.layout = layout;
         builder.program.writes_env = compiler.writes_env;
@@ -230,10 +235,16 @@ impl<'a> LaneCompiler<'a> {
         stages: Stages,
         hints: Option<&'a Hints>,
         labels: &[u64],
+        binding: RootBinding,
     ) -> Result<Program> {
-        match Self::compile_entries(tree, roots, stages, hints, labels) {
+        let stages = if stages.exports == Exports::Snapshots && binding == RootBinding::Scope {
+            stages.dynamic()
+        } else {
+            stages
+        };
+        match Self::compile_entries(tree, roots, stages, hints, labels, binding) {
             Err(CompilerError::UnexpectedErrorNode) if stages.exports == Exports::Dollar => {
-                Self::compile_entries(tree, roots, stages.dynamic(), hints, labels)
+                Self::compile_entries(tree, roots, stages.dynamic(), hints, labels, binding)
             }
             other => other,
         }
@@ -245,9 +256,11 @@ impl<'a> LaneCompiler<'a> {
         stages: Stages,
         hints: Option<&'a Hints>,
         labels: &[u64],
+        binding: RootBinding,
     ) -> Result<Program> {
         let dynamic = matches!(stages.exports, Exports::DynamicDollar | Exports::Object);
         let mut compiler = Self::new(tree, hints, false);
+        compiler.roots = binding;
         compiler.writes_env = dynamic;
         compiler.shared = (!stages.private_locals).then(Vec::new);
         compiler.exports = stages.exports;
@@ -284,7 +297,10 @@ impl<'a> LaneCompiler<'a> {
                     compiler.top().registers.retire(reg);
                 }
             }
-            if dynamic {
+            let snapshot = root.effects.snapshot(stages.exports);
+            if !dynamic && snapshot {
+                compiler.emit(Op::Snapshot { value: out });
+            } else if dynamic {
                 // Only a descendant written AFTER its parent can change an
                 // earlier value. Reads cached before that write may be stale.
                 let through_parent = roots[..index]
@@ -300,7 +316,7 @@ impl<'a> LaneCompiler<'a> {
                     object,
                     key: Arc::from(key.as_ref()),
                     value: out,
-                    copy: root.effects.reads_built(),
+                    copy: snapshot,
                 });
                 if let Some(shared) = compiler.shared.as_mut() {
                     shared.retain(|(k, _)| !through_parent && !k.reads_dollar());
@@ -316,6 +332,7 @@ impl<'a> LaneCompiler<'a> {
             compiler.outputs.push(out);
         }
         let mut builder = compiler.stack.pop().unwrap_or_default();
+        builder.program.roots = binding;
         builder.program.out = compiler.outputs.last().copied().unwrap_or_default();
         builder.program.outputs = compiler.outputs;
         builder.program.writes_env = compiler.writes_env;
@@ -462,7 +479,7 @@ impl<'a> LaneCompiler<'a> {
     }
 
     fn loaded(&mut self, path: Box<[FetchFastTarget]>, known: Option<Kind>) -> Reg {
-        let key = match Self::path_prefix(&path) {
+        let key = match self.input_prefix(&path) {
             Some((prefix, at)) if at < path.len() => return self.indexed(path, at, prefix, known),
             Some((key, _)) => Some(key),
             None => None,
@@ -470,6 +487,7 @@ impl<'a> LaneCompiler<'a> {
         let share = self
             .shared
             .as_ref()
+            .filter(|_| !matches!(path.first(), Some(FetchFastTarget::Root)))
             .and_then(|_| key.clone())
             .map(Shared::Path);
         if let Some(reg) = self.cached_load(&share) {
@@ -486,6 +504,21 @@ impl<'a> LaneCompiler<'a> {
     fn path_key(path: &[FetchFastTarget]) -> Option<String> {
         let (key, end) = Self::path_prefix(path)?;
         (end == path.len()).then_some(key)
+    }
+
+    // The site addresses the record field. Preserve the original path
+    // for scopes where a local shadows an environment name, or a bare
+    // name faults on a scalar while a root property yields null.
+    fn input_prefix(&self, path: &[FetchFastTarget]) -> Option<(String, usize)> {
+        match path {
+            [FetchFastTarget::Root, FetchFastTarget::String(head), ..]
+                if self.roots == RootBinding::Record && super::plan::record_key(head) =>
+            {
+                let (key, end) = Self::path_prefix(&path[1..])?;
+                (!key.contains("[]")).then_some((key, end + 1))
+            }
+            _ => Self::path_prefix(path),
+        }
     }
 
     fn path_prefix(path: &[FetchFastTarget]) -> Option<(String, usize)> {
@@ -582,6 +615,9 @@ impl<'a> LaneCompiler<'a> {
                 if !DotPath::plain(p) {
                     return None;
                 }
+                if self.roots == RootBinding::Record && matches!(self.tree[*node], Expr::Root) {
+                    return super::plan::record_key(p).then(|| p.to_string());
+                }
                 self.node_key(*node).map(|k| format!("{k}.{p}"))
             }
             Expr::FunctionCall {
@@ -650,11 +686,12 @@ impl<'a> LaneCompiler<'a> {
             Expr::Member { .. } => self
                 .member_fast(node)
                 .filter(|p| {
-                    !matches!(p.first(), Some(FetchFastTarget::Root))
+                    (self.roots == RootBinding::Record
+                        || !matches!(p.first(), Some(FetchFastTarget::Root)))
                         && !p.iter().any(|t| matches!(t, FetchFastTarget::Number(_)))
                 })
                 .map(|p| {
-                    let key = Self::path_key(&p);
+                    let key = self.input_prefix(&p).map(|(key, _)| key);
                     (Load::Path(p.into()), key)
                 }),
             _ => None,
@@ -787,12 +824,6 @@ impl<'a> LaneCompiler<'a> {
             return Ok(self.binary(op, a, b));
         }
 
-        if op == Binary::Equal {
-            if let Some(value) = self.tree.literal(right) {
-                return self.compare_const(left, value, false);
-            }
-        }
-
         let a = self.num_operand(left)?;
         let b = self.num_operand(right)?;
         if let (Binary::Add, Operand::Reg(x), Operand::Reg(y)) = (op, a, b) {
@@ -837,11 +868,15 @@ impl<'a> LaneCompiler<'a> {
         match fused {
             Some((load, key)) => {
                 let memo = match (&key, &value) {
-                    (Some(key), Const::String(text)) if !key.starts_with('$') => Some(Shared::Eq {
-                        not,
-                        key: key.clone(),
-                        text: text.clone(),
-                    }),
+                    (Some(key), Const::String(text))
+                        if !key.starts_with('$') && !load.from_root() =>
+                    {
+                        Some(Shared::Eq {
+                            not,
+                            key: key.clone(),
+                            text: text.clone(),
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(reg) = self.cached_load(&memo) {
@@ -1349,7 +1384,13 @@ impl<'a> LaneCompiler<'a> {
                         self.release(a);
                         self.release(b);
                         let dst = self.alloc();
-                        self.emit(Op::Fetch { dst, a, b, source });
+                        self.emit(Op::Fetch {
+                            dst,
+                            a,
+                            b,
+                            source,
+                            projection: None,
+                        });
                         dst
                     }
                 },
@@ -1561,9 +1602,14 @@ impl<'a> LaneCompiler<'a> {
                     let element_key = self.node_key(unguarded).map(|k| format!("{k}[]"));
                     let guarded = coalesced && self.load_of(unguarded).is_some();
                     let list_node = if guarded { unguarded } else { list_node };
-                    let source = self
-                        .load_of(list_node)
-                        .map(|(load, key)| (load, self.source_site(key)));
+                    let source = self.load_of(list_node).map(|(load, key)| {
+                        let site = if load.from_root() {
+                            self.site(key)
+                        } else {
+                            self.source_site(key)
+                        };
+                        (load, site)
+                    });
                     let list = match source {
                         Some(_) => self.alloc(),
                         None => self.node(list_node)?,
@@ -1666,7 +1712,13 @@ impl<'a> LaneCompiler<'a> {
             };
             let key = self.node_key(*l)?;
             match &subject {
-                Some((_, k)) if *k != key => return None,
+                // The same column spelling does not make a lexical read
+                // equivalent to a root member on the row fallback.
+                Some((prior, k))
+                    if *k != key || prior.effects.reads_root() != l.effects.reads_root() =>
+                {
+                    return None
+                }
                 Some(_) => {}
                 None => subject = Some((*l, key)),
             }
@@ -1704,7 +1756,28 @@ impl<'a> LaneCompiler<'a> {
     fn binary_node(&mut self, left: Id, operator: Operator, right: Id) -> Result<Reg> {
         let simple = |op: Binary| Some(op);
         let op = match operator {
-            Operator::Comparison(ComparisonOperator::Equal) => simple(Binary::Equal),
+            Operator::Comparison(
+                kind @ (ComparisonOperator::Equal | ComparisonOperator::NotEqual),
+            ) => {
+                let not = matches!(kind, ComparisonOperator::NotEqual);
+                if let Some(value) = self.tree.literal(right) {
+                    return self.compare_const(left, value, not);
+                }
+                // A null literal cannot fail or observe evaluation order.
+                // Seal the same single-use test in either operand order.
+                if matches!(self.tree[self.unwrap(right)], Expr::Null) {
+                    return self.compare_const(left, Const::Null, not);
+                }
+                if matches!(self.tree[self.unwrap(left)], Expr::Null) {
+                    return self.compare_const(right, Const::Null, not);
+                }
+                let eq = self.typed_binary(Binary::Equal, left, right)?;
+                return Ok(if not {
+                    self.unary(eq, Kind::Bool, |dst, a| Op::Not { dst, a })
+                } else {
+                    eq
+                });
+            }
             Operator::Comparison(ComparisonOperator::In) => simple(Binary::In),
             Operator::Comparison(ComparisonOperator::LessThan) => {
                 simple(Binary::Compare(Compare::Less))
@@ -1741,13 +1814,6 @@ impl<'a> LaneCompiler<'a> {
         }
 
         Ok(match operator {
-            Operator::Comparison(ComparisonOperator::NotEqual) => match self.tree.literal(right) {
-                Some(value) => self.compare_const(left, value, true)?,
-                None => {
-                    let eq = self.typed_binary(Binary::Equal, left, right)?;
-                    self.unary(eq, Kind::Bool, |dst, a| Op::Not { dst, a })
-                }
-            },
             Operator::Comparison(ComparisonOperator::NotIn) => {
                 let is_in = self.typed_binary(Binary::In, left, right)?;
                 self.unary(is_in, Kind::Bool, |dst, a| Op::Not { dst, a })

@@ -67,6 +67,7 @@ impl PolicyPlan {
             let (owner, rule) = visible[id.0];
             let mut site = BlockSite {
                 owner: owner.clone(),
+                projection: Default::default(),
                 iteration: artifact.iteration(rule),
                 expressions: Vec::new(),
                 invalid: Vec::new(),
@@ -307,7 +308,14 @@ fn bindings(
     let mut expose = Vec::<Key>::new();
     let mut ordered = false;
     step.action.op.expressions(|program, escapes| {
-        if escapes && program.root() {
+        // The policy dependency graph can retain a qualified '$root.x'
+        // spelling. Only narrow an escaping receiver when it also names
+        // the same physical field in the resolved dependency set.
+        if escapes && program.root()
+            && !(program.record_roots()
+                && matches!(&step.observation, Observation::Project(_, keys)
+                    if program.reads().all(|key| keys.binary_search_by(|k| k.as_ref().cmp(key)).is_ok())))
+        {
             ordered = true;
             expose.push(Key::from(""));
         }

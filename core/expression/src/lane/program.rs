@@ -1,4 +1,6 @@
+mod packed;
 mod semantics;
+pub use packed::{PackedAccess, PackedPath, PackedRead};
 
 use crate::compiler::{Compare, FetchFastTarget};
 use crate::context::Site;
@@ -202,6 +204,14 @@ pub enum Binary {
     Compare(Compare),
 }
 
+// The adjacent consumer can be folded into a record lookup. Other
+// representations still execute the original pair of instructions.
+#[derive(Debug, Clone)]
+pub enum FetchProjection {
+    Field(Arc<str>),
+    NullTest,
+}
+
 #[derive(Debug, Clone)]
 pub enum Op {
     Const {
@@ -245,6 +255,7 @@ pub enum Op {
         a: Reg,
         b: Reg,
         source: Option<u32>,
+        projection: Option<FetchProjection>,
     },
     Negate {
         dst: Reg,
@@ -420,6 +431,10 @@ pub enum Op {
         index: u32,
     },
     Rewind,
+    /// Detach a chained result without constructing an unobserved '$'.
+    Snapshot {
+        value: Reg,
+    },
     DollarInsert {
         object: Option<Reg>,
         key: Arc<str>,
@@ -493,6 +508,12 @@ pub enum ObjectKey {
 pub enum Load {
     Env(Arc<str>),
     Path(Box<[FetchFastTarget]>),
+}
+
+impl Load {
+    pub(super) fn from_root(&self) -> bool {
+        matches!(self, Self::Path(path) if matches!(path.first(), Some(FetchFastTarget::Root)))
+    }
 }
 
 #[derive(Debug)]
@@ -569,6 +590,13 @@ impl Program {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum RootBinding {
+    #[default]
+    Scope,
+    Record,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     pub steps: Vec<Step>,
@@ -576,6 +604,9 @@ pub struct Program {
     pub masks: u32,
     pub out: Reg,
     pub element: Option<Reg>,
+    // The element is pinned for the body. Compute its non-field uses
+    // once, including captures and structured outputs, before issuing it.
+    pub(crate) whole_element: bool,
     pub writes_env: bool,
     /// A write through a local or an earlier output can reach another read.
     pub shared_writes: bool,
@@ -589,6 +620,7 @@ pub struct Program {
     pub fixed: Vec<bool>,
     pub keys: Vec<String>,
     pub site_keys: Vec<Option<String>>,
+    pub(super) roots: RootBinding,
     pub rows: bool,
     pub consts: Vec<Const>,
     pub outputs: Vec<Reg>,
@@ -637,6 +669,39 @@ impl Layout {
 }
 
 impl Program {
+    fn fetch_projection(&self, at: usize, reg: Reg) -> Option<FetchProjection> {
+        let step = self.steps.get(at + 1)?;
+        let projection = match &step.op {
+            Op::Field { src, key, .. } if *src == reg => FetchProjection::Field(key.clone()),
+            Op::EqConst {
+                a,
+                value: Const::Null,
+                ..
+            } if *a == reg => FetchProjection::NullTest,
+            _ => return None,
+        };
+        if step.op.dst() == Some(reg) || step.mask != self.steps[at].mask {
+            return None;
+        }
+        // A second use or a direct export (including a shaped output)
+        // requires the actual value. Only a full overwrite retires it.
+        for next in &self.steps[at + 2..] {
+            if next.op.reads(reg) {
+                return None;
+            }
+            if next.op.dst() == Some(reg) && next.mask == step.mask {
+                return Some(projection);
+            }
+        }
+        (!self.exported(reg)).then_some(projection)
+    }
+
+    /// This lowering requires the caller to guard record field bindings.
+    /// Row execution still uses the original Root path, never an Env load.
+    pub fn record_roots(&self) -> bool {
+        self.roots == RootBinding::Record
+    }
+
     /// Read sites in instruction order, including dynamic sites without a path.
     pub fn read_sites(&self) -> impl ExactSizeIterator<Item = Option<&str>> {
         self.site_keys.iter().map(|key| key.as_deref())
@@ -706,23 +771,36 @@ impl Program {
     pub fn finish(&mut self, sites: u32) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.sites = sites;
+        self.whole_element = self.element.is_some_and(|reg| self.whole(reg));
         self.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut filters = false;
         for at in 0..self.steps.len() {
+            if let Op::Closure(c) = &mut self.steps[at].op {
+                filters |= c.kind == ClosureFunction::Filter;
+                c.body.finish(sites);
+                continue;
+            }
             let flag = match &self.steps[at].op {
-                Op::Closure(c) => {
-                    matches!(c.kind, ClosureFunction::Filter) && self.selects(at, c.dst)
+                Op::Fetch {
+                    source: Some(_),
+                    dst,
+                    ..
+                } => {
+                    let read = self.fetch_projection(at, *dst);
+                    if let Op::Fetch { projection, .. } = &mut self.steps[at].op {
+                        *projection = read;
+                    }
+                    continue;
                 }
                 Op::Field { dst, .. } => self.fields_only(at, *dst),
                 _ => continue,
             };
-            match &mut self.steps[at].op {
-                Op::Closure(c) => {
-                    c.select = flag;
-                    c.body.finish(sites);
-                }
-                Op::Field { nested, .. } => *nested = flag,
-                _ => unreachable!(),
+            if let Op::Field { nested, .. } = &mut self.steps[at].op {
+                *nested = flag;
             }
+        }
+        if filters {
+            self.bind_selections();
         }
         self.frames = self.depth() + 1;
         self.draws = !self.stable();
@@ -735,31 +813,6 @@ impl Program {
             let read =
                 !matches!(&step.op, Op::Field { src, .. } if *src == reg) && step.op.reads(reg);
             if read {
-                return false;
-            }
-            if step.op.dst() == Some(reg) && step.mask == mask {
-                return true;
-            }
-        }
-        !self.exported(reg)
-    }
-
-    fn selects(&self, at: usize, reg: Reg) -> bool {
-        let mask = self.steps[at].mask;
-        for step in &self.steps[at + 1..] {
-            let allowed = match &step.op {
-                Op::Closure(c) if c.source.is_none() && c.list == reg => {
-                    !c.imports.iter().any(|(from, _)| *from == reg)
-                }
-                Op::Len { a, .. } if *a == reg => true,
-                Op::Call {
-                    kind: FunctionKind::Internal(crate::functions::InternalFunction::Len),
-                    args,
-                    ..
-                } if matches!(args.as_ref(), [Input::Reg(r)] if *r == reg) => true,
-                op => !op.reads(reg),
-            };
-            if !allowed {
                 return false;
             }
             if step.op.dst() == Some(reg) && step.mask == mask {

@@ -39,14 +39,14 @@ impl Ops {
     pub(super) fn list_item(
         range: Option<(usize, usize)>,
         key: Variable,
-        child: &crate::lane::columns::Column,
+        read: impl FnOnce(usize, usize) -> Variable,
     ) -> VMResult<Variable> {
         let (Some((start, end)), Number(n)) = (range, key) else {
             return Ok(Null);
         };
         let index = Self::subscript(n)?;
         Ok(match start.checked_add(index) {
-            Some(item) if item < end => child.variable(item),
+            Some(item) if item < end => read(start, item),
             _ => Null,
         })
     }

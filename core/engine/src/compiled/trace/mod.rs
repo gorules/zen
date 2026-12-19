@@ -1,12 +1,14 @@
 pub mod api;
 pub(crate) mod batch;
+mod chain;
 pub(crate) mod collect;
 mod format;
+mod frozen;
 mod script;
 mod v1;
 
 pub(crate) use format::{core, transcode, value};
-pub(crate) use v1::policy::{Execution, Outcome, PolicyDocument, Write};
+pub(crate) use v1::policy::{Execution, Outcome, PolicyDocument};
 pub(crate) use v1::{native, rows};
 
 pub(crate) use api::Evaluation;
@@ -18,12 +20,37 @@ use crate::workspace::types::Trace;
 use crate::EvaluationError;
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use zen_expression::variable::{ToVariable, Variable};
 
-#[derive(Debug)]
-struct Document {
-    json: String,
+enum Document {
+    Rendered(String),
+    Deferred {
+        json: OnceLock<String>,
+        source: Mutex<Option<Box<frozen::Frozen>>>,
+    },
+}
+
+impl Document {
+    fn json(&self) -> &str {
+        match self {
+            Self::Rendered(json) => json,
+            Self::Deferred { json, source } => json.get_or_init(|| {
+                let mut source = source.lock().unwrap_or_else(|e| e.into_inner());
+                let text = source.as_ref().expect("first document read").encode();
+                *source = None;
+                text
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("json", &self.json())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,12 +61,12 @@ pub struct TraceDocument {
 impl TraceDocument {
     pub(crate) fn new(json: String) -> Self {
         Self {
-            inner: Arc::new(Document { json }),
+            inner: Arc::new(Document::Rendered(json)),
         }
     }
 
     pub fn json(&self) -> &str {
-        &self.inner.json
+        self.inner.json()
     }
 
     pub fn raw(&self) -> Option<&RawValue> {
@@ -182,6 +209,10 @@ impl<'a> TraceBatch<'a> {
         }
     }
 
+    fn mixed(&self) -> &[bool] {
+        self.mixed.get_or_init(|| batch::mixed_loops(&self.traces))
+    }
+
     fn header(&self) -> &str {
         self.header.get_or_init(|| {
             let mut out = String::from("{\"version\":1,\"kind\":\"graph\",\"engine\":");
@@ -195,22 +226,23 @@ impl<'a> TraceBatch<'a> {
         })
     }
 
-    fn write(&self, row: usize, out: &mut String) -> bool {
-        if row >= self.len() {
-            return false;
-        }
-        let level = self.recorded(row);
+    fn write(&self, row: usize, out: &mut String, defer: bool) -> frozen::Pending {
+        let failure = self.failures[row].as_deref().map(Some);
+        let level = self.traces.project(row, failure.is_none());
         let mut writer = rows::RowWriter::new(&level.template);
+        if defer && failure.is_none() {
+            writer.pending = Some(frozen::Pending::default());
+        }
         writer.begin(self.header(), self.context.row_seed(row), out);
         writer.records(
             &level,
             &self.requests.materialize_row(row),
-            self.failures[row].as_deref().map(Some),
-            self.mixed.get_or_init(|| batch::mixed_loops(&self.traces)),
+            failure,
+            self.mixed(),
             out,
         );
         writer.finish(out);
-        true
+        writer.pending.unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {
@@ -226,7 +258,24 @@ impl<'a> TraceBatch<'a> {
     }
 
     pub fn document(&self, row: usize) -> Option<TraceDocument> {
-        self.json(row).map(TraceDocument::new)
+        if row >= self.len() {
+            return None;
+        }
+        let mut out = String::with_capacity(self.hint.get());
+        let pending = self.write(row, &mut out, true);
+        match pending.finish(out) {
+            Ok(source) => Some(TraceDocument {
+                inner: Arc::new(Document::Deferred {
+                    json: OnceLock::new(),
+                    source: Mutex::new(Some(Box::new(source))),
+                }),
+            }),
+            Err(text) => {
+                crate::compiled::census::Census::domain("trace immediate documents", 1, 0);
+                self.hint.set(text.len() + text.len() / 8);
+                Some(TraceDocument::new(text))
+            }
+        }
     }
 
     pub fn trace(&self, row: usize) -> Option<EvaluationTrace> {
@@ -235,9 +284,10 @@ impl<'a> TraceBatch<'a> {
 
     pub fn json(&self, row: usize) -> Option<String> {
         let mut out = String::with_capacity(self.hint.get());
-        if !self.write(row, &mut out) {
+        if row >= self.len() {
             return None;
         }
+        self.write(row, &mut out, false);
         self.hint.set(out.len() + out.len() / 8);
         Some(out)
     }
@@ -246,9 +296,7 @@ impl<'a> TraceBatch<'a> {
         let mut ends = Vec::with_capacity(self.len());
         let start = out.len();
         for row in 0..self.len() {
-            if !self.write(row, out) {
-                out.push_str("null");
-            }
+            self.write(row, out, false);
             if row == 0 {
                 let first = out.len() - start;
                 out.reserve((first + first / 16 + 16).saturating_mul(self.len() - 1));
@@ -433,3 +481,6 @@ impl From<crate::workspace::types::EvaluationResult> for DecisionGraphResponse {
         crate::workspace::EvaluationResult::from(result).into()
     }
 }
+
+#[cfg(test)]
+mod tests;

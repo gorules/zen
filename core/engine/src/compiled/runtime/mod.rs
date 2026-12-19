@@ -26,7 +26,7 @@ pub(crate) mod lookup;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use data::Data;
+pub(crate) use data::{Data, Object};
 pub(crate) use domain::Domain;
 pub(crate) use execute::*;
 pub(crate) use expression::Expression;
@@ -279,6 +279,97 @@ impl Observation {
     }
 }
 
+// The selector runs in parent coordinates. The operation can run over
+// an entirely different item domain or be a call with its own history.
+// An empty Fields set observes the presence of the injected key only.
+#[derive(Clone, Default)]
+pub(crate) enum HistoryRead {
+    #[default]
+    None,
+    Fields(Vec<Key>),
+    Sites(Box<HistorySites>),
+    Whole,
+}
+
+// A dynamic name can select any local site. The suffix it consumes is
+// independent of that name. Type inspection alone needs no sites.
+#[derive(Clone, Default)]
+pub(crate) struct HistorySites {
+    pub named: Vec<Key>,
+    pub members: Vec<Key>,
+    pub presence: bool,
+    pub keys: bool,
+}
+
+impl HistorySites {
+    pub fn all(&self) -> bool {
+        self.keys || self.presence || !self.members.is_empty()
+    }
+
+    pub fn names_only(&self) -> bool {
+        self.keys && self.named.is_empty() && self.members.is_empty() && !self.presence
+    }
+}
+
+// Keep the outermost observable value at every overlap. The compiler
+// combines wildcard and named members by this same rule for both the
+// producer's storage and each reader's projection.
+pub(crate) fn add_member(paths: &mut Vec<Key>, field: Key) {
+    use zen_types::path::DotPath;
+    if paths.iter().any(|prior| DotPath::within(&field, prior)) {
+        return;
+    }
+    paths.retain(|prior| !DotPath::under(prior, &field));
+    paths.push(field);
+}
+
+impl HistoryRead {
+    pub fn needed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn whole(&self) -> bool {
+        matches!(self, Self::Whole)
+    }
+
+    pub fn injected(&self, path: &str) -> bool {
+        self.needed() && (path == "$nodes" || path.starts_with("$nodes."))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HistoryDemand {
+    pub selector: HistoryRead,
+    pub body: HistoryRead,
+}
+
+impl HistoryDemand {
+    pub fn needed(&self) -> bool {
+        self.selector.needed() || self.body.needed()
+    }
+
+    pub fn whole(&self) -> bool {
+        self.selector.whole() || self.body.whole()
+    }
+}
+
+// A local snapshot owns only the demanded output versions. A snapshot
+// visible to an invoker, opaque scope or host must keep its complete value.
+#[derive(Clone)]
+pub(crate) enum Snapshot {
+    Name(Key),
+    Whole(Key),
+    Fields(Key, Arc<[Key]>),
+}
+
+impl Snapshot {
+    pub fn name(&self) -> &Key {
+        match self {
+            Self::Name(name) | Self::Whole(name) | Self::Fields(name, _) => name,
+        }
+    }
+}
+
 // Operands and control shared by lowering and execution. Linking moves
 // this payload into the physical instruction, including its Lane programs.
 #[derive(Clone)]
@@ -292,10 +383,8 @@ pub(crate) struct Action<C = Id> {
     pub needs: Vec<Need>,
     pub gate: Option<Key>,
     pub context: Option<u64>,
-    pub remember: Option<Key>,
-    pub history: bool,
-    // An empty projection still installs the history key for shape reads.
-    pub history_fields: Option<Arc<[Key]>>,
+    pub remember: Option<Snapshot>,
+    pub history: HistoryDemand,
     pub inherit: bool,
     pub terminal: bool,
 }
@@ -326,8 +415,7 @@ impl<C> Step<C> {
                 gate: None,
                 context: None,
                 remember: None,
-                history: false,
-                history_fields: None,
+                history: HistoryDemand::default(),
                 inherit: false,
                 terminal: false,
             },
@@ -381,16 +469,26 @@ struct LinkedStep {
     inputs: Option<Arc<registers::Layout>>,
     binding: bindings::Binding,
     remember_arms: Vec<usize>,
-    fork: bool,
-    retain: Vec<Key>,
+    fork: Option<bindings::Fork>,
+    retain: Vec<effects::Retention>,
     expose: Vec<Key>,
+}
+
+impl LinkedStep {
+    fn fork_records(&self) -> &[effects::Retention] {
+        self.fork.as_ref().map_or(&[], |fork| fork.records.as_ref())
+    }
+
+    fn whole_history(&self) -> bool {
+        self.action.history.whole() || matches!(self.plan.save, Some(plan::Save::Whole { .. }))
+    }
 }
 
 pub(crate) struct Program {
     functions: Vec<Function>,
 }
 struct Function {
-    observe_calls: bool,
+    carry_trace: bool,
     demand_targets: plan::Targets,
     intake: plan::Intake,
     effects: effects::Effects,
@@ -450,6 +548,31 @@ pub(crate) struct Failure {
     pub child: Option<Rc<Failure>>,
 }
 
+// Ordinary calls transfer their event vector. Only a memoized result
+// is shared between logical invocations. Empty facts own no allocation.
+#[derive(Clone, Debug)]
+pub(crate) enum Children<'a> {
+    Owned(Vec<Event<'a>>),
+    Shared(Rc<[Event<'a>]>),
+}
+
+impl Default for Children<'_> {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl<'a> std::ops::Deref for Children<'a> {
+    type Target = [Event<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(events) => events,
+            Self::Shared(events) => events,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Facts<'a> {
     pub ordinal: Option<usize>,
@@ -460,7 +583,7 @@ pub(crate) struct Facts<'a> {
     pub writes: Vec<(Key, Variable)>,
     pub values: observation::Results<'a>,
     pub host: Option<Variable>,
-    pub children: Rc<[Event<'a>]>,
+    pub children: Children<'a>,
     pub reused: bool,
     pub singleton: bool,
     pub record_item: bool,
@@ -496,6 +619,18 @@ pub(super) fn tiles<'a>(
     if rows <= WIDTH {
         return None;
     }
+    // A nested layout cannot be windowed. Keep its deferred siblings
+    // unopened. Otherwise bind foreign masks once before slicing tiles.
+    if columns.iter().any(|(_, column)| {
+        matches!(
+            column.values,
+            zen_expression::lane::Values::List { .. } | zen_expression::lane::Values::Struct { .. }
+        )
+    }) {
+        return None;
+    }
+    let resolved = columns.resolved();
+    let columns = resolved.as_ref().unwrap_or(columns);
     let parts = (0..rows)
         .step_by(WIDTH)
         .map(|start| {

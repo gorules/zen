@@ -39,8 +39,8 @@ pub use mask::{LaneSet, Mask, Word, LANES};
 pub use output::{Cell, Output, Shape};
 #[doc(hidden)]
 pub use program::{
-    Binary, Binding, ClosureOp, Const, FoldOp, Kind, Layout, Op, Program, Reg, Step, Subject,
-    SwitchOp,
+    Binary, Binding, ClosureOp, Const, FetchProjection, FoldOp, Kind, Layout, Op, PackedAccess,
+    PackedPath, PackedRead, Program, Reg, Step, Subject, SwitchOp,
 };
 #[doc(hidden)]
 pub use scaled::Scaled;
@@ -61,6 +61,68 @@ use std::sync::Arc;
 pub use plan::Effects;
 use plan::Mode;
 use plan::Plan;
+
+/// A dense, immutable object column. The engine owns presence, spelling,
+/// order and row coordinates. Lane owns subscript and builtin semantics.
+#[doc(hidden)]
+pub trait RecordView {
+    fn member(&self, row: usize, key: &str, field: Option<&str>) -> Variable;
+    fn member_is_null(&self, row: usize, key: &str) -> bool {
+        matches!(self.member(row, key, None), Variable::Null)
+    }
+    fn keys(&self, row: usize) -> Vec<Variable>;
+}
+
+/// Only Lane resolves offsets, keys, bounds and faults. A whole read
+/// uses the producer's insertion ranks and presence, never the projected
+/// field directory. Row is the logical parent in this invocation, while
+/// start and item are absolute coordinates in the unselected payload.
+#[doc(hidden)]
+pub trait PackedView {
+    fn forwarded(&self) -> bool;
+    fn projection(&self, site: u32) -> Option<Projection<'_>>;
+    fn element_receivers(&self) -> bool;
+    fn receiver(&self, projection: usize, row: usize, item: usize) -> Variable;
+    fn item(&self, row: usize, start: usize, item: usize) -> Variable;
+    fn list(&self, row: usize, start: usize, end: usize) -> Variable;
+}
+
+/// A sealed path consumes exactly this many adjacent literal fields.
+/// Missing members, scalar columns and escaping receivers are distinct.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct Projection<'a> {
+    pub fields: usize,
+    pub read: Projected<'a>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum Projected<'a> {
+    Missing,
+    Column(Column<'a>),
+    Receiver(usize),
+}
+
+impl Projection<'_> {
+    fn variable(self, view: &dyn PackedView, row: usize, item: usize) -> Variable {
+        match self.read {
+            Projected::Missing => Variable::Null,
+            Projected::Column(column) => column.variable(item),
+            Projected::Receiver(id) => view.receiver(id, row, item),
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum RecordBinding<'a> {
+    View(&'a dyn RecordView),
+    Packed(&'a dyn PackedView),
+    // A proven dedicated path output. Its owner supplies the result,
+    // including the Lane failure mask, after all stages have executed.
+    Return,
+}
 
 /// Reuse the parser and lowering workspace without retaining large arenas
 /// after an unusually large expression. A nested compile gets a fresh arena.
@@ -159,11 +221,26 @@ impl LaneProgram {
         })
     }
 
+    /// Obtain a record lowering for an immutable expression. The engine
+    /// must supply fields of the actual visible record or use row bindings.
+    /// A partial proof would mix scope and column versions of one field.
+    #[doc(hidden)]
+    pub fn with_record_roots(mut self) -> Self {
+        if !self.program.record_roots() && self.plan.record_candidate() {
+            if let Ok(program) = self.plan.lower_with(None, program::RootBinding::Record) {
+                if !program.opaque() && !program.writes_env && !program.shared_writes {
+                    self.program = Arc::new(program);
+                }
+            }
+        }
+        self
+    }
+
     /// Specialize the original plan using hints already bound by the engine.
     /// The caller supplies the complete layout signature for its cache.
     #[doc(hidden)]
     pub fn recompile(&self, hints: &Hints) -> Result<Self, IsolateError> {
-        let program = self.plan.lower(Some(hints))?;
+        let program = self.plan.lower_with(Some(hints), self.program.roots)?;
         Ok(Self {
             program: Arc::new(program),
             kind: self.kind.clone(),
@@ -176,6 +253,13 @@ impl LaneProgram {
     /// Only independent outputs are eligible for column aliasing.
     pub fn output_read(&self, index: usize) -> Option<(String, Option<Const>)> {
         self.plan.read(index)
+    }
+
+    /// The result was detached before export and cannot have acquired a
+    /// receiver alias through a subsequent shared write.
+    #[doc(hidden)]
+    pub fn detached_output(&self, index: usize) -> bool {
+        !self.program.shared_writes && self.plan.snapshots(index)
     }
 
     /// Compile a subset of independent outputs, preserving their original labels.
@@ -209,7 +293,10 @@ impl LaneProgram {
     }
 
     fn entries(roots: &[(&str, &Node)], mode: Mode, labels: &[u64]) -> Result<Self, IsolateError> {
-        let plan = Plan::entries(mode, roots, labels)?;
+        Self::from_entries(Plan::entries(mode, roots, labels)?)
+    }
+
+    fn from_entries(plan: Plan) -> Result<Self, IsolateError> {
         let program = plan.lower(None)?;
         Ok(Self {
             program: Arc::new(program),
@@ -415,17 +502,45 @@ impl LaneProgram {
         Self::compile_outputs(&entries, chain, labels)
     }
 
+    /// Compile independent graph destinations, preserving the snapshot
+    /// semantics of each write even when there is only one expression.
+    #[doc(hidden)]
+    pub fn compile_writes(entries: &[(&str, &str)], labels: &[u64]) -> Result<Self, IsolateError> {
+        if let [(_, source)] = entries {
+            if !source.contains('$') {
+                return Self::located(
+                    source,
+                    ExpressionKind::Standard,
+                    labels.first().copied().unwrap_or(0),
+                );
+            }
+        }
+        Self::writes(
+            entries,
+            labels,
+            Mode::Outputs {
+                chain: entries.len() > 1,
+            },
+        )
+    }
+
     /// Compile ordered graph writes. The final output is the assembled
     /// object, preceded by the individual stage results for tracing.
     #[doc(hidden)]
     pub fn compile_object(entries: &[(&str, &str)], labels: &[u64]) -> Result<Self, IsolateError> {
+        Self::writes(entries, labels, Mode::Object)
+    }
+
+    fn writes(entries: &[(&str, &str)], labels: &[u64], mode: Mode) -> Result<Self, IsolateError> {
         with_arena(|bump| {
-            let entries: Vec<_> = entries
+            let terms: Vec<_> = entries
                 .iter()
                 .map(|(key, source)| (key.to_string(), Term::text(source)))
                 .collect();
-            let roots = Self::roots(&entries, bump)?;
-            Self::entries(&roots, Mode::Object, labels)
+            let roots = Self::roots(&terms, bump)?;
+            let mut plan = Plan::entries(mode, &roots, labels)?;
+            plan.graph_writes(entries);
+            Self::from_entries(plan)
         })
     }
 
@@ -666,6 +781,10 @@ impl LaneProgram {
 
     pub fn path(&self) -> Option<&str> {
         let p = self.program();
+        if p.record_roots() {
+            // Unconditional forwarding has no guard for a local override.
+            return None;
+        }
         match (p.steps.as_slice(), &p.layout, p.outputs.is_empty()) {
             ([step], None, true) => match &step.op {
                 Op::Env { dst, site, .. } | Op::Path { dst, site, .. } if *dst == p.out => {
@@ -713,9 +832,23 @@ pub struct LaneRunner {
     rows: Vec<u32>,
     scopes: Vec<Scope>,
     graph: GraphRun,
+    // Every kernel in one engine invocation borrows the same runner.
+    // A weak owner can identify this invocation without pinning frames,
+    // result variables or the source descriptor.
+    packed_owner: std::cell::OnceCell<std::rc::Rc<()>>,
 }
 
 impl LaneRunner {
+    #[doc(hidden)]
+    pub fn packed_owner(&self) -> &std::rc::Rc<()> {
+        self.packed_owner.get_or_init(|| std::rc::Rc::new(()))
+    }
+
+    #[doc(hidden)]
+    pub fn active_packed_owner(&self) -> Option<&std::rc::Rc<()>> {
+        self.packed_owner.get()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -941,6 +1074,33 @@ impl LaneRunner {
         bound: &[Binding],
         subset: Option<&[usize]>,
         outs: &mut Vec<Output>,
+        failure: impl FnMut(usize, usize, Fault),
+    ) {
+        self.evaluate_records(
+            program,
+            context,
+            scopes,
+            columns,
+            bound,
+            &[],
+            subset,
+            outs,
+            failure,
+        );
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_records(
+        &mut self,
+        program: &LaneProgram,
+        context: &EvaluationContext,
+        scopes: &[Scope],
+        columns: &Columns,
+        bound: &[Binding],
+        records: &[(usize, RecordBinding<'_>)],
+        subset: Option<&[usize]>,
+        outs: &mut Vec<Output>,
         mut failure: impl FnMut(usize, usize, Fault),
     ) {
         let p = program.program();
@@ -971,6 +1131,7 @@ impl LaneRunner {
                     scopes,
                     columns,
                     bound,
+                    records,
                     subset,
                     Word::LANES,
                     outs,
@@ -982,8 +1143,8 @@ impl LaneRunner {
                 self.wide.iter_mut().for_each(Frame::forget);
                 let (frames, rows) = (&mut self.wide, &mut self.rows);
                 Self::export_blocks(
-                    self.graph, p, context, frames, rows, scopes, columns, bound, subset, LANES,
-                    outs, &mut sink,
+                    self.graph, p, context, frames, rows, scopes, columns, bound, records, subset,
+                    LANES, outs, &mut sink,
                 );
             }
         }
@@ -999,6 +1160,7 @@ impl LaneRunner {
         scopes: &[Scope],
         columns: &Columns,
         bound: &[Binding],
+        records: &[(usize, RecordBinding<'_>)],
         subset: Option<&[usize]>,
         width: usize,
         outs: &mut [Output],
@@ -1008,6 +1170,9 @@ impl LaneRunner {
         let blocks = Executor::blocks(total, width, p.draws, context, |i| match subset {
             None => i,
             Some(list) => list[i],
+        });
+        let element_receivers = records.iter().any(|(_, binding)| {
+            matches!(binding, RecordBinding::Packed(view) if view.element_receivers())
         });
         for (start, n) in blocks {
             rows.clear();
@@ -1022,6 +1187,8 @@ impl LaneRunner {
                 }
             };
             let mut ctx = Context::bound(p, roots, columns, bound, base, context, graph);
+            ctx.records = records;
+            ctx.element_receivers = element_receivers;
             Executor::run(p, frames, &mut ctx, rows);
             let Some(frame) = frames.first_mut() else {
                 return;

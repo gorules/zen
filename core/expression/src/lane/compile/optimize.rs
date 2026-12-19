@@ -210,7 +210,8 @@ impl LaneCompiler<'_> {
         {
             return None;
         }
-        let program = Self::build(self.tree, node, None, true, 0).ok()?;
+        let program =
+            Self::build(self.tree, node, None, true, 0, super::RootBinding::Scope).ok()?;
         Some(match crate::lane::LaneRunner::constant(&program)? {
             Variable::Null => Const::Null,
             Variable::Bool(b) => Const::Bool(b),

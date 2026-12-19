@@ -91,6 +91,8 @@ fn operation(site: Option<Site>, src: Input, dst: Slot, operands: Operands) -> O
         inherit: false,
         terminal: false,
         fork: false,
+        selected_records: Default::default(),
+        fork_records: Default::default(),
         retain: vec![],
         expose: vec![],
     }
@@ -247,6 +249,10 @@ async fn account_and_two_imports_share_a_region_with_the_graph() {
             assign(Site(0), first.clone(), &["account.x"]),
             assign(Site(1), second.clone(), &["account.first"]),
         ];
+        // The second source can expose a container through dynamic addition.
+        // Its retention follows the operand into the fused instruction.
+        policy_op.stages[1].retain_shared(a.0);
+        policy_op.step.retain_shared(a.0);
         assert_eq!(
             direct,
             single_body(true, true, Slot::INPUT, vec![policy_op])
@@ -257,6 +263,8 @@ async fn account_and_two_imports_share_a_region_with_the_graph() {
             patch(Slot(1), Slot(2), first),
             patch(Slot(2), Slot(3), second),
         ];
+        graph_op.stages[1].retain_shared(a.0);
+        graph_op.step.retain_shared(a.0);
         assert_eq!(graph, graph_plan(Slot(3), true, vec![graph_op]));
         assert_eq!(
             direct.functions[0].code[0].step.operands,

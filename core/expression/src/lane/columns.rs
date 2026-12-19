@@ -188,6 +188,37 @@ impl<'a> Column<'a> {
         )
     }
 
+    // Addressing one row must not compose or compare whole bitmaps.
+    // Decimal and temporal conversion failures remove a field. Float64
+    // conversion failures have F64 semantics: the field contains null.
+    #[inline]
+    fn intrinsic_validity(&self) -> Option<(&'a [u64], usize)> {
+        match self.values {
+            Values::Decimal128(decimals) => decimals.column(None).validity,
+            Values::Temporal(temporal) => temporal.column(None).validity,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn visible(&self, row: usize) -> bool {
+        self.validity
+            .is_none_or(|(bits, offset)| Bits::get(bits, offset + row))
+    }
+
+    fn foreign_cell(&self, row: usize) -> Option<Column<'a>> {
+        if !self.visible(row) {
+            return None;
+        }
+        let source = match self.values {
+            Values::Decimal128(decimals) => decimals.column(None),
+            Values::Temporal(temporal) => temporal.column(None),
+            Values::Float64(floats) => floats.row(row),
+            _ => return None,
+        };
+        source.valid(row).then_some(source)
+    }
+
     pub fn kind(&self) -> Kind {
         match self.values {
             Values::Decimal128(_) | Values::Float64(_) => Kind::Num,
@@ -220,9 +251,13 @@ impl<'a> Column<'a> {
     }
 
     pub(crate) fn valid_mask<M: LaneSet>(&self, start: usize, width: usize) -> M {
-        match self.validity {
+        let live = match self.validity {
             None => M::all(width),
             Some((bits, offset)) => Self::mask(bits, offset + start, width),
+        };
+        match self.intrinsic_validity() {
+            Some((bits, offset)) => live & Self::mask::<M>(bits, offset + start, width),
+            None => live,
         }
     }
 
@@ -284,10 +319,10 @@ impl<'a> Column<'a> {
 
     #[inline]
     pub fn valid(&self, row: usize) -> bool {
-        match self.validity {
-            None => true,
-            Some((bits, offset)) => Bits::get(bits, offset + row),
-        }
+        self.visible(row)
+            && self
+                .intrinsic_validity()
+                .is_none_or(|(bits, offset)| Bits::get(bits, offset + row))
     }
 
     #[inline]
@@ -335,10 +370,8 @@ impl<'a> Column<'a> {
 
     #[inline]
     pub fn number(&self, row: usize) -> Option<Decimal> {
-        if self.foreign() {
-            return self.resolved().number(row);
-        }
         match self.values {
+            Values::Decimal128(_) | Values::Float64(_) => self.foreign_cell(row)?.number(row),
             Values::Dec(v) => v.get(row).copied(),
             Values::Scaled { mant, scale } => {
                 Some(Decimal::new(*mant.get(row)?, *scale.get(row)? as u32))
@@ -363,9 +396,6 @@ impl<'a> Column<'a> {
 
     #[inline]
     pub fn boolean(&self, row: usize) -> Option<bool> {
-        if self.foreign() {
-            return self.resolved().boolean(row);
-        }
         match self.values {
             Values::Bool { bits, offset } => Some(Bits::get(bits, offset + row)),
             Values::Dict { values, .. } => {
@@ -381,10 +411,8 @@ impl<'a> Column<'a> {
     }
 
     pub(crate) fn texts(&self, base: usize, n: usize) -> Option<Texts<'a>> {
-        if self.foreign() {
-            return self.resolved().texts(base, n);
-        }
         match self.values {
+            Values::Temporal(temporal) => temporal.column(None).texts(base, n),
             Values::Utf8 { offsets, data } => {
                 let window = offsets.get(base..=base + n)?;
                 let (first, last) = (*window.first()? as usize, *window.last()? as usize);
@@ -411,9 +439,6 @@ impl<'a> Column<'a> {
     }
 
     pub fn bytes(&self, row: usize) -> Option<&'a [u8]> {
-        if self.foreign() {
-            return self.resolved().bytes(row);
-        }
         match self.values {
             Values::Utf8 { offsets, data } => {
                 let (a, b) = (*offsets.get(row)? as usize, *offsets.get(row + 1)? as usize);
@@ -429,10 +454,8 @@ impl<'a> Column<'a> {
 
     #[inline]
     pub fn parts(&self, row: usize) -> Option<(i64, u8)> {
-        if self.foreign() {
-            return self.resolved().parts(row);
-        }
         match self.values {
+            Values::Decimal128(_) | Values::Float64(_) => self.foreign_cell(row)?.parts(row),
             Values::Scaled { mant, scale } => Some((*mant.get(row)?, *scale.get(row)?)),
             Values::I64(v) => Some((*v.get(row)?, 0)),
             Values::Dec(v) => crate::lane::Scaled::parts(v.get(row)?),
@@ -453,10 +476,8 @@ impl<'a> Column<'a> {
     }
 
     pub fn scaled(&self, row: usize) -> Option<(i128, u32)> {
-        if self.foreign() {
-            return self.resolved().scaled(row);
-        }
         match self.values {
+            Values::Decimal128(_) | Values::Float64(_) => self.foreign_cell(row)?.scaled(row),
             Values::Scaled { mant, scale } => {
                 Some((*mant.get(row)? as i128, *scale.get(row)? as u32))
             }
@@ -467,10 +488,8 @@ impl<'a> Column<'a> {
     }
 
     pub fn text(&self, row: usize) -> Option<&'a str> {
-        if self.foreign() {
-            return self.resolved().text(row);
-        }
         match self.values {
+            Values::Temporal(_) => self.foreign_cell(row)?.text(row),
             Values::Utf8 { offsets, data } => {
                 let (a, b) = (*offsets.get(row)? as usize, *offsets.get(row + 1)? as usize);
                 std::str::from_utf8(data.get(a..b)?).ok()
@@ -498,7 +517,11 @@ impl<'a> Column<'a> {
 
     pub fn equals(&self, row: usize, k: &Variable, context: &EvaluationContext) -> bool {
         if self.foreign() {
-            return self.resolved().equals(row, k, context);
+            return self
+                .foreign_cell(row)
+                .map_or(matches!(k, Variable::Null), |cell| {
+                    cell.equals(row, k, context)
+                });
         }
         if matches!(k, Variable::Null) {
             return self.null(row);
@@ -544,7 +567,8 @@ impl<'a> Column<'a> {
     }
 
     pub(crate) fn date(&self, row: usize) -> Option<crate::lane::date::Date> {
-        if !self.valid(row) {
+        // Only native dates and dynamic cells can contain a date handle.
+        if !self.visible(row) {
             return None;
         }
         let dynamic = |value: &Variable| match value {
@@ -563,7 +587,7 @@ impl<'a> Column<'a> {
     }
 
     pub fn borrowed(&self, row: usize) -> Option<&'a Variable> {
-        if !self.valid(row) {
+        if !self.visible(row) {
             return None;
         }
         match self.values {
@@ -578,7 +602,7 @@ impl<'a> Column<'a> {
 
     pub fn null(&self, row: usize) -> bool {
         if self.foreign() {
-            return self.resolved().null(row);
+            return self.foreign_cell(row).is_none_or(|cell| cell.null(row));
         }
         if !self.valid(row) {
             return true;
@@ -600,7 +624,9 @@ impl<'a> Column<'a> {
 
     pub fn variable(&self, row: usize) -> Variable {
         if self.foreign() {
-            return self.resolved().variable(row);
+            return self
+                .foreign_cell(row)
+                .map_or(Variable::Null, |cell| cell.variable(row));
         }
         if !self.valid(row) {
             return Variable::Null;
@@ -627,10 +653,8 @@ impl<'a> Column<'a> {
             Values::Struct { fields, .. } => {
                 let mut map = zen_types::variable::VariableMap::with_capacity(fields.len());
                 for (name, column) in fields {
-                    let column = column.resolved();
-                    let value = column.variable(row);
-                    if !matches!(value, Variable::Null) || column.valid(row) {
-                        map.insert(zen_types::symbol::Symbol::from(*name), value);
+                    if column.valid(row) {
+                        map.insert(zen_types::symbol::Symbol::from(*name), column.variable(row));
                     }
                 }
                 Variable::from_object(map)
@@ -814,16 +838,16 @@ impl<'a> Columns<'a> {
             if !wanted {
                 continue;
             }
-            let column = column.resolved();
+            if !column.valid(row) {
+                continue;
+            }
             let nested = matches!(column.values, Values::Any(_))
                 && self.iter().any(|(other, _)| DotPath::under(other, path));
             let value = match nested {
                 true => column.variable(row).depth_clone(usize::MAX),
                 false => column.variable(row),
             };
-            if !matches!(value, Variable::Null) || column.valid(row) {
-                object.dot_insert(path, value);
-            }
+            object.dot_insert(path, value);
         }
         object
     }
@@ -831,14 +855,14 @@ impl<'a> Columns<'a> {
     pub fn row(&self, row: usize) -> Variable {
         let object = Variable::empty_object();
         for (path, column) in self.iter() {
-            let column = column.resolved();
+            if !column.valid(row) {
+                continue;
+            }
             let value = match column.values {
                 Values::Any(_) => column.variable(row).depth_clone(usize::MAX),
                 _ => column.variable(row),
             };
-            if !matches!(value, Variable::Null) || column.valid(row) {
-                object.dot_insert(path, value);
-            }
+            object.dot_insert(path, value);
         }
         object
     }

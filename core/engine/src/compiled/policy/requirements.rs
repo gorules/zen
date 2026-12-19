@@ -298,8 +298,10 @@ enum Read {
 impl Route {
     fn always(&self, columns: &Columns<'_>) -> bool {
         let full = |col: Column<'_>| {
-            col.validity
-                .is_none_or(|(bits, offset)| Bits::full(bits, offset, columns.rows))
+            !matches!(col.values, Values::Decimal128(_) | Values::Temporal(_))
+                && col
+                    .validity
+                    .is_none_or(|(bits, offset)| Bits::full(bits, offset, columns.rows))
         };
         match &self.read {
             Read::Row => false,
@@ -371,7 +373,7 @@ impl Route {
                     let Some(&slot) = next.next() else {
                         return probe.required(depth);
                     };
-                    column = fields[slot].1.resolved();
+                    column = fields[slot].1;
                 }
                 Values::Any(values) => return probe.missing(&values[at], depth),
                 _ => return false,

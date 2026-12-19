@@ -87,6 +87,81 @@ async fn compare(policy: &str, conditions: &[&str]) {
 }
 
 #[tokio::test]
+async fn competing_replacements_share_the_same_implicit_record() {
+    let source = json!({
+        "nodes":[
+            {"id":"i","name":"input","type":"inputNode"},
+            {"id":"sw","name":"sw","type":"switchNode","content":{
+                "hitPolicy":"collect","statements":[
+                    {"id":"a","condition":"true"},{"id":"b","condition":"base.rate > 1"}
+                ]
+            }},
+            {"id":"a","name":"a","type":"expressionNode","content":{
+                "expressions":[{"id":"a","key":"a","value":"base"}]
+            }},
+            {"id":"b","name":"b","type":"expressionNode","content":{
+                "expressions":[{"id":"b","key":"b","value":"base"}]
+            }},
+            {"id":"o","name":"output","type":"outputNode"}
+        ],
+        "edges":[
+            {"id":"start","sourceId":"i","targetId":"sw"},
+            {"id":"a","sourceId":"sw","sourceHandle":"a","targetId":"a"},
+            {"id":"b","sourceId":"sw","sourceHandle":"b","targetId":"b"},
+            {"id":"endA","sourceId":"a","targetId":"o"},
+            {"id":"endB","sourceId":"b","targetId":"o"}
+        ]
+    });
+    for delayed in [false, true] {
+        let mut graph = source.clone();
+        if delayed {
+            // The first reader on each arm carries base but does not
+            // mention it. The competing reads happen one stage later.
+            for arm in ["a", "b"] {
+                let stage = format!("before-{arm}");
+                graph["nodes"].as_array_mut().unwrap().push(json!({
+                    "id":stage, "name":stage, "type":"expressionNode",
+                    "content":{"passThrough":true, "expressions":[
+                        {"id":"aux","key":"aux","value":"1"}
+                    ]}
+                }));
+                let edges = graph["edges"].as_array_mut().unwrap();
+                let edge = edges.iter_mut().find(|edge| edge["id"] == arm).unwrap();
+                edge["targetId"] = json!(stage);
+                edges.push(json!({"id":stage, "sourceId":stage, "targetId":arm}));
+            }
+        }
+        let content: GraphContent = serde_json::from_value(graph).unwrap();
+        let graph = Decision::from(content).compiled_engine();
+        let input = Columns::new(3).column("base.rate", Column::new(Values::I64(&[1, 2, 3])));
+        for trace in [false, true] {
+            let output = graph
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(
+                output.errors.iter().all(Option::is_none),
+                "{:?}",
+                output.errors
+            );
+            assert_eq!(output.row(0).to_value(), json!({"a":{"rate":1}}));
+            for row in [1, 2] {
+                let before = output.trace_json(row);
+                let value = output.row(row);
+                value.dot("a").unwrap().dot_insert("rate", json!(91).into());
+                assert_eq!(value.to_value()["b"]["rate"], 91);
+                assert_eq!(output.trace_json(row), before);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn first_hit_restricts_shared_writes_and_later_tests_see_earlier_writes() {
     let write = "v = base; v.rate = 9; x == 1";
     compare("first", &["x == 0", write, "base.rate == 9", ""]).await;

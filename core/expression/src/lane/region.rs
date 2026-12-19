@@ -356,6 +356,35 @@ mod tests {
     }
 
     #[test]
+    fn a_relocated_write_keeps_its_snapshot_and_its_plain_sibling_keeps_the_input() {
+        let source = LaneProgram::compile_writes(&[("x", "x ?? '$'"), ("y", "x")], &[]).unwrap();
+        let projected = source.project_outputs(&[0]).unwrap();
+        assert!(projected.detached_output(0));
+        assert!(projected.output_read(0).is_none());
+        let mut body = Region::default();
+        let bind = || vec![("x".into(), Wire::Column("x".into()))];
+        body.embed("", &projected, 0, bind());
+        body.embed("", &source, 1, bind());
+        let compiled = body.compile(&[true, true]).unwrap();
+        let input: Variable = serde_json::json!({"x":{"n":1}}).into();
+        let scopes = [Scope::new(input.clone())];
+        LaneRunner::new().evaluate_many(
+            &compiled.specialize(&scopes).unwrap(),
+            &EvaluationContext::default(),
+            &scopes,
+            None,
+            |_, outputs| {
+                let values = outputs.unwrap().unwrap();
+                values[0].dot_insert("n", serde_json::json!(2).into());
+                assert_eq!(values[1].to_value()["n"], 1);
+                values[1].dot_insert("n", serde_json::json!(3).into());
+                assert_eq!(input.to_value()["x"]["n"], 3);
+                assert_eq!(values[0].to_value()["n"], 2);
+            },
+        );
+    }
+
+    #[test]
     fn windows_preserve_nonzero_validity_and_text_offsets() {
         let bits = [0b101100u64];
         let offsets = [0, 1, 3, 6, 10];

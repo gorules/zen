@@ -4,15 +4,98 @@ use super::artifact::Artifact;
 use super::{Key, PolicyPlan};
 use crate::compiled::pinning;
 use crate::compiled::runtime::{Event, Failure, Reason};
-use crate::compiled::trace::{
-    Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument, Write,
-};
-use crate::policy::blocks::{BlockKind, ROW_ID_KEY};
+use crate::compiled::trace::{Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument};
+use crate::policy::blocks::{BlockKind, BlockReadPlan, ConditionalReads, ROW_ID_KEY};
 use crate::workspace::EvaluationError;
+use ahash::HashMap;
 use base64::Engine;
+use std::borrow::Cow;
 use std::rc::Rc;
+use std::sync::Arc;
 use zen_expression::context::EvaluationContext;
 use zen_expression::IsolateError;
+
+// Bind rule identifiers and conditional reads once per physical site. They
+// belong to the same immutable artifact as the linked writer. Successful
+// events already identify the selected arm and cell ordinals.
+pub(super) struct Projection {
+    reads: Arc<[Key]>,
+    form: Form,
+}
+
+enum Form {
+    Expression,
+    Assertion,
+    Match(Vec<Arc<[Key]>>),
+    Table {
+        ids: Vec<Option<Key>>,
+        cells: HashMap<(usize, usize), Vec<Key>>,
+    },
+}
+
+impl Projection {
+    fn bind(site: &super::BlockSite, artifact: &Artifact) -> Self {
+        let owner = &site.owner;
+        let plan = artifact.read_plans.get(owner);
+        let reads = plan.map(|p| p.unconditional.clone()).unwrap_or_default();
+        let form = match &artifact.rule_by_ref[owner].kind {
+            BlockKind::Expression(_) => Form::Expression,
+            BlockKind::Assertion(_) => Form::Assertion,
+            BlockKind::Match(ir) => {
+                let mut selected = HashMap::<&str, &[Key]>::default();
+                if let Some(ConditionalReads::Match(source)) = plan.map(|p| &p.conditional) {
+                    for arm in source.iter() {
+                        selected
+                            .entry(arm.arm_id.as_ref())
+                            .or_insert(&arm.value_reads);
+                    }
+                }
+                let arms = ir
+                    .arms
+                    .iter()
+                    .map(|arm| {
+                        let extra = selected.get(arm.id.as_ref()).copied().unwrap_or_default();
+                        if extra.is_empty() {
+                            return reads.clone();
+                        }
+                        let mut paths = reads.to_vec();
+                        paths.extend_from_slice(extra);
+                        BlockReadPlan::dedup(paths)
+                    })
+                    .collect();
+                Form::Match(arms)
+            }
+            BlockKind::DecisionTable(ir) => {
+                let ids = ir
+                    .rules
+                    .iter()
+                    .map(|rule| rule.get(ROW_ID_KEY).filter(|id| !id.is_empty()).cloned())
+                    .collect();
+                let mut cells = HashMap::<(usize, usize), Vec<Key>>::default();
+                if let Some(ConditionalReads::DecisionTable(source)) = plan.map(|p| &p.conditional)
+                {
+                    let mut columns = HashMap::<&str, Vec<usize>>::default();
+                    for (i, col) in ir.outputs.iter().enumerate() {
+                        columns.entry(col.id.as_ref()).or_default().push(i);
+                    }
+                    for cell in source.iter() {
+                        if let Some(indices) = columns.get(cell.col_id.as_ref()) {
+                            for &i in indices {
+                                cells
+                                    .entry((cell.row_idx as usize, i))
+                                    .or_default()
+                                    .extend_from_slice(&cell.cell_reads);
+                            }
+                        }
+                    }
+                }
+                Form::Table { ids, cells }
+            }
+        };
+        crate::compiled::census::Census::domain("trace policy sites bound", 1, 0);
+        Self { reads, form }
+    }
+}
 
 impl PolicyPlan {
     pub(super) fn trace(
@@ -27,77 +110,67 @@ impl PolicyPlan {
         for event in events {
             let site = &self.sites[event.site.0];
             let owner = &site.owner;
-            let kind = &artifact.rule_by_ref[owner].kind;
-            let plan = enhanced.then(|| artifact.read_plans.get(owner)).flatten();
+            let plan = site
+                .projection
+                .get_or_init(|| Projection::bind(site, artifact));
             for (index, facts) in event.facts.iter().enumerate() {
                 if facts.skipped {
                     continue;
                 }
                 let index = facts.ordinal.unwrap_or(index);
-                let member = site.iteration.as_ref().map(|(_, path, _)| {
-                    if facts.singleton {
-                        path.clone()
-                    } else {
-                        Key::from(format!("{path}.{index}"))
-                    }
-                });
-                let mut reads = plan.map_or_else(Vec::new, |p| p.unconditional.to_vec());
-                let flags = || facts.passes.iter().map(|&v| v != 0).collect();
-                let outcome = match kind {
-                    BlockKind::Expression(_) => Outcome::Expression,
-                    BlockKind::Assertion(_) => Outcome::Assertion(flags()),
-                    BlockKind::Match(ir) => {
+                let member = site
+                    .iteration
+                    .as_ref()
+                    .map(|(_, path, _)| (path.as_ref(), (!facts.singleton).then_some(index)));
+                let mut reads: Cow<'_, [Key]> =
+                    Cow::Borrowed(if enhanced { plan.reads.as_ref() } else { &[] });
+                let outcome = match &plan.form {
+                    Form::Expression => Outcome::Expression,
+                    Form::Assertion => Outcome::Assertion(&facts.passes),
+                    Form::Match(arms) => {
                         let hit = facts.hits.first().copied();
-                        if let (Some(plan), Some(index)) = (plan, hit) {
-                            if let Some(paths) = plan.match_arm_reads(&ir.arms[index].id) {
-                                reads.extend_from_slice(paths);
+                        if enhanced {
+                            if let Some(index) = hit {
+                                reads = Cow::Borrowed(&arms[index]);
                             }
-                        }
-                        Outcome::Match(if enhanced {
-                            flags()
+                            Outcome::Match(&facts.passes)
                         } else {
-                            let tried = hit.map_or(ir.arms.len(), |index| index + 1);
-                            (0..tried).map(|i| hit == Some(i)).collect()
-                        })
-                    }
-                    BlockKind::DecisionTable(ir) => {
-                        if let Some(plan) = plan {
-                            for &(rule, col) in &facts.cells {
-                                reads.extend(plan.cell_reads(rule as u32, &ir.outputs[col].id));
+                            Outcome::First {
+                                hit,
+                                len: arms.len(),
                             }
                         }
-                        let rows = facts
-                            .hits
-                            .iter()
-                            .map(|&row| {
-                                let id = ir.rules[row].get(ROW_ID_KEY).filter(|id| !id.is_empty());
-                                (row as u32, id.cloned())
-                            })
-                            .collect();
+                    }
+                    Form::Table { ids, cells } => {
+                        if enhanced {
+                            for cell in &facts.cells {
+                                if let Some(extra) = cells.get(cell) {
+                                    reads.to_mut().extend_from_slice(extra);
+                                }
+                            }
+                            if let Cow::Owned(paths) = &mut reads {
+                                paths.sort_unstable();
+                                paths.dedup();
+                            }
+                        }
                         let passes = enhanced.then(|| {
                             base64::engine::general_purpose::STANDARD.encode(&facts.passes)
                         });
-                        Outcome::Table { rows, passes }
+                        Outcome::Table {
+                            rows: &facts.hits,
+                            ids,
+                            passes,
+                        }
                     }
                 };
-                reads.sort_unstable();
-                reads.dedup();
-                let writes = facts
-                    .writes
-                    .iter()
-                    .map(|(path, value)| Write {
-                        path: path.clone(),
-                        value: value.shallow_clone(),
-                    })
-                    .collect();
                 executions.push(Execution {
-                    block: owner.block_id.clone(),
-                    policy: (&owner.policy_path != entry).then(|| owner.policy_path.clone()),
+                    block: &owner.block_id,
+                    policy: (&owner.policy_path != entry).then_some(owner.policy_path.as_ref()),
                     member,
                     outcome,
-                    writes,
+                    writes: &facts.writes,
                     reads,
-                    operands: facts.operands.clone(),
+                    operands: &facts.operands,
                 });
             }
         }

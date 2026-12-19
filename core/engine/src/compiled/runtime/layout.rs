@@ -156,6 +156,8 @@ fn unique() -> usize {
 
 struct Plans {
     id: usize,
+    record: OnceCell<bool>,
+    plain: OnceCell<bool>,
     // A worker can see a long succession of different prepared programs
     // with the same input shape. Old instructions must not permanently
     // prevent later programs from binding that shape.
@@ -166,6 +168,8 @@ impl Plans {
     fn new() -> Rc<Self> {
         Rc::new(Self {
             id: unique(),
+            record: Default::default(),
+            plain: Default::default(),
             sites: Default::default(),
         })
     }
@@ -323,6 +327,7 @@ fn replacement_programs_can_still_bind_a_long_lived_shape() {
 #[derive(Default)]
 pub(crate) struct Descriptor {
     names: OnceCell<Rc<Shape>>,
+    layered_items: OnceCell<bool>,
     // Unlike physical ordinals, Lane kinds belong to one immutable input
     // or packed list, never to a global shape with the same field names.
     hints: OnceCell<Rc<Plans>>,
@@ -335,6 +340,13 @@ impl std::fmt::Debug for Descriptor {
 }
 
 impl Descriptor {
+    pub(in crate::compiled) fn layered_items(
+        &self,
+        child: zen_expression::lane::Column<'_>,
+    ) -> bool {
+        *self.layered_items.get_or_init(|| input::layered(child))
+    }
+
     pub(crate) fn record_slot(
         &self,
         fields: &[crate::compiled::leaf::Field<'_>],
@@ -350,7 +362,7 @@ impl Descriptor {
         layout.positions().get(key).map(|pair| pair.0)
     }
 
-    pub(super) fn item_hints<T: 'static>(
+    pub(in crate::compiled) fn item_hints<T: 'static>(
         &self,
         site: &Site<T>,
         bind: impl FnOnce() -> T,
@@ -358,24 +370,73 @@ impl Descriptor {
         site.resolve(self.hints.get_or_init(Plans::new), bind)
     }
 
-    pub(super) fn member<'a>(
+    // A repeated label is a row-dependent lookup. No single child,
+    // including a scalar first child, proves the exposed member's shape.
+    pub(in crate::compiled) fn member<'a>(
         &self,
         fields: &[(&str, zen_expression::lane::Column<'a>)],
         key: &str,
-    ) -> Option<zen_expression::lane::Column<'a>> {
+    ) -> Result<Option<zen_expression::lane::Column<'a>>, ()> {
+        self.member_slot(fields, key)
+            .map(|slot| slot.map(|i| fields[i].1))
+    }
+
+    pub(in crate::compiled) fn member_slot(
+        &self,
+        fields: &[(&str, zen_expression::lane::Column<'_>)],
+        key: &str,
+    ) -> Result<Option<usize>, ()> {
         if fields.len() <= INLINE {
-            return fields
+            let mut matches = fields
                 .iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, column)| *column);
+                .enumerate()
+                .filter(|(_, (name, _))| *name == key);
+            let value = matches.next().map(|(slot, _)| slot);
+            return if matches.next().is_some() {
+                Err(())
+            } else {
+                Ok(value)
+            };
         }
-        let shape = self.names.get_or_init(|| {
-            intern(fields.iter().map(|(name, _)| *name), || {
-                fields.iter().map(|(name, _)| Key::from(*name)).collect()
+        let shape = self.column_shape(fields.iter().map(|(name, _)| DotPath::escape(name)));
+        match shape.positions().get(DotPath::escape(key).as_ref()) {
+            None => Ok(None),
+            Some(&(first, last)) if first == last => Ok(Some(first)),
+            _ => Err(()),
+        }
+    }
+
+    // Scalar member reads and projected records must agree on the
+    // spelling of a literal field, including dots and empty names.
+    fn column_shape<'s>(
+        &self,
+        names: impl Iterator<Item = std::borrow::Cow<'s, str>>,
+    ) -> &Rc<Shape> {
+        self.names.get_or_init(|| {
+            let names: SmallVec<[_; 16]> = names.collect();
+            intern(names.iter().map(|k| k.as_ref()), || {
+                names.iter().map(|k| Key::from(k.as_ref())).collect()
             })
-        });
-        let slot = shape.positions().get(key)?.0;
-        Some(fields[slot].1)
+        })
+    }
+
+    // A repeated name needs last-present precedence at each row.
+    pub(super) fn projected_members<'a>(
+        &self,
+        fields: &[(&str, zen_expression::lane::Column<'a>)],
+        projection: &super::bindings::Projection,
+        select: impl FnMut(usize) -> Leaf<'a>,
+    ) -> Option<Fields<'a>> {
+        let names = fields.iter().map(|(name, _)| DotPath::escape(name));
+        let repeated = if fields.len() <= INLINE {
+            fields
+                .iter()
+                .enumerate()
+                .any(|(i, (key, _))| fields[..i].iter().any(|(other, _)| other == key))
+        } else {
+            self.column_shape(names.clone()).positions().len() != fields.len()
+        };
+        (!repeated).then(|| self.columns(names, Some(projection), select))
     }
 
     pub(super) fn columns<'a, 's>(
@@ -392,12 +453,7 @@ impl Descriptor {
                 .collect::<Vec<_>>()
                 .into();
         }
-        let shape = self.names.get_or_init(|| {
-            let names: SmallVec<[_; 16]> = names.collect();
-            intern(names.iter().map(|k| k.as_ref()), || {
-                names.iter().map(|k| Key::from(k.as_ref())).collect()
-            })
-        });
+        let shape = self.column_shape(names);
         if let Some(projection) = projection {
             let slots = projection.selected.resolve(&shape.plans, || {
                 count("item projection fields scanned", shape.names.len());
@@ -510,6 +566,37 @@ impl<'f, 'a> IntoIterator for &'f Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
+    // Registers may represent the root only when no two declarations
+    // can replace or shadow each other. This proof is shared by all
+    // blocks using this exact layout, including its appended fields.
+    pub(super) fn record_layout(&self) -> bool {
+        if self.len() < 2 {
+            return true;
+        }
+        let prove = || {
+            count("root layout fields", self.len());
+            self.root().is_none()
+                && super::data::overlaps(self.iter().map(|(k, _)| k.as_ref()), true).is_empty()
+        };
+        match self.plans() {
+            Some(plans) if plans.id != 0 => *plans.record.get_or_init(prove),
+            _ => prove(),
+        }
+    }
+
+    // A ranked root edit can only be emitted independently when no
+    // escaped field can name that root or install a descendant beneath it.
+    pub(super) fn plain_trace_fields(&self) -> bool {
+        let prove = || {
+            count("trace root layout fields", self.len());
+            self.iter().all(|(key, _)| DotPath::plain(key))
+        };
+        match self.plans() {
+            Some(plans) if plans.id != 0 => *plans.plain.get_or_init(prove),
+            _ => prove(),
+        }
+    }
+
     fn shape(&self) -> Option<&Shape> {
         (self.len() > INLINE).then(|| {
             self.layout

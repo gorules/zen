@@ -687,6 +687,8 @@ impl Sureness<'_> {
                 | Values::Scaled { .. }
                 | Values::I64(_)
                 | Values::F64(_)
+                | Values::Decimal128(_)
+                | Values::Float64(_)
                 | Values::Dict {
                     values: Dictionary::Scaled { .. },
                     ..
@@ -702,6 +704,7 @@ impl Sureness<'_> {
                 | Values::Text { .. }
                 | Values::LargeUtf8 { .. }
                 | Values::Strs(_)
+                | Values::Temporal(_)
                 | Values::Dict {
                     values: Dictionary::Text { .. },
                     ..
@@ -950,19 +953,16 @@ impl Sureness<'_> {
             (Check::Scalar(Scalar::Date), Values::Date(_)) => true,
             (Check::Struct(members), Values::Struct { fields, .. }) => members
                 .iter()
-                .all(|(i, check)| Self::typed(check, fields[*i].1.resolved())),
-            (Check::Items(item), Values::List { child, .. }) => {
-                Self::typed(item, child.column().resolved())
-            }
+                .all(|(i, check)| Self::typed(check, fields[*i].1)),
+            (Check::Items(item), Values::List { child, .. }) => Self::typed(item, child.column()),
             (Check::Codes(value), Values::Dict { values, .. }) => {
-                Self::typed(value, values.column().resolved())
+                Self::typed(value, values.column())
             }
             _ => false,
         }
     }
 
     fn single(&self, check: &Check, column: Column<'_>, row: usize) -> bool {
-        let column = column.resolved();
         if !column.valid(row) {
             return true;
         }
@@ -1006,7 +1006,6 @@ impl Sureness<'_> {
     }
 
     fn doubts(&self, check: &Check, column: Column<'_>, len: usize) -> Option<Vec<bool>> {
-        let column = column.resolved();
         match (check, column.values) {
             (Check::Struct(members), Values::Struct { fields, .. })
                 if column.validity.is_none() =>

@@ -5,6 +5,7 @@ use chrono_tz::Tz;
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use std::cell::OnceCell;
+use std::hash::Hasher;
 use std::str::FromStr;
 
 type Validity<'a> = Option<(&'a [u64], usize)>;
@@ -16,46 +17,135 @@ enum Owned {
     Text { offsets: Vec<i32>, data: String },
 }
 
+// Only the descriptor owns normalized values. Its bitmap describes which
+// slots have a representation, independently of the visibility of any view.
 #[derive(Debug)]
 struct Resolved {
     values: Owned,
-    valid: Option<Vec<u64>>,
+    valid: Option<Intrinsic>,
 }
 
 impl Resolved {
-    fn column<'a>(&'a self, validity: Validity<'a>) -> Column<'a> {
-        let values = match &self.values {
+    fn values(&self) -> Values<'_> {
+        match &self.values {
             Owned::Scaled { mant, scale } => Values::Scaled { mant, scale },
             Owned::Dec(values) => Values::Dec(values),
             Owned::Text { offsets, data } => Values::Text { offsets, data },
-        };
+        }
+    }
+
+    fn column<'a>(&'a self, validity: Validity<'a>) -> Column<'a> {
         Column {
-            values,
+            values: self.values(),
             validity: match &self.valid {
-                Some(bits) => Some((bits, 0)),
                 None => validity,
+                Some(mask) => Some(mask.intersect(validity)),
             },
         }
     }
 
-    fn mark(valid: &mut Option<Vec<u64>>, validity: Validity, len: usize, row: usize) {
-        let bits = valid.get_or_insert_with(|| {
-            let mut bits: Vec<u64> = (0..len.div_ceil(64))
-                .map(|w| match validity {
-                    None => u64::MAX,
-                    Some((bits, offset)) => {
-                        Bits::word(bits, offset + w * 64, (len - w * 64).min(64))
-                    }
-                })
-                .collect();
-            Bits::trim(&mut bits, len);
-            bits
-        });
-        Bits::set(bits, row, false);
+    fn covers(&self, validity: Validity<'_>) -> bool {
+        self.valid.as_ref().is_none_or(|mask| mask.covers(validity))
     }
 
-    fn live(validity: Validity, row: usize) -> bool {
-        validity.is_none_or(|(bits, offset)| Bits::get(bits, offset + row))
+    fn mark(valid: &mut Option<Intrinsic>, len: usize, row: usize) {
+        let mask = valid.get_or_insert_with(|| Intrinsic {
+            bits: Bits::ones(len),
+            len,
+            first: row / 64,
+            last: row / 64,
+            combined: OnceCell::new(),
+        });
+        let word = row / 64;
+        mask.first = mask.first.min(word);
+        mask.last = mask.last.max(word);
+        Bits::set(&mut mask.bits, row, false);
+    }
+}
+
+#[derive(Debug)]
+struct Intrinsic {
+    bits: Vec<u64>,
+    len: usize,
+    first: usize,
+    last: usize,
+    combined: OnceCell<Box<Intersection>>,
+}
+
+impl Intrinsic {
+    // There is at least one failed conversion. Only the affected range
+    // can disqualify a caller's own bitmap or a numeric representation.
+    fn covers(&self, validity: Validity<'_>) -> bool {
+        let Some((bits, offset)) = validity else {
+            return false;
+        };
+        (self.first..=self.last).all(|i| {
+            let start = i * 64;
+            let live = Bits::word(bits, offset + start, (self.len - start).min(64));
+            live & !self.bits[i] == 0
+        })
+    }
+
+    fn intersect<'a>(&'a self, validity: Validity<'a>) -> (&'a [u64], usize) {
+        let Some((bits, offset)) = validity else {
+            return (&self.bits, 0);
+        };
+        if self.covers(validity) {
+            // A short child can be addressed past its physical length.
+            // Do not expose padding or a following window in that case.
+            let end = offset + self.len;
+            let words = end.div_ceil(64).min(bits.len());
+            if Bits::range(bits, end, words * 64, false) {
+                return (&bits[..words], offset);
+            }
+        }
+        let words = self
+            .bits
+            .iter()
+            .enumerate()
+            .map(|(i, &word)| word & Bits::word(bits, offset + i * 64, 64));
+        if words.clone().eq(self.bits.iter().copied()) {
+            return (&self.bits, 0);
+        }
+        (Intersection::intern(&self.combined, words), 0)
+    }
+}
+
+// A Column can outlive later resolutions of the same descriptor. Append
+// immutable bitmaps in stable cells and release them with the descriptor.
+// Order by hash to avoid linear searches for many unrelated masks. Always
+// compare the actual intersection, including on a hash collision.
+#[derive(Debug)]
+struct Intersection {
+    hash: u64,
+    bits: Box<[u64]>,
+    left: OnceCell<Box<Self>>,
+    right: OnceCell<Box<Self>>,
+}
+
+impl Intersection {
+    fn intern(mut slot: &OnceCell<Box<Self>>, words: impl Iterator<Item = u64> + Clone) -> &[u64] {
+        let mut hasher = ahash::AHasher::default();
+        words.clone().for_each(|word| hasher.write_u64(word));
+        let hash = hasher.finish();
+        loop {
+            let entry = slot.get_or_init(|| {
+                Box::new(Self {
+                    hash,
+                    bits: words.clone().collect(),
+                    left: OnceCell::new(),
+                    right: OnceCell::new(),
+                })
+            });
+            match hash
+                .cmp(&entry.hash)
+                .then_with(|| words.clone().cmp(entry.bits.iter().copied()))
+            {
+                std::cmp::Ordering::Equal => return &entry.bits,
+                std::cmp::Ordering::Less => slot = &entry.left,
+                std::cmp::Ordering::Greater => slot = &entry.right,
+            }
+        }
     }
 }
 
@@ -93,7 +183,7 @@ impl<'a> Decimal128<'a> {
 
     pub(crate) fn column(&'a self, validity: Validity<'a>) -> Column<'a> {
         self.resolved
-            .get_or_init(|| self.resolve(validity))
+            .get_or_init(|| self.resolve())
             .column(validity)
     }
 
@@ -112,7 +202,7 @@ impl<'a> Decimal128<'a> {
         }
     }
 
-    fn resolve(&self, validity: Validity) -> Resolved {
+    fn resolve(&self) -> Resolved {
         let len = self.values.len();
         let mut valid = None;
         let (factor, scale) = match self.scale {
@@ -125,24 +215,24 @@ impl<'a> Decimal128<'a> {
             _ => {
                 values.reserve(len);
                 for (row, v) in self.values.iter().enumerate() {
-                    match factor.and_then(|f| v.checked_mul(f)) {
+                    // Even when 10^(-scale) itself overflows, zero is exact.
+                    let scaled = if *v == 0 {
+                        Some(0)
+                    } else {
+                        factor.and_then(|f| v.checked_mul(f))
+                    };
+                    match scaled {
                         Some(v) => values.push(v),
                         None => {
                             values.push(0);
-                            if Resolved::live(validity, row) {
-                                Resolved::mark(&mut valid, validity, len, row);
-                            }
+                            Resolved::mark(&mut valid, len, row);
                         }
                     }
                 }
                 &values
             }
         };
-        let narrow = scale <= 28
-            && values
-                .iter()
-                .enumerate()
-                .all(|(row, v)| i64::try_from(*v).is_ok() || !Resolved::live(validity, row));
+        let narrow = scale <= 28 && values.iter().all(|v| i64::try_from(*v).is_ok());
         if narrow {
             return Resolved {
                 values: Owned::Scaled {
@@ -156,16 +246,13 @@ impl<'a> Decimal128<'a> {
             .iter()
             .enumerate()
             .map(|(row, v)| {
-                if !Resolved::live(validity, row) {
-                    return Decimal::ZERO;
-                }
                 let parsed = match scale <= 28 {
                     true => Decimal::try_from_i128_with_scale(*v, scale).ok(),
                     false => None,
                 };
                 let parsed = parsed.or_else(|| Decimal::from_str(&Self::text(*v, scale)).ok());
                 parsed.unwrap_or_else(|| {
-                    Resolved::mark(&mut valid, validity, len, row);
+                    Resolved::mark(&mut valid, len, row);
                     Decimal::ZERO
                 })
             })
@@ -183,14 +270,34 @@ impl<'a> Decimal128<'a> {
 #[derive(Debug)]
 pub struct Float64<'a> {
     values: &'a [f64],
-    resolved: OnceCell<Option<Resolved>>,
+    short: OnceCell<ShortFloats>,
+    wide: OnceCell<Resolved>,
+}
+
+// A failed scaled conversion may still fit a full decimal. Keep these
+// lanes separate from nulls, and only widen when a view needs them.
+#[derive(Debug)]
+struct ShortFloats {
+    mant: Vec<i64>,
+    scale: Vec<u8>,
+    valid: Option<Intrinsic>,
+}
+
+impl ShortFloats {
+    fn values(&self) -> Values<'_> {
+        Values::Scaled {
+            mant: &self.mant,
+            scale: &self.scale,
+        }
+    }
 }
 
 impl<'a> Float64<'a> {
     pub fn new(values: &'a [f64]) -> Self {
         Self {
             values,
-            resolved: OnceCell::new(),
+            short: OnceCell::new(),
+            wide: OnceCell::new(),
         }
     }
 
@@ -202,54 +309,88 @@ impl<'a> Float64<'a> {
         self.values.len()
     }
 
+    // Failed float conversion is a present null in F64, unlike a missing
+    // decimal or date. Only lend a faster representation if it covers all
+    // visible rows. Neither cache ever borrows a caller's bitmap.
     pub(crate) fn column(&'a self, validity: Validity<'a>) -> Column<'a> {
-        match self.resolved.get_or_init(|| self.resolve(validity)) {
-            Some(resolved) => resolved.column(validity),
-            None => Column {
-                values: Values::F64(self.values),
-                validity,
-            },
+        let short = self.short.get_or_init(|| self.resolve());
+        let values = if short
+            .valid
+            .as_ref()
+            .is_none_or(|mask| mask.covers(validity))
+        {
+            short.values()
+        } else {
+            let wide = self.wide.get_or_init(|| self.widen(short));
+            if wide.covers(validity) {
+                wide.values()
+            } else {
+                Values::F64(self.values)
+            }
+        };
+        Column { values, validity }
+    }
+
+    // Scalar and dictionary reads check only the addressed slot. A failed
+    // conversion in the wide buffer reads as null, still present in F64.
+    pub(crate) fn row(&'a self, row: usize) -> Column<'a> {
+        let short = self.short.get_or_init(|| self.resolve());
+        if short
+            .valid
+            .as_ref()
+            .is_none_or(|mask| Bits::get(&mask.bits, row))
+        {
+            Column::new(short.values())
+        } else {
+            self.wide.get_or_init(|| self.widen(short)).column(None)
         }
     }
 
-    fn resolve(&self, validity: Validity) -> Option<Resolved> {
+    fn resolve(&self) -> ShortFloats {
         let len = self.values.len();
         let mut mant = Vec::with_capacity(len);
         let mut scale = Vec::with_capacity(len);
         let mut hint = 2u8;
+        let mut valid = None;
         for (row, f) in self.values.iter().enumerate() {
-            match Float::guided(*f, &mut hint) {
-                Some((m, s)) => {
-                    mant.push(m);
-                    scale.push(s);
-                }
-                None if !Resolved::live(validity, row) => {
-                    mant.push(0);
-                    scale.push(0);
-                }
-                None => return self.wide(validity),
-            }
+            let (m, s) = Float::guided(*f, &mut hint).unwrap_or_else(|| {
+                Resolved::mark(&mut valid, len, row);
+                (0, 0)
+            });
+            mant.push(m);
+            scale.push(s);
         }
-        Some(Resolved {
-            values: Owned::Scaled { mant, scale },
-            valid: None,
-        })
+        ShortFloats { mant, scale, valid }
     }
 
-    fn wide(&self, validity: Validity) -> Option<Resolved> {
+    fn widen(&self, short: &ShortFloats) -> Resolved {
+        let ShortFloats {
+            mant,
+            scale,
+            valid: narrow,
+        } = short;
+        let mut valid = None;
         let decimals = self
             .values
             .iter()
             .enumerate()
-            .map(|(row, f)| match Resolved::live(validity, row) {
-                true => Float::decimal(*f),
-                false => Some(Float::decimal(*f).unwrap_or(Decimal::ZERO)),
+            .map(|(row, f)| {
+                if narrow
+                    .as_ref()
+                    .is_none_or(|mask| Bits::get(&mask.bits, row))
+                {
+                    return Decimal::new(mant[row], u32::from(scale[row]));
+                }
+                Float::printed(*f).unwrap_or_else(|| {
+                    Resolved::mark(&mut valid, self.len(), row);
+                    Decimal::ZERO
+                })
             })
-            .collect::<Option<Vec<Decimal>>>()?;
-        Some(Resolved {
+            .collect();
+        Resolved {
             values: Owned::Dec(decimals),
-            valid: None,
-        })
+            valid,
+        }
     }
 }
 
@@ -467,23 +608,21 @@ impl<'a> Temporal<'a> {
 
     pub(crate) fn column(&'a self, validity: Validity<'a>) -> Column<'a> {
         self.resolved
-            .get_or_init(|| self.resolve(validity))
+            .get_or_init(|| self.resolve())
             .column(validity)
     }
 
-    fn resolve(&self, validity: Validity) -> Resolved {
+    fn resolve(&self) -> Resolved {
         let len = self.len();
         let mut valid = None;
         let mut data = Vec::with_capacity(len * 20);
         let mut offsets = Vec::with_capacity(len + 1);
         offsets.push(0i32);
         for row in 0..len {
-            if Resolved::live(validity, row) {
-                let mark = data.len();
-                if !self.write(&mut data, row) {
-                    data.truncate(mark);
-                    Resolved::mark(&mut valid, validity, len, row);
-                }
+            let mark = data.len();
+            if !self.write(&mut data, row) {
+                data.truncate(mark);
+                Resolved::mark(&mut valid, len, row);
             }
             offsets.push(i32::try_from(data.len()).unwrap_or(i32::MAX));
         }
@@ -835,6 +974,218 @@ mod float_tests {
             let floats = Float64::new(values);
             let plain = Column::new(Values::Float64(&floats));
             assert!(plain.resolved_validity().is_none() && plain.resolved().validity.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use crate::context::EvaluationContext;
+    use crate::lane::{Columns, LaneProgram, LaneRunner};
+    use crate::variable::Variable;
+    use serde_json::json;
+
+    #[test]
+    fn exposing_a_hidden_value_never_reads_a_placeholder() {
+        let days = Temporal::date32(&[0, 1]);
+        let amounts = Decimal128::new(&[3, 1i128 << 70], 0);
+        let dates = Values::Temporal(&days);
+        let numbers = Values::Decimal128(&amounts);
+        let masked = Columns::new(2)
+            .column("d", Column::with_validity(dates, &[1], 0))
+            .column("n", Column::with_validity(numbers, &[1], 0));
+        assert_eq!(masked.row(1).to_value(), json!({}));
+        assert_eq!(Column::new(dates).resolved().text(1), Some("1970-01-02"));
+        assert_eq!(
+            Column::new(numbers).resolved().number(1),
+            Decimal::try_from_i128_with_scale(1i128 << 70, 0).ok()
+        );
+        assert_eq!(masked.row(1).to_value(), json!({}));
+
+        for scale in [-39, i8::MIN] {
+            let amounts = Decimal128::new(&[0, 1, -1, 0], scale);
+            let values = Values::Decimal128(&amounts);
+            let partial = Column::with_validity(values, &[0b0110], 1).resolved();
+            let visible = Column::new(values).resolved();
+            assert_eq!(partial.variable(0), Variable::Number(Decimal::ZERO));
+            assert_eq!(visible.variable(3), Variable::Number(Decimal::ZERO));
+            assert_eq!(partial.validity.unwrap().0, &[1]);
+            assert_eq!(visible.validity.unwrap().0, &[9]);
+        }
+    }
+
+    #[test]
+    fn repeated_masks_share_only_the_effective_intersection() {
+        const N: usize = 131;
+        let mut days = [0i32; N];
+        let mut amounts = [1i128; N];
+        for row in [2, 63, 64, 130] {
+            days[row] = i32::MAX;
+            amounts[row] = i128::MAX;
+        }
+        let temporal = Temporal::date32(&days);
+        let decimal = Decimal128::new(&amounts, 0);
+        let present = |i| !matches!(i, 2 | 63 | 64 | 130);
+        let a = Bits::of(N + 9, |i| i >= 9 && (i - 9) % 3 != 0);
+        let b = Bits::of(N + 63, |i| i >= 63 && (i - 63) % 3 == 0);
+        let equivalent = Bits::of(N + 2, |i| i >= 2 && (i - 2) % 3 != 0 && i - 2 != 64);
+        let already = Bits::of(N + 7, |i| i >= 7 && present(i - 7));
+        for source in [Values::Temporal(&temporal), Values::Decimal128(&decimal)] {
+            let first = Column::with_validity(source, &a, 9);
+            let early = first.resolved_validity().unwrap();
+            let held = first.resolved();
+            let other = Column::with_validity(source, &b, 63).resolved();
+            let unmasked = Column::new(source).resolved();
+            let again = Column::with_validity(source, &equivalent, 2).resolved();
+            assert!(std::ptr::eq(early.0, held.validity.unwrap().0));
+            assert!(std::ptr::eq(early.0, again.validity.unwrap().0));
+            let borrowed = Column::with_validity(source, &already, 7).resolved();
+            let (bits, offset) = borrowed.validity.unwrap();
+            assert!(std::ptr::eq(bits, already.as_slice()));
+            assert_eq!(offset, 7);
+            for row in 0..N {
+                assert_eq!(held.valid(row), present(row) && row % 3 != 0);
+                assert_eq!(held.variable(row), first.variable(row));
+                assert_eq!(held.variable(row), again.variable(row));
+                assert_eq!(other.valid(row), present(row) && row % 3 == 0);
+                assert_eq!(unmasked.valid(row), present(row));
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_reads_through_dicts_and_structs_do_not_intern_whole_masks() {
+        let days = Temporal::date32(&[0, i32::MAX, 1]);
+        let amounts = Decimal128::new(&[0, i128::MAX, 7], 0);
+        let floats = Float64::new(&[0.0, f64::NAN, 1e16]);
+        let fields = [
+            (
+                "d",
+                Column::with_validity(Values::Temporal(&days), &[12], 1),
+            ),
+            (
+                "n",
+                Column::with_validity(Values::Decimal128(&amounts), &[12], 1),
+            ),
+            (
+                "f",
+                Column::with_validity(Values::Float64(&floats), &[12], 1),
+            ),
+        ];
+        let child = Column::new(Values::Struct {
+            fields: &fields,
+            len: 3,
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[2, 1, 0, 1],
+            values: (&child).into(),
+        });
+        let cols = Columns::new(4).deferred("item", coded);
+        for (name, column) in fields {
+            let _ = column.kind();
+            let _ = child.field(name);
+        }
+        assert!(days.resolved.get().is_none());
+        assert!(amounts.resolved.get().is_none());
+        assert!(floats.short.get().is_none());
+        for _ in 0..2 {
+            assert_eq!(
+                cols.row(0).to_value(),
+                json!({"item":{"d":"1970-01-02","n":7,"f":10000000000000000i64}})
+            );
+            assert_eq!(cols.row(1).to_value(), json!({"item":{"f":null}}));
+            assert_eq!(cols.row(2).to_value(), json!({"item":{}}));
+        }
+        for resolved in [
+            days.resolved.get().unwrap(),
+            amounts.resolved.get().unwrap(),
+        ] {
+            assert!(resolved.valid.as_ref().unwrap().combined.get().is_none());
+        }
+    }
+
+    #[test]
+    fn float_views_choose_only_representations_covering_their_live_slots() {
+        let numbers = [
+            1.5,
+            f64::NAN,
+            1e16,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+            -0.0,
+        ];
+        for reverse in [false, true] {
+            let floats = Float64::new(&numbers);
+            let source = Values::Float64(&floats);
+            let mut views = [
+                Column::with_validity(source, &[2], 1),
+                Column::with_validity(source, &[0b101 << 13], 13),
+                Column::new(source),
+            ];
+            if reverse {
+                views.reverse();
+            }
+            let mut resolved = views.map(|column| column.resolved());
+            for (column, bound) in views.iter().zip(&resolved) {
+                let reference = Column {
+                    values: Values::F64(&numbers),
+                    validity: column.validity,
+                };
+                for i in 0..numbers.len() {
+                    assert_eq!(column.valid(i), reference.valid(i));
+                    assert_eq!(bound.valid(i), reference.valid(i));
+                    assert_eq!(column.variable(i), reference.variable(i));
+                    assert_eq!(bound.variable(i), reference.variable(i));
+                    assert_eq!(column.null(i), reference.null(i));
+                }
+            }
+            if reverse {
+                resolved.reverse();
+            }
+            assert!(matches!(resolved[0].values, Values::Scaled { .. }));
+            assert!(matches!(resolved[1].values, Values::Dec(_)));
+            assert!(matches!(resolved[2].values, Values::F64(_)));
+        }
+    }
+
+    #[test]
+    fn lane_reuses_one_program_across_deferred_and_bound_views() {
+        const N: usize = 67;
+        let vals: Vec<_> = (0..N).map(|i| [0, 1, i32::MAX][i % 3]).collect();
+        let mask = Bits::of(N + 61, |i| i >= 61 && (i - 61) % 4 != 1);
+        let context = EvaluationContext::default();
+        let program = LaneProgram::standard("a == '' or b == '1970-01-02'").unwrap();
+        let mut runner = LaneRunner::new();
+        for reverse in [false, true] {
+            let date = Temporal::date32(&vals);
+            let source = Values::Temporal(&date);
+            let mut pair = [
+                Column::with_validity(source, &mask, 61),
+                Column::new(source),
+            ];
+            if reverse {
+                pair.reverse();
+            }
+            for deferred in [true, false, true] {
+                let [a, b] = pair;
+                let cols = if deferred {
+                    Columns::new(N).deferred("a", a).deferred("b", b)
+                } else {
+                    Columns::new(N).column("a", a).column("b", b)
+                };
+                let mut seen = 0;
+                runner.evaluate_columns(&program, &context, &cols, |row, actual| {
+                    let expected = row % 3 == 1 && (b.validity.is_none() || row % 4 != 1);
+                    assert_eq!(actual.unwrap(), Variable::Bool(expected), "row {row}");
+                    seen += 1;
+                });
+                assert_eq!(seen, N);
+                pair.reverse();
+            }
         }
     }
 }

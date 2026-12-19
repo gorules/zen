@@ -43,6 +43,25 @@ impl Host for History {
 }
 
 #[test]
+fn inheritance_tracks_the_selected_cell_and_stops_at_a_join() {
+    let input = Data::whole(vec![json!(2).into(), json!(5).into(), json!(8).into()]);
+    let base = View::capture(&input, &History::default());
+    let rows: Rc<[usize]> = Rc::from([0, 2]);
+    let part = base.pick(Some(&rows));
+    let mut restored = View::default();
+    restored.scatter(&rows, part.clone());
+    assert!(restored.at(2).inherits(&base.at(2)));
+    assert!(restored.at(2).inherits(&part.at(1)));
+    assert!(!part.at(1).inherits(&base.at(1)));
+    assert!(!restored.at(1).inherits(&base.at(1)));
+    assert_eq!(restored.at(1).to_value(), json!({}));
+    let joined = restored.joined(false).pick(Some(&rows));
+    assert!(!joined.at(1).inherits(&part.at(1)));
+    assert_eq!(part.at(1).to_value(), json!(8));
+    assert_eq!(joined.at(1).to_value(), json!({}));
+}
+
+#[test]
 fn observations_keep_list_offsets_and_scalar_fields_until_read() {
     let host = History {
         context: json!({"v":1}).into(),
@@ -256,4 +275,60 @@ fn projection_removes_only_identical_top_level_history_before_freezing() {
     assert_eq!(projected.at(1).to_value(), json!({"$nodes":{"v":1}}));
     assert_eq!(projected.at(2).to_value(), json!({"$nodes":null}));
     assert_eq!(projected.at(3).to_value(), json!({}));
+}
+
+#[test]
+fn shadowed_rank_versions_keep_prior_masks_and_literal_key_order() {
+    let column = Leaf::input(Column::new(Values::I64(&[2, 3])), 2);
+    let base = Data::from_fields(
+        2,
+        vec![
+            ("x".into(), column.clone()),
+            ("keep".into(), column.clone()),
+            (DotPath::escape("a.b").as_ref().into(), column.clone()),
+            (DotPath::escape("").as_ref().into(), column.clone()),
+            ("last".into(), column.clone()),
+        ],
+    );
+    let initial = View::capture(&base, &History::default());
+    let prior = initial.ranked(vec![("x".into(), column.clone(), vec![(0, Rc::from([3]))])]);
+    inspect::record_columns();
+    // Delete x in the first row, reinsert it at the end of the second.
+    let later = prior.ranked(vec![("x".into(), column, vec![(5, Rc::from([2]))])]);
+    assert!(matches!(
+        later.0.as_deref(),
+        Some(Source::Ranked(_, _, Ranks::Ordered))
+    ));
+    assert!(!later.at(1).inherits(&prior.at(1)));
+    assert_eq!(
+        later.at(0).to_value(),
+        json!({"keep":2, "a.b":2, "":2, "last":2})
+    );
+    let events = inspect::columns();
+    assert!(
+        events.contains(&Trace("trace shadowed rank versions", 1)),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&Trace("trace ranked ancestors", 1)),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&Trace("trace ranked fields consulted", 6)),
+        "{events:?}"
+    );
+    assert_eq!(prior.at(0).to_value()["x"], 2);
+    let keys = |view: &View<'_>| {
+        let Variable::Object(map) = Reader::default().get(&view.at(1)) else {
+            panic!("record")
+        };
+        let result = map
+            .borrow()
+            .keys()
+            .map(|k| k.as_str().to_owned())
+            .collect::<Vec<_>>();
+        result
+    };
+    assert_eq!(keys(&prior), ["x", "keep", "a.b", "", "last"]);
+    assert_eq!(keys(&later), ["keep", "a.b", "", "last", "x"]);
 }

@@ -3,11 +3,27 @@
 use super::scratch::{Bound, Outs, Scopes};
 use super::*;
 use crate::compiled::census::Census;
-use crate::compiled::leaf::{Bits, Leaf};
+use crate::compiled::leaf::{Bits, Leaf, ListParents, NativePlan, NativeView, PackedList};
 use smallvec::SmallVec;
 use zen_expression::context::EvaluationContext;
-use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneRunner, Values};
+use zen_expression::lane::RecordBinding;
+use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneRunner, PackedView, Values};
 use zen_expression::Scope;
+
+// The expression has exactly one distinct '$' operand (possibly many
+// read sites), no '$.member' reads and no dynamic scope. Only this call
+// borrows the header. It never overwrites the previous reference register.
+#[derive(Clone, Copy)]
+pub(super) struct HeaderArgument<'k, 'a> {
+    slot: usize,
+    value: &'k Leaf<'a>,
+}
+
+impl HeaderArgument<'_, '_> {
+    pub(super) fn replaces(&self, slot: usize) -> bool {
+        self.slot == slot
+    }
+}
 
 // A register invocation borrows the file through the Lane call. Structural
 // reads on the general path can create leaves and own them for that call.
@@ -15,14 +31,58 @@ use zen_expression::Scope;
 #[derive(Clone, Copy)]
 pub(super) enum Inputs<'k, 'a> {
     Registers(&'k registers::File<'a>, &'k registers::Arguments),
+    Predicate(
+        &'k registers::File<'a>,
+        &'k registers::Arguments,
+        HeaderArgument<'k, 'a>,
+    ),
     Fields(&'k [Leaf<'a>]),
     Rows,
 }
 
 impl<'k, 'a> Inputs<'k, 'a> {
+    fn register(self, index: usize) -> Option<(&'k registers::File<'a>, registers::Reg)> {
+        match self {
+            Self::Predicate(_, _, header) if header.replaces(index) => None,
+            Self::Registers(file, args) | Self::Predicate(file, args, _) => {
+                Some((file, args.columns()[index]))
+            }
+            _ => None,
+        }
+    }
+
+    fn gather(self, index: usize, program: &Expression) -> bool {
+        if self
+            .register(index)
+            .is_some_and(|(file, reg)| file.deferred(reg))
+        {
+            return true;
+        }
+        let field = self.get(index);
+        match program.record_use(index) {
+            expression::RecordUse::Return(_) => false,
+            expression::RecordUse::Lookup | expression::RecordUse::Keys
+                if matches!(field, Leaf::Object(_)) =>
+            {
+                false
+            }
+            _ => field.structural(),
+        }
+    }
+
+    fn selected(self, index: usize, at: &Rc<[usize]>) -> Leaf<'a> {
+        match self.register(index) {
+            Some((file, reg)) => file.selected(reg, at),
+            None => self.get(index).pick(at),
+        }
+    }
+
     fn get(self, index: usize) -> &'k Leaf<'a> {
         match self {
-            Self::Registers(file, args) => file.get(args.columns()[index]),
+            Self::Predicate(_, _, header) if header.replaces(index) => header.value,
+            Self::Registers(file, args) | Self::Predicate(file, args, _) => {
+                file.get(args.columns()[index])
+            }
             Self::Fields(fields) => &fields[index],
             Self::Rows => unreachable!("row bindings have no columns"),
         }
@@ -203,6 +263,47 @@ impl<'k, 'a> Kernel<'k, 'a> {
         stage: usize,
         suppress: bool,
     ) -> Vec<Leaf<'a>> {
+        self.eval_bound(program, input, selection, stage, suppress, None)
+    }
+
+    pub(super) fn predicate(
+        &mut self,
+        program: &Expression,
+        input: &Data<'a>,
+        rows: &[usize],
+        stage: usize,
+        value: &Leaf<'a>,
+    ) -> Vec<Leaf<'a>> {
+        let selection = (rows.len() != input.rows).then_some(rows);
+        use expression::ReferenceRead;
+        match program.reference() {
+            ReferenceRead::Independent => self.eval(program, input, selection, stage, false),
+            ReferenceRead::Column(slot) => {
+                let header = HeaderArgument { slot, value };
+                self.eval_bound(program, input, selection, stage, false, Some(header))
+            }
+            ReferenceRead::Scope => {
+                Census::domain("table scoped predicate", rows.len(), 0);
+                let scope = input.local("$".into(), value.clone());
+                self.reference(value);
+                let result = self.eval(program, &scope, selection, stage, false);
+                // A member read or shared write may have populated slots
+                // tied to this temporary environment.
+                self.refresh(input);
+                result
+            }
+        }
+    }
+
+    fn eval_bound(
+        &mut self,
+        program: &Expression,
+        input: &Data<'a>,
+        selection: Option<&[usize]>,
+        stage: usize,
+        suppress: bool,
+        header: Option<HeaderArgument<'_, 'a>>,
+    ) -> Vec<Leaf<'a>> {
         // A bare name on a non-object can fault, while a path on the
         // same value can simply be missing. Let Lane decide on the active
         // masks. Choose the binding before executing either set of rows.
@@ -212,14 +313,23 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 .map(|_| Leaf::nulls(0))
                 .collect();
         }
-        if let Some(receivers) = program
+        let receivers = program
             .check_receiver()
             .then(|| self.receivers(input))
-            .flatten()
-        {
+            .flatten();
+        let nulls = input
+            .nulls
+            .as_deref()
+            .filter(|_| program.record_roots() && input.root().is_none());
+        if receivers.is_some() || nulls.is_some() {
+            let mut receivers = receivers;
             let rows = selection.map_or(input.rows, <[usize]>::len);
             let index = |i| selection.map_or(i, |s| s[i]);
-            let mut irregular = |i| receivers.irregular(index(i));
+            let mut irregular = |i| {
+                let row = index(i);
+                receivers.as_mut().is_some_and(|r| r.irregular(row))
+                    || nulls.is_some_and(|bits| Bits::get(bits, row))
+            };
             if let Some(first) = (0..rows).find(|&i| irregular(i)) {
                 let mut scoped = Vec::new();
                 let mut bound = Vec::new();
@@ -234,10 +344,16 @@ impl<'k, 'a> Kernel<'k, 'a> {
                         }
                     })
                     .collect();
+                let scope = header.map(|h| input.local("$".into(), h.value.clone()));
+                let input = scope.as_ref().unwrap_or(input);
                 if bound.is_empty() {
                     return self.bind_eval(program, input, selection, stage, suppress, true);
                 }
-                let typed = self.bind_eval(program, input, Some(&bound), stage, suppress, false);
+                let typed = if program.record_roots() {
+                    self.regular(program, input, Some(&bound), stage, suppress, header)
+                } else {
+                    self.bind_eval(program, input, Some(&bound), stage, suppress, false)
+                };
                 let other = self.bind_eval(program, input, Some(&scoped), stage, suppress, true);
                 return typed
                     .into_iter()
@@ -246,9 +362,69 @@ impl<'k, 'a> Kernel<'k, 'a> {
                     .collect();
             }
         }
+        self.regular(program, input, selection, stage, suppress, header)
+    }
+
+    fn regular(
+        &mut self,
+        program: &Expression,
+        input: &Data<'a>,
+        selection: Option<&[usize]>,
+        stage: usize,
+        suppress: bool,
+        header: Option<HeaderArgument<'_, 'a>>,
+    ) -> Vec<Leaf<'a>> {
+        use expression::RecordAccess;
+        let positions = program.record_roots().then(|| program.positions(input));
+        let rows = selection.map_or(input.rows, <[usize]>::len);
+        if let Some(positions) = positions.as_deref() {
+            if positions.access == RecordAccess::Scope {
+                Census::domain("root scope guard", rows, 0);
+                let scope = header.map(|h| input.local("$".into(), h.value.clone()));
+                return self.bind_eval(
+                    program,
+                    scope.as_ref().unwrap_or(input),
+                    selection,
+                    stage,
+                    suppress,
+                    true,
+                );
+            }
+            if positions.access == RecordAccess::Gather {
+                if let Some(at) = selection.filter(|at| at.len() < input.rows) {
+                    Census::domain("root gathered rows", rows, 0);
+                    return self.fields(
+                        program,
+                        input,
+                        positions,
+                        Bound::gathered(at),
+                        stage,
+                        suppress,
+                        header,
+                    );
+                }
+            }
+        }
         if let Some((layout, mut file)) = self.bound.take() {
-            if let Some(args) = layout.arguments(program, &mut file, input) {
-                let result = args.evaluate(self, program, &file, selection, stage, suppress);
+            if let Some(args) =
+                layout.arguments(program, &mut file, input, header, positions.as_deref())
+            {
+                let result = if let Some(header) = header {
+                    Census::domain(
+                        "table predicate register",
+                        selection.map_or(input.rows, <[usize]>::len),
+                        0,
+                    );
+                    self.evaluate(
+                        program,
+                        Inputs::Predicate(&file, args, header),
+                        &Bound::blank(input.rows, selection),
+                        stage,
+                        suppress,
+                    )
+                } else {
+                    args.evaluate(self, program, &file, selection, stage, suppress)
+                };
                 Census::movement(
                     "register operand",
                     selection.map_or(input.rows, <[usize]>::len),
@@ -256,7 +432,15 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 );
                 #[cfg(test)]
                 inspect::column(inspect::ColumnEvent::Operand {
-                    reads: args.columns().to_vec(),
+                    reads: args
+                        .columns()
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter_map(|(i, reg)| {
+                            (!header.is_some_and(|h| h.replaces(i))).then_some(reg)
+                        })
+                        .collect(),
                     rows: selection.map_or(input.rows, <[usize]>::len),
                 });
                 self.bound = Some((layout, file));
@@ -264,11 +448,79 @@ impl<'k, 'a> Kernel<'k, 'a> {
             }
             self.bound = Some((layout, file));
         }
+        if positions.is_some() || header.is_some() {
+            let positions = positions.unwrap_or_else(|| program.positions(input));
+            return self.fields(
+                program,
+                input,
+                &positions,
+                Bound::blank(input.rows, selection),
+                stage,
+                suppress,
+                header,
+            );
+        }
         let result = self.bind_eval(program, input, selection, stage, suppress, false);
         if program.shared() {
             self.refresh(input);
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fields(
+        &mut self,
+        program: &Expression,
+        input: &Data<'a>,
+        positions: &expression::Positions,
+        scopes: Scopes<'_>,
+        stage: usize,
+        suppress: bool,
+        header: Option<HeaderArgument<'_, 'a>>,
+    ) -> Vec<Leaf<'a>> {
+        // Project both mixed scope reads and sparse record fields before
+        // decoding opaque members. Their faults keep caller coordinates.
+        if positions.access == expression::RecordAccess::Gather && scopes.source().is_none() {
+            if let Some(rows) = scopes
+                .subset()
+                .filter(|at| at.len() < input.rows && at.is_sorted_by(|a, b| a < b))
+            {
+                return self.fields(
+                    program,
+                    input,
+                    positions,
+                    Bound::gathered(rows),
+                    stage,
+                    suppress,
+                    header,
+                );
+            }
+        }
+        let picked = scopes
+            .source()
+            .filter(|_| !positions.is_empty())
+            .map(Rc::<[usize]>::from);
+        let leaves: SmallVec<[Leaf<'a>; 4]> = program
+            .reads()
+            .zip(positions.iter())
+            .enumerate()
+            .map(|(i, (key, read))| {
+                if let Some(h) = header.filter(|h| h.replaces(i)) {
+                    picked
+                        .as_ref()
+                        .map_or_else(|| h.value.clone(), |at| h.value.pick(at))
+                } else if !program.materialize() {
+                    input.borrowed_operand(key, read, picked.as_ref())
+                } else {
+                    input.selected_operand(key, read, picked.as_ref())
+                }
+            })
+            .collect();
+        if header.is_some() {
+            let rows = scopes.subset().map_or(scopes.slice().len(), <[usize]>::len);
+            Census::domain("table predicate fields", rows, 0);
+        }
+        self.evaluate(program, Inputs::Fields(&leaves), &scopes, stage, suppress)
     }
 
     pub(super) fn bind_eval(
@@ -280,12 +532,31 @@ impl<'k, 'a> Kernel<'k, 'a> {
         suppress: bool,
         dynamic: bool,
     ) -> Vec<Leaf<'a>> {
+        debug_assert!(dynamic || !program.record_roots());
         let p = program.lane().program();
         let count = selection.map_or(input.rows, <[usize]>::len);
         if count == 0 {
             return (0..p.output_count().max(1))
                 .map(|_| Leaf::nulls(0))
                 .collect();
+        }
+        if !dynamic
+            && program.column_chain(input)
+            && selection.is_none_or(|at| at.is_sorted_by(|a, b| a < b))
+        {
+            // DollarInsert and its copy/trace rules still execute in Lane.
+            // Only the unobserved base of those private scopes is elided.
+            Census::domain("ordered record rows", count, 0);
+            let scopes = selection.map_or_else(|| Bound::blank(input.rows, None), Bound::gathered);
+            return self.fields(
+                program,
+                input,
+                &program.positions(input),
+                scopes,
+                stage,
+                suppress,
+                None,
+            );
         }
         let repeated;
         let scopes = if dynamic || program.materialize() {
@@ -323,25 +594,19 @@ impl<'k, 'a> Kernel<'k, 'a> {
         } else {
             Bound::blank(input.rows, selection)
         };
-        let leaves: SmallVec<[Leaf<'a>; 4]>;
-        let inputs = if dynamic || program.mutable() {
-            Inputs::Rows
+        if dynamic || program.mutable() {
+            self.evaluate(program, Inputs::Rows, &scopes, stage, suppress)
         } else {
-            let positions = program.positions(input);
-            // Only mixed programs need compact field views alongside a
-            // real scope. Project before decoding opaque member operands.
-            let picked = scopes
-                .source()
-                .filter(|_| !positions.is_empty())
-                .map(Rc::<[usize]>::from);
-            leaves = program
-                .reads()
-                .zip(positions.iter())
-                .map(|(key, read)| input.selected_operand(key, read, picked.as_ref()))
-                .collect();
-            Inputs::Fields(&leaves)
-        };
-        self.evaluate(program, inputs, &scopes, stage, suppress)
+            self.fields(
+                program,
+                input,
+                &program.positions(input),
+                scopes,
+                stage,
+                suppress,
+                None,
+            )
+        }
     }
 
     // Dynamic scopes and statically allocated registers meet at the same
@@ -362,79 +627,312 @@ impl<'k, 'a> Kernel<'k, 'a> {
         let (sites, width) = match inputs {
             Inputs::Rows => (&[][..], 0),
             Inputs::Fields(fields) => (program.sites(), fields.len()),
-            Inputs::Registers(_, args) => (program.sites(), args.columns().len()),
+            Inputs::Registers(_, args) | Inputs::Predicate(_, args, _) => {
+                (program.sites(), args.columns().len())
+            }
         };
+        if let Some(at) = selection.filter(|at| at.len() < rows && scopes.source().is_none()) {
+            // Decide before resolving any indirect register. A later arm
+            // may reference the same version on a different subset, so
+            // never install a compact decode in its dense register.
+            if (0..width).any(|i| inputs.gather(i, program)) && at.is_sorted_by(|a, b| a < b) {
+                let picks = Rc::<[usize]>::from(at);
+                let fields: SmallVec<[Leaf<'a>; 4]> =
+                    (0..width).map(|i| inputs.selected(i, &picks)).collect();
+                Census::domain("record selected rows", count, 0);
+                return self.evaluate(
+                    program,
+                    Inputs::Fields(&fields),
+                    &Bound::gathered(at),
+                    stage,
+                    suppress,
+                );
+            }
+        }
+        if program.record_roots() {
+            if width == 0 {
+                Census::domain("root scope rows", count, 0);
+            } else {
+                Census::domain("root operand fields", width, 0);
+                Census::domain("root column rows", count, 0);
+            }
+        }
         if Census::on() {
             let source = match inputs {
                 Inputs::Rows => "Lane row bindings",
                 Inputs::Fields(_) => "Lane field bindings",
-                Inputs::Registers(_, _) => "Lane register bindings",
+                Inputs::Registers(_, _) | Inputs::Predicate(..) => "Lane register bindings",
             };
             Census::movement(source, program.sites().len(), 0);
         }
-        // Only list operands need a borrowed record layout and item column.
-        // Each sparse list of descriptors is produced and consumed in
-        // operand order, without searching it again for every column.
+        // Proven lengths need only parent offsets and validity. Bind those
+        // before discovering record layouts or assembling item columns.
+        // Sparse descriptors are produced and consumed in operand order.
         let mut lengths = SmallVec::<[_; 2]>::new();
+        let mut sources = SmallVec::<[_; 2]>::new();
         let mut records = Vec::new();
+        let mut native = SmallVec::<[_; 2]>::new();
+        let mut parents = SmallVec::<[_; 2]>::new();
+        let mut adapted = SmallVec::<[_; 2]>::new();
+        // The slot order is also the lookup order used by Lane. Only
+        // dense objects can promise key enumeration and indexed access.
+        // A direct result can retain sparse presence through explicit().
+        let mut objects = SmallVec::<[(usize, RecordBinding<'_>); 2]>::new();
         for i in 0..width {
             let leaf = inputs.get(i);
+            use expression::RecordUse;
+            let borrowed = match (program.record_use(i), leaf) {
+                (RecordUse::Keys | RecordUse::Lookup, Leaf::Object(record)) => {
+                    Census::domain("Lane record view", count, 0);
+                    Some(RecordBinding::View(record.as_ref()))
+                }
+                (RecordUse::Return(_), _) if leaf.structural() => {
+                    Census::domain("record results forwarded", count, 0);
+                    Some(RecordBinding::Return)
+                }
+                _ => None,
+            };
+            if let Some(binding) = borrowed {
+                objects.push((i, binding));
+                continue;
+            }
             if program.length_only(i) {
-                let list = match leaf {
-                    Leaf::Records(r) => Some((r.offsets(), r.validity())),
-                    Leaf::List(l) => Some((l.offsets.as_ref(), l.valid.as_ref())),
-                    _ => None,
-                };
-                if let Some((offsets, valid)) = list {
-                    let child = Column::new(Values::Struct {
-                        fields: &[],
-                        len: offsets.last().copied().unwrap_or_default() as usize,
-                    });
-                    lengths.push((i, offsets, valid, child));
+                if let Some(parents) = ListParents::bind(leaf) {
+                    let child = parents.empty_items();
+                    lengths.push((i, parents, child));
                     continue;
                 }
             }
-            if let Some(record) = leaf.records().filter(|r| r.viewable()) {
-                records.push((i, record));
+            match leaf.list_base() {
+                Some(Leaf::Records(record)) => sources.push((i, Some(record))),
+                Some(base @ Leaf::Input(input)) => {
+                    if matches!(input.column.values, Values::Struct { .. }) {
+                        parents.push(i);
+                        continue;
+                    }
+                    if let Some(record) = base.bound_receivers() {
+                        sources.push((i, Some(record)));
+                        continue;
+                    }
+                    let Some(plan) = program.packed(i).filter(|p| !p.read.paths().is_empty())
+                    else {
+                        if !program.length_only(i) {
+                            if input
+                                .column
+                                .items()
+                                .is_some_and(|child| input.descriptor.layered_items(child))
+                            {
+                                // A fold or an unprojected closure can otherwise
+                                // select one ordinal for every item.
+                                sources.push((i, base.native_receivers().and_then(|r| r.packed())));
+                            } else if !program.scalar() && input.origin().is_some() {
+                                sources.push((i, None));
+                            }
+                        }
+                        continue;
+                    };
+                    let Some(child) = input.column.items() else {
+                        continue;
+                    };
+                    let strategy = input
+                        .descriptor
+                        .item_hints(&plan.native, || NativePlan::bind(child, &plan.read));
+                    match &*strategy {
+                        NativePlan::Direct => {}
+                        NativePlan::Receivers => {
+                            sources.push((i, base.native_receivers().and_then(|r| r.packed())));
+                        }
+                        NativePlan::Columns(_) => {
+                            // Dictionary picks preserve the source offsets.
+                            // A dense gather may instead replace the child.
+                            let actual = leaf.materialize_lane_column().items();
+                            let same = match (child.values, actual.map(|c| c.values)) {
+                                (
+                                    Values::Struct { fields, .. },
+                                    Some(Values::Struct {
+                                        fields: selected, ..
+                                    }),
+                                ) => std::ptr::eq(fields, selected),
+                                (
+                                    Values::Dict {
+                                        keys,
+                                        values: Dictionary::Column(values),
+                                    },
+                                    Some(Values::Dict {
+                                        keys: at,
+                                        values: Dictionary::Column(selected),
+                                    }),
+                                ) => std::ptr::eq(keys, at) && std::ptr::eq(values, selected),
+                                _ => false,
+                            };
+                            if same {
+                                native.push((
+                                    i,
+                                    NativeView {
+                                        child,
+                                        plan: strategy,
+                                        forward: matches!(
+                                            plan.read.access(),
+                                            zen_expression::lane::PackedAccess::Forward(_)
+                                        ),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                None if !program.scalar() && leaf.any_records(|_| true) => sources.push((i, None)),
+                _ => {}
             }
+        }
+        // Only siblings that can both expose the same item need one
+        // common cache. Counting, field reads and length-only reads
+        // still borrow the source, including through parent dictionaries.
+        let exposes = |slot| {
+            !program.length_only(slot)
+                && program
+                    .packed(slot)
+                    .is_none_or(|p| p.read.access() != zen_expression::lane::PackedAccess::Fields)
+        };
+        let mut aliases = SmallVec::<[_; 4]>::new();
+        if sources.len() > 1 {
+            aliases.extend(
+                sources
+                    .iter()
+                    .filter_map(|&(slot, source)| exposes(slot).then_some(Rc::as_ptr(source?))),
+            );
+            aliases.sort_unstable();
+            let mut previous = None;
+            aliases.retain(|address| previous.replace(*address) == Some(*address));
+        }
+        records.reserve_exact(sources.len());
+        let mut appended = false;
+        for (i, record) in sources {
+            let leaf = inputs.get(i);
+            let Some(record) = record else {
+                Census::domain("packed mixed source", count, 0);
+                adapted.push((i, leaf.lane_rows(self.runner.packed_owner(), selection)));
+                continue;
+            };
+            if !aliases.is_empty()
+                && exposes(i)
+                && aliases.binary_search(&Rc::as_ptr(record)).is_ok()
+            {
+                Census::domain("packed list alias fallback", count, 0);
+                adapted.push((i, leaf.lane_rows(self.runner.packed_owner(), selection)));
+                continue;
+            }
+            if matches!(program.record_use(i), expression::RecordUse::Return(_)) {
+                Census::domain("packed list forwarded", count, 0);
+                objects.push((i, RecordBinding::Return));
+                appended = true;
+                continue;
+            }
+            if let Some(list) = program.packed(i).and_then(|plan| {
+                PackedList::bind(leaf, record, &plan.read, &plan.site, self.runner)
+            }) {
+                if list.forwarded() {
+                    Census::domain("packed list forwarded", count, 0);
+                }
+                records.push((i, list));
+            } else {
+                Census::domain("packed list fallback", count, 0);
+                if !program.scalar() {
+                    adapted.push((i, leaf.lane_rows(self.runner.packed_owner(), selection)));
+                }
+            }
+        }
+        // Bind projected members before a whole native parent, even
+        // when the whole output is syntactically first. Its row then
+        // lends exactly the same child handles to Lane.
+        if !parents.is_empty() {
+            for i in parents {
+                let field = inputs.get(i);
+                if field.any_records(|_| true) {
+                    adapted.push((i, field.lane_rows(self.runner.packed_owner(), selection)));
+                }
+            }
+            adapted.sort_unstable_by_key(|&(slot, _)| slot);
+        }
+        if appended && objects.len() > 1 {
+            objects.sort_unstable_by_key(|&(slot, _)| slot);
         }
         let domains: Vec<_> = records.iter().map(|(_, r)| r.domain()).collect();
         let items: Vec<_> = domains.iter().map(|d| d.item()).collect();
+        let lists: SmallVec<[_; 2]> = records
+            .iter()
+            .zip(&items)
+            .map(|((_, record), item)| record.parents.list(item))
+            .collect();
+        let spans: SmallVec<[_; 2]> = lengths
+            .iter()
+            .map(|(_, parents, child)| parents.list(child))
+            .collect();
         let mut columns = Columns::with_capacity(rows, width);
         let mut length = 0;
         let mut next = 0;
+        let mut object = 0;
+        let mut adapted_values = adapted.iter().peekable();
         for (i, key) in program.reads().take(width).enumerate() {
-            let col = if let Some((_, offsets, valid, child)) =
+            let col = if objects.get(object).is_some_and(|(slot, _)| *slot == i) {
+                object += 1;
+                // No value is loaded through this descriptor. Its kind
+                // and length describe the record slot in the input order.
+                Column::new(Values::Struct {
+                    fields: &[],
+                    len: rows,
+                })
+            } else if let Some((_, parents, _)) =
                 lengths.get(length).filter(|(slot, ..)| *slot == i)
             {
+                let column = parents.selected(&spans[length]);
                 length += 1;
                 Census::domain("list length view", count, 0);
-                Column::with_validity(
-                    Values::List {
-                        offsets,
-                        child: Dictionary::Column(child),
-                    },
-                    valid,
-                    0,
-                )
+                column
             } else if records.get(next).is_some_and(|(index, _)| *index == i) {
-                let column = domains[next].list(&items[next]);
+                let column = records[next].1.parents.selected(&lists[next]);
                 next += 1;
                 column
+            } else if let Some((_, rows)) = adapted_values.next_if(|(slot, _)| *slot == i) {
+                Column::new(Values::Any(rows))
             } else {
                 inputs.get(i).materialize_lane_column()
             };
             columns = columns.column(key, col);
         }
+        let projected_lists = !records.is_empty() || !native.is_empty();
+        if projected_lists {
+            let merge = !objects.is_empty() || !native.is_empty() && !records.is_empty();
+            objects.extend(
+                records
+                    .iter()
+                    .map(|(slot, view)| (*slot, RecordBinding::Packed(view))),
+            );
+            objects.extend(
+                native
+                    .iter()
+                    .map(|(slot, view)| (*slot, RecordBinding::Packed(view))),
+            );
+            if merge {
+                objects.sort_unstable_by_key(|&(slot, _)| slot);
+            }
+        }
         let special = if count > 1 && width != 0 {
             Bound::specialized_over(&columns, program, |i| {
+                if let Ok(at) = records.binary_search_by_key(&i, |(slot, _)| *slot) {
+                    return Some(&records[at].1.records.descriptor);
+                }
+                if !adapted.is_empty()
+                    && adapted.binary_search_by_key(&i, |(slot, _)| *slot).is_ok()
+                {
+                    // Dynamic cells cannot publish type hints to the raw
+                    // list descriptor used by a later scalar projection.
+                    return None;
+                }
                 if let Leaf::Input(input) = inputs.get(i) {
                     return Some(&input.descriptor);
                 }
-                records
-                    .binary_search_by_key(&i, |(slot, _)| *slot)
-                    .ok()
-                    .map(|at| &records[at].1.descriptor)
+                None
             })
         } else {
             None
@@ -464,15 +962,25 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 [row] => self.context.at(*row),
                 _ => self.context.rows(rows),
             });
-        self.runner.evaluate_sites(
+        let returning = !objects.is_empty() && !program.record_returns().is_empty();
+        let mut valid = None;
+        self.runner.evaluate_records(
             code,
             projected.as_ref().unwrap_or(self.context),
             scopes.slice(),
             &columns,
-            sites,
+            if projected_lists {
+                program.packed_sites()
+            } else {
+                sites
+            },
+            &objects,
             selection,
             &mut outs,
             |local, at, error| {
+                if returning {
+                    Bits::set(valid.get_or_insert_with(|| Bits::ones(count)), local, false);
+                }
                 if !suppress {
                     failures.record(scopes.caller(local), || {
                         let err = IsolateError::VMError { source: error.vm() };
@@ -481,7 +989,43 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 }
             },
         );
-        outs.iter_mut().map(Leaf::output).collect()
+        if !returning {
+            return outs.iter_mut().map(Leaf::output).collect();
+        }
+        // Consume the sparse mapping in output order. Keep the null
+        // placeholders in the Lane scratch pool instead of converting
+        // them to arrays immediately discarded by the caller.
+        let mut returned = program.record_returns().iter().copied().peekable();
+        let mut picked = None;
+        let valid = valid.map(Rc::<[u64]>::from);
+        outs.iter_mut()
+            .enumerate()
+            .map(|(i, out)| {
+                let Some((_, slot)) = returned.next_if(|(index, _)| *index == i) else {
+                    return Leaf::output(out);
+                };
+                let forwarded = objects
+                    .binary_search_by_key(&slot, |&(i, _)| i)
+                    .ok()
+                    .is_some_and(|at| match objects[at].1 {
+                        RecordBinding::Return => true,
+                        RecordBinding::Packed(view) => view.forwarded(),
+                        RecordBinding::View(_) => false,
+                    });
+                if !forwarded {
+                    return Leaf::output(out);
+                }
+                let source = inputs.get(slot);
+                let mut value = match selection {
+                    None => source.clone(),
+                    Some(at) => source.pick(picked.get_or_insert_with(|| Rc::from(at))),
+                };
+                if let Some(mask) = &valid {
+                    value = Leaf::masked(value, mask);
+                }
+                value.explicit()
+            })
+            .collect()
     }
 
     pub(super) fn active(&self, rows: usize) -> Vec<usize> {
@@ -599,12 +1143,12 @@ impl<'k, 'a> Kernel<'k, 'a> {
     pub(super) fn values(
         &mut self,
         choice: &Choice,
-        input: &Data<'a>,
+        count: usize,
         hits: &Hits,
-        key: &Key,
-    ) -> Data<'a> {
+        mut evaluate: impl FnMut(&mut Self, &Expression, Option<&[usize]>, usize) -> Vec<Leaf<'a>>,
+    ) -> Leaf<'a> {
         for (arm, message) in &choice.invalid_values {
-            for i in 0..input.rows {
+            for i in 0..count {
                 if hits.row(i).first() == Some(arm) {
                     self.failures.record(i, || {
                         Failure::new(choice.tests.len() + *arm, Reason::Message(message.clone()))
@@ -614,7 +1158,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         }
         let mut selected: SmallVec<[Vec<usize>; 4]> = SmallVec::new();
         selected.resize_with(choice.values.len(), Vec::new);
-        for row in 0..input.rows {
+        for row in 0..count {
             if let Some(&arm) = hits.row(row).first() {
                 if choice.values.get(arm).is_some_and(Option::is_some)
                     && self.failures[row].is_none()
@@ -632,41 +1176,34 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 continue;
             }
             let program = choice.values[arm].as_ref().expect("selected value");
-            let dense = rows.len() == input.rows;
-            let out = self
-                .eval(
-                    program,
-                    input,
-                    (!dense).then_some(&rows[..]),
-                    choice.tests.len() + arm,
-                    false,
-                )
-                .remove(0);
+            let dense = rows.len() == count;
+            let out = evaluate(
+                self,
+                program,
+                (!dense).then_some(&rows[..]),
+                choice.tests.len() + arm,
+            )
+            .remove(0);
             if dense {
-                return Data::one(key.clone(), out);
+                return out;
             }
             // One shared mapping for disjoint arms. The default is a
             // present null, including a matched arm with no value cell.
             if parts.is_empty() {
                 parts.push(Leaf::nulls(1));
-                locations.resize(input.rows, (0, 0));
+                locations.resize(count, (0, 0));
             }
             for (i, row) in rows.into_iter().enumerate() {
                 locations[row] = (parts.len(), i);
             }
             parts.push(out);
         }
-        let output = if parts.is_empty() {
-            Leaf::nulls(input.rows)
+        if parts.is_empty() {
+            Leaf::nulls(count)
         } else {
-            Census::domain(
-                "choice output mapping",
-                input.rows,
-                size_of::<(usize, usize)>(),
-            );
+            Census::domain("choice output mapping", count, size_of::<(usize, usize)>());
             Leaf::stitched(parts, locations.into())
-        };
-        Data::one(key.clone(), output)
+        }
     }
 
     pub(super) fn assertion(
@@ -765,7 +1302,7 @@ pub(super) enum Hits {
 }
 
 impl Hits {
-    fn empty(first: bool, rows: usize) -> Self {
+    pub(super) fn empty(first: bool, rows: usize) -> Self {
         if first {
             Census::domain("first choice rows", rows, size_of::<Option<usize>>());
             Self::First(vec![None; rows])
@@ -782,7 +1319,7 @@ impl Hits {
         }
     }
 
-    fn push(&mut self, row: usize, arm: usize) {
+    pub(super) fn push(&mut self, row: usize, arm: usize) {
         match self {
             Self::First(arms) => arms[row] = Some(arm),
             Self::Collect(arms) => arms[row].push(arm),
@@ -925,7 +1462,10 @@ impl<'a> Kernel<'_, 'a> {
                     _ => unreachable!("linked choice"),
                 };
                 if let Some(key) = &choice.output {
-                    result = self.values(choice, data, &hits, key);
+                    let value = self.values(choice, n, &hits, |k, p, rows, stage| {
+                        k.eval(p, data, rows, stage, false)
+                    });
+                    result = Data::one(key.clone(), value);
                     #[cfg(test)]
                     super::inspect::committed();
                 } else {

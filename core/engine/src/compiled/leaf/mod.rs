@@ -14,6 +14,8 @@ pub(crate) use builder::ColumnBuilder;
 pub(crate) use column::Leaf;
 pub(crate) use dict::Dict;
 pub(crate) use json::Json;
+pub(crate) use records::nested::Group;
+pub(crate) use records::packed::{ListParents, NativePlan, NativeView, PackedList, ProjectedItems};
 pub(crate) use records::{Field, Records};
 pub(crate) use views::{
     Dated, Dating, Input, List, Masked, NativeLayout, NativeRows, Picked, Scattered, Stitched,

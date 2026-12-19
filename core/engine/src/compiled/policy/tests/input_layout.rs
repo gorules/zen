@@ -593,3 +593,50 @@ fn layered_receivers_only_force_diagnostics_for_rows_where_they_are_present() {
         assert_eq!(log.contains(&Domain("policy rows inspected", 1)), mask == 1);
     }
 }
+
+#[test]
+fn imported_policy_rechecks_foreign_presence_on_flat_and_nested_fields() {
+    use zen_expression::lane::Decimal128;
+    let artifact = imported();
+    let plan = PolicyPlan::compile(&artifact, vec!["acct.result".into()].into());
+    let decimal = Decimal128::new(&[2, 5, i128::MAX, 7], 0);
+    let raw = Values::Decimal128(&decimal);
+    let fields = [
+        Column::with_validity(raw, &[0b1010], 1),
+        Column::new(raw),
+        Column::with_validity(raw, &[0b1110 << 7], 7),
+    ];
+    for field in fields.iter().chain(fields.iter().rev()) {
+        for trace in [false, true] {
+            let children = [("seed", *field)];
+            let account = Column::new(Values::Struct {
+                fields: &children,
+                len: 4,
+            });
+            let nested = Columns::new(4).column("acct", account);
+            let flat = Columns::new(4).deferred("acct.seed", *field);
+            let bound = Columns::new(4).column("acct.seed", *field);
+            for columns in [&flat, &bound, &nested] {
+                compare(&artifact, &plan, columns, trace);
+                let (out, _) = plan.evaluate_columns(
+                    &artifact,
+                    &"main".into(),
+                    columns,
+                    &EvaluationContext::default(),
+                    trace,
+                );
+                for (i, value) in [2, 5, 0, 7].into_iter().enumerate() {
+                    let live = i != 2
+                        && field.validity.is_none_or(|(bits, offset)| {
+                            zen_expression::lane::Bits::get(bits, offset + i)
+                        });
+                    if live {
+                        assert_eq!(out.row(i).to_value()["acct"]["result"], value * 2 + 1);
+                    } else {
+                        assert!(out.errors[i].is_some(), "missing required seed at row {i}");
+                    }
+                }
+            }
+        }
+    }
+}

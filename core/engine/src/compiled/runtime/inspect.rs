@@ -300,8 +300,17 @@ pub(crate) struct Operation {
     pub inherit: bool,
     pub terminal: bool,
     pub fork: bool,
-    pub retain: Vec<Key>,
+    pub retain: Vec<effects::Retention>,
+    pub selected_records: Box<[effects::Retention]>,
+    pub fork_records: Box<[effects::Retention]>,
     pub expose: Vec<Key>,
+}
+
+impl Operation {
+    pub fn retain_shared(&mut self, field: &str) {
+        self.retain
+            .push(effects::Retention(field.into(), effects::Storage::Shared));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,13 +432,15 @@ fn operation(step: &LinkedStep, sites: &mut Vec<Site>) -> Operation {
             .collect(),
         gate: step.action.gate.clone(),
         context: step.action.context,
-        remember: step.action.remember.clone(),
+        remember: step.action.remember.as_ref().map(|s| s.name().clone()),
         remember_arms: step.remember_arms.clone(),
-        history: step.action.history,
+        history: step.action.history.needed(),
         inherit: step.action.inherit,
         terminal: step.action.terminal,
-        fork: step.fork,
+        fork: step.fork.is_some(),
         retain: step.retain.clone(),
+        selected_records: step.access.selected_records.clone(),
+        fork_records: step.fork_records().into(),
         expose: step.expose.clone(),
     }
 }

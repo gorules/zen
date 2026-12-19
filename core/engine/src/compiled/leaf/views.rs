@@ -83,12 +83,26 @@ impl NativeRows {
         }
     }
 
+    // A projected child and its caller must see the same native receiver
+    // directory, including when their selections are different.
+    pub(crate) fn member<'a>(&self, input: &Input<'a>, slot: usize, field: Column<'a>) -> Leaf<'a> {
+        if !matches!(field.values, Values::Struct { .. }) && field.items().is_none() {
+            return self.bind(field);
+        }
+        let source = input.structural_member(slot, field);
+        match &self.pick {
+            Some(at) => source.select(at),
+            None => source,
+        }
+    }
+
     pub(crate) fn mask(&self, column: Column<'_>) -> Option<Vec<u64>> {
-        let (bits, offset) = column.resolved().validity?;
-        Some(match &self.pick {
-            Some(pick) => Bits::of(pick.len(), |i| Bits::get(bits, offset + pick.at(i))),
-            None => Bits::window(bits, offset, self.extent),
-        })
+        if let Some(pick) = &self.pick {
+            column.validity.or_else(|| column.resolved_validity())?;
+            return Some(Bits::of(pick.len(), |i| column.valid(pick.at(i))));
+        }
+        let (bits, offset) = column.resolved_validity()?;
+        Some(Bits::window(bits, offset, self.extent))
     }
 }
 
@@ -163,9 +177,37 @@ pub(crate) struct Stitched<'a> {
 #[derive(Debug)]
 pub(crate) struct Input<'a> {
     pub(crate) descriptor: crate::compiled::runtime::Descriptor,
+    // Logical source identity, never the address of the borrowed buffers.
+    // Allocate an item directory only for a reached receiver projection.
+    pub(super) receivers: OnceCell<super::records::packed::NativeReceivers<'a>>,
     pub column: Column<'a>,
     pub rows: usize,
     pub(super) valued: OnceCell<Vec<u64>>,
+    pub(super) bound: OnceCell<Box<Column<'a>>>,
+}
+
+impl<'a> Input<'a> {
+    // Only a masked foreign view may need a whole-bitmap comparison.
+    // Keep the binding with this invocation's immutable input. Ordinary
+    // columns and scalar row reads never allocate a binding.
+    pub(super) fn resolved(&self) -> Column<'a> {
+        if self.column.validity.is_some()
+            && matches!(
+                self.column.values,
+                Values::Decimal128(_) | Values::Temporal(_) | Values::Float64(_)
+            )
+        {
+            return **self.bound.get_or_init(|| Box::new(self.column.resolved()));
+        }
+        self.column.resolved()
+    }
+
+    pub(super) fn validity(&self) -> Option<(&'a [u64], usize)> {
+        match self.column.values {
+            Values::Decimal128(_) | Values::Temporal(_) => self.resolved().validity,
+            _ => self.column.validity,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -178,6 +220,12 @@ pub(crate) struct Masked<'a> {
 impl<'a> Picked<'a> {
     pub(crate) fn parts(&self) -> (&Leaf<'a>, &Positions) {
         (&self.source, &self.positions)
+    }
+}
+
+impl<'a> Stitched<'a> {
+    pub(crate) fn parts(&self) -> (&[Leaf<'a>], &[(usize, usize)]) {
+        (&self.sources, &self.located)
     }
 }
 
@@ -248,6 +296,16 @@ impl<'a> Dated<'a> {
         &self.raw
     }
 
+    // A materialized conversion can already have exposed mutable cells.
+    // Until then, freeze the source and retain the declaration and zone.
+    // A fresh descriptor must never share the live conversion cache.
+    pub(crate) fn snapshot(&self, freeze: impl FnOnce(&Leaf<'a>) -> Leaf<'a>) -> Leaf<'a> {
+        if let Some(value) = self.dense.get() {
+            return freeze(value);
+        }
+        Self::leaf(freeze(&self.raw), self.len, self.dating.clone())
+    }
+
     pub fn materialize(&self, row: usize) -> Variable {
         if let Some(dense) = self.dense.get() {
             return dense.materialize(row);
@@ -255,21 +313,39 @@ impl<'a> Dated<'a> {
         let value = self.raw.materialize(row);
         self.dating.convert(&value).unwrap_or(value)
     }
+}
 
-    fn listed(&self) -> Option<Leaf<'a>> {
-        let Leaf::Input(input) = self.raw.base()? else {
+// Both date conversion and an escaping point read need the same native
+// list coordinates. Keep the item columns intact for the packed reader.
+impl<'a> Leaf<'a> {
+    pub(crate) fn listed(&self, dating: Option<&Dated<'a>>) -> Option<Leaf<'a>> {
+        let Leaf::Input(input) = self.base()? else {
             return None;
         };
         let child = input.column.items()?;
         let Values::Struct { fields, len } = child.values else {
             return None;
         };
-        let mut layout = NativeLayout::new(self.len, len);
-        for row in 0..self.len {
+        if dating.is_none() {
+            let mut names = ahash::HashSet::default();
+            if fields
+                .iter()
+                .any(|(name, _)| name.is_empty() || !names.insert(*name))
+            {
+                return None;
+            }
+        }
+        let count_rows = dating.map_or_else(|| self.len(), |d| d.len);
+        let mut layout = NativeLayout::new(count_rows, len);
+        for row in 0..count_rows {
             let span = self
-                .raw
                 .origin(row)
                 .and_then(|(_, at)| input.column.list_range(at));
+            if dating.is_none() && span.is_none() && self.present_at(row) {
+                // Records uses its list mask for presence. A present
+                // dictionary code pointing at null is a different value.
+                return None;
+            }
             if !layout.push(span) {
                 return None;
             }
@@ -282,7 +358,7 @@ impl<'a> Dated<'a> {
             .iter()
             .map(|&(name, column)| {
                 let leaf = rows.bind(column);
-                let value = match self.dating.within(name) {
+                let value = match dating.and_then(|d| d.dating.within(name)) {
                     Some(dating) => {
                         dated = true;
                         Dated::leaf(leaf, count, dating)
@@ -301,7 +377,7 @@ impl<'a> Dated<'a> {
                 )
             })
             .collect();
-        if !dated {
+        if dating.is_some() && !dated {
             return None;
         }
         let nulls = alive.and_then(|bits| {
@@ -309,17 +385,19 @@ impl<'a> Dated<'a> {
                 .then(|| Bits::of(count, |row| !Bits::get(&bits, row)).into())
         });
         Some(Leaf::Records(Rc::new(Records::new(
-            self.len,
+            count_rows,
             offsets.ends.clone(),
             valid,
             fields,
             nulls,
         ))))
     }
+}
 
+impl<'a> Dated<'a> {
     pub fn dense(&self) -> &Leaf<'a> {
         self.dense.get_or_init(|| {
-            if let Some(listed) = self.listed() {
+            if let Some(listed) = self.raw.listed(Some(self)) {
                 return listed;
             }
             let mut changed = false;

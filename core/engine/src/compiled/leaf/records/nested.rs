@@ -17,10 +17,11 @@ self_cell::self_cell!(
     }
 );
 
-pub(in crate::compiled::leaf) struct Group<'a> {
-    pub members: Rc<[Member<'a>]>,
-    pub slots: Vec<(usize, Mask)>,
+pub(crate) struct Group<'a> {
+    pub(in crate::compiled::leaf) members: Rc<[Member<'a>]>,
+    pub(in crate::compiled::leaf) slots: Vec<(usize, Mask)>,
     columns: OnceCell<View<'a>>,
+    names: OnceCell<ahash::HashMap<Box<str>, usize>>,
 }
 
 impl std::fmt::Debug for Group<'_> {
@@ -32,6 +33,8 @@ impl std::fmt::Debug for Group<'_> {
 }
 
 pub(in crate::compiled::leaf) struct Member<'a> {
+    // Dense identity inside this immutable hierarchy. Zero is the item.
+    pub id: usize,
     pub name: Box<str>,
     pub present: Mask,
     pub source: Source<'a>,
@@ -44,16 +47,20 @@ pub(in crate::compiled::leaf) enum Source<'a> {
 }
 
 impl<'a> Group<'a> {
-    pub(super) fn new(fields: &[Field<'a>]) -> Self {
+    pub(crate) fn new(fields: &[Field<'a>]) -> Self {
         Self::group(
             fields
                 .iter()
                 .map(|(path, leaf, mask)| (path.as_str(), leaf, mask)),
+            &mut 0,
         )
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn group<'c>(paths: impl Iterator<Item = (&'c str, &'c Leaf<'a>, &'c Mask)>) -> Self
+    fn group<'c>(
+        paths: impl Iterator<Item = (&'c str, &'c Leaf<'a>, &'c Mask)>,
+        next: &mut usize,
+    ) -> Self
     where
         'a: 'c,
     {
@@ -103,9 +110,11 @@ impl<'a> Group<'a> {
                     Source::Field(parts[0].1.clone())
                 } else {
                     debug_assert!(parts.iter().all(|(path, _, _)| !path.is_empty()));
-                    Source::Children(Self::group(parts.into_iter()))
+                    Source::Children(Self::group(parts.into_iter(), next))
                 };
+                *next += 1;
                 Member {
+                    id: *next,
                     name: DotPath::unescape(key).into(),
                     present: present.unwrap(),
                     source,
@@ -117,11 +126,41 @@ impl<'a> Group<'a> {
             members,
             slots,
             columns: OnceCell::new(),
+            names: OnceCell::new(),
         }
     }
 
     pub(super) fn uniform(&self) -> bool {
         self.slots.len() == self.members.len()
+    }
+
+    pub(super) fn slot(&self, name: &str) -> Option<usize> {
+        if self.members.len() <= 4 {
+            return self.members.iter().position(|m| &*m.name == name);
+        }
+        self.names
+            .get_or_init(|| {
+                crate::compiled::census::Census::domain(
+                    "packed member names",
+                    self.members.len(),
+                    0,
+                );
+                self.members
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (m.name.clone(), i))
+                    .collect()
+            })
+            .get(name)
+            .copied()
+    }
+
+    pub(crate) fn keys(&self, row: usize) -> Vec<Variable> {
+        self.slots
+            .iter()
+            .filter(|(_, present)| Bits::get(present, row))
+            .map(|(index, _)| Variable::String(self.members[*index].name.as_ref().into()))
+            .collect()
     }
 
     fn columns(&self, count: usize) -> &[(&str, Column<'_>)] {

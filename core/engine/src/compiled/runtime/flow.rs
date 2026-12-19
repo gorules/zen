@@ -244,11 +244,7 @@ impl Flow {
             if next.len() < 2 {
                 return false;
             }
-            if matches!(&ops[pc].step.action.op, Op::Choose(c) if c.first) {
-                let mut arms = ahash::HashSet::default();
-                return next.iter().any(|e| e.arm.is_none() || !arms.insert(e.arm));
-            }
-            true
+            ops[pc].step.action.fanout(next.iter().map(|edge| edge.arm)) != proof::Fanout::Exclusive
         });
         // This is a property of instruction order, independent of which
         // kernels accept a particular input. Only a final terminal can

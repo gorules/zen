@@ -8,7 +8,6 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Intake {
     Read,
-    Watch,
     Root,
     Isolate,
 }
@@ -19,8 +18,6 @@ impl Intake {
             Self::Isolate
         } else if !effects.writes.is_empty() {
             Self::Root
-        } else if effects.watch {
-            Self::Watch
         } else {
             Self::Read
         }
@@ -116,6 +113,8 @@ impl Input {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Memo {
     Once,
+    // A candidate only. A completed wave must prove the ownership of
+    // its actual return before it can be shared with another caller.
     Save,
     Reuse(Slot),
 }
@@ -204,98 +203,606 @@ pub(super) enum Items {
     Named(Receiver, Commit),
 }
 
+// A declared field snapshot is a read of the published output, after
+// patches and joins. Opaque consumers and functions with live aliases
+// continue to capture the original receivers at the same instruction.
+pub(super) enum Save {
+    Name(Key),
+    Whole {
+        key: Key,
+        inherit: bool,
+        storage: Storage,
+    },
+    Versions {
+        key: Key,
+        fields: Box<Versions>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Storage {
+    Receivers,
+    Versions,
+}
+
+// Only the linker may issue a projected snapshot of a frozen activation.
+// The field demand consumed by signature analysis is the exact projection
+// later bound against the published value.
+pub(super) struct Versions(bindings::Projection);
+
+impl Versions {
+    pub fn inputs(&self) -> &bindings::Projection {
+        &self.0
+    }
+
+    pub fn capture<'a>(
+        &self,
+        output: &Data<'a>,
+        selected: Option<&Rc<[usize]>>,
+    ) -> crate::compiled::leaf::Leaf<'a> {
+        let versions = self.0.bind(output, selected);
+        Census::domain("history version fields", versions.fields.len(), 0);
+        versions.history_object()
+    }
+}
+
+impl Save {
+    pub fn link(action: &Action, effects: &effects::Effects) -> Option<Self> {
+        let snapshot = action.remember.as_ref()?;
+        let key = snapshot.name().clone();
+        if matches!(snapshot, Snapshot::Name(_)) {
+            return Some(Self::Name(key));
+        }
+        if let Snapshot::Fields(_, paths) = snapshot {
+            if effects.frozen {
+                let mut fields = bindings::Projection::default();
+                for path in paths.iter() {
+                    fields.add(path);
+                }
+                return Some(Self::Versions {
+                    key,
+                    fields: Box::new(Versions(fields)),
+                });
+            }
+        }
+        let storage = if !effects.frozen || effects.host {
+            Storage::Receivers
+        } else {
+            Storage::Versions
+        };
+        Some(Self::Whole {
+            key,
+            inherit: action.inherit,
+            storage,
+        })
+    }
+}
+
+// A selector can pass a live nested object to a child. An expression
+// observes a private snapshot, except during ordered DollarInsert stores.
+#[derive(Clone, Copy)]
+pub(super) enum HistoryAccess {
+    Live,
+    Detached,
+    Private,
+    Inspect,
+}
+
+impl HistoryAccess {
+    pub fn bind<'a>(self, data: Data<'a>) -> crate::compiled::leaf::Leaf<'a> {
+        match self {
+            Self::Live => data.materialize_field(""),
+            Self::Detached => data.private().materialize_field(""),
+            Self::Private => data.private_history().history_object(),
+            Self::Inspect => data.history_object(),
+        }
+    }
+}
+
 pub(super) enum History {
     None,
-    Snapshot,
     KeyOnly,
-    Fields(Box<HistoryFields>),
-    Live,
+    Kind,
+    Names,
+    Fields(Box<HistoryFields>, HistoryAccess),
+    Whole(HistoryAccess),
     Inherit,
+}
+
+impl History {
+    // A path selector can use a view only in an immutable activation.
+    // Enumeration is already bound to Names for either reader coordinate.
+    pub fn specialize(&mut self, effects: &effects::Effects, path_selector: bool) {
+        if !effects.frozen || effects.host {
+            if let Self::Whole(HistoryAccess::Private) = self {
+                *self = Self::Whole(HistoryAccess::Detached);
+            }
+            return;
+        }
+        match self {
+            Self::Whole(access) if path_selector => *access = HistoryAccess::Inspect,
+            // A finite selector can only expose projected members. The
+            // read-only activation can lend those handles straight to Lane.
+            Self::Fields(_, access @ HistoryAccess::Live) => *access = HistoryAccess::Inspect,
+            _ => {}
+        }
+    }
+
+    fn local(read: &HistoryRead, access: HistoryAccess) -> Self {
+        match read {
+            HistoryRead::None => Self::None,
+            HistoryRead::Fields(paths) if paths.is_empty() => Self::KeyOnly,
+            HistoryRead::Fields(paths) => {
+                Self::Fields(Box::new(HistoryFields::link(paths)), access)
+            }
+            HistoryRead::Sites(sites) if !sites.all() => {
+                if sites.named.is_empty() {
+                    Self::Kind
+                } else {
+                    Self::Fields(Box::new(HistoryFields::link(&sites.named)), access)
+                }
+            }
+            HistoryRead::Sites(sites) if sites.names_only() => Self::Names,
+            HistoryRead::Sites(sites) => {
+                Self::Fields(Box::new(HistoryFields::sites(sites)), access)
+            }
+            HistoryRead::Whole => Self::Whole(access),
+        }
+    }
 }
 
 // Snapshot keys belong to the logical graph, their positions to the
 // current activation's history layout. Several fields may use one snapshot.
 pub(super) struct HistoryFields {
-    sources: Box<[Key]>,
-    members: Box<[(usize, Key)]>,
-    positions: layout::Site<Option<layout::Slots>>,
+    sources: Box<[VersionSource]>,
+    // The shared default source is used by every site not mentioned by
+    // name. Its presence also requires preserving the actual site order.
+    wildcard: Option<usize>,
+    positions: layout::Site<Option<HistorySlots>>,
+}
+
+type HistorySlots = smallvec::SmallVec<[(usize, usize); 4]>;
+
+struct VersionSource {
+    name: Key,
+    read: VersionRead,
+    members: layout::Site<VersionBinding>,
+}
+
+enum VersionBinding {
+    Exact,
+    Read(layout::Reads),
+}
+
+enum VersionRead {
+    Name,
+    Presence,
+    // Static sites need no intermediate shell. Emit the full path.
+    Fields(Box<[Key]>),
+    // A dynamic lookup or a presence test needs the original site.
+    // Store paths relative to it, even when all its members are absent.
+    Record(Box<[Key]>),
 }
 
 impl HistoryFields {
-    fn link(paths: &[Key]) -> History {
-        if paths.is_empty() {
-            return History::KeyOnly;
-        }
+    fn link(paths: &[Key]) -> Self {
+        Self::compile(paths, None)
+    }
+
+    fn sites(sites: &HistorySites) -> Self {
+        Self::compile(&sites.named, Some(sites))
+    }
+
+    fn compile(paths: &[Key], sites: Option<&HistorySites>) -> Self {
         let mut indices = ahash::HashMap::default();
-        let mut sources = Vec::new();
-        let mut members = Vec::with_capacity(paths.len());
+        let mut sources = Vec::<(Key, bool, Vec<Key>)>::new();
         for path in paths {
-            let Some((name, _)) = path.split_once('.') else {
-                return History::Snapshot;
-            };
+            let (name, presence) = path
+                .split_once('.')
+                .map_or((path.as_ref(), true), |(site, _)| (site, false));
             let index = *indices.entry(name).or_insert_with(|| {
-                sources.push(Key::from(name));
+                sources.push((Key::from(name), false, Vec::new()));
                 sources.len() - 1
             });
-            members.push((index, path.clone()));
+            if presence {
+                sources[index].1 = true;
+            } else {
+                sources[index].2.push(path.clone());
+            }
         }
-        History::Fields(Box::new(Self {
-            sources: sources.into_boxed_slice(),
-            members: members.into_boxed_slice(),
+        let mut sources: Vec<_> = sources
+            .into_iter()
+            .map(|(name, presence, keys)| {
+                let read = if presence || sites.is_some() {
+                    let mut members = sites.map_or_else(Vec::new, |s| s.members.clone());
+                    for key in keys {
+                        add_member(&mut members, Key::from(&key[name.len() + 1..]));
+                    }
+                    if members.is_empty() {
+                        VersionRead::Presence
+                    } else {
+                        VersionRead::Record(members.into())
+                    }
+                } else {
+                    VersionRead::Fields(keys.into())
+                };
+                VersionSource {
+                    name,
+                    read,
+                    members: Default::default(),
+                }
+            })
+            .collect();
+        let wildcard = sites.map(|s| {
+            let read = if !s.members.is_empty() {
+                VersionRead::Record(s.members.clone().into())
+            } else if s.presence {
+                VersionRead::Presence
+            } else {
+                VersionRead::Name
+            };
+            let index = sources.len();
+            sources.push(VersionSource {
+                name: Key::default(),
+                read,
+                members: Default::default(),
+            });
+            index
+        });
+        Self {
+            sources: sources.into(),
+            wildcard,
             positions: Default::default(),
-        }))
+        }
     }
 
     pub fn project<'a>(&self, data: &Data<'a>, selected: Option<&Rc<[usize]>>) -> Option<Data<'a>> {
         use crate::compiled::leaf::{Leaf, Shape};
         let bound = self.positions.bind(&data.fields, || {
-            layout::count("history positions bound", self.sources.len());
-            let positions = self.sources.iter().map(|name| data.fields.last_slot(name))
-                .collect::<Option<layout::Slots>>()?;
-            // Heavily layered declarations can have a more specific operand.
-            // A projection must see the same physical receiver as a full read.
-            for (source, key) in self.members.iter() {
-                if !matches!(data.resolve(key), data::Read::Member(slot, _) if slot == positions[*source]) {
+            let mut slots = HistorySlots::new();
+            let mut named = self.sources.len();
+            if let Some(default) = self.wildcard {
+                // Bind by the actual order of live declarations. Literal
+                // dots and empty names are escaped single segments here.
+                if !data.fields.record_layout()
+                    || data
+                        .fields
+                        .iter()
+                        .any(|(k, _)| k.is_empty() || k.contains('.'))
+                {
                     return None;
                 }
+                layout::count("history name positions bound", data.fields.len());
+                slots.extend((0..data.fields.len()).map(|slot| (slot, default)));
+                named = default;
             }
-            Some(positions)
+            layout::count("history positions bound", named);
+            for (i, source) in self.sources[..named].iter().enumerate() {
+                // A missing site on this route is a real missing value.
+                // Reject layered definitions crossing the requested site.
+                match data.resolve(&source.name) {
+                    data::Read::Field(slot) if !data.fields.below(&source.name) => {
+                        if self.wildcard.is_some() {
+                            slots[slot].1 = i;
+                        } else {
+                            slots.push((slot, i));
+                        }
+                    }
+                    data::Read::Missing => {}
+                    _ => return None,
+                }
+            }
+            Some(slots)
         });
         let positions = bound.as_ref()?;
         let rows = selected.map_or(data.rows, |at| at.len());
-        let mut sources = smallvec::SmallVec::<[Leaf<'a>; 2]>::new();
-        for &slot in positions {
-            let leaf = &data.fields[slot].1;
-            let snapshot = selected.map_or_else(|| leaf.clone(), |at| leaf.pick(at));
-            // Missing or non-object snapshots have their own Lane semantics.
-            if !(0..rows).all(|i| snapshot.read().shape(i) == Shape::Object) {
-                return None;
+        let mut fields = Vec::with_capacity(positions.len());
+        for &(slot, index) in positions {
+            let source = &self.sources[index];
+            let (site, leaf) = &data.fields[slot];
+            let pick = || selected.map_or_else(|| leaf.clone(), |at| leaf.pick(at));
+            let mut members = Vec::new();
+            let (paths, start, destination) = match &source.read {
+                VersionRead::Name | VersionRead::Presence => {
+                    let original = pick();
+                    let mut value = if matches!(source.read, VersionRead::Name) {
+                        Leaf::nulls(rows)
+                    } else {
+                        original.null_test_operand()
+                    };
+                    if self.wildcard.is_some() {
+                        if let Some(mask) = original.presence(rows) {
+                            value = data::masked(value, mask);
+                        }
+                    }
+                    fields.push((site.clone(), value));
+                    continue;
+                }
+                VersionRead::Fields(paths) => (paths, site.len() + 1, &mut fields),
+                VersionRead::Record(paths) => (paths, 0, &mut members),
+            };
+            // Each declared snapshot can have a different layout,
+            // even on consecutive writes of the same logical name.
+            let mut sparse = None;
+            if let Leaf::Object(record) = leaf {
+                let stored = record.snapshot();
+                let reads = source.members.bind(&stored.fields, || {
+                    layout::count("history field positions bound", paths.len());
+                    if start == 0
+                        && paths.len() == stored.fields.len()
+                        && paths
+                            .iter()
+                            .zip(stored.fields.iter())
+                            .all(|(a, (b, _))| a == b)
+                    {
+                        return VersionBinding::Exact;
+                    }
+                    VersionBinding::Read(
+                        paths
+                            .iter()
+                            .map(|key| stored.resolve(&key[start..]))
+                            .collect(),
+                    )
+                });
+                let VersionBinding::Read(reads) = &*reads else {
+                    fields.push((site.clone(), pick()));
+                    continue;
+                };
+                for (key, read) in paths.iter().zip(reads.iter()) {
+                    let path = &key[start..];
+                    let value = match read {
+                        data::Read::Member(slot, offset) => {
+                            let field = &stored.fields[*slot].1;
+                            let picked = selected.map(|at| field.pick(at));
+                            Data::decoded_member(picked.as_ref().unwrap_or(field), &path[*offset..])
+                        }
+                        _ => stored.borrowed_operand(path, read, selected),
+                    };
+                    destination.push((key.clone(), value));
+                }
+            } else {
+                let snapshot = pick();
+                // Mixed reads keep the original non-object cells below.
+                // Fields alone require an object on every live row.
+                let mut guarded = matches!(source.read, VersionRead::Record(_));
+                for key in paths {
+                    let suffix = &key[start..];
+                    let value = if let Some(field) = snapshot.stored_member(suffix) {
+                        field
+                    } else {
+                        if !guarded
+                            && (0..rows).any(|i| {
+                                snapshot.present_at(i) && snapshot.read().shape(i) != Shape::Object
+                            })
+                        {
+                            return None;
+                        }
+                        guarded = true;
+                        Data::materialize_member(&snapshot, suffix)
+                    };
+                    destination.push((key.clone(), value));
+                }
+                sparse = Some(snapshot);
             }
-            sources.push(snapshot);
+            if !members.is_empty() {
+                let record = Data::from_fields(rows, members).history_object();
+                let value = match sparse {
+                    Some(snapshot) => Self::preserve_site(record, snapshot),
+                    None => record,
+                };
+                fields.push((site.clone(), value));
+            }
         }
-        layout::count("history sources selected", sources.len());
-        let fields = self
-            .members
-            .iter()
-            .map(|(source, key)| {
-                let suffix = &key[self.sources[*source].len() + 1..];
-                (
-                    key.clone(),
-                    Data::materialize_member(&sources[*source], suffix),
-                )
-            })
-            .collect();
-        Some(Data::from_fields(rows, fields))
+        layout::count("history sources selected", positions.len());
+        let mut projected = Data::from_fields(rows, fields);
+        if self.wildcard.is_some() {
+            // Guarded sites can have different insertion ranks on each
+            // row. These masks follow the selection, never a cached shape.
+            projected.order = data.order.as_ref().map(|order| {
+                order
+                    .iter()
+                    .map(|(k, mask)| {
+                        let mask = selected.map_or_else(
+                            || mask.clone(),
+                            |at| crate::compiled::leaf::Bits::gather(mask, at).into(),
+                        );
+                        (k.clone(), mask)
+                    })
+                    .collect()
+            });
+        }
+        Some(projected)
     }
+
+    // Keep the site's presence separate from the validity of its fields.
+    // Sparse definitions need only a mask. A present null or a non-object
+    // keeps its own value and must not turn into an empty object.
+    fn preserve_site<'a>(
+        record: crate::compiled::leaf::Leaf<'a>,
+        snapshot: crate::compiled::leaf::Leaf<'a>,
+    ) -> crate::compiled::leaf::Leaf<'a> {
+        use crate::compiled::leaf::{Bits, Leaf, Shape};
+        let rows = snapshot.len();
+        let mut present = None;
+        let mut extra = Vec::new();
+        let mut lists = false;
+        for row in 0..rows {
+            match snapshot.read().shape(row) {
+                Shape::Object => {}
+                Shape::Null if !snapshot.present_at(row) => {
+                    let bits = present.get_or_insert_with(|| Bits::ones(rows));
+                    Bits::set(bits, row, false);
+                }
+                shape => {
+                    lists |= matches!(shape, Shape::List(_));
+                    extra.push(row);
+                }
+            }
+        }
+        let mut value = record;
+        if !extra.is_empty() {
+            let mut locations: Vec<_> = (0..rows).map(|i| (0, i)).collect();
+            for (at, &row) in extra.iter().enumerate() {
+                locations[row] = (1, at);
+            }
+            // Keep lists borrowed. Extract standalone nulls and scalars so
+            // handle discovery cannot reach the discarded object rows.
+            let exceptions = if lists {
+                snapshot.pick(&extra.into())
+            } else {
+                Leaf::Any(
+                    extra
+                        .into_iter()
+                        .map(|row| snapshot.materialize(row))
+                        .collect(),
+                )
+            };
+            value = Leaf::stitched(vec![value, exceptions], locations.into());
+        }
+        match present {
+            Some(bits) => data::masked(value, bits),
+            None => value,
+        }
+    }
+}
+
+#[test]
+fn projected_history_preserves_site_presence_independently_of_members() {
+    use crate::compiled::leaf::Leaf;
+    use serde_json::json;
+
+    let plan = HistoryFields::link(&["prior".into(), "prior.o.k".into()]);
+    let values = Leaf::Any(
+        vec![
+            json!({"o":{"k":9,"unused":22}}).into(),
+            json!({}).into(),
+            Variable::Null,
+            json!(42).into(),
+            json!({"o":{"k":7}}).into(),
+            json!({"o":{"k":null}}).into(),
+            json!([1, 2]).into(),
+        ]
+        .into(),
+    );
+    let prior = Leaf::masked(values, &Rc::from([0b110_1111]));
+    let data = Data::from_fields(7, vec![("prior".into(), prior)]);
+    let selected: Rc<[usize]> = Rc::from([4, 2, 3, 1, 5, 0, 6, 1]);
+    let out = plan.project(&data, Some(&selected)).unwrap();
+    for (row, expected) in [
+        json!({}),
+        json!({"prior":null}),
+        json!({"prior":42}),
+        json!({"prior":{}}),
+        json!({"prior":{"o":{"k":null}}}),
+        json!({"prior":{"o":{"k":9}}}),
+        json!({"prior":[1, 2]}),
+        json!({"prior":{}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(out.materialize_row(row).to_value(), expected);
+    }
+}
+
+#[test]
+fn ordered_history_rebinds_wildcards_per_version_shape_and_selects_live_keys() {
+    use crate::compiled::leaf::Leaf;
+    use serde_json::json;
+    use zen_expression::lane::RecordView;
+
+    let plan = HistoryFields::sites(&HistorySites {
+        members: vec!["x".into()],
+        keys: true,
+        ..Default::default()
+    });
+    let version = |at: usize, value: i64| {
+        let mut fields = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|key| (Key::from(key), Leaf::nulls(2)))
+            .collect::<Vec<_>>();
+        fields.insert(
+            at,
+            (
+                "x".into(),
+                Leaf::Any(
+                    vec![
+                        Variable::from(json!(value)),
+                        Variable::from(json!(value + 1)),
+                    ]
+                    .into(),
+                ),
+            ),
+        );
+        Data::from_fields(2, fields).history_object()
+    };
+    let selected = Rc::<[usize]>::from([1, 0, 1]);
+    layout::record();
+    for i in [1, 10, 20] {
+        let mut history = Data::from_fields(
+            2,
+            vec![
+                ("first".into(), version(0, i)),
+                ("last".into(), version(4, i + 10)),
+                ("left".into(), version(0, i + 20)),
+                ("right".into(), version(4, i + 30)),
+                ("empty".into(), Leaf::nulls(2)),
+            ],
+        );
+        history.write_rows("sparse".into(), &[0], Leaf::nulls(1));
+        let projected = plan.project(&history, Some(&selected)).unwrap();
+        let Leaf::Object(record) = projected.history_object() else {
+            panic!("history record")
+        };
+        let keys = |row| {
+            record
+                .keys(row)
+                .into_iter()
+                .map(|v| v.to_value())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            json!(keys(0)),
+            json!(["first", "last", "left", "right", "empty"])
+        );
+        assert_eq!(
+            json!(keys(1)),
+            json!(["first", "last", "left", "right", "empty", "sparse"])
+        );
+        assert_eq!(keys(0), keys(2));
+        assert_eq!(
+            RecordView::member(record.as_ref(), 0, "first", Some("x")).to_value(),
+            json!(i + 1)
+        );
+        assert_eq!(
+            RecordView::member(record.as_ref(), 1, "last", Some("x")).to_value(),
+            json!(i + 10)
+        );
+    }
+    let counts = layout::counts();
+    assert_eq!(
+        counts
+            .iter()
+            .filter(|e| **e == ("history name positions bound", 6))
+            .count(),
+        1,
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts
+            .iter()
+            .filter(|e| **e == ("history field positions bound", 1))
+            .count(),
+        2,
+        "{counts:?}"
+    );
 }
 
 #[test]
 fn bound_history_uses_current_snapshot_and_selection() {
     use crate::compiled::leaf::Leaf;
     use serde_json::json;
-    let History::Fields(plan) = HistoryFields::link(&["prior.x".into(), "prior.y".into()]) else {
-        unreachable!()
-    };
+    let plan = HistoryFields::link(&["prior.x".into(), "prior.y".into()]);
     let selected: Rc<[usize]> = Rc::from([1]);
     let input = |at: usize, value: i64| {
         let mut fields: Vec<_> = ["a", "b", "c", "d", "e"]
@@ -340,6 +847,16 @@ fn bound_history_uses_current_snapshot_and_selection() {
             .count(),
         3
     );
+    // An exact field inserted over the opaque receiver invalidates this
+    // shape. A later ordinary invocation must still use its current slot.
+    let mut layered = input(5, 14);
+    layered.fields.push(("prior.x".into(), Leaf::nulls(2)));
+    assert!(plan.project(&layered, Some(&selected)).is_none());
+    let current = plan.project(&input(1, 34), Some(&selected)).unwrap();
+    assert_eq!(
+        current.materialize_row(0).to_value(),
+        json!({"prior":{"x":34,"y":1}})
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -360,16 +877,77 @@ pub(super) enum ResultView {
     Return,
 }
 
+// The proof describes paths, not ordinal positions or cell ownership.
+// A different entry layout or item schema has independent guards.
+pub(super) struct ItemReturn {
+    pub source: proof::Recollect,
+    pub parent: layout::Site<Option<usize>>,
+    pub items: layout::Site<bool>,
+}
+
+impl ItemReturn {
+    // A caller or a demanded writer could retain another reference to
+    // the original array. Walk the linear suffix of an entry backwards.
+    // A complete item patch consumes the previous version, so the same
+    // proof applies to its producer until a fork or a live version intervenes.
+    pub fn link(function: &mut Function) {
+        if !function.effects.frozen || function.effects.host || function.flow.is_some() {
+            return;
+        }
+        let mut result = function.result;
+        for op in function.code.iter_mut().rev() {
+            let step = &mut op.step;
+            if step.action.dst != result || step.fork.is_some() || step.plan.save.is_some() {
+                break;
+            }
+            if step.plan.publication == Publication::Pass {
+                result = match step.plan.input {
+                    Input::Slot(id, _) | Input::Join(id, _) | Input::Sink(id, _) => id,
+                    _ => break,
+                };
+                continue;
+            }
+            let Some(source) = proof::Recollect::derive(step) else {
+                break;
+            };
+            step.plan.item_return = Some(Box::new(Self {
+                source,
+                parent: Default::default(),
+                items: Default::default(),
+            }));
+            result = match step.plan.input {
+                Input::Slot(id, access) | Input::Join(id, access)
+                    if access.transfers() && step.memo == Memo::Once =>
+                {
+                    id
+                }
+                _ => break,
+            };
+        }
+    }
+}
+
+// The two domains use different ordinals. A field of an item is never a
+// parent assignment operand, even when the names happen to coincide.
+pub(super) enum Operands {
+    All,
+    Assignment(Box<bindings::Projection>),
+    Items(Box<bindings::ItemOperands>),
+}
+
 pub(super) struct Execution {
     pub input: Input,
+    pub operands: Operands,
     pub protection: Protection,
     pub items: Items,
+    pub item_return: Option<Box<ItemReturn>>,
     pub waves: Waves,
     pub partition: Partition,
     pub predicates: Predicates,
     pub lookup: lookup::Demand,
     pub history: History,
-    pub selector_history: bool,
+    pub selector_history: History,
+    pub save: Option<Save>,
     pub publication: Publication,
     pub view: ResultView,
 }
@@ -385,7 +963,10 @@ impl Execution {
         } else if matches!(a.op, Op::Call(_)) && a.map.is_none() {
             let (selector, callee) = access.writes.split_at(access.selector);
             Protection::Child {
-                selector: Targets::link(selector, a.history && !selector.is_empty()),
+                selector: Targets::link(
+                    selector,
+                    a.history.selector.needed() && !selector.is_empty(),
+                ),
                 callee: Targets::link(callee, access.history),
             }
         } else {
@@ -454,14 +1035,12 @@ impl Execution {
             Items::Rows
         };
         let history = match &a.op {
-            _ if !a.history => History::None,
-            Op::Call(_) => History::Inherit,
+            Op::Call(_) if a.history.body.whole() => History::Inherit,
             Op::Copy | Op::Host(_) | Op::Validate(_) => History::None,
-            Op::Compute(c) if c.outputs.is_empty() => History::Live,
-            _ => a
-                .history_fields
-                .as_deref()
-                .map_or(History::Snapshot, HistoryFields::link),
+            Op::Compute(c) if c.outputs.is_empty() => {
+                History::local(&a.history.body, HistoryAccess::Live)
+            }
+            _ => History::local(&a.history.body, HistoryAccess::Private),
         };
         let view = match &a.op {
             _ if a.map.is_some() => ResultView::Capture,
@@ -488,16 +1067,40 @@ impl Execution {
             Write::Assign if matches!(a.op, Op::Lookup(_)) => Publication::Written,
             Write::Assign => Publication::Assign,
         };
+        let operands = if let Some(fields) = bindings::ItemOperands::inline(step, access, proof) {
+            Operands::Items(fields)
+        } else if publication == Publication::Assign
+            && a.map.is_none()
+            && proof.columns()
+            && proof.projectable
+            && matches!(a.op, Op::Choose(_) | Op::Compute(_))
+            && !a.op.shared()
+        {
+            // A failed independent-store guard still has exactly these reads.
+            // Keep the owning parent outside the expression kernel.
+            let mut inputs = Box::<bindings::Projection>::default();
+            a.op.expressions(|p, _| {
+                for key in p.reads() {
+                    inputs.add(key);
+                }
+            });
+            Operands::Assignment(inputs)
+        } else {
+            Operands::All
+        };
         Self {
             input: Input::link(a),
+            operands,
             protection,
             items,
+            item_return: None,
             waves,
             partition,
             predicates,
             lookup: lookup::Demand::link(&a.needs),
             history,
-            selector_history: a.history && a.select.is_some() && a.history_fields.is_none(),
+            selector_history: History::local(&a.history.selector, HistoryAccess::Live),
+            save: None,
             publication,
             view,
         }

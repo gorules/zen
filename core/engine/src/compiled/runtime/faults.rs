@@ -9,6 +9,17 @@ pub(crate) struct Faults {
     count: usize,
 }
 
+impl Failure {
+    pub(super) fn wrapped(self, site: Option<super::Site>) -> Self {
+        Self {
+            site,
+            stage: 0,
+            reason: self.reason.clone(),
+            child: Some(std::rc::Rc::new(self)),
+        }
+    }
+}
+
 impl Faults {
     pub(super) fn any(&self) -> bool {
         self.count != 0
@@ -63,12 +74,7 @@ impl Faults {
             Census::domain("child failure rows", self.len(), 0);
             for slot in &mut self.slots {
                 if let Some(child) = slot.take() {
-                    *slot = Some(Failure {
-                        site,
-                        stage: 0,
-                        reason: child.reason.clone(),
-                        child: Some(std::rc::Rc::new(child)),
-                    });
+                    *slot = Some(child.wrapped(site));
                 }
             }
         }

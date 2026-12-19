@@ -36,6 +36,10 @@ impl Target {
         }
     }
 
+    fn mutates_receiver(&self) -> bool {
+        self.tree || !self.receiver().is_empty()
+    }
+
     fn affects(&self, key: &str) -> bool {
         key.is_empty()
             || self.path.is_empty()
@@ -71,15 +75,59 @@ fn tail<'a>(path: &'a str, base: &str) -> Option<&'a str> {
     }
 }
 
+// A point read can expose a member while the rest of its list stays
+// columnar. Only loading the container itself can expose its outer handle.
+// In a chain take the narrower transfer, across sibling uses the wider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Storage {
+    Borrowed,
+    // The terminal member's shape is a layout fact. The packed read
+    // establishes identity only if it reaches an actual container.
+    Projected,
+    Point,
+    // A map opens its own item domain. It needs the same item handles
+    // as a sibling point read, even when the outer list never escapes.
+    Items,
+    Shared,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Retention(pub Key, pub Storage);
+
+impl Storage {
+    // Packed point reads can share a per-item adapter. Opening a list as
+    // a map bypasses that adapter. Competing readers must instead share
+    // the item handles at the physical collection boundary.
+    fn physical<'a>(self, path: &'a Key, list: Option<&'a Key>) -> (&'a Key, Self) {
+        match list {
+            Some(root) if self != Self::Borrowed => (root, Self::Items),
+            _ => (path, self),
+        }
+    }
+
+    // Projected reads participate in provenance and compete with whole
+    // reads at a fork. Alone, they need only the packed site's adapter.
+    fn retained(self) -> bool {
+        matches!(self, Self::Point | Self::Items | Self::Shared)
+    }
+}
+
 // A projected field has an exact suffix. A dynamically constructed object,
 // filter or computed subscript may contain any part of the named operand.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Alias {
     output: Key,
     input: Key,
+    // A mapped member has two coordinates. A write follows the entire
+    // path (items.box.v), while a competing reader opens the outer list
+    // (items). Keep that boundary even across exact renames and calls.
+    list: Option<Key>,
     exact: bool,
     // Only a field of an item, never the item or collection itself.
     projected: bool,
+    // The operand itself can escape. A point read can propagate writes
+    // through its source without ever returning the whole collection.
+    container: Storage,
 }
 
 impl Alias {
@@ -87,8 +135,20 @@ impl Alias {
         Self {
             output: output.into(),
             input: input.into(),
+            list: None,
             exact: true,
             projected: false,
+            container: Storage::Shared,
+        }
+    }
+
+    // An opaque read may expose any descendant. Count it as a
+    // competitor without requesting a whole-scope binding.
+    fn opaque(output: &str) -> Self {
+        Self {
+            exact: false,
+            container: Storage::Projected,
+            ..Self::direct(output, "")
         }
     }
 
@@ -107,10 +167,24 @@ impl Alias {
         Some(Target::tree(&self.input))
     }
 
+    // Called only after matching the precise target. A map on the
+    // source side is the outermost collection in source coordinates.
+    fn list_origin(&self, list: Option<&Key>) -> Option<Key> {
+        self.list.clone().or_else(|| {
+            let list = list?;
+            if self.exact && self.output.is_empty() && self.input.is_empty() {
+                return Some(list.clone());
+            }
+            self.translate(&Target::tree(list))
+                .map(|target| target.path)
+        })
+    }
+
     fn through(&self, source: &Self) -> Option<Self> {
         let mut alias = Self::direct(&self.output, &source.input);
         alias.exact = self.exact && source.exact;
         alias.projected = self.projected && source.exact;
+        alias.container = self.container.min(source.container);
         if let Some(suffix) = tail(&self.input, &source.output) {
             if source.exact {
                 alias.input = prefix(&source.input, suffix);
@@ -122,6 +196,7 @@ impl Alias {
         } else {
             return None;
         }
+        alias.list = source.list_origin(self.list.as_ref());
         Some(alias)
     }
 }
@@ -135,12 +210,19 @@ struct View {
     end: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Origin {
+    Local,
+    Call(View),
+    Demand(View),
+}
+
 struct Link {
     alias: Alias,
     source: View,
     // A call returns in the callee's coordinates. Its entry is bound to
     // source, which already accounts for the caller's selector and map.
-    callee: Option<View>,
+    origin: Origin,
 }
 
 impl Link {
@@ -148,7 +230,7 @@ impl Link {
         Self {
             alias,
             source,
-            callee: None,
+            origin: Origin::Local,
         }
     }
 }
@@ -203,12 +285,19 @@ impl Scope {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Transfer {
+    moved: bool,
+    container: Storage,
+    list: Option<Key>,
+}
+
 // The graph lives only during linking. A function returns a view, never
 // the transitive closure of all possible output/input pairs.
 #[derive(Default)]
 struct Origins {
     scopes: Vec<Scope>,
-    results: std::cell::RefCell<HashMap<(View, Target), Rc<[(Target, bool)]>>>,
+    results: std::cell::RefCell<HashMap<(View, Target, Option<Key>), Rc<[(Target, Transfer)]>>>,
     #[cfg(test)]
     examined: std::cell::Cell<usize>,
 }
@@ -262,17 +351,19 @@ impl Origins {
         )
     }
 
-    // Cache in the callee's coordinates, before applying the caller's
-    // selector. A shared child in a diamond is resolved once per target,
-    // including the whole-return escape query.
+    // Cache each query once in the callee's coordinates, before applying
+    // the caller's selector. Include the list boundary when a child returns
+    // a renamed list. The same path can also be an ordinary write.
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn resolve(&self, view: View, target: Target) -> Rc<[(Target, bool)]> {
-        let key = (view, target);
+    fn resolve(&self, view: View, target: Target, list: Option<Key>) -> Rc<[(Target, Transfer)]> {
+        let key = (view, target, list);
         if let Some(results) = self.results.borrow().get(&key) {
             return results.clone();
         }
         let mut results = Vec::new();
-        self.trace(view, &key.1, |path, moved| results.push((path, moved)));
+        self.trace(view, &key.1, key.2.clone(), |path, transfer| {
+            results.push((path, transfer))
+        });
         unique(&mut results);
         let results: Rc<[_]> = results.into();
         self.results.borrow_mut().insert(key, results.clone());
@@ -281,13 +372,24 @@ impl Origins {
 
     // Follow only paths reaching this receiver. An explicit work list
     // handles arbitrarily deep assignment chains within a function.
-    fn trace(&self, start: View, target: &Target, mut emit: impl FnMut(Target, bool)) {
-        let mut pending = vec![(start, target.clone(), false)];
+    fn trace(
+        &self,
+        start: View,
+        target: &Target,
+        list: Option<Key>,
+        mut emit: impl FnMut(Target, Transfer),
+    ) {
+        let direct = Transfer {
+            moved: false,
+            container: Storage::Shared,
+            list,
+        };
+        let mut pending = vec![(start, target.clone(), direct)];
         let mut seen = HashSet::default();
         let mut found = Vec::new();
         while let Some((view, write, changed)) = pending.pop() {
             let scope = &self.scopes[view.scope];
-            if !seen.insert((view, write.clone(), changed)) {
+            if !seen.insert((view, write.clone(), changed.clone())) {
                 continue;
             }
             scope.matching(view.end, &write, &mut found);
@@ -298,13 +400,31 @@ impl Origins {
                 let Some(next) = link.alias.translate(&write) else {
                     continue;
                 };
-                let moved = changed || link.alias.output != link.alias.input;
-                if let Some(callee) = link.callee {
-                    for (path, inner) in self.resolve(callee, next).iter().rev() {
-                        pending.push((link.source, path.clone(), moved || *inner));
+                let transfer = Transfer {
+                    moved: changed.moved || link.alias.output != link.alias.input,
+                    container: changed.container.min(link.alias.container),
+                    list: link.alias.list_origin(changed.list.as_ref()),
+                };
+                match link.origin {
+                    Origin::Local => pending.push((link.source, next, transfer)),
+                    Origin::Call(view) | Origin::Demand(view) => {
+                        // A writer establishes its own captures when it runs.
+                        // Preserve the translated write, but only promote an
+                        // earlier caller alias or a mapped call to this scope.
+                        let origins = self.resolve(view, next, transfer.list);
+                        for (path, inner) in origins.iter().rev() {
+                            pending.push((
+                                link.source,
+                                path.clone(),
+                                Transfer {
+                                    moved: transfer.moved
+                                        || inner.moved && matches!(link.origin, Origin::Call(_)),
+                                    container: transfer.container.min(inner.container),
+                                    list: inner.list.clone(),
+                                },
+                            ));
+                        }
                     }
-                } else {
-                    pending.push((link.source, next, moved));
                 }
             }
             if scope.input {
@@ -316,14 +436,7 @@ impl Origins {
 
 // Match escaped fields against writes using the same parent/tree rules
 // as Target::affects. A wide row with sibling stores needs one pass.
-fn retain_escapes(
-    escaped: Vec<(Key, bool)>,
-    writes: impl Iterator<Item = Target>,
-    out: &mut Vec<Key>,
-) {
-    if escaped.is_empty() {
-        return;
-    }
+fn live_escapes(writes: impl Iterator<Item = Target>) -> impl Fn(&(Key, bool)) -> bool {
     let mut affected = HashSet::default();
     let mut descendants = HashSet::default();
     let mut trees = HashSet::default();
@@ -343,17 +456,13 @@ fn retain_escapes(
             trees.insert(write.path);
         }
     }
-    for (path, projected) in escaped {
-        let live = if projected { &descendants } else { &affected };
-        if any
-            && (path.is_empty()
-                || trees.contains("")
-                || live.contains(path.as_ref())
-                || trees.contains(&path)
-                || parents(&path).any(|p| trees.contains(p)))
-        {
-            out.push(path);
-        }
+    move |(path, projected): &(Key, bool)| {
+        let live = if *projected { &descendants } else { &affected };
+        any && (path.is_empty()
+            || trees.contains("")
+            || live.contains(path.as_ref())
+            || trees.contains(path)
+            || parents(path).any(|p| trees.contains(p)))
     }
 }
 
@@ -365,6 +474,9 @@ fn operands(p: &Expression) -> Vec<Key> {
 }
 
 fn returns(p: &Expression, output: &str, index: usize, aliases: &mut Vec<Alias>) {
+    if p.lane().detached_output(index) {
+        return;
+    }
     if let Some(path) = p.path() {
         aliases.push(Alias::direct(output, path));
     } else if let Some((path, _)) = p.lane().output_read(index) {
@@ -373,17 +485,255 @@ fn returns(p: &Expression, output: &str, index: usize, aliases: &mut Vec<Alias>)
         // Preserve the full collection as a possible origin of the
         // projected child. A later descendant store can mutate that child.
         let projected = p.projected_items();
-        let emit = |input| Alias {
+        let emit = |input, container| Alias {
             output: output.into(),
             input,
+            list: None,
             exact: false,
             projected,
+            container,
         };
         if !projected && p.opaque_inputs() {
-            aliases.push(emit("".into()));
+            aliases.push(Alias::opaque(output));
         } else {
-            aliases.extend(p.origins().cloned().map(emit));
+            aliases.extend(p.origins().map(|(key, whole)| emit(key.clone(), whole)));
         }
+    }
+}
+
+// A replacement can expose both a parent and one of its children. Bind
+// only the common subrecord, not every field of the parent. Repeated uses
+// of one Lane register already share its value. Distinct loads (including
+// masked loads) instead need a single source for a native object.
+fn shared_records(p: &Expression, inherited: bool, retain: &mut Vec<Retention>) {
+    if p.scalar() {
+        return;
+    }
+    let sites = p.lane().program();
+    if !inherited && sites.site_keys.len() < 2
+        || (0..sites.output_count()).all(|i| p.lane().detached_output(i))
+    {
+        return;
+    }
+    let mut reads = HashSet::<&str>::default();
+    if !inherited {
+        reads.extend(p.containers().map(|(key, _, _)| key.as_ref()));
+    }
+    for (key, kind, repeated) in p.containers() {
+        if kind.retained()
+            && (inherited || repeated || parents(key).any(|path| reads.contains(path)))
+        {
+            retain.push(Retention(key.clone(), kind));
+        }
+    }
+}
+
+// Replacing branches can each return the same input under a different
+// name. Resolve the intersection before the fork, while the parent is
+// still shared. A first-hit switch's different arms are disjoint.
+#[derive(Default)]
+struct Readers {
+    fanout: proof::Fanout,
+    paths: HashMap<(Option<usize>, Key), Reader>,
+    opaque: HashMap<Option<usize>, OpaqueReads>,
+}
+
+// Unlike a pass-through edge, a dynamic selector can open a list without
+// leaving a named path. Two such readers on one arm have no narrower
+// intersection. Only non-mapped readers can share the *array* itself.
+#[derive(Default)]
+struct OpaqueReads {
+    first: Option<usize>,
+    whole: Option<usize>,
+    required: Option<Storage>,
+}
+
+impl OpaqueReads {
+    fn include(&mut self, read: usize, kind: Storage) {
+        if *self.first.get_or_insert(read) != read {
+            self.required.get_or_insert(Storage::Items);
+        }
+        if kind != Storage::Items && *self.whole.get_or_insert(read) != read {
+            self.required = Some(Storage::Shared);
+        }
+    }
+}
+
+struct Reader {
+    // None means at least two different readers. Keep this even for
+    // inherited reads so admission is order independent.
+    id: Option<usize>,
+    kind: Storage,
+    opens_items: bool,
+}
+
+impl Readers {
+    fn forks(body: &Body) -> HashMap<Slot, Self> {
+        #[derive(Default)]
+        struct Uses<'a> {
+            producer: Option<&'a Action>,
+            arms: smallvec::SmallVec<[Option<usize>; 2]>,
+            other: bool,
+        }
+
+        let mut uses = HashMap::<Slot, Uses<'_>>::default();
+        for logical in &body.steps {
+            if let Source::Join(edges) = &logical.action.src {
+                for edge in edges {
+                    uses.entry(edge.slot).or_default().arms.push(edge.arm);
+                }
+            }
+        }
+        uses.retain(|_, readers| readers.arms.len() > 1);
+        if uses.is_empty() {
+            return HashMap::default();
+        }
+        for logical in &body.steps {
+            let step = &logical.action;
+            if let Some(readers) = uses.get_mut(&step.dst) {
+                // A reused slot has no single routing proof.
+                readers.other |= readers.producer.replace(step).is_some();
+            }
+            if !matches!(step.src, Source::Join(_)) {
+                step.src.reads(|slot| {
+                    if let Some(readers) = uses.get_mut(&slot) {
+                        readers.other = true;
+                    }
+                });
+            }
+        }
+        uses.into_iter()
+            .map(|(slot, users)| {
+                let mut readers = Self::default();
+                if let Some(producer) = users
+                    .producer
+                    .filter(|_| !users.other && slot != body.result)
+                {
+                    readers.fanout = producer.fanout(users.arms.into_iter());
+                }
+                (slot, readers)
+            })
+            .collect()
+    }
+
+    fn include(&mut self, edge: &Edge, read: usize, key: &Key, storage: Storage) {
+        if storage == Storage::Borrowed {
+            return;
+        }
+        let arm = self.fanout.arm(edge.arm);
+        // Shared at the empty path denotes an inherited scope. It can
+        // compete with a named read but it does not itself open a list.
+        let opaque = key.is_empty() && matches!(storage, Storage::Items | Storage::Projected);
+        if opaque {
+            self.opaque.entry(arm).or_default().include(read, storage);
+        }
+        let prior = self.paths.entry((arm, key.clone())).or_insert(Reader {
+            id: Some(read),
+            kind: storage,
+            opens_items: false,
+        });
+        prior.kind = prior.kind.max(storage);
+        // A dynamic root load, like a map, bypasses named point adapters.
+        prior.opens_items |= storage == Storage::Items || opaque;
+        if prior.id != Some(read) {
+            prior.id = None;
+        }
+    }
+
+    // An opaque selector can identify only a containing scope. When a
+    // sibling has a more precise path, open that list, never the scope.
+    fn shared(
+        &self,
+        arm: Option<usize>,
+        key: &Key,
+        read: Option<usize>,
+        kind: Storage,
+    ) -> Option<Storage> {
+        let arm = self.fanout.arm(arm);
+        let mut shared = read.is_none();
+        for path in std::iter::once(key.as_ref())
+            .chain(parents(key))
+            .chain([""])
+        {
+            let Some(other) = self.paths.get(&(arm, Key::from(path))) else {
+                continue;
+            };
+            if read.is_some() && other.id == read {
+                continue;
+            }
+            if other.opens_items {
+                return Some(kind.max(Storage::Items));
+            }
+            shared = true;
+        }
+        shared.then_some(kind)
+    }
+
+    fn finish(self) -> Box<[Retention]> {
+        let mut retain = Vec::new();
+        if let Some(kind) = self.opaque.values().filter_map(|r| r.required).max() {
+            retain.push(Retention("".into(), kind));
+        }
+        for ((arm, key), reader) in &self.paths {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(kind) = self.shared(*arm, key, reader.id, reader.kind) {
+                if kind.retained() {
+                    retain.push(Retention(key.clone(), kind));
+                }
+            }
+        }
+        unique(&mut retain);
+        retain.into()
+    }
+}
+
+// A replacing reader ends the carried scope. A patch, switch, or direct
+// relay lets a later stage on that branch capture an unchanged field.
+// Keep the first reader's identity until sibling paths meet again.
+#[derive(Default)]
+struct Branches {
+    active: HashMap<Slot, Vec<(Edge, usize)>>,
+}
+
+impl Branches {
+    fn incoming(
+        &self,
+        forks: &HashMap<Slot, Readers>,
+        source: &Source,
+        reader: usize,
+    ) -> Vec<(Edge, usize)> {
+        if forks.is_empty() {
+            return Vec::new();
+        }
+        let mut active = Vec::new();
+        source.reads(|slot| {
+            if let Some(prior) = self.active.get(&slot) {
+                active.extend_from_slice(prior);
+            }
+        });
+        if let Source::Join(edges) = source {
+            for edge in edges {
+                if forks.contains_key(&edge.slot) {
+                    active.push((*edge, reader));
+                }
+            }
+            if edges.len() > 1 {
+                // After reconvergence an observation is not a second
+                // reader of either branch. Preserve outer forks only.
+                let mut seen = HashMap::default();
+                for (edge, read) in &active {
+                    let prior = seen.entry(edge.slot).or_insert(Some(*read));
+                    if *prior != Some(*read) {
+                        *prior = None;
+                    }
+                }
+                active.retain(|(edge, _)| seen[&edge.slot].is_some());
+                unique(&mut active);
+            }
+        }
+        active
     }
 }
 
@@ -482,10 +832,30 @@ fn lane_writes(p: &Expression, writes: &mut Vec<Target>) {
     }
 }
 
+// A mapped patch can expose the original item even without any stores.
+// A selector building new item records only shares their member values.
+#[derive(Clone, Default)]
+pub(super) enum ItemShells {
+    #[default]
+    Fresh,
+    Replaced(Key),
+    Siblings(Retention),
+    // The selector is opaque or another branch can see the old items.
+    Exposed,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Access {
+    pub shells: ItemShells,
     // Parent coordinates, then coordinates inside a mapped invocation.
     pub writes: Vec<Target>,
+    // A returned item can alias another return from a locally produced
+    // collection. Such a collection has no path back to a function
+    // input. Resolve these handles on the reached write, before the
+    // temporary through which the mutation occurs can be retired.
+    pub mutates_receivers: bool,
+    // Paths in the selected record or item, never in its parent.
+    pub selected_records: Box<[Retention]>,
     // A direct call executes only its selector in the caller.
     pub selector: usize,
     pub items: Vec<Target>,
@@ -604,6 +974,9 @@ pub(super) struct Effects {
     pub transitions: bool,
     pub operands: bool,
     pub frozen: bool,
+    // Local sites drive the backward read pass even in a leaf function.
+    pub project_inputs: bool,
+    pub calls: bool,
     pub repeatable: bool,
     returned: View,
 }
@@ -625,7 +998,9 @@ impl Effects {
         self.include(writer);
         self.barrier |= writer.barrier;
         self.history |= writer.history;
-        self.receivers.extend_from_slice(&writer.receivers);
+        // Publish through the selected writer's return binding. Its own
+        // receivers need identity only on a first visit. Keep the transitive
+        // writes here so an earlier alias in the caller is still protected.
         for write in &writer.writes {
             self.follow(write, graph, source, false);
         }
@@ -638,7 +1013,7 @@ impl Effects {
                 output.push(Link {
                     alias: Alias::direct(path, path),
                     source,
-                    callee: Some(view),
+                    origin: Origin::Demand(view),
                 });
             }
         }
@@ -647,24 +1022,35 @@ impl Effects {
 
     fn follow(&mut self, target: &Target, graph: &Origins, source: View, stabilize: bool) {
         let mut require = |t: &Target| {
-            if t.tree || !t.receiver().is_empty() {
+            if t.mutates_receiver() {
                 self.receivers.push(Key::from(t.receiver()));
             }
         };
         if stabilize {
             require(target);
         }
-        graph.trace(source, target, |write, changed| {
-            if stabilize || changed {
+        graph.trace(source, target, None, |write, changed| {
+            if stabilize || changed.moved {
                 require(&write);
             }
             self.writes.push(write);
         });
     }
 
+    // An explicit root selector changes the scope shell, but the body
+    // still reads its members in the original coordinates. Keep the same
+    // named receiver on a competing branch or an inherited publication.
+    fn root_selector(p: &Expression) -> bool {
+        let code = p.lane().program();
+        matches!(code.steps.as_slice(), [step] if matches!(step.op, Lane::RootEnv { dst } if dst == code.out))
+    }
+
     fn select(step: &Action) -> Vec<Alias> {
         let mut inputs = Vec::new();
         match &step.select {
+            Some(Selector::Expr(p)) if Self::root_selector(p) => {
+                inputs.push(Alias::direct("", ""));
+            }
             Some(Selector::Expr(p)) => returns(p, "", 0, &mut inputs),
             Some(Selector::Path(p)) => inputs.push(Alias::direct("", p.path().unwrap())),
             Some(Selector::List { path, fields, .. }) if !fields.is_empty() => {
@@ -681,11 +1067,21 @@ impl Effects {
                 if let Some((owner, path)) = &map.owner {
                     inputs.push(Alias::direct(&prefix(name, owner), path));
                 }
-            } else if !map.path.is_empty() {
-                inputs = inputs
-                    .iter()
-                    .filter_map(|a| Alias::direct("", &map.path).through(a))
-                    .collect();
+            } else {
+                if !map.path.is_empty() {
+                    inputs = inputs
+                        .iter()
+                        .filter_map(|a| Alias::direct("", &map.path).through(a))
+                        .collect();
+                }
+                for input in &mut inputs {
+                    input.list = Some(match &step.select {
+                        // A literal projection can give several names to
+                        // one source member. All open the same list.
+                        Some(Selector::List { path, .. }) => path.clone(),
+                        _ => input.input.clone(),
+                    });
+                }
             }
         }
         inputs
@@ -693,14 +1089,16 @@ impl Effects {
 
     fn derive(
         body: Body,
+        mut readers: HashMap<Slot, Readers>,
         known: &[Option<Self>],
         aliases: bool,
         graph: &mut Origins,
-    ) -> (Self, Body<LinkedStep>) {
+    ) -> (Self, Body<LinkedStep>, Vec<(Key, bool)>) {
         let mut steps = Vec::with_capacity(body.steps.len());
         let mut result = Self {
             repeatable: true,
             frozen: true,
+            project_inputs: !readers.is_empty(),
             ..Self::default()
         };
         let mut slots = HashMap::default();
@@ -708,6 +1106,9 @@ impl Effects {
         slots.insert(Slot::INPUT, input);
         let mut escaped = Vec::new();
         let mut local = Vec::new();
+        let mut branches = Branches::default();
+        let mut patches = Vec::new();
+        let aliases = aliases || !readers.is_empty();
         for logical in body.steps {
             let step = &logical.action;
             let mut source = if aliases {
@@ -724,11 +1125,42 @@ impl Effects {
             let mut callee = None;
             let mut outputs = Vec::new();
             let mut stores = Vec::new();
-            step.op.expressions(|program, _| {
+            let mut retain = Vec::new();
+            let mut records = Vec::new();
+            let mut inherited = step.publish.mode != Write::Replace;
+            let named = step.map.as_ref().filter(|m| m.name.is_some());
+            let snapshot =
+                matches!(&step.op, Op::Lookup(table) if table.mode != lookup::Mode::Ordered);
+            step.op.expressions(|program, output| {
                 access.barrier |= program.draws();
                 lane_writes(program, &mut access.items);
+                if output && !snapshot && named.is_none() {
+                    shared_records(program, inherited, &mut records);
+                }
             });
-            let mut inherited = step.publish.mode != Write::Replace;
+            // The selector itself can construct a pair of aliases. A patch
+            // also preserves the unselected side in the enclosing object.
+            // A map borrows its list and handles escapes on the item domain.
+            if let Some(Selector::Expr(p)) = &step.select {
+                shared_records(p, inherited && !snapshot && step.map.is_none(), &mut retain);
+            }
+            if step.map.is_none() {
+                match &step.select {
+                    None => retain.append(&mut records),
+                    Some(Selector::Expr(p)) if inherited && Self::root_selector(p) => {
+                        retain.append(&mut records);
+                    }
+                    Some(Selector::Path(p)) if inherited => {
+                        let base = p.path().unwrap();
+                        retain.extend(
+                            records
+                                .drain(..)
+                                .map(|Retention(key, kind)| Retention(prefix(base, &key), kind)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
             match &step.op {
                 Op::Host(_) => {
                     result.activation = result.activation.include(Activation::External);
@@ -736,13 +1168,8 @@ impl Effects {
                     access.barrier = true;
                     if !logical.by_value {
                         access.items.push(Target::tree(""));
-                        access.history = step.history;
-                        outputs.push(Alias {
-                            output: "".into(),
-                            input: "".into(),
-                            exact: false,
-                            projected: false,
-                        });
+                        access.history = step.history.body.whole();
+                        outputs.push(Alias::opaque(""));
                     }
                 }
                 Op::Validate(_) | Op::Copy => {
@@ -761,8 +1188,9 @@ impl Effects {
                 Op::Call(id) => {
                     let child = known[id.0].as_ref().unwrap();
                     access.barrier |= child.barrier;
-                    access.history |= child.history && step.history;
+                    access.history |= child.history && step.history.body.whole();
                     result.include(child);
+                    result.calls = true;
                     callee = Some(child);
                     access.items.extend_from_slice(&child.writes);
                 }
@@ -828,12 +1256,43 @@ impl Effects {
             unique(&mut access.items);
             unique(&mut access.writes);
             access.selector = access.writes.len();
-            let selected = if aliases {
+            let patch_items =
+                step.publish.mode == Write::Patch && step.map.is_some() && named.is_none();
+            let selected = if aliases || patch_items {
                 Self::select(step)
             } else {
                 Vec::new()
             };
-            let named = step.map.as_ref().filter(|m| m.name.is_some());
+            if patch_items {
+                // An exact replacement can only share an item with a live
+                // alias. A second destination exposes both versions, even
+                // in a program containing nothing but scalar computations.
+                let output = step.publish.path.as_deref().unwrap_or("");
+                access.shells = match (&step.select, selected.as_slice()) {
+                    (Some(Selector::List { path, fields, .. }), _) if !fields.is_empty() => {
+                        if !output.is_empty() && path.as_ref() != output {
+                            retain.push(Retention(path.clone(), Storage::Shared));
+                        }
+                        ItemShells::Fresh
+                    }
+                    (_, [item]) if item.exact => {
+                        if output.is_empty() || item.input.as_ref() == output {
+                            ItemShells::Replaced(item.input.clone())
+                        } else {
+                            result.project_inputs = true;
+                            ItemShells::Siblings(Retention(item.input.clone(), Storage::Items))
+                        }
+                    }
+                    _ => {
+                        if !output.is_empty() {
+                            for item in &selected {
+                                retain.push(Retention(item.input.clone(), Storage::Shared));
+                            }
+                        }
+                        ItemShells::Exposed
+                    }
+                };
+            }
             for write in &access.items {
                 for input in &selected {
                     if let Some(w) = input.translate(write) {
@@ -842,7 +1301,8 @@ impl Effects {
                 }
             }
             for write in &access.writes {
-                if step.history && (write.path.is_empty() || DotPath::within(&write.path, "$nodes"))
+                if step.history.needed()
+                    && (write.path.is_empty() || DotPath::within(&write.path, "$nodes"))
                 {
                     access.history = true;
                 }
@@ -890,13 +1350,35 @@ impl Effects {
             if aliases {
                 let mut links = Vec::new();
                 let output = step.publish.path.as_deref().unwrap_or("");
+                let active = branches.incoming(&readers, &step.src, steps.len());
+                let mut relay = inherited;
+                let mut branch = |key: &Key, kind| {
+                    for (edge, read) in &active {
+                        readers
+                            .get_mut(&edge.slot)
+                            .expect("linked fork")
+                            .include(edge, *read, key, kind);
+                    }
+                };
+                if inherited && !active.is_empty() {
+                    branch(&Key::from(""), Storage::Shared);
+                }
                 // An anonymous loop patches each selected item before
                 // patching the resulting list into the caller. The merge
                 // can keep either list, independently on each row. The
                 // inherited view covers the old list. Also follow fields
                 // retained from the selector, even for value-only tables.
-                if step.publish.mode == Write::Patch && step.map.is_some() && named.is_none() {
+                if patch_items {
+                    // Even a scalar patch can keep an equal receiver. Bind
+                    // the common list before either edge can select an item.
+                    // Resolve competing readers only after all arms link.
+                    if matches!(&access.shells, ItemShells::Replaced(_)) {
+                        patches
+                            .extend(active.iter().map(|&(edge, read)| (edge, read, steps.len())));
+                    }
                     for item in &selected {
+                        let (path, kind) = item.container.physical(&item.input, item.list.as_ref());
+                        branch(path, kind);
                         let mut link = item.clone();
                         link.output = prefix(output, &item.output);
                         if link.input != link.output {
@@ -909,10 +1391,45 @@ impl Effects {
                     let child = known[id.0].as_ref().unwrap().returned;
                     // Resolve only the set of escaping inputs. Keep the
                     // precise output path relation in the callee graph.
-                    for (origin, moved) in graph.resolve(child, Target::tree("")).iter() {
+                    for (origin, transfer) in graph.resolve(child, Target::tree(""), None).iter() {
+                        if step.publish.mode == Write::Patch
+                            && step.map.is_some()
+                            && named.is_none()
+                            && transfer.moved
+                        {
+                            let (path, kind) = transfer
+                                .container
+                                .physical(&origin.path, transfer.list.as_ref());
+                            if kind.retained() {
+                                records.push(Retention(path.clone(), kind));
+                            }
+                        }
                         for select in &selected {
                             if let Some(input) = select.translate(origin) {
-                                if *moved || input.path.as_ref() != output {
+                                let list = select.list_origin(transfer.list.as_ref());
+                                let (path, kind) = transfer
+                                    .container
+                                    .min(select.container)
+                                    .physical(&input.path, list.as_ref());
+                                if named.is_none() {
+                                    branch(path, kind);
+                                }
+                                if step.map.is_none() {
+                                    relay |= input.path.is_empty()
+                                        && output.is_empty()
+                                        && !transfer.moved
+                                        && select.exact;
+                                }
+                                if transfer.moved || input.path.as_ref() != output {
+                                    // A pass-through caller owns the prior version too.
+                                    // A child can return it under another name even
+                                    // when neither function contains a store.
+                                    if step.publish.mode == Write::Patch
+                                        && step.map.is_none()
+                                        && kind.retained()
+                                    {
+                                        retain.push(Retention(path.clone(), kind));
+                                    }
                                     escaped.push((input.path, false));
                                 }
                             }
@@ -924,7 +1441,7 @@ impl Effects {
                         links.push(Link {
                             alias,
                             source: argument,
-                            callee: Some(child),
+                            origin: Origin::Call(child),
                         })
                     };
                     publish(Alias::direct(output, ""));
@@ -945,6 +1462,15 @@ impl Effects {
                             let Some(link) = out.through(input) else {
                                 continue;
                             };
+                            if named.is_none() {
+                                let (path, kind) =
+                                    link.container.physical(&link.input, link.list.as_ref());
+                                branch(path, kind);
+                            }
+                            if step.map.is_none() {
+                                relay |=
+                                    link.input.is_empty() && link.output.is_empty() && link.exact;
+                            }
                             if link.input != link.output {
                                 escaped.push((link.input.clone(), link.projected));
                             }
@@ -954,9 +1480,17 @@ impl Effects {
                 }
                 let next = graph.append(inherited.then_some(source), links);
                 slots.insert(step.dst, next);
+                if !active.is_empty() {
+                    if relay {
+                        branches.active.insert(step.dst, active);
+                    } else {
+                        branches.active.remove(&step.dst);
+                    }
+                }
             }
             unique(&mut access.writes);
             unique(&mut access.items);
+            access.mutates_receivers = access.writes.iter().any(Target::mutates_receiver);
             local.extend(access.writes.iter().cloned());
             result.history |= access.history;
             result.barrier |= access.barrier;
@@ -974,24 +1508,67 @@ impl Effects {
                 && step.needs.is_empty()
                 && access.writes.is_empty()
                 && !matches!(step.op, Op::Demand(_));
-            let linked = LinkedStep::new(logical, access, callee);
+            unique(&mut retain);
+            unique(&mut records);
+            access.selected_records = records.into();
+            let mut linked = LinkedStep::new(logical, access, callee);
+            linked.retain = retain;
             result.repeatable &= linked.proof.repeatable;
             steps.push(linked);
         }
+        // A scope relayed all the way to the return can expose the
+        // original array alongside a dynamic result. An intermediate
+        // relay followed by a named projection contributes only that name.
+        if let Some(live) = branches.active.get(&body.result) {
+            for &(edge, read) in live {
+                let fork = readers.get_mut(&edge.slot).expect("linked fork");
+                let arm = fork.fanout.arm(edge.arm);
+                if let Some(opaque) = fork.opaque.get_mut(&arm) {
+                    opaque.include(read, Storage::Shared);
+                }
+            }
+        }
+        for (edge, read, pc) in patches {
+            let shells = &mut steps[pc].access.shells;
+            if let ItemShells::Replaced(path) = shells {
+                if readers[&edge.slot]
+                    .shared(edge.arm, path, Some(read), Storage::Items)
+                    .is_some()
+                {
+                    *shells = ItemShells::Exposed;
+                }
+            }
+        }
         unique(&mut escaped);
         unique(&mut result.writes);
-        retain_escapes(
-            escaped,
-            local.iter().chain(&result.writes).cloned(),
-            &mut result.receivers,
-        );
+        if !escaped.is_empty() {
+            let live = live_escapes(local.iter().chain(&result.writes).cloned());
+            result.receivers.extend(
+                escaped
+                    .iter()
+                    .filter(|path| live(path))
+                    .map(|(key, _)| key.clone()),
+            );
+        }
         unique(&mut result.receivers);
         result.watch |= result.history
             || local
                 .iter()
                 .chain(&result.writes)
-                .any(|w| w.tree || !w.receiver().is_empty());
+                .any(Target::mutates_receiver);
         result.frozen &= !result.watch && result.writes.is_empty();
+        // Keep transitive alias analysis even across exclusive routes.
+        // Only the publication of a common receiver is unnecessary when
+        // every row has one reader and no mutation can cross the split.
+        for step in &mut steps {
+            if let Some(fork) = readers.remove(&step.action.dst) {
+                let exclusive = fork.fanout == proof::Fanout::Exclusive;
+                let records = fork.finish();
+                if !(exclusive && result.frozen && !result.host && records.is_empty()) {
+                    step.fork = Some(bindings::Fork::whole(records));
+                }
+            }
+        }
         result.returned = slots.get(&body.result).copied().unwrap_or(input);
         (
             result,
@@ -999,6 +1576,7 @@ impl Effects {
                 steps,
                 result: body.result,
             },
+            escaped,
         )
     }
 
@@ -1006,11 +1584,15 @@ impl Effects {
     // whole receiver: no finite path suffix describes arbitrarily deep maps.
     pub fn link(mut bodies: Vec<Body>) -> (Vec<(Self, Body<LinkedStep>)>, Dependencies) {
         let dependencies = Dependencies::new(&bodies);
-        // Most graphs only replace values. Avoid constructing return
-        // provenance at all when nothing can write through an alias.
+        let mut forks: Vec<_> = bodies.iter().map(Readers::forks).collect();
+        // A patch or two competing branches can export an input and a
+        // renamed return even when there are no receiver writes.
+        let competing = forks.iter().any(|fork| !fork.is_empty());
         let aliases = bodies.iter().flat_map(|b| &b.steps).any(|logical| {
             let step = &logical.action;
             step.publish.mode == Write::Assign
+                || matches!(step.op, Op::Call(_))
+                    && (step.publish.mode == Write::Patch || competing)
                 || matches!(step.op, Op::Host(_)) && !logical.by_value
                 || matches!(&step.select, Some(Selector::Expr(p)) if p.shared())
                 || step.op.shared()
@@ -1018,13 +1600,18 @@ impl Effects {
         let mut graph = Origins::default();
         let mut known: Vec<Option<Self>> = (0..bodies.len()).map(|_| None).collect();
         let mut linked: Vec<_> = (0..bodies.len()).map(|_| None).collect();
+        let mut captures = Vec::new();
         for &id in &dependencies.order {
-            let (effects, code) = Self::derive(
+            let (effects, code, escaped) = Self::derive(
                 std::mem::take(&mut bodies[id.0]),
+                std::mem::take(&mut forks[id.0]),
                 &known,
                 aliases,
                 &mut graph,
             );
+            if dependencies.demanded[id.0] && !escaped.is_empty() {
+                captures.push((id, escaped));
+            }
             known[id.0] = Some(effects);
             linked[id.0] = Some(code);
         }
@@ -1043,18 +1630,7 @@ impl Effects {
                     writes: vec![Target::tree("")],
                     returned: {
                         let input = graph.input();
-                        graph.append(
-                            None,
-                            [Link::new(
-                                Alias {
-                                    output: "".into(),
-                                    input: "".into(),
-                                    exact: false,
-                                    projected: false,
-                                },
-                                input,
-                            )],
-                        )
+                        graph.append(None, [Link::new(Alias::opaque(""), input)])
                     },
                     ..Self::default()
                 });
@@ -1065,13 +1641,43 @@ impl Effects {
         // order. Every unresolved edge sees the same opaque summary.
         let mut unresolved = Vec::with_capacity(pending.len());
         for id in pending {
-            let (effects, code) =
-                Self::derive(std::mem::take(&mut bodies[id.0]), &known, true, &mut graph);
+            let (effects, code, escaped) = Self::derive(
+                std::mem::take(&mut bodies[id.0]),
+                std::mem::take(&mut forks[id.0]),
+                &known,
+                true,
+                &mut graph,
+            );
+            if dependencies.demanded[id.0] && !escaped.is_empty() {
+                captures.push((id, escaped));
+            }
             unresolved.push((id, effects));
             linked[id.0] = Some(code);
         }
         for (id, effects) in unresolved {
             known[id.0] = Some(effects);
+        }
+        // All policy writers use the same coordinates, including siblings
+        // reached through different chains of demands. A writer that captures
+        // a reference can execute before the writer that changes it. Establish
+        // that reference when the capturing writer runs, never at root entry.
+        if !captures.is_empty() {
+            {
+                let live = live_escapes(
+                    known
+                        .iter()
+                        .flatten()
+                        .flat_map(|e| e.writes.iter().cloned()),
+                );
+                for (_, escaped) in &mut captures {
+                    escaped.retain(&live);
+                }
+            }
+            for (id, escaped) in captures {
+                let receivers = &mut known[id.0].as_mut().unwrap().receivers;
+                receivers.extend(escaped.into_iter().map(|(key, _)| key));
+                unique(receivers);
+            }
         }
         let functions = known
             .into_iter()
@@ -1114,7 +1720,7 @@ mod tests {
                 steps,
                 result: Slot(0),
             };
-            let (effects, _) = Effects::derive(body, &[], true, &mut graph);
+            let (effects, _, _) = Effects::derive(body, Default::default(), &[], true, &mut graph);
 
             assert_eq!(effects.writes.len(), WIDTH);
             assert!(effects.receivers.is_empty());
@@ -1127,7 +1733,7 @@ mod tests {
                 // chain. It must still find the first input, at any depth.
                 let store = Target::store(&format!("customer.c{WIDTH}.n"));
                 let mut reached = Vec::new();
-                graph.trace(effects.returned, &store, |w, _| reached.push(w));
+                graph.trace(effects.returned, &store, None, |w, _| reached.push(w));
                 assert_eq!(graph.examined.get(), WIDTH);
                 assert_eq!(reached.len(), WIDTH + 1);
                 assert_eq!(reached.last(), Some(&Target::store("customer.c0.n")));
@@ -1197,6 +1803,175 @@ mod tests {
     }
 
     #[test]
+    fn mapped_returns_keep_the_list_boundary_across_calls_selectors_and_renames() {
+        // One arm invokes a child on env. Inside it, one call renames
+        // items and the next maps another child over that returned list.
+        // The other arm reads an item in the original input coordinates.
+        for (selector, value, escapes) in [
+            (None, "box", true),
+            (None, "$root", true),
+            (None, "box ?? {}", true),
+            (Some("filter(renamed, true)"), "box", true),
+            (Some("$root[key]"), "box", true),
+            (Some("map(renamed ?? [], #.box)"), "$root", true),
+            (None, "1", false),
+            (None, "len(keys(box))", false),
+            (Some("filter(renamed, true)"), "1", false),
+        ] {
+            for disjoint in [false, true] {
+                let edge = |arm| {
+                    Source::Join(vec![Edge {
+                        slot: Slot(1),
+                        arm: Some(arm),
+                        rank: 0,
+                    }])
+                };
+                let choose = Step::new(
+                    Slot(0),
+                    Slot(1),
+                    Op::Choose(Choice {
+                        first: true,
+                        tests: vec![
+                            Test::Expr(LaneProgram::standard("flag").unwrap().into()),
+                            Test::Always,
+                        ],
+                        suppress: false,
+                        values: Vec::new(),
+                        invalid_values: Vec::new(),
+                        output: None,
+                    }),
+                );
+                let mut call = Step::new(Slot(1), Slot(2), Op::Call(Id(1)));
+                call.action.src = edge(0);
+                call.action.select =
+                    Some(Selector::Path(LaneProgram::standard("env").unwrap().into()));
+                let mut side = Step::compute(
+                    Slot(1),
+                    Slot(3),
+                    LaneProgram::standard("env.items[0]").unwrap(),
+                    vec!["alias".into()],
+                );
+                side.action.src = edge(usize::from(disjoint));
+                let mut join = Step::new(Slot(2), Slot(4), Op::Copy);
+                join.action.src = Source::Join(vec![Slot(2).into(), Slot(3).into()]);
+                let mut map = Step::new(Slot(1), Slot(2), Op::Call(Id(3)));
+                map.action.map = Some(Map {
+                    path: if selector.is_some() { "" } else { "renamed" }.into(),
+                    ..Map::default()
+                });
+                map.action.select = selector
+                    .map(|source| Selector::Expr(LaneProgram::standard(source).unwrap().into()));
+                let leaf = |name: &str, expression: &str| Body {
+                    steps: vec![Step::compute(
+                        Slot(0),
+                        Slot(1),
+                        LaneProgram::standard(expression).unwrap(),
+                        vec![name.into()],
+                    )],
+                    result: Slot(1),
+                };
+                let (linked, _) = Effects::link(vec![
+                    Body {
+                        steps: vec![choose, call, side, join],
+                        result: Slot(4),
+                    },
+                    Body {
+                        steps: vec![Step::new(Slot(0), Slot(1), Op::Call(Id(2))), map],
+                        result: Slot(2),
+                    },
+                    leaf("renamed", "items"),
+                    leaf("left", value),
+                ]);
+                let records = linked[0].1.steps[0].fork_records();
+                if escapes && !disjoint {
+                    assert_eq!(
+                        records,
+                        &[Retention("env.items".into(), Storage::Items)],
+                        "{selector:?} {value}"
+                    );
+                } else {
+                    assert!(records.is_empty(), "{selector:?} {value}: {records:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_readers_share_only_the_smallest_proven_boundary() {
+        let child = |expr: &str, mapped: bool| {
+            let mut op = Step::compute(
+                Slot(0),
+                Slot(1),
+                LaneProgram::standard(expr).unwrap(),
+                vec!["alias".into()],
+            );
+            if mapped {
+                op.action.map = Some(Map::default());
+                op.action.select = Some(Selector::Expr(
+                    LaneProgram::standard("$root[which]").unwrap().into(),
+                ));
+            }
+            Body {
+                steps: vec![op],
+                result: Slot(1),
+            }
+        };
+        let call = |id| {
+            let mut step = Step::new(Slot(1), Slot(id + 1), Op::Call(Id(id)));
+            step.action.src = Source::Join(vec![Slot(1).into()]);
+            step
+        };
+        for (mapped, side, path, kind) in [
+            (true, "$root[which][0]", "", Storage::Items),
+            (true, "items[0]", "items", Storage::Items),
+            (false, "$root[which]", "", Storage::Shared),
+            (false, "items[0]", "items", Storage::Items),
+        ] {
+            let (linked, _) = Effects::link(vec![
+                Body {
+                    steps: vec![Step::new(Slot(0), Slot(1), Op::Copy), call(1), call(2)],
+                    result: Slot(3),
+                },
+                child(if mapped { "box" } else { "$root[which]" }, mapped),
+                child(side, false),
+            ]);
+            assert_eq!(
+                linked[0].1.steps[0].fork_records(),
+                &[Retention(path.into(), kind)]
+            );
+        }
+
+        let mut relay = Step::new(Slot(1), Slot(3), Op::Copy);
+        relay.action.src = Source::Join(vec![Slot(1).into()]);
+        let mut end = Step::new(Slot(2), Slot(4), Op::Copy);
+        end.action.src = Source::Ending(vec![Slot(2).into(), Slot(3).into()]);
+        let (linked, _) = Effects::link(vec![
+            Body {
+                steps: vec![Step::new(Slot(0), Slot(1), Op::Copy), call(1), relay, end],
+                result: Slot(4),
+            },
+            child("$root[which]", false),
+        ]);
+        assert_eq!(
+            linked[0].1.steps[0].fork_records(),
+            &[Retention("".into(), Storage::Shared)]
+        );
+
+        let mut readers = Readers {
+            fanout: proof::Fanout::PerArm,
+            ..Readers::default()
+        };
+        let mut edge = Edge::from(Slot(1));
+        edge.arm = Some(0);
+        readers.include(&edge, 1, &"".into(), Storage::Items);
+        readers.include(&edge, 1, &"".into(), Storage::Projected);
+        readers.include(&edge, 2, &"".into(), Storage::Shared);
+        edge.arm = Some(1);
+        readers.include(&edge, 3, &"".into(), Storage::Projected);
+        assert!(readers.finish().is_empty());
+    }
+
+    #[test]
     fn a_diamond_resolves_each_return_once_per_receiver() {
         const DEPTH: usize = 16;
         let mut graph = Origins::default();
@@ -1205,7 +1980,7 @@ mod tests {
             steps: vec![assign("picked", "raw")],
             result: Slot(0),
         };
-        let (result, _) = Effects::derive(leaf, &known, true, &mut graph);
+        let (result, _, _) = Effects::derive(leaf, Default::default(), &known, true, &mut graph);
         known.push(Some(result));
         for id in 0..DEPTH {
             let mut join = Step::new(Slot(1), Slot(3), Op::Copy);
@@ -1218,16 +1993,17 @@ mod tests {
                 ],
                 result: Slot(3),
             };
-            let (result, _) = Effects::derive(body, &known, true, &mut graph);
+            let (result, _, _) =
+                Effects::derive(body, Default::default(), &known, true, &mut graph);
             known.push(Some(result));
         }
         let last = known[DEPTH].as_ref().unwrap().returned;
-        let writes = graph.resolve(last, Target::store("picked.n"));
+        let writes = graph.resolve(last, Target::store("picked.n"), None);
         assert!(writes.iter().any(|(w, _)| *w == Target::store("raw.n")));
         // One escape query per callee plus one store query per level.
         assert_eq!(graph.results.borrow().len(), DEPTH + DEPTH + 1);
         let examined = graph.examined.get();
-        graph.resolve(last, Target::store("picked.n"));
+        graph.resolve(last, Target::store("picked.n"), None);
         assert_eq!(graph.examined.get(), examined);
     }
 
@@ -1249,5 +2025,33 @@ mod tests {
         ];
         let (effects, _) = Effects::link(bodies);
         assert!(effects[0].0.writes.contains(&Target::store("original.n")));
+        assert!(effects[0].0.receivers.is_empty());
+        assert!(effects[1]
+            .0
+            .receivers
+            .iter()
+            .any(|k| k.as_ref() == "original"));
+    }
+
+    #[test]
+    fn unconditional_capture_before_a_demand_is_still_protected() {
+        let (effects, _) = Effects::link(vec![
+            Body {
+                steps: vec![
+                    assign("alias", "original"),
+                    Step::new(Slot(0), Slot(0), Op::Demand(vec![Id(1)])),
+                ],
+                result: Slot(0),
+            },
+            Body {
+                steps: vec![assign("alias.n", "1")],
+                result: Slot(0),
+            },
+        ]);
+        assert!(effects[0]
+            .0
+            .receivers
+            .iter()
+            .any(|k| k.as_ref() == "original"));
     }
 }

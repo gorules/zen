@@ -4,7 +4,57 @@
 use super::*;
 use zen_types::path::DotPath;
 
-impl Op {
+// First-hit routing assigns at most one arm to a row. A repeated arm
+// can still expose the same row to several consumers. An unguarded edge
+// overlaps every arm and must share the same identity analysis.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Fanout {
+    #[default]
+    Shared,
+    PerArm,
+    Exclusive,
+}
+
+impl Fanout {
+    pub fn arm(self, arm: Option<usize>) -> Option<usize> {
+        match self {
+            Self::Shared => None,
+            Self::PerArm | Self::Exclusive => arm,
+        }
+    }
+}
+
+impl Action {
+    pub(super) fn fanout(&self, arms: impl Iterator<Item = Option<usize>>) -> Fanout {
+        if self.map.is_some() || !matches!(&self.op, Op::Choose(c) if c.first && c.output.is_none())
+        {
+            return Fanout::Shared;
+        }
+        let mut seen = ahash::HashSet::default();
+        let mut routing = Fanout::Exclusive;
+        for arm in arms {
+            let Some(arm) = arm else {
+                return Fanout::Shared;
+            };
+            if !seen.insert(arm) {
+                routing = Fanout::PerArm;
+            }
+        }
+        routing
+    }
+}
+
+impl<C> Op<C> {
+    // A choice without a destination routes edges. A value-producing
+    // choice defines a single version after its selected value has run.
+    pub(super) fn columns_written(&self) -> &[Key] {
+        match self {
+            Self::Compute(c) => &c.outputs,
+            Self::Choose(c) => c.output.as_slice(),
+            _ => &[],
+        }
+    }
+
     // Preserve declaration order and mark the programs whose result can
     // escape. A header, assertion or predicate can still draw or mutate.
     // Visitors borrow the original operands, even for a large shared table.
@@ -54,9 +104,44 @@ impl Op {
     }
 }
 
+impl<C> Action<C> {
+    pub(crate) fn resolve_history(&mut self) {
+        // History analysis records root shape observations as an empty
+        // field set. A proven field-only read cannot see the injected key.
+        // Discharge this for the entire scope, never just one table cell.
+        if matches!(&self.history.selector, HistoryRead::Fields(keys) if keys.is_empty())
+            && matches!(&self.select, Some(Selector::Expr(p)) if p.record_roots())
+        {
+            self.history.selector = HistoryRead::None;
+        }
+        if matches!(&self.history.body, HistoryRead::Fields(keys) if keys.is_empty()) {
+            let mut fields = false;
+            let mut observes = false;
+            self.op.expressions(|p, _| {
+                fields |= p.record_roots();
+                observes |= p.root() && !p.record_roots()
+                    || p.reads().any(|key| self.history.body.injected(key));
+            });
+            if fields && !observes {
+                self.history.body = HistoryRead::None;
+            }
+        }
+        if self.history.selector.needed()
+            && matches!(&self.select, Some(Selector::Expr(p)) if p.shared())
+        {
+            self.history.selector = HistoryRead::Whole;
+        }
+        if self.history.body.needed() && self.op.shared() {
+            // An earlier table cell can write through an alias visible
+            // at a later site. Both must bind the same complete snapshot.
+            self.history.body = HistoryRead::Whole;
+        }
+    }
+}
+
 // Eligibility for direct member stores. This never proves independence of
 // the actual rows. Promotion still needs the dynamic shape and alias check.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Member {
     path: Key,
     name: Key,
@@ -70,13 +155,44 @@ pub(super) struct MemberInput<'s, 'a> {
     member: &'s Member,
 }
 
-impl MemberInput<'_, '_> {
+impl<'a> MemberInput<'_, 'a> {
     pub fn path(&self) -> &Key {
         &self.member.path
     }
 
     pub fn proof(&self) -> Member {
         self.member.clone()
+    }
+
+    pub fn open(self, group: Option<&Rc<[usize]>>) -> Option<Domain<'a>> {
+        let picked = group.map(|rows| self.source.pick(rows));
+        let source = picked.as_ref().unwrap_or(self.source);
+        if !source
+            .base()
+            .or_else(|| {
+                (source.len() > 0)
+                    .then(|| source.origin(0))
+                    .flatten()
+                    .map(|(base, _)| base)
+            })
+            .is_some_and(Domain::fields_only)
+        {
+            return None;
+        }
+        let target = MemberInput {
+            slot: self.slot,
+            source,
+            member: self.member,
+        };
+        let (domain, invalid) = Domain::open_fields(
+            source,
+            true,
+            domain::Inspection::new(None),
+            false,
+            Some(target),
+        );
+        (domain.independent() && invalid.is_empty() && domain.items.nulls.is_none())
+            .then_some(domain)
     }
 }
 
@@ -173,6 +289,53 @@ enum Issue {
     Composable,
 }
 
+// A pass-through map folds each patch against the original item before
+// collecting the list. When this very list replaces its source, comparing
+// the two arrays again can only choose the previous representation on
+// equality. Only a complete, unaliased collection can prove that redundant.
+// Dynamic aliases and completeness are checked at the selected layout.
+pub(super) struct Recollect(Key);
+
+impl Recollect {
+    pub fn derive(step: &LinkedStep) -> Option<Self> {
+        let a = &step.action;
+        let map = a.map.as_ref()?;
+        let path = a.publish.path.as_ref()?;
+        if a.publish.mode != Write::Patch
+            || !matches!(step.access.shells, effects::ItemShells::Replaced(_))
+            || !DotPath::plain(path)
+            || map.name.is_some()
+            || map.singleton
+            || step.access.ordered
+            || !step.access.items.is_empty()
+            || !step.access.writes.is_empty()
+            || a.history.needed()
+            || !a.needs.is_empty()
+            || a.gate.is_some()
+            || !step.expose.is_empty()
+        {
+            return None;
+        }
+        let source = match &a.select {
+            Some(Selector::Path(program)) if map.path.is_empty() => program.path()?,
+            // A default can supply an empty span, but never rewrites an
+            // existing item. A literal projection creates new item shells.
+            Some(Selector::List { path, fields, .. })
+                if map.path.is_empty() && fields.is_empty() =>
+            {
+                path.as_ref()
+            }
+            None => map.path.as_ref(),
+            _ => return None,
+        };
+        (source == path.as_ref()).then(|| Self(path.clone()))
+    }
+
+    pub fn path(&self) -> &str {
+        &self.0
+    }
+}
+
 pub(super) struct Operation {
     issue: Issue,
     pub member: Option<Member>,
@@ -193,7 +356,7 @@ impl Operation {
         let mut projectable = true;
         let mut columns = a.select.is_none()
             && a.publish.path.is_none()
-            && !a.history
+            && !a.history.needed()
             && a.needs.is_empty()
             && step.shared.is_empty();
         let mut timeless = true;
@@ -209,9 +372,12 @@ impl Operation {
         } else {
             None
         };
+        // Region relocation currently rewires lexical reads only. Keep
+        // Root paths (and chained snapshots) as register issues.
         let issue = if !columns || !timeless || a.remember.is_some() {
             Issue::Ordinary
-        } else if matches!(&a.op, Op::Compute(c) if c.outputs.len() == 1 && !c.outputs[0].is_empty())
+        } else if matches!(&a.op, Op::Compute(c) if c.outputs.len() == 1
+            && !c.outputs[0].is_empty() && !c.program.record_roots())
             && a.publish.mode != Write::Replace
             && !a.terminal
             && (a.map.is_none() || member.is_some())
@@ -225,7 +391,7 @@ impl Operation {
         // cannot make a nested writer, a clock, or a demand repeatable.
         // Publication, slot lifetime and actual receiver aliasing impose
         // additional constraints before a sibling may reuse this result.
-        let repeatable = !a.history
+        let repeatable = !a.history.needed()
             && a.needs.is_empty()
             && a.map.is_none()
             && match (&a.op, &a.select) {
@@ -246,6 +412,10 @@ impl Operation {
     pub fn fusion(&self) -> bool {
         self.issue == Issue::Composable
     }
+
+    pub fn columns(&self) -> bool {
+        self.issue != Issue::Ordinary
+    }
 }
 
 // A block can commit assignments and overwrite a register version. A
@@ -255,19 +425,66 @@ impl Operation {
 pub(super) enum Schedule {
     Generic,
     Linear,
+    Members,
     Masked,
     Either,
+    // The resolved body lives on the call binding. A straight body can
+    // still contain overlapping stores that require its own allocator.
+    Embedded { masked: bool },
 }
 
 impl Schedule {
     pub fn derive(step: &LinkedStep, receivers: &[Key]) -> Self {
         let a = &step.action;
-        if step.proof.issue == Issue::Ordinary || a.map.is_some() || a.gate.is_some() {
+        if !step.proof.columns() || a.gate.is_some() {
             return Self::Generic;
+        }
+        let independent = |key: &str| {
+            !key.split('.').any(str::is_empty)
+                && !receivers
+                    .iter()
+                    .any(|r| r.is_empty() || DotPath::overlaps(key, r))
+        };
+        // The member proof includes all predicates, escaping value
+        // programs and enhanced operands. Never defer an assignment
+        // across a visibility, visitation or item ordering boundary.
+        if a.map.is_some() {
+            let Some(member) = &step.proof.member else {
+                return Self::Generic;
+            };
+            let fields = a.op.columns_written();
+            return if !a.terminal
+                && matches!(a.src, Source::Slot(slot) if slot == a.dst)
+                && !step.observation.full()
+                && step.fork.is_none()
+                && !fields.is_empty()
+                && independent(member.path())
+                && DotPath::plain(member.name())
+                && fields
+                    .iter()
+                    .all(|key| DotPath::tail(key, member.name()).is_some_and(DotPath::plain))
+                && match &a.op {
+                    Op::Compute(c) => fields.len() == c.program.lane().program().output_count(),
+                    Op::Choose(c) => c.first,
+                    _ => false,
+                } {
+                Self::Members
+            } else {
+                Self::Generic
+            };
         }
         match &a.op {
             Op::Copy | Op::Fail(_) if a.publish.mode == Write::Replace => Self::Masked,
             Op::Choose(c) if c.output.is_none() && a.publish.mode == Write::Replace => Self::Masked,
+            Op::Choose(c)
+                if c.first
+                    && !a.terminal
+                    && a.publish.mode == Write::Assign
+                    && a.src.direct().is_some()
+                    && c.output.as_deref().is_some_and(independent) =>
+            {
+                Self::Linear
+            }
             Op::Compute(c) if c.outputs.is_empty() => {
                 if a.publish.mode != Write::Assign
                     && c.program
@@ -282,12 +499,7 @@ impl Schedule {
             }
             Op::Compute(c) => {
                 if c.outputs.len() != c.program.lane().program().output_count()
-                    || c.outputs.iter().any(|key| {
-                        key.split('.').any(str::is_empty)
-                            || receivers
-                                .iter()
-                                .any(|r| r.is_empty() || DotPath::overlaps(key, r))
-                    })
+                    || c.outputs.iter().any(|key| !independent(key))
                 {
                     return Self::Generic;
                 }
@@ -311,7 +523,10 @@ impl Schedule {
     }
 
     pub fn masked(self) -> bool {
-        matches!(self, Self::Masked | Self::Either)
+        matches!(
+            self,
+            Self::Masked | Self::Either | Self::Embedded { masked: true }
+        )
     }
 }
 
@@ -326,6 +541,9 @@ impl Schedule {
 pub(super) struct RegisterCall {
     start: usize,
     end: usize,
+    // Every stage severs the incoming record after its column reads. A
+    // subsequent activation can take the resulting versions directly.
+    replacing: bool,
 }
 
 // Borrow the original instructions. The caller cannot start a graph
@@ -349,7 +567,7 @@ impl RegisterCall {
             step.plan.publication == plan::Publication::Pass
                 && step.action.gate.is_none()
                 && step.expose.is_empty()
-                && !step.fork
+                && step.fork.is_none()
         };
         let first = &fun.code.first()?.step;
         let (start, input) = if first.action.inherit
@@ -368,7 +586,7 @@ impl RegisterCall {
         }
         let end = start + block.issues.len();
         let last = &fun.code[end - 1].step;
-        if last.fork {
+        if last.fork.is_some() {
             return None;
         }
         let result = match &fun.code[end..] {
@@ -385,7 +603,19 @@ impl RegisterCall {
             }
             _ => return None,
         };
-        (result == fun.result).then_some(Self { start, end })
+        // Retention belongs to the definition of the read operand. Both
+        // allocators carry it into their own layout and store guards. A
+        // repeated read alone does not keep the incoming scope alive.
+        let replacing = fun.code[start..end].iter().all(|op| {
+            op.step.plan.publication == plan::Publication::Replace
+                && op.step.proof.projectable
+                && op.step.fork.is_none()
+        });
+        (result == fun.result).then_some(Self {
+            start,
+            end,
+            replacing,
+        })
     }
 
     pub fn start(self) -> usize {
@@ -409,5 +639,136 @@ impl RegisterCall {
             ending: (self.end() != fun.code.len())
                 .then(|| (&fun.code[self.end()].step, &fun.code[self.end() + 1].step)),
         })
+    }
+}
+
+// A read-only replacement can be scheduled in either a straight or
+// masked caller. The caller must still check current depth, observation
+// requirements and the live layout before executing the interval.
+#[derive(Clone, Copy)]
+pub(super) struct Embedded {
+    pub target: Id,
+    pub range: RegisterCall,
+}
+
+impl Embedded {
+    pub fn caller(fun: &Function) -> bool {
+        fun.flow.is_none()
+            && fun.effects.frozen
+            && !fun.effects.history
+            && !fun.effects.host
+            && fun.receivers.is_empty()
+    }
+
+    // A selector or list changes the coordinate system before the child.
+    // It can still enter a replacing body with a single wave after the
+    // selector, item groups and failure guards have run. Nothing here
+    // licenses replay, including of the selector itself.
+    pub fn selected(s: &LinkedStep) -> Option<Self> {
+        let (Op::Call(target), bindings::Binding::Call(call)) = (&s.action.op, &s.binding) else {
+            return None;
+        };
+        let range = call.registers.filter(|r| r.replacing)?;
+        if s.plan.publication != plan::Publication::Replace
+            || s.fork.is_some()
+            || !s.expose.is_empty()
+            || !s.retain.is_empty()
+            || s.memo != plan::Memo::Once
+            || !s.action.needs.is_empty()
+            || s.action.remember.is_some()
+            || s.action.gate.is_some()
+            || s.action.terminal
+            || s.action.inherit
+            || s.action.history.needed()
+            || !matches!(
+                s.plan.items,
+                plan::Items::Rows | plan::Items::Collect { borrow: true }
+            )
+            || !matches!(s.plan.waves, plan::Waves::Together)
+            || !matches!(s.plan.protection, plan::Protection::Read)
+            || call.access != bindings::Access::Borrowed
+            || call.arguments.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            target: *target,
+            range,
+        })
+    }
+
+    // A static path can be resolved before the first instruction and a
+    // wrapper can be supplied at publication. The straight linker must
+    // discharge both at the interval edges or match the two paths exactly.
+    pub fn straight(s: &LinkedStep) -> Option<Self> {
+        if !s.proof.repeatable || s.action.map.is_some() {
+            return None;
+        }
+        let bindings::Binding::Call(call) = &s.binding else {
+            return None;
+        };
+        call.selected
+    }
+
+    pub fn derive(s: &LinkedStep) -> Option<Self> {
+        if s.action.publish.path.is_some() || s.action.select.is_some() {
+            return None;
+        }
+        Self::straight(s)
+    }
+
+    pub fn stage(self, functions: &[Function], pc: usize) -> CallStage {
+        debug_assert!((self.range.start()..self.range.end()).contains(&pc));
+        let last = pc + 1 == self.range.end();
+        CallStage {
+            target: self.target,
+            pc,
+            first: pc == self.range.start(),
+            last,
+            ending: last && self.range.end() < functions[self.target.0].code.len(),
+        }
+    }
+}
+
+// These coordinates name the original child instructions even when
+// consecutive scopes share an allocator or a predicate supplies the rows.
+// Only a proven replacing body can construct one.
+#[derive(Clone, Copy)]
+pub(super) struct CallStage {
+    target: Id,
+    pc: usize,
+    pub first: bool,
+    pub last: bool,
+    pub ending: bool,
+}
+
+impl CallStage {
+    pub fn instruction(self, functions: &[Function]) -> &Instruction {
+        &functions[self.target.0].code[self.pc]
+    }
+
+    pub fn entry(self, functions: &[Function]) -> Option<&LinkedStep> {
+        (self.first && self.pc != 0).then(|| &functions[self.target.0].code[0].step)
+    }
+
+    pub fn terminal(self, functions: &[Function]) -> Option<&LinkedStep> {
+        self.ending
+            .then(|| &functions[self.target.0].code[self.pc + 1].step)
+    }
+
+    pub fn operands(self, functions: &[Function]) -> bool {
+        functions[self.target.0].effects.operands
+    }
+}
+
+impl Instruction {
+    pub(super) fn embedded(&self) -> Option<Embedded> {
+        if !matches!(self.schedule, Schedule::Embedded { .. }) {
+            return None;
+        }
+        let bindings::Binding::Call(call) = &self.step.binding else {
+            unreachable!("embedded call without a binding")
+        };
+        call.selected
     }
 }

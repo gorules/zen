@@ -227,3 +227,175 @@ impl Tree {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod root_tests {
+    use crate::context::EvaluationContext;
+    use crate::lane::{Column, Columns, LaneProgram, LaneRunner, Op, Values};
+    use crate::{Scope, Variable};
+    use serde_json::json;
+
+    #[test]
+    fn root_sites_require_an_explicit_record_binding_and_keep_their_row_operation() {
+        let original = LaneProgram::standard("$root.x").unwrap();
+        assert!(original.effects(0).unwrap().reads_root());
+        assert!(!original.effects(0).unwrap().reads_root_scope());
+        assert_eq!(original.program().read_sites().collect::<Vec<_>>(), [None]);
+        let mut object = Scope::new(json!({"x":1}).into());
+        object.set_local("x".into(), json!(8).into());
+        let mut scalar = Scope::new(json!(10).into());
+        scalar.set_local("x".into(), json!(9).into());
+        let scopes = [object, scalar];
+        let columns = Columns::new(2).column("x", Column::new(Values::I64(&[100, 200])));
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let mut actual = Vec::new();
+        runner.evaluate_bound(
+            &original,
+            &context,
+            &scopes,
+            &columns,
+            &|_| panic!("a standalone root must not bind an environment column"),
+            None,
+            |_, result| actual.push(result.unwrap()[0].to_value()),
+        );
+        assert_eq!(actual, [json!(8), json!(null)]);
+        let bound = original
+            .with_record_roots()
+            .specialize_columns(&columns)
+            .unwrap();
+        assert!(bound.program().record_roots());
+        assert_eq!(bound.program().reads().collect::<Vec<_>>(), ["x"]);
+        assert!(bound.path().is_none());
+        for (scope, expected) in scopes.iter().zip(actual) {
+            assert_eq!(
+                runner
+                    .evaluate_one(&bound, &context, scope)
+                    .unwrap()
+                    .to_value(),
+                expected
+            );
+        }
+        let mixed = LaneProgram::standard("$root.x == 1 or x == 9")
+            .unwrap()
+            .with_record_roots();
+        assert!(mixed.program().record_roots());
+        assert_eq!(
+            runner
+                .evaluate_one(&mixed, &context, &scopes[1])
+                .unwrap()
+                .to_value(),
+            true
+        );
+    }
+
+    #[test]
+    fn graph_writes_detach_only_the_selected_entries_in_all_bindings() {
+        let rows = [("a", "record"), ("b", "$.a"), ("c", "record ?? '$'")];
+        let linked = LaneProgram::compile_writes(&rows, &[1, 2, 3]).unwrap();
+        let dynamic = LaneProgram::compile_writes(
+            &[("a", "record"), ("b", "$[key]"), ("c", "$root.record")],
+            &[1, 2, 3],
+        )
+        .unwrap();
+        assert!(!linked.program().chain && dynamic.program().chain);
+        for p in [linked, dynamic] {
+            let input: Variable = json!({"record":{"n":1},"key":"a"}).into();
+            let scopes = [Scope::new(input.clone())];
+            for plan in [p.clone(), p.specialize(&scopes).unwrap()] {
+                assert!(!plan.detached_output(0));
+                assert!(plan.detached_output(1) && plan.detached_output(2));
+                LaneRunner::new().evaluate_many(
+                    &plan,
+                    &EvaluationContext::default(),
+                    &scopes,
+                    None,
+                    |_, values| {
+                        let values = values.unwrap().unwrap();
+                        values[1].dot_insert("n", json!(2).into());
+                        values[2].dot_insert("n", json!(3).into());
+                        assert_eq!(values[0].to_value()["n"], 1);
+                        assert_eq!(values[1].to_value()["n"], 2);
+                        assert_eq!(values[2].to_value()["n"], 3);
+                        assert_eq!(input.to_value()["record"]["n"], 1);
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_unambiguous_immutable_root_members_are_bound() {
+        for source in [
+            "$root",
+            "$root[key]",
+            "$root['x.y']",
+            "$root['$']",
+            "$root['#0']",
+            "$root['$nodes'].input",
+            "[$root.x, keys($root)]",
+            "x = 1; $root.x",
+            "v = row; v.n = 7; $root.row.n",
+            "map(items, (x = #; $root.x))",
+        ] {
+            let p = LaneProgram::standard(source).unwrap().with_record_roots();
+            assert!(!p.program().record_roots(), "{source}");
+        }
+        let chained = |next| {
+            LaneProgram::compile_many(&[("x", "$root.account.x"), ("y", next)], true)
+                .unwrap()
+                .with_record_roots()
+        };
+        for next in ["keys($root)", "$.x", "$root['$'].x"] {
+            let p = chained(next);
+            assert!(p.program().chain && !p.program().record_roots());
+        }
+        let p = chained("len($root.items)");
+        assert!(!p.program().chain && p.program().record_roots());
+        assert_eq!(
+            p.program().reads().collect::<Vec<_>>(),
+            ["account.x", "items"]
+        );
+        assert!(p.detached_output(0) && p.detached_output(1));
+        assert_eq!(
+            p.program()
+                .steps
+                .iter()
+                .filter(|s| matches!(s.op, Op::Snapshot { .. }))
+                .count(),
+            2
+        );
+        let input: Variable = json!({"account":{"x":{"n":2}},"items":[4]}).into();
+        LaneRunner::new().evaluate_many(
+            &p,
+            &EvaluationContext::default(),
+            &[Scope::new(input.clone())],
+            None,
+            |_, result| {
+                let values = result.unwrap().unwrap();
+                assert_eq!(values[1].to_value(), 1);
+                values[0].dot_insert("n", json!(42).into());
+                assert_eq!(input.to_value()["account"]["x"]["n"], 2);
+            },
+        );
+        let lists = LaneProgram::compile_many(&[("xs", "map($root.items, #)")], true)
+            .unwrap()
+            .with_record_roots();
+        assert!(lists.detached_output(0));
+        let input: Variable = json!({"items":[{"n":2}]}).into();
+        LaneRunner::new().evaluate_many(
+            &lists,
+            &EvaluationContext::default(),
+            &[Scope::new(input.clone())],
+            None,
+            |_, result| {
+                let values = result.unwrap().unwrap();
+                let Variable::Array(list) = &values[0] else {
+                    panic!("expected list")
+                };
+                list.borrow()[0].dot_insert("n", json!(42).into());
+                assert_eq!(input.to_value()["items"][0]["n"], 2);
+            },
+        );
+    }
+}

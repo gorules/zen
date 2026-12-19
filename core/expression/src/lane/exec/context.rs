@@ -2,6 +2,7 @@ use crate::context::EvaluationContext;
 use crate::lane::builtins::RowContext;
 use crate::lane::columns::{Column, Columns, Values};
 use crate::lane::program::{Binding, Program, Reg};
+use crate::lane::RecordBinding;
 use crate::scope::Scope;
 
 pub enum Envs<'a> {
@@ -32,6 +33,8 @@ pub struct Context<'a> {
     pub envs: Envs<'a>,
     pub columns: Option<&'a Columns<'a>>,
     pub bound: &'a [Binding],
+    pub(crate) records: &'a [(usize, RecordBinding<'a>)],
+    pub(crate) element_receivers: bool,
     pub base: usize,
     pub first: usize,
     pub(super) snapshot_entries: bool,
@@ -85,6 +88,8 @@ impl<'a> Context<'a> {
             envs,
             columns: None,
             bound: &[],
+            records: &[],
+            element_receivers: false,
             base: 0,
             first: 0,
             snapshot_entries: false,
@@ -183,6 +188,21 @@ impl<'a> Context<'a> {
             Some(slot) => slot.2 = column,
             None => self.views.push((program, reg, column)),
         }
+    }
+
+    #[inline]
+    pub(super) fn record(&self, site: u32) -> Option<RecordBinding<'a>> {
+        if self.records.is_empty() {
+            return None;
+        }
+        let Binding::Column(slot) = self.bound.get(site as usize)? else {
+            return None;
+        };
+        let at = self
+            .records
+            .binary_search_by_key(slot, |(index, _)| *index)
+            .ok()?;
+        Some(self.records[at].1)
     }
 
     #[inline]

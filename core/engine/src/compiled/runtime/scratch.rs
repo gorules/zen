@@ -108,6 +108,7 @@ pub(super) enum Scopes<'s> {
         values: Rc<[Scope]>,
         rows: usize,
         selected: Option<&'s [usize]>,
+        source: Option<&'s [usize]>,
     },
     Owned {
         values: Vec<Scope>,
@@ -133,7 +134,7 @@ impl Scopes<'_> {
 
     pub fn source(&self) -> Option<&[usize]> {
         match self {
-            Self::Blank { .. } => None,
+            Self::Blank { source, .. } => *source,
             Self::Owned { source, .. } => *source,
         }
     }
@@ -174,7 +175,13 @@ impl std::ops::DerefMut for Outs {
 
 impl Drop for Outs {
     fn drop(&mut self) {
-        let outs = std::mem::take(&mut self.0);
+        let mut outs = std::mem::take(&mut self.0);
+        // A singleton, projected child or boxed exception may have been
+        // read through Output::variable. Release its copy now, before a
+        // later publication checks ownership. Pool only empty buffers.
+        for output in &mut outs {
+            output.recycle();
+        }
         Self::POOL.with_borrow_mut(|pool| {
             if pool.len() < Self::KEEP {
                 pool.push(outs);
@@ -198,6 +205,20 @@ impl Bound {
     }
 
     pub fn blank(rows: usize, selected: Option<&[usize]>) -> Scopes<'_> {
+        Self::unscoped(rows, selected, None)
+    }
+
+    // Every column, including a transient table header, was picked into
+    // this dense domain. Faults and draws still use caller coordinates.
+    pub fn gathered(source: &[usize]) -> Scopes<'_> {
+        Self::unscoped(source.len(), None, Some(source))
+    }
+
+    fn unscoped<'s>(
+        rows: usize,
+        selected: Option<&'s [usize]>,
+        source: Option<&'s [usize]>,
+    ) -> Scopes<'s> {
         Self::BLANK.with_borrow_mut(|blank| {
             if blank.len() < rows {
                 *blank = (0..rows.next_power_of_two())
@@ -208,6 +229,7 @@ impl Bound {
                 values: blank.clone(),
                 rows,
                 selected,
+                source,
             }
         })
     }
@@ -241,12 +263,14 @@ impl Bound {
                 // An incompatible lowering must run its original program
                 // with its original sites. Never retry a live evaluation.
                 if specialized.site_keys != source.site_keys
+                    || specialized.record_roots() != source.record_roots()
                     || specialized.output_count() != source.output_count()
                     || specialized.needs_scope() != source.needs_scope()
                     || specialized.opaque() != source.opaque()
                     || specialized.draws != source.draws
                     || specialized.writes_env != source.writes_env
                     || specialized.shared_writes != source.shared_writes
+                    || !program.compatible_records(specialized)
                 {
                     return None;
                 }

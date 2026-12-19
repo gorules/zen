@@ -330,15 +330,7 @@ impl Output {
         Self::default()
     }
 
-    pub(crate) fn reset(&mut self, kind: Kind, rows: usize) {
-        let words = rows.div_ceil(64);
-        self.rows = rows;
-        self.kind = kind;
-        self.pending = false;
-        let child = match std::mem::take(&mut self.shape) {
-            Shape::List(child) => Some(child),
-            _ => None,
-        };
+    fn clear_data(&mut self) {
         self.mant.clear();
         self.scale.clear();
         self.dates.clear();
@@ -347,6 +339,56 @@ impl Output {
         self.data.clear();
         self.extra.clear();
         self.errors.clear();
+        self.bits.clear();
+        self.boxed.clear();
+        self.failed.clear();
+    }
+
+    /// Release a result after extraction. Retain reusable buffers and
+    /// child allocations without keeping result handles or faults alive.
+    #[inline]
+    pub fn recycle(&mut self) {
+        self.rows = 0;
+        self.pending = false;
+        self.coding = false;
+        self.clear_data();
+        if matches!(self.shape, Shape::Scalar) {
+            self.kind = Kind::Dyn;
+        } else {
+            self.recycle_children();
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn recycle_children(&mut self) {
+        match &mut self.shape {
+            Shape::List(child) => {
+                self.offsets.push(0);
+                child.recycle();
+            }
+            Shape::Struct(fields) => {
+                for (_, field) in fields {
+                    field.recycle();
+                }
+            }
+            Shape::Scalar => unreachable!(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self, kind: Kind, rows: usize) {
+        let words = rows.div_ceil(64);
+        // Empty dynamic scalars (new or recycled) have no buffers to
+        // clear. Empty text and list outputs can still have an offset.
+        if self.rows != 0 || self.kind != Kind::Dyn || self.pending {
+            self.clear_data();
+        }
+        self.rows = rows;
+        self.kind = kind;
+        self.pending = false;
+        let child = match std::mem::take(&mut self.shape) {
+            Shape::List(child) => Some(child),
+            _ => None,
+        };
         self.coding = self.prefer && kind == Kind::Str;
         if self.coding {
             self.coded.clear();
@@ -372,7 +414,6 @@ impl Output {
             }
         }
         for bits in [&mut self.bits, &mut self.boxed, &mut self.failed] {
-            bits.clear();
             bits.resize(words, 0);
         }
     }
@@ -409,7 +450,6 @@ impl Output {
         match layout {
             Layout::Value(reg) => self.reset(kinds[*reg as usize], rows),
             Layout::Struct(fields) => {
-                self.reset(Kind::Bool, rows);
                 let mut outputs = match std::mem::take(&mut self.shape) {
                     Shape::Struct(outputs) if outputs.len() == fields.len() => outputs,
                     _ => fields
@@ -417,6 +457,7 @@ impl Output {
                         .map(|(k, _)| (k.clone(), Output::new()))
                         .collect(),
                 };
+                self.reset(Kind::Bool, rows);
                 for ((key, output), (name, field)) in outputs.iter_mut().zip(fields.iter()) {
                     key.clone_from(name);
                     output.reset_layout(field, kinds, rows);
@@ -820,5 +861,68 @@ impl Output {
             )),
             Cell::Error(e) => Err(e.clone()),
         })
+    }
+}
+
+#[cfg(test)]
+mod recycle_tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn recycled_struct_lists_release_every_handle_and_reuse_child_storage() {
+        let mut output = Output::new();
+        let layout = |key: &str| {
+            Layout::Struct(Box::new([
+                (Arc::from(key), Layout::List(Box::new([Layout::Value(0)]))),
+                (Arc::from("amount"), Layout::Value(1)),
+            ]))
+        };
+        let kinds = [Kind::Dyn, Kind::Num];
+        output.reset_layout(&layout("items"), &kinds, 2);
+        let value = Variable::empty_object();
+        let handle = value.as_object().unwrap();
+        let Shape::Struct(fields) = &mut output.shape else {
+            panic!()
+        };
+        let Shape::List(items) = &mut fields[0].1.shape else {
+            panic!()
+        };
+        items.values[0] = value.clone();
+        let storage = items.values.as_ptr();
+        fields[1].1.box_at(0, value);
+        fields[1].1.fail_at(1);
+        fields[1].1.errors.push((
+            1,
+            Failure::new(crate::lane::exec::Fault::Unsupported("test")),
+        ));
+        let extracted = output.variable(0).unwrap().unwrap();
+        output.recycle();
+        assert!(output.is_empty() && output.variable(0).is_none());
+        assert!(output.fields()[0].1.child().unwrap().is_empty());
+        assert_eq!(output.fields()[0].1.offsets(), &[0]);
+        assert!(output.fields()[1].1.boxed_values().is_empty());
+        assert!(output.fields()[1].1.errors.is_empty());
+        assert!(output.fields()[1].1.failed().is_empty());
+        drop(extracted);
+        assert_eq!(Rc::strong_count(&handle), 1);
+        output.reset_layout(&layout("renamed"), &kinds, 2);
+        assert_eq!(&*output.fields()[0].0, "renamed");
+        assert_eq!(
+            output.fields()[0].1.child().unwrap().values.as_ptr(),
+            storage
+        );
+        assert_eq!(output.fields()[1].1.failed(), &[0]);
+        assert_eq!(output.fields()[1].1.boxed(), &[0]);
+        assert!(matches!(
+            output.fields()[0].1.child().unwrap().get(0),
+            Some(Cell::Value(Variable::Null))
+        ));
+        output.reset(Kind::List, 1);
+        assert!(output.child().unwrap().pending);
+        output.recycle();
+        assert!(!output.child().unwrap().pending);
+        output.reset(Kind::Bool, 1);
+        assert!(matches!(output.get(0), Some(Cell::Bool(false))));
     }
 }

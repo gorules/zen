@@ -1,9 +1,10 @@
-//! Lower literal list projections without evaluating the selector twice.
-use crate::compiled::runtime::{Key, Selector};
+//! Account for history and literal list projections before linking.
+use crate::compiled::runtime::{add_member, HistoryRead, HistorySites, Key, Selector};
 use zen_expression::functions::{ClosureFunction, FunctionKind, InternalFunction};
 use zen_expression::intellisense::IntelliSense;
-use zen_expression::lexer::{LogicalOperator, Operator};
+use zen_expression::lexer::{ComparisonOperator, LogicalOperator, Operator};
 use zen_expression::parser::Node as Ast;
+use zen_types::path::DotPath;
 
 fn unwrap<'a>(mut node: &'a Ast<'a>) -> &'a Ast<'a> {
     while let Ast::Parenthesized(inner) = node {
@@ -14,43 +15,117 @@ fn unwrap<'a>(mut node: &'a Ast<'a>) -> &'a Ast<'a> {
 
 // Account for every root and history reference. A static property other
 // than $nodes, type(), and keys() cannot expose the history payload. A
-// direct $nodes.<site>.<field> reads a local snapshot. All other uses,
-// including dynamic keys or forwarding the entire scope, keep full history.
-pub(super) fn history(entries: &[(&str, &str)]) -> Option<std::sync::Arc<[Key]>> {
+// dynamic site lookup with a known suffix reads those members of any
+// live definition. A direct null test only observes the site's presence.
+// Escaping a site or reading its injected $nodes can expose ancestors.
+pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
     use std::cell::{Cell, RefCell};
 
-    let fields = RefCell::new(Vec::new());
-    let mut parser = IntelliSense::new();
-    for &(_, source) in entries {
-        let safe = parser.with_ast(source, false, |root, _| {
-            let references = Cell::new(0usize);
-            let resolved = Cell::new(0usize);
-            root.walk(|node| {
+    if demand.whole() || !source.contains('$') {
+        return;
+    }
+    let result = IntelliSense::new().with_ast(source, unary, |root, _| {
+        let references = Cell::new(0usize);
+        let resolved = Cell::new(0usize);
+        let fields = RefCell::new(Vec::<Key>::new());
+        let sites = RefCell::new(None::<HistorySites>);
+        // walk visits each member before its base. Count the maximal
+        // static chain once, even when the same program has unnamed Lane
+        // sites (an index, closure or a read of the root shape).
+        let nested = Cell::new(0usize);
+        let escaped = Cell::new(false);
+        root.walk(|node| {
                 let consumes = match node {
                     Ast::Root | Ast::Identifier("$nodes") => {
                         references.set(references.get() + 1);
                         false
                     }
+                    Ast::Member { .. } if nested.get() != 0 => {
+                        nested.set(nested.get() - 1);
+                        false
+                    }
                     Ast::Member {
-                        node,
+                        node: base,
                         property: Ast::String(key),
-                    } => match unwrap(node) {
-                        Ast::Root => plain(key),
-                        Ast::Member {
-                            node: Ast::Identifier("$nodes"),
-                            property: Ast::String(site),
-                        } if plain(site) && plain(key) => {
-                            let path = Key::from(format!("{site}.{key}"));
-                            if !fields.borrow().contains(&path) {
-                                fields.borrow_mut().push(path);
+                    } => {
+                        if matches!(unwrap(base), Ast::Root) {
+                            plain(key)
+                        } else {
+                            let mut parts = smallvec::SmallVec::<[&str; 4]>::new();
+                            let mut current = node;
+                            while let Ast::Member {
+                                node: parent,
+                                property: Ast::String(name),
+                            } = current
+                            {
+                                if matches!(unwrap(parent), Ast::Identifier("$nodes"))
+                                    || !DotPath::plain(name)
+                                {
+                                    break;
+                                }
+                                parts.push(*name);
+                                current = unwrap(parent);
                             }
-                            true
+                            if let Ast::Member {
+                                node: base,
+                                property,
+                            } = current
+                            {
+                                if parts.is_empty()
+                                    || !matches!(unwrap(base), Ast::Identifier("$nodes"))
+                                {
+                                    return;
+                                }
+                                // Skip just the inner member nodes on this spine. The
+                                // key expression itself is walked and accounted for too.
+                                nested.set(parts.len());
+                                parts.reverse();
+                                escaped.set(escaped.get() || parts.contains(&"$nodes"));
+                                let path = parts.join(".");
+                                match unwrap(property) {
+                                    Ast::String(name) => fields.borrow_mut().push(Key::from(
+                                        format!("{}.{path}", DotPath::escape(name)),
+                                    )),
+                                    _ => add_member(
+                                        &mut sites.borrow_mut().get_or_insert_default().members,
+                                        path.into(),
+                                    ),
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         }
+                    }
+                    Ast::Binary {
+                        left,
+                        operator:
+                            Operator::Comparison(
+                                ComparisonOperator::Equal | ComparisonOperator::NotEqual,
+                            ),
+                        right,
+                    } => match (unwrap(left), unwrap(right)) {
+                        (Ast::Null, other) | (other, Ast::Null) => match other {
+                            Ast::Member { node, property }
+                                if matches!(unwrap(node), Ast::Identifier("$nodes")) =>
+                            {
+                                match unwrap(property) {
+                                    Ast::String(site) => fields
+                                        .borrow_mut()
+                                        .push(DotPath::escape(site).as_ref().into()),
+                                    _ => sites.borrow_mut().get_or_insert_default().presence = true,
+                                }
+                                true
+                            }
+                            _ => false,
+                        },
                         _ => false,
                     },
                     Ast::FunctionCall {
                         kind:
-                            FunctionKind::Internal(InternalFunction::Type | InternalFunction::Keys),
+                            FunctionKind::Internal(
+                                kind @ (InternalFunction::Type | InternalFunction::Keys),
+                            ),
                         arguments,
                     } if arguments.len() == 1 => {
                         let arg = unwrap(arguments[0]);
@@ -62,7 +137,13 @@ pub(super) fn history(entries: &[(&str, &str)]) -> Option<std::sync::Arc<[Key]>>
                             } => unwrap(left),
                             _ => arg,
                         };
-                        matches!(arg, Ast::Root)
+                        if matches!(arg, Ast::Identifier("$nodes")) {
+                            sites.borrow_mut().get_or_insert_default().keys |=
+                                matches!(kind, InternalFunction::Keys);
+                            true
+                        } else {
+                            matches!(arg, Ast::Root)
+                        }
                     }
                     _ => false,
                 };
@@ -70,13 +151,56 @@ pub(super) fn history(entries: &[(&str, &str)]) -> Option<std::sync::Arc<[Key]>>
                     resolved.set(resolved.get() + 1);
                 }
             });
-            references.get() == resolved.get()
-        })?;
-        if !safe {
-            return None;
+        (
+            references.get(),
+            resolved.get(),
+            fields.into_inner(),
+            sites.into_inner(),
+            escaped.get(),
+        )
+    });
+    match result {
+        Some((0, _, _, _, _)) => {}
+        Some((uses, resolved, fields, sites, false)) if uses == resolved => {
+            if matches!(demand, HistoryRead::None) {
+                *demand = HistoryRead::Fields(Vec::new());
+            }
+            if let (Some(_), HistoryRead::Fields(named)) = (&sites, &mut *demand) {
+                *demand = HistoryRead::Sites(Box::new(HistorySites {
+                    named: std::mem::take(named),
+                    ..Default::default()
+                }));
+            }
+            let keys = match demand {
+                HistoryRead::Fields(keys) => keys,
+                HistoryRead::Sites(all) => {
+                    if let Some(sites) = sites {
+                        all.keys |= sites.keys;
+                        all.presence |= sites.presence;
+                        for member in sites.members {
+                            add_member(&mut all.members, member);
+                        }
+                    }
+                    &mut all.named
+                }
+                _ => unreachable!(),
+            };
+            for key in fields {
+                // A whole field already exposes every descendant.
+                // A site-only key is a null test, not a field read.
+                if keys.iter().any(|prior| {
+                    prior == &key || prior.contains('.') && DotPath::under(&key, prior)
+                }) {
+                    continue;
+                }
+                if key.contains('.') {
+                    keys.retain(|prior| !DotPath::under(prior, &key));
+                }
+                keys.push(key);
+            }
         }
+        _ => *demand = HistoryRead::Whole,
     }
-    Some(fields.into_inner().into())
 }
 
 pub(super) fn list(source: &str, program: zen_expression::lane::LaneProgram) -> Option<Selector> {

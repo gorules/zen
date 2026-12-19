@@ -578,7 +578,7 @@ impl Shredder {
 
     pub(crate) fn results<'a, T, E>(
         results: Vec<Result<T, E>>,
-        output: impl Fn(&T) -> &Variable,
+        output: impl Fn(T) -> Variable,
     ) -> (Outputs<'a>, Vec<Option<E>>) {
         let mut shredder = Self::new(results.len());
         let errors = results
@@ -588,8 +588,7 @@ impl Shredder {
                 Ok(value) => {
                     // An interpreted response can still borrow its input.
                     // Detach once before splitting the visible record.
-                    let value =
-                        crate::compiled::runtime::Data::public_value(output(&value).clone(), &[]);
+                    let value = crate::compiled::runtime::Data::public_value(output(value), &[]);
                     shredder.kept(&value, 0, row);
                     None
                 }
@@ -639,6 +638,15 @@ impl Shredder {
     }
 }
 
+impl Leaf<'_> {
+    // Both date conversion and receiver identity need to recognize
+    // opaque storage. This is a descriptor check, including on views.
+    // Only a selected value can tell us what a dynamic cell contains.
+    pub(crate) fn dynamic_storage(&self) -> bool {
+        self.has_dating() || self.any_storage(|col| Normalizer::dynamic(&col, |_| true))
+    }
+}
+
 impl Normalizer {
     // Preserve the external handle, including its cached physical descriptor
     // and validity, unless this invocation actually changes representation.
@@ -662,10 +670,13 @@ impl Normalizer {
         }
     }
 
+    // This guard examines physical kinds only. Values belong to the
+    // selected domain, even when the backing handle is shared.
+    pub(crate) fn may_convert(leaf: &Leaf<'_>) -> bool {
+        leaf.dynamic_storage()
+    }
+
     pub(crate) fn normalize(leaf: &mut Leaf<'_>) {
-        if matches!(leaf, Leaf::Input(_)) {
-            return;
-        }
         let input = Self::child(leaf.clone());
         if !leaf.same(&input) {
             crate::compiled::census::Census::domain("child date conversion", leaf.len(), 0);
@@ -675,10 +686,18 @@ impl Normalizer {
 
     // A schema belongs to the decision that declared it. At the next
     // decision boundary, expose the original text of converted dates.
-    // Existing external inputs have already passed through input().
+    // A forwarded, already normalized input bypasses this at the call.
+    // Hand-built programs can also supply external dynamic cells directly.
     pub(crate) fn child<'a>(leaf: Leaf<'a>) -> Leaf<'a> {
         match &leaf {
-            Leaf::Input(_) => {}
+            Leaf::Input(input) => {
+                if let Some(value) = Self::source_dates(input.column, input.rows) {
+                    return match leaf.presence(input.rows) {
+                        Some(bits) => Leaf::masked(value, &bits.into()),
+                        None => value,
+                    };
+                }
+            }
             Leaf::Any(_) | Leaf::Typed(_) => {
                 if let Some(converted) = Self::source_dates(leaf.materialize_column(), leaf.len()) {
                     return converted;
@@ -707,17 +726,36 @@ impl Normalizer {
                     return Leaf::Records(Rc::new(mapped));
                 }
             }
+            Leaf::Object(object) => {
+                if let Some(mapped) = object.map_fields(Self::child) {
+                    return mapped;
+                }
+            }
             Leaf::Picked(_) | Leaf::Stitched(_) | Leaf::Scattered(_) => {
                 // Mapped calls can visit one ordinal at a time. Inspect only
                 // this wave, never every item in the original list per wave.
-                if !leaf.any_storage(|col| Self::dynamic(&col, |_| true)) {
-                    return leaf;
-                }
-                if let Some(records) = leaf.records() {
-                    if let Some(mapped) = records.map_fields(Self::child) {
-                        return Leaf::Records(Rc::new(mapped));
+                let lazy = leaf.has_dating();
+                if !lazy {
+                    if !leaf.any_storage(|col| Self::dynamic(&col, |_| true)) {
+                        return leaf;
                     }
-                } else if (0..leaf.len()).any(|row| DeclaredDates::dated(&leaf.materialize(row))) {
+                    if let Some(records) = leaf.records() {
+                        return match records.map_fields(Self::child) {
+                            Some(mapped) => Leaf::Records(Rc::new(mapped)),
+                            None => leaf,
+                        };
+                    }
+                }
+                // A selected declaration must not force the whole backing
+                // column even when the selected values are all null.
+                let mut rows = 0..leaf.len();
+                let convert = lazy || rows.any(|row| DeclaredDates::dated(&leaf.materialize(row)));
+                crate::compiled::census::Census::domain(
+                    "child date rows inspected",
+                    leaf.len() - rows.len(),
+                    0,
+                );
+                if convert {
                     let values = Leaf::Any(
                         (0..leaf.len())
                             .map(|row| Self::original(leaf.materialize(row)))
@@ -742,7 +780,16 @@ impl Normalizer {
     fn source_dates<'a>(column: Column<'_>, rows: usize) -> Option<Leaf<'a>> {
         let dated = DeclaredDates::dated;
         let nested = match column.values {
-            Values::Any(values) => values.iter().take(rows).any(dated),
+            Values::Any(values) => {
+                let mut cells = values.iter().take(rows);
+                let result = cells.any(dated);
+                crate::compiled::census::Census::domain(
+                    "date source cells inspected",
+                    values.len().min(rows) - cells.len(),
+                    0,
+                );
+                result
+            }
             Values::List {
                 child: Dictionary::Any(values),
                 ..

@@ -1,17 +1,21 @@
 //! Resolve dynamic aliases only on rows reaching a write. The request
 //! boundary owns the originals. Descendant frames borrow already isolated
 //! receivers, so repeated child invocations see the same handles.
-use super::data::contains_handles;
+use super::data::{contains_handles, Scatter};
 use super::effects::Target;
 use super::{Census, Data, Rc, Variable};
 use crate::compiled::leaf::{Bits, Leaf};
 use ahash::{HashMap, HashSet};
-use std::cell::RefCell;
-use zen_expression::lane::{Column, Values};
+use std::cell::{OnceCell, RefCell};
+use zen_expression::lane::{Column, Dictionary, Values};
 use zen_types::path::DotPath;
 
 type Handle = *const ();
 pub(super) type Handles = HashSet<Handle>;
+
+// A projected activation can hide a live alias. Query the caller without
+// widening the argument or copying its slots.
+pub(super) type Observer<'s> = &'s dyn Fn(usize, &str, &Handles) -> bool;
 
 fn handle(value: &Variable) -> Option<Handle> {
     match value {
@@ -74,6 +78,16 @@ fn all(value: &Variable) -> Handles {
     set
 }
 
+fn nested_handles(items: &[Variable], seen: &mut Handles) {
+    for item in items {
+        if let Variable::Object(object) = item {
+            for child in object.borrow().values().filter(|v| handle(v).is_some()) {
+                descendants(child, seen);
+            }
+        }
+    }
+}
+
 // A container held outside this request is not an alias in its store.
 // Check only other paths in this row. A sole item handle can be observed
 // through its containing array, but never through a separate path to it.
@@ -123,14 +137,7 @@ pub(super) fn independent(
     }
     if nested {
         let mut seen = Handles::default();
-        for item in items {
-            let Variable::Object(object) = item else {
-                unreachable!()
-            };
-            for child in object.borrow().values().filter(|v| handle(v).is_some()) {
-                descendants(child, &mut seen);
-            }
-        }
+        nested_handles(items, &mut seen);
         if !seen.is_disjoint(&targets) {
             return false;
         }
@@ -138,74 +145,175 @@ pub(super) fn independent(
     !observed(&targets)
 }
 
+// Publication needs only the existence of a handle in a row. Alias
+// protection wants every descendant. Both traverse the same storage.
+enum Search<'s> {
+    First,
+    Collect(&'s mut Handles),
+    // An identical stored root already proves identity of its descendants.
+    // Ask for the source index only after encountering an actual handle.
+    Outside(&'s mut dyn FnMut(Handle) -> bool),
+}
+
+struct Probe<'s> {
+    search: Search<'s>,
+    inspected: usize,
+}
+
+impl<'s> Search<'s> {
+    fn visit<T>(self, visit: impl FnOnce(&mut Probe<'s>) -> T) -> T {
+        let mut probe = Probe {
+            search: self,
+            inspected: 0,
+        };
+        let result = visit(&mut probe);
+        if probe.inspected != 0 {
+            Census::domain("identity row cells inspected", probe.inspected, 0);
+        }
+        result
+    }
+}
+
+impl Probe<'_> {
+    fn converted(&mut self, value: Variable) -> bool {
+        // Conversion can build a temporary shell around stored children.
+        // Its address can be recycled by the next conversion. A previous
+        // visit to that address must not hide the new shell's descendants.
+        self.inspected += 1;
+        if handle(&value).is_none() {
+            return false;
+        }
+        match &mut self.search {
+            Search::Collect(ids) => {
+                ids.extend(all(&value));
+                false
+            }
+            // A transient snapshot cannot prove forwarding between two
+            // conversions. Unchanged physical leaves bypass this probe.
+            Search::First | Search::Outside(_) => true,
+        }
+    }
+
+    fn found(&mut self, value: &Variable) -> bool {
+        self.inspected += 1;
+        let Some(id) = handle(value) else {
+            return false;
+        };
+        match &mut self.search {
+            Search::First => true,
+            Search::Outside(missing) => missing(id),
+            Search::Collect(ids) => {
+                descendants(value, ids);
+                false
+            }
+        }
+    }
+}
+
+pub(super) fn selected_handles(leaf: &Leaf<'_>) -> bool {
+    if let Leaf::Picked(pick) = leaf {
+        if primitive(pick.parts().0) {
+            return false;
+        }
+    }
+    Search::First.visit(|probe| (0..leaf.len()).any(|row| observed_handles(leaf, row, probe)))
+}
+
+pub(super) fn stores_handle(leaf: &Leaf<'_>, row: usize) -> bool {
+    Search::First.visit(|probe| observed_handles(leaf, row, probe))
+}
+
+// Only use a constant-time storage proof to skip an entire span. A view
+// may stitch many sources together, and asking for a dated column's type
+// can convert unrelated rows. Resolve those at their selected origin.
+fn primitive(leaf: &Leaf<'_>) -> bool {
+    match leaf {
+        Leaf::Input(input) => primitive_column(input.column),
+        Leaf::Typed(array) => primitive_column(array.column()),
+        _ => false,
+    }
+}
+
+fn primitive_column(column: Column<'_>) -> bool {
+    !matches!(
+        column.values,
+        Values::Any(_)
+            | Values::List { .. }
+            | Values::Struct { .. }
+            | Values::Dict {
+                values: Dictionary::Any(_) | Dictionary::Column(_),
+                ..
+            }
+    )
+}
+
 // Native shells are fresh on each conversion, so they cannot alias a
 // receiver. Visit only stored handles in this row, including list spans.
 // Considering a shadowed field here is conservative for promotion.
 #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-fn native_handles(column: Column<'_>, row: usize, seen: &mut Handles) {
-    let column = column.resolved();
-    if !column.valid(row) {
-        return;
+fn native_handles(column: Column<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
+    // Foreign numeric and temporal buffers have no handles. Resolving them
+    // would normalize the whole column for a single identity lookup.
+    if primitive_column(column) || !column.valid(row) {
+        return false;
     }
     match column.values {
-        Values::Any(values) => {
-            if let Some(value) = values.get(row).filter(|v| handle(v).is_some()) {
-                descendants(value, seen);
-            }
-        }
-        Values::Dict { values, .. } => {
-            if let Some(code) = column.code(row) {
-                native_handles(values.column(), code, seen);
-            }
-        }
+        Values::Any(values) => values.get(row).is_some_and(|value| seen.found(value)),
+        Values::Dict { values, .. } => column
+            .code(row)
+            .is_some_and(|code| native_handles(values.column(), code, seen)),
         Values::List { child, .. } => {
-            if let Some((a, b)) = column.list_range(row) {
-                for at in a..b {
-                    native_handles(child.column(), at, seen);
-                }
-            }
+            let child = child.column();
+            !primitive_column(child)
+                && column
+                    .list_range(row)
+                    .is_some_and(|(a, b)| (a..b).any(|at| native_handles(child, at, seen)))
         }
-        Values::Struct { fields, .. } => {
-            for (_, field) in fields {
-                native_handles(*field, row, seen);
-            }
-        }
-        _ => {}
+        Values::Struct { fields, .. } => fields
+            .iter()
+            .any(|(_, field)| native_handles(*field, row, seen)),
+        _ => false,
     }
 }
 
 #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Handles) {
+fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
     let Some((base, at)) = leaf.origin(row) else {
-        return;
+        return false;
     };
     match base {
         Leaf::Records(records) => {
             let Some((start, end)) = records.range(at) else {
-                return;
+                return false;
             };
             let nulls = records.nulls();
             for (_, field, present) in records.ordered_fields() {
-                if !contains_handles(field) {
+                if primitive(field) {
                     continue;
                 }
                 for i in start..end {
-                    if Bits::get(present, i) && !nulls.as_ref().is_some_and(|b| Bits::get(b, i)) {
-                        observed_handles(field, i, seen);
+                    if Bits::get(present, i)
+                        && !nulls.as_ref().is_some_and(|b| Bits::get(b, i))
+                        && observed_handles(field, i, seen)
+                    {
+                        return true;
                     }
                 }
             }
+            false
         }
         Leaf::List(list) => {
-            if let Some((a, b)) = list.range(at) {
-                for item in a..b {
-                    observed_handles(&list.child, item, seen);
-                }
-            }
+            !primitive(&list.child)
+                && list.range(at).is_some_and(|(a, b)| {
+                    (a..b).any(|item| observed_handles(&list.child, item, seen))
+                })
         }
         // Conversion can replace handles. Only the effective value is
         // observable, and only this selected row needs to be converted.
-        Leaf::Dated(dated) => descendants(&dated.materialize(at), seen),
+        Leaf::Dated(dated) => seen.converted(dated.materialize(at)),
+        Leaf::Object(object) => object
+            .receivers()
+            .any(|field| observed_handles(field, at, seen)),
         Leaf::Input(input) => native_handles(input.column, at, seen),
         Leaf::Typed(typed) => native_handles(typed.column(), at, seen),
         Leaf::Any(values) => native_handles(Column::new(Values::Any(values)), at, seen),
@@ -213,14 +321,68 @@ fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Handles) {
     }
 }
 
-pub(super) fn observes(data: &Data<'_>, row: usize, writing: Option<&str>, ids: &Handles) -> bool {
+fn collect(data: &Data<'_>, row: usize, writing: Option<&str>) -> Handles {
     let mut seen = Handles::default();
-    for (key, leaf) in &data.fields {
-        if Some(key.as_ref()) != writing && !leaf.scalar() {
-            observed_handles(leaf, row, &mut seen);
+    Search::Collect(&mut seen).visit(|probe| {
+        for (key, leaf) in &data.fields {
+            if Some(key.as_ref()) != writing {
+                observed_handles(leaf, row, probe);
+            }
+        }
+    });
+    seen
+}
+
+pub(super) fn observes(data: &Data<'_>, row: usize, writing: Option<&str>, ids: &Handles) -> bool {
+    !collect(data, row, writing).is_disjoint(ids)
+}
+
+// The mapped return binder preserves the versions of stored children.
+// Their descendants can still point back to another item's shell. Also
+// inspect sibling paths, even for an empty array or two paths that share
+// the same physical leaf without incrementing a Variable's reference count.
+pub(super) fn private_shells(
+    parent: &Data<'_>,
+    row: usize,
+    path: &str,
+    array: Option<&Variable>,
+    items: &[Variable],
+    nested: bool,
+    caller: Option<Observer<'_>>,
+) -> bool {
+    let mut visible = if matches!(parent.fields.as_slice(), [(key, _)] if key.as_ref() == path) {
+        Handles::default()
+    } else {
+        // An opaque parent can hold the list and other aliases in one field.
+        collect(parent, row, Some(path))
+    };
+    if nested {
+        nested_handles(items, &mut visible);
+    }
+    if array.is_some_and(|array| handle(array).is_none_or(|id| visible.contains(&id))) {
+        return false;
+    }
+    let mut shells = Handles::default();
+    for item in items {
+        let Variable::Object(object) = item else {
+            return false;
+        };
+        let id = Rc::as_ptr(object).cast();
+        if visible.contains(&id)
+            || (caller.is_some() || Rc::strong_count(object) > 1) && !shells.insert(id)
+        {
+            return false;
         }
     }
-    !seen.is_disjoint(ids)
+    // A transferred parent can still have a live sibling in its caller.
+    // Probe the entire list once, including aliases to the array itself.
+    if let Some(observe) = caller {
+        if let Some(id) = array.and_then(handle) {
+            shells.insert(id);
+        }
+        return !observe(row, path, &shells);
+    }
+    true
 }
 
 pub(super) struct Candidates<'d, 'a>(Vec<(&'d Leaf<'a>, &'d str, bool)>);
@@ -263,23 +425,179 @@ impl<'d, 'a> Candidates<'d, 'a> {
 }
 
 pub(super) fn handles(data: &Data<'_>, row: usize) -> Handles {
-    let mut ids = Handles::default();
-    for (_, leaf) in &data.fields {
-        if !leaf.scalar() {
-            descendants(&leaf.materialize(row), &mut ids);
-        }
-    }
-    ids
+    collect(data, row, None)
 }
 
-// Sharing a fresh result between two calls makes independent objects
-// alias one another. Forwarded handles already share identity in the input.
-pub(super) fn reusable(input: &Data<'_>, output: &Data<'_>) -> bool {
-    !output.fields.iter().any(|(_, leaf)| contains_handles(leaf))
-        || (0..output.rows).all(|row| {
-            let returned = handles(output, row);
-            returned.is_empty() || returned.is_subset(&handles(input, row))
+// Only a linked sibling producer binds these sources. Keep the selected
+// physical handles, without cloning the argument record or retaining
+// scalar columns. Memoization and invalidation use the same coordinates.
+pub(super) struct MemoInput<'a>(smallvec::SmallVec<[Leaf<'a>; 2]>);
+
+// A deterministic child can still allocate a fresh mutable result.
+// Only a value admitted against this invocation's sources can be published
+// twice, including when the first write occurs after returning to the user.
+pub(super) struct Reusable<'a> {
+    input: MemoInput<'a>,
+    result: Data<'a>,
+    excluded: Option<Box<Excluded>>,
+}
+
+// Present only for mixed waves. A later aliasing write can retire more
+// rows. Bind both directions of the selection once per unchanged mask.
+struct Excluded {
+    bits: Vec<u64>,
+    count: usize,
+    bound: OnceCell<Rc<Scatter>>,
+}
+
+impl Excluded {
+    fn prefix(rows: usize, count: usize) -> Box<Self> {
+        let mut bits = Bits::ones(count);
+        bits.resize(rows.div_ceil(64), 0);
+        Box::new(Self {
+            bits,
+            count,
+            bound: OnceCell::new(),
         })
+    }
+
+    fn add(&mut self, row: usize) {
+        debug_assert!(!Bits::get(&self.bits, row));
+        Bits::on(&mut self.bits, row);
+        self.count += 1;
+        self.bound.take();
+    }
+
+    fn bind(&self, rows: usize) -> &Rc<Scatter> {
+        self.bound.get_or_init(|| {
+            Census::domain("child residual rows", self.count, size_of::<usize>());
+            Census::domain("child return positions", rows, size_of::<(usize, usize)>());
+            Rc::new(Scatter::new(rows, Bits::rows(&self.bits).collect()))
+        })
+    }
+}
+
+impl<'a> MemoInput<'a> {
+    pub fn bind(input: &Data<'a>) -> Self {
+        Self(
+            input
+                .fields
+                .iter()
+                .filter(|(_, leaf)| leaf.dynamic_storage())
+                .map(|(_, leaf)| leaf.clone())
+                .collect(),
+        )
+    }
+
+    fn index(&self, row: usize, ids: &mut Handles) {
+        ids.clear();
+        Search::Collect(ids).visit(|probe| {
+            for leaf in &self.0 {
+                observed_handles(leaf, row, probe);
+            }
+        });
+    }
+
+    pub fn admit(self, result: &Data<'a>) -> Option<Reusable<'a>> {
+        // Unchanged physical columns, including their row selections, are
+        // already forwarded. A changed ordinal just falls back to the
+        // value check, avoiding a search across a wide input per output.
+        let check: smallvec::SmallVec<[_; 2]> = result
+            .fields
+            .iter()
+            .map(|(_, leaf)| leaf)
+            .filter(|leaf| leaf.dynamic_storage())
+            .enumerate()
+            .filter_map(|(i, leaf)| (!self.0.get(i).is_some_and(|v| v.same(leaf))).then_some(leaf))
+            .collect();
+        let mut excluded = None;
+        if !check.is_empty() && result.rows != 0 {
+            let mut sources = Handles::default();
+            let mut fresh = |row| {
+                let mut indexed = false;
+                let mut missing = |id: Handle| {
+                    if self.0.is_empty() {
+                        return true;
+                    }
+                    if !indexed {
+                        self.index(row, &mut sources);
+                        indexed = true;
+                    }
+                    !sources.contains(&id)
+                };
+                Search::Outside(&mut missing)
+                    .visit(|probe| check.iter().any(|leaf| observed_handles(leaf, row, probe)))
+            };
+            // Delay allocating a mask until both kinds have occurred.
+            // Every row is checked exactly once, including a fresh prefix.
+            let mut rows = 0..result.rows;
+            let Some(first) = rows.find(|&row| !fresh(row)) else {
+                Census::domain("fresh child result", result.rows, 0);
+                return None;
+            };
+            if first != 0 {
+                excluded = Some(Excluded::prefix(result.rows, first));
+            }
+            for row in rows.filter(|&row| fresh(row)) {
+                excluded
+                    .get_or_insert_with(|| Excluded::prefix(result.rows, 0))
+                    .add(row);
+            }
+            if let Some(rows) = &excluded {
+                Census::domain("fresh child result", rows.count, 0);
+            }
+        }
+        Some(Reusable {
+            input: self,
+            result: result.clone(),
+            excluded,
+        })
+    }
+}
+
+impl<'a> Reusable<'a> {
+    pub fn rows(&self) -> usize {
+        self.result.rows
+    }
+
+    // The base is publishable only after replacing any excluded rows.
+    pub fn replay(&self) -> (&Data<'a>, Option<&Rc<Scatter>>) {
+        (
+            &self.result,
+            self.excluded.as_ref().map(|m| m.bind(self.rows())),
+        )
+    }
+
+    // The caller retires the entire entry once no usable rows remain.
+    pub fn invalidate(&mut self, row: usize) -> bool {
+        Census::domain("invalidated child", 1, 0);
+        let rows = self.rows();
+        if rows == 1 {
+            return true;
+        }
+        let excluded = self
+            .excluded
+            .get_or_insert_with(|| Excluded::prefix(rows, 0));
+        excluded.add(row);
+        excluded.count == rows
+    }
+
+    pub fn excluded(&self, row: usize) -> bool {
+        self.excluded
+            .as_ref()
+            .is_some_and(|m| Bits::get(&m.bits, row))
+    }
+
+    pub fn observes(&self, row: usize, ids: &Handles) -> bool {
+        // Every reusable handle was proved reachable from the argument.
+        // A write to any dependency invalidates even a scalar result.
+        if self.input.0.is_empty() || self.excluded(row) {
+            return false;
+        }
+        let mut sources = Handles::default();
+        self.input.index(row, &mut sources);
+        !sources.is_disjoint(ids)
+    }
 }
 
 // Keep source values alive for as long as their addresses are in use.
@@ -336,9 +654,14 @@ impl<'a> Boundary<'a> {
         )
     }
 
-    pub fn record(&self, changes: Changes) {
+    pub fn record(&self, mut changes: Changes) {
         if let Some(log) = &self.redirects {
             if !changes.rows.is_empty() {
+                // Keep each activation's redirects searchable by its local
+                // request. Preserve encounter order for equal destinations.
+                if !changes.rows.is_sorted_by_key(|change| change.original) {
+                    changes.rows.sort_by_key(|change| change.original);
+                }
                 log.borrow_mut().push(changes);
             }
         }
@@ -349,15 +672,18 @@ impl<'a> Boundary<'a> {
     pub fn pending(&self, row: usize, ids: &Handles) -> bool {
         self.redirects.as_ref().is_some_and(|log| {
             log.borrow().iter().any(|changes| {
-                changes.rows.iter().any(|change| {
-                    change.original == row
-                        && change.known.values().any(|(_, value)| {
+                let start = changes.rows.partition_point(|change| change.original < row);
+                changes.rows[start..]
+                    .iter()
+                    .take_while(|change| change.original == row)
+                    .any(|change| {
+                        change.known.values().any(|(_, value)| {
                             value
                                 .as_ref()
                                 .and_then(handle)
                                 .is_some_and(|id| ids.contains(&id))
                         })
-                })
+                    })
             })
         })
     }

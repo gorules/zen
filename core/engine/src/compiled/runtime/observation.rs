@@ -2,6 +2,7 @@
 //! produced them. Freeze escaping handles here. Only a reader of the trace
 //! needs a graph record, including for intermediate results of a fused wire.
 use super::*;
+use crate::compiled::core::list::Offsets;
 use crate::compiled::leaf::{Bits, Leaf};
 use crate::compiled::merge::Merge;
 use ahash::{HashMap, HashSet};
@@ -62,6 +63,17 @@ pub(super) type Positions = Vec<(usize, Rc<[u64]>)>;
 #[derive(Debug)]
 enum Source<'a> {
     Columns(Data<'a>),
+    // Picks and scatters carry only coordinates. The original field order
+    // and presence masks belong to the frozen columns, not to the call.
+    Pick(View<'a>, Rc<[usize]>),
+    Scatter(View<'a>, Rc<[usize]>, View<'a>),
+    Join(Vec<(View<'a>, Option<Rc<[u64]>>)>, bool),
+    Path(View<'a>, Key),
+    Items(View<'a>, Rc<Offsets>, Vec<(Key, Key)>),
+    Child(View<'a>),
+    Prefix(View<'a>, Key),
+    Overlay(View<'a>, View<'a>),
+    Committed(View<'a>, Vec<(Key, Leaf<'a>)>),
     // The register file supplies insertion ranks as well as the final value
     // for each changed root. A join does not need one copy of each arm.
     Ranked(View<'a>, Vec<(Key, Leaf<'a>, Positions)>),
@@ -140,6 +152,119 @@ impl<'a> View<'a> {
         Self::new(Source::Columns(view))
     }
 
+    pub fn present(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn pick(&self, rows: Option<&Rc<[usize]>>) -> Self {
+        match rows.filter(|_| self.present()) {
+            Some(at) => Self::new(Source::Pick(self.clone(), at.clone())),
+            None => self.clone(),
+        }
+    }
+
+    pub fn scatter(&mut self, rows: &Rc<[usize]>, part: Self) {
+        if part.present() && !rows.is_empty() {
+            *self = Self::new(Source::Scatter(self.clone(), rows.clone(), part));
+        }
+    }
+
+    pub fn join(parts: Vec<(Self, Option<Rc<[u64]>>)>, ending: bool) -> Self {
+        Self::new(Source::Join(parts, ending))
+    }
+
+    pub fn joined(&self, ending: bool) -> Self {
+        if !self.present() {
+            return Self::default();
+        }
+        Self::join(vec![(self.clone(), None)], ending)
+    }
+
+    // A path or literal list projection is metadata. Expression selectors
+    // provide their already evaluated value. No expression runs on read.
+    pub fn path(&self, path: &str) -> Self {
+        if path.is_empty() {
+            return self.clone();
+        }
+        Self::new(Source::Path(self.clone(), Key::from(path)))
+    }
+
+    pub fn items(&self, domain: &Domain<'a>, select: Option<&Selector>) -> Self {
+        let fields = match select {
+            Some(Selector::List { fields, .. }) => fields.clone(),
+            _ => Vec::new(),
+        };
+        Self::new(Source::Items(self.clone(), domain.offsets.clone(), fields))
+    }
+
+    pub fn child(self, normalize: bool) -> Self {
+        if normalize && self.present() {
+            Self::new(Source::Child(self))
+        } else {
+            self
+        }
+    }
+
+    pub fn publish(self, parent: &Self, publish: &Publish) -> Self {
+        let value = match publish.path.as_ref().filter(|path| !path.is_empty()) {
+            Some(path) => Self::new(Source::Prefix(self, path.clone())),
+            None => self,
+        };
+        if publish.mode == Write::Patch {
+            Self::new(Source::Overlay(parent.clone(), value))
+        } else {
+            value
+        }
+    }
+
+    // Freezing two occurrences separately destroys pointer equality. Keep
+    // the actual merge of colliding handles, but never replace an observer's
+    // full root with a subset of its descendants from a return binding.
+    pub fn patch(
+        &mut self,
+        parent: Data<'a>,
+        output: &Data<'a>,
+        visible: Option<&bindings::Projection>,
+    ) -> Data<'a> {
+        let mut collisions = HashSet::default();
+        for (key, value) in &output.fields {
+            if !key.is_empty() && data::contains_handles(value) {
+                let root = key.split('.').next().unwrap();
+                if visible.is_none_or(|fields| fields.covers(root))
+                    && parent.fields.iter().any(|(name, old)| {
+                        DotPath::within(name, root) && data::contains_handles(old)
+                    })
+                {
+                    collisions.insert(root);
+                }
+            }
+        }
+        let result = parent.into_patch(output);
+        if !collisions.is_empty() {
+            let committed = result
+                .fields
+                .iter()
+                .filter(|(key, _)| collisions.contains(key.as_ref()))
+                .cloned()
+                .collect();
+            *self = self.committed(committed);
+        }
+        result
+    }
+
+    // Committed roots have already undergone recursive merge and deletion
+    // against the actual receiver, before its identity was detached.
+    pub fn committed(&self, fields: Vec<(Key, Leaf<'a>)>) -> Self {
+        movement("trace delta fields", fields.len(), size_of::<(Key, Leaf)>());
+        Self::new(Source::Committed(
+            self.clone(),
+            fields
+                .into_iter()
+                .map(|(key, leaf)| (key, freeze(&leaf)))
+                .collect(),
+        ))
+    }
+
     pub fn ranked(&self, fields: Vec<(Key, Leaf<'a>, Positions)>) -> Self {
         movement(
             "trace ranked fields",
@@ -210,6 +335,28 @@ impl Reader {
         self.read(&sample.view, sample.row)
     }
 
+    fn project(value: Variable, path: &str) -> Variable {
+        path.split('.')
+            .try_fold(value, |value, key| {
+                let fields = value.as_object()?;
+                let item = fields.borrow().get_str(&DotPath::unescape(key)).cloned();
+                item
+            })
+            .unwrap_or(Variable::Null)
+    }
+
+    fn committed(input: Variable, fields: &[(Key, Leaf<'_>)], row: usize) -> Variable {
+        let result = input.depth_clone(1);
+        for (key, leaf) in fields {
+            if leaf.present_at(row) {
+                result.escaped_insert(key, leaf.get(row));
+            } else if let Variable::Object(map) = &result {
+                map.borrow_mut().remove_str(&DotPath::unescape(key));
+            }
+        }
+        result
+    }
+
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn read(&mut self, view: &View<'_>, row: usize) -> Variable {
         let Some(source) = &view.0 else {
@@ -222,6 +369,69 @@ impl Reader {
         movement("trace materialized row", 1, size_of::<Variable>());
         let value = match &**source {
             Source::Columns(data) => data.row(row),
+            Source::Pick(parent, at) => self.read(parent, at[row]),
+            Source::Scatter(parent, at, part) => match at.binary_search(&row) {
+                Ok(local) => self.read(part, local),
+                Err(_) if parent.present() => self.read(parent, row),
+                Err(_) => Variable::empty_object(),
+            },
+            Source::Join(parts, ending) => {
+                let mut value = ending.then(Variable::empty_object);
+                for (part, mask) in parts {
+                    if mask.as_ref().is_some_and(|bits| !Bits::get(bits, row)) {
+                        continue;
+                    }
+                    let next = self.read(part, row);
+                    value = Some(match value {
+                        Some(base) => base.join_value(&next),
+                        None => match next {
+                            Variable::Object(_) | Variable::Array(_) => next,
+                            _ => Variable::empty_object(),
+                        },
+                    });
+                }
+                value.unwrap_or_else(Variable::empty_object)
+            }
+            Source::Path(base, path) => Self::project(self.read(base, row), path),
+            Source::Items(base, offsets, fields) => {
+                let owner = offsets.owner(row);
+                let item = match self.read(base, owner) {
+                    Variable::Array(items) => items
+                        .borrow()
+                        .get(row - offsets.range(owner).start)
+                        .cloned()
+                        .unwrap_or(Variable::Null),
+                    item => item,
+                };
+                if fields.is_empty() {
+                    item
+                } else {
+                    let record = Variable::empty_object();
+                    for (key, path) in fields {
+                        record.escaped_insert(key, Self::project(item.clone(), path));
+                    }
+                    record
+                }
+            }
+            Source::Child(base) => {
+                crate::compiled::shred::Normalizer::original(self.read(base, row))
+            }
+            Source::Prefix(base, path) => {
+                let result = Variable::empty_object();
+                result.escaped_insert(path, self.read(base, row));
+                result
+            }
+            Source::Overlay(base, patch) => {
+                self.read(base, row).patch_value(&self.read(patch, row))
+            }
+            Source::Committed(base, fields) => {
+                let value = if base.present() {
+                    self.read(base, row)
+                } else {
+                    Variable::empty_object()
+                };
+                Self::committed(value, fields, row)
+            }
             Source::Ranked(..) => Self::ranked(view, row),
             Source::Patch(parent, fields, merged) => {
                 let input = self.read(parent, row);
@@ -229,15 +439,7 @@ impl Reader {
                 if merged.is_empty() {
                     value
                 } else {
-                    let result = value.depth_clone(1);
-                    for (key, leaf) in merged {
-                        if leaf.present_at(row) {
-                            result.escaped_insert(key, leaf.get(row));
-                        } else if let Variable::Object(map) = &result {
-                            map.borrow_mut().remove_str(&DotPath::unescape(key));
-                        }
-                    }
-                    result
+                    Self::committed(value, merged, row)
                 }
             }
             Source::Assign(parent, fields) => {
@@ -361,10 +563,12 @@ impl<'a> Probes<'a> {
         steps: impl Iterator<Item = &'s Step>,
         parent: &Data<'a>,
         scope: &Data<'a>,
+        view: &View<'a>,
+        positions: Option<&mut bindings::Scope>,
         host: &dyn Host,
         enhanced: bool,
     ) -> Self {
-        let mut graph = false;
+        let mut graph = view.present();
         let mut operands = bindings::Projection::default();
         let mut requested = false;
         let mut whole = false;
@@ -383,7 +587,9 @@ impl<'a> Probes<'a> {
         }
         Self {
             graph,
-            current: if graph {
+            current: if view.present() {
+                view.clone()
+            } else if graph {
                 View::capture(parent, host)
             } else {
                 View::default()
@@ -392,12 +598,19 @@ impl<'a> Probes<'a> {
                 let mut projected = if whole {
                     scope.snapshot()
                 } else {
-                    operands.bind(scope, None).snapshot()
+                    positions
+                        .and_then(|s| s.project(scope, &operands, None))
+                        .unwrap_or_else(|| operands.bind(scope, None))
+                        .snapshot()
                 };
                 projected.tracking = None;
                 projected
             }),
         }
+    }
+
+    pub fn current(&self) -> View<'a> {
+        self.current.clone()
     }
 
     pub fn compute(

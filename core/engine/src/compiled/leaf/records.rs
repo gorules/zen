@@ -8,9 +8,11 @@ use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
 use zen_types::variable::VariableMap;
 
-pub(crate) type Field<'a> = (Symbol, Leaf<'a>, Rc<[u64]>);
+pub(super) mod nested;
 
-type Lanes = (Vec<Vec<u64>>, Option<Vec<u64>>, bool);
+// Names are the runtime's escaped physical paths. Literal names enter at
+// external struct boundaries and are decoded only for literal-member views.
+pub(crate) type Field<'a> = (Symbol, Leaf<'a>, Rc<[u64]>);
 
 #[derive(Debug)]
 pub(crate) struct Records<'a> {
@@ -24,10 +26,11 @@ pub(crate) struct Records<'a> {
     order: Option<Rc<[Field<'a>]>>,
     pub(super) nulled: Option<Rc<[u64]>>,
     dense: OnceCell<Rc<[Variable]>>,
-    lanes: OnceCell<Lanes>,
+    exact: OnceCell<bool>,
+    alive: OnceCell<Option<Vec<u64>>>,
     maker: OnceCell<Option<Maker>>,
-    labels: OnceCell<Option<Vec<Box<str>>>>,
-    names: OnceCell<Vec<Box<str>>>,
+    labels: OnceCell<Vec<Box<str>>>,
+    nested: OnceCell<Option<nested::Group<'a>>>,
 }
 
 #[derive(Debug)]
@@ -270,21 +273,17 @@ impl<'a> Records<'a> {
         self.nulled.clone()
     }
 
-    pub(super) fn labels(&self) -> Option<&[Box<str>]> {
-        self.labels
-            .get_or_init(|| {
-                self.ordered_fields()
-                    .iter()
-                    .map(|(key, _, _)| {
-                        DotPath::plain(key.as_str()).then(|| {
-                            let mut text = serde_json::to_string(key.as_str()).unwrap_or_default();
-                            text.push(':');
-                            text.into_boxed_str()
-                        })
-                    })
-                    .collect()
-            })
-            .as_deref()
+    pub(super) fn labels(&self) -> &[Box<str>] {
+        self.labels.get_or_init(|| {
+            self.ordered_fields()
+                .iter()
+                .map(|(key, _, _)| {
+                    let mut text = serde_json::to_string(key.as_str()).unwrap_or_default();
+                    text.push(':');
+                    text.into_boxed_str()
+                })
+                .collect()
+        })
     }
 
     pub fn new(
@@ -302,20 +301,40 @@ impl<'a> Records<'a> {
             order: None,
             nulled,
             dense: OnceCell::new(),
-            lanes: OnceCell::new(),
+            exact: OnceCell::new(),
+            alive: OnceCell::new(),
             maker: OnceCell::new(),
             labels: OnceCell::new(),
-            names: OnceCell::new(),
+            nested: OnceCell::new(),
         }
     }
 
-    pub fn names(&self) -> &[Box<str>] {
-        self.names.get_or_init(|| {
-            self.fields
+    pub(super) fn nested(&self) -> Option<&nested::Group<'a>> {
+        self.nested
+            .get_or_init(|| {
+                self.fields
+                    .iter()
+                    .any(|(key, _, _)| !DotPath::plain(key.as_str()))
+                    .then(|| nested::Group::new(self.ordered_fields()))
+            })
+            .as_ref()
+    }
+
+    // The caller sees literal immediate members, even though maps keep
+    // paths all the way down to the independently selected leaves.
+    pub(crate) fn columns(&self) -> Vec<(&str, Column<'_>, &[u64])> {
+        if let Some(group) = self.nested() {
+            let count = self.count();
+            return group
+                .members
                 .iter()
-                .map(|(key, _, _)| DotPath::unescape(key.as_str()).into())
-                .collect()
-        })
+                .map(|m| (&*m.name, m.column(count), &*m.present))
+                .collect();
+        }
+        self.fields
+            .iter()
+            .map(|(key, leaf, mask)| (key.as_str(), leaf.column(), &**mask))
+            .collect()
     }
 
     fn item_shape(fields: &[Field<'a>], pattern: u64) -> Option<Rc<zen_types::variable::Shape>> {
@@ -443,64 +462,58 @@ impl<'a> Records<'a> {
         }
     }
 
-    fn lanes(&self) -> &Lanes {
-        self.lanes.get_or_init(|| {
-            let count = self.count();
-            let mut exact = true;
-            let fields = self
-                .fields
-                .iter()
-                .map(|(_, leaf, present)| {
-                    leaf.validity(count)
+    pub fn viewable(&self) -> bool {
+        if let Some(group) = self.nested() {
+            return group.uniform();
+        }
+        // When each present value is valid, its existing presence mask
+        // is already the exact field validity for a Lane struct.
+        self.order.is_none()
+            && *self.exact.get_or_init(|| {
+                self.fields.iter().all(|(_, leaf, present)| {
+                    leaf.validity(self.count())
                         .iter()
                         .zip(present.iter())
-                        .map(|(v, p)| {
-                            exact &= p & !v == 0;
-                            v & p
-                        })
-                        .collect()
+                        .all(|(v, p)| p & !v == 0)
                 })
-                .collect();
-            let alive = self.nulled.as_ref().map(|nulled| {
+            })
+    }
+
+    pub(in crate::compiled) fn domain(&self) -> ListView<'_> {
+        let count = self.count();
+        let alive = self.alive.get_or_init(|| {
+            self.nulled.as_ref().map(|nulled| {
                 let mut bits: Vec<u64> = nulled.iter().map(|w| !w).collect();
                 bits.resize(count.div_ceil(64), u64::MAX);
                 Bits::trim(&mut bits, count);
                 bits
-            });
-            (fields, alive, exact)
-        })
-    }
-
-    pub fn viewable(&self) -> bool {
-        self.order.is_none() && self.lanes().2
-    }
-
-    pub(in crate::compiled) fn domain(&self) -> ListView<'_> {
-        let (_, alive, _) = self.lanes();
+            })
+        });
+        let fields = if let Some(group) = self.nested() {
+            crate::compiled::census::Census::domain("nested record view", count, 0);
+            group
+                .members
+                .iter()
+                .map(|m| (&*m.name, m.column(count)))
+                .collect()
+        } else {
+            self.fields
+                .iter()
+                .map(|(key, leaf, bits)| {
+                    (
+                        key.as_str(),
+                        Column::with_validity(leaf.lane_column().values, bits, 0),
+                    )
+                })
+                .collect()
+        };
         ListView {
-            fields: self.parts(),
-            children: self.count(),
+            fields,
+            children: count,
             offsets: &self.offsets,
             present: Some((&self.valid, 0)),
             items: alive.as_ref().map(|bits| (bits.as_slice(), 0)),
         }
-    }
-
-    fn parts(&self) -> Vec<(&str, Column<'_>)> {
-        let (valid, _, _) = self.lanes();
-        self.fields
-            .iter()
-            .zip(valid)
-            .map(|((key, leaf, _), bits)| {
-                (
-                    key.as_str(),
-                    Column {
-                        values: leaf.lane_column().values,
-                        validity: Some((bits.as_slice(), 0)),
-                    },
-                )
-            })
-            .collect()
     }
 
     pub fn valid(&self, row: usize) -> bool {
@@ -558,7 +571,56 @@ impl<'a> Records<'a> {
         Variable::from_object(map)
     }
 
+    // A changed list replaces the entire original. Detect a structural
+    // difference without decoding item payloads. Matching keys alone
+    // never establish equality (including aliases in later items).
+    pub(crate) fn replaces(&self, row: usize, prior: &Variable) -> bool {
+        let Some((start, end)) = self.range(row) else {
+            return false;
+        };
+        let Variable::Array(items) = prior else {
+            return true;
+        };
+        let items = items.borrow();
+        if start == end || items.len() != end - start {
+            return true;
+        }
+        let fields = self.fields();
+        (start..end).zip(items.iter()).any(|(i, value)| {
+            if self.nulled.as_ref().is_some_and(|mask| Bits::get(mask, i)) {
+                return !matches!(value, Variable::Null);
+            }
+            let Variable::Object(object) = value else {
+                return true;
+            };
+            let object = object.borrow();
+            fields.iter().any(|(key, _, present)| {
+                if !Bits::get(present, i) {
+                    return false;
+                }
+                let (head, tail) = key.as_str().split_once('.').unwrap_or((key.as_str(), ""));
+                let Some(existing) = object.get_str(&DotPath::unescape(head)) else {
+                    return true;
+                };
+                if tail.is_empty() {
+                    return false;
+                }
+                tail.split('.')
+                    .try_fold(existing.clone(), |parent, part| {
+                        let child = parent.as_object()?;
+                        let value = child.borrow().get_str(&DotPath::unescape(part)).cloned();
+                        value
+                    })
+                    .is_none()
+            })
+        })
+    }
+
     pub fn get(&self, row: usize) -> Variable {
+        #[cfg(test)]
+        if let Some((start, end)) = self.range(row) {
+            crate::compiled::census::Census::domain("record item objects", end - start, 0);
+        }
         if let (Some(maker), Some((start, end))) = (self.maker(), self.range(row)) {
             return Variable::from_array((start..end).map(|item| self.made(maker, item)).collect());
         }
@@ -568,7 +630,10 @@ impl<'a> Records<'a> {
                     .map(
                         |item| match self.nulled.as_ref().is_some_and(|n| Bits::get(n, item)) {
                             true => Variable::Null,
-                            false => Self::object(self.ordered_fields(), item),
+                            false => match self.nested() {
+                                Some(group) => group.object(item),
+                                None => Self::object(self.ordered_fields(), item),
+                            },
                         },
                     )
                     .collect(),

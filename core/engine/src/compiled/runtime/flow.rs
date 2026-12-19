@@ -100,6 +100,45 @@ impl Flow {
         .then_some(flow)
     }
 
+    // Several forks can share a join without any of the inner forks
+    // reconverging first. Pruning a tree preserves its preorder if both
+    // ways of reaching a sibling agree: the outgoing stack visits whole
+    // subtrees in PC order, and the join pulls their leaves in that order.
+    // Check contiguous subtrees too: sorted siblings alone would allow
+    // interleaved cousins to move ahead of a fault when an arm is removed.
+    fn ordered_tree(&self) -> bool {
+        let Some(join) = self.incoming.iter().position(|parents| parents.len() > 1) else {
+            return false;
+        };
+        if !self.incoming[join].iter().rev().map(|e| e.pc).is_sorted()
+            || self.incoming[join + 1..]
+                .iter()
+                .enumerate()
+                .any(|(i, parents)| parents.len() != 1 || parents[0].pc != join + i)
+        {
+            return false;
+        }
+        let mut end = vec![0; join];
+        for pc in (0..join).rev() {
+            let children = &self.outgoing[pc];
+            if children.is_empty() || self.incoming[pc].len() != usize::from(pc != 0) {
+                return false;
+            }
+            let mut next = pc + 1;
+            for edge in children.iter().rev() {
+                if edge.pc == join && children.len() == 1 {
+                    break;
+                }
+                if edge.pc != next || next >= join {
+                    return false;
+                }
+                next = end[next];
+            }
+            end[pc] = next;
+        }
+        end.first() == Some(&join)
+    }
+
     // A pruned route can use the linked order only if every live arm
     // reaches the same continuation. The first arm is chosen by outgoing
     // rank. The rest are pulled from the join's dependency stack in reverse
@@ -108,6 +147,9 @@ impl Flow {
     pub fn ordered(&self) -> bool {
         if self.entry != 0 {
             return false;
+        }
+        if self.ordered_tree() {
+            return true;
         }
         let mut exit = vec![None; self.outgoing.len()];
         for (pc, next) in self.outgoing.iter().enumerate().rev() {

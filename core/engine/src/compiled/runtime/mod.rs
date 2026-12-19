@@ -22,6 +22,7 @@ mod tests;
 
 pub(crate) use data::Data;
 pub(crate) use domain::Domain;
+pub(crate) use effects::indexed_field;
 pub(crate) use execute::*;
 pub(crate) use kernel::Kernel;
 
@@ -167,6 +168,8 @@ pub(crate) enum Op {
 #[derive(Clone)]
 pub(crate) struct Step {
     access: Arc<effects::Access>,
+    member_fields: bool,
+    forwarded: bool,
     // Serialized service arguments cannot expose a live receiver.
     pub by_value: bool,
     inputs: Option<Arc<registers::Layout>>,
@@ -188,6 +191,9 @@ pub(crate) struct Step {
     pub remember: Option<Key>,
     pub remember_arms: Vec<usize>,
     pub history: bool,
+    // A finite set of local snapshot fields. An empty projection still
+    // installs the history key for whole-scope shape observations.
+    pub history_fields: Option<Arc<[Key]>>,
     pub inherit: bool,
     pub terminal: bool,
     pub fork: bool,
@@ -199,6 +205,8 @@ impl Step {
     pub fn new(src: Slot, dst: Slot, op: Op) -> Self {
         Self {
             access: Arc::default(),
+            member_fields: false,
+            forwarded: false,
             by_value: false,
             inputs: None,
             call: None,
@@ -217,6 +225,7 @@ impl Step {
             remember: None,
             remember_arms: Vec::new(),
             history: false,
+            history_fields: None,
             inherit: false,
             terminal: false,
             fork: false,
@@ -239,6 +248,7 @@ pub(crate) struct Program {
     functions: Vec<Function>,
 }
 struct Function {
+    observe_calls: bool,
     effects: effects::Effects,
     writer: Option<Arc<bindings::Writer>>,
     code: Vec<Instruction>,

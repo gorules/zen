@@ -223,7 +223,7 @@ impl Lookup {
         let repeated = outputs
             .iter()
             .any(|(key, repeat)| *repeat && (mode != Mode::Ordered || !key.is_empty()));
-        let independent = mode == Mode::First && !repeated && {
+        let independent = (mode == Mode::Collect || mode == Mode::First && !repeated) && {
             let keys: ahash::HashSet<&str> = outputs.iter().map(|(key, _)| key.as_ref()).collect();
             keys.len() == outputs.len()
                 && !keys.contains("")
@@ -590,18 +590,13 @@ impl Lookup {
             let count = offsets[n] as usize;
             let mut fragments = Vec::with_capacity(batches.len());
             let mut cursor = offsets.clone();
-            // Rule cells can be omitted independently. Simple destinations
-            // have one declaration order across all hits, so fill missing
-            // slots with absence masks rather than materializing the records.
-            let mut keys = ahash::HashSet::default();
-            let simple = self
-                .outputs
-                .iter()
-                .all(|(key, _)| !key.is_empty() && !key.contains('.') && keys.insert(key));
+            // Missing cells do not change the layout of independent
+            // destinations. Use one shared hit mapping, even for siblings
+            // with a common dotted prefix.
             for batch in batches {
                 let count = batch.rows.len();
                 let mut part = Data::empty(count);
-                if simple {
+                if self.independent {
                     let mut cells = batch.fields.into_iter().peekable();
                     let mut missing = None;
                     for (i, (key, _)) in self.outputs.iter().enumerate() {
@@ -630,18 +625,21 @@ impl Lookup {
                     .collect();
                 fragments.push((positions, part));
             }
-            let flat = Data::weave(count, fragments);
-            // Flat collect outputs remain a list of typed records. Nested
-            // destinations need only their successful output objects built.
-            let list =
-                if flat.root().is_some() || flat.fields.iter().any(|(key, _)| key.contains('.')) {
-                    let objects = (0..count).map(|row| flat.row(row)).collect();
-                    Leaf::typed(Array::lists(offsets, Array::from_values(objects)))
-                } else {
-                    let (fields, order) = flat.record_fields();
-                    let records = Records::new(n, offsets, Bits::ones(n), fields, None);
-                    Leaf::Records(Rc::new(records.with_order(order)))
-                };
+            let flat = if self.independent || fragments.len() <= 1 {
+                Data::weave(count, fragments)
+            } else {
+                // Overlapping declarations can change both the effective
+                // paths and their order between rules. Scatter in hit
+                // coordinates so only conflicting subtrees are collapsed.
+                let mut flat = Data::empty(count);
+                for (positions, part) in fragments {
+                    flat.scatter(&positions, part);
+                }
+                flat
+            };
+            let (fields, order) = flat.record_fields();
+            let records = Records::new(n, offsets, Bits::ones(n), fields, flat.nulls);
+            let list = Leaf::Records(Rc::new(records.with_order(order)));
             return Data::one(Arc::from(""), list);
         }
 
@@ -649,7 +647,7 @@ impl Lookup {
         // agree, build one shared row mapping for all destinations instead
         // of scattering each additional cell over the entire result.
         if self.independent
-            && batches.len() > 1
+            && !batches.is_empty()
             && batches.iter().all(|batch| {
                 batch
                     .fields
@@ -1167,5 +1165,51 @@ mod tests {
             assert_eq!(out.row(1).to_value(), json!({"first":99,"all":[0]}));
             assert_eq!(out.row(2).to_value(), json!({"first":16,"all":[8,0]}));
         }
+    }
+
+    #[test]
+    fn repeated_collect_destinations_keep_the_first_live_insertion_slot() {
+        use crate::compiled::runtime::Domain;
+        let value = |text| cell(text, 0);
+        let table = Lookup::new(
+            Mode::Collect,
+            vec![None],
+            vec![
+                ("p.x".into(), false),
+                ("z".into(), false),
+                ("p.x".into(), false),
+            ],
+            vec![
+                Rule {
+                    tests: vec![None],
+                    values: vec![value("n"), value("1"), value("null")],
+                },
+                Rule {
+                    tests: vec![value("n > 1")],
+                    values: vec![None, value("2"), value("n + 1")],
+                },
+            ],
+        );
+        let cols = Columns::new(2).column("n", Column::new(Values::I64(&[3, 1])));
+        let data = Data::input(&cols);
+        let ctx = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let mut errors = vec![None; 2];
+        let mut kernel = Kernel::new(&ctx, &mut runner, &mut errors, true, true);
+        let mut picks = table.select(&mut kernel, &data);
+        let result = table.publish(&mut kernel, &data, &mut picks);
+        assert!(errors.iter().all(Option::is_none));
+        let records = result.read("").records().unwrap();
+        assert_eq!(records.offsets(), [0, 2, 3]);
+        let (opened, bad) = Domain::open(&result, "", false);
+        assert!(bad.is_empty());
+        let values = opened.items.read("p.x");
+        assert!(values.present_at(0));
+        assert_eq!(values.get(0), Variable::Null);
+        assert_eq!(values.get(1).to_value(), 4);
+        assert_eq!(
+            serde_json::to_string(&result.row(0)).unwrap(),
+            r#"[{"p":{"x":null},"z":1},{"z":2,"p":{"x":4}}]"#
+        );
     }
 }

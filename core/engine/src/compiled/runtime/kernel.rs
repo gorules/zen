@@ -6,7 +6,7 @@ use crate::compiled::census::Census;
 use crate::compiled::leaf::{Bits, Leaf};
 use smallvec::SmallVec;
 use zen_expression::context::EvaluationContext;
-use zen_expression::lane::{Binding, Columns, LaneRunner};
+use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneRunner, Values};
 use zen_expression::Scope;
 
 pub(crate) struct Kernel<'k, 'a> {
@@ -206,6 +206,31 @@ impl<'k, 'a> Kernel<'k, 'a> {
         )
     }
 
+    // A length-only operand needs parent validity and segment boundaries.
+    // Check every site, including uses in the same multi-output program.
+    // Ordinary Len and guarded Len both execute in Lane's list reducer.
+    fn lengths(program: &LaneProgram, sites: &[Binding], index: usize) -> bool {
+        use zen_expression::functions::{FunctionKind, InternalFunction};
+        use zen_expression::lane::Op;
+        let mut used = false;
+        for (site, binding) in sites.iter().enumerate() {
+            if *binding != Binding::Column(index) {
+                continue;
+            }
+            if !program.program().steps.iter().any(|s| {
+                matches!(
+                    &s.op,
+                    Op::LoadCall(call) if call.site as usize == site
+                        && matches!(call.kind, FunctionKind::Internal(InternalFunction::Len))
+                )
+            }) {
+                return false;
+            }
+            used = true;
+        }
+        used
+    }
+
     // Dynamic scopes and statically allocated registers meet at the same
     // Lane entry. No scope, name lookup or site assignment in the latter.
     pub(super) fn evaluate(
@@ -223,9 +248,29 @@ impl<'k, 'a> Kernel<'k, 'a> {
         let count = selection.map_or(rows, <[usize]>::len);
         // Only list operands need a borrowed record layout and an item
         // column. Scalar-only programs allocate none of these buffers.
+        let lengths: SmallVec<[_; 2]> = leaves
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, leaf))| {
+                let (offsets, valid) = match leaf {
+                    Leaf::Records(r) => (r.offsets(), r.validity()),
+                    Leaf::List(l) => (l.offsets.as_ref(), l.valid.as_ref()),
+                    _ => return None,
+                };
+                if !Self::lengths(program, sites, i) {
+                    return None;
+                }
+                let child = Column::new(Values::Struct {
+                    fields: &[],
+                    len: *offsets.last()? as usize,
+                });
+                Some((i, offsets, valid, child))
+            })
+            .collect();
         let records: Vec<_> = leaves
             .iter()
             .enumerate()
+            .filter(|(i, _)| !lengths.iter().any(|(slot, ..)| slot == i))
             .filter_map(|(i, (_, leaf))| Some((i, leaf.records().filter(|r| r.viewable())?)))
             .collect();
         let domains: Vec<_> = records.iter().map(|(_, r)| r.domain()).collect();
@@ -233,7 +278,19 @@ impl<'k, 'a> Kernel<'k, 'a> {
         let mut columns = Columns::with_capacity(rows, leaves.len());
         let mut next = 0;
         for (i, (key, leaf)) in leaves.iter().enumerate() {
-            let col = if records.get(next).is_some_and(|(index, _)| *index == i) {
+            let col = if let Some((_, offsets, valid, child)) =
+                lengths.iter().find(|(slot, ..)| *slot == i)
+            {
+                Census::domain("list length view", count, 0);
+                Column::with_validity(
+                    Values::List {
+                        offsets,
+                        child: Dictionary::Column(child),
+                    },
+                    valid,
+                    0,
+                )
+            } else if records.get(next).is_some_and(|(index, _)| *index == i) {
                 let column = domains[next].list(&items[next]);
                 next += 1;
                 column

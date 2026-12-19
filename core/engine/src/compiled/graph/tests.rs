@@ -372,6 +372,177 @@ fn map(key: &str, path: &str) -> Value {
 }
 
 #[tokio::test]
+async fn nested_dynamic_calls_bind_slots_and_keep_dense_coordinates_implicit() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "leaf",
+        DecisionContent::Graph(chain(vec![expression("inc", "x + 1")])),
+    );
+    let mut target = "leaf";
+    for (key, source) in [
+        ("a", "map(items ?? [], {x: #.n, unused: #.cold})"),
+        ("b", "items"),
+        ("c", "items ?? []"),
+        ("d", "map(items, {items: #.items})"),
+    ] {
+        loader.add(
+            key,
+            DecisionContent::Graph(chain(vec![map(target, source)])),
+        );
+        target = key;
+    }
+    let graph = Decision::from(chain(vec![map(target, "items")]))
+        .with_loader(loader)
+        .compiled_engine();
+    let mut items = json!([{"n":1,"cold":0},{"n":8,"cold":9}]);
+    let mut answer = json!([{"x":2},{"x":9}]);
+    for _ in 0..4 {
+        items = json!([{"items":items,"cold":99}]);
+        answer = json!([{"out":answer}]);
+    }
+    let rows: [Variable; 2] = [items.into(), json!([]).into()];
+    let input = Columns::new(2).column("items", Column::new(Values::Any(&rows)));
+    inspect::record_columns();
+    let output = graph
+        .evaluate_columns(&input, EvaluationOptions::default())
+        .await;
+    let log = inspect::columns();
+    assert!(output.errors.iter().all(Option::is_none), "{log:?}");
+    assert_eq!(output.row(0).to_value(), json!({"out":answer}));
+    assert_eq!(output.row(1).to_value(), json!({"out":[]}));
+    for op in ["list bound slots", "call normalized view"] {
+        assert_eq!(
+            log.iter().filter(|e| **e == Domain(op, 1)).count(),
+            5,
+            "{log:?}"
+        );
+    }
+    assert!(
+        !log.iter().any(|e| matches!(
+            e,
+            Domain(
+                "list wave positions"
+                    | "list item handles"
+                    | "list dense indices"
+                    | "call normalize fields"
+                    | "list cell output",
+                _
+            )
+        )),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn root_shape_does_not_copy_inherited_lists_and_later_reads_still_see_them() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let shape = json!({"type":"expressionNode","id":"shape","name":"shape","content":{
+        "expressions":[
+            {"id":"a","key":"a","value":"a ?? 'na'"},
+            {"id":"k","key":"k","value":"keys($root ?? {})"},
+            {"id":"t","key":"t","value":"type($root)"}
+        ]
+    }});
+    let items: [Variable; 3] = [
+        json!([{"a":{"b":1}},{"a":{"b":{"c":2}}},{"a":null}]).into(),
+        json!([]).into(),
+        json!([{"$nodes":{"own":1},"a":{"b":3}}]).into(),
+    ];
+    let columns = Columns::new(3)
+        .column("items", Column::new(Values::Any(&items)))
+        .column("marker", Column::new(Values::I64(&[10, 20, 30])));
+    let rows: Vec<Variable> = items
+        .iter()
+        .enumerate()
+        .map(|(i, items)| json!({"items":items.to_value(),"marker":10*(i+1)}).into())
+        .collect();
+    for full in [false, true] {
+        let mut steps = vec![shape.clone()];
+        if full {
+            steps.push(writer(
+                "later",
+                "seen",
+                "$nodes.input.$nodes.input.marker",
+                true,
+            ));
+        }
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add("child", DecisionContent::Graph(chain(steps)));
+        let graph = Decision::from(chain(vec![map("child", "items")]))
+            .with_loader(loader)
+            .compiled_engine();
+        let reference = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        for trace in [false, true] {
+            inspect::record_columns();
+            let output = graph
+                .evaluate_columns(
+                    &columns,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(log.contains(&Domain("history key only", 4)), "{log:?}");
+            for op in ["history inherited rows", "history full rows"] {
+                assert_eq!(log.contains(&Domain(op, 4)), full, "{log:?}");
+            }
+            assert!(output.errors.iter().all(Option::is_none));
+            for (i, expected) in reference.iter().enumerate() {
+                let value = output.row(i).to_value();
+                assert_eq!(value, expected.as_ref().unwrap().result.to_value());
+                if full && i != 1 {
+                    assert_eq!(value["out"][0]["seen"], 10 * (i + 1));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mapped_root_and_static_history_bind_only_the_parent_fields_read() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let graph = Decision::from(chain(vec![json!({
+        "type":"expressionNode","id":"op","name":"op","content":{
+            "executionMode":"loop","inputField":"items","outputPath":"out","passThrough":true,
+            "expressions":[
+                {"id":"v","key":"v","value":"$root.v"},
+                {"id":"g","key":"g","value":"$nodes.input.g"},
+                {"id":"k","key":"k","value":"len(keys($root))"}
+            ]
+        }
+    })]))
+    .compiled_engine();
+    let rows: [Variable; 3] = [
+        json!({"items":[{"v":1},{"v":2}],"g":10}).into(),
+        json!({"items":[],"g":20}).into(),
+        json!({"items":[{"v":3},{"v":4}],"g":30}).into(),
+    ];
+    let expected = graph
+        .interpreted()
+        .evaluate_batch(&rows, Default::default())
+        .await;
+    inspect::record_columns();
+    let actual = graph.evaluate_batch(&rows, Default::default()).await;
+    let log = inspect::columns();
+    assert!(
+        log.contains(&Domain("history projected parents", 3)),
+        "{log:?}"
+    );
+    assert!(!log
+        .iter()
+        .any(|e| matches!(e, Domain("history full rows", _))));
+    for (a, b) in actual.into_iter().zip(expected) {
+        assert_eq!(a.unwrap().result.to_value(), b.unwrap().result.to_value());
+    }
+}
+
+#[tokio::test]
 async fn nullable_typed_maps_keep_the_original_item_ranges() {
     let loader = Arc::new(MemoryLoader::default());
     loader.add(
@@ -1166,6 +1337,127 @@ async fn a_wide_fork_binds_one_input_and_merges_only_the_outputs() {
 }
 
 #[tokio::test]
+async fn graph_call_observers_share_the_base_and_never_bind_the_cold_columns() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    use crate::compiled::trace::collect::Fact;
+    let cold: Vec<_> = (0..256).map(|i| format!("cold{i}")).collect();
+    let mut input = Columns::new(2).column("x", Column::new(Values::I64(&[4, 7])));
+    for key in &cold {
+        input = input.column(key, Column::new(Values::I64(&[5, 9])));
+    }
+    for count in [1, 3] {
+        let inherited = count == 1;
+        let loader = Arc::new(MemoryLoader::default());
+        let mut child = vec![writer("calc", "v", "x + 2", inherited)];
+        if inherited {
+            child.push(writer("other", "w", "x * 3", true));
+        }
+        loader.add("derive", DecisionContent::Graph(chain(child)));
+        let mut nodes = Vec::new();
+        let mut reads = Vec::new();
+        for i in 0..count {
+            let key = format!("r{i}");
+            nodes.push(json!({"type":"decisionNode","id":key,"name":key,"content":{
+                "key":"derive","outputPath":key,"passThrough":!inherited
+            }}));
+            reads.push(format!("{key}.v"));
+        }
+        nodes.push(writer("finish", "total", &reads.join(" + "), false));
+        let graph = Decision::from(chain(nodes))
+            .with_loader(loader)
+            .compiled_engine();
+        for trace in [false, true] {
+            inspect::record_columns();
+            let out = graph
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+            let mut issued = Vec::new();
+            let mut normalized = Vec::new();
+            let mut inputs = Vec::new();
+            let mut outputs = Vec::new();
+            let mut base = 0usize;
+            for event in &log {
+                match event {
+                    Issue {
+                        reads,
+                        writes,
+                        rows,
+                    } => issued.push((reads.len(), writes.len(), *rows)),
+                    CallInput { keys, rows: 2 } => inputs.push(keys.clone()),
+                    CallReturn { keys, rows: 2 } => outputs.push(keys.clone()),
+                    Domain("call normalize fields" | "call normalized view", n) => {
+                        normalized.push(*n)
+                    }
+                    Trace("trace base fields", n) => base += n,
+                    Trace("trace materialized row", _) => panic!("eager graph rendering"),
+                    _ => {}
+                }
+            }
+            assert_eq!(inputs, vec![vec![Arc::<str>::from("x")]; count], "{log:?}");
+            assert_eq!(normalized, vec![1; count], "{log:?}");
+            assert_eq!(
+                outputs,
+                reads
+                    .iter()
+                    .map(|key| { vec![Arc::<str>::from(key.as_str())] })
+                    .collect::<Vec<_>>(),
+                "{log:?}"
+            );
+            let mut expected = vec![(1, if inherited { 2 } else { 1 }, 2); count];
+            expected.push((count, 1, 2));
+            assert_eq!(issued, expected, "{log:?}");
+            assert_eq!(base, if trace { 257 } else { 0 }, "{log:?}");
+            for (row, x) in [4, 7].into_iter().enumerate() {
+                assert_eq!(out.row(row).to_value(), json!({"total":(x + 2) * count}));
+                if !trace {
+                    continue;
+                }
+                let Some(Traced::Columns(batch)) = &out.traces else {
+                    panic!("column trace")
+                };
+                let level = batch.recorded(row);
+                let mut prior = input.row(row).to_value();
+                for i in 0..count {
+                    let call = &level.records[i + 1];
+                    let Fact::Sub {
+                        level: sub,
+                        reused: false,
+                    } = &call.fact
+                    else {
+                        panic!("child")
+                    };
+                    assert_eq!(call.input.to_value(), prior);
+                    assert_eq!(sub.records[0].output.to_value(), prior);
+                    assert_eq!(sub.records[1].input.to_value(), prior);
+                    let mut raw = if inherited { prior.clone() } else { json!({}) };
+                    raw["v"] = json!(x + 2);
+                    assert_eq!(sub.records[1].output.to_value(), raw);
+                    if inherited {
+                        assert_eq!(sub.records[2].input.to_value(), raw);
+                        raw["w"] = json!(x * 3);
+                        assert_eq!(sub.records[2].output.to_value(), raw);
+                        prior = json!({});
+                    }
+                    assert_eq!(sub.records.last().unwrap().input.to_value(), raw);
+                    prior[format!("r{i}")] = raw;
+                    assert_eq!(call.output.to_value(), prior);
+                    assert_eq!(level.records[i + 2].input.to_value(), prior);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn linked_calls_bind_sparse_arguments_and_only_visible_returns() {
     use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
     let keys: Vec<_> = (0..128).map(|i| format!("account.cold{i}")).collect();
@@ -1226,21 +1518,55 @@ async fn linked_calls_bind_sparse_arguments_and_only_visible_returns() {
                 }
                 assert_eq!(out.trace_json(row).is_some(), trace);
             }
-            if !trace {
-                assert!(
-                    events.contains(&CallInput {
-                        keys: vec!["x".into()],
-                        rows: 3
-                    }),
-                    "{events:?}"
-                );
-                assert!(
-                    events.contains(&CallReturn {
-                        keys: vec!["answer.score".into()],
-                        rows: 3
-                    }),
-                    "{events:?}"
-                );
+            assert!(
+                events.contains(&CallInput {
+                    keys: vec!["x".into()],
+                    rows: 3
+                }),
+                "{events:?}"
+            );
+            assert!(
+                events.contains(&CallReturn {
+                    keys: vec!["answer.score".into()],
+                    rows: 3
+                }),
+                "{events:?}"
+            );
+            if trace {
+                use super::columnar::Traced;
+                use crate::compiled::trace::collect::Fact;
+                let Some(Traced::Columns(batch)) = &out.traces else {
+                    panic!("column trace")
+                };
+                for (row, score) in [5, 1, 1].into_iter().enumerate() {
+                    let level = batch.recorded(row);
+                    let call = &level.records[1];
+                    let Fact::Sub { level: child, .. } = &call.fact else {
+                        panic!("child")
+                    };
+                    let original = input.row(row).to_value();
+                    assert_eq!(call.input.to_value(), original);
+                    let account = &original["account"];
+                    assert_eq!(&child.records[0].output.to_value(), account);
+                    assert_eq!(&child.records[1].input.to_value(), account);
+                    let mut answer = if inherited {
+                        account.clone()
+                    } else {
+                        json!({})
+                    };
+                    answer["score"] = json!(score);
+                    assert_eq!(child.records[1].output.to_value(), answer);
+                    assert_eq!(child.records[2].input.to_value(), answer);
+                    // The graph ending removes top-level nulls. A null in the
+                    // original account is still present in the caller.
+                    if inherited && row == 1 {
+                        answer.as_object_mut().unwrap().remove("x");
+                    }
+                    let mut published = if inherited { json!({}) } else { original };
+                    published["answer"] = answer;
+                    assert_eq!(call.output.to_value(), published);
+                    assert_eq!(level.records[2].input.to_value(), published);
+                }
             }
         }
     }
@@ -1310,7 +1636,7 @@ async fn a_cached_argument_covers_every_consumer_but_not_another_selector() {
                     .count(),
                 if reuse { 1 } else { 2 }
             );
-            if reuse && !trace {
+            if reuse {
                 assert!(
                     events.contains(&CallInput {
                         keys: vec!["x".into(), "y".into()],
@@ -1336,6 +1662,40 @@ async fn a_cached_argument_covers_every_consumer_but_not_another_selector() {
                     json!({"l":left, "r":right[row]})
                 );
                 assert_eq!(output.trace_json(row).is_some(), trace);
+                if trace {
+                    use super::columnar::Traced;
+                    use crate::compiled::trace::collect::Fact;
+                    let Some(Traced::Columns(batch)) = &output.traces else {
+                        panic!("column trace")
+                    };
+                    let level = batch.recorded(row);
+                    let original = input.row(row).to_value();
+                    let mut reused = 0;
+                    let mut calls = 0;
+                    for record in &level.records {
+                        let Fact::Sub {
+                            level: child,
+                            reused: hit,
+                        } = &record.fact
+                        else {
+                            continue;
+                        };
+                        calls += 1;
+                        reused += usize::from(*hit);
+                        let published = record.output.to_value();
+                        let (key, path) = if published.get("left").is_some() {
+                            ("left", "a")
+                        } else {
+                            ("right", other)
+                        };
+                        let mut expected = original[path].clone();
+                        assert_eq!(child.records[1].input.to_value(), expected);
+                        expected["total"] = json!(expected["x"].as_i64().unwrap() + 1);
+                        assert_eq!(published[key], expected);
+                        assert_eq!(child.records[1].output.to_value(), expected);
+                    }
+                    assert_eq!((calls, reused), (2, usize::from(reuse)));
+                }
             }
         }
     }
@@ -1383,16 +1743,50 @@ async fn map_and_nested_call_project_the_same_item_fields_before_entry() {
             )
             .await;
         let events = inspect::columns();
-        if !trace {
-            let expected = CallInput {
-                keys: vec!["x".into()],
-                rows: 3,
+        let expected = CallInput {
+            keys: vec!["x".into()],
+            rows: 3,
+        };
+        assert_eq!(
+            events.iter().filter(|e| *e == &expected).count(),
+            2,
+            "{events:?}"
+        );
+        if trace {
+            use super::columnar::Traced;
+            use crate::compiled::trace::collect::Fact;
+            let Some(Traced::Columns(batch)) = &output.traces else {
+                panic!("column trace")
             };
-            assert_eq!(
-                events.iter().filter(|e| *e == &expected).count(),
-                2,
-                "{events:?}"
-            );
+            for row in 0..3 {
+                let level = batch.recorded(row);
+                let Fact::Items(items) = &level.records[1].fact else {
+                    panic!("items")
+                };
+                let source = input.row(row).to_value();
+                assert_eq!(level.records[1].input.to_value(), source);
+                assert_eq!(items.len(), source["items"].as_array().unwrap().len());
+                for (ordinal, sub) in items.iter().enumerate() {
+                    let Fact::Sub { level: outer, .. } = sub else {
+                        panic!("outer")
+                    };
+                    let Fact::Sub { level: leaf, .. } = &outer.records[1].fact else {
+                        panic!("leaf")
+                    };
+                    let item = &source["items"][ordinal];
+                    assert_eq!(&outer.records[0].output.to_value(), item);
+                    assert_eq!(&outer.records[1].input.to_value(), item);
+                    assert_eq!(&leaf.records[1].input.to_value(), item);
+                }
+                assert_eq!(
+                    level.records[1].output.to_value(),
+                    output.row(row).to_value()
+                );
+                assert_eq!(
+                    level.records[2].input.to_value(),
+                    output.row(row).to_value()
+                );
+            }
         }
         assert!(output.errors.iter().all(Option::is_none));
         assert_eq!(
@@ -1919,6 +2313,91 @@ async fn a_mapped_patch_retains_the_nested_alias_of_the_list_selected_by_each_me
             let input = inputs[row].to_value();
             assert_eq!(input["a"]["state"]["used"], false);
             assert_eq!(input["b"]["state"]["used"], false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dotted_first_and_collect_results_feed_a_mapped_call_as_fields() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "total",
+        DecisionContent::Graph(chain(vec![expression("add", "quote.net + quote.tax")])),
+    );
+    let items: [Variable; 3] = [
+        json!([{"v":1},{"v":2}]).into(),
+        json!([]).into(),
+        json!([{"v":7}]).into(),
+    ];
+    for first in [true, false] {
+        let mut table = json!({"type":"decisionTableNode","id":"prices","name":"prices","content":{
+            "hitPolicy":"collect","outputPath":"hits",
+            "inputs":[{"id":"i","field":"v"}],
+            "outputs":[
+                {"id":"n","field":"quote.net"},
+                {"id":"c","field":"details.code"},
+                {"id":"t","field":"quote.tax"}
+            ],
+            "rules":[
+                {"_id":"a","i":"> 0","n":"v","c":"'yes'","t":"v + 1"},
+                {"_id":"b","i":"1","n":"v + 1","t":"v + 2"}
+            ]
+        }});
+        let input = if first {
+            table["content"]["hitPolicy"] = json!("first");
+            table["content"]["executionMode"] = json!("loop");
+            table["content"]["inputField"] = json!("items");
+            Columns::new(3).column("items", Column::new(Values::Any(&items)))
+        } else {
+            Columns::new(3).column("v", Column::new(Values::I64(&[1, -1, 7])))
+        };
+        let graph = Decision::from(chain(vec![table, map("total", "hits")]))
+            .with_loader(loader.clone())
+            .compiled_engine();
+        for trace in [false, true] {
+            inspect::record_columns();
+            let out = graph
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+            assert!(
+                log.iter().any(|event| matches!(event,
+                    CallInput { keys, rows: 3 }
+                        if keys.iter().any(|k| k.as_ref() == "quote.net")
+                            && keys.iter().any(|k| k.as_ref() == "quote.tax")
+                )),
+                "{log:?}"
+            );
+            assert!(
+                !log.iter().any(|event| matches!(
+                    event,
+                    Domain(
+                        "record aggregate"
+                            | "record item objects"
+                            | "list item handles"
+                            | "list dense records"
+                            | "list cell output",
+                        _
+                    )
+                )),
+                "{log:?}"
+            );
+            assert_eq!(out.row(0).to_value(), json!({"out":[{"x":3},{"x":5}]}));
+            assert_eq!(out.row(1).to_value(), json!({"out":[]}));
+            assert_eq!(out.row(2).to_value(), json!({"out":[{"x":15}]}));
+            if trace {
+                let raw = out.trace_json(0).unwrap();
+                assert!(serde_json::from_str::<Value>(&raw).is_ok());
+                assert!(raw.contains("prices"));
+            }
         }
     }
 }

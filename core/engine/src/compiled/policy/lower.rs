@@ -306,6 +306,9 @@ fn bindings(
             if escapes
                 && (mutable.contains(key) || alias)
                 && !p.itemized(key)
+                && (p.shared_writes
+                    || !p.scalar_outputs()
+                        && (alias || crate::compiled::runtime::indexed_field(program) != Some(key)))
                 && !expose.iter().any(|path| path.as_ref() == key)
             {
                 expose.push(Key::from(key));

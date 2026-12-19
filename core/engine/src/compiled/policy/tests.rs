@@ -1300,6 +1300,122 @@ mod dialects {
     }
 
     #[test]
+    fn imported_member_writers_keep_records_through_match_table_and_list_reads() {
+        use inspect::ColumnEvent::Domain;
+        use zen_expression::Variable;
+        let lib = json!({"blocks":[
+            {"id":"cart","type":"dataModel","props":{"data":{
+                "name":"cart","scope":"entity","properties":[
+                    {"id":"items","name":"items","type":"relationship","target":"item","array":true},
+                    {"id":"limit","name":"limit","type":"number"}
+                ]
+            }}},
+            {"id":"item","type":"dataModel","props":{"data":{
+                "name":"item","scope":"entity","properties":[
+                    {"id":"qty","name":"qty","type":"number"}
+                ]
+            }}},
+            {"id":"large","type":"match","props":{"data":{
+                "key":"item.large","arms":[
+                    {"id":"yes","condition":"item.qty > cart.limit","value":"true"},
+                    {"id":"no","condition":"","value":"false"}
+                ]
+            }}},
+            {"id":"price","type":"decisionTable","props":{"data":{
+                "hitPolicy":"first","inputs":[{"id":"i","name":"","field":"item.qty"}],
+                "outputs":[{"id":"o","name":"","field":"item.price"}],
+                "rules":[{"_id":"bulk","i":"> 2","o":"5"},{"_id":"unit","i":"","o":"8"}]
+            }}},
+            {"id":"amount","type":"expression","props":{"data":{
+                "key":"item.amount","value":"item.price * item.qty"
+            }}}
+        ]});
+        let main = json!({"imports":["lib"],"blocks":[
+            {"id":"total","type":"expression","props":{"data":{
+                "key":"cart.total","value":"sum(map(cart.items, #.amount))"
+            }}},
+            {"id":"selected","type":"expression","props":{"data":{
+                "key":"cart.selected","value":"map(filter(cart.items, #.large), #.qty)"
+            }}},
+            {"id":"last","type":"expression","props":{"data":{
+                "key":"cart.last","value":"cart.items[len(cart.items) - 1].amount ?? -1"
+            }}}
+        ]});
+        let artifact = documents(&[("lib", lib), ("main", main)]);
+        let input = [
+            json!({"cart":{"items":[{"qty":1},{"qty":4}],"limit":1}}),
+            json!({"cart":{"items":[{"qty":3}],"limit":7}}),
+        ];
+        let values = input
+            .each_ref()
+            .map(|v| Variable::from(v["cart"]["items"].clone()));
+        let columns = Columns::new(2)
+            .column("cart.items", Column::new(Values::Any(&values)))
+            .column("cart.limit", Column::new(Values::I64(&[1, 7])));
+        let goals = [
+            "item.large",
+            "item.price",
+            "item.amount",
+            "cart.total",
+            "cart.selected",
+            "cart.last",
+        ];
+        let expected = compare(&artifact, &goals, &input, &columns);
+        assert_eq!(expected[0]["cart"]["total"], 28);
+        assert_eq!(expected[0]["cart"]["selected"], json!([4]));
+        assert_eq!(expected[1]["cart"]["last"], 15);
+        let goals: Vec<_> = goals.into_iter().map(Arc::<str>::from).collect();
+        let plan = PolicyPlan::compile(&artifact, goals.clone());
+        for trace in [false, true] {
+            inspect::record_columns();
+            let (out, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &goals,
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none));
+            assert_eq!(
+                log.iter()
+                    .filter(|e| **e == Domain("list field issue", 3))
+                    .count(),
+                3,
+                "{log:?}"
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|e| **e == Domain("list dynamic fields", 3))
+                    .count(),
+                1,
+                "{log:?}"
+            );
+            assert!(
+                !log.iter().any(|e| matches!(
+                    e,
+                    Domain(
+                        "private receiver" | "list item handles" | "list receiver issue",
+                        _
+                    )
+                )),
+                "{log:?}"
+            );
+            let (_, items) = out
+                .columns
+                .iter()
+                .find(|(k, _)| k.as_ref() == "cart.items")
+                .unwrap();
+            let records = items.records().expect("retained member columns");
+            assert_eq!(records.offsets, &[0, 2, 3]);
+            for key in ["qty", "large", "price", "amount"] {
+                assert!(records.fields.iter().any(|(field, _, _)| *field == key));
+            }
+        }
+    }
+
+    #[test]
     fn a_member_can_write_through_its_owner_without_publishing_the_binding() {
         let doc = json!({"blocks":[
             {"id":"owner","type":"dataModel","props":{"data":{

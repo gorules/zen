@@ -768,7 +768,7 @@ impl Normalizer {
         leaf
     }
 
-    fn original(value: Variable) -> Variable {
+    pub(crate) fn original(value: Variable) -> Variable {
         DeclaredDates::prepare(&value, None, zen_expression::context::Timezone::UTC)
             .unwrap_or(value)
     }

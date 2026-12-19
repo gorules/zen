@@ -45,6 +45,7 @@ impl<'a> Recorded<'a> {
             &self.sites[0],
             &self.rows[row],
             self.logs[row].as_ref(),
+            &mut Reader::default(),
         )
     }
 }
@@ -54,8 +55,8 @@ fn recorded<'a>(
     root: &Sites,
     events: &[Event<'a>],
     failed_host: Option<&Variable>,
+    reader: &mut Reader,
 ) -> Level {
-    let mut reader = Reader::default();
     let mut level = Level::with_capacity(root.template.clone(), events.len());
     let mut previous: Vec<Option<&Event<'a>>> = vec![None; root.parents.len()];
     let mut children = ahash::HashMap::default();
@@ -85,7 +86,13 @@ fn recorded<'a>(
             };
             let level = children.entry(f.children.as_ptr()).or_insert_with(|| {
                 let owner = sites.partition_point(|graph| graph.start <= first.site) - 1;
-                Rc::new(recorded(sites, &sites[owner], &f.children, failed_host))
+                Rc::new(recorded(
+                    sites,
+                    &sites[owner],
+                    &f.children,
+                    failed_host,
+                    reader,
+                ))
             });
             Fact::Sub {
                 level: level.clone(),

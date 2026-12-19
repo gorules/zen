@@ -1,28 +1,89 @@
+use super::records::nested::{Group, Source};
 use super::{Bits, ColumnBuilder, Leaf, Records};
+use std::rc::Rc;
 use zen_expression::lane::{Column, Values};
 use zen_expression::Variable;
 
 pub(crate) enum Json<'c, 'a> {
     Text(Column<'c>),
     Number(Column<'c>),
-    List(&'c Records<'a>, Vec<(&'c str, &'c [u64], Json<'c, 'a>)>),
+    List(&'c Records<'a>, Fields<'c, 'a>),
+    Object(Fields<'c, 'a>),
     Other(&'c Leaf<'a>),
+}
+
+pub(crate) enum Fields<'c, 'a> {
+    Flat(Vec<(&'c str, &'c [u64], Json<'c, 'a>)>),
+    Nested(&'c [(usize, Rc<[u64]>)], Vec<(Box<str>, Json<'c, 'a>)>),
+}
+
+impl<'c, 'a> Fields<'c, 'a> {
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn nested(group: &'c Group<'a>) -> Self {
+        let fields = group
+            .members
+            .iter()
+            .map(|member| {
+                let mut label = serde_json::to_string(&member.name).unwrap_or_default();
+                label.push(':');
+                let value = match &member.source {
+                    Source::Field(leaf) => Json::of(leaf),
+                    Source::Children(group) => Json::Object(Self::nested(group)),
+                };
+                (label.into_boxed_str(), value)
+            })
+            .collect();
+        Self::Nested(&group.slots, fields)
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn write(&self, item: usize, out: &mut Vec<u8>) {
+        out.push(b'{');
+        let mut any = false;
+        let mut emit = |label: &str, value: &Json<'_, '_>| {
+            if any {
+                out.push(b',');
+            }
+            any = true;
+            out.extend_from_slice(label.as_bytes());
+            value.write(item, out);
+        };
+        match self {
+            Self::Flat(fields) => {
+                for (label, present, field) in fields {
+                    if Bits::get(present, item) {
+                        emit(label, field);
+                    }
+                }
+            }
+            Self::Nested(slots, fields) => {
+                for (index, present) in *slots {
+                    if Bits::get(present, item) {
+                        let (label, field) = &fields[*index];
+                        emit(label, field);
+                    }
+                }
+            }
+        }
+        out.push(b'}');
+    }
 }
 
 impl<'c, 'a> Json<'c, 'a> {
     pub fn of(leaf: &'c Leaf<'a>) -> Self {
         if let Leaf::Records(records) = leaf {
-            if let Some(labels) = records.labels() {
-                return Json::List(
-                    records,
-                    records
-                        .ordered_fields()
-                        .iter()
-                        .zip(labels)
-                        .map(|((_, leaf, present), label)| (&**label, &**present, Json::of(leaf)))
-                        .collect(),
-                );
-            }
+            let fields = if let Some(group) = records.nested() {
+                Fields::nested(group)
+            } else {
+                let fields = records
+                    .ordered_fields()
+                    .iter()
+                    .zip(records.labels())
+                    .map(|((_, leaf, present), label)| (&**label, &**present, Json::of(leaf)))
+                    .collect();
+                Fields::Flat(fields)
+            };
+            return Json::List(records, fields);
         }
         match leaf.scalars() {
             Some((column, true)) => Json::Text(column),
@@ -62,24 +123,15 @@ impl<'c, 'a> Json<'c, 'a> {
                         out.extend_from_slice(b"null");
                         continue;
                     }
-                    out.push(b'{');
-                    let mut any = false;
-                    for (label, present, field) in fields {
-                        if !Bits::get(present, item) {
-                            continue;
-                        }
-                        if any {
-                            out.push(b',');
-                        }
-                        any = true;
-                        out.extend_from_slice(label.as_bytes());
-                        field.write(item, out);
-                    }
-                    out.push(b'}');
+                    fields.write(item, out);
                 }
                 out.push(b']');
                 true
             }),
+            Json::Object(fields) => {
+                fields.write(row, out);
+                Some(true)
+            }
             Json::Other(leaf) => match leaf.get(row) {
                 Variable::Null => None,
                 value => Some(serde_json::to_writer(&mut *out, &value).is_ok()),

@@ -63,30 +63,68 @@ impl Op {
 }
 
 impl Step {
-    // A synthetic parent is only visible through the member scope. Direct
-    // field assignments that never read it can use the real receiver. This
-    // also applies when observation requires separate publication points.
-    fn omit_unused_owner(&mut self) {
+    // A direct item store can replace a column when the item itself and
+    // its synthetic owner are unobservable. Check every predicate and value,
+    // including table cells, before dropping the wrapper.
+    fn bind_member(&mut self) {
         let Some(map) = &self.map else { return };
-        let (Some(name), Some((owner, _))) = (&map.name, &map.owner) else {
-            return;
-        };
-        let Some(c) = self.composable() else { return };
-        let Some(field) = DotPath::tail(&c.outputs[0], name) else {
-            return;
-        };
-        let observes = |key: &str| {
-            DotPath::within(name, key)
-                || DotPath::tail(key, name).is_some_and(|p| DotPath::overlaps(owner, p))
-        };
-        if !DotPath::plain(field)
-            || field == owner.as_ref()
-            || c.program.program().reads().any(observes)
-            || self.observe.iter().flatten().any(|key| observes(key))
+        let Some(name) = &map.name else { return };
+        if !map.singleton
+            || !matches!(
+                self.op,
+                Op::Compute(_) | Op::Choose(_) | Op::Lookup(_) | Op::Assert(_)
+            )
+            || map.path.is_empty()
+            || map.ordered
+            || map.barrier
+            || self.publish.mode != Write::Assign
+            || self.publish.path.is_some()
+            || self.select.is_some()
+            || self.history
+            || !self.needs.is_empty()
+            || !self.expose.is_empty()
+            || !self.retain.is_empty()
+            || self.access.items.is_empty()
+            || !self.access.writes.first().is_some_and(|write| {
+                DotPath::tail(&write.path, &map.path).is_some_and(DotPath::plain)
+            })
+            || self.access.items.iter().any(|write| {
+                write.tree
+                    || !DotPath::plain(&write.path)
+                    || map
+                        .owner
+                        .as_ref()
+                        .is_some_and(|(key, _)| key == &write.path)
+            })
+            || self.access.writes.iter().any(|write| {
+                write.tree
+                    || write.path != map.path
+                        && !DotPath::tail(&write.path, &map.path).is_some_and(DotPath::plain)
+            })
         {
             return;
         }
-        self.map.as_mut().unwrap().owner = None;
+        let observes = |key: &str| {
+            key.is_empty()
+                || DotPath::within(name, key)
+                || DotPath::overlaps(&map.path, key)
+                || map.owner.as_ref().is_some_and(|(owner, _)| {
+                    DotPath::tail(key, name).is_some_and(|p| DotPath::overlaps(owner, p))
+                })
+        };
+        if self.op.programs().iter().any(|(program, _)| {
+            let p = program.program();
+            p.needs_scope() || p.shared_writes || p.reads().any(observes)
+        }) || self.observe.iter().flatten().any(|key| observes(key))
+        {
+            return;
+        }
+        self.member_fields = true;
+        // A single pure calculation has no later cells that could
+        // observe a write through the synthetic owner on dynamic rows.
+        if self.composable().is_some() {
+            self.map.as_mut().unwrap().owner = None;
+        }
     }
 
     fn composable(&self) -> Option<&Compute> {
@@ -240,9 +278,26 @@ impl Function {
                 }
             }
         }
+        // A projection of unmodified input cannot acquire a new declared
+        // date. Follow only direct copies in a read-only activation. Schema
+        // validation, computes, joins and opaque calls break the proof.
+        let mut forwarded = vec![false; size];
+        forwarded[0] = !effects.host && effects.writes.is_empty() && !effects.history;
         for step in &mut body.steps {
             step.fork = readers[step.dst] > 1;
-            step.omit_unused_owner();
+            step.bind_member();
+            let source = step.src.direct().is_some_and(|src| forwarded[src])
+                && step.needs.is_empty()
+                && !step.history;
+            step.forwarded = source
+                && matches!(step.op, Op::Call(_))
+                && !matches!(step.select, Some(Selector::Expr(_)))
+                && step.map.as_ref().is_none_or(|m| m.name.is_none());
+            forwarded[step.dst] = source
+                && matches!(step.op, Op::Copy)
+                && step.select.is_none()
+                && step.map.is_none()
+                && step.publish == Publish::default();
         }
         let mut last = vec![0; size];
         for (at, step) in body.steps.iter().enumerate() {
@@ -377,6 +432,7 @@ impl Function {
             registers::Block::link(&mut code, &effects.receivers);
         }
         Self {
+            observe_calls: false,
             writer: None,
             code,
             result: body.result,
@@ -418,7 +474,8 @@ impl Function {
                         && key != name
                         && DotPath::tail(key, base).is_some_and(DotPath::plain)
                 };
-                if !DotPath::under(key, name)
+                if !step.member_fields
+                    || !DotPath::under(key, name)
                     || c.program
                         .program()
                         .reads()

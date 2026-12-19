@@ -173,15 +173,21 @@ impl<'a> Dated<'a> {
         let fields = items
             .fields()?
             .into_iter()
-            .map(
-                |(name, leaf, present)| match self.dating.within(name.as_str()) {
+            .map(|(name, leaf, present)| {
+                let value = match self.dating.within(name.as_str()) {
                     Some(dating) => {
                         dated = true;
-                        (name, Dated::leaf(leaf, count, dating), present)
+                        Dated::leaf(leaf, count, dating)
                     }
-                    None => (name, leaf, present),
-                },
-            )
+                    None => leaf,
+                };
+                let path = zen_types::path::DotPath::escape(name.as_str());
+                (
+                    zen_types::symbol::Symbol::from(path.as_ref()),
+                    value,
+                    present,
+                )
+            })
             .collect();
         if !dated {
             return None;

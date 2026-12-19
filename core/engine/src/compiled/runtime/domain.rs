@@ -6,7 +6,7 @@ use super::data::masked;
 use super::{Data, Key};
 use crate::compiled::census::Census;
 use crate::compiled::core::list::{Layout, Offsets, Positions};
-use crate::compiled::leaf::{Bits, Leaf, List, Records, Store};
+use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf, List, Records, Store};
 use crate::compiled::shred::Members;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -147,21 +147,18 @@ impl<'a> Domain<'a> {
 
     fn packed(records: &Records<'a>, projection: Option<&Projection>) -> Data<'a> {
         let count = records.count();
+        let keep = |path: &str| projection.is_none_or(|p| p.includes(path));
         let fields = records
             .fields()
             .iter()
-            .filter(|(name, _, _)| {
-                projection.is_none_or(|p| p.includes(&DotPath::escape(name.as_str())))
-            })
-            .map(|(name, leaf, mask)| {
-                (
-                    Key::from(DotPath::escape(name.as_str()).as_ref()),
-                    if Bits::full(mask, 0, count) {
-                        leaf.clone()
-                    } else {
-                        Leaf::masked(leaf.clone(), mask)
-                    },
-                )
+            .filter(|(path, _, _)| keep(path.as_str()))
+            .map(|(path, leaf, mask)| {
+                let value = if Bits::full(mask, 0, count) {
+                    leaf.clone()
+                } else {
+                    Leaf::masked(leaf.clone(), mask)
+                };
+                (Key::from(path.as_str()), value)
             })
             .collect();
         let mut children = Data::from_fields(count, fields);
@@ -170,15 +167,8 @@ impl<'a> Domain<'a> {
                 records
                     .ordered_fields()
                     .iter()
-                    .filter(|(key, _, _)| {
-                        projection.is_none_or(|p| p.includes(&DotPath::escape(key.as_str())))
-                    })
-                    .map(|(key, _, mask)| {
-                        (
-                            Key::from(DotPath::escape(key.as_str()).as_ref()),
-                            mask.clone(),
-                        )
-                    })
+                    .filter(|(path, _, _)| keep(path.as_str()))
+                    .map(|(path, _, mask)| (Key::from(path.as_str()), mask.clone()))
                     .collect(),
             );
         }
@@ -205,24 +195,32 @@ impl<'a> Domain<'a> {
         }
     }
 
-    fn plain(item: &Variable, named: bool) -> bool {
+    fn plain(item: &Variable, named: bool, last: &Cell<Option<u64>>) -> bool {
         let Variable::Object(object) = item else {
             return false;
         };
         let object = object.borrow();
-        let plain = object.keys().all(|key| DotPath::plain(key.as_str()));
-        plain && (!named || !object.is_empty())
+        let shape = object.shape_id();
+        if shape.is_some() && last.get() == shape {
+            return true;
+        }
+        if named && object.is_empty() || !object.keys().all(|key| DotPath::plain(key.as_str())) {
+            return false;
+        }
+        last.set(shape);
+        true
     }
 
     // A physical list can itself contain dynamic children. Named scopes
     // also need a distinct receiver for a null item (it cannot be written).
     fn irregular(leaf: &Leaf<'a>, named: bool, row: Option<usize>) -> bool {
         let live = |len| row.and_then(|at| Self::span(leaf, at, len));
+        let last = Cell::new(None);
         let cells = |column: Column<'_>| match column.values {
             Values::Any(values) => {
                 row.is_none()
                     || live(values.len()).is_some_and(|(a, b)| {
-                        (a..b).any(|i| !column.valid(i) || !Self::plain(&values[i], named))
+                        (a..b).any(|i| !column.valid(i) || !Self::plain(&values[i], named, &last))
                     })
             }
             Values::Struct { len, .. } if named && column.validity.is_some() => {
@@ -255,6 +253,7 @@ impl<'a> Domain<'a> {
         {
             return Vec::new();
         }
+        let last = Cell::new(None);
         let class = |row| {
             let Some((base, at)) = Self::origin(leaf, row) else {
                 return Source::Objects;
@@ -267,11 +266,7 @@ impl<'a> Domain<'a> {
             }
             match base.get(at) {
                 Variable::Array(items) => {
-                    let objects = if named {
-                        Self::independent(&items, 2)
-                    } else {
-                        items.borrow().iter().all(|v| Self::plain(v, false))
-                    };
+                    let objects = items.borrow().iter().all(|v| Self::plain(v, named, &last));
                     if objects {
                         Source::Objects
                     } else {
@@ -340,57 +335,118 @@ impl<'a> Domain<'a> {
         Some((start.min(len), end.min(len)))
     }
 
-    // Promote only private, unaliased lists. Test ownership before gathering
-    // rows, since the gather itself holds another reference to every item.
-    // A second reference at any level can observe an in-place write. Keep
-    // such receivers in their original form, including repeated members.
-    pub(super) fn exclusive_slot<'s>(parent: &'s Data<'_>, path: &str) -> Option<&'s [Variable]> {
-        let mut leaf = &parent
-            .fields
-            .iter()
-            .find(|(key, _)| key.as_ref() == path)?
-            .1;
-        if let Leaf::Masked(mask) = leaf {
-            if Rc::strong_count(mask) != 1 {
+    // A struct list has no object handles for the item shells, even when
+    // one of its fields contains an opaque value.
+    pub(super) fn fields_only(leaf: &Leaf<'_>) -> bool {
+        leaf.base().is_some_and(|base| match base {
+            Leaf::Records(_) => true,
+            Leaf::Input(input) => input
+                .column
+                .resolved()
+                .items()
+                .is_some_and(|child| matches!(child.values, Values::Struct { .. })),
+            _ => false,
+        })
+    }
+
+    pub(super) fn can_forward(leaf: &Leaf<'a>) -> bool {
+        Self::fields_only(leaf)
+            && leaf
+                .base()
+                .is_some_and(|base| !Self::irregular(base, true, None))
+    }
+
+    // Inspect the selected span of an Any child directly. Asking the list
+    // for its value would allocate an array and clone every child handle.
+    fn objects<T>(
+        leaf: &Leaf<'a>,
+        row: usize,
+        visit: impl FnOnce(Option<&Variable>, &[Variable]) -> T,
+    ) -> Option<T> {
+        let (base, at) = Self::origin(leaf, row)?;
+        if let Some(child) = base.borrowed().and_then(|col| col.items()) {
+            let Values::Any(values) = child.values else {
+                return None;
+            };
+            let (a, b) = Self::span(base, at, values.len())?;
+            if child.validity.is_some() && (a..b).any(|i| !child.valid(i)) {
                 return None;
             }
-            leaf = mask.parts().0;
+            return Some(visit(None, values.get(a..b)?));
         }
-        let Leaf::Any(arrays) = leaf else { return None };
-        (Rc::strong_count(arrays) == 1).then_some(arrays)
+        if !base.stable_cells() {
+            return None;
+        }
+        let value = base.get(at);
+        let Variable::Array(items) = &value else {
+            return None;
+        };
+        let items = items.borrow();
+        Some(visit(Some(&value), &items))
     }
 
-    fn independent(items: &Rc<RefCell<Vec<Variable>>>, handles: usize) -> bool {
-        (items.borrow().is_empty() || Rc::strong_count(items) == handles)
-            && items.borrow().iter().all(|item| {
-                let Variable::Object(object) = item else {
-                    return false;
-                };
-                Rc::strong_count(object) == 1
-                    && object.borrow().iter().all(|(key, value)| {
-                        DotPath::plain(key)
-                            && !matches!(value, Variable::Array(_) | Variable::Object(_))
-                    })
-            })
-    }
-
-    pub(super) fn exclusive_records(parent: &Data<'_>, path: &str) -> bool {
-        if let Some((_, leaf @ Leaf::Stitched(_))) =
-            parent.fields.iter().find(|(key, _)| key.as_ref() == path)
-        {
-            return (0..parent.rows).all(|row| match leaf.get(row) {
-                Variable::Null => true,
-                Variable::Array(items) => Self::independent(&items, 2),
-                _ => false,
-            });
+    // Before any store or copy, pack only complete, independent parents.
+    // Retain the other physical sources, their original positions and masks.
+    // Split sparse layouts before issuing any expression or effect.
+    pub(super) fn promote(
+        leaf: &Leaf<'a>,
+        observed: impl Fn(usize, &super::identity::Handles) -> bool,
+    ) -> Option<Leaf<'a>> {
+        if Self::fields_only(leaf) {
+            return None;
         }
-        Self::exclusive_slot(parent, path).is_some_and(|arrays| {
-            arrays.iter().all(|array| match array {
-                Variable::Null => true,
-                Variable::Array(items) => Self::independent(items, 1),
-                _ => false,
+        let mut ends = vec![0i32];
+        let mut keep = Vec::new();
+        for row in 0..leaf.len() {
+            let len = Self::objects(leaf, row, |list, items| {
+                super::identity::independent(list, items, |ids| observed(row, ids))
+                    .then_some(items.len())
             })
-        })
+            .flatten();
+            if let Some(len) = len {
+                ends.push(ends.last()?.checked_add(i32::try_from(len).ok()?)?);
+                keep.push(row);
+            }
+        }
+        if keep.is_empty() {
+            return None;
+        }
+        let mut parts = vec![leaf.clone()];
+        let mut at = Vec::new();
+        let mut pending = vec![(0, keep.len())];
+        while let Some((start, end)) = pending.pop() {
+            let count = (ends[end] - ends[start]) as usize;
+            let mut members = Members::new(count);
+            let rows = &keep[start..end];
+            if !rows.iter().all(|&row| {
+                Self::objects(leaf, row, |_, items| {
+                    items.iter().all(|item| members.push(item, |_| true))
+                }) == Some(true)
+            }) {
+                if rows.len() > 1 {
+                    let middle = start + rows.len() / 2;
+                    pending.extend([(middle, end), (start, middle)]);
+                }
+                continue;
+            }
+            let (fields, order) = Self::members(count, members).record_fields();
+            let offsets: Vec<_> = ends[start..=end].iter().map(|n| n - ends[start]).collect();
+            let records = Leaf::Records(Rc::new(
+                Records::new(rows.len(), offsets, Bits::ones(rows.len()), fields, None)
+                    .with_order(order),
+            ));
+            if rows.len() == leaf.len() {
+                return Some(records);
+            }
+            if at.is_empty() {
+                at.extend((0..leaf.len()).map(|row| (0, row)));
+            }
+            for (i, &row) in rows.iter().enumerate() {
+                at[row] = (parts.len(), i);
+            }
+            parts.push(records);
+        }
+        (!at.is_empty()).then(|| Leaf::stitched(parts, at.into()))
     }
 
     pub(super) fn singleton(&self, row: usize) -> bool {
@@ -455,15 +511,6 @@ impl<'a> Domain<'a> {
                     invalid.push(row);
                 }
             }
-            // get() owns the second array handle. Shared and repeated
-            // receivers stay live even if adjacent parents are independent.
-            let borrow = borrow
-                && (!singleton
-                    || (0..rows).all(|row| match leaf.get(row) {
-                        Variable::Null => true,
-                        Variable::Array(items) => Self::independent(&items, 2),
-                        _ => false,
-                    }));
             Self::dynamic(leaf, &layout, singleton, borrow, projection)
         };
         let (offsets, valid, pick) = layout.finish(items.rows);
@@ -476,11 +523,20 @@ impl<'a> Domain<'a> {
                     .and_then(Leaf::borrowed)
                     .is_some_and(|col| matches!(col.values, Values::Any(_)))
             }) {
-                let mut members = Members::new(items.rows);
-                if (0..items.rows).all(|i| {
-                    members.push(&root.get(i), |k| projection.is_none_or(|p| p.includes(k)))
-                }) {
-                    items = Self::members(items.rows, members);
+                let visit = |accept: &mut dyn FnMut(&Variable) -> bool| {
+                    if let Some(Column {
+                        values: Values::Any(values),
+                        validity: None,
+                    }) = root.borrowed()
+                    {
+                        if let Some(values) = values.get(..items.rows) {
+                            return values.iter().all(accept);
+                        }
+                    }
+                    (0..items.rows).all(|i| accept(&root.get(i)))
+                };
+                if let Some(fields) = Self::fields(items.rows, projection, visit) {
+                    items = fields;
                 }
             }
         }
@@ -505,6 +561,62 @@ impl<'a> Domain<'a> {
         data
     }
 
+    // A shared object shape resolves field positions once. Populate
+    // final Lane buffers directly from those slots, without a temporary
+    // matrix of Variables, null masks or a name search per item. No
+    // expression has run if a second shape requires general packing.
+    fn fields(
+        count: usize,
+        projection: Option<&Projection>,
+        visit: impl Fn(&mut dyn FnMut(&Variable) -> bool) -> bool,
+    ) -> Option<Data<'a>> {
+        let mut shape = None;
+        let mut columns = Vec::new();
+        if visit(&mut |item| {
+            let Variable::Object(object) = item else {
+                return false;
+            };
+            let object = object.borrow();
+            let Some((layout, values)) = object.slots() else {
+                return false;
+            };
+            if let Some(id) = shape {
+                if id != layout.id() {
+                    return false;
+                }
+            } else {
+                shape = Some(layout.id());
+                for (index, key) in layout.keys().iter().enumerate() {
+                    let name = key.as_str();
+                    if !DotPath::plain(name) {
+                        return false;
+                    }
+                    if projection.is_none_or(|p| p.includes(name)) {
+                        columns.push((index, Key::from(name), ColumnBuilder::with_capacity(count)));
+                    }
+                }
+            }
+            for (index, _, column) in &mut columns {
+                match &values[*index] {
+                    Variable::Null => column.push_any(Variable::Null),
+                    value => column.push_variable(value.clone()),
+                }
+            }
+            true
+        }) {
+            Census::domain("list dynamic fields", count, 0);
+            Census::domain("list bound slots", columns.len(), 0);
+            let fields = columns
+                .into_iter()
+                .map(|(_, key, column)| (key, Leaf::typed(column.finish())))
+                .collect();
+            return Some(Data::from_fields(count, fields));
+        }
+        let mut members = Members::new(count);
+        visit(&mut |item| members.push(item, |k| projection.is_none_or(|p| p.includes(k))))
+            .then(|| Self::members(count, members))
+    }
+
     fn dynamic(
         leaf: &Leaf<'a>,
         layout: &Layout,
@@ -523,9 +635,8 @@ impl<'a> Domain<'a> {
                 })
         };
         if borrow {
-            let mut members = Members::new(count);
-            if visit(&mut |item| members.push(item, |k| projection.is_none_or(|p| p.includes(k)))) {
-                return Self::members(count, members);
+            if let Some(fields) = Self::fields(count, projection, visit) {
+                return fields;
             }
         }
         // An irregular receiver can fault on a name read. A writable one
@@ -555,13 +666,7 @@ impl<'a> Domain<'a> {
     // Keep disjoint requests together even when one row has duplicates.
     pub(super) fn conflicts(&self, writes: &[super::effects::Target]) -> Vec<Rc<[usize]>> {
         use super::identity::{self, Handles};
-        if self.items.rows <= 1
-            || !self
-                .items
-                .fields
-                .iter()
-                .any(|(_, leaf)| super::data::contains_handles(leaf))
-        {
+        if self.items.rows <= 1 {
             return Vec::new();
         }
         let candidates = identity::Candidates::new(&self.items, writes);

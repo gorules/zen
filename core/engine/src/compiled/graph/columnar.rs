@@ -385,6 +385,7 @@ impl CompiledGraph {
                 options,
                 &mut services,
                 history,
+                true,
             )
             .await;
         let errors: Vec<_> = run

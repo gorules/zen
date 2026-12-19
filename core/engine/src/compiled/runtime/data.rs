@@ -6,6 +6,7 @@ use super::Key;
 use crate::compiled::core::list::Positions;
 use crate::compiled::leaf::{Bits, Field, Leaf};
 use crate::compiled::merge::{self, Merge};
+use ahash::{HashMap, HashSet};
 use std::rc::Rc;
 use zen_expression::lane::{Column, Columns, Values};
 use zen_expression::Variable;
@@ -14,6 +15,7 @@ use zen_types::symbol::Symbol;
 
 type Mask = Rc<[u64]>;
 type Order = Vec<(Key, Mask)>;
+type Locations = Rc<[(usize, usize)]>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Data<'a> {
@@ -40,6 +42,44 @@ pub(super) fn absent<'a>(rows: usize) -> Leaf<'a> {
 
 fn head(key: &str) -> &str {
     key.split_once('.').map_or(key, |(first, _)| first)
+}
+
+// Resolve struct eligibility on the original paths, then collisions on
+// the escaped physical paths. Duplicate declarations only count in the
+// latter pass. Tiny records can compare their inline keys directly.
+fn overlaps<'k>(keys: impl Iterator<Item = &'k str>, duplicates: bool) -> HashSet<&'k str> {
+    let mut affected = HashSet::default();
+    let mut inline = smallvec::SmallVec::<[&str; 8]>::new();
+    if keys
+        .size_hint()
+        .1
+        .is_some_and(|n| n <= inline.inline_size())
+    {
+        for key in keys {
+            for &other in &inline {
+                if (duplicates || key != other) && DotPath::overlaps(key, other) {
+                    affected.extend([key, other]);
+                }
+            }
+            inline.push(key);
+        }
+        return affected;
+    }
+    let mut names = HashSet::default();
+    names.reserve(keys.size_hint().0);
+    for key in keys {
+        if !names.insert(key) && duplicates {
+            affected.insert(key);
+        }
+    }
+    for &key in &names {
+        for (end, _) in key.match_indices('.') {
+            if names.contains(&key[..end]) {
+                affected.extend([key, &key[..end]]);
+            }
+        }
+    }
+    affected
 }
 
 fn below<'k>(key: &'k str, path: &str) -> Option<&'k str> {
@@ -99,7 +139,8 @@ impl<'a> Data<'a> {
 
     pub fn input(columns: &Columns<'a>) -> Self {
         let rows = columns.rows;
-        let mut fields = Vec::with_capacity(columns.iter().count());
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut nested = None;
         for (key, col) in columns.iter() {
             // A guaranteed-present child preserves the parent's existence
             // without a synthetic validity field. Retain nullable and empty
@@ -111,9 +152,9 @@ impl<'a> Data<'a> {
             {
                 if len == rows
                     && inner.iter().any(|(_, field)| field.validity.is_none())
-                    && !columns
-                        .iter()
-                        .any(|(other, _)| other != key && DotPath::overlaps(key, other))
+                    && !nested
+                        .get_or_insert_with(|| overlaps(columns.iter().map(|(k, _)| *k), false))
+                        .contains(*key)
                 {
                     fields.extend(inner.iter().map(|(name, field)| {
                         let path = format!("{}.{}", key, DotPath::escape(name));
@@ -127,31 +168,39 @@ impl<'a> Data<'a> {
         let mut input = Self::from_fields(rows, fields);
         // Resolve overlapping external paths once, in declaration order. A
         // collision only requires the affected subtree to be materialized.
-        let mut conflicts = Vec::new();
-        for (i, (key, _)) in input.fields.iter().enumerate() {
-            if input.fields[..i]
-                .iter()
-                .any(|(k, _)| DotPath::overlaps(k, key))
-            {
-                let root = head(key);
-                if !conflicts.contains(&root) {
-                    conflicts.push(root);
-                }
+        let conflicts = overlaps(input.fields.iter().map(|(k, _)| k.as_ref()), true);
+        if conflicts.is_empty() {
+            return input;
+        }
+        let mut layers = HashMap::<Key, Vec<usize>>::default();
+        for key in conflicts {
+            layers.entry(head(key).into()).or_default();
+        }
+        input.resolve_layers(layers);
+        input
+    }
+
+    fn resolve_layers(&mut self, mut layers: HashMap<Key, Vec<usize>>) {
+        let rows = self.rows;
+        for (i, (key, _)) in self.fields.iter().enumerate() {
+            if let Some(group) = layers.get_mut(head(key)) {
+                group.push(i);
             }
         }
-        let conflicts: Vec<Key> = conflicts.into_iter().map(Key::from).collect();
-        for root in conflicts {
+        layers.retain(|_, group| !group.is_empty());
+        for (root, group) in &layers {
             let mut present = vec![0; rows.div_ceil(64)];
             let values = (0..rows)
                 .map(|row| {
                     let mut current: Option<Variable> = None;
-                    for (key, leaf) in &input.fields {
-                        if !DotPath::within(key, &root) || !leaf.present_at(row) {
+                    for &slot in group {
+                        let (key, leaf) = &self.fields[slot];
+                        if !leaf.present_at(row) {
                             continue;
                         }
                         Bits::on(&mut present, row);
                         let value = leaf.get(row).deep_clone();
-                        if let Some(path) = DotPath::tail(key, &root) {
+                        if let Some(path) = DotPath::tail(key, root) {
                             current
                                 .get_or_insert_with(Variable::empty_object)
                                 .escaped_insert(path, value);
@@ -164,17 +213,14 @@ impl<'a> Data<'a> {
                 .collect();
             // A layered input can declare the receiver before or after
             // its descendants. Replace all layers at their first position.
-            let at = input
-                .fields
-                .iter()
-                .position(|(k, _)| DotPath::within(k, &root))
-                .unwrap();
-            input.fields.retain(|(k, _)| !DotPath::within(k, &root));
-            input
-                .fields
-                .insert(at, (root, masked(Leaf::Any(values), present)));
+            self.fields[group[0]] = (root.clone(), masked(Leaf::Any(values), present));
         }
-        input
+        let mut i = 0;
+        self.fields.retain(|(key, _)| {
+            let keep = layers.get(head(key)).is_none_or(|group| group[0] == i);
+            i += 1;
+            keep
+        });
     }
 
     pub(super) fn root(&self) -> Option<&Leaf<'a>> {
@@ -195,11 +241,26 @@ impl<'a> Data<'a> {
         }
         let mut result = Variable::empty_object();
         if let Some(order) = &self.order {
-            for (key, bits) in order {
+            // Ranks normally coincide with physical slots. Build a local
+            // lookup only if this row observes a split or reordered slot.
+            let mut lookup = None;
+            for (slot, (key, bits)) in order.iter().enumerate() {
                 if !Bits::get(bits, row) {
                     continue;
                 }
-                if let Some((_, leaf)) = self.fields.iter().find(|(k, _)| k == key) {
+                let leaf = match self.fields.get(slot) {
+                    Some((actual, leaf)) if actual == key => Some(leaf),
+                    _ => lookup
+                        .get_or_insert_with(|| {
+                            self.fields
+                                .iter()
+                                .map(|(k, v)| (k.as_ref(), v))
+                                .collect::<HashMap<_, _>>()
+                        })
+                        .get(key.as_ref())
+                        .copied(),
+                };
+                if let Some(leaf) = leaf {
                     result.escaped_insert(key, leaf.get(row));
                 }
             }
@@ -273,6 +334,11 @@ impl<'a> Data<'a> {
     }
 
     fn aggregate(&self, path: &str) -> Leaf<'a> {
+        crate::compiled::census::Census::domain(
+            "record aggregate",
+            self.rows,
+            size_of::<Variable>(),
+        );
         let data = self.project(path);
         let mut present = vec![0; self.rows.div_ceil(64)];
         let values = (0..self.rows)
@@ -454,6 +520,7 @@ impl<'a> Data<'a> {
         &mut self,
         at: &Rc<[usize]>,
         part: Self,
+        mut index: Option<&mut super::bindings::Index>,
         writes: impl Fn(&str) -> bool,
     ) {
         // A projected writer never owns the caller's whole record, even
@@ -484,11 +551,14 @@ impl<'a> Data<'a> {
             if !writes(&key) {
                 continue;
             }
-            let old = self
-                .fields
-                .iter()
-                .find(|(k, _)| k == &key)
-                .map(|(_, leaf)| leaf);
+            let old = if let Some(index) = &index {
+                index.slot(&key).map(|slot| &self.fields[slot].1)
+            } else {
+                self.fields
+                    .iter()
+                    .find(|(k, _)| k == &key)
+                    .map(|(_, leaf)| leaf)
+            };
             if let Some(previous) = old {
                 if dense && value.same(previous) {
                     continue;
@@ -517,7 +587,11 @@ impl<'a> Data<'a> {
             count += 1;
             #[cfg(test)]
             keys.push(key.clone());
-            self.replace(key, value);
+            if let Some(index) = index.as_deref_mut() {
+                index.store(self, key, value);
+            } else {
+                self.replace(key, value);
+            }
         }
         if let Some(order) = part.order {
             let slots = self.order.as_mut().unwrap();
@@ -634,6 +708,110 @@ impl<'a> Data<'a> {
         self
     }
 
+    // Each group at a control-flow join owns disjoint output positions.
+    // Merge insertion masks by local rank and key, then weave once. In
+    // particular, never rescan previous groups' order masks for a new row.
+    pub(super) fn projections(rows: usize, groups: Vec<(Rc<[usize]>, Self)>) -> Self {
+        use crate::compiled::census::Census;
+        if groups.len() < 2 {
+            return Self::weave(rows, groups);
+        }
+        Census::domain("join groups", groups.len(), 0);
+        let mut index = HashMap::default();
+        let mut columns = Vec::<(Key, Vec<(usize, Leaf<'a>)>)>::new();
+        let mut conflict = false;
+        let mut inputs = 0;
+        for (group, (at, part)) in groups.iter().enumerate() {
+            debug_assert_eq!(part.rows, at.len());
+            for (key, leaf) in &part.fields {
+                let field = *index.entry(key.clone()).or_insert_with(|| {
+                    columns.push((key.clone(), Vec::new()));
+                    columns.len() - 1
+                });
+                let sources = &mut columns[field].1;
+                conflict |= key.is_empty() || sources.last().is_some_and(|(g, _)| *g == group);
+                sources.push((group, leaf.clone()));
+                inputs += 1;
+            }
+        }
+        if conflict || !overlaps(index.keys().map(|k| k.as_ref()), false).is_empty() {
+            // Opaque values, duplicates and parent/child conflicts need scatter's
+            // receiver normalization. Never treat those as missing fields.
+            let mut result = Self::empty(rows);
+            for (at, part) in groups {
+                result.scatter(&at, part);
+            }
+            return result;
+        }
+        Census::domain("join source fields", inputs, size_of::<Leaf>());
+        if Self::aligned(&groups) {
+            return Self::weave(rows, groups);
+        }
+        let mut slots = HashMap::<(usize, Key), Vec<u64>>::default();
+        for (at, part) in &groups {
+            let mut insert = |rank, key: &Key, i| {
+                let bits = slots
+                    .entry((rank, key.clone()))
+                    .or_insert_with(|| vec![0; rows.div_ceil(64)]);
+                Bits::on(bits, at[i]);
+            };
+            if let Some(order) = &part.order {
+                for (rank, (key, mask)) in order.iter().enumerate() {
+                    for i in Bits::rows(mask).take_while(|&i| i < part.rows) {
+                        insert(rank, key, i);
+                    }
+                }
+            } else {
+                for (rank, (key, leaf)) in part.fields.iter().enumerate() {
+                    for i in 0..part.rows {
+                        if leaf.present_at(i) {
+                            insert(rank, key, i);
+                        }
+                    }
+                }
+            }
+        }
+        Census::domain(
+            "join order slots",
+            slots.len(),
+            rows.div_ceil(64) * size_of::<u64>(),
+        );
+        let mut slots: Vec<_> = slots.into_iter().collect();
+        slots.sort_unstable_by_key(|((rank, _), _)| *rank);
+        let mut result = Self::empty(rows);
+        let (locations, gaps) = result.weave_positions(&groups);
+        let mut missing: Vec<_> = groups.iter().map(|(_, part)| absent(part.rows)).collect();
+        if gaps {
+            missing.push(absent(1));
+        }
+        for (key, parts) in columns {
+            let leaf = if let [(group, leaf)] = parts.as_slice() {
+                Leaf::scattered(leaf.clone(), groups[*group].0.clone(), rows)
+            } else {
+                let mut sources = missing.clone();
+                for (group, leaf) in parts {
+                    sources[group] = leaf;
+                }
+                Leaf::stitched(sources, locations.clone())
+            };
+            result.fields.push((key, leaf));
+        }
+        result.order = Some(slots.into_iter().map(|((_, k), m)| (k, m.into())).collect());
+        result
+    }
+
+    fn aligned(waves: &[(Rc<[usize]>, Self)]) -> bool {
+        waves.iter().all(|(_, part)| {
+            part.order.is_none()
+                && waves[0]
+                    .1
+                    .fields
+                    .iter()
+                    .map(|(k, _)| k)
+                    .eq(part.fields.iter().map(|(k, _)| k))
+        })
+    }
+
     // Execution waves are disjoint. Locate every result once, then share
     // that mapping across the output fields. Scattering every ordinal back
     // into a full column would do quadratic work for a single long list.
@@ -651,14 +829,7 @@ impl<'a> Data<'a> {
             return result;
         }
         let first = &waves[0].1;
-        if waves.iter().any(|(_, part)| {
-            part.order.is_some()
-                || !first
-                    .fields
-                    .iter()
-                    .map(|(k, _)| k)
-                    .eq(part.fields.iter().map(|(k, _)| k))
-        }) {
+        if !Self::aligned(&waves) {
             // Different object layouts require the actual per-item key order
             // at publication. No input fields or earlier stages are rebuilt.
             let mut items = vec![Variable::Null; rows];
@@ -669,8 +840,23 @@ impl<'a> Data<'a> {
             }
             return Self::whole(items);
         }
-        let mut locations = vec![(waves.len(), 0); rows];
-        let mut nulls = vec![0; rows.div_ceil(64)];
+        let mut values = Self::empty(rows);
+        let (locations, gaps) = values.weave_positions(&waves);
+        for (i, (key, _)) in first.fields.iter().enumerate() {
+            let mut sources: Vec<_> = waves.iter().map(|(_, d)| d.fields[i].1.clone()).collect();
+            if gaps {
+                sources.push(absent(1));
+            }
+            values
+                .fields
+                .push((key.clone(), Leaf::stitched(sources, locations.clone())));
+        }
+        values
+    }
+
+    fn weave_positions(&mut self, waves: &[(Rc<[usize]>, Self)]) -> (Locations, bool) {
+        let mut locations = vec![(waves.len(), 0); self.rows];
+        let mut nulls = vec![0; self.rows.div_ceil(64)];
         let mut count = 0;
         for (index, (positions, part)) in waves.iter().enumerate() {
             count += positions.len();
@@ -681,21 +867,10 @@ impl<'a> Data<'a> {
                 }
             }
         }
-        let locations: Rc<[_]> = locations.into();
-        let mut values = Self::empty(rows);
-        for (i, (key, _)) in first.fields.iter().enumerate() {
-            let mut sources: Vec<_> = waves.iter().map(|(_, d)| d.fields[i].1.clone()).collect();
-            if count < rows {
-                sources.push(absent(1));
-            }
-            values
-                .fields
-                .push((key.clone(), Leaf::stitched(sources, locations.clone())));
-        }
         if !Bits::none(&nulls) {
-            values.nulls = Some(nulls.into());
+            self.nulls = Some(nulls.into());
         }
-        values
+        (locations.into(), count < self.rows)
     }
 
     // Each output position chooses exactly one input row. All fields share
@@ -822,6 +997,14 @@ impl<'a> Data<'a> {
             .fields
             .iter()
             .position(|(k, _)| DotPath::within(k, &key));
+        self.replace_at(key, value, index);
+    }
+
+    // Independent writer layouts already know whether the key is present.
+    // Keep a single implementation of presence and insertion-order updates.
+    pub(super) fn replace_at(&mut self, key: Key, value: Leaf<'a>, index: Option<usize>) {
+        debug_assert!(!key.is_empty());
+        debug_assert_eq!(value.len(), self.rows);
         if let Some(i) = index {
             let old = &self.fields[i];
             if old.0 != key {
@@ -858,10 +1041,15 @@ impl<'a> Data<'a> {
                     .zip(previous.iter())
                     .map(|(n, p)| n & !p)
                     .collect();
-                if self.order.is_some() || !Bits::none(&added) {
+                let removed = previous.iter().zip(next.iter()).any(|(p, n)| p & !n != 0);
+                // Updating a live slot or filling absent rows leaves every
+                // existing order mask intact. Only deletions need to revisit it.
+                if self.order.is_some() && removed || !Bits::none(&added) {
                     let mut slots = self.order.take().unwrap_or_else(|| self.slots());
-                    for (_, mask) in slots.iter_mut().filter(|(k, _)| k == &key) {
-                        Bits::and(Rc::make_mut(mask), &next);
+                    if removed {
+                        for (_, mask) in slots.iter_mut().filter(|(k, _)| k == &key) {
+                            Bits::and(Rc::make_mut(mask), &next);
+                        }
                     }
                     if !Bits::none(&added) {
                         slots.push((key.clone(), added.into()));
@@ -1168,6 +1356,12 @@ impl<'a> Data<'a> {
                 1
             } else {
                 let a = old.get(row);
+                if matches!(patch, Leaf::Records(r) if r.replaces(row, &a)) {
+                    crate::compiled::census::Census::domain("list structural replacement", 1, 0);
+                    positions.push((1, row));
+                    all_old = false;
+                    continue;
+                }
                 let b = patch.get(row);
                 if a.is_object() && b.is_object() {
                     positions.push((2, changes.len()));
@@ -1466,39 +1660,65 @@ impl<'a> Data<'a> {
     }
 
     pub(super) fn record_fields(&self) -> (Vec<Field<'a>>, Option<Vec<Field<'a>>>) {
-        // A Records field is a literal member, never a dotted path. Fold
-        // nested members of the same receiver together, keeping its siblings
-        // in column storage and retaining the first slot on each row.
+        // Ordinary writers and lookup scatter already resolve overlaps.
+        // Hand-built physical layouts can also declare a receiver beside
+        // its descendants. Resolve those layers in insertion order before
+        // a struct consumer sees them as independent paths.
         if self.fields.iter().any(|(key, _)| key.contains('.')) {
-            let mut packed = self.clone();
-            for (key, _) in &self.fields {
-                if let Some((root, _)) = key.split_once('.') {
-                    packed.normalize(root);
+            let conflicts = overlaps(self.fields.iter().map(|(k, _)| k.as_ref()), true);
+            if !conflicts.is_empty() {
+                let mut layers = HashMap::<Key, Vec<usize>>::default();
+                for key in conflicts {
+                    layers.entry(head(key).into()).or_default();
                 }
+                let mut data = self.clone();
+                let mut slots = data.slots();
+                if data.order.is_some() {
+                    let leaves: HashMap<_, _> = self.fields.iter().map(|(k, l)| (k, l)).collect();
+                    data.fields.retain(|(k, _)| !layers.contains_key(head(k)));
+                    data.fields.extend(slots.iter().filter_map(|(k, mask)| {
+                        if !layers.contains_key(head(k)) {
+                            return None;
+                        }
+                        let leaf = (*leaves.get(k)?).clone();
+                        Some((k.clone(), Leaf::masked(leaf, mask)))
+                    }));
+                }
+                let mut seen = HashMap::<Key, Vec<u64>>::default();
+                for (key, mask) in &mut slots {
+                    if let Some((root, _)) = layers.get_key_value(head(key)) {
+                        *key = root.clone();
+                        let taken = seen
+                            .entry(root.clone())
+                            .or_insert_with(|| vec![0; mask.len()]);
+                        for (active, used) in Rc::make_mut(mask).iter_mut().zip(taken) {
+                            *active &= !*used;
+                            *used |= *active;
+                        }
+                    }
+                }
+                data.resolve_layers(layers);
+                data.order = Some(slots);
+                return data.record_fields();
             }
-            return packed.record_fields();
         }
-        let columns = self
+        // Keep the same escaped paths as the register file. A projection
+        // can reopen a single descendant without resolving any of its siblings.
+        let columns: Vec<_> = self
             .fields
             .iter()
-            .map(|(key, leaf)| {
-                (
-                    Symbol::from(DotPath::unescape(key).as_ref()),
-                    leaf.clone(),
-                    exact(leaf),
-                )
-            })
+            .map(|(key, leaf)| (Symbol::from(key.as_ref()), leaf.clone(), exact(leaf)))
             .collect();
         let order = self.order.as_ref().map(|slots| {
+            let indices: HashMap<_, _> = columns
+                .iter()
+                .map(|(name, leaf, _)| (name.as_str(), (name, leaf)))
+                .collect();
             slots
                 .iter()
                 .filter_map(|(key, bits)| {
-                    let (_, leaf) = self.fields.iter().find(|(k, _)| k == key)?;
-                    Some((
-                        Symbol::from(DotPath::unescape(key).as_ref()),
-                        leaf.clone(),
-                        bits.clone(),
-                    ))
+                    let &(name, leaf) = indices.get(key.as_ref())?;
+                    Some((name.clone(), leaf.clone(), bits.clone()))
                 })
                 .collect()
         });
@@ -1527,6 +1747,10 @@ pub(super) fn contains_handles(leaf: &Leaf<'_>) -> bool {
             .any(|(_, leaf, _)| contains_handles(leaf)),
         Leaf::List(list) => contains_handles(&list.child),
         Leaf::Input(input) => dynamic(input.column),
+        // A sparse hit may select an explicit null or an absent slot in
+        // an otherwise numeric column. Inspect its sources without asking
+        // the enclosing record list for materialized cells.
+        Leaf::Scattered(_) | Leaf::Stitched(_) | Leaf::Typed(_) => leaf.any_storage(dynamic),
         Leaf::Any(values) => values
             .iter()
             .any(|v| matches!(v, Variable::Object(_) | Variable::Array(_))),
@@ -1640,6 +1864,46 @@ fn relink(value: &Variable, changes: &mut Changes) -> Variable {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn disjoint_projections_keep_local_order_nulls_gaps_and_shared_receivers() {
+        let object = Variable::from(json!({"n": 5}));
+        let leaf = Leaf::Any(Rc::from([object.clone(), object]));
+        let mut first = Data::from_fields(
+            2,
+            vec![
+                ("obj".into(), leaf.clone()),
+                ("copy".into(), leaf),
+                ("empty".into(), Leaf::nulls(2)),
+            ],
+        );
+        first.order = Some(vec![
+            ("empty".into(), Rc::from([1])),
+            ("obj".into(), Rc::from([u64::MAX])),
+            ("copy".into(), Rc::from([3])),
+            ("empty".into(), Rc::from([2])),
+        ]);
+        let mut second = Data::one("obj".into(), Leaf::nulls(2));
+        second.nulls = Some(Rc::from([1]));
+        let groups: Vec<(Rc<[usize]>, _)> =
+            vec![(Rc::from([1, 65]), first), (Rc::from([64, 3]), second)];
+        let mut reference = Data::empty(67);
+        for (at, part) in &groups {
+            reference.scatter(at, part.clone());
+        }
+        let result = Data::projections(67, groups);
+        for row in 0..67 {
+            assert_eq!(result.row(row).to_string(), reference.row(row).to_string());
+        }
+        assert_eq!(result.row(64), Variable::Null);
+        assert_eq!(result.row(3).to_value(), json!({"obj":null}));
+        assert!(!result.read("obj").present_at(66));
+        let row = result.row(65);
+        assert!(Rc::ptr_eq(
+            &row.dot("obj").unwrap().as_object().unwrap(),
+            &row.dot("copy").unwrap().as_object().unwrap(),
+        ));
+    }
 
     #[test]
     fn reconverging_updates_keep_unwritten_fields_and_sparse_rows() {
@@ -1756,6 +2020,38 @@ mod tests {
         let reduced = Data::join(&[data], true);
         assert_eq!(reduced.row(0).to_value(), json!({"k":1}));
         assert_eq!(reduced.row(1).to_value(), json!({}));
+    }
+
+    #[test]
+    fn layered_inputs_keep_declaration_order_across_disjoint_conflicts() {
+        let base = [Variable::from(json!({"a": 0}))];
+        for extra in [0, 32] {
+            let cold: Vec<_> = (0..extra).map(|i| format!("wide.k{i}")).collect();
+            let mut columns = Columns::new(1)
+                .column("p.first", Column::new(Values::I64(&[1])))
+                .column("n", Column::new(Values::I64(&[2])))
+                .column("q", Column::new(Values::Any(&base)))
+                .column("p", Column::new(Values::Any(&base)))
+                .column("p.last", Column::new(Values::I64(&[3])))
+                .column("q.a", Column::new(Values::I64(&[4])))
+                .column("n", Column::new(Values::I64(&[5])));
+            for key in &cold {
+                columns = columns.column(key, Column::new(Values::I64(&[6])));
+            }
+            let data = Data::input(&columns);
+            let keys: Vec<_> = data
+                .fields
+                .iter()
+                .take(3)
+                .map(|(k, _)| k.as_ref())
+                .collect();
+            assert_eq!(keys, ["p", "n", "q"]);
+            assert_eq!(data.fields.len(), 3 + extra);
+            let result = data.row(0).to_value();
+            assert_eq!(result["p"], json!({"a": 0, "last": 3}));
+            assert_eq!(result["q"], json!({"a": 4}));
+            assert_eq!(result["n"], 5);
+        }
     }
 
     #[test]

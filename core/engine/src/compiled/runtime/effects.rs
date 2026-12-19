@@ -78,6 +78,8 @@ struct Alias {
     output: Key,
     input: Key,
     exact: bool,
+    // Only a field of an item, never the item or collection itself.
+    projected: bool,
 }
 
 impl Alias {
@@ -86,6 +88,7 @@ impl Alias {
             output: output.into(),
             input: input.into(),
             exact: true,
+            projected: false,
         }
     }
 
@@ -107,6 +110,7 @@ impl Alias {
     fn through(&self, source: &Self) -> Option<Self> {
         let mut alias = Self::direct(&self.output, &source.input);
         alias.exact = self.exact && source.exact;
+        alias.projected = self.projected && source.exact;
         if let Some(suffix) = tail(&self.input, &source.output) {
             if source.exact {
                 alias.input = prefix(&source.input, suffix);
@@ -312,25 +316,34 @@ impl Origins {
 
 // Match escaped fields against writes using the same parent/tree rules
 // as Target::affects. A wide row with sibling stores needs one pass.
-fn retain_escapes(escaped: Vec<Key>, writes: impl Iterator<Item = Target>, out: &mut Vec<Key>) {
+fn retain_escapes(
+    escaped: Vec<(Key, bool)>,
+    writes: impl Iterator<Item = Target>,
+    out: &mut Vec<Key>,
+) {
     if escaped.is_empty() {
         return;
     }
     let mut affected = HashSet::default();
+    let mut descendants = HashSet::default();
     let mut trees = HashSet::default();
     let mut any = false;
     for write in writes {
         any = true;
         affected.extend(parents(&write.path).map(Key::from));
+        // Replacing a field cannot mutate its old value. A store below
+        // that field, or an opaque tree effect, can.
+        descendants.extend(parents(write.receiver()).map(Key::from));
         if write.tree || write.path.is_empty() {
             trees.insert(write.path);
         }
     }
-    for path in escaped {
+    for (path, projected) in escaped {
+        let live = if projected { &descendants } else { &affected };
         if any
             && (path.is_empty()
                 || trees.contains("")
-                || affected.contains(&path)
+                || live.contains(&path)
                 || trees.contains(&path)
                 || parents(&path).any(|p| trees.contains(p)))
         {
@@ -348,18 +361,72 @@ fn operands(p: &LaneProgram) -> Vec<Key> {
     p.program().reads().map(Key::from).collect()
 }
 
+// A Fetch followed by a field load can return the nested value, but
+// cannot export the selected item itself. Account for every read site:
+// the unnamed one belongs to Field, never to an opaque row load.
+pub(crate) fn indexed_field(program: &LaneProgram) -> Option<&str> {
+    use zen_expression::functions::{FunctionKind, InternalFunction};
+    let p = program.program();
+    if p.needs_scope() || p.shared_writes || program.effects(0)?.reads_root() {
+        return None;
+    }
+    let mut source = None;
+    let mut reads = 0;
+    for (i, step) in p.steps.iter().enumerate() {
+        match &step.op {
+            Lane::Fetch {
+                dst,
+                source: Some(site),
+                ..
+            } => {
+                let Lane::Field { src, .. } = &p.steps.get(i + 1)?.op else {
+                    return None;
+                };
+                if src != dst || source.is_some() {
+                    return None;
+                }
+                source = p.site_keys.get(*site as usize)?.as_deref();
+                reads += 2;
+            }
+            Lane::LoadCall(call)
+                if matches!(call.kind, FunctionKind::Internal(InternalFunction::Len)) =>
+            {
+                reads += 1;
+            }
+            _ => {}
+        }
+    }
+    let key = source?;
+    (reads == p.site_keys.len() && p.reads().all(|input| input == key)).then_some(key)
+}
+
 fn returns(p: &LaneProgram, output: &str, index: usize, aliases: &mut Vec<Alias>) {
     if let Some(path) = p.path() {
         aliases.push(Alias::direct(output, path));
     } else if let Some((path, _)) = p.output_read(index) {
         aliases.push(Alias::direct(output, &path));
     } else if !p.program().scalar_outputs() {
-        for input in operands(p) {
-            if !p.program().itemized(&input) {
+        // Preserve the full collection as a possible origin of the
+        // projected child. A later descendant store can mutate that child.
+        let code = p.program();
+        let projected = indexed_field(p).is_some()
+            || (!code.needs_scope()
+                && !code.shared_writes
+                && !(0..).map_while(|i| p.effects(i)).any(|e| e.reads_root())
+                && code.reads().next().is_some()
+                && code.reads().all(|key| code.itemized(key)));
+        let inputs = if projected {
+            code.reads().map(Key::from).collect()
+        } else {
+            operands(p)
+        };
+        for input in inputs {
+            if projected || !code.itemized(&input) {
                 aliases.push(Alias {
                     output: output.into(),
                     input,
                     exact: false,
+                    projected,
                 });
             }
         }
@@ -595,6 +662,7 @@ impl Effects {
                             output: "".into(),
                             input: "".into(),
                             exact: false,
+                            projected: false,
                         });
                     }
                 }
@@ -750,7 +818,7 @@ impl Effects {
                         let mut link = item.clone();
                         link.output = prefix(output, &item.output);
                         if link.input != link.output {
-                            escaped.push(link.input.clone());
+                            escaped.push((link.input.clone(), false));
                         }
                         links.push(Link::new(link, source));
                     }
@@ -763,7 +831,7 @@ impl Effects {
                         for select in &selected {
                             if let Some(input) = select.translate(origin) {
                                 if *moved || input.path.as_ref() != output {
-                                    escaped.push(input.path);
+                                    escaped.push((input.path, false));
                                 }
                             }
                         }
@@ -796,7 +864,7 @@ impl Effects {
                                 continue;
                             };
                             if link.input != link.output {
-                                escaped.push(link.input.clone());
+                                escaped.push((link.input.clone(), link.projected));
                             }
                             links.push(Link::new(link, source));
                         }
@@ -897,6 +965,7 @@ impl Effects {
                                     output: "".into(),
                                     input: "".into(),
                                     exact: false,
+                                    projected: false,
                                 },
                                 input,
                             )],

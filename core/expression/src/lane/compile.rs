@@ -1318,8 +1318,10 @@ impl<'a> LaneCompiler<'a> {
                         };
                         let kind = node.kind.unwrap_or(hinted);
                         let src = self.node(*n)?;
-                        self.release(src);
+                        // A chained field may read a borrowed struct view. The VM
+                        // retires the destination view before reading the source.
                         let dst = self.alloc_kind(kind);
+                        self.release(src);
                         let site = self.site(None);
                         self.emit(Op::Field {
                             dst,

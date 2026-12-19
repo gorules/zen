@@ -487,10 +487,12 @@ impl<'a> Leaf<'a> {
             Leaf::Any(values) => values.iter().any(|v| matches!(v, Variable::Object(_))),
             Leaf::Picked(picked) => picked.source.objects(),
             Leaf::Stitched(stitched) => stitched.sources.iter().any(Leaf::objects),
-            Leaf::Records(records) => records
-                .fields
-                .iter()
-                .any(|(key, leaf, _)| key.as_str().starts_with('$') || leaf.objects()),
+            Leaf::Records(records) => records.fields.iter().any(|(path, leaf, _)| {
+                path.as_str()
+                    .split('.')
+                    .any(|key| zen_types::path::DotPath::unescape(key).starts_with('$'))
+                    || leaf.objects()
+            }),
             Leaf::Masked(masked) if matches!(masked.inner, Leaf::Records(_)) => {
                 masked.inner.objects()
             }
@@ -518,10 +520,12 @@ impl<'a> Leaf<'a> {
             Leaf::Stitched(stitched) => {
                 stitched.sources.iter().any(|source| source.holds_key(keys))
             }
-            Leaf::Records(records) => records
-                .fields
-                .iter()
-                .any(|(key, leaf, _)| keys.contains(&key.as_str()) || leaf.holds_key(keys)),
+            Leaf::Records(records) => records.fields.iter().any(|(path, leaf, _)| {
+                path.as_str()
+                    .split('.')
+                    .any(|key| keys.contains(&zen_types::path::DotPath::unescape(key).as_ref()))
+                    || leaf.holds_key(keys)
+            }),
             Leaf::Dated(dated) => dated.dense().holds_key(keys),
             Leaf::List(list) => list.child.holds_key(keys),
         }

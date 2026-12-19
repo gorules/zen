@@ -451,8 +451,17 @@ impl<'a> File<'a> {
         optional: &HashSet<Reg>,
         missing: Option<Reg>,
         registers: usize,
+        index: Option<&bindings::Index>,
     ) -> Self {
-        let mut file = Self::inputs(data, imports, registers);
+        let mut file = if index.is_some() {
+            Census::domain("writer register imports", imports.len(), 0);
+            Self {
+                rows: data.rows,
+                values: vec![None; registers],
+            }
+        } else {
+            Self::inputs(data, imports, registers)
+        };
         let values = &mut file.values;
         for (key, &reg) in imports {
             if values[reg].is_none() {
@@ -460,7 +469,7 @@ impl<'a> File<'a> {
                     continue;
                 }
                 // Resolve structural projections or absent paths once.
-                values[reg] = Some(data.read(key));
+                values[reg] = Some(index.map_or_else(|| data.read(key), |i| i.read(data, key)));
             }
             #[cfg(test)]
             inspect::column(inspect::ColumnEvent::Bind(key.clone(), reg));
@@ -479,17 +488,30 @@ pub(super) struct Live<'a> {
     file: File<'a>,
     carry: Data<'a>,
     overwritten: Vec<(usize, Key)>,
+    indexed: bool,
 }
 
 impl Block {
-    pub fn open<'a>(&self, data: Data<'a>) -> Live<'a> {
+    pub fn open<'a>(&self, data: Data<'a>, index: Option<&bindings::Index>) -> Live<'a> {
         let file = File::bind(
             &data,
             &self.imports,
             &self.optional,
             self.missing,
             self.registers,
+            index,
         );
+        // Independent exact assignments keep their existing positions.
+        // Leave the carry intact and commit by slot at the block boundary.
+        if index.is_some() {
+            debug_assert!(!self.replace && self.optional.is_empty());
+            return Live {
+                file,
+                carry: data,
+                overwritten: Vec::new(),
+                indexed: true,
+            };
+        }
         let mut carry = if self.replace {
             Data::empty(data.rows)
         } else {
@@ -520,6 +542,7 @@ impl Block {
             file,
             carry,
             overwritten,
+            indexed: false,
         }
     }
 
@@ -596,7 +619,12 @@ impl Block {
                     observed.merged.push((key.clone(), value.clone()));
                 }
             }
-            if let Some(slots) = live.carry.order.as_mut().filter(|_| i >= self.visible) {
+            if let Some(slots) = live
+                .carry
+                .order
+                .as_mut()
+                .filter(|_| !live.indexed && i >= self.visible)
+            {
                 let mut added = value
                     .presence(file.rows)
                     .unwrap_or_else(|| Bits::ones(file.rows));
@@ -631,8 +659,14 @@ impl Block {
         observed
     }
 
-    pub fn publish<'a>(&self, mut live: Live<'a>, code: &[Instruction]) -> Data<'a> {
+    pub fn publish<'a>(
+        &self,
+        mut live: Live<'a>,
+        code: &[Instruction],
+        mut index: Option<&mut bindings::Index>,
+    ) -> Data<'a> {
         let mut output = live.carry;
+        debug_assert_eq!(index.is_some(), live.indexed);
         for (at, key) in live.overwritten {
             let reg = self.exports[&key];
             output.fields.insert(at, (key, live.file.take(reg)));
@@ -653,7 +687,9 @@ impl Block {
                 let Some(value) = live.file.values[reg].take() else {
                     continue;
                 };
-                if group_patch {
+                if let Some(index) = index.as_deref_mut() {
+                    index.store(&mut output, key.clone(), value);
+                } else if group_patch {
                     group.push((key.clone(), value));
                 } else if op.step.publish.mode == Write::Patch && key.contains('.') {
                     output = output.patch(&Data::one(key.clone(), value));

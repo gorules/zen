@@ -195,12 +195,7 @@ impl<'a> OutputColumn<'a> {
         Some(RecordsView {
             offsets: records.offsets(),
             valid: records.validity().to_vec(),
-            fields: records
-                .fields()
-                .iter()
-                .zip(records.names())
-                .map(|((_, leaf, present), name)| (name.as_ref(), leaf.column(), present.as_ref()))
-                .collect(),
+            fields: records.columns(),
         })
     }
 

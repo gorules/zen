@@ -279,16 +279,23 @@ impl<'a> Validated<'a> {
             if references {
                 // Reference columns and their pools must use exactly the same
                 // handles. Leave unrelated columns in their original layout.
-                let mut roots = Vec::<Key>::new();
+                let mut paths = Vec::<Key>::new();
                 for field in &artifact.reference_fields {
                     for key in [&field.path, &field.target] {
-                        let root = key.split('.').next().unwrap();
-                        if !roots.iter().any(|name| name.as_ref() == root) {
-                            roots.push(Key::from(root));
+                        // Preserve an opaque receiver intact. When the field
+                        // is already separate, hydration must not collapse
+                        // its siblings into the same mutable object.
+                        let path = data
+                            .fields
+                            .iter()
+                            .find(|(name, _)| zen_types::path::DotPath::within(key, name))
+                            .map_or(key, |(name, _)| name);
+                        if !paths.contains(path) {
+                            paths.push(path.clone());
                         }
                     }
                 }
-                for root in roots {
+                for root in paths {
                     let mut mask = vec![0; data.rows.div_ceil(64)];
                     let values = stores
                         .iter()

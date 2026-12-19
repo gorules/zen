@@ -73,6 +73,82 @@ fn all(value: &Variable) -> Handles {
     set
 }
 
+// A container held outside this request is not an alias in its store.
+// Check only other paths in this row. A sole item handle can be observed
+// through its containing array, but never through a separate path to it.
+pub(super) fn independent(
+    list: Option<&Variable>,
+    items: &[Variable],
+    observed: impl FnOnce(&Handles) -> bool,
+) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    let mut targets = Handles::default();
+    if let Some(id) = list.and_then(handle) {
+        targets.insert(id);
+    }
+    let mut nested = false;
+    for item in items {
+        let Variable::Object(object) = item else {
+            return false;
+        };
+        if (list.is_none() || Rc::strong_count(object) > 1)
+            && !targets.insert(Rc::as_ptr(object).cast())
+        {
+            return false;
+        }
+        let object = object.borrow();
+        if object.is_empty() {
+            return false;
+        }
+        for (key, value) in object.iter() {
+            if !DotPath::plain(key) {
+                return false;
+            }
+            nested |= handle(value).is_some();
+        }
+    }
+    if nested {
+        let mut seen = Handles::default();
+        for item in items {
+            let Variable::Object(object) = item else {
+                unreachable!()
+            };
+            for child in object.borrow().values().filter(|v| handle(v).is_some()) {
+                descendants(child, &mut seen);
+            }
+        }
+        if !seen.is_disjoint(&targets) {
+            return false;
+        }
+    }
+    !observed(&targets)
+}
+
+pub(super) fn observes(data: &Data<'_>, row: usize, writing: Option<&str>, ids: &Handles) -> bool {
+    let mut seen = Handles::default();
+    for (key, leaf) in &data.fields {
+        if Some(key.as_ref()) == writing || leaf.scalar() {
+            continue;
+        }
+        let Some((base, at)) = leaf.origin(row) else {
+            continue;
+        };
+        if !base.stable_cells() && !contains_handles(base) {
+            continue;
+        }
+        let value = base.get(at);
+        if let Some(id) = handle(&value) {
+            if ids.contains(&id) {
+                return true;
+            }
+            descendants(&value, &mut seen);
+        }
+    }
+    !seen.is_disjoint(ids)
+}
+
 pub(super) struct Candidates<'d, 'a>(Vec<(&'d Leaf<'a>, &'d str, bool)>);
 
 impl<'d, 'a> Candidates<'d, 'a> {
@@ -192,6 +268,24 @@ impl<'a> Boundary<'a> {
                 log.borrow_mut().push(changes);
             }
         }
+    }
+
+    // Before return the caller still holds the old names. A private
+    // receiver waiting to be redirected must keep its identity until then.
+    pub fn pending(&self, row: usize, ids: &Handles) -> bool {
+        self.redirects.as_ref().is_some_and(|log| {
+            log.borrow().iter().any(|changes| {
+                changes.rows.iter().any(|change| {
+                    change.original == row
+                        && change.known.values().any(|(_, value)| {
+                            value
+                                .as_ref()
+                                .and_then(handle)
+                                .is_some_and(|id| ids.contains(&id))
+                        })
+                })
+            })
+        })
     }
 
     pub fn external(&self, row: usize, ids: &mut Handles) {

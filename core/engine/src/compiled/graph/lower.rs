@@ -234,6 +234,7 @@ fn expression(
         .filter(|e| !e.key.is_empty() && !e.value.is_empty())
         .map(|e| (e.key.as_ref(), e.value.as_ref()))
         .collect();
+    let selector_history = step.history;
     step.history |= entries.iter().any(|(_, source)| history(source, false));
     let labels: Vec<_> = entries
         .iter()
@@ -263,6 +264,10 @@ fn expression(
             entries.iter().map(|(key, _)| Key::from(*key)).collect(),
         )
     };
+    if step.history && !selector_history && !outputs.is_empty() && !program.program().shared_writes
+    {
+        step.history_fields = projection::history(&entries);
+    }
     Ok(Op::Compute(Compute { program, outputs }))
 }
 

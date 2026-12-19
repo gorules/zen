@@ -490,6 +490,7 @@ pub(in crate::compiled::runtime) struct Masked<'p, 'a> {
     next: usize,
     pc: usize,
     views: Option<HashMap<Slot, observation::View<'a>>>,
+    projected: bool,
 }
 
 fn present(value: &Leaf<'_>) -> Vec<u64> {
@@ -504,6 +505,7 @@ impl Branch {
         mut data: Data<'a>,
         active: Rc<[usize]>,
         trace: Option<(Slot, &dyn Host)>,
+        view: observation::View<'a>,
     ) -> Masked<'_, 'a> {
         let rows = data.rows;
         // Native struct receivers otherwise produce a distinct object on
@@ -528,6 +530,7 @@ impl Branch {
             &self.optional,
             self.missing,
             self.registers,
+            None,
         );
         let mut positions = vec![vec![]; self.registers];
         let mut seed = |i, key: &Key, mask: Option<&BitsRef>| {
@@ -562,9 +565,15 @@ impl Branch {
                 Bits::on(bits, row);
             }
         }
+        let projected = view.present();
         let views = trace.map(|(src, host)| {
             let mut views = HashMap::default();
-            views.insert(src, observation::View::capture(&data, host));
+            let base = if projected {
+                view
+            } else {
+                observation::View::capture(&data, host)
+            };
+            views.insert(src, base);
             views
         });
         let carry = if self.exports.replaced {
@@ -588,6 +597,7 @@ impl Branch {
             initial: active,
             failed: false,
             views,
+            projected,
         }
     }
 }
@@ -755,6 +765,22 @@ impl<'a> Masked<'_, 'a> {
         let issue = &self.plan.issues[self.pc];
         let mut input = match &step.src {
             Source::Slot(slot) => views[slot].clone(),
+            // The physical insertion ranks of a projected argument omit
+            // hidden keys. Use its real incoming edges and committed roots
+            // in the observer, retaining the compact masks until rendering.
+            Source::Join(edges) if self.projected && issue.incoming.len() > 1 => {
+                let parts = edges
+                    .iter()
+                    .zip(&issue.incoming)
+                    .filter_map(|(edge, &mask)| {
+                        Some((
+                            views.get(&edge.slot)?.clone(),
+                            Some(self.masks[mask].clone()),
+                        ))
+                    })
+                    .collect();
+                observation::View::join(parts, false)
+            }
             Source::Join(edges) => edges
                 .iter()
                 .find_map(|e| views.get(&e.slot))
@@ -762,7 +788,15 @@ impl<'a> Masked<'_, 'a> {
                 .clone(),
             Source::Ending(_) => unreachable!(),
         };
-        if !issue.merges.is_empty() {
+        if self.projected && !issue.merges.is_empty() {
+            input = input.committed(
+                issue
+                    .merges
+                    .iter()
+                    .map(|merge| (merge.key.clone(), self.file.get(merge.dst).clone()))
+                    .collect(),
+            );
+        } else if !issue.merges.is_empty() {
             input = input.ranked(
                 issue
                     .merges
@@ -797,18 +831,27 @@ impl<'a> Masked<'_, 'a> {
                     Write::Replace => observation::View::default(),
                     _ => input.clone(),
                 };
-                base.ranked(
-                    definitions
-                        .iter()
-                        .map(|field| {
-                            (
-                                field.key.clone(),
-                                self.file.get(field.dst).clone(),
-                                self.positions[field.dst].clone(),
-                            )
-                        })
-                        .collect(),
-                )
+                if self.projected {
+                    base.committed(
+                        definitions
+                            .iter()
+                            .map(|field| (field.key.clone(), self.file.get(field.dst).clone()))
+                            .collect(),
+                    )
+                } else {
+                    base.ranked(
+                        definitions
+                            .iter()
+                            .map(|field| {
+                                (
+                                    field.key.clone(),
+                                    self.file.get(field.dst).clone(),
+                                    self.positions[field.dst].clone(),
+                                )
+                            })
+                            .collect(),
+                    )
+                }
             } else {
                 input.clone()
             };
@@ -984,6 +1027,18 @@ impl<'a> Masked<'_, 'a> {
             if issue.stage.is_none_or(|i| i + 1 == op.stages.len()) {
                 return self.pc == self.plan.issues.len();
             }
+        }
+    }
+
+    pub fn result_view(&self, dst: Slot) -> observation::View<'a> {
+        if self.projected {
+            self.views
+                .as_ref()
+                .and_then(|views| views.get(&dst))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            observation::View::default()
         }
     }
 

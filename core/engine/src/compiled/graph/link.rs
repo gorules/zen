@@ -53,7 +53,7 @@ impl Bundle<'_> {
 // A static descendant of a local snapshot cannot observe the inherited
 // parent. An escaping snapshot, dynamic key or whole scope can.
 pub(super) fn needs_parent(step: &Step) -> bool {
-    if !step.history {
+    if !step.history || step.history_fields.is_some() {
         return false;
     }
     let Op::Compute(op) = &step.op else {
@@ -206,14 +206,25 @@ impl CompiledGraph {
             .iter()
             .enumerate()
             .map(|(i, graph)| {
-                let remember = inherits[i] || enabled && graph.body.steps.iter().any(|s| s.history);
+                let mut remember = inherits[i];
+                let mut snapshots = ahash::HashSet::<&str>::default();
+                for step in &graph.body.steps {
+                    if enabled && step.history {
+                        let Some(keys) = step.history_fields.as_ref() else {
+                            remember = true;
+                            break;
+                        };
+                        snapshots
+                            .extend(keys.iter().filter_map(|k| k.split_once('.').map(|p| p.0)));
+                    }
+                }
                 let mut steps = graph.body.steps.clone();
                 for step in &mut steps {
                     let Some(local) = step.site else { continue };
                     let site = starts[i] + local;
                     step.site = Some(site);
                     step.history &= enabled;
-                    if remember {
+                    if remember || snapshots.contains(graph.nodes[local].name.as_ref()) {
                         let name = DotPath::escape(&graph.nodes[local].name);
                         step.remember = Some(Key::from(name.as_ref()));
                     }

@@ -30,16 +30,20 @@ fn one_choice_retains_predicate_order_and_draw_barriers() {
         let source = graph(policy, &["x == 0", "x == 1", "", "rand(100) > 50"]);
         let plan = Content::of(&source).prepare();
         let graph = plan.graph().ok().unwrap();
-        let mut choices = graph.body.steps.iter().filter_map(|step| match &step.op {
-            Op::Choose(choice) => Some(choice),
-            _ => None,
-        });
+        let mut choices = graph
+            .body
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action.op {
+                Op::Choose(choice) => Some(choice),
+                _ => None,
+            });
         let choice = choices.next().unwrap();
         assert!(choices.next().is_none());
         assert_eq!(choice.first, policy == "first");
         assert!(matches!(choice.tests.as_slice(),
             [Test::Expr(a), Test::Expr(b), Test::Always, Test::Expr(draw)]
-                if !a.program().draws && !b.program().draws && draw.program().draws
+                if !a.lane().program().draws && !b.lane().program().draws && draw.lane().program().draws
         ));
     }
 }

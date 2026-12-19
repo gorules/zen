@@ -50,8 +50,19 @@ struct Dispatch {
 }
 
 #[derive(Default)]
+struct Admission {
+    reject: bool,
+    nullable: layout::Slots,
+    observed: layout::Slots,
+    retained: layout::Slots,
+    receivers: layout::Slots,
+    seeds: smallvec::SmallVec<[(usize, Reg); 4]>,
+}
+
+#[derive(Default)]
 pub(in crate::compiled::runtime) struct Branch {
-    pub len: usize,
+    admission: layout::Site<Admission>,
+    operands: layout::Site<layout::Reads>,
     imports: HashMap<Key, Reg>,
     optional: HashSet<Reg>,
     missing: Option<Reg>,
@@ -59,11 +70,12 @@ pub(in crate::compiled::runtime) struct Branch {
     fresh: HashSet<Key>,
     retain: HashSet<Key>,
     ending: bool,
-    registers: usize,
+    pub(super) registers: usize,
     masks: usize,
     issues: Vec<Dispatch>,
     exports: Scope,
     competing: bool,
+    observed: bool,
 }
 
 #[derive(Default)]
@@ -80,7 +92,7 @@ fn top(key: &str) -> &str {
 impl Link {
     fn alloc(&mut self) -> Reg {
         self.last.push(self.plan.issues.len());
-        self.last.len() - 1
+        Reg(self.last.len() - 1)
     }
 
     fn mask(&mut self) -> Mask {
@@ -112,15 +124,15 @@ impl Link {
             }
             reg
         };
-        self.last[reg] = self.plan.issues.len();
+        self.last[reg.0] = self.plan.issues.len();
         reg
     }
 
-    fn arguments(&mut self, scope: &Scope, issue: &mut Dispatch, p: &LaneProgram) -> Arguments {
-        Arguments::link(p, |key| {
+    fn arguments(&mut self, scope: &Scope, issue: &mut Dispatch, p: &Expression) -> Arguments {
+        Arguments::link(p.columns().expect("branch inputs"), |key| {
             if let Some((root, tail)) = key.split_once('.') {
                 if let Some(&base) = scope.fields.get(root) {
-                    self.last[base] = self.plan.issues.len();
+                    self.last[base.0] = self.plan.issues.len();
                     let dst = self.alloc();
                     issue.project.push((base, Key::from(tail), dst));
                     return dst;
@@ -176,8 +188,8 @@ impl Link {
         Some(scope)
     }
 
-    fn lower(&mut self, step: &Step, mut issue: Dispatch, mut scope: Scope) -> View {
-        match &step.op {
+    fn lower(&mut self, step: &LinkedStep, mut issue: Dispatch, mut scope: Scope) -> View {
+        match &step.action.op {
             Op::Choose(choice) => {
                 let start = self.mask_last.len();
                 for test in &choice.tests {
@@ -193,7 +205,7 @@ impl Link {
             Op::Compute(c) => {
                 let args = self.arguments(&scope, &mut issue, &c.program);
                 issue.inputs.push(Some(args));
-                if step.publish.mode == Write::Replace {
+                if step.action.publish.mode == Write::Replace {
                     scope.fields.clear();
                     scope.replaced = true;
                 }
@@ -201,7 +213,7 @@ impl Link {
                 for (i, key) in c.outputs.iter().enumerate() {
                     let root = top(key);
                     let index = *by_root.entry(root).or_insert_with(|| {
-                        let old = (step.publish.mode == Write::Patch
+                        let old = (step.action.publish.mode == Write::Patch
                             && (!scope.replaced || scope.fields.contains_key(root)))
                         .then(|| self.source(&scope, root, true));
                         let dst = self.alloc();
@@ -232,7 +244,7 @@ impl Link {
     }
 
     fn build(mut self, code: &[Instruction]) -> Option<Branch> {
-        let src = code[0].step.src.direct()?;
+        let src = code[0].step.action.src.direct()?;
         let mut views = HashMap::default();
         views.insert(
             src,
@@ -246,13 +258,14 @@ impl Link {
         let mut replacement_fork = false;
         let mut branched = false;
         for op in code {
+            self.plan.observed |= op.sources().iter().any(|s| s.observation.site().is_some());
             let step = &op.step;
-            self.plan.competing |= matches!(&step.op, Op::Choose(c) if !c.first);
+            self.plan.competing |= matches!(&step.action.op, Op::Choose(c) if !c.first);
             self.plan
                 .retain
                 .extend(step.retain.iter().map(|key| Key::from(top(key))));
             let direct;
-            let edges: &[Edge] = match &step.src {
+            let edges: &[Edge] = match &step.action.src {
                 Source::Slot(id) => {
                     direct = [Edge::from(*id)];
                     &direct
@@ -284,12 +297,12 @@ impl Link {
             let scope = self.join(&parents, &mut issue)?;
             // Keep a fused wire only if its inputs cannot observe a merge.
             // Otherwise link the original stages to the same register file.
-            let fused = op.stages.is_empty()
-                || matches!(&step.op, Op::Compute(c)
+            let fused = op.fusion.is_none()
+                || matches!(&step.action.op, Op::Compute(c)
                 if c.outputs.iter().all(|k| !k.contains('.') && !scope.fields.contains_key(k)));
             let view = if fused {
-                if !op.stages.is_empty() && !scope.replaced {
-                    let Op::Compute(c) = &step.op else {
+                if op.fusion.is_some() && !scope.replaced {
+                    let Op::Compute(c) = &step.action.op else {
                         unreachable!()
                     };
                     self.plan.fresh.extend(c.outputs.iter().cloned());
@@ -297,8 +310,8 @@ impl Link {
                 self.lower(step, issue, scope)
             } else {
                 issue.stage = Some(0);
-                let mut view = self.lower(&op.stages[0], issue, scope);
-                for (i, stage) in op.stages.iter().enumerate().skip(1) {
+                let mut view = self.lower(&op.stages()[0], issue, scope);
+                for (i, stage) in op.stages().iter().enumerate().skip(1) {
                     self.mask_last[view.mask] = self.plan.issues.len();
                     let next = Dispatch {
                         mask: view.mask,
@@ -310,25 +323,27 @@ impl Link {
                 view
             };
             replacement_fork |= step.fork && view.scope.replaced;
-            views.insert(step.dst, view);
+            views.insert(step.action.dst, view);
         }
         let last = &code.last()?.step;
         // A replacement can introduce a shared root with explicit nulls.
         // Object identity then controls a later competing join.
-        if !branched || matches!(last.op, Op::Choose(_)) || replacement_fork && self.plan.competing
+        if !branched
+            || matches!(last.action.op, Op::Choose(_))
+            || replacement_fork && self.plan.competing
         {
             return None;
         }
-        let output = views.remove(&last.dst)?;
+        let output = views.remove(&last.action.dst)?;
         self.mask_last[output.mask] = usize::MAX;
         for &reg in output.scope.fields.values() {
-            self.last[reg] = usize::MAX;
+            self.last[reg.0] = usize::MAX;
         }
         self.plan.registers = self.last.len();
         self.plan.masks = self.mask_last.len();
         for (reg, pc) in self.last.into_iter().enumerate() {
             if let Some(op) = self.plan.issues.get_mut(pc) {
-                op.retire.push(reg);
+                op.retire.push(Reg(reg));
             }
         }
         for (mask, pc) in self.mask_last.into_iter().enumerate() {
@@ -337,76 +352,18 @@ impl Link {
             }
         }
         self.plan.exports = output.scope;
-        self.plan.len = code.len();
         Some(self.plan)
     }
 }
 
 impl Branch {
-    fn supports(step: &Step, receivers: &[Key]) -> bool {
-        if step.history
-            || step.remember.is_some()
-            || !step.expose.is_empty()
-            || step.select.is_some()
-            || step.map.is_some()
-            || step.publish.path.is_some()
-            || !step.needs.is_empty()
-            || step.gate.is_some()
-            || step.publish.mode == Write::Assign
-        {
-            return false;
-        }
-        let eligible = |p: &LaneProgram| {
-            let code = p.program();
-            !code.needs_scope()
-                && !code.shared_writes
-                && !code.draws
-                && !code.writes_env
-                && code.timeless()
-                && !code.reads().any(str::is_empty)
-        };
-        match &step.op {
-            Op::Choose(choice) => {
-                choice.output.is_none()
-                    && step.publish.mode == Write::Replace
-                    && choice.tests.iter().all(|test| match test {
-                        Test::Expr(p) => eligible(p),
-                        _ => true,
-                    })
-            }
-            Op::Copy | Op::Fail(_) => step.publish.mode == Write::Replace,
-            Op::Compute(c) => {
-                eligible(&c.program)
-                    && (!c.outputs.is_empty()
-                        && c.outputs.len() == c.program.program().output_count()
-                        || c.outputs.is_empty()
-                            && c.program.literal().is_some_and(|v| {
-                                v.as_object().is_some_and(|o| o.borrow().is_empty())
-                            }))
-                    && c.outputs.iter().enumerate().all(|(i, key)| {
-                        !key.split('.').any(str::is_empty)
-                            && !receivers
-                                .iter()
-                                .any(|r| r.is_empty() || DotPath::overlaps(r, key))
-                            && !c.outputs[..i].iter().any(|old| DotPath::overlaps(old, key))
-                    })
-            }
-            _ => false,
-        }
-    }
-
     // No slot defined in the interior can be observed outside the interval.
     // The last step alone may be a terminal. Other observation and effect
     // boundaries use the existing instruction, with its original source.
-    pub fn link(code: &mut [Instruction], slots: usize, result: Slot, receivers: &[Key]) {
-        let mut last = vec![0; slots];
-        for (pc, op) in code.iter().enumerate() {
-            op.step.src.reads(|id| last[id] = pc);
-        }
-        last[result] = usize::MAX;
+    pub fn link(code: &mut [Instruction], retire: &[Option<usize>]) {
         let mut start = 0;
         while start < code.len() {
-            let Some(src) = code[start].step.src.direct() else {
+            let Some(src) = code[start].step.action.src.direct() else {
                 start += 1;
                 continue;
             };
@@ -417,31 +374,33 @@ impl Branch {
             let mut split = false;
             for (i, op) in code.iter().enumerate().skip(start) {
                 let step = &op.step;
-                if matches!(&step.src, Source::Ending(_))
-                    || matches!(&step.src, Source::Join(e) if e.is_empty())
-                    || !Self::supports(step, receivers)
+                if matches!(&step.action.src, Source::Ending(_))
+                    || matches!(&step.action.src, Source::Join(e) if e.is_empty())
+                    || !op.schedule.masked()
                 {
                     break;
                 }
                 let mut closed = true;
-                step.src.reads(|id| closed &= bound.contains(&id));
-                if !closed || !bound.insert(step.dst) {
+                step.action.src.reads(|id| closed &= bound.contains(&id));
+                if !closed || !bound.insert(step.action.dst) {
                     break;
                 }
-                split |= matches!(&step.src, Source::Join(e) if e.len() > 1 || e[0].arm.is_some());
-                if through <= i && !matches!(step.op, Op::Choose(_)) {
+                split |= matches!(&step.action.src, Source::Join(e) if e.len() > 1 || e[0].arm.is_some());
+                if through <= i && !matches!(step.action.op, Op::Choose(_)) {
                     end = i + 1;
                 }
-                through = through.max(last[step.dst]);
-                if step.terminal {
+                // Use the same post-fusion last uses as ordinary issue.
+                // An escaping result has no retirement instruction.
+                through = through.max(retire[step.action.dst.0].unwrap_or(usize::MAX));
+                if step.action.terminal {
                     break;
                 }
             }
             if split && end > start {
                 if let Some(mut plan) = Link::default().build(&code[start..end]) {
                     plan.ending = code.get(end).is_some_and(|op| {
-                        matches!(&op.step.src,
-                        Source::Ending(e) if e.len() == 1 && e[0].slot == code[end - 1].step.dst)
+                        matches!(&op.step.action.src,
+                        Source::Ending(e) if e.len() == 1 && e[0].slot == code[end - 1].step.action.dst)
                     });
                     code[start].branch = Some(Box::new(plan));
                     start = end;
@@ -452,26 +411,69 @@ impl Branch {
         }
     }
 
-    pub fn accepts(&self, data: &Data<'_>, trace: bool) -> bool {
-        if data.root().is_some() || data.tracking.is_some() || data.nulls.is_some() {
-            return false;
-        }
-        !data.fields.iter().any(|(k, value)| {
-            if self.fresh.contains(top(k)) {
-                return true;
+    fn layout(&self, data: &Data<'_>) -> layout::Bound<Admission> {
+        self.admission.bind(&data.fields, || {
+            let mut plan = Admission::default();
+            let mut scanned = 0;
+            for (slot, (key, _)) in data.fields.iter().enumerate() {
+                scanned += 1;
+                let root = top(key);
+                if self.fresh.contains(root) {
+                    plan.reject = true;
+                    break;
+                }
+                let retain = self.retain.contains(root) || self.modified.contains(root);
+                let dotted = key.contains('.');
+                if dotted && retain {
+                    plan.retained.push(slot);
+                } else if retain || self.competing {
+                    plan.receivers.push(slot);
+                }
+                if self.competing && !dotted {
+                    // An intermediate trace can see an unmodified null
+                    // before the sole ending or a replacement removes it.
+                    if !self.exports.replaced && (!self.ending || self.modified.contains(key)) {
+                        plan.nullable.push(slot);
+                    } else {
+                        plan.observed.push(slot);
+                    }
+                }
+                if let Some(&reg) = self
+                    .imports
+                    .get(key)
+                    .filter(|_| self.modified.contains(key))
+                {
+                    plan.seeds.push((slot, reg));
+                }
             }
-            // An unmodified top-level null is removed by the sole ending
-            // in either case, but an intermediate trace may still see it
-            // before an ending or a replacement. Elsewhere a shared nullable
-            // root can make a second join identity-sensitive.
-            self.competing
-                && !k.contains('.')
-                && (trace || !self.exports.replaced && (!self.ending || self.modified.contains(k)))
-                && present(value)
-                    .iter()
-                    .zip(value.valued(data.rows))
-                    .any(|(p, v)| *p & !v != 0)
+            layout::count("branch fields scanned", scanned);
+            plan
         })
+    }
+
+    fn admit(&self, data: &Data<'_>, trace: bool) -> Option<layout::Bound<Admission>> {
+        if data.root().is_some() || data.tracking.is_some() || data.nulls.is_some() {
+            layout::count("branch domain rejected", 1);
+            return None;
+        }
+        let plan = self.layout(data);
+        if plan.reject {
+            layout::count("branch layout rejected", 1);
+            return None;
+        }
+        let nullable = |&slot: &usize| {
+            let value = &data.fields[slot].1;
+            layout::count("branch validity rows", data.rows);
+            present(value)
+                .iter()
+                .zip(value.valued(data.rows))
+                .any(|(p, v)| *p & !v != 0)
+        };
+        if plan.nullable.iter().any(nullable) || trace && plan.observed.iter().any(nullable) {
+            layout::count("branch null rejected", 1);
+            return None;
+        }
+        Some(plan)
     }
 }
 
@@ -481,6 +483,7 @@ type Positions = observation::Positions;
 
 pub(in crate::compiled::runtime) struct Masked<'p, 'a> {
     plan: &'p Branch,
+    code: &'p [Instruction],
     file: File<'a>,
     carry: Data<'a>,
     masks: Vec<BitsRef>,
@@ -500,59 +503,89 @@ fn present(value: &Leaf<'_>) -> Vec<u64> {
 }
 
 impl Branch {
-    pub fn open<'a>(
-        &self,
+    pub fn bind<'p, 'a>(
+        &'p self,
+        code: &'p [Instruction],
+        input: &mut Data<'a>,
+        active: impl FnOnce() -> Rc<[usize]>,
+        trace: Option<&dyn Host>,
+        view: observation::View<'a>,
+        scratch: &mut Scratch<'a>,
+    ) -> Option<Masked<'p, 'a>> {
+        let trace = trace.filter(|_| self.observed || view.present());
+        let plan = self.admit(input, trace.is_some())?;
+        let (src, access) = code[0].step.plan.input.direct();
+        let data = if access.transfers() {
+            std::mem::replace(input, Data::empty(0))
+        } else {
+            input.clone()
+        };
+        Some(self.open(
+            code,
+            data,
+            plan,
+            active(),
+            trace.map(|host| (src, host)),
+            view,
+            scratch,
+        ))
+    }
+
+    fn open<'p, 'a>(
+        &'p self,
+        code: &'p [Instruction],
         mut data: Data<'a>,
+        plan: layout::Bound<Admission>,
         active: Rc<[usize]>,
         trace: Option<(Slot, &dyn Host)>,
         view: observation::View<'a>,
-    ) -> Masked<'_, 'a> {
+        scratch: &mut Scratch<'a>,
+    ) -> Masked<'p, 'a> {
         let rows = data.rows;
         // Native struct receivers otherwise produce a distinct object on
         // each load. Preserve the same handles for competing paths.
-        let receivers: HashSet<Key> = data
-            .fields
+        let receivers: HashSet<Key> = plan
+            .retained
             .iter()
-            .filter_map(|(k, value)| {
-                let root = top(k);
-                let retain = self.retain.contains(root) || self.modified.contains(root);
-                ((k.contains('.') && retain)
-                    || value.reconstructs_object() && (retain || self.competing))
-                    .then(|| Key::from(root))
-            })
+            .chain(
+                plan.receivers
+                    .iter()
+                    .filter(|&&slot| data.fields[slot].1.reconstructs_object()),
+            )
+            .map(|&slot| Key::from(top(&data.fields[slot].0)))
             .collect();
+        let changed = !receivers.is_empty();
         for key in receivers {
             data.retain_object(&key);
         }
+        // Folding siblings into one receiver can change both the positions
+        // and the import convention. Bind the file to the resulting layout.
         let file = File::bind(
             &data,
+            &self.operands,
             &self.imports,
             &self.optional,
             self.missing,
             self.registers,
             None,
+            scratch,
         );
         let mut positions = vec![vec![]; self.registers];
-        let mut seed = |i, key: &Key, mask: Option<&BitsRef>| {
-            if let Some(&reg) = self
-                .imports
-                .get(key)
-                .filter(|_| self.modified.contains(key))
-            {
-                let bits = mask
-                    .cloned()
-                    .unwrap_or_else(|| present(file.get(reg)).into());
-                positions[reg].push((i, bits));
-            }
-        };
         let next = if let Some(order) = &data.order {
             for (i, (key, mask)) in order.iter().enumerate() {
-                seed(i, key, Some(mask));
+                if let Some(&reg) = self
+                    .imports
+                    .get(key)
+                    .filter(|_| self.modified.contains(key))
+                {
+                    positions[reg.0].push((i, mask.clone()));
+                }
             }
             order.len()
         } else {
-            for (i, (key, _)) in data.fields.iter().enumerate() {
-                seed(i, key, None);
+            let plan = if changed { self.layout(&data) } else { plan };
+            for &(i, reg) in &plan.seeds {
+                positions[reg.0].push((i, present(file.get(reg)).into()));
             }
             data.fields.len()
         };
@@ -588,6 +621,7 @@ impl Branch {
         );
         Masked {
             plan: self,
+            code,
             file,
             carry,
             masks,
@@ -627,7 +661,7 @@ impl<'a> Masked<'_, 'a> {
             let mut value = None;
             let mut positions = Vec::new();
             for (range, reg) in &merge.sources {
-                let Some(src) = &self.file.values[*reg] else {
+                let Some(src) = &self.file.values[reg.0] else {
                     continue;
                 };
                 // An identical scalar on identical rows is idempotent.
@@ -658,7 +692,7 @@ impl<'a> Masked<'_, 'a> {
                     // edge keeps its original rank. Later edges append in
                     // their own insertion order, including restored keys.
                     keep(&mut positions, &mut added);
-                    for (rank, bits) in &self.positions[*reg] {
+                    for (rank, bits) in &self.positions[reg.0] {
                         let mut take = bits.to_vec();
                         Bits::and(&mut take, &added);
                         Bits::and(&mut take, edge);
@@ -686,13 +720,13 @@ impl<'a> Masked<'_, 'a> {
                     value = Some(merged);
                 }
             }
-            self.positions[merge.dst] = positions;
-            self.file.values[merge.dst] =
+            self.positions[merge.dst.0] = positions;
+            self.file.values[merge.dst.0] =
                 Some(value.unwrap_or_else(|| data::absent(self.file.rows)));
         }
         append.sort_unstable_by_key(|(edge, rank, ..)| (*edge, *rank));
         for (_, _, dst, token) in append {
-            if let Some((rank, _)) = self.positions[dst].iter_mut().find(|p| p.0 == token) {
+            if let Some((rank, _)) = self.positions[dst.0].iter_mut().find(|p| p.0 == token) {
                 *rank = self.next;
                 self.next += 1;
             }
@@ -708,7 +742,13 @@ impl<'a> Masked<'_, 'a> {
         });
     }
 
-    fn store(&mut self, output: &Definition, values: &[Leaf<'a>], step: &Step, rows: &Rc<[usize]>) {
+    fn store(
+        &mut self,
+        output: &Definition,
+        values: &[Leaf<'a>],
+        step: &LinkedStep,
+        rows: &Rc<[usize]>,
+    ) {
         let [(tail, index), ..] = &output.parts[..] else {
             unreachable!()
         };
@@ -720,17 +760,17 @@ impl<'a> Masked<'_, 'a> {
                 .iter()
                 .map(|(k, i)| (k.clone(), values[*i].clone()))
                 .collect();
-            Data::from_fields(rows.len(), children).read("")
+            Data::from_fields(rows.len(), children).materialize_field("")
         };
         if rows.len() != self.file.rows {
             value = Leaf::scattered(value, rows.clone(), self.file.rows);
         }
         let mut positions = Vec::new();
-        if step.publish.mode == Write::Patch {
-            let old = output.old.and_then(|reg| self.file.values[reg].as_ref());
+        if step.action.publish.mode == Write::Patch {
+            let old = output.old.and_then(|reg| self.file.values[reg.0].as_ref());
             value = Data::field(old, &value);
             if let Some(reg) = output.old {
-                positions.clone_from(&self.positions[reg]);
+                positions.clone_from(&self.positions[reg.0]);
             }
         }
         let mut added = present(&value);
@@ -739,8 +779,8 @@ impl<'a> Masked<'_, 'a> {
             positions.push((self.next, added.into()));
             self.next += 1;
         }
-        self.positions[output.dst] = positions;
-        self.file.values[output.dst] = Some(value);
+        self.positions[output.dst.0] = positions;
+        self.file.values[output.dst.0] = Some(value);
         Census::movement("branch store", rows.len(), 0);
     }
 
@@ -749,8 +789,8 @@ impl<'a> Masked<'_, 'a> {
     // the different roots with the already merged values and order masks.
     fn observe(
         &mut self,
-        step: &Step,
-        stages: &[Step],
+        step: &LinkedStep,
+        stages: &[LinkedStep],
         rows: &[usize],
         raw: &[Leaf<'a>],
         mut hits: Vec<Vec<usize>>,
@@ -763,7 +803,7 @@ impl<'a> Masked<'_, 'a> {
             return;
         };
         let issue = &self.plan.issues[self.pc];
-        let mut input = match &step.src {
+        let mut input = match &step.action.src {
             Source::Slot(slot) => views[slot].clone(),
             // The physical insertion ranks of a projected argument omit
             // hidden keys. Use its real incoming edges and committed roots
@@ -805,7 +845,7 @@ impl<'a> Masked<'_, 'a> {
                         (
                             merge.key.clone(),
                             self.file.get(merge.dst).clone(),
-                            self.positions[merge.dst].clone(),
+                            self.positions[merge.dst.0].clone(),
                         )
                     })
                     .collect(),
@@ -821,13 +861,13 @@ impl<'a> Masked<'_, 'a> {
             observation::movement("trace fused stages", steps.len(), 0);
         }
         for (stage, source) in steps.iter().enumerate() {
-            let output = if matches!(source.op, Op::Compute(_)) {
+            let output = if matches!(source.action.op, Op::Compute(_)) {
                 let definitions = if fused {
                     &issue.outputs[stage..=stage]
                 } else {
                     &issue.outputs[..]
                 };
-                let base = match source.publish.mode {
+                let base = match source.action.publish.mode {
                     Write::Replace => observation::View::default(),
                     _ => input.clone(),
                 };
@@ -846,7 +886,7 @@ impl<'a> Masked<'_, 'a> {
                                 (
                                     field.key.clone(),
                                     self.file.get(field.dst).clone(),
-                                    self.positions[field.dst].clone(),
+                                    self.positions[field.dst.0].clone(),
                                 )
                             })
                             .collect(),
@@ -855,7 +895,7 @@ impl<'a> Masked<'_, 'a> {
             } else {
                 input.clone()
             };
-            if let Some(site) = source.site {
+            if let Some(site) = source.observation.site() {
                 let columns =
                     observation::Results::columns(if fused { &raw[stage..=stage] } else { raw });
                 for (local, &row) in rows.iter().enumerate() {
@@ -885,25 +925,26 @@ impl<'a> Masked<'_, 'a> {
             }
             input = output;
         }
-        views.insert(step.dst, input);
+        views.insert(step.action.dst, input);
     }
 
     // Return true at the sole escape point. Each VM instruction still owns
     // its issue, observation coordinate, error stage and release schedule.
     pub fn issue(
         &mut self,
-        op: &Instruction,
         kernel: &mut Kernel<'_, 'a>,
         laned: &mut usize,
         events: &mut [Vec<Event<'a>>],
-        mut locate: impl FnMut(&mut Failure, &Step, &[Step]),
+        mut locate: impl FnMut(&mut Failure, &LinkedStep, &[LinkedStep]),
     ) -> bool {
+        let (op, remaining) = self.code.split_first().expect("linked masked interval");
+        self.code = remaining;
         loop {
             let plan = self.plan;
             let issue = &plan.issues[self.pc];
             let (step, stages) = match issue.stage {
-                Some(i) => (&op.stages[i], &[][..]),
-                None => (&op.step, op.stages.as_slice()),
+                Some(i) => (&op.stages()[i], &[][..]),
+                None => (&op.step, op.stages()),
             };
             if issue.incoming.len() > 1 {
                 self.join(issue);
@@ -921,31 +962,40 @@ impl<'a> Masked<'_, 'a> {
             };
             if !rows.is_empty() {
                 for &(src, ref key, dst) in &issue.project {
-                    self.file.values[dst] = Some(Data::member(self.file.get(src), key));
+                    self.file.values[dst.0] =
+                        Some(Data::materialize_member(self.file.get(src), key));
                 }
                 #[cfg(test)]
                 inspect::issue(step);
-                let start = kernel.trace.then(std::time::Instant::now);
+                let prior = kernel.failures.count();
+                let start = self.views.is_some().then(std::time::Instant::now);
                 let mut raw = Vec::new();
                 let mut hits = Vec::new();
                 let mut passes = Vec::new();
-                let operation = match &step.op {
+                let operation = match &step.action.op {
                     Op::Choose(c) => {
                         *laned += 1;
                         let masks = &mut self.masks[issue.arms.clone()];
-                        if kernel.trace {
+                        let observe = kernel.trace && step.observation.site().is_some();
+                        if observe {
+                            observation::movement(
+                                "trace branch hits",
+                                self.file.rows,
+                                size_of::<Vec<usize>>(),
+                            );
                             hits.resize_with(self.file.rows, Vec::new);
                         }
                         passes = kernel.route(
                             c,
                             self.file.rows,
                             rows.to_vec(),
+                            observe && kernel.enhanced,
                             |k, p, selected, arm, suppress| {
                                 let args = issue.inputs[arm].as_ref().unwrap();
                                 Census::movement("branch predicate", selected.len(), 0);
                                 #[cfg(test)]
                                 inspect::column(inspect::ColumnEvent::Operand {
-                                    reads: args.columns.iter().map(|(_, r)| *r).collect(),
+                                    reads: args.columns.to_vec(),
                                     rows: selected.len(),
                                 });
                                 args.evaluate(k, p, &self.file, Some(selected), arm, suppress)
@@ -967,7 +1017,7 @@ impl<'a> Masked<'_, 'a> {
                         Census::movement("register issue", rows.len(), 0);
                         #[cfg(test)]
                         inspect::column(inspect::ColumnEvent::Issue {
-                            reads: args.columns.iter().map(|(_, r)| *r).collect(),
+                            reads: args.columns.to_vec(),
                             writes: issue.outputs.iter().map(|s| s.dst).collect(),
                             rows: rows.len(),
                         });
@@ -984,8 +1034,9 @@ impl<'a> Masked<'_, 'a> {
                     Op::Copy => "vm Copy",
                     Op::Fail(message) => {
                         for &row in rows.iter() {
-                            kernel.failures[row] =
-                                Some(Failure::new(0, Reason::Message(message.clone())));
+                            kernel
+                                .failures
+                                .record(row, || Failure::new(0, Reason::Message(message.clone())));
                         }
                         "vm Fail"
                     }
@@ -1005,16 +1056,19 @@ impl<'a> Masked<'_, 'a> {
                         start.elapsed().as_nanos() as u64,
                     );
                 }
-                for &row in rows.iter() {
-                    if let Some(e) = &mut kernel.failures[row] {
-                        self.failed = true;
-                        locate(e, step, stages);
+                if kernel.failures.count() != prior {
+                    self.failed = true;
+                    Census::domain("branch failure rows", rows.len(), 0);
+                    for &row in rows.iter() {
+                        if let Some(e) = kernel.failures.get_mut(row) {
+                            locate(e, step, stages);
+                        }
                     }
                 }
             }
             for &reg in &issue.retire {
-                self.positions[reg].clear();
-                if self.file.values[reg].take().is_some() {
+                self.positions[reg.0].clear();
+                if self.file.values[reg.0].take().is_some() {
                     Census::movement("register retire", 1, 0);
                     #[cfg(test)]
                     inspect::column(inspect::ColumnEvent::Retire(reg));
@@ -1024,7 +1078,7 @@ impl<'a> Masked<'_, 'a> {
                 self.masks[id] = Rc::from([]);
             }
             self.pc += 1;
-            if issue.stage.is_none_or(|i| i + 1 == op.stages.len()) {
+            if issue.stage.is_none_or(|i| i + 1 == op.stages().len()) {
                 return self.pc == self.plan.issues.len();
             }
         }
@@ -1042,13 +1096,13 @@ impl<'a> Masked<'_, 'a> {
         }
     }
 
-    pub fn publish(mut self) -> (Data<'a>, Rc<[usize]>) {
+    pub fn publish(mut self, scratch: &mut Scratch<'a>) -> (Data<'a>, Rc<[usize]>) {
         let last = self.plan.issues.last().unwrap();
         let at = Bits::rows(&self.masks[last.mask]).collect();
         let exports = &self.plan.exports.fields;
         let mut output = self.carry;
         let ordered =
-            output.order.is_some() || exports.values().any(|&reg| self.positions[reg].len() > 1);
+            output.order.is_some() || exports.values().any(|&reg| self.positions[reg.0].len() > 1);
         let mut slots = Vec::new();
         let mut fields = Vec::new();
         if let Some(order) = output.order.take() {
@@ -1064,10 +1118,10 @@ impl<'a> Masked<'_, 'a> {
             }
         }
         for (key, &reg) in exports {
-            let Some(value) = self.file.values[reg].take() else {
+            let Some(value) = self.file.values[reg.0].take() else {
                 continue;
             };
-            let positions = &self.positions[reg];
+            let positions = &self.positions[reg.0];
             let Some(rank) = positions.iter().map(|p| p.0).min() else {
                 continue;
             };
@@ -1082,7 +1136,7 @@ impl<'a> Masked<'_, 'a> {
                 }
             }
             for (key, &reg) in exports {
-                for (rank, mask) in self.positions[reg].drain(..) {
+                for (rank, mask) in self.positions[reg.0].drain(..) {
                     slots.push((rank, (key.clone(), mask)));
                 }
             }
@@ -1091,6 +1145,7 @@ impl<'a> Masked<'_, 'a> {
             output.order = Some(slots.into_iter().map(|(_, slot)| slot).collect());
         }
         fields.sort_by_key(|p| p.0);
+        scratch.release(self.file);
         output
             .fields
             .extend(fields.into_iter().map(|(_, field)| field));
@@ -1109,4 +1164,35 @@ fn keep(positions: &mut Positions, added: &mut [u64]) {
         }
         !Bits::none(mask)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competing_join_rechecks_actual_nulls_even_on_a_warm_layout() {
+        let plan = Branch {
+            competing: true,
+            ending: true,
+            ..Default::default()
+        };
+        let mut input = Data::from_fields(
+            1,
+            ["x", "y", "z", "a", "b"]
+                .into_iter()
+                .map(|key| (Key::from(key), Leaf::Any(Rc::from([Variable::Bool(true)]))))
+                .collect(),
+        );
+        assert!(plan.admit(&input, true).is_some());
+        *input.fields.leaf_mut(1) = Leaf::nulls(1);
+        layout::record();
+        assert!(plan.admit(&input, false).is_some());
+        assert!(plan.admit(&input, true).is_none());
+        let work = layout::counts();
+        assert!(work.contains(&("layout binding hit", 1)));
+        assert!(work.contains(&("branch null rejected", 1)));
+        *input.fields.leaf_mut(1) = data::absent(1);
+        assert!(plan.admit(&input, true).is_some());
+    }
 }

@@ -4,9 +4,10 @@
 use super::data::contains_handles;
 use super::effects::Target;
 use super::{Census, Data, Rc, Variable};
-use crate::compiled::leaf::Leaf;
+use crate::compiled::leaf::{Bits, Leaf};
 use ahash::{HashMap, HashSet};
 use std::cell::RefCell;
+use zen_expression::lane::{Column, Values};
 use zen_types::path::DotPath;
 
 type Handle = *const ();
@@ -102,11 +103,22 @@ pub(super) fn independent(
         if object.is_empty() {
             return false;
         }
-        for (key, value) in object.iter() {
-            if !DotPath::plain(key) {
+        if let Some((shape, values)) = object.slots() {
+            if shape.len() != values.len() || !super::layout::Item::plain(shape) {
                 return false;
             }
-            nested |= handle(value).is_some();
+            nested = nested || values.iter().any(|value| handle(value).is_some());
+        } else {
+            let mut scanned = 0;
+            let plain = object.iter().all(|(key, value)| {
+                scanned += 1;
+                nested |= handle(value).is_some();
+                DotPath::plain(key)
+            });
+            super::layout::count("list dictionary guard keys", scanned);
+            if !plain {
+                return false;
+            }
         }
     }
     if nested {
@@ -126,24 +138,86 @@ pub(super) fn independent(
     !observed(&targets)
 }
 
+// Native shells are fresh on each conversion, so they cannot alias a
+// receiver. Visit only stored handles in this row, including list spans.
+// Considering a shadowed field here is conservative for promotion.
+#[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+fn native_handles(column: Column<'_>, row: usize, seen: &mut Handles) {
+    let column = column.resolved();
+    if !column.valid(row) {
+        return;
+    }
+    match column.values {
+        Values::Any(values) => {
+            if let Some(value) = values.get(row).filter(|v| handle(v).is_some()) {
+                descendants(value, seen);
+            }
+        }
+        Values::Dict { values, .. } => {
+            if let Some(code) = column.code(row) {
+                native_handles(values.column(), code, seen);
+            }
+        }
+        Values::List { child, .. } => {
+            if let Some((a, b)) = column.list_range(row) {
+                for at in a..b {
+                    native_handles(child.column(), at, seen);
+                }
+            }
+        }
+        Values::Struct { fields, .. } => {
+            for (_, field) in fields {
+                native_handles(*field, row, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Handles) {
+    let Some((base, at)) = leaf.origin(row) else {
+        return;
+    };
+    match base {
+        Leaf::Records(records) => {
+            let Some((start, end)) = records.range(at) else {
+                return;
+            };
+            let nulls = records.nulls();
+            for (_, field, present) in records.ordered_fields() {
+                if !contains_handles(field) {
+                    continue;
+                }
+                for i in start..end {
+                    if Bits::get(present, i) && !nulls.as_ref().is_some_and(|b| Bits::get(b, i)) {
+                        observed_handles(field, i, seen);
+                    }
+                }
+            }
+        }
+        Leaf::List(list) => {
+            if let Some((a, b)) = list.range(at) {
+                for item in a..b {
+                    observed_handles(&list.child, item, seen);
+                }
+            }
+        }
+        // Conversion can replace handles. Only the effective value is
+        // observable, and only this selected row needs to be converted.
+        Leaf::Dated(dated) => descendants(&dated.materialize(at), seen),
+        Leaf::Input(input) => native_handles(input.column, at, seen),
+        Leaf::Typed(typed) => native_handles(typed.column(), at, seen),
+        Leaf::Any(values) => native_handles(Column::new(Values::Any(values)), at, seen),
+        _ => unreachable!("origin peels selections"),
+    }
+}
+
 pub(super) fn observes(data: &Data<'_>, row: usize, writing: Option<&str>, ids: &Handles) -> bool {
     let mut seen = Handles::default();
     for (key, leaf) in &data.fields {
-        if Some(key.as_ref()) == writing || leaf.scalar() {
-            continue;
-        }
-        let Some((base, at)) = leaf.origin(row) else {
-            continue;
-        };
-        if !base.stable_cells() && !contains_handles(base) {
-            continue;
-        }
-        let value = base.get(at);
-        if let Some(id) = handle(&value) {
-            if ids.contains(&id) {
-                return true;
-            }
-            descendants(&value, &mut seen);
+        if Some(key.as_ref()) != writing && !leaf.scalar() {
+            observed_handles(leaf, row, &mut seen);
         }
     }
     !seen.is_disjoint(ids)
@@ -182,7 +256,7 @@ impl<'d, 'a> Candidates<'d, 'a> {
     pub fn targets(&self, row: usize) -> Handles {
         let mut result = Handles::default();
         for &(leaf, path, tree) in &self.0 {
-            locate(&leaf.get(row), path, tree, &mut result);
+            locate(&leaf.materialize(row), path, tree, &mut result);
         }
         result
     }
@@ -192,7 +266,7 @@ pub(super) fn handles(data: &Data<'_>, row: usize) -> Handles {
     let mut ids = Handles::default();
     for (_, leaf) in &data.fields {
         if !leaf.scalar() {
-            descendants(&leaf.get(row), &mut ids);
+            descendants(&leaf.materialize(row), &mut ids);
         }
     }
     ids
@@ -294,7 +368,7 @@ impl<'a> Boundary<'a> {
         let Sources { fields, rows } = &mut *sources;
         let (_, external) = rows.entry(row).or_insert_with(|| {
             let mut ids = Handles::default();
-            let values: Vec<_> = fields.iter().map(|leaf| leaf.get(row)).collect();
+            let values: Vec<_> = fields.iter().map(|leaf| leaf.materialize(row)).collect();
             for value in &values {
                 descendants(value, &mut ids);
             }
@@ -408,14 +482,14 @@ impl Changes {
         if self.rows.is_empty() {
             return;
         }
-        for (_, leaf) in &mut data.fields {
+        for (_, leaf) in data.fields.values_mut() {
             if !contains_handles(leaf) {
                 continue;
             }
             let mut replacements = Vec::new();
             for row in &mut self.rows {
                 for at in positions(row) {
-                    if let Some(value) = row.redirect(&leaf.get(at)) {
+                    if let Some(value) = row.redirect(&leaf.materialize(at)) {
                         replacements.push((at, value));
                     }
                 }

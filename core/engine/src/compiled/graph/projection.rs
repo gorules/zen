@@ -159,7 +159,7 @@ pub(super) fn list(source: &str, program: zen_expression::lane::LaneProgram) -> 
             path: path.join(".").into(),
             fields,
             empty,
-            program,
+            program: program.into(),
         })
     })?
 }

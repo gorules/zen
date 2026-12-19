@@ -25,7 +25,7 @@ impl PolicyPlan {
     ) -> PolicyTrace {
         let mut executions = Vec::new();
         for event in events {
-            let site = &self.sites[event.site];
+            let site = &self.sites[event.site.0];
             let owner = &site.owner;
             let kind = &artifact.rule_by_ref[owner].kind;
             let plan = enhanced.then(|| artifact.read_plans.get(owner)).flatten();
@@ -109,7 +109,7 @@ impl PolicyPlan {
     }
 
     pub(super) fn failure(&self, failure: Failure) -> EvaluationError {
-        let Some(site) = failure.site.and_then(|id| self.sites.get(id)) else {
+        let Some(site) = failure.site.and_then(|id| self.sites.get(id.0)) else {
             return EvaluationError::Unsupported(format!("{:?}", failure.reason).into());
         };
         let expression = site

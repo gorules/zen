@@ -159,7 +159,10 @@ impl LaneProgram {
         })
     }
 
-    fn recompile(&self, hints: &Hints) -> Result<Self, IsolateError> {
+    /// Specialize the original plan using hints already bound by the engine.
+    /// The caller supplies the complete layout signature for its cache.
+    #[doc(hidden)]
+    pub fn recompile(&self, hints: &Hints) -> Result<Self, IsolateError> {
         let program = self.plan.lower(Some(hints))?;
         Ok(Self {
             program: Arc::new(program),

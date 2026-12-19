@@ -259,7 +259,7 @@ impl<'a> Results<'a> {
     // presence masks without decoding the hidden payloads.
     fn preserve_containers(data: &mut Data<'a>) {
         let mut roots = Vec::<Arc<str>>::new();
-        for (path, leaf) in &mut data.fields {
+        for (path, leaf) in data.fields.values_mut() {
             let Some((root, tail)) = path.split_once('.') else {
                 continue;
             };
@@ -281,7 +281,7 @@ impl<'a> Results<'a> {
             }
         }
         for root in roots {
-            let fields = data.read(&root);
+            let fields = data.materialize_field(&root);
             data.write(root, fields);
         }
     }
@@ -301,23 +301,23 @@ impl<'a> Results<'a> {
             let mut output = Shredder::new(rows);
             for row in 0..rows {
                 if errors[row].is_none() {
-                    output.kept(&super::snapshot::snapshot(&data.row(row)), 0, row);
+                    output.kept(
+                        &super::snapshot::snapshot(data.materialize_row(row)),
+                        0,
+                        row,
+                    );
                 }
             }
             output.exact()
         } else {
             Self::preserve_containers(&mut data);
+            data.fields.retain(|(key, _)| {
+                !ZEN_RESERVED_PROPERTIES.contains(&key.split('.').next().unwrap_or_default())
+            });
+            data.isolate_output(ZEN_RESERVED_PROPERTIES);
             data.fields
                 .into_iter()
-                .filter(|(key, _)| {
-                    !ZEN_RESERVED_PROPERTIES.contains(&key.split('.').next().unwrap_or_default())
-                })
-                .map(|(key, leaf)| {
-                    (
-                        OutputColumn::path(key),
-                        OutputColumn::exact(CompiledGraph::cleaned(&leaf)),
-                    )
-                })
+                .map(|(key, leaf)| OutputColumn::field(key, leaf))
                 .collect()
         };
         let output = ColumnarOutput {
@@ -360,26 +360,15 @@ impl CompiledGraph {
         // Cross the public boundary with source text for declared dates.
         // A schema can then interpret them in this invocation's own zone.
         // Preserve external absence separately from explicit null.
-        for (_, leaf) in &mut input.fields {
-            *leaf = match &*leaf {
-                Leaf::Input(external) => {
-                    let normalized = Normalizer::input(external.column, external.rows);
-                    if matches!(normalized, Leaf::Input(_)) {
-                        normalized
-                    } else if let Some(bits) = leaf.presence(input.rows) {
-                        Leaf::masked(normalized, &bits.into())
-                    } else {
-                        normalized
-                    }
-                }
-                other => Normalizer::child(other.clone()),
-            };
+        for (_, leaf) in input.fields.values_mut() {
+            Normalizer::input(leaf);
         }
         let requests = traced.then(|| input.snapshot());
         let run = bundle
+            .linked
             .program
             .run_with_history(
-                0,
+                runtime::Id::ROOT,
                 input,
                 &extensions.context,
                 options,
@@ -429,11 +418,7 @@ impl CompiledGraph {
     fn rows(&self, inputs: &[Variable]) -> Data<'static> {
         // Shredder keeps repeated nested handles intact. Even a graph
         // with a writer can borrow the other fields in their usual layout.
-        let shelved = self.layouts.adapt(inputs);
-        let fields = (0..)
-            .map_while(|index| shelved.field(index).cloned())
-            .collect();
-        Data::from_fields(inputs.len(), fields)
+        Data::from_fields(inputs.len(), self.layouts.adapt(inputs).into_fields())
     }
 
     async fn rows_with<R>(
@@ -462,7 +447,7 @@ impl CompiledGraph {
         }
         let bundle = self.resolve(content, extensions).await;
         let history = parent
-            .filter(|_| bundle.enabled)
+            .filter(|_| bundle.linked.enabled)
             .map(|p| Data::whole(vec![p]));
         let input = self.rows(inputs);
         let result = self
@@ -475,9 +460,9 @@ impl CompiledGraph {
             .map(|(row, error)| match error {
                 Some(error) => Err(Self::unshared(error)),
                 None => {
-                    let value = result.data.row(row);
+                    let value = result.data.materialize_row(row);
                     Ok(if top {
-                        super::snapshot::snapshot(&value)
+                        super::snapshot::snapshot(value)
                     } else {
                         value
                     })
@@ -592,7 +577,7 @@ impl CompiledGraph {
         }
         trace::count_run();
         let bundle = self.resolve(content, extensions).await;
-        if bundle.program.tileable(0) {
+        if bundle.linked.program.tileable(runtime::Id::ROOT) {
             if let Some(tiles) = runtime::tiles(columns, &extensions.context) {
                 let mut parts = Vec::new();
                 for (part, selected) in tiles {
@@ -625,20 +610,6 @@ impl CompiledGraph {
                 })
             })
             .collect()
-    }
-
-    pub(crate) fn cleaned<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
-        let reserved = !leaf.scalar() && leaf.holds_key(ZEN_RESERVED_PROPERTIES);
-        if !reserved {
-            return leaf.clone();
-        }
-        let values: Vec<Variable> = (0..leaf.len())
-            .map(|row| crate::compiled::graph::snapshot::snapshot(&leaf.get(row)))
-            .collect();
-        match leaf.presence(leaf.len()) {
-            Some(present) => Leaf::masked(Leaf::Any(values.into()), &present.into()),
-            None => Leaf::Any(values.into()),
-        }
     }
 
     fn unshared(error: Rc<EvaluationError>) -> Box<EvaluationError> {

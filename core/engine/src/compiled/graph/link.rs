@@ -1,70 +1,120 @@
 //! Resolve loader keys once per invocation. Only successful immutable code
 //! is cached. A loader miss is an instruction at the originating call site,
 //! so a skipped arm or empty list cannot fail another row.
-use super::call::{Call, Load};
-use super::{CompiledGraph, Content};
+use super::call::Call;
+use super::{CompiledGraph, Content, Target};
+use crate::compiled::census::Census;
 use crate::compiled::host::NodeHandlerExtensions;
-use crate::compiled::runtime::{Body, Key, Op, Program, Step};
+use crate::compiled::prepared::{Kept, Loader};
+use crate::compiled::runtime::{Action, Body, Edge, Id, Key, Observation, Op, Program, Site, Step};
 use crate::compiled::switches::SWITCHES;
+use crate::compiled::trace::collect::Template;
+use crate::loader::LoaderResponse;
+use crate::model::DecisionContent;
 use ahash::HashMap;
+use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use zen_types::path::DotPath;
 
-type Targets = HashMap<Key, Result<usize, Key>>;
+type Targets = HashMap<Key, Result<Id, Key>>;
+type Contents = SmallVec<[Arc<Content>; 4]>;
+
+#[derive(Clone)]
+struct Dependency {
+    key: Key,
+    prepared: Weak<Kept>,
+}
+
+impl Dependency {
+    fn check(&self, answer: &LoaderResponse) -> Option<Arc<Kept>> {
+        let DecisionContent::Graph(graph) = answer.as_deref().ok()? else {
+            return None;
+        };
+        let kept = self.prepared.upgrade()?;
+        Arc::ptr_eq(&kept.source, graph).then_some(kept)
+    }
+}
 
 pub(super) struct Linked {
-    enabled: bool,
-    dependencies: Vec<Weak<Content>>,
-    program: Arc<Program>,
+    pub(super) enabled: bool,
+    budget: u8,
+    dependencies: Vec<Dependency>,
+    starts: Vec<Site>,
+    trace: OnceLock<Arc<[Sites]>>,
+    pub(super) program: Program,
 }
 
 pub(in crate::compiled) struct Bundle<'g> {
-    pub(super) program: Arc<Program>,
-    pub(super) enabled: bool,
-    pub(super) contents: Vec<Arc<Content>>,
-    pub(super) starts: Vec<usize>,
+    pub(super) linked: Arc<Linked>,
+    pub(super) contents: Contents,
     root: &'g CompiledGraph,
 }
 
+// Frozen source metadata only. A trace can outlive the program, its
+// prepared dependencies, and any later replacement of a loader key.
+pub(in crate::compiled) struct Sites {
+    pub start: Site,
+    pub template: Arc<Template>,
+    pub parents: Arc<[Vec<Edge>]>,
+}
+
 impl Bundle<'_> {
-    pub(in crate::compiled) fn graphs(&self) -> impl Iterator<Item = (usize, &CompiledGraph)> {
-        self.starts
-            .iter()
-            .map(move |&start| (start, self.coordinate(start).0))
-    }
-
-    pub(super) fn owner(&self, site: usize) -> usize {
-        self.starts.partition_point(|&start| start <= site) - 1
-    }
-
-    pub(in crate::compiled) fn coordinate(&self, site: usize) -> (&CompiledGraph, usize) {
-        let id = self.owner(site);
-        let graph = if id == 0 {
+    fn graph(&self, id: Id) -> &CompiledGraph {
+        if id == Id::ROOT {
             self.root
         } else {
-            Call::compiled(&self.contents[id]).expect("linked child")
-        };
-        (graph, site - self.starts[id])
+            Call::compiled(&self.contents[id.0]).expect("linked child")
+        }
+    }
+
+    pub(in crate::compiled) fn trace_sites(&self) -> Arc<[Sites]> {
+        self.linked
+            .trace
+            .get_or_init(|| {
+                Census::domain("trace graph sites bound", self.linked.starts.len(), 0);
+                self.linked
+                    .starts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &start)| {
+                        let graph = self.graph(Id(index));
+                        Sites {
+                            start,
+                            template: graph.template().clone(),
+                            parents: graph.parents.clone(),
+                        }
+                    })
+                    .collect()
+            })
+            .clone()
+    }
+
+    pub(super) fn coordinate(&self, site: Site) -> (Id, &CompiledGraph, Site) {
+        let starts = &self.linked.starts;
+        let id = Id(starts.partition_point(|&start| start <= site) - 1);
+        (id, self.graph(id), Site(site.0 - starts[id.0].0))
     }
 }
 
 // A static descendant of a local snapshot cannot observe the inherited
 // parent. An escaping snapshot, dynamic key or whole scope can.
-pub(super) fn needs_parent(step: &Step) -> bool {
-    if !step.history || step.history_fields.is_some() {
+pub(super) fn needs_parent(step: &Step<Target>) -> bool {
+    if !step.action.history || step.action.history_fields.is_some() {
         return false;
     }
-    let Op::Compute(op) = &step.op else {
+    let Op::Compute(op) = &step.action.op else {
         return true;
     };
-    if step.select.is_some() {
+    if step.action.select.is_some() {
         return true;
     }
     let mut local = false;
-    for site in op.program.program().read_sites() {
-        let Some(path) = site else { return true };
+    if op.program.unnamed() {
+        return true;
+    }
+    for path in op.program.reads() {
         if path == "$nodes" || path == "$" {
             return true;
         }
@@ -86,9 +136,24 @@ pub(super) fn needs_parent(step: &Step) -> bool {
 }
 
 impl CompiledGraph {
-    pub(super) fn local(&self) -> Arc<Program> {
+    pub(super) fn local(&self) -> Arc<Linked> {
+        debug_assert!(self.targets.is_empty());
         let enabled = crate::ZEN_CONFIG.nodes_in_context.load(Ordering::Relaxed);
-        self.link(enabled, &[], &Targets::default(), &[0], true)
+        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(linked) = cache.as_ref().filter(|linked| linked.enabled == enabled) {
+            return linked.clone();
+        }
+        let starts = vec![Site(0)];
+        let linked = Arc::new(Linked {
+            enabled,
+            budget: 0,
+            dependencies: Vec::new(),
+            program: self.link(enabled, &[], &Targets::default(), &starts),
+            starts,
+            trace: OnceLock::new(),
+        });
+        *cache = Some(linked.clone());
+        linked
     }
 
     pub(super) async fn resolve(
@@ -96,58 +161,132 @@ impl CompiledGraph {
         content: &Arc<Content>,
         ext: &NodeHandlerExtensions,
     ) -> Bundle<'_> {
+        if self.targets.is_empty() {
+            return Bundle {
+                linked: self.local(),
+                contents: smallvec![content.clone()],
+                root: self,
+            };
+        }
         let enabled = crate::ZEN_CONFIG.nodes_in_context.load(Ordering::Relaxed);
-        let mut contents = vec![content.clone()];
-        let mut starts = vec![0];
+        let budget = ext.settings.max_depth.saturating_sub(ext.depth);
+        // Keep a snapshot, never a lock, across callbacks. A truncated closure
+        // is valid at the same remaining budget, including recursive calls.
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| c.enabled == enabled && c.budget == budget)
+            .cloned();
+        let loader = Loader::new(ext.loader());
+        let mut contents = Contents::with_capacity(cached.as_ref().map_or(1, |c| c.starts.len()));
+        contents.push(content.clone());
+        let mut changed = None;
+        let mut dependencies = Vec::new();
+        if let Some(linked) = cached {
+            for dependency in &linked.dependencies {
+                let answer = loader.load(&dependency.key).await;
+                let Some(kept) = dependency.check(&answer) else {
+                    Census::domain("graph dependency invalidation", contents.len(), 0);
+                    changed = Some(answer);
+                    break;
+                };
+                contents.push(kept.ready.bind(loader).await);
+            }
+            if changed.is_none() {
+                Census::domain("graph dependencies reused", linked.dependencies.len(), 0);
+                return Bundle {
+                    linked,
+                    contents,
+                    root: self,
+                };
+            }
+            // The checked children (including their current schema bindings)
+            // form the exact prefix of the new BFS. Never reload them or
+            // visit an old successor after a replacement or miss.
+            dependencies.extend_from_slice(&linked.dependencies[..contents.len() - 1]);
+        }
+
+        let mut starts = vec![Site(0)];
         let mut slots = self.nodes.len();
         let mut targets = Targets::default();
         let mut cacheable = true;
-        // Breadth first gives each key the largest remaining depth budget.
-        let mut queue: VecDeque<_> = self
-            .targets
-            .iter()
-            .cloned()
-            .map(|key| (key, ext.depth.saturating_add(1)))
-            .collect();
+        let mut queue = VecDeque::new();
+        self.enqueue(&mut queue, 1);
         while let Some((key, depth)) = queue.pop_front() {
             if targets.contains_key(&key) {
                 continue;
             }
-            let call = Call {
-                node: "",
-                key: &key,
-                extensions: ext,
-            };
-            let target = match call.load().await {
-                Ok(Load::Graph(content)) => match Call::compiled(&content) {
-                    Ok(child) => {
-                        if depth < ext.settings.max_depth {
-                            queue.extend(child.targets.iter().cloned().map(|k| (k, depth + 1)));
-                        } else if !child.targets.is_empty() {
-                            cacheable = false;
-                        }
-                        let id = contents.len();
-                        starts.push(slots);
-                        slots += child.nodes.len();
-                        contents.push(child.schemas(&content, ext.loader()).await);
-                        Ok(id)
+            let id = Id(starts.len());
+            if id.0 == contents.len() {
+                let answer = match changed.take() {
+                    Some(answer) => answer,
+                    None => loader.load(&key).await,
+                };
+                match Self::prepare(ext, loader, &key, answer).await {
+                    Ok((child, prepared)) => {
+                        contents.push(child);
+                        dependencies.push(Dependency {
+                            key: key.clone(),
+                            prepared,
+                        });
                     }
-                    Err(error) => Err(Key::from(error.to_string())),
-                },
-                Ok(Load::Kind(kind)) => Err(Key::from(Call::kind(&key, kind).to_string())),
-                Err(error) => Err(Key::from(error.to_string())),
-            };
-            cacheable &= target.is_ok();
-            targets.insert(key, target);
+                    Err(reason) => {
+                        cacheable = false;
+                        targets.insert(key, Err(reason));
+                        continue;
+                    }
+                }
+            } else {
+                debug_assert_eq!(dependencies[id.0 - 1].key, key);
+            }
+            let child = Call::compiled(&contents[id.0]).expect("validated target");
+            if depth < budget {
+                child.enqueue(&mut queue, depth + 1);
+            }
+            starts.push(Site(slots));
+            slots += child.nodes.len();
+            targets.insert(key, Ok(id));
         }
-        let program = self.link(enabled, &contents[1..], &targets, &starts, cacheable);
-        Bundle {
-            program,
+        let linked = Arc::new(Linked {
             enabled,
-            contents,
+            budget,
+            dependencies,
+            program: self.link(enabled, &contents[1..], &targets, &starts),
             starts,
+            trace: OnceLock::new(),
+        });
+        if cacheable {
+            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(linked.clone());
+        }
+        Bundle {
+            linked,
+            contents,
             root: self,
         }
+    }
+
+    // Breadth first gives each distinct key its largest remaining budget.
+    fn enqueue(&self, queue: &mut VecDeque<(Key, u8)>, depth: u8) {
+        Census::domain("graph dependency edges scanned", self.targets.len(), 0);
+        queue.extend(self.targets.iter().cloned().map(|key| (key, depth)));
+    }
+
+    async fn prepare(
+        ext: &NodeHandlerExtensions,
+        loader: Loader<'_>,
+        key: &str,
+        answer: LoaderResponse,
+    ) -> Result<(Arc<Content>, Weak<Kept>), Key> {
+        let source = answer.map_err(|e| Key::from(e.to_string()))?;
+        let DecisionContent::Graph(graph) = source.as_ref() else {
+            return Err(Key::from(Call::kind(key, source.kind()).to_string()));
+        };
+        let kept = ext.prepared.graph(key, graph.clone());
+        let content = kept.ready.bind(loader).await;
+        Call::compiled(&content).map_err(|e| Key::from(e.to_string()))?;
+        Ok((content, Arc::downgrade(&kept)))
     }
 
     fn link(
@@ -155,22 +294,8 @@ impl CompiledGraph {
         enabled: bool,
         children: &[Arc<Content>],
         targets: &Targets,
-        starts: &[usize],
-        cacheable: bool,
-    ) -> Arc<Program> {
-        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(entry) = cache.as_ref().filter(|entry| {
-            cacheable
-                && entry.enabled == enabled
-                && entry.dependencies.len() == children.len()
-                && entry
-                    .dependencies
-                    .iter()
-                    .zip(children)
-                    .all(|(a, b)| a.as_ptr() == Arc::as_ptr(b))
-        }) {
-            return entry.program.clone();
-        }
+        starts: &[Site],
+    ) -> Program {
         SWITCHES.planned_once();
         let graphs: Vec<_> = std::iter::once(self)
             .chain(
@@ -192,7 +317,7 @@ impl CompiledGraph {
                     && graph
                         .targets
                         .iter()
-                        .any(|key| matches!(targets.get(key), Some(Ok(id)) if inherits[*id]))
+                        .any(|key| matches!(targets.get(key), Some(Ok(id)) if inherits[id.0]))
                 {
                     inherits[i] = true;
                     changed = true;
@@ -209,8 +334,8 @@ impl CompiledGraph {
                 let mut remember = inherits[i];
                 let mut snapshots = ahash::HashSet::<&str>::default();
                 for step in &graph.body.steps {
-                    if enabled && step.history {
-                        let Some(keys) = step.history_fields.as_ref() else {
+                    if enabled && step.action.history {
+                        let Some(keys) = step.action.history_fields.as_ref() else {
                             remember = true;
                             break;
                         };
@@ -218,46 +343,99 @@ impl CompiledGraph {
                             .extend(keys.iter().filter_map(|k| k.split_once('.').map(|p| p.0)));
                     }
                 }
-                let mut steps = graph.body.steps.clone();
-                for step in &mut steps {
-                    let Some(local) = step.site else { continue };
-                    let site = starts[i] + local;
-                    step.site = Some(site);
-                    step.history &= enabled;
-                    if remember || snapshots.contains(graph.nodes[local].name.as_ref()) {
-                        let name = DotPath::escape(&graph.nodes[local].name);
-                        step.remember = Some(Key::from(name.as_ref()));
-                    }
-                    match step.op {
-                        Op::Call(index) => {
-                            step.op = match targets.get(&graph.targets[index]) {
-                                Some(Ok(target)) => {
-                                    step.history |= inherits[*target];
-                                    Op::Call(*target)
-                                }
-                                Some(Err(reason)) => Op::Fail(reason.clone()),
-                                None => Op::Fail(Key::from("Depth limit exceeded")),
-                            };
+                let steps = graph
+                    .body
+                    .steps
+                    .iter()
+                    .cloned()
+                    .map(|mut step| {
+                        if let Some(local) = step.observation.site() {
+                            let site = Site(starts[i].0 + local.0);
+                            step.observation = Observation::Transition(site);
+                            step.action.history &= enabled;
+                            if remember || snapshots.contains(graph.nodes[local.0].name.as_ref()) {
+                                let name = DotPath::escape(&graph.nodes[local.0].name);
+                                step.action.remember = Some(Key::from(name.as_ref()));
+                            }
                         }
-                        Op::Host(_) => step.op = Op::Host(site),
-                        Op::Validate(_) => step.op = Op::Validate(site),
-                        _ => {}
-                    }
-                }
+                        resolve_step(step, &graph.targets, targets, &inherits)
+                    })
+                    .collect();
                 Body {
                     steps,
                     result: graph.body.result,
                 }
             })
             .collect();
-        let program = Arc::new(Program::link(bodies));
-        if cacheable {
-            *cache = Some(Linked {
-                enabled,
-                dependencies: children.iter().map(Arc::downgrade).collect(),
-                program: program.clone(),
-            });
-        }
-        program
+        Program::link(bodies)
+    }
+}
+
+// Resolve the import and rebase service coordinates in the same pass.
+// Only Step<Id> reaches dependency analysis and physical linking.
+fn resolve_step(step: Step<Target>, keys: &[Key], targets: &Targets, inherits: &[bool]) -> Step {
+    let Step {
+        action,
+        observation,
+        by_value,
+        shared,
+        ordered,
+    } = step;
+    let Action {
+        src,
+        dst,
+        op,
+        select,
+        map,
+        publish,
+        needs,
+        gate,
+        context,
+        remember,
+        mut history,
+        history_fields,
+        inherit,
+        terminal,
+    } = action;
+    let op = match op {
+        Op::Call(target) => match targets.get(&keys[target.0]) {
+            Some(Ok(id)) => {
+                history |= inherits[id.0];
+                Op::Call(*id)
+            }
+            Some(Err(reason)) => Op::Fail(reason.clone()),
+            None => Op::Fail(Key::from("Depth limit exceeded")),
+        },
+        Op::Host(_) => Op::Host(observation.site().expect("host site")),
+        Op::Validate(_) => Op::Validate(observation.site().expect("validation site")),
+        Op::Copy => Op::Copy,
+        Op::Compute(c) => Op::Compute(c),
+        Op::Lookup(table) => Op::Lookup(table),
+        Op::Choose(c) => Op::Choose(c),
+        Op::Assert(a) => Op::Assert(a),
+        Op::Demand(ids) => Op::Demand(ids),
+        Op::Fail(message) => Op::Fail(message),
+    };
+    Step {
+        action: Action {
+            src,
+            dst,
+            op,
+            select,
+            map,
+            publish,
+            needs,
+            gate,
+            context,
+            remember,
+            history,
+            history_fields,
+            inherit,
+            terminal,
+        },
+        observation,
+        by_value,
+        shared,
+        ordered,
     }
 }

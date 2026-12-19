@@ -143,7 +143,7 @@ impl<'a> Group<'a> {
         for (index, mask) in &self.slots {
             if Bits::get(mask, item) {
                 let member = &self.members[*index];
-                map.insert_str(&member.name, member.get(item));
+                map.insert_str(&member.name, member.materialize(item));
             }
         }
         Variable::from_object(map)
@@ -151,9 +151,9 @@ impl<'a> Group<'a> {
 }
 
 impl Member<'_> {
-    fn get(&self, item: usize) -> Variable {
+    fn materialize(&self, item: usize) -> Variable {
         match &self.source {
-            Source::Field(leaf) => leaf.get(item),
+            Source::Field(leaf) => leaf.materialize(item),
             Source::Children(group) => group.object(item),
         }
     }
@@ -166,7 +166,7 @@ impl Member<'_> {
                 len: count,
             }),
             Source::Field(leaf) => {
-                let column = leaf.lane_column();
+                let column = leaf.materialize_lane_column();
                 let exact = column.validity.is_none_or(|(bits, at)| {
                     (0..count).all(|i| !Bits::get(&self.present, i) || Bits::get(bits, at + i))
                 });
@@ -184,7 +184,7 @@ impl Member<'_> {
                     count,
                     size_of::<Variable>(),
                 );
-                (0..count).map(|i| self.get(i)).collect()
+                (0..count).map(|i| self.materialize(i)).collect()
             }))
         });
         if Bits::full(&self.present, 0, count) {

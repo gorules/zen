@@ -1,6 +1,7 @@
 //! Test-only inspection of the exact programs submitted for execution.
 //! Keep the full physical contract separate from the projection used to
 //! compare operators from frontends with different publication semantics.
+use super::registers::Reg;
 use super::*;
 use std::cell::RefCell;
 
@@ -25,7 +26,7 @@ pub(crate) enum Issued {
 // plan. Guarded-out blocks must produce no register events.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ColumnEvent {
-    Bind(Key, usize),
+    Bind(Key, Reg),
     Domain(&'static str, usize),
     Trace(&'static str, usize),
     CallInput {
@@ -50,15 +51,20 @@ pub(crate) enum ColumnEvent {
         rows: Vec<usize>,
     },
     Issue {
-        reads: Vec<usize>,
-        writes: Vec<usize>,
+        reads: Vec<Reg>,
+        writes: Vec<Reg>,
         rows: usize,
     },
     Operand {
-        reads: Vec<usize>,
+        reads: Vec<Reg>,
         rows: usize,
     },
-    Retire(usize),
+    Project {
+        source: Reg,
+        path: Key,
+        dst: Reg,
+    },
+    Retire(Reg),
     Join {
         fields: usize,
         rows: usize,
@@ -101,10 +107,10 @@ pub(crate) fn plans() -> Vec<Physical> {
     PLANS.with_borrow_mut(|log| log.take().unwrap())
 }
 
-pub(super) fn issue(step: &Step) {
+pub(super) fn issue(step: &LinkedStep) {
     ISSUED.with_borrow_mut(|log| {
         let Some(log) = log else { return };
-        if matches!(&step.src,Source::Join(edges) if edges.iter().any(|e|e.arm.is_some())) {
+        if matches!(&step.action.src,Source::Join(edges) if edges.iter().any(|e|e.arm.is_some())) {
             log.push(Issued::Selected);
         }
         log.push(opcode(step));
@@ -118,8 +124,8 @@ pub(super) fn committed() {
     });
 }
 
-fn opcode(step: &Step) -> Issued {
-    match &step.op {
+fn opcode(step: &LinkedStep) -> Issued {
+    match &step.action.op {
         Op::Copy => Issued::Copy,
         Op::Compute(_) => Issued::Compute,
         Op::Lookup(_) => Issued::Lookup,
@@ -129,7 +135,7 @@ fn opcode(step: &Step) -> Issued {
         Op::Host(_) => Issued::Host,
         Op::Validate(_) => Issued::Validate,
         Op::Demand(_) => Issued::Demand,
-        Op::Call(_) if step.map.is_some() => Issued::MapCall,
+        Op::Call(_) if step.action.map.is_some() => Issued::MapCall,
         Op::Call(_) => Issued::Call,
     }
 }
@@ -249,8 +255,8 @@ pub(crate) enum Operands {
     },
     Call(Id),
     Demand(Vec<Id>),
-    Host(usize),
-    Validate(usize),
+    Host(Site),
+    Validate(Site),
     Fail(Key),
 }
 
@@ -276,12 +282,14 @@ pub(crate) enum Select {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Operation {
     pub observe: Option<Vec<Key>>,
-    pub site: Option<usize>,
+    pub site: Option<Site>,
     pub src: Input,
     pub dst: Slot,
     pub operands: Operands,
     pub select: Option<Select>,
     pub map: Option<Map>,
+    pub ordered: bool,
+    pub barrier: bool,
     pub publish: Publish,
     pub needs: Vec<(Vec<Condition>, Vec<Id>)>,
     pub gate: Option<Key>,
@@ -332,15 +340,15 @@ fn edges(input: &[Edge]) -> Vec<Edge> {
     edges
 }
 
-fn operation(step: &Step, sites: &mut Vec<Site>) -> Operation {
-    let src = match &step.src {
+fn operation(step: &LinkedStep, sites: &mut Vec<Site>) -> Operation {
+    let src = match &step.action.src {
         Source::Slot(i) => Input::Slot(*i),
         Source::Join(e) => Input::Join(edges(e)),
         Source::Ending(e) => Input::Ending(edges(e)),
     };
-    let select = step.select.as_ref().map(|selector| match selector {
-        Selector::Path(p) => Select::Path(lane(p, &[])),
-        Selector::Expr(p) => Select::Expr(lane(p, &[])),
+    let select = step.action.select.as_ref().map(|selector| match selector {
+        Selector::Path(p) => Select::Path(lane(p.lane(), &[])),
+        Selector::Expr(p) => Select::Expr(lane(p.lane(), &[])),
         Selector::List {
             path,
             empty,
@@ -350,12 +358,12 @@ fn operation(step: &Step, sites: &mut Vec<Site>) -> Operation {
             path: path.clone(),
             empty: *empty,
             fields: fields.clone(),
-            program: lane(program, &[]),
+            program: lane(program.lane(), &[]),
         },
     });
-    let operands = match &step.op {
+    let operands = match &step.action.op {
         Op::Copy => Operands::Copy,
-        Op::Compute(c) => Operands::Compute(lane(&c.program, &c.outputs)),
+        Op::Compute(c) => Operands::Compute(lane(c.program.lane(), &c.outputs)),
         Op::Lookup(table) => Operands::Lookup(table.shape()),
         Op::Call(id) => Operands::Call(*id),
         Op::Demand(targets) => Operands::Demand(targets.clone()),
@@ -366,13 +374,13 @@ fn operation(step: &Step, sites: &mut Vec<Site>) -> Operation {
                 .map(|t| match t {
                     Test::Always => Ok(None),
                     Test::Invalid(reason) => Err(reason.clone()),
-                    Test::Expr(p) => Ok(Some(lane(p, &[]))),
+                    Test::Expr(p) => Ok(Some(lane(p.lane(), &[]))),
                 })
                 .collect(),
             values: c
                 .values
                 .iter()
-                .map(|p| p.as_ref().map(|p| lane(p, &[])))
+                .map(|p| p.as_ref().map(|p| lane(p.lane(), &[])))
                 .collect(),
             first: c.first,
             suppress: c.suppress,
@@ -383,7 +391,11 @@ fn operation(step: &Step, sites: &mut Vec<Site>) -> Operation {
             tests: a
                 .tests
                 .iter()
-                .map(|p| p.as_ref().map(|p| lane(p, &[])).map_err(Clone::clone))
+                .map(|p| {
+                    p.as_ref()
+                        .map(|p| lane(p.lane(), &[]))
+                        .map_err(Clone::clone)
+                })
                 .collect(),
             reduce: format!("{:?}", a.reduce),
             output: a.output.clone(),
@@ -393,26 +405,29 @@ fn operation(step: &Step, sites: &mut Vec<Site>) -> Operation {
         Op::Fail(reason) => Operands::Fail(reason.clone()),
     };
     Operation {
-        observe: step.observe.clone(),
-        site: step.site.map(|id| number(sites, id)),
+        observe: step.observation.operands().map(<[Key]>::to_vec),
+        site: step.observation.site().map(|id| Site(number(sites, id))),
         src,
-        dst: step.dst,
+        dst: step.action.dst,
         operands,
         select,
-        map: step.map.clone(),
-        publish: step.publish.clone(),
+        map: step.action.map.clone(),
+        ordered: step.access.ordered,
+        barrier: step.action.map.is_some() && step.access.barrier,
+        publish: step.action.publish.clone(),
         needs: step
+            .action
             .needs
             .iter()
             .map(|n| (n.any.clone(), n.targets.clone()))
             .collect(),
-        gate: step.gate.clone(),
-        context: step.context,
-        remember: step.remember.clone(),
+        gate: step.action.gate.clone(),
+        context: step.action.context,
+        remember: step.action.remember.clone(),
         remember_arms: step.remember_arms.clone(),
-        history: step.history,
-        inherit: step.inherit,
-        terminal: step.terminal,
+        history: step.action.history,
+        inherit: step.action.inherit,
+        terminal: step.action.terminal,
         fork: step.fork,
         retain: step.retain.clone(),
         expose: step.expose.clone(),
@@ -433,26 +448,26 @@ pub(super) fn enter(program: &Program, entry: Id) {
                     .map(|instruction| InstructionShape {
                         step: operation(&instruction.step, &mut sites),
                         stages: instruction
-                            .stages
+                            .stages()
                             .iter()
                             .map(|s| operation(s, &mut sites))
                             .collect(),
                         retire: instruction.release.clone(),
-                        reuse: instruction.reuse,
-                        cache: instruction.cache,
+                        reuse: instruction.step.memo.source(),
+                        cache: instruction.step.memo == plan::Memo::Save,
                     })
                     .collect(),
                 result: function.result,
-                slots: function.slots,
-                repeatable: function.repeatable,
-                barrier: function.barrier,
+                slots: function.scratch.slots,
+                repeatable: function.effects.repeatable,
+                barrier: function.effects.barrier,
                 receivers: function.receivers.to_vec(),
                 routed: function.flow.is_some(),
             })
             .collect();
         log.push(Physical {
             entry,
-            mutable: !program.functions[entry].effects.writes.is_empty(),
+            mutable: !program.functions[entry.0].effects.writes.is_empty(),
             functions,
         });
     });

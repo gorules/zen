@@ -5,13 +5,19 @@ mod data;
 mod domain;
 mod effects;
 mod execute;
+mod expression;
+mod faults;
+use faults::Faults;
 mod flow;
 mod identity;
 #[cfg(test)]
 pub(crate) mod inspect;
 mod kernel;
+mod layout;
 mod link;
 mod observation;
+mod plan;
+mod proof;
 pub(crate) use observation::Reader;
 mod registers;
 mod scratch;
@@ -22,9 +28,12 @@ mod tests;
 
 pub(crate) use data::Data;
 pub(crate) use domain::Domain;
-pub(crate) use effects::indexed_field;
 pub(crate) use execute::*;
+pub(crate) use expression::Expression;
 pub(crate) use kernel::Kernel;
+pub(crate) use layout::{
+    Bound as BoundLayout, ColumnSlot, Descriptor, InputSite, RawLayout, Site as LayoutSite,
+};
 
 use lookup::Lookup;
 use std::rc::Rc;
@@ -33,9 +42,85 @@ use zen_expression::lane::LaneProgram;
 use zen_expression::{IsolateError, Variable};
 
 pub(crate) type Key = Arc<str>;
-pub(crate) type Slot = usize;
-pub(crate) type Id = usize;
-pub(crate) type Site = usize;
+
+// Retain each dotted path once. A prefix can be queried by borrowed text
+// in an ordinary hash map even when it came from a different descendant.
+#[derive(Clone, Debug)]
+pub(super) struct Prefix {
+    path: Key,
+    end: usize,
+}
+
+impl Prefix {
+    pub fn ancestors(path: &Key) -> impl Iterator<Item = Self> + '_ {
+        path.match_indices('.').map(move |(end, _)| Self {
+            path: path.clone(),
+            end,
+        })
+    }
+
+    pub fn whole(path: Key) -> Self {
+        Self {
+            end: path.len(),
+            path,
+        }
+    }
+}
+
+impl AsRef<str> for Prefix {
+    fn as_ref(&self) -> &str {
+        &self.path[..self.end]
+    }
+}
+
+impl std::ops::Deref for Prefix {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_ref()
+    }
+}
+
+impl std::borrow::Borrow<str> for Prefix {
+    fn borrow(&self) -> &str {
+        self.as_ref()
+    }
+}
+
+impl PartialEq for Prefix {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for Prefix {}
+
+impl std::hash::Hash for Prefix {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_ref(), state);
+    }
+}
+
+// These offsets belong to different tables. Keep their identities until
+// indexing the corresponding storage, including through calls and fusion.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Slot(pub(super) usize);
+
+impl Slot {
+    pub const INPUT: Self = Self(0);
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Id(pub(super) usize);
+
+impl Id {
+    pub const ROOT: Self = Self(0);
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Site(pub(super) usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Edge {
@@ -63,13 +148,13 @@ pub(crate) enum Source {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Selector {
-    Path(LaneProgram),
-    Expr(LaneProgram),
+    Path(Expression),
+    Expr(Expression),
     List {
         path: Key,
         empty: bool,
         fields: Vec<(Key, Key)>,
-        program: LaneProgram,
+        program: Expression,
     },
 }
 
@@ -81,10 +166,6 @@ pub(crate) struct Map {
     pub name: Option<Key>,
     pub owner: Option<(Key, Key)>,
     pub singleton: bool,
-    // Identity-dependent commits rebind the receiver between ordinals.
-    pub ordered: bool,
-    // Effect barriers order evaluation even on immutable native lists.
-    pub barrier: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,14 +184,14 @@ pub(crate) struct Publish {
 
 #[derive(Clone)]
 pub(crate) struct Compute {
-    pub program: LaneProgram,
+    pub program: Expression,
     pub outputs: Vec<Key>,
 }
 
 #[derive(Clone)]
 pub(crate) enum Test {
     Always,
-    Expr(LaneProgram),
+    Expr(Expression),
     Invalid(Key),
 }
 
@@ -119,7 +200,7 @@ pub(crate) struct Choice {
     pub tests: Vec<Test>,
     pub first: bool,
     pub suppress: bool,
-    pub values: Vec<Option<LaneProgram>>,
+    pub values: Vec<Option<Expression>>,
     pub invalid_values: Vec<(usize, Key)>,
     pub output: Option<Key>,
 }
@@ -133,7 +214,7 @@ pub(crate) enum Reduce {
 
 #[derive(Clone)]
 pub(crate) struct Assertion {
-    pub tests: Vec<Result<LaneProgram, Key>>,
+    pub tests: Vec<Result<Expression, Key>>,
     pub reduce: Vec<Reduce>,
     pub output: Key,
 }
@@ -144,44 +225,67 @@ pub(crate) enum Condition {
     Cell(usize, usize),
 }
 
-// Writer IDs are resolved and ordered before linking.
+// Policy lowering gathers writer indices. Only the resolved form can
+// enter an action, with the ordered function IDs for that conditional.
 #[derive(Clone)]
-pub(crate) struct Need {
+pub(crate) struct Need<T = Id> {
     pub any: Vec<Condition>,
-    pub targets: Vec<Id>,
+    pub targets: Vec<T>,
 }
 
+// A graph still awaiting its loader has local call operands. The default
+// and the only form accepted by Program::link names linked functions.
 #[derive(Clone)]
-pub(crate) enum Op {
+pub(crate) enum Op<C = Id> {
     Copy,
     Compute(Compute),
     Lookup(Arc<Lookup>),
     Choose(Choice),
     Assert(Assertion),
-    Call(Id),
+    Call(C),
     Demand(Vec<Id>),
-    Host(usize),
-    Validate(usize),
+    Host(Site),
+    Validate(Site),
     Fail(Key),
 }
 
+// Capture is independent of the operation. A projected site records facts
+// and, in enhanced mode, the named operands at their publication point.
+// Keep the variable-sized projection out of the instruction itself.
 #[derive(Clone)]
-pub(crate) struct Step {
-    access: Arc<effects::Access>,
-    member_fields: bool,
-    forwarded: bool,
-    // Serialized service arguments cannot expose a live receiver.
-    pub by_value: bool,
-    inputs: Option<Arc<registers::Layout>>,
-    call: Option<Arc<bindings::Call>>,
-    writer: Option<Arc<bindings::Writer>>,
-    pub site: Option<Site>,
-    // None captures the full transition. A projection captures only facts
-    // and, in enhanced mode, the named operands at their publication point.
-    pub observe: Option<Vec<Key>>,
+pub(crate) enum Observation {
+    Silent,
+    Transition(Site),
+    Project(Site, Arc<[Key]>),
+}
+
+impl Observation {
+    pub fn site(&self) -> Option<Site> {
+        match self {
+            Self::Silent => None,
+            Self::Transition(site) | Self::Project(site, _) => Some(*site),
+        }
+    }
+
+    fn operands(&self) -> Option<&[Key]> {
+        match self {
+            Self::Project(_, paths) => Some(paths),
+            _ => None,
+        }
+    }
+
+    fn full(&self) -> bool {
+        matches!(self, Self::Transition(_))
+    }
+}
+
+// Operands and control shared by lowering and execution. Linking moves
+// this payload into the physical instruction, including its Lane programs.
+#[derive(Clone)]
+pub(crate) struct Action<C = Id> {
     pub src: Source,
     pub dst: Slot,
-    pub op: Op,
+    pub op: Op<C>,
     pub select: Option<Selector>,
     pub map: Option<Map>,
     pub publish: Publish,
@@ -189,86 +293,143 @@ pub(crate) struct Step {
     pub gate: Option<Key>,
     pub context: Option<u64>,
     pub remember: Option<Key>,
-    pub remember_arms: Vec<usize>,
     pub history: bool,
-    // A finite set of local snapshot fields. An empty projection still
-    // installs the history key for whole-scope shape observations.
+    // An empty projection still installs the history key for shape reads.
     pub history_fields: Option<Arc<[Key]>>,
     pub inherit: bool,
     pub terminal: bool,
-    pub fork: bool,
-    pub retain: Vec<Key>,
-    pub expose: Vec<Key>,
 }
 
-impl Step {
-    pub fn new(src: Slot, dst: Slot, op: Op) -> Self {
+// Frontend inputs. The linker consumes these identity requirements when
+// deriving actual receiver access, exposure and map ordering.
+#[derive(Clone)]
+pub(crate) struct Step<C = Id> {
+    pub action: Action<C>,
+    pub observation: Observation,
+    // Serialized service arguments cannot expose a live receiver.
+    pub by_value: bool,
+    pub shared: Vec<Key>,
+    pub ordered: bool,
+}
+
+impl<C> Step<C> {
+    pub fn new(src: Slot, dst: Slot, op: Op<C>) -> Self {
         Self {
-            access: Arc::default(),
-            member_fields: false,
-            forwarded: false,
+            action: Action {
+                src: Source::Slot(src),
+                dst,
+                op,
+                select: None,
+                map: None,
+                publish: Publish::default(),
+                needs: vec![],
+                gate: None,
+                context: None,
+                remember: None,
+                history: false,
+                history_fields: None,
+                inherit: false,
+                terminal: false,
+            },
+            observation: Observation::Silent,
             by_value: false,
-            inputs: None,
-            call: None,
-            writer: None,
-            site: None,
-            observe: None,
-            src: Source::Slot(src),
-            dst,
-            op,
-            select: None,
-            map: None,
-            publish: Publish::default(),
-            needs: vec![],
-            gate: None,
-            context: None,
-            remember: None,
-            remember_arms: Vec::new(),
-            history: false,
-            history_fields: None,
-            inherit: false,
-            terminal: false,
-            fork: false,
-            retain: vec![],
-            expose: vec![],
+            shared: Vec::new(),
+            ordered: false,
         }
     }
-    #[cfg(test)]
+}
+
+#[cfg(test)]
+impl Step {
     pub fn compute(src: Slot, dst: Slot, program: LaneProgram, outputs: Vec<Key>) -> Self {
-        Self::new(src, dst, Op::Compute(Compute { program, outputs }))
+        Self::new(
+            src,
+            dst,
+            Op::Compute(Compute {
+                program: program.into(),
+                outputs,
+            }),
+        )
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Body {
-    pub steps: Vec<Step>,
+pub(crate) struct Body<T = Step> {
+    pub steps: Vec<T>,
     pub result: Slot,
 }
+
+impl Default for Body {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            result: Slot::INPUT,
+        }
+    }
+}
+
+// Only linked operations can enter a function, including the individual
+// stages retained for fallback execution and source observations.
+struct LinkedStep {
+    action: Action,
+    observation: Observation,
+    probes: layout::Site<layout::Reads>,
+    access: Box<effects::Access>,
+    proof: proof::Operation,
+    plan: plan::Execution,
+    memo: plan::Memo,
+    forwarded: bool,
+    inputs: Option<Arc<registers::Layout>>,
+    binding: bindings::Binding,
+    remember_arms: Vec<usize>,
+    fork: bool,
+    retain: Vec<Key>,
+    expose: Vec<Key>,
+}
+
 pub(crate) struct Program {
     functions: Vec<Function>,
 }
 struct Function {
     observe_calls: bool,
+    demand_targets: plan::Targets,
+    intake: plan::Intake,
     effects: effects::Effects,
     writer: Option<Arc<bindings::Writer>>,
     code: Vec<Instruction>,
     result: Slot,
-    slots: usize,
-    #[cfg(test)]
-    repeatable: bool,
+    scratch: scratch::Plan,
     flow: Option<flow::Flow>,
-    #[cfg(test)]
-    barrier: bool,
     receivers: Arc<[Key]>,
 }
 struct Instruction {
+    schedule: proof::Schedule,
     branch: Option<Box<registers::Branch>>,
     block: Option<Box<registers::Block>>,
-    step: Step,
+    step: LinkedStep,
     release: Vec<Slot>,
-    stages: Vec<Step>,
-    reuse: Option<Slot>,
-    cache: bool,
+    fusion: Option<Fusion>,
+}
+
+struct Fusion {
+    stages: Vec<LinkedStep>,
+    guard: plan::Forward,
+    forwarding: layout::Site<plan::Forwarding>,
+    probes: observation::ProbePlan,
+}
+
+impl Instruction {
+    // A fused operation has one physical issue and one source per stage.
+    // Only the latter contribute observations.
+    fn sources(&self) -> &[LinkedStep] {
+        match &self.fusion {
+            Some(fusion) => &fusion.stages,
+            None => std::slice::from_ref(&self.step),
+        }
+    }
+
+    fn stages(&self) -> &[LinkedStep] {
+        self.fusion.as_ref().map_or(&[], |f| f.stages.as_slice())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +438,7 @@ pub(crate) enum Reason {
     Message(Key),
     Depth,
     InvalidList,
+    // Offset in this invocation's service error buffer.
     Host(usize),
 }
 

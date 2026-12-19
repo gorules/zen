@@ -3,7 +3,7 @@
 //! checks, opaque values and observation without reconstructing them eagerly.
 use super::shred::{Shelved, Shredder};
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock};
 use zen_expression::context::EvaluationContext;
 use zen_expression::lane::Columns;
 use zen_expression::Variable;
@@ -64,11 +64,9 @@ impl Selection {
 }
 
 #[derive(Default)]
-pub(super) struct GraphLayouts(RwLock<Arc<[Arc<str>]>>);
+pub(super) struct GraphLayouts(OnceLock<Box<[Arc<str>]>>);
 
 impl GraphLayouts {
-    const LIMIT: usize = 512;
-
     pub fn adapt(&self, inputs: &[Variable]) -> Shelved {
         #[cfg(test)]
         if super::controls::Controls::get().batch_layout {
@@ -77,16 +75,12 @@ impl GraphLayouts {
         let [input] = inputs else {
             return Shredder::rows(inputs);
         };
-        let seen = self.0.read().map(|seen| seen.clone()).unwrap_or_default();
-        let (shelved, fresh) = Shredder::single(input, &seen);
-        if !fresh.is_empty() && seen.len() + fresh.len() <= Self::LIMIT {
-            if let Ok(mut guard) = self.0.write() {
-                if guard.len() == seen.len() {
-                    *guard = seen.iter().chain(&fresh).cloned().collect();
-                }
-            }
+        if matches!(input, Variable::Null) {
+            return Shelved::whole(inputs);
         }
-        shelved
+        let fields = Shredder::named_row(input, self.0.get().map_or(&[], |v| v.as_ref()));
+        self.0.get_or_init(|| fields.names());
+        fields
     }
 }
 

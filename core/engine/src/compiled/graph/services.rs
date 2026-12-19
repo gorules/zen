@@ -11,7 +11,8 @@ use crate::compiled::host::output::OutputNodeHandler;
 use crate::compiled::host::{
     NodeContextBase, NodeContextConfig, NodeError, NodeHandlerExtensions, NodeResult,
 };
-use crate::compiled::runtime::{External, Failure, Host, Pending, PendingMany, Reason};
+use crate::compiled::prepared::Loader;
+use crate::compiled::runtime::{External, Failure, Host, Id, Pending, PendingMany, Reason, Site};
 use crate::loader::DynamicLoader;
 use crate::EvaluationError;
 use std::cell::OnceCell;
@@ -29,12 +30,11 @@ impl CompiledGraph {
         content: &Arc<Content>,
         loader: &DynamicLoader,
     ) -> Arc<Content> {
-        if !self.dictionaries || content.resolved_schemas.is_some() {
-            return content.clone();
+        if self.dictionaries {
+            content.bind(Loader::new(loader)).await
+        } else {
+            content.clone()
         }
-        let mut owned = (**content).clone();
-        let _ = Box::pin(owned.resolve_schemas(loader)).await;
-        Arc::new(owned)
     }
 }
 
@@ -55,7 +55,7 @@ impl Host for Services<'_, '_> {
             if self.injected.0.contains_key(&Rc::as_ptr(nodes)))
     }
 
-    fn invoke(&mut self, site: usize, mut request: External) -> Pending<'_> {
+    fn invoke(&mut self, site: Site, mut request: External) -> Pending<'_> {
         request.batch = request.context.clone();
         Box::pin(async move {
             self.invoke_many(site, vec![request])
@@ -65,20 +65,19 @@ impl Host for Services<'_, '_> {
         })
     }
 
-    fn invoke_many(&mut self, site: usize, requests: Vec<External>) -> PendingMany<'_> {
+    fn invoke_many(&mut self, site: Site, requests: Vec<External>) -> PendingMany<'_> {
         Box::pin(async move {
             let Some(first) = requests.first() else {
                 return Vec::new();
             };
-            let (graph, index) = self.bundle.coordinate(site);
-            let node = &graph.nodes[index];
-            let owner = self.bundle.owner(site);
-            let content = &self.bundle.contents[owner];
+            let (owner, graph, index) = self.bundle.coordinate(site);
+            let node = &graph.nodes[index.0];
+            let content = &self.bundle.contents[owner.0];
             // The wave context already carries the sparse row selection and
             // all enclosing item ordinals. JS resolves each request from it.
             let mut extensions = self.extensions.scoped(first.batch.clone());
             extensions.depth = first.depth as u8;
-            if owner != 0 {
+            if owner != Id::ROOT {
                 extensions.stripped_functions = content.stripped_functions.clone();
                 #[allow(clippy::arc_with_non_send_sync)]
                 let cache = Arc::new(OnceCell::from(content.validator_cache.clone()));
@@ -88,7 +87,7 @@ impl Host for Services<'_, '_> {
                 trace: first.trace,
                 ..Default::default()
             };
-            let enabled = self.bundle.enabled;
+            let enabled = self.bundle.linked.enabled;
             let results = if let Kind::FunctionNode { content } = &node.kind {
                 let rows = requests
                     .into_iter()
@@ -238,8 +237,8 @@ async fn service(
 impl Services<'_, '_> {
     pub(super) fn error(&self, failure: &Failure) -> Rc<EvaluationError> {
         let site = failure.site.expect("graph fault has a coordinate");
-        let (graph, index) = self.bundle.coordinate(site);
-        let id = graph.nodes[index].id.clone();
+        let (_, graph, index) = self.bundle.coordinate(site);
+        let id = graph.nodes[index.0].id.clone();
         Rc::new(NodeError::new(id, self.reason(failure)).failure())
     }
 
@@ -254,11 +253,11 @@ impl Services<'_, '_> {
             Reason::Message(message) => message.to_string(),
             Reason::InvalidList => "Expected an array".to_owned(),
             Reason::Evaluation(error) => {
-                let (graph, index) = self
+                let (_, graph, index) = self
                     .bundle
                     .coordinate(failure.site.expect("expression site"));
                 if failure.stage != usize::MAX {
-                    if let Kind::ExpressionNode { content } = &graph.nodes[index].kind {
+                    if let Kind::ExpressionNode { content } = &graph.nodes[index.0].kind {
                         let source = content
                             .expressions
                             .iter()

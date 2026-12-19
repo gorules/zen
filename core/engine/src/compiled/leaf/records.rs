@@ -1,5 +1,6 @@
 use super::{Bits, Leaf, Store};
 use crate::compiled::core::list::{Layout, Positions};
+use crate::compiled::core::special::Specialized;
 use std::cell::OnceCell;
 use std::rc::Rc;
 use zen_expression::lane::{Column, Dictionary, Values};
@@ -16,6 +17,7 @@ pub(crate) type Field<'a> = (Symbol, Leaf<'a>, Rc<[u64]>);
 
 #[derive(Debug)]
 pub(crate) struct Records<'a> {
+    pub(crate) descriptor: crate::compiled::runtime::Descriptor,
     pub(super) rows: usize,
     pub(super) offsets: Rc<[i32]>,
     pub(super) valid: Vec<u64>,
@@ -36,7 +38,7 @@ pub(crate) struct Records<'a> {
 #[derive(Debug)]
 pub(crate) struct Maker {
     uniform: Option<Rc<zen_types::variable::Shape>>,
-    shapes: std::cell::RefCell<Vec<(u64, Option<Rc<zen_types::variable::Shape>>)>>,
+    shapes: std::cell::RefCell<Specialized<u64, Option<Rc<zen_types::variable::Shape>>, 64>>,
     cached: Vec<Option<Decoded>>,
 }
 
@@ -105,18 +107,22 @@ impl<'a> Records<'a> {
             // Embed each tile's slots in the same sequence. A tile can
             // skip slots introduced by an insertion in a different tile.
             let mut slots: Vec<Field<'a>> = Vec::new();
+            let mut positions = ahash::HashMap::<&str, smallvec::SmallVec<[usize; 1]>>::default();
             let mut base = 0;
             for part in &parts {
                 let mut next = 0;
                 for (name, _, mask) in part.ordered_fields() {
-                    let index = match slots[next..].iter().position(|f| &f.0 == name) {
-                        Some(at) => next + at,
-                        None => {
-                            let (_, values, _) = output.fields.iter().find(|f| &f.0 == name)?;
-                            let bits = vec![0u64; items.len().div_ceil(64)];
-                            slots.push((name.clone(), values.clone(), bits.into()));
-                            slots.len() - 1
-                        }
+                    let occurrences = positions.entry(name.as_str()).or_default();
+                    let at = occurrences.partition_point(|&i| i < next);
+                    let index = if let Some(&index) = occurrences.get(at) {
+                        index
+                    } else {
+                        let field = output.descriptor.record_slot(&output.fields, name)?;
+                        let bits = vec![0u64; items.len().div_ceil(64)];
+                        let index = slots.len();
+                        occurrences.push(index);
+                        slots.push((name.clone(), output.fields[field].1.clone(), bits.into()));
+                        index
                     };
                     let present = Rc::make_mut(&mut slots[index].2);
                     Bits::splice(present, base, mask, part.count());
@@ -140,7 +146,7 @@ impl<'a> Records<'a> {
 
     // A change to a payload must be visible through every insertion-order
     // slot for its key. Leave the original record and its caches intact.
-    pub(crate) fn map_fields(&self, map: fn(Leaf<'a>) -> Leaf<'a>) -> Option<Self> {
+    pub(crate) fn map_fields(&self, mut map: impl FnMut(Leaf<'a>) -> Leaf<'a>) -> Option<Self> {
         let mut changed = None;
         for (index, (_, field, _)) in self.fields.iter().enumerate() {
             let next = map(field.clone());
@@ -153,7 +159,11 @@ impl<'a> Records<'a> {
             order
                 .iter()
                 .map(|(name, _, mask)| {
-                    let field = fields.iter().find(|f| &f.0 == name).expect("ordered field");
+                    let slot = self
+                        .descriptor
+                        .record_slot(&self.fields, name)
+                        .expect("ordered field");
+                    let field = &fields[slot];
                     (name.clone(), field.1.clone(), mask.clone())
                 })
                 .collect()
@@ -176,7 +186,11 @@ impl<'a> Records<'a> {
             order
                 .iter()
                 .map(|(name, _, mask)| {
-                    let field = fields.iter().find(|f| &f.0 == name).expect("ordered field");
+                    let slot = self
+                        .descriptor
+                        .record_slot(&self.fields, name)
+                        .expect("ordered field");
+                    let field = &fields[slot];
                     (name.clone(), field.1.clone(), picks.gather(mask).into())
                 })
                 .collect(),
@@ -294,6 +308,7 @@ impl<'a> Records<'a> {
         nulled: Option<Rc<[u64]>>,
     ) -> Records<'a> {
         Records {
+            descriptor: Default::default(),
             rows,
             offsets: offsets.into(),
             valid,
@@ -333,7 +348,7 @@ impl<'a> Records<'a> {
         }
         self.fields
             .iter()
-            .map(|(key, leaf, mask)| (key.as_str(), leaf.column(), &**mask))
+            .map(|(key, leaf, mask)| (key.as_str(), leaf.materialize_column(), &**mask))
             .collect()
     }
 
@@ -396,7 +411,7 @@ impl<'a> Records<'a> {
                 };
                 Some(Maker {
                     uniform,
-                    shapes: std::cell::RefCell::new(Vec::new()),
+                    shapes: Default::default(),
                     cached,
                 })
             })
@@ -415,7 +430,7 @@ impl<'a> Records<'a> {
                 .and_then(|code| values.get(code))
                 .cloned()
                 .unwrap_or(Variable::Null),
-            None => leaf.get(item),
+            None => leaf.materialize(item),
         };
         let fields = self.ordered_fields();
         if let Some(shape) = &maker.uniform {
@@ -430,20 +445,10 @@ impl<'a> Records<'a> {
             .fold(0u64, |bits, (at, (_, _, present))| {
                 bits | u64::from(Bits::get(present, item)) << at
             });
-        let found = maker
-            .shapes
-            .borrow()
-            .iter()
-            .find(|(p, _)| *p == pattern)
-            .map(|(_, shape)| shape.clone());
-        let shape = match found {
-            Some(shape) => shape,
-            None => {
-                let shape = Self::item_shape(fields, pattern);
-                maker.shapes.borrow_mut().push((pattern, shape.clone()));
-                shape
-            }
-        };
+        let shape = maker.shapes.borrow_mut().get_or_insert_with(&pattern, || {
+            crate::compiled::census::Census::domain("item presence pattern bound", fields.len(), 0);
+            Self::item_shape(fields, pattern)
+        });
         let present = fields
             .iter()
             .enumerate()
@@ -502,7 +507,7 @@ impl<'a> Records<'a> {
                 .map(|(key, leaf, bits)| {
                     (
                         key.as_str(),
-                        Column::with_validity(leaf.lane_column().values, bits, 0),
+                        Column::with_validity(leaf.materialize_lane_column().values, bits, 0),
                     )
                 })
                 .collect()
@@ -557,7 +562,7 @@ impl<'a> Records<'a> {
             let object = Variable::empty_object();
             for (key, leaf, present) in fields {
                 if Bits::get(present, item) {
-                    object.escaped_insert(key.as_str(), leaf.get(item));
+                    object.escaped_insert(key.as_str(), leaf.materialize(item));
                 }
             }
             return object;
@@ -565,7 +570,7 @@ impl<'a> Records<'a> {
         let mut map = VariableMap::with_capacity(fields.len());
         for (key, leaf, present) in fields {
             if Bits::get(present, item) {
-                map.insert(key.clone(), leaf.get(item));
+                map.insert(key.clone(), leaf.materialize(item));
             }
         }
         Variable::from_object(map)
@@ -616,8 +621,7 @@ impl<'a> Records<'a> {
         })
     }
 
-    pub fn get(&self, row: usize) -> Variable {
-        #[cfg(test)]
+    pub fn materialize(&self, row: usize) -> Variable {
         if let Some((start, end)) = self.range(row) {
             crate::compiled::census::Census::domain("record item objects", end - start, 0);
         }
@@ -649,87 +653,8 @@ impl<'a> Records<'a> {
                 self.rows,
                 size_of::<Variable>(),
             );
-            (0..self.rows).map(|row| self.get(row)).collect()
+            (0..self.rows).map(|row| self.materialize(row)).collect()
         })
-    }
-}
-
-pub(crate) enum Items<'a> {
-    Input {
-        column: Column<'a>,
-        mask: Option<Rc<[u64]>>,
-    },
-    Records(Rc<Records<'a>>),
-}
-
-impl<'a> Items<'a> {
-    pub fn range(&self, row: usize) -> Option<(usize, usize)> {
-        match self {
-            Items::Input { column, mask } => {
-                match mask.as_ref().is_none_or(|m| Bits::get(m, row)) {
-                    true => column.range(row),
-                    false => None,
-                }
-            }
-            Items::Records(records) => records.range(row),
-        }
-    }
-
-    pub fn count(&self) -> usize {
-        match self {
-            Items::Input { column, .. } => match column.values {
-                Values::List { child, .. } => child.column().len(),
-                _ => 0,
-            },
-            Items::Records(records) => records.count(),
-        }
-    }
-
-    pub fn fields(&self) -> Option<Vec<Field<'a>>> {
-        if matches!(self, Items::Records(records) if records.order.is_some()) {
-            return None;
-        }
-        self.columns()
-    }
-
-    // A loop binding individual keys can use logical columns even when
-    // exposing the entire receiver would require a per-item field order.
-    pub fn columns(&self) -> Option<Vec<Field<'a>>> {
-        match self {
-            Items::Records(records) if records.nulled.is_some() => None,
-            Items::Records(records) => Some(records.fields.clone()),
-            Items::Input { column, .. } => {
-                let Values::List {
-                    child: Dictionary::Column(child),
-                    ..
-                } = column.values
-                else {
-                    return None;
-                };
-                let Values::Struct { fields, len } = child.values else {
-                    return None;
-                };
-                let rows = child
-                    .validity
-                    .map(|(bits, offset)| Bits::window(bits, offset, len));
-                Some(
-                    fields
-                        .iter()
-                        .map(|(name, field)| {
-                            let mut present = Bits::present(field.validity, len);
-                            if let Some(rows) = &rows {
-                                present.iter_mut().zip(rows).for_each(|(p, r)| *p &= r);
-                            }
-                            (
-                                Symbol::from(*name),
-                                Leaf::input(*field, len),
-                                Rc::from(present),
-                            )
-                        })
-                        .collect(),
-                )
-            }
-        }
     }
 }
 
@@ -739,9 +664,51 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn sparse_record_patterns_survive_cache_rotation_and_tile_reordering() {
+        let count = 260usize;
+        let fields: Vec<Field<'_>> = (0..8)
+            .map(|j| {
+                let mask = Bits::of(count, |i| (i >> j) & 1 != 0);
+                let values = Leaf::Any((0..count).map(|i| Variable::from(json!(i))).collect());
+                (Symbol::from(format!("f{j}")), values, mask.into())
+            })
+            .collect();
+        let order = fields.iter().rev().cloned().collect();
+        let regular = Records::new(1, vec![0, count as i32], vec![1], fields.clone(), None);
+        let reversed =
+            Records::new(1, vec![0, count as i32], vec![1], fields, None).with_order(Some(order));
+        let parts = [
+            Leaf::Records(Rc::new(regular)),
+            Leaf::Records(Rc::new(reversed)),
+        ];
+        let rows: Rc<[(usize, usize)]> = Rc::from([(0, 0), (1, 0)]);
+        let Some(Leaf::Records(combined)) = Records::concatenate(&parts, &rows) else {
+            panic!()
+        };
+        let picked = combined.pick(&[1, 0]).unwrap();
+        for row in 0..2 {
+            let value = picked.materialize(row).to_value();
+            for i in 0..count {
+                for j in 0..8 {
+                    let cell = value[i].get(format!("f{j}"));
+                    if (i >> j) & 1 != 0 {
+                        assert_eq!(cell, Some(&json!(i)));
+                    } else {
+                        assert!(cell.is_none());
+                    }
+                }
+            }
+            assert_eq!(
+                picked.materialize(row).to_string(),
+                parts[1 - row].materialize(0).to_string()
+            );
+        }
+    }
+
+    #[test]
     fn record_rows_are_materialized_lazily_and_shared() {
         let records = Records::new(1, vec![0, 1], vec![1], Vec::new(), None);
-        assert_eq!(records.get(0).to_value(), json!([{}]));
+        assert_eq!(records.materialize(0).to_value(), json!([{}]));
         assert!(records.dense.get().is_none());
         let rows = records.dense();
         assert_eq!(rows[0].to_value(), json!([{}]));

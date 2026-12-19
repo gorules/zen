@@ -1,23 +1,22 @@
+use crate::compiled::census::Census;
 use crate::compiled::decision::CompiledDecision;
 use crate::compiled::host::graph::graph::Responses;
 use crate::compiled::pinning::Invocation;
 use crate::compiled::policy::artifact::Artifact;
-use crate::compiled::prepared::{Decisions, Policies, Prepared};
+use crate::compiled::prepared::{Decisions, Document, Loader, Prepared, Replay};
 use crate::decision_graph::graph::DecisionGraphResponse;
 use crate::engine::{EvaluationOptions, EvaluationSerializedOptions};
 use crate::loader::{DynamicLoader, LoaderError, LoaderResult};
 use crate::model::{DecisionContent, GraphContent};
 use crate::nodes::custom::DynamicCustomNode;
 use crate::nodes::function::http_handler::DynamicHttpHandler;
-use crate::policy::raw::PolicyDocument;
 use crate::workspace::db::Db;
 use crate::workspace::{EvaluateRequest, EvaluationError as PolicyEvaluationError, Severity};
 use crate::EvaluationError;
 use ahash::{HashMap, HashSet, HashSetExt};
 use arc_swap::ArcSwapOption;
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use zen_expression::variable::Variable;
 
 pub(crate) struct Parts<'e> {
@@ -80,11 +79,25 @@ struct Compiled {
     entries: HashMap<Arc<str>, Entry>,
 }
 
+struct Policy {
+    // The first document is the entry, followed by imports in loader order.
+    documents: Vec<Document>,
+    artifact: Option<Arc<Artifact>>,
+}
+
+impl Policy {
+    fn artifact(&self) -> Result<Arc<Artifact>, ResolutionError> {
+        self.artifact
+            .clone()
+            .ok_or_else(|| ResolutionError::Invalid(self.documents[0].0.clone()))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Caches {
     children: Arc<Prepared>,
     decisions: Decisions,
-    policies: Policies,
+    policies: Mutex<HashMap<Arc<str>, Arc<Policy>>>,
     compiled: ArcSwapOption<Compiled>,
 }
 
@@ -187,6 +200,7 @@ impl Caches {
         if let Some(entry) = self.entry(key) {
             return Ok(entry);
         }
+        let loader = Loader::new(loader);
         let content = loader.load(key).await.map_err(ResolutionError::Root)?;
         match content.as_ref() {
             DecisionContent::Graph(graph) => Ok(Entry::Graph(graph.clone())),
@@ -279,73 +293,88 @@ impl Caches {
 
     async fn policy(
         &self,
-        loader: &DynamicLoader,
-        entry_key: &str,
-        entry_content: Arc<DecisionContent>,
+        loader: Loader<'_>,
+        key: &str,
+        content: Arc<DecisionContent>,
     ) -> Result<Arc<Artifact>, ResolutionError> {
-        let entry_path: Arc<str> = Arc::from(entry_key);
-        let documents = Self::documents(loader, entry_path.clone(), entry_content).await?;
-
-        let artifact = self.policies.artifact(&entry_path, documents, |documents| {
-            let mut db = Db::new();
-            for (path, doc) in documents {
-                db.set_policy(path.clone(), doc.clone());
+        let cached = self
+            .policies
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).cloned());
+        let mut replay = Replay::default();
+        if let Some(previous) = &cached {
+            let entry = previous.documents[0].1.as_policy().expect("policy entry");
+            if content
+                .as_policy()
+                .is_some_and(|p| Arc::ptr_eq(&entry.0, &p.0))
+            {
+                let imports = &previous.documents[1..];
+                let Some(changed) = loader.changed(imports).await else {
+                    Census::domain("policy imports reused", imports.len(), 0);
+                    return previous.artifact();
+                };
+                replay = changed;
             }
-            let blocked = db
-                .evaluation_diagnostics(&entry_path)
-                .into_iter()
-                .any(|d| d.severity == Severity::Error);
-            (!blocked).then(|| {
-                Arc::new(Artifact::new(
-                    &db,
-                    &entry_path,
-                    db.eval_artifact(&entry_path),
-                ))
-            })
+        }
+
+        let entry: Arc<str> = Arc::from(key);
+        let documents = Self::documents(loader, entry.clone(), content, replay).await?;
+        let mut db = Db::new();
+        for (path, source) in &documents {
+            db.set_policy(
+                path.clone(),
+                source.as_policy().expect("checked policy").0.clone(),
+            );
+        }
+        let blocked = db
+            .evaluation_diagnostics(&entry)
+            .into_iter()
+            .any(|d| d.severity == Severity::Error);
+        let artifact =
+            (!blocked).then(|| Arc::new(Artifact::new(&db, &entry, db.eval_artifact(&entry))));
+        let policy = Arc::new(Policy {
+            documents,
+            artifact,
         });
-        artifact.ok_or(ResolutionError::Invalid(entry_path))
+        if let Ok(mut policies) = self.policies.lock() {
+            policies.insert(entry, policy.clone());
+        }
+        policy.artifact()
     }
 
     async fn documents(
-        loader: &DynamicLoader,
-        entry_path: Arc<str>,
-        entry_content: Arc<DecisionContent>,
-    ) -> Result<Vec<(Arc<str>, Arc<PolicyDocument>)>, ResolutionError> {
-        let mut documents: Vec<(Arc<str>, Arc<PolicyDocument>)> = Vec::new();
-        let mut enqueued: HashSet<Arc<str>> = HashSet::new();
-        let mut queue: VecDeque<(Arc<str>, Arc<DecisionContent>)> = VecDeque::new();
-
-        enqueued.insert(entry_path.clone());
-        queue.push_back((entry_path, entry_content));
-
-        while let Some((path, content)) = queue.pop_front() {
-            let doc = match content.as_ref() {
-                DecisionContent::Policy(policy) => policy.0.clone(),
-                DecisionContent::Graph(_) => {
-                    return Err(ResolutionError::GraphImport(path));
-                }
+        loader: Loader<'_>,
+        entry: Arc<str>,
+        content: Arc<DecisionContent>,
+        mut replay: Replay<'_>,
+    ) -> Result<Vec<Document>, ResolutionError> {
+        use crate::policy::ArcStrTrim;
+        let mut seen = HashSet::new();
+        seen.insert(entry.clone());
+        let mut documents = vec![(entry, content)];
+        let mut at = 0;
+        // Check kind on dequeue. A sibling load error may legitimately be
+        // observed before an earlier import is diagnosed as a graph.
+        while at < documents.len() {
+            let (path, content) = &documents[at];
+            let Some(policy) = content.as_policy() else {
+                return Err(ResolutionError::GraphImport(path.clone()));
             };
-
-            use crate::policy::ArcStrTrim;
-            for import_path in doc
-                .imports
-                .iter()
-                .map(ArcStrTrim::trimmed)
-                .filter(|p| !p.is_empty())
-            {
-                if !enqueued.insert(import_path.clone()) {
+            let doc = policy.0.clone();
+            Census::domain("policy import edges scanned", doc.imports.len(), 0);
+            for import in doc.imports.iter().map(ArcStrTrim::trimmed) {
+                if import.is_empty() || !seen.insert(import.clone()) {
                     continue;
                 }
-                let next = loader
-                    .load(import_path.as_ref())
+                let next = replay
+                    .next(loader, &import)
                     .await
                     .map_err(ResolutionError::Import)?;
-                queue.push_back((import_path, next));
+                documents.push((import, next));
             }
-
-            documents.push((path, doc));
+            at += 1;
         }
-
         Ok(documents)
     }
 }

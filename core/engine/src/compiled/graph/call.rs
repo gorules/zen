@@ -2,6 +2,7 @@ use super::CompiledGraph;
 use crate::compiled::content::Content;
 use crate::compiled::host::NodeHandlerExtensions;
 use crate::compiled::pinning::Located;
+use crate::compiled::prepared::Loader;
 
 use crate::loader::LoaderError;
 use crate::EvaluationError;
@@ -24,16 +25,14 @@ pub(crate) enum Load {
 
 impl Call<'_> {
     pub(crate) async fn load(&self) -> Result<Load, LoaderError> {
-        let loader = self.extensions.loader();
+        let loader = Loader::new(self.extensions.loader());
         let content = loader.load(self.key).await?;
         let kind = content.kind();
         match content.into_graph_arc() {
-            Some(graph) => Ok(Load::Graph(
-                self.extensions
-                    .prepared
-                    .graph(self.key, graph, loader)
-                    .await,
-            )),
+            Some(graph) => {
+                let kept = self.extensions.prepared.graph(self.key, graph);
+                Ok(Load::Graph(kept.ready.bind(loader).await))
+            }
             None => Ok(Load::Kind(kind)),
         }
     }
@@ -77,9 +76,8 @@ impl Call<'_> {
         context: &EvaluationContext,
     ) -> Result<Variable, Box<dyn Error>> {
         let compiled = Self::compiled(graph)?;
-        let content = compiled.schemas(graph, self.extensions.loader()).await;
-        let extensions = self.sub_extensions(&content, context);
-        Box::pin(compiled.nested(&content, &extensions, input, parent))
+        let extensions = self.sub_extensions(graph, context);
+        Box::pin(compiled.nested(graph, &extensions, input, parent))
             .await
             .map_err(|error| error.to_string().into())
     }
@@ -91,11 +89,10 @@ impl Call<'_> {
         context: &EvaluationContext,
     ) -> Result<crate::compiled::trace::GraphResult, Box<dyn Error>> {
         let compiled = Self::compiled(graph)?;
-        let content = compiled.schemas(graph, self.extensions.loader()).await;
-        let extensions = self.sub_extensions(&content, context);
+        let extensions = self.sub_extensions(graph, context);
         let inputs = std::slice::from_ref(&input);
         Ok(Box::pin(compiled.traced_with(
-            &content,
+            graph,
             &extensions,
             inputs,
             |mut results, batch, performance| {

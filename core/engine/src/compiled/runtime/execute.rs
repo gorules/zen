@@ -1,5 +1,10 @@
-use super::kernel::Picks;
+use super::bindings::{Argument, ArgumentView, Binding, FrameInput, WriterSelection};
+use super::kernel::{Hits, Picks};
 use super::observation::{Probes, View};
+use super::plan::{
+    Commit, Forward, History, Input, Intake, Items, Memo, Partition, Predicates, Protection,
+    Publication, Receiver, ResultView, Targets, Waves,
+};
 use super::*;
 use crate::compiled::census::Census;
 use std::future::Future;
@@ -33,12 +38,12 @@ pub(crate) trait Host {
         false
     }
 
-    fn invoke(&mut self, id: usize, request: External) -> Pending<'_>;
-    fn invoke_many(&mut self, id: usize, requests: Vec<External>) -> PendingMany<'_> {
+    fn invoke(&mut self, site: Site, request: External) -> Pending<'_>;
+    fn invoke_many(&mut self, site: Site, requests: Vec<External>) -> PendingMany<'_> {
         Box::pin(async move {
             let mut results = Vec::with_capacity(requests.len());
             for request in requests {
-                results.push(self.invoke(id, request).await);
+                results.push(self.invoke(site, request).await);
             }
             results
         })
@@ -46,7 +51,7 @@ pub(crate) trait Host {
 }
 pub(crate) struct Closed;
 impl Host for Closed {
-    fn invoke(&mut self, _: usize, _: External) -> Pending<'_> {
+    fn invoke(&mut self, _: Site, _: External) -> Pending<'_> {
         Box::pin(async { Err(Reason::Message(Arc::from("no host service bound"))) })
     }
 }
@@ -73,19 +78,23 @@ pub(crate) struct Run<'a> {
     view: View<'a>,
     writer_scope: Option<bindings::Scope>,
     pub data: Data<'a>,
-    pub failures: Vec<Option<Failure>>,
+    pub failures: Faults,
     pub events: Vec<Vec<Event<'a>>>,
     pub laned: usize,
     pub hosted: usize,
 }
 
-struct VM<'p> {
+struct VM<'p, 'a> {
     program: &'p Program,
     host: &'p mut dyn Host,
     runner: LaneRunner,
     options: Options,
     watch_cache: bool,
-    normalized: bool,
+    separate: bool,
+    registers: registers::Scratch<'a>,
+    frames: smallvec::SmallVec<[Storage<'a>; 1]>,
+    errors: scratch::Rows<Option<Failure>>,
+    traces: scratch::Rows<Vec<Event<'a>>>,
     // Writer visitation is scoped to a single request, including siblings.
     seen: ahash::HashMap<Id, Vec<bool>>,
     roots: usize,
@@ -93,11 +102,32 @@ struct VM<'p> {
     hosted: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Entry<'s> {
+    Root {
+        normalized: bool,
+    },
+    // The caller has already guarded this complete interval, if present.
+    // Entry and exit copies cannot change the input layout before it runs.
+    Child {
+        rejected: Option<proof::RegisterCall>,
+        returns: &'s [bindings::Return],
+    },
+    Writer,
+}
+
+// The asynchronous alternative is selected before issuing any work. In
+// particular a host future that yields is resumed, never discarded or retried.
+enum Started<'s, 'a> {
+    Ready(Run<'a>),
+    Pending(Pin<Box<dyn Future<Output = Run<'a>> + 's>>),
+}
+
 impl Program {
     pub fn tileable(&self, entry: Id) -> bool {
         // Local writes are request-private. A service can retain state
         // between calls and observe their order across an entire batch.
-        !self.functions[entry].effects.host
+        !self.functions[entry.0].effects.host
     }
 
     pub async fn run<'a>(
@@ -124,10 +154,28 @@ impl Program {
     ) -> Run<'a> {
         #[cfg(test)]
         super::inspect::enter(self, entry);
-        let effects = &self.functions[entry].effects;
+        // Diagnostic probes are a subset of tracing, including in nested
+        // calls and imported writers. Select their bindings consistently.
+        let options = Options {
+            enhanced: options.trace && options.enhanced,
+            ..options
+        };
+        let intake = self.functions[entry.0].intake;
+        let isolate = match intake {
+            Intake::Read | Intake::Watch => false,
+            Intake::Root => input.root().is_some(),
+            Intake::Isolate => true,
+        };
         let mut vm = VM {
-            normalized,
-            watch_cache: effects.watch || input.root().is_some() && !effects.writes.is_empty(),
+            registers: Default::default(),
+            frames: Default::default(),
+            errors: scratch::Rows::new("failure storage allocated", "failure storage reused"),
+            traces: scratch::Rows::new("event storage allocated", "event storage reused"),
+            #[cfg(test)]
+            separate: crate::compiled::controls::Controls::get().separate_blocks,
+            #[cfg(not(test))]
+            separate: false,
+            watch_cache: isolate || matches!(intake, Intake::Watch),
             program: self,
             host,
             runner: LaneRunner::new().with_graph_inputs(true, options.trace),
@@ -137,23 +185,22 @@ impl Program {
             laned: 0,
             hosted: 0,
         };
-        let boundary = if effects.history
-            || !effects.writes.is_empty() && (effects.watch || input.root().is_some())
-        {
-            identity::Boundary::new(&input, history.as_ref())
+        let input = if isolate {
+            let boundary = identity::Boundary::new(&input, history.as_ref());
+            FrameInput::writable(input, boundary)
         } else {
-            None
+            FrameInput::Borrowed(input)
         };
         let mut run = vm
             .enter(
                 entry,
                 input,
                 context,
+                Entry::Root { normalized },
                 options.depth,
                 None,
                 history,
                 None,
-                boundary,
                 None,
                 View::default(),
                 &|_, _, _| false,
@@ -181,19 +228,18 @@ impl Program {
     }
 }
 
-#[derive(Clone)]
 struct Value<'a> {
     view: View<'a>,
     data: Data<'a>,
     // None denotes the complete parent selection.
     active: Option<Rc<[bool]>>,
-    hits: Option<Rc<[Vec<usize>]>>,
+    hits: Option<Hits>,
 }
 
 impl Value<'_> {
     fn reached(&self, row: usize, arm: Option<usize>) -> bool {
         self.active.as_ref().is_none_or(|a| a[row])
-            && arm.is_none_or(|a| self.hits.as_ref().is_some_and(|h| h[row].contains(&a)))
+            && arm.is_none_or(|a| self.hits.as_ref().is_some_and(|h| h.row(row).contains(&a)))
     }
 }
 
@@ -271,6 +317,21 @@ impl FromIterator<usize> for Rows {
     }
 }
 
+// Only a fault makes a dense register interval sparse. Keep survivors
+// in local coordinates until publication or the child's graph ending.
+struct Issued<'a> {
+    output: Data<'a>,
+    view: View<'a>,
+    survivors: Option<Rc<[usize]>>,
+}
+
+pub(super) fn joined<'a>(input: Data<'a>, view: &mut View<'a>) -> Data<'a> {
+    if view.present() && (input.nulls.is_some() || input.root().is_some()) {
+        *view = view.joined(false);
+    }
+    input.into_join()
+}
+
 struct Cached<'a> {
     view: View<'a>,
     rows: Rows,
@@ -298,21 +359,42 @@ impl Cached<'_> {
 // caller's coordinates, without widening the argument or copying its slots.
 type Observer<'s> = &'s dyn Fn(usize, &str, &identity::Handles) -> bool;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Isolation {
+    Redirect,
+    Invalidate,
+}
+
+// Only cleared storage may be lent to another activation. Root mappings,
+// observation views, writer indices and alias observers stay on the stack
+// of their own invocation even when a host suspends execution.
+#[derive(Default)]
+struct Storage<'a> {
+    slots: Vec<Option<Value<'a>>>,
+    cached: Vec<Option<Cached<'a>>>,
+    terminal: Vec<bool>,
+    mask: Vec<bool>,
+    hidden: ahash::HashSet<(usize, Slot)>,
+}
+
 struct Frame<'a, 's> {
     observer: Observer<'s>,
+    returns: &'s [bindings::Return],
+    pc: usize,
+    normalized: bool,
     boundary: Option<identity::Boundary<'a>>,
     // Field positions belong to the activation, independent of selected rows.
     writer_scope: Option<bindings::Scope>,
     watch: bool,
     all: Rows,
-    failed: bool,
     terminal: Vec<bool>,
     receivers: Arc<[Key]>,
     mask: Vec<bool>,
     hidden: ahash::HashSet<(usize, Slot)>,
     slots: Vec<Option<Value<'a>>>,
     cached: Vec<Option<Cached<'a>>>,
-    failures: Vec<Option<Failure>>,
+    memo_width: usize,
+    failures: Faults,
     events: Vec<Vec<Event<'a>>>,
     history: Data<'a>,
     inherited: Option<Data<'a>>,
@@ -340,7 +422,7 @@ impl<'a> Frame<'a, '_> {
             || identity::observes(parent, local, Some(path), ids)
             || self.slots.iter().enumerate().any(|(slot, value)| {
                 value.as_ref().is_some_and(|v| {
-                    identity::observes(&v.data, row, (Some(slot) == dst).then_some(path), ids)
+                    identity::observes(&v.data, row, (Some(Slot(slot)) == dst).then_some(path), ids)
                 })
             })
             || identity::observes(&self.history, row, None, ids)
@@ -350,18 +432,66 @@ impl<'a> Frame<'a, '_> {
                 .is_some_and(|h| identity::observes(h, row, None, ids))
     }
 
-    fn prepare_members(&self, parent: &mut Data<'a>, at: &Rows, step: &Step) {
-        if !step.member_fields {
-            return;
-        }
-        let path = &step.map.as_ref().unwrap().path;
-        let Some(index) = parent.fields.iter().position(|(key, _)| key == path) else {
-            return;
-        };
-        if let Some(records) = Domain::promote(&parent.fields[index].1, |i, ids| {
-            self.observed(parent, i, at.row(i), Some(step.dst), path, ids)
+    fn prepare_members(
+        &self,
+        parent: &mut Data<'a>,
+        at: &Rows,
+        step: &LinkedStep,
+        proof: &proof::Member,
+    ) -> Option<usize> {
+        let target = proof.bind(parent)?;
+        let index = target.slot;
+        if let Some(records) = Domain::promote(&target, |i, ids| {
+            self.observed(
+                parent,
+                i,
+                at.row(i),
+                Some(step.action.dst),
+                target.path(),
+                ids,
+            )
         }) {
-            parent.fields[index].1 = records;
+            *parent.fields.leaf_mut(index) = records;
+        }
+        Some(index)
+    }
+
+    fn prepare(&mut self, parent: &mut Data<'a>, at: &Rows, step: &LinkedStep) {
+        use Isolation::{Invalidate, Redirect};
+        let paths = &step.access.writes;
+        match &step.plan.protection {
+            Protection::Read => {}
+            Protection::Local(targets) => self.protect(parent, at, None, paths, *targets, Redirect),
+            Protection::Child { selector, callee } => {
+                let (local, nested) = paths.split_at(step.access.selector);
+                self.protect(parent, at, None, local, *selector, Redirect);
+                self.protect(parent, at, None, nested, *callee, Invalidate);
+            }
+            Protection::Members(proof) => {
+                if let Some(index) = self.prepare_members(parent, at, step, proof) {
+                    let leaf = &parent.fields[index].1;
+                    // Only exceptional parents retain writable shells.
+                    if !Domain::fields_only(leaf) {
+                        let positions: Vec<_> = (0..leaf.len())
+                            .filter(|&i| {
+                                leaf.origin(i)
+                                    .is_some_and(|(base, _)| !Domain::fields_only(base))
+                            })
+                            .collect();
+                        self.protect(
+                            parent,
+                            at,
+                            Some(&positions),
+                            &paths[..1],
+                            Targets::Fields,
+                            Redirect,
+                        );
+                    }
+                } else {
+                    // A projected path may be backed by an opaque ancestor.
+                    self.protect(parent, at, None, paths, Targets::Fields, Redirect);
+                }
+            }
         }
     }
 
@@ -373,11 +503,13 @@ impl<'a> Frame<'a, '_> {
         at: &Rows,
         positions: Option<&[usize]>,
         paths: &[effects::Target],
-        history: bool,
-        deferred: bool,
+        targets: Targets,
+        isolation: Isolation,
     ) {
-        if paths.is_empty() && !history
-            || (self.boundary.is_none() || deferred) && self.cached.is_empty()
+        let history = targets == Targets::IncludingHistory;
+        if targets == Targets::None
+            || (self.boundary.is_none() || isolation == Isolation::Invalidate)
+                && self.cached.is_empty()
         {
             return;
         }
@@ -406,7 +538,11 @@ impl<'a> Frame<'a, '_> {
                     *entry = None;
                 }
             }
-            if let Some(boundary) = self.boundary.as_ref().filter(|_| !deferred) {
+            if let Some(boundary) = self
+                .boundary
+                .as_ref()
+                .filter(|_| isolation == Isolation::Redirect)
+            {
                 boundary.external(row, &mut ids);
                 changes.add(i, row, ids);
             }
@@ -460,51 +596,53 @@ impl<'a> Frame<'a, '_> {
     }
 
     fn get(&self, id: Slot) -> &Value<'a> {
-        self.slots[id].as_ref().expect("unbound operand")
+        self.slots[id.0].as_ref().expect("unbound operand")
     }
 
     // Dense operations can lend their failure slots straight to Lane.
     // Only sparse or mapped work needs a separate coordinate space.
-    fn take_failures(&mut self, count: usize) -> Vec<Option<Failure>> {
+    fn take_failures(&mut self, count: usize, pool: &mut scratch::Rows<Option<Failure>>) -> Faults {
         if count == self.all.len() {
-            debug_assert!(!self.failed);
+            debug_assert!(!self.failures.any());
             std::mem::take(&mut self.failures)
         } else {
-            vec![None; count]
+            pool.acquire(count)
         }
     }
 
     fn finish_failures(
         &mut self,
         at: &Rows,
-        mut errors: Vec<Option<Failure>>,
-        step: &Step,
-        stages: &[Step],
+        mut errors: Faults,
+        step: &LinkedStep,
+        stages: &[LinkedStep],
+        pool: &mut scratch::Rows<Option<Failure>>,
     ) {
-        for error in errors.iter_mut().flatten() {
-            self.failed = true;
-            Self::locate(error, step, stages);
+        if !matches!(step.action.op, Op::Demand(_)) {
+            errors.visit(|error| Self::locate(error, step, stages));
         }
-        self.restore_failures(at, errors);
+        self.restore_failures(at, errors, pool);
     }
 
-    fn locate(error: &mut Failure, step: &Step, stages: &[Step]) {
-        if !matches!(step.op, Op::Demand(_)) {
-            error.site = error.site.or(step.site);
-            if let Some(stage) = stages.get(error.stage) {
-                error.site = stage.site;
-                error.stage = 0;
-            }
+    fn locate(error: &mut Failure, step: &LinkedStep, stages: &[LinkedStep]) {
+        error.site = error.site.or(step.observation.site());
+        if let Some(stage) = stages.get(error.stage) {
+            error.site = stage.observation.site();
+            error.stage = 0;
         }
     }
 
-    fn restore_failures(&mut self, at: &Rows, errors: Vec<Option<Failure>>) {
+    fn restore_failures(
+        &mut self,
+        at: &Rows,
+        mut errors: Faults,
+        pool: &mut scratch::Rows<Option<Failure>>,
+    ) {
         if self.failures.is_empty() {
             self.failures = errors;
         } else {
-            for (r, err) in at.iter().zip(errors) {
-                self.failures[r] = err;
-            }
+            errors.transfer(|i, error| self.failures.record(at.row(i), || error));
+            pool.release(errors);
         }
     }
 
@@ -519,7 +657,7 @@ impl<'a> Frame<'a, '_> {
 
     fn active(&self, value: &Value<'a>, arm: Option<usize>) -> Rows {
         let n = self.all.len();
-        if !self.failed
+        if !self.failures.any()
             && self.terminal.is_empty()
             && self.mask.is_empty()
             && value.active.is_none()
@@ -538,62 +676,109 @@ impl<'a> Frame<'a, '_> {
         }
     }
 
+    fn masked<'p>(
+        &mut self,
+        branch: &'p registers::Branch,
+        code: &'p [Instruction],
+        host: Option<&dyn Host>,
+        scratch: &mut registers::Scratch<'a>,
+    ) -> Option<registers::Masked<'p, 'a>> {
+        let (src, ownership) = code[0].step.plan.input.direct();
+        let active = self.active(self.get(src), None);
+        let value = self.slots[src.0].as_mut()?;
+        let live = branch.bind(
+            code,
+            &mut value.data,
+            || active.indices().clone(),
+            host,
+            value.view.clone(),
+            scratch,
+        )?;
+        if ownership.transfers() {
+            self.slots[src.0] = None;
+        }
+        Some(live)
+    }
+
     fn gather(
         &mut self,
-        src: &Source,
-        transfer: bool,
+        step: &LinkedStep,
         fields: Option<&bindings::Projection>,
     ) -> (Rows, Data<'a>, View<'a>) {
         let n = self.all.len();
-        let direct = match src {
-            Source::Join(edges) if edges.len() == 1 => Some((edges[0].slot, edges[0].arm)),
-            _ => src.direct().map(|slot| (slot, None)),
+        let input = step.plan.input;
+        let direct = match input {
+            Input::Slot(id, access) | Input::Join(id, access) => Some((id, None, access)),
+            Input::Arm(id, arm, access) => Some((id, Some(arm), access)),
+            _ => None,
         };
-        if let Some((id, arm)) = direct {
-            let Some(value) = &self.slots[id] else {
+        if let Some((id, arm, access)) = direct {
+            let Some(value) = &self.slots[id.0] else {
                 return (Rows::all(0), Data::empty(0), View::default());
             };
             let at = self.active(value, arm);
             let mut view = value.view.pick(at.selected());
-            let mut data = if let Some(fields) = fields {
+            let mut data = if at.len() == n
+                && access.transfers()
+                && self.mask.is_empty()
+                && (fields.is_none() || matches!(step.plan.protection, Protection::Read))
+            {
+                let mut taken = self.slots[id.0].take().unwrap().data;
+                if arm.is_some() {
+                    Census::domain("branch input transferred", n, 0);
+                }
+                if let Some(fields) = fields {
+                    taken.retain_fields(fields);
+                    Census::domain("call transferred fields", taken.fields.len(), 0);
+                }
+                taken
+            } else if let Some(fields) = fields {
                 fields.bind(&value.data, at.selected())
-            } else if at.len() == n && transfer && self.mask.is_empty() {
-                self.slots[id].take().unwrap().data
             } else if at.len() == n {
                 value.data.clone()
             } else {
                 at.pick(&value.data)
             };
-            if matches!(src, Source::Join(_)) {
-                if view.present() && (data.nulls.is_some() || data.root().is_some()) {
-                    view = view.joined(false);
-                }
-                data = data.into_join();
+            if !matches!(input, Input::Slot(..)) {
+                // Both paths above projected before the single-edge join.
+                // Normalizing a null or a scalar adds no named fields.
+                data = joined(data, &mut view);
             }
             return (at, data, view);
         }
-        let edges = match src {
+        let edges = match &step.action.src {
             Source::Join(e) | Source::Ending(e) => e,
             _ => unreachable!(),
         };
-        let ending = matches!(src, Source::Ending(_));
-        if ending
-            && edges.len() == 1
-            && !self.failed
-            && self.hidden.is_empty()
-            && edges[0].arm.is_none()
-        {
-            if let Some(value) = self.slots[edges[0].slot].as_ref() {
+        let ending = matches!(input, Input::Sink(..) | Input::Endings);
+        if let Input::Sink(slot, ownership) = input {
+            if let Some(value) = self.slots[slot.0]
+                .as_ref()
+                .filter(|_| !self.failures.any() && self.hidden.is_empty())
+            {
                 if value.active.is_none()
                     || value.data.root().is_none() && value.data.nulls.is_none()
                 {
                     let active = value.active.clone();
                     let view = value.view.joined(true);
-                    let mut data = if transfer {
-                        self.slots[edges[0].slot].take().unwrap().data.into_ending()
+                    let early = ownership.transfers()
+                        && value.data.root().is_none()
+                        && value.data.nulls.is_none()
+                        && matches!(step.action.op, Op::Copy);
+                    let mut data = if ownership.transfers() {
+                        let mut data = self.slots[slot.0].take().unwrap().data;
+                        if let Some(fields) = fields.filter(|_| early) {
+                            let width = data.fields.len();
+                            data.retain_fields(fields);
+                            Census::domain("ending fields omitted", width - data.fields.len(), 0);
+                        }
+                        data.into_ending()
                     } else {
                         Data::join(std::slice::from_ref(&value.data), true)
                     };
+                    if let Some(fields) = fields.filter(|_| !early) {
+                        data.retain_fields(fields);
+                    }
                     if let Some(active) = &active {
                         let rows: Vec<_> = (0..n).filter(|&r| active[r]).collect();
                         data.restrict(&rows);
@@ -604,7 +789,7 @@ impl<'a> Frame<'a, '_> {
         }
         // Rows with equal predecessors share a projection. Merge them in
         // edge order then return to one selection before the next instruction.
-        let mut groups = ahash::HashMap::<Vec<usize>, (Vec<usize>, Vec<usize>)>::default();
+        let mut groups = ahash::HashMap::<Vec<Slot>, (Vec<usize>, Vec<usize>)>::default();
         let mut rows = Vec::new();
         let mut key = Vec::with_capacity(edges.len());
         for r in 0..n {
@@ -622,7 +807,7 @@ impl<'a> Frame<'a, '_> {
                 edges
                     .iter()
                     .filter(|e| {
-                        self.slots[e.slot]
+                        self.slots[e.slot.0]
                             .as_ref()
                             .is_some_and(|v| v.reached(r, e.arm))
                             && (!ending || !self.hidden.contains(&(r, e.slot)))
@@ -661,18 +846,22 @@ impl<'a> Frame<'a, '_> {
                 .collect();
             projections.push((to, Data::join(&parts, ending)));
         }
-        let data = Data::projections(rows.len(), projections);
+        // Multi-edge inputs must merge by rank before projection.
+        let mut data = Data::projections(rows.len(), projections);
+        if let Some(fields) = fields {
+            data.retain_fields(fields);
+        }
         (Rows::Picked(rows.into()), data, view)
     }
 
     fn put(
         &mut self,
-        dst: usize,
-        src: &Source,
+        dst: Slot,
+        inplace: bool,
         rows: &Rows,
         data: Data<'a>,
         view: View<'a>,
-        hits: Option<Vec<Vec<usize>>>,
+        hits: Option<Hits>,
     ) {
         let n = self.all.len();
         let all = rows.len() == n;
@@ -680,11 +869,10 @@ impl<'a> Frame<'a, '_> {
         for key in self.receivers.iter() {
             data.expose(key);
         }
-        let inplace = src.direct() == Some(dst);
         if !self.mask.is_empty() && !inplace {
             // Multiple cohorts may reach this destination at different
             // times. Each row publishes at most once.
-            if let Some(value) = self.slots[dst].as_mut() {
+            if let Some(value) = self.slots[dst.0].as_mut() {
                 if rows.is_empty() {
                     return;
                 }
@@ -695,11 +883,7 @@ impl<'a> Frame<'a, '_> {
                     active[r] = true;
                 }
                 if let Some(hits) = hits {
-                    let full =
-                        Rc::make_mut(value.hits.get_or_insert_with(|| vec![vec![]; n].into()));
-                    for (r, choice) in rows.iter().zip(hits) {
-                        full[r] = choice;
-                    }
+                    hits.scatter(&mut value.hits, n, rows.iter());
                 }
                 return;
             }
@@ -727,16 +911,15 @@ impl<'a> Frame<'a, '_> {
             }
             result
         };
-        let hits = hits.map(|h| {
-            if all {
-                return Rc::from(h);
+        let hits = if all {
+            hits
+        } else {
+            let mut full = None;
+            if let Some(hits) = hits {
+                hits.scatter(&mut full, n, rows.iter());
             }
-            let mut full = vec![vec![]; n];
-            for (r, value) in rows.iter().zip(h) {
-                full[r] = value;
-            }
-            Rc::from(full)
-        });
+            full
+        };
         let view = if all || !view.present() {
             view
         } else {
@@ -748,7 +931,7 @@ impl<'a> Frame<'a, '_> {
             base.scatter(rows.indices(), view);
             base
         };
-        self.slots[dst] = Some(Value {
+        self.slots[dst.0] = Some(Value {
             view,
             data,
             active: presence,
@@ -764,46 +947,38 @@ struct Selection<'a> {
 
 impl<'a> Selection<'a> {
     fn select(
-        step: &Step,
+        step: &LinkedStep,
         parent: &mut Data<'a>,
         frame: &Frame<'a, '_>,
         at: &Rows,
         ctx: &EvaluationContext,
         runner: &mut LaneRunner,
+        scratch: &mut registers::Scratch<'a>,
         options: Options,
         linked: Option<&bindings::Call>,
-        live: bool,
-        failures: &mut [Option<Failure>],
+        failures: &mut Faults,
     ) -> Data<'a> {
         let trace = options.trace;
         let rows = parent.rows;
-        // A patch keeps its caller view. A replacement can transfer the
-        // already projected fields directly to the child.
-        let source = if step.history && step.select.is_some() && step.history_fields.is_none() {
+        let argument = linked.map_or(Argument::Keep, |c| c.argument);
+        let source = if step.plan.selector_history {
             let history = at.pick(&frame.history);
-            Some(parent.local(Arc::from("$nodes"), history.read("")))
-        } else if step.publish.mode == Write::Patch || live {
+            Some(parent.local(Arc::from("$nodes"), history.materialize_field("")))
+        } else if matches!(argument, Argument::Bind | Argument::Fork) {
             linked
                 .and_then(|c| c.arguments.as_ref())
                 .map(|fields| fields.bind(parent, None))
         } else {
             None
         };
-        let selected = match &step.select {
-            None => source.unwrap_or_else(|| {
-                if matches!(step.op, Op::Call(_))
-                    && step.publish.mode == Write::Replace
-                    && step.map.as_ref().is_none_or(|map| map.name.is_none())
-                    && step.needs.is_empty()
-                {
-                    std::mem::replace(parent, Data::empty(rows))
-                } else {
-                    parent.clone()
-                }
+        let selected = match &step.action.select {
+            None => source.unwrap_or_else(|| match argument {
+                Argument::Move => std::mem::replace(parent, Data::empty(rows)),
+                _ => parent.clone(),
             }),
             Some(Selector::Path(program)) | Some(Selector::List { program, .. }) => {
                 let source = source.as_ref().unwrap_or(parent);
-                let path = match &step.select {
+                let path = match &step.action.select {
                     Some(Selector::List { path, .. }) => path.as_ref(),
                     _ => program.path().expect("linked path"),
                 };
@@ -812,7 +987,7 @@ impl<'a> Selection<'a> {
                 // only the exceptional rows to scopes before any calls.
                 if let Some(root) = source.root() {
                     let exceptional: Vec<_> = (0..source.rows)
-                        .filter(|&r| !matches!(root.get(r), Variable::Null | Variable::Object(_)))
+                        .filter(|&r| root.read().shape(r).irregular())
                         .collect();
                     if !exceptional.is_empty() {
                         let mut kernel =
@@ -827,41 +1002,58 @@ impl<'a> Selection<'a> {
                         );
                     }
                 }
-                source.project(path)
+                source.select_path(path, linked.map(|call| &call.selector))
             }
             Some(Selector::Expr(program)) => {
                 let mut kernel = Kernel::new(ctx, runner, failures, trace, options.enhanced);
                 let source = source.as_ref().unwrap_or(parent);
-                kernel.bind(step, source);
+                kernel.bind(step, source, scratch);
                 let item = kernel
                     .eval(program, source, None, usize::MAX, false)
                     .remove(0);
+                kernel.release(scratch);
                 Data::one(Arc::from(""), item)
             }
         };
-        match &step.map {
-            Some(map) => Data::one("".into(), selected.read(&map.path)),
+        match &step.action.map {
+            Some(map)
+                if map.path.is_empty()
+                    && selected.fields.len() == 1
+                    && selected.root().is_some() =>
+            {
+                selected
+            }
+            Some(map) => Data::one("".into(), selected.materialize_field(&map.path)),
             None => selected,
         }
     }
 
     fn open(
-        step: &Step,
+        step: &LinkedStep,
         parent: &Data<'a>,
         selected: Data<'a>,
         call: Option<&bindings::Call>,
-        borrow: bool,
-        failures: &mut [Option<Failure>],
+        failures: &mut Faults,
+        inspection: domain::Inspection<'_>,
     ) -> Self {
         let item_fields = call.and_then(|c| c.items.as_ref());
-        let domain = if let Some(map) = &step.map {
-            let projected = call
-                .and_then(|c| c.source_items.as_ref())
-                .or(item_fields)
-                .filter(|_| step.publish.mode == Write::Replace && step.access.items.is_empty());
+        let mut domain = if let Some(map) = &step.action.map {
+            let borrow = match step.plan.items {
+                Items::Collect { borrow } | Items::Patch { borrow, .. } => borrow,
+                _ => false,
+            };
             let input = selected.root().expect("list operand");
-            let (mut d, mut invalid) = Domain::open_fields(input, map.singleton, projected, borrow);
-            if let Some(Selector::List { empty, fields, .. }) = &step.select {
+            let (mut d, mut invalid) = Domain::open_fields(
+                input,
+                map.singleton,
+                inspection,
+                borrow,
+                step.proof
+                    .member
+                    .as_ref()
+                    .and_then(|proof| proof.bind(parent)),
+            );
+            if let Some(Selector::List { empty, fields, .. }) = &step.action.select {
                 if *empty {
                     invalid.retain(|&i| {
                         if input.null(i) {
@@ -873,15 +1065,14 @@ impl<'a> Selection<'a> {
                     });
                 }
                 if !fields.is_empty() {
+                    let fields = call.and_then(|c| c.list_fields.as_ref()).unwrap_or(fields);
                     d.items = Data::from_fields(
                         d.items.rows,
                         fields
                             .iter()
-                            .filter(|(dst, _)| {
-                                step.publish.mode == Write::Patch
-                                    || item_fields.is_none_or(|p| p.includes(dst))
+                            .map(|(dst, src)| {
+                                (dst.clone(), d.items.materialize_field(src).explicit())
                             })
-                            .map(|(dst, src)| (dst.clone(), d.items.read(src).explicit()))
                             .collect(),
                     );
                 }
@@ -889,21 +1080,25 @@ impl<'a> Selection<'a> {
             }
             // The patch and the original item must share object receivers.
             // Their roots are distinct, even if a child forwards its input.
-            if map.name.is_none() && step.publish.mode == Write::Patch {
+            if matches!(step.plan.items, Items::Patch { .. }) {
                 d.items.fork_fields(false, item_fields);
             }
             for r in invalid {
-                failures[r].get_or_insert_with(|| Failure::new(0, Reason::InvalidList));
+                failures.record(r, || Failure::new(0, Reason::InvalidList));
             }
             Some(d)
         } else {
             None
         };
-        if let (Some(map), Some(d)) = (&step.map, &domain) {
-            let data = if let Some(fields) = item_fields {
+        if let (Some(map), Some(d)) = (&step.action.map, &mut domain) {
+            let data = if call.is_some_and(|c| c.take_items) {
+                let count = d.items.rows;
+                Census::domain("call transferred items", count, 0);
+                std::mem::replace(&mut d.items, Data::empty(count))
+            } else if let Some(fields) = item_fields {
                 fields.bind(&d.items, None)
             } else {
-                Selection::bind(map, parent, d, step.member_fields)
+                Selection::bind(map, parent, d)
             };
             Selection { data, domain }
         } else {
@@ -917,14 +1112,20 @@ impl<'a> Selection<'a> {
     // The clock, zone and site labels are shared by the activation. Only
     // streams (including transitive calls and hosts) need row coordinates.
     // Build those for the live wave, never for skipped siblings.
-    fn location(&self, ctx: &EvaluationContext, step: &Step, wave: &Rows) -> EvaluationContext {
-        if let (Some(domain), Some(map)) = (&self.domain, &step.map) {
-            if !map.barrier {
-                return ctx.clone();
-            }
-            if map.name.is_some() {
-                Census::domain("list parent streams", wave.len(), size_of::<usize>());
-                return ctx.picked(wave.iter().map(|i| domain.offsets.owner(i)).collect());
+    fn location(
+        &self,
+        ctx: &EvaluationContext,
+        step: &LinkedStep,
+        wave: &Rows,
+    ) -> EvaluationContext {
+        if let Some(domain) = &self.domain {
+            match step.plan.waves {
+                Waves::ParentStreams => {
+                    Census::domain("list parent streams", wave.len(), size_of::<usize>());
+                    return ctx.picked(wave.iter().map(|i| domain.offsets.owner(i)).collect());
+                }
+                Waves::ItemStreams => {}
+                _ => return ctx.clone(),
             }
             let items: Vec<_> = wave
                 .iter()
@@ -960,52 +1161,45 @@ impl<'a> Selection<'a> {
     // reading any value through it. Keep that local even on empty history.
     fn local_history(
         &self,
-        step: &Step,
+        step: &LinkedStep,
         history: &Data<'a>,
         at: &Rows,
         wave: &Rows,
     ) -> crate::compiled::leaf::Leaf<'a> {
         use crate::compiled::leaf::Leaf;
-        if let Some(paths) = &step.history_fields {
-            if paths.is_empty() {
+        match &step.plan.history {
+            History::KeyOnly => {
                 Census::domain("history key only", wave.len(), 0);
                 return Leaf::nulls(wave.len());
             }
-            // A non-object snapshot may have its own Lane access or
-            // fault semantics. Keep it intact, including missing sites.
-            if wave.len() == self.data.rows {
-                let local = at.pick(history);
-                if paths.iter().all(|path| {
-                    let name = path.split_once('.').unwrap().0;
-                    let site = local.read(name);
-                    (0..local.rows).all(|i| site.get(i).is_object())
-                }) {
-                    let projected = Data::from_fields(
-                        local.rows,
-                        paths.iter().map(|p| (p.clone(), local.read(p))).collect(),
-                    );
+            History::Fields(plan) if wave.len() == self.data.rows => {
+                if let Some(projected) = plan.project(history, at.selected()) {
                     Census::domain("history projected parents", projected.rows, 0);
                     let bound = match &self.domain {
                         Some(domain) => domain.parents(&projected),
                         None => projected,
                     };
-                    return bound.snapshot().read("");
+                    return bound.private().materialize_field("");
                 }
             }
+            _ => {}
         }
         // Ordered object assembly can write through an earlier alias
         // before reading history. Lane detaches at each DollarInsert.
         let history = self.history(history, at, wave);
         Census::domain("history full rows", history.rows, 0);
-        match &step.op {
-            Op::Compute(c) if c.outputs.is_empty() => history.read(""),
-            _ => history.snapshot().read(""),
+        match step.plan.history {
+            History::Live => history.materialize_field(""),
+            _ => history.private().materialize_field(""),
         }
     }
 
     // A sparse wave can be much smaller than the parent selection. A
     // complete wave checks parents once, skipping entire failed spans.
-    fn live(&self, batch: &Rows, failures: &[Option<Failure>]) -> Rows {
+    fn live(&self, batch: &Rows, failures: &Faults) -> Rows {
+        if !failures.any() {
+            return batch.clone();
+        }
         if let Rows::Picked(rows) = batch {
             let live = |i| failures[self.owner(i)].is_none();
             if rows.iter().all(|&i| live(i)) {
@@ -1024,7 +1218,7 @@ impl<'a> Selection<'a> {
                     .flat_map(|r| domain.range(r))
                     .collect();
             }
-        } else if failures.iter().any(Option::is_some) {
+        } else {
             return (0..batch.len())
                 .filter(|&i| failures[i].is_none())
                 .collect();
@@ -1032,10 +1226,17 @@ impl<'a> Selection<'a> {
         batch.clone()
     }
 
-    fn batches(&self, frame: &Frame<'_, '_>, step: &Step, ordered: bool) -> Vec<Rows> {
+    fn batches(&self, frame: &Frame<'_, '_>, step: &LinkedStep) -> smallvec::SmallVec<[Rows; 1]> {
         let n = self.data.rows;
-        let batches: Vec<Rows> = match &self.domain {
-            Some(d) if ordered => {
+        let waves = match (&self.domain, step.plan.items) {
+            (Some(d), Items::Named(Receiver::Candidate, _)) if d.independent() => Waves::Together,
+            (Some(d), Items::Named(Receiver::Candidate, _)) if d.items.root().is_some() => {
+                Waves::Ordered
+            }
+            _ => step.plan.waves,
+        };
+        let batches: smallvec::SmallVec<[Rows; 1]> = match (&self.domain, waves) {
+            (Some(d), Waves::Ordered | Waves::ParentStreams | Waves::ItemStreams) => {
                 let mut waves = Vec::<Vec<usize>>::new();
                 for (i, (_, idx)) in d.offsets.pairs().enumerate() {
                     if idx >= waves.len() {
@@ -1045,21 +1246,21 @@ impl<'a> Selection<'a> {
                 }
                 waves.into_iter().map(|w| Rows::Picked(w.into())).collect()
             }
-            Some(d) if !step.access.items.is_empty() => {
+            (Some(d), Waves::Conflicts) => {
                 let batches = d.conflicts(&step.access.items);
                 if batches.is_empty() {
-                    vec![frame.positions(n)]
+                    smallvec::SmallVec::from_buf([frame.positions(n)])
                 } else {
                     batches.into_iter().map(Rows::Picked).collect()
                 }
             }
-            _ => vec![frame.positions(n)],
+            _ => smallvec::SmallVec::from_buf([frame.positions(n)]),
         };
         #[cfg(test)]
         let batches = {
             let c = crate::compiled::controls::Controls::get();
             if (c.row_loops && self.domain.is_some())
-                || (c.row_children && matches!(step.op, Op::Call(_)))
+                || (c.row_children && matches!(step.action.op, Op::Call(_)))
             {
                 batches
                     .iter()
@@ -1074,110 +1275,97 @@ impl<'a> Selection<'a> {
     }
 
     fn publish(
-        &self,
-        step: &Step,
+        &mut self,
+        step: &LinkedStep,
         mut parent: Data<'a>,
         values: Data<'a>,
         by_row: &mut [Vec<Facts<'a>>],
         enhanced: bool,
         linked: Option<&bindings::Call>,
+        projection: Option<&bindings::Return>,
         scope: Option<&mut bindings::Scope>,
         view: &mut View<'a>,
         returned: View<'a>,
         host: &dyn Host,
     ) -> Data<'a> {
-        let mut output = if let (Some(map), Some(d)) = (&step.map, &self.domain) {
-            if let Some(name) = &map.name {
+        let mut output = match step.plan.items {
+            Items::Rows => values,
+            Items::Named(receiver, commit) => {
+                let d = self.domain.as_mut().unwrap();
+                let map = step.action.map.as_ref().unwrap();
                 let mut item = self.data.clone();
-                if !map.ordered && !d.staged() {
-                    if matches!(&step.op, Op::Lookup(_)) {
-                        item = values;
-                    } else {
-                        assign(&mut item, &values, None);
+                if receiver != Receiver::Ordered && !d.staged() {
+                    item = commit.apply(item, values);
+                    if enhanced {
+                        capture(step, &item, None, by_row.iter_mut().flatten().enumerate());
                     }
                 }
-                if enhanced && !map.ordered && !d.staged() {
-                    capture(step, &item, None, by_row.iter_mut().flatten().enumerate());
-                }
-                let owner = map
-                    .owner
-                    .as_ref()
-                    .filter(|_| !step.member_fields || d.items.root().is_some());
-                let list = d.finish(name, owner, item);
-                parent.write(map.path.clone(), list);
+                d.publish(&mut parent, map, item);
                 return parent;
-            } else {
-                let items = if step.publish.mode == Write::Patch {
-                    d.items.patch(&values)
-                } else {
-                    values
-                };
-                Data::one(Arc::from(""), d.collect(items))
             }
-        } else {
-            values
+            Items::Patch { .. } => {
+                let d = self.domain.as_ref().unwrap();
+                Data::one(Arc::from(""), d.collect(d.items.patch(&values)))
+            }
+            Items::Collect { .. } => {
+                Data::one(Arc::from(""), self.domain.as_ref().unwrap().collect(values))
+            }
         };
-        if step.map.as_ref().is_none_or(|m| m.name.is_none()) {
-            if view.present() {
-                // A mapped return is the collected list, never just its last
-                // child wave. A scalar call retains its whole logical return
-                // before the destination projection and any wrapper.
-                let raw = if self.domain.is_none() && returned.present() {
-                    returned
-                } else if step.map.is_none()
-                    && step.select.is_none()
-                    && (matches!(step.op, Op::Copy)
-                        || matches!(&step.op, Op::Choose(c) if c.output.is_none()))
-                {
-                    view.clone()
-                } else {
-                    View::capture(&output, host)
-                };
-                *view = raw.publish(view, &step.publish);
-            }
-            if let Some(path) = &step.publish.path {
-                output = output.into_prefix(path, step.call.as_ref().map(|c| &c.returns));
-            }
-            let visible = linked.and_then(|c| c.visible.as_ref());
-            if let Some(visible) = visible {
-                output.retain_fields(visible);
-            }
-            if step.call.is_some() {
-                Census::movement("call return fields", output.fields.len(), 0);
-                #[cfg(test)]
-                inspect::column(inspect::ColumnEvent::CallReturn {
-                    keys: output.fields.iter().map(|(key, _)| key.clone()).collect(),
-                    rows: output.rows,
-                });
-            }
-            output = match step.publish.mode {
-                Write::Replace => output,
-                Write::Patch if view.present() => view.patch(parent, &output, visible),
-                Write::Patch => parent.into_patch(&output),
-                Write::Assign => {
-                    if matches!(&step.op, Op::Lookup(_)) {
-                        output
-                    } else {
-                        assign(&mut parent, &output, scope);
-                        parent
-                    }
+        if view.present() {
+            // A mapped return is the collected list. A scalar call retains
+            // its whole logical return before projection and any wrapper.
+            let raw = match step.plan.view {
+                ResultView::Return if returned.present() => returned,
+                ResultView::Capture if returned.present() => {
+                    returned.collected(self.domain.take().expect("frozen mapped return"))
                 }
+                ResultView::Parent => view.clone(),
+                _ => View::capture(&output, host),
+            };
+            *view = raw.publish(view, &step.action.publish);
+        }
+        let named = projection.is_some()
+            && step.plan.items == Items::Rows
+            && !output.fields.is_empty()
+            && output.root().is_none()
+            && output.nulls.is_none();
+        if let Some(path) = &step.action.publish.path {
+            output = if named {
+                Census::domain("projected prefix fields", output.fields.len(), 0);
+                output.prefix_fields(path, linked)
+            } else {
+                output.into_prefix(path, linked)
             };
         }
-        output
+        let visible = linked.and_then(|c| c.visible.as_ref());
+        if let Some(visible) = visible.filter(|_| !named) {
+            output.retain_fields(visible);
+        }
+        if linked.is_some() {
+            Census::movement("call return fields", output.fields.len(), 0);
+            #[cfg(test)]
+            inspect::column(inspect::ColumnEvent::CallReturn {
+                keys: output.fields.iter().map(|(key, _)| key.clone()).collect(),
+                rows: output.rows,
+            });
+        }
+        match step.plan.publication {
+            Publication::Patch if view.present() => view.patch(parent, &output, visible),
+            Publication::Patch => parent.into_patch(&output),
+            Publication::Assign => {
+                assign(&mut parent, &output, scope);
+                parent
+            }
+            Publication::Replace | Publication::PassUnlessEnhanced | Publication::Written => output,
+            Publication::Pass | Publication::PatchStages => unreachable!("separate publication"),
+        }
     }
 
-    fn bind(map: &Map, parent: &Data<'a>, domain: &Domain<'a>, fields: bool) -> Data<'a> {
-        let Some(name) = &map.name else {
-            return domain.items.clone();
-        };
-        // Keep the V1 wrapper around actual receivers. A table can read an
-        // alias between cells, before the wrapper is committed.
-        let owner = map
-            .owner
-            .as_ref()
-            .filter(|_| !fields || domain.items.root().is_some());
-        domain.scope(parent, name, owner)
+    fn bind(map: &Map, parent: &Data<'a>, domain: &Domain<'a>) -> Data<'a> {
+        match map.name {
+            Some(_) => domain.named(parent, map),
+            None => domain.items.clone(),
+        }
     }
 
     fn owner(&self, i: usize) -> usize {
@@ -1185,86 +1373,217 @@ impl<'a> Selection<'a> {
     }
     fn update(&mut self, map: Option<&Map>, parent: &Data<'a>) {
         self.data = match (map, &self.domain) {
-            (Some(m), Some(d)) => Self::bind(m, parent, d, false),
+            (Some(m), Some(d)) => Self::bind(m, parent, d),
             _ => parent.clone(),
         }
     }
 }
 
-impl Instruction {
-    fn can_forward(&self, frame: &Frame<'_, '_>) -> bool {
-        use zen_types::path::DotPath;
-        let Some(src) = self.step.src.direct() else {
-            return false;
-        };
-        let Op::Compute(c) = &self.step.op else {
-            return false;
-        };
-        let source = &frame.get(src).data;
-        if self.step.publish.mode == Write::Assign {
-            if let Some(map) = &self.step.map {
-                return self.step.member_fields
-                    && source
-                        .fields
-                        .iter()
-                        .any(|(path, leaf)| path == &map.path && Domain::can_forward(leaf));
+impl Commit {
+    fn apply<'a>(self, mut item: Data<'a>, values: Data<'a>) -> Data<'a> {
+        match self {
+            Self::Written => values,
+            Self::Assign => {
+                assign(&mut item, &values, None);
+                item
             }
-            // Dotted destinations are independent only if no receiver lies
-            // above the destination. A flattened x.a column is safe, while
-            // x itself may be null, scalar, or a shared handle.
-            return c.outputs.iter().all(|key| {
-                !key.contains('.')
-                    || !source
-                        .fields
-                        .iter()
-                        .any(|(k, _)| k.is_empty() || DotPath::under(key, k))
-            });
         }
-        // Any existing receiver may keep its original representation,
-        // recursively merge or remove a value. Select the schedule before
-        // evaluating either expression, including for heterogeneous roots.
-        !source.fields.iter().any(|(path, _)| {
-            path.is_empty() || c.outputs.iter().any(|key| DotPath::overlaps(path, key))
-        })
     }
 }
 
-impl VM<'_> {
-    async fn enter<'a>(
-        &mut self,
+impl Instruction {
+    fn accepts(&self, fusion: &Fusion, frame: &Frame<'_, '_>) -> bool {
+        use plan::Forwarding;
+        if fusion.guard == Forward::Direct {
+            return true;
+        }
+        let source = &frame.get(self.step.plan.input.direct().0).data;
+        let plan = fusion.forwarding.bind(&source.fields, || {
+            let Op::Compute(c) = &self.step.action.op else {
+                unreachable!("fused computation")
+            };
+            match fusion.guard {
+                Forward::Direct => Forwarding::Direct,
+                Forward::Members | Forward::Promote => self
+                    .step
+                    .proof
+                    .member
+                    .as_ref()
+                    .and_then(|member| member.slot(source))
+                    .map_or(Forwarding::Separate, Forwarding::Members),
+                Forward::Dotted | Forward::Patch => {
+                    // An existing ancestor can be scalar, null or shared.
+                    // A patch must also account for any visible subtree.
+                    if source.root().is_some()
+                        || c.outputs.iter().any(|key| {
+                            source.fields.ancestor(key, false).is_some()
+                                || fusion.guard == Forward::Patch
+                                    && source.fields.within(key).is_some()
+                        })
+                    {
+                        Forwarding::Separate
+                    } else {
+                        Forwarding::Direct
+                    }
+                }
+            }
+        });
+        let accepted = match &*plan {
+            Forwarding::Direct => true,
+            Forwarding::Separate => false,
+            Forwarding::Members(slot) => Domain::can_forward(&source.fields[*slot].1),
+        };
+        if !accepted {
+            layout::count("forwarding rejected", 1);
+        }
+        accepted
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Trace<'p> {
+    Off,
+    Site(Site),
+    Region(&'p observation::ProbePlan),
+}
+
+impl<'a> VM<'_, 'a> {
+    // This function (and the immediate poll) is synchronous, so the child
+    // future is never part of its parent's future. Keep unbounded recursion,
+    // host suspension and large builds on the indirect path. The stack limit
+    // accounts for the whole remaining closure, including demands, rather
+    // than assuming that call depth also bounds the writer graph.
+    #[inline(never)]
+    fn activate<'s>(
+        &'s mut self,
         id: Id,
-        input: Data<'a>,
-        context: &EvaluationContext,
+        input: FrameInput<'a>,
+        context: &'s EvaluationContext,
+        entry: Entry<'s>,
         depth: usize,
         roots: Option<Rc<[usize]>>,
         history: Option<Data<'a>>,
-        failures: Option<Vec<Option<Failure>>>,
-        boundary: Option<identity::Boundary<'a>>,
+        failures: Option<Faults>,
+        writer_scope: Option<bindings::Scope>,
+        view: View<'a>,
+        observer: Observer<'s>,
+    ) -> Started<'s, 'a> {
+        use super::effects::Activation;
+        let activation = self.program.functions[id.0].effects.activation;
+        let task = self.enter(
+            id,
+            input,
+            context,
+            entry,
+            depth,
+            roots,
+            history,
+            failures,
+            writer_scope,
+            view,
+            observer,
+        );
+        let bytes = std::mem::size_of_val(&task);
+        Census::movement("activation future", 1, bytes);
+        let reason = match activation {
+            Activation::Ready(levels) if bytes.saturating_mul(levels as usize) <= 64 * 1024 => {
+                let label = if matches!(entry, Entry::Writer) {
+                    "synchronous writer"
+                } else {
+                    "synchronous child"
+                };
+                Census::domain(label, 1, 0);
+                let mut task = std::pin::pin!(task);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                return match task.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(output) => Started::Ready(output),
+                    std::task::Poll::Pending => {
+                        unreachable!("external operation in a closed activation")
+                    }
+                };
+            }
+            Activation::Ready(_) if matches!(entry, Entry::Writer) => "boxed large writer",
+            Activation::Ready(_) => "boxed large child",
+            Activation::Deep => "boxed deep activation",
+            Activation::External => "boxed external activation",
+            Activation::Recursive => "boxed recursive activation",
+        };
+        Census::domain(reason, 1, bytes);
+        Started::Pending(Box::pin(task))
+    }
+
+    async fn enter(
+        &mut self,
+        id: Id,
+        input: FrameInput<'a>,
+        context: &EvaluationContext,
+        entry: Entry<'_>,
+        depth: usize,
+        roots: Option<Rc<[usize]>>,
+        history: Option<Data<'a>>,
+        failures: Option<Faults>,
         writer_scope: Option<bindings::Scope>,
         view: View<'a>,
         observer: Observer<'_>,
     ) -> Run<'a> {
         let program = self.program;
-        let fun = &program.functions[id];
+        let fun = &program.functions[id.0];
+        let (input, boundary) = match input {
+            FrameInput::Borrowed(data) => {
+                Census::domain("borrowed frame arguments", data.rows, 0);
+                (data, None)
+            }
+            FrameInput::Private(data) => (data, None),
+            FrameInput::Protected(data, boundary) => {
+                Census::domain("protected frame arguments", data.rows, 0);
+                (data, Some(boundary))
+            }
+        };
         let n = input.rows;
+        self.registers.plan(fun.scratch.registers);
         Census::movement("vm frame", n, 0);
         let trace = self.options.trace;
+        let Storage {
+            mut slots,
+            cached,
+            terminal,
+            mask,
+            hidden,
+        } = self.frames.pop().unwrap_or_default();
+        scratch::reserve(
+            &mut slots,
+            fun.scratch.slots,
+            "frame storage allocated",
+            "frame storage reused",
+        );
+        slots.resize_with(fun.scratch.slots, || None);
         let mut frame = Frame {
             observer,
+            pc: 0,
+            returns: match entry {
+                Entry::Child { returns, .. } => returns,
+                _ => &[],
+            },
+            normalized: match entry {
+                Entry::Root { normalized } => normalized,
+                Entry::Child { .. } => true,
+                // A writer can receive fields produced after normalization.
+                Entry::Writer => false,
+            },
             boundary,
             writer_scope,
             watch: fun.effects.watch,
             all: Rows::all(n),
-            failed: false,
             receivers: fun.receivers.clone(),
-            terminal: Vec::new(),
-            mask: vec![],
-            hidden: Default::default(),
-            slots: vec![None; fun.slots],
-            cached: Vec::new(),
-            failures: failures.unwrap_or_else(|| vec![None; n]),
+            terminal,
+            mask,
+            hidden,
+            slots,
+            cached,
+            memo_width: fun.scratch.cached,
+            failures: failures.unwrap_or_else(|| self.errors.acquire(n)),
             events: if trace {
-                vec![Vec::new(); n]
+                self.traces.take(n)
             } else {
                 Vec::new()
             },
@@ -1278,34 +1597,25 @@ impl VM<'_> {
             input.expose(key);
         }
         if frame.writer_scope.is_none() {
-            frame.writer_scope = fun.writer.as_ref().and_then(|w| w.entry(&input, trace));
+            frame.writer_scope = fun
+                .writer
+                .as_ref()
+                .and_then(|w| w.entry(&input, trace, self.options.enhanced));
         }
         let view = if trace && fun.observe_calls && !view.present() {
             View::capture(&input, self.host)
         } else {
             view
         };
-        frame.slots[0] = Some(Value {
+        frame.slots[Slot::INPUT.0] = Some(Value {
             view,
             data: input,
             active: None,
             hits: None,
         });
-        let separate = false;
-        #[cfg(test)]
-        let separate = separate || crate::compiled::controls::Controls::get().separate_blocks;
-        // Competing paths keep their route scheduler unless the entire
-        // ordered interval, through its sole sink, is ready before entry.
-        let ordered = !separate
-            && fun.flow.is_some()
-            && fun.code[0].branch.as_ref().is_some_and(|b| {
-                b.len + 1 == fun.code.len() && b.accepts(&frame.get(0).data, trace)
-            });
-        if fun.flow.is_some() && !ordered {
-            Census::movement("branch route boundary", n, 0);
-        }
+        let separate = self.separate;
         let mut masked = None;
-        let mut routes = fun.flow.as_ref().filter(|_| !ordered).map(|flow| {
+        let mut routes = fun.flow.as_ref().map(|flow| {
             frame.mask.resize(n, false);
             super::flow::Routes::new(flow, n)
         });
@@ -1318,92 +1628,67 @@ impl VM<'_> {
                 }),
                 None => next,
             };
+            frame.pc = pc;
             let op = &fun.code[pc];
             // Prove a mapped region on its live input before issuing it.
             // Exceptional rows force separate stages, still sharing packed
             // storage for all other parents.
-            if !op.stages.is_empty()
-                && op.step.member_fields
-                && op.step.gate.is_none()
-                && !frame.failed
+            if op
+                .fusion
+                .as_ref()
+                .is_some_and(|f| f.guard == Forward::Promote)
+                && !frame.failures.any()
                 && frame.mask.is_empty()
+                && frame.terminal.is_empty()
             {
-                let src = op.step.src.direct().unwrap();
-                if (src == op.step.dst || op.release.contains(&src))
-                    && frame.get(src).active.is_none()
-                    && frame.terminal.is_empty()
-                {
-                    let mut input = frame.slots[src].take().unwrap();
-                    frame.prepare_members(&mut input.data, &frame.all, &op.step);
-                    frame.slots[src] = Some(input);
+                let src = op.step.plan.input.direct().0;
+                if frame.get(src).active.is_none() {
+                    let mut input = frame.slots[src.0].take().unwrap();
+                    let Protection::Members(proof) = &op.step.plan.protection else {
+                        unreachable!("member region")
+                    };
+                    let _ = frame.prepare_members(&mut input.data, &frame.all, &op.step, proof);
+                    frame.slots[src.0] = Some(input);
                 }
             }
             let mut end = pc + 1;
-            if !separate && routes.is_none() && masked.is_none() {
+            if !separate && masked.is_none() {
                 if let Some(branch) = &op.branch {
-                    let src = op.step.src.direct().unwrap();
-                    let input = frame.get(src);
-                    if ordered || branch.accepts(&input.data, trace) {
-                        let rows = frame.active(input, None);
-                        let view = input.view.clone();
-                        let data = if op.release.contains(&src) {
-                            frame.slots[src].take().unwrap().data
-                        } else {
-                            input.data.clone()
-                        };
-                        masked = Some(branch.open(
-                            data,
-                            rows.indices().clone(),
-                            trace.then_some((src, &*self.host)),
-                            view,
-                        ));
-                    } else {
-                        Census::movement("branch shape boundary", n, 0);
+                    masked = frame.masked(
+                        branch,
+                        &fun.code[pc..],
+                        trace.then_some(&*self.host),
+                        &mut self.registers,
+                    );
+                    if masked.is_none() {
+                        Census::domain("branch shape boundary", n, 0);
                     }
                 }
             }
-            let block =
-                op.block.as_deref().filter(|block| {
-                    masked.is_none()
-                        && !separate
-                        && frame.slots[op.step.src.direct().unwrap()]
-                            .as_ref()
-                            .is_some_and(|value| {
-                                // A checked writer layout proves exact independent
-                                // assignments for every instruction in the block.
-                                frame.writer_scope.as_mut().is_some_and(|scope| {
-                                    !frame.failed && scope.indexed(&value.data)
-                                }) || block.accepts(&value.data)
-                            })
-                });
             if let Some(live) = &mut masked {
                 let mut kernel = Kernel::new(
                     context,
                     &mut self.runner,
                     &mut frame.failures,
                     trace,
-                    trace && self.options.enhanced,
+                    self.options.enhanced,
                 );
                 let done = live.issue(
-                    op,
                     &mut kernel,
                     &mut self.laned,
                     &mut frame.events,
-                    |err, step, stages| {
-                        Frame::locate(err, step, stages);
-                        frame.failed = true;
-                    },
+                    Frame::locate,
                 );
                 if done {
-                    let mut view = live.result_view(op.step.dst);
-                    let (mut data, at) = masked.take().unwrap().publish();
-                    if op.step.terminal {
+                    let mut view = live.result_view(op.step.action.dst);
+                    let (mut data, at) = masked.take().unwrap().publish(&mut self.registers);
+                    if op.step.action.terminal {
                         frame.terminate(&Rows::Picked(at.clone()));
                     }
                     if op.step.fork {
                         data.fork(true);
                     }
-                    if op.step.dst == fun.result && at.len() != n {
+                    if op.step.action.dst == fun.result && at.len() != n {
                         // A direct return has no downstream consumer to apply
                         // the reach mask. Restrict it here, once at escape.
                         data.restrict(&at);
@@ -1420,67 +1705,47 @@ impl VM<'_> {
                         }
                         Rc::from(reached)
                     });
-                    frame.slots[op.step.dst] = Some(Value {
+                    frame.slots[op.step.action.dst.0] = Some(Value {
                         view,
                         data,
                         active,
                         hits: None,
                     });
                 }
-            } else if let Some(block) = block {
-                end = pc + block.issues.len();
-                self.columns(&mut frame, block, &fun.code[pc..end], context);
-            } else if !op.stages.is_empty() && (separate || !op.can_forward(&frame)) {
+            } else if !separate
+                && op.block.is_some()
+                && !matches!(entry, Entry::Child { rejected: Some(plan), .. } if plan.start() == pc)
+                && self.columns(&mut frame, &fun.code[pc..], context)
+            {
+                end = pc + op.block.as_ref().unwrap().issues.len();
+            } else if op
+                .fusion
+                .as_ref()
+                .is_some_and(|f| separate || !op.accepts(f, &frame))
+            {
                 // Select the schedule before issuing any of its effects.
-                for step in &op.stages {
-                    self.step(&mut frame, step, context, None, false, &[], false)
-                        .await;
+                for step in op.stages() {
+                    self.step(&mut frame, step, context, None).await;
                 }
             } else {
-                self.step(
-                    &mut frame,
-                    &op.step,
-                    context,
-                    op.reuse,
-                    op.cache,
-                    &op.stages,
-                    match &op.step.src {
-                        Source::Ending(edges) if edges.len() == 1 => {
-                            op.release.contains(&edges[0].slot)
-                        }
-                        src => src.direct().is_some_and(|slot| op.release.contains(&slot)),
-                    },
-                )
-                .await;
+                self.step(&mut frame, &op.step, context, op.fusion.as_ref())
+                    .await;
             }
             if let Some(routes) = routes.as_mut().filter(|_| !frame.mask.is_empty()) {
                 let slots = &frame.slots;
-                let slot = |p: usize| fun.code[p].step.dst;
                 routes.advance(
                     pc,
-                    |p| fun.code[p].step.terminal,
-                    |r| frame.failures[r].is_some(),
-                    |p, r| slots[slot(p)].as_ref().is_some_and(|v| v.reached(r, None)),
-                    |p, r| {
-                        slots[slot(p)]
+                    &frame.failures,
+                    |slot, r| slots[slot.0].as_ref().is_some_and(|v| v.reached(r, None)),
+                    |slot, r| {
+                        slots[slot.0]
                             .as_ref()
                             .filter(|v| v.reached(r, None))?
                             .hits
                             .as_ref()
-                            .map(|h| h[r].as_slice())
+                            .map(|h| h.row(r))
                     },
-                    |r, order| {
-                        if let Source::Ending(edges) = &fun.code.last().unwrap().step.src {
-                            for edge in edges {
-                                let key = (r, edge.slot);
-                                if order.iter().any(|&p| slot(p) == edge.slot) {
-                                    frame.hidden.remove(&key);
-                                } else {
-                                    frame.hidden.insert(key);
-                                }
-                            }
-                        }
-                    },
+                    &mut frame.hidden,
                 );
                 // Measure retained slot headers separately from payloads.
                 // Slots share columns, so counting their buffers here would
@@ -1499,15 +1764,32 @@ impl VM<'_> {
             }
             for issued in &fun.code[pc..end] {
                 for &slot in &issued.release {
-                    frame.slots[slot] = None;
-                    if let Some(item) = frame.cached.get_mut(slot) {
+                    frame.slots[slot.0] = None;
+                    if let Some(item) = frame.cached.get_mut(slot.0) {
                         *item = None;
                     }
                 }
             }
             next = end;
         }
-        let result = frame.slots[fun.result].take().expect("function result");
+        let mut result = frame.slots[fun.result.0].take().expect("function result");
+        if let Some(demand) = frame.returns.first().filter(|d| d.ending.is_none()) {
+            demand.retain(&mut result.data);
+        }
+        if !matches!(entry, Entry::Root { .. }) {
+            frame.slots.clear();
+            frame.cached.clear();
+            frame.terminal.clear();
+            frame.mask.clear();
+            frame.hidden.clear();
+            self.frames.push(Storage {
+                slots: frame.slots,
+                cached: frame.cached,
+                terminal: frame.terminal,
+                mask: frame.mask,
+                hidden: frame.hidden,
+            });
+        }
         Census::movement("vm return", n, 0);
         Run {
             writer_scope: frame.writer_scope,
@@ -1520,73 +1802,98 @@ impl VM<'_> {
         }
     }
 
-    fn columns<'a>(
+    fn columns(
         &mut self,
         frame: &mut Frame<'a, '_>,
-        block: &registers::Block,
         code: &[Instruction],
         context: &EvaluationContext,
-    ) {
+    ) -> bool {
         let first = &code[0];
-        let last = &code.last().unwrap().step;
-        let src = first.step.src.direct().unwrap();
-        let at = frame.active(frame.get(src), None);
-        let mut view = frame.get(src).view.pick(at.selected());
+        let block = first.block.as_deref().expect("linked block");
+        let (src, ownership) = first.step.plan.input.direct();
+        let Some(value) = frame.slots[src.0].as_ref() else {
+            return false;
+        };
+        let at = frame.active(value, None);
         let dense = at.len() == frame.all.len();
-        // A dead input slot must not pin the imported fields until the
-        // whole block exits. An in-place sparse update still needs its
-        // inactive rows for scatter at the escape point.
-        let input = if !dense {
-            at.pick(&frame.get(src).data)
-        } else if first.release.contains(&src) || first.step.dst == src {
-            frame.slots[src].take().unwrap().data
-        } else {
-            frame.get(src).data.clone()
+        let mut scope = frame.writer_scope.take();
+        let value = frame.slots[src.0].as_mut().unwrap();
+        let Some(bound) = registers::BoundBlock::bind(
+            code,
+            &mut value.data,
+            if dense { None } else { at.selected() },
+            ownership,
+            scope.as_mut().filter(|_| !frame.failures.any()),
+        ) else {
+            frame.writer_scope = scope;
+            return false;
         };
-        if at.is_empty() {
-            frame.put(last.dst, &first.step.src, &at, input, view, None);
-            return;
+        let view = value.view.pick(at.selected());
+        if dense && ownership.transfers() {
+            frame.slots[src.0] = None;
         }
-        let input = if matches!(&first.step.src, Source::Join(_)) {
-            if view.present() && (input.nulls.is_some() || input.root().is_some()) {
-                view = view.joined(false);
-            }
-            input.into_join()
-        } else {
-            input
-        };
-        let ctx = if dense {
-            context.clone()
-        } else {
-            context.picked(at.indices().clone())
-        };
-        let mut errors = frame.take_failures(at.len());
+        let last = &bound.code().last().unwrap().step;
+        if at.is_empty() {
+            let input = bound.into_input();
+            frame.writer_scope = scope;
+            frame.put(last.action.dst, block.inplace, &at, input, view, None);
+            return true;
+        }
+        let picked = (!dense).then(|| context.picked(at.indices().clone()));
+        let mut errors = frame.take_failures(at.len(), &mut self.errors);
+        let issued = self.issue_columns(
+            bound,
+            view,
+            picked.as_ref().unwrap_or(context),
+            at.selected().map(AsRef::as_ref),
+            &mut errors,
+            &mut frame.events,
+            None,
+        );
+        frame.writer_scope = scope;
+        frame.restore_failures(&at, errors, &mut self.errors);
+        frame.put(
+            last.action.dst,
+            block.inplace,
+            &at,
+            issued.output,
+            issued.view,
+            None,
+        );
+        true
+    }
+
+    // Only a bound interval can reach this issuer. Admission and issue
+    // cannot disagree about the layout, index, selection or function.
+    fn issue_columns(
+        &mut self,
+        bound: registers::BoundBlock<'_, 'a, '_>,
+        mut view: View<'a>,
+        context: &EvaluationContext,
+        outer: Option<&[usize]>,
+        errors: &mut Faults,
+        events: &mut [Vec<Event<'a>>],
+        demand: Option<&bindings::Return>,
+    ) -> Issued<'a> {
+        let count = bound.input().rows;
+        let code = bound.code();
+        debug_assert_eq!(count, errors.len());
+        debug_assert!(!errors.any());
         let mut active: Option<Rc<[usize]>> = None;
-        let mut probes = self.options.trace.then(|| {
-            Probes::open(
-                code.iter()
-                    .flat_map(|op| std::iter::once(&op.step).chain(&op.stages)),
-                &input,
-                &input,
-                &view,
-                frame.writer_scope.as_mut().filter(|_| dense),
-                self.host,
-                self.options.enhanced,
-            )
-        });
-        let index = frame
-            .writer_scope
-            .as_mut()
-            .filter(|_| dense)
-            .and_then(|scope| scope.refresh(&input));
-        let mut live = block.open(input, index.as_deref());
+        let (mut live, mut probes) = bound.open(
+            &mut view,
+            self.host,
+            self.options.trace,
+            self.options.enhanced,
+            &mut self.registers,
+        );
         for (i, op) in code.iter().enumerate() {
-            let parts = block.parts(i, &live);
+            let parts = live.parts(i);
             for n in 0..parts {
                 let part = (parts > 1).then_some(n);
                 let (step, stages) = match part {
-                    Some(n) => (&op.stages[n], &[][..]),
-                    None => (&op.step, op.stages.as_slice()),
+                    Some(n) => (&op.stages()[n], &[][..]),
+                    None => (&op.step, op.stages()),
                 };
                 self.laned += stages.len().max(1);
                 if Census::on() {
@@ -1595,63 +1902,64 @@ impl VM<'_> {
                     } else {
                         "vm Fused"
                     };
-                    Census::movement(name, active.as_ref().map_or(at.len(), |rows| rows.len()), 0);
+                    Census::movement(name, active.as_ref().map_or(count, |rows| rows.len()), 0);
                 }
                 let start = probes.is_some().then(Instant::now);
+                let prior = errors.count();
                 let mut kernel = Kernel::new(
-                    &ctx,
+                    context,
                     &mut self.runner,
-                    &mut errors,
+                    errors,
                     probes.is_some(),
                     self.options.enhanced,
                 );
-                let writes = block.issue(i, part, &mut live, step, &mut kernel, active.as_ref());
+                let writes = live.issue(i, part, &mut kernel, active.as_ref());
                 drop(kernel);
                 if let Some(probes) = &mut probes {
                     probes.compute(
-                        &mut frame.events,
+                        events,
                         step,
                         stages,
-                        at.indices(),
+                        outer,
                         active.as_deref(),
                         None,
                         &writes,
-                        &errors,
+                        errors,
                         &[],
                         start.unwrap().elapsed().as_nanos() as u64,
                     );
                 }
-                let mut failed = false;
-                for local in 0..active.as_ref().map_or(at.len(), |rows| rows.len()) {
-                    let row = active.as_ref().map_or(local, |rows| rows[local]);
-                    if let Some(err) = &mut errors[row] {
-                        Frame::locate(err, step, stages);
-                        failed = true;
-                    }
-                }
-                if failed {
-                    frame.failed = true;
-                    let rows: Rc<[usize]> =
-                        (0..at.len()).filter(|&r| errors[r].is_none()).collect();
+                if errors.count() != prior {
+                    // Observe the physical stage before rebasing its fault.
+                    // A successful issue never walks the error slots. After
+                    // a fault, compact only the current live selection.
+                    let len = active.as_ref().map_or(count, |rows| rows.len());
+                    Census::domain("register failure rows", len, 0);
+                    let rows: Rc<[usize]> = (0..len)
+                        .filter_map(|i| {
+                            let row = active.as_ref().map_or(i, |rows| rows[i]);
+                            if let Some(error) = errors.get_mut(row) {
+                                Frame::locate(error, step, stages);
+                                None
+                            } else {
+                                Some(row)
+                            }
+                        })
+                        .collect();
                     if rows.is_empty() {
-                        frame.restore_failures(&at, errors);
-                        frame.put(
-                            last.dst,
-                            &first.step.src,
-                            &at,
-                            Data::empty(at.len()),
-                            View::default(),
-                            None,
-                        );
-                        return;
+                        live.discard(&mut self.registers);
+                        return Issued {
+                            output: Data::empty(count),
+                            view: View::default(),
+                            survivors: Some(rows),
+                        };
                     }
                     active = Some(rows);
                 }
             }
         }
-        let mut output = block.publish(live, code, index);
-        frame.restore_failures(&at, errors);
-        if last.fork {
+        let mut output = live.publish(&mut self.registers, demand);
+        if code.last().unwrap().step.fork {
             output.fork(true);
         }
         let view = if view.present() {
@@ -1659,10 +1967,152 @@ impl VM<'_> {
         } else {
             View::default()
         };
-        frame.put(last.dst, &first.step.src, &at, output, view, None);
+        Issued {
+            output,
+            view,
+            survivors: active,
+        }
     }
 
-    async fn demand<'a>(
+    // A linked child has one live input and no routing or writer state.
+    // Use its caller's failure buffer and the ordinary column issuer. The
+    // two graph copies are still distinct observations. Null deletion is
+    // later than the visible terminal and belongs to the silent ending.
+    fn register_call(
+        &mut self,
+        issue: proof::RegisterIssue<'_, 'a>,
+        demand: Option<&bindings::Return>,
+        view: View<'a>,
+        context: &EvaluationContext,
+        mut failures: Faults,
+    ) -> Run<'a> {
+        let input = issue.block.input();
+        let rows = input.rows;
+        Census::domain("register child", rows, 0);
+        let mut events = if self.options.trace {
+            self.traces.take(rows)
+        } else {
+            Vec::new()
+        };
+        if let Some(entry) = issue.entry {
+            Self::mark(entry, rows, false);
+            self.pass(entry, input, &view, 0..rows, &mut events, None);
+        }
+        let Issued {
+            mut output,
+            mut view,
+            survivors,
+        } = self.issue_columns(
+            issue.block,
+            view,
+            context,
+            None,
+            &mut failures,
+            &mut events,
+            demand,
+        );
+        if let Some((terminal, ending)) = issue.ending {
+            let count = survivors.as_ref().map_or(rows, |at| at.len());
+            if count != 0 {
+                if let Some(at) = &survivors {
+                    output = output.pick(at);
+                    view = view.pick(Some(at));
+                }
+                output = joined(output, &mut view);
+                Self::mark(terminal, count, false);
+                self.pass(
+                    terminal,
+                    &output,
+                    &view,
+                    (0..count).map(|i| survivors.as_ref().map_or(i, |at| at[i])),
+                    &mut events,
+                    None,
+                );
+                Self::mark(ending, count, false);
+                output = output.into_ending();
+                view = view.joined(true);
+                if let Some(at) = &survivors {
+                    let mut all = Data::empty(rows);
+                    all.scatter(at, output);
+                    output = all;
+                    let mut full = View::default();
+                    full.scatter(at, view);
+                    view = full;
+                }
+            }
+        }
+        Run {
+            data: output,
+            view,
+            failures,
+            events,
+            writer_scope: None,
+            laned: 0,
+            hosted: 0,
+        }
+    }
+
+    fn mark(step: &LinkedStep, rows: usize, fused: bool) {
+        if Census::on() {
+            let operation = match &step.action.op {
+                Op::Compute(_) if fused => "vm Fused",
+                Op::Compute(_) => "vm Compute",
+                Op::Lookup(_) => "vm Lookup",
+                Op::Choose(_) => "vm Choose",
+                Op::Assert(_) => "vm Assert",
+                Op::Copy => "vm Copy",
+                Op::Demand(_) => "vm Demand",
+                Op::Call(_) if step.action.map.is_some() => "vm MapCall",
+                Op::Call(_) => "vm Invoke",
+                Op::Host(_) => "vm Host",
+                Op::Validate(_) => "vm Validate",
+                Op::Fail(_) => "vm Fail",
+            };
+            Census::movement(operation, rows, 0);
+        }
+        #[cfg(test)]
+        super::inspect::issue(step);
+    }
+
+    fn pass(
+        &self,
+        step: &LinkedStep,
+        input: &Data<'a>,
+        view: &View<'a>,
+        rows: impl Iterator<Item = usize>,
+        events: &mut [Vec<Event<'a>>],
+        start: Option<Instant>,
+    ) {
+        if !self.options.trace {
+            return;
+        }
+        let Some(site) = step.observation.site() else {
+            return;
+        };
+        let start = start.unwrap_or_else(Instant::now);
+        let before = if !step.observation.full() {
+            View::default()
+        } else if view.present() {
+            view.clone()
+        } else {
+            View::capture(input, self.host)
+        };
+        let ns = start.elapsed().as_nanos() as u64;
+        for (i, row) in rows.enumerate() {
+            observation::push(
+                &mut events[row],
+                site,
+                &before,
+                &before,
+                i,
+                vec![Facts::default()],
+                ns,
+                false,
+            );
+        }
+    }
+
+    async fn demand(
         &mut self,
         id: Id,
         parent: &mut Data<'a>,
@@ -1671,7 +2121,7 @@ impl VM<'_> {
         at: &Rows,
         selected: &[usize],
         domain: Option<&mut Domain<'a>>,
-        failures: &mut [Option<Failure>],
+        failures: &mut Faults,
     ) {
         let seen = self.seen.entry(id).or_default();
         if seen.is_empty() {
@@ -1679,6 +2129,9 @@ impl VM<'_> {
         }
         let mut positions = Vec::new();
         let mut keys = Vec::new();
+        // Preserve the activation's first fault. Lazy writer traversal is
+        // driven by live predicates and prior visits, never by the caller's
+        // requested output fields. A demand does not consume call depth.
         for &i in selected {
             let local = at.row(i);
             let row = frame.roots.as_ref().map_or(local, |rows| rows[local]);
@@ -1703,15 +2156,15 @@ impl VM<'_> {
             ctx.picked(positions.clone())
         };
         let program = self.program;
-        let effects = &program.functions[id].effects;
+        let function = &program.functions[id.0];
         // The writer performs its own copy after its internal gates.
         frame.protect(
             parent,
             at,
             Some(&positions),
-            &effects.writes,
-            effects.history,
-            true,
+            &function.effects.writes,
+            function.demand_targets,
+            Isolation::Invalidate,
         );
         let (boundary, redirects) = frame
             .boundary
@@ -1721,14 +2174,14 @@ impl VM<'_> {
         let dense = domain.is_none()
             && at.len() == frame.all.len()
             && data::identity(parent.rows, &positions);
-        let indexed = frame
-            .writer_scope
-            .as_mut()
-            .is_some_and(|scope| scope.indexed(parent));
-        let writer = program.functions[id]
-            .writer
-            .as_deref()
-            .filter(|writer| indexed || writer.accepts(parent, self.options.trace));
+        let writer = function.writer.as_deref().and_then(|writer| {
+            writer.admit(
+                parent,
+                self.options.trace,
+                self.options.enhanced,
+                frame.writer_scope.as_mut(),
+            )
+        });
         // A full-domain demand within a projected writer can transfer
         // its environment. Only a change of domain or an independently
         // bound projection needs a second publication on the way back.
@@ -1749,15 +2202,15 @@ impl VM<'_> {
         } else {
             writer.map(|w| w.scope(&argument))
         };
-        let result = Box::pin(self.enter(
+        let mut result = match self.activate(
             id,
-            argument,
+            FrameInput::writable(argument, boundary),
             &subset,
+            Entry::Writer,
             frame.depth,
             Some(keys.into()),
             None,
             None,
-            boundary,
             scope,
             View::default(),
             &|row, path, ids| {
@@ -1770,8 +2223,10 @@ impl VM<'_> {
                         .any(|item| identity::observes(&d.items, item, None, ids))
                 }) || frame.observed(parent, local, at.row(local), None, path, ids)
             },
-        ))
-        .await;
+        ) {
+            Started::Ready(result) => result,
+            Started::Pending(task) => task.await,
+        };
         frame.returned(
             parent,
             domain,
@@ -1787,11 +2242,11 @@ impl VM<'_> {
         } else {
             parent.scatter(&positions, result.data);
         }
-        for (i, err) in result.failures.into_iter().enumerate() {
-            let row = positions[i];
-            failures[row] = err;
-        }
-        for (i, events) in result.events.into_iter().enumerate() {
+        result
+            .failures
+            .transfer(|i, err| failures.record(positions[i], || err));
+        self.errors.release(result.failures);
+        for (i, events) in result.events.drain(..).enumerate() {
             let target = &mut frame.events[at.row(positions[i])];
             if target.is_empty() {
                 *target = events;
@@ -1799,80 +2254,72 @@ impl VM<'_> {
                 target.extend(events);
             }
         }
+        self.traces.recycle(result.events);
     }
 
-    async fn step<'a>(
+    async fn step(
         &mut self,
         frame: &mut Frame<'a, '_>,
-        step: &Step,
+        step: &LinkedStep,
         context: &EvaluationContext,
-        reuse: Option<Slot>,
-        cache: bool,
-        stages: &[Step],
-        last_read: bool,
+        fusion: Option<&Fusion>,
     ) {
+        let stages: &[LinkedStep] = fusion.map_or(&[], |f| f.stages.as_slice());
         let trace = self.options.trace;
-        let observe = trace && stages.is_empty() && step.site.is_some();
-        let (linked, live) = step.call.as_deref().map_or((None, false), |call| {
-            let (binding, live) = call.binding(trace);
-            (Some(binding), live && observe && step.observe.is_none())
-        });
-        let fields = linked.and_then(|call| call.arguments.as_ref());
-        if frame.failed {
+        let mut capture = match (trace, fusion) {
+            (false, _) => Trace::Off,
+            (true, Some(region)) => Trace::Region(&region.probes),
+            (true, None) => step.observation.site().map_or(Trace::Off, Trace::Site),
+        };
+        let observe = matches!(capture, Trace::Site(_));
+        let (linked, candidate) = match &step.binding {
+            Binding::Call(call) => (Some(call.binding(trace, self.options.enhanced)), None),
+            Binding::Writer(activation, writer) => (None, Some((*activation, writer.as_ref()))),
+            Binding::None => (None, None),
+        };
+        if frame.failures.any() {
             if let Some(scope) = &mut frame.writer_scope {
                 scope.invalidate();
             }
         }
-        let writer = step.writer.as_deref().filter(|writer| {
-            // Dense kernels can read a local projection directly. Narrow
-            // the *activation* at demand(), or here for partial receivers.
-            if (step.needs.is_empty() || writer.has_local()) && !frame.failed && step.gate.is_none()
-            {
-                return false;
+        let writer = candidate.and_then(|(activation, writer)| {
+            if activation == WriterSelection::Sparse && !frame.failures.any() {
+                return None;
             }
-            let data = &frame.slots[step.dst].as_ref().unwrap().data;
-            frame.writer_scope.as_mut().is_some_and(|s| s.indexed(data))
-                || writer.accepts(data, trace)
+            let data = &frame.slots[step.action.dst.0].as_ref().unwrap().data;
+            writer.admit(
+                data,
+                trace,
+                self.options.enhanced,
+                frame.writer_scope.as_mut(),
+            )
         });
         let (mut at, mut parent, mut view) = if let Some(writer) = writer {
-            let value = frame.slots[step.dst].as_ref().unwrap();
+            let value = frame.slots[step.action.dst.0].as_ref().unwrap();
             let mut at = frame.active(value, None);
-            if let Some(key) = &step.gate {
+            if let Some(key) = &step.action.gate {
                 let gate = frame
                     .writer_scope
                     .as_mut()
                     .and_then(|s| s.refresh(&value.data))
                     .map_or_else(
                         || value.data.read(key),
-                        |index| index.read(&value.data, key),
+                        |index| value.data.indexed_probe(index.slot(key)),
                     );
                 at = at.iter().filter(|&r| !gate.null(r)).collect();
             }
             let data = writer.bind(&value.data, at.indices(), frame.writer_scope.as_mut());
             (at, data, View::default())
         } else {
-            let transfer = if step.src.direct() == Some(step.dst) {
-                step.gate.is_none()
-            } else {
-                last_read
-            };
-            let projection = match step.publish.mode {
-                Write::Replace if live => None,
-                Write::Replace => fields,
-                Write::Patch => linked.and_then(|call| call.patch.as_ref()),
-                Write::Assign => None,
-            };
-            let (at, mut data, view) = frame.gather(&step.src, transfer, projection);
-            // A multi-edge source must merge by rank before projection.
-            if let Some(fields) = projection.filter(|_| {
-                matches!(&step.src,
-                Source::Ending(_) | Source::Join(_) if step.src.direct().is_none())
-            }) {
-                data.retain_fields(fields);
-            }
-            (at, data, view)
+            let inherited = frame.returns;
+            let fields = inherited
+                .first()
+                .filter(|d| d.ending == Some(frame.pc))
+                .map(|d| d.fields.as_ref())
+                .or_else(|| linked.and_then(bindings::Call::gather));
+            frame.gather(step, fields)
         };
-        if let Some(key) = step.gate.as_ref().filter(|_| writer.is_none()) {
+        if let Some(key) = step.action.gate.as_ref().filter(|_| writer.is_none()) {
             let gate = parent.read(key);
             let kept: Rc<[usize]> = (0..parent.rows).filter(|&i| !gate.null(i)).collect();
             view = view.pick(Some(&kept));
@@ -1881,32 +2328,21 @@ impl VM<'_> {
         }
         if at.is_empty() {
             if writer.is_none() {
-                frame.put(step.dst, &step.src, &at, parent, view, None);
+                frame.put(
+                    step.action.dst,
+                    step.plan.input.inplace(),
+                    &at,
+                    parent,
+                    view,
+                    None,
+                );
             }
             return;
         }
         // The selected activation has its own field vector. Suspend the
         // owner's positions until the writes are committed back into it.
         let owner = writer.and_then(|w| frame.writer_scope.replace(w.scope(&parent)));
-        if Census::on() {
-            let operation = match &step.op {
-                Op::Compute(_) if !stages.is_empty() => "vm Fused",
-                Op::Compute(_) => "vm Compute",
-                Op::Lookup(_) => "vm Lookup",
-                Op::Choose(_) => "vm Choose",
-                Op::Assert(_) => "vm Assert",
-                Op::Copy => "vm Copy",
-                Op::Demand(_) => "vm Demand",
-                Op::Call(_) if step.map.is_some() => "vm MapCall",
-                Op::Call(_) => "vm Invoke",
-                Op::Host(_) => "vm Host",
-                Op::Validate(_) => "vm Validate",
-                Op::Fail(_) => "vm Fail",
-            };
-            Census::movement(operation, at.len(), 0);
-        }
-        #[cfg(test)]
-        super::inspect::issue(step);
+        Self::mark(step, at.len(), !stages.is_empty());
         let start = observe.then(Instant::now);
         let ctx = if at.len() == frame.all.len() {
             context.clone()
@@ -1914,57 +2350,9 @@ impl VM<'_> {
             context.picked(at.indices().clone())
         };
 
-        frame.prepare_members(&mut parent, &at, step);
-        let members = step
-            .member_fields
-            .then(|| &step.map.as_ref().unwrap().path)
-            .and_then(|path| parent.fields.iter().find(|(key, _)| key == path));
-        if let Some((_, leaf)) = members {
-            // Only exceptional parents still have writable shells. Do not
-            // locate or redirect nested handles in a read-only sibling.
-            if !Domain::fields_only(leaf) {
-                let positions: Vec<_> = (0..leaf.len())
-                    .filter(|&i| {
-                        leaf.origin(i)
-                            .is_some_and(|(base, _)| !Domain::fields_only(base))
-                    })
-                    .collect();
-                frame.protect(
-                    &mut parent,
-                    &at,
-                    Some(&positions),
-                    // Sibling stores share one direct receiver.
-                    &step.access.writes[..1],
-                    false,
-                    false,
-                );
-            }
-        } else if matches!(step.op, Op::Call(_)) && step.map.is_none() {
-            let (selector, callee) = step.access.writes.split_at(step.access.selector);
-            frame.protect(
-                &mut parent,
-                &at,
-                None,
-                selector,
-                step.history && !selector.is_empty(),
-                false,
-            );
-            // A pending cache can observe a write even when its receiver
-            // was isolated by an earlier operation.
-            frame.protect(&mut parent, &at, None, callee, step.access.history, true);
-        } else {
-            frame.protect(
-                &mut parent,
-                &at,
-                None,
-                &step.access.writes,
-                step.access.history,
-                false,
-            );
-        }
-        if step.publish.mode == Write::Patch && step.map.is_none() && matches!(step.op, Op::Call(_))
-        {
-            parent.fork_fields(false, fields);
+        frame.prepare(&mut parent, &at, step);
+        if let Some(call) = linked.filter(|c| c.argument == Argument::Fork) {
+            parent.fork_fields(false, call.arguments.as_ref());
         }
         for path in &step.retain {
             parent.retain_object(path);
@@ -1972,53 +2360,45 @@ impl VM<'_> {
         for path in &step.expose {
             parent.expose(path);
         }
-        if let Some(map) = step.map.as_ref().filter(|m| m.ordered && m.name.is_some()) {
-            parent.expose(&map.path);
+        if matches!(step.plan.items, Items::Named(Receiver::Ordered, _)) {
+            parent.expose(&step.action.map.as_ref().unwrap().path);
         }
-        let before = if !observe || step.observe.is_some() {
+        // Input, output and return slots often only transfer ownership.
+        // Their masks, terminal behavior and receiver identity still apply.
+        if step.plan.publication == Publication::Pass
+            || step.plan.publication == Publication::PassUnlessEnhanced
+                && !(observe && self.options.enhanced)
+        {
+            self.pass(step, &parent, &view, at.iter(), &mut frame.events, start);
+            if step.action.terminal {
+                frame.terminate(&at);
+            }
+            if step.fork {
+                parent.fork(true);
+            }
+            frame.put(
+                step.action.dst,
+                step.plan.input.inplace(),
+                &at,
+                parent,
+                view,
+                None,
+            );
+            return;
+        }
+        let before = if !observe || !step.observation.full() {
             View::default()
         } else if view.present() {
             view.clone()
         } else {
             View::capture(&parent, self.host)
         };
-        // Input, output and return slots often only transfer ownership.
-        // Their masks, terminal behavior and receiver identity still apply.
-        if matches!(step.op, Op::Copy)
-            && !(observe && self.options.enhanced && step.observe.is_some())
-            && step.remember.is_none()
-            && step.select.is_none()
-            && step.map.is_none()
-            && step.publish == Publish::default()
-            && step.needs.is_empty()
-        {
-            if let Some(site) = step.site.filter(|_| observe) {
-                let ns = start.unwrap().elapsed().as_nanos() as u64;
-                for (i, row) in at.iter().enumerate() {
-                    observation::push(
-                        &mut frame.events[row],
-                        site,
-                        &before,
-                        &before,
-                        i,
-                        vec![Facts::default()],
-                        ns,
-                        false,
-                    );
-                }
-            }
-            if step.terminal {
-                frame.terminate(&at);
-            }
-            if step.fork {
-                parent.fork(true);
-            }
-            frame.put(step.dst, &step.src, &at, parent, view, None);
-            return;
+        if matches!(capture, Trace::Region(plan) if !plan.needed(&view)) {
+            capture = Trace::Off;
         }
-        let mut failures = frame.take_failures(parent.rows);
-        if let Op::Demand(ids) = &step.op {
-            let positions: Vec<_> = (0..parent.rows).collect();
+        let mut failures = frame.take_failures(parent.rows, &mut self.errors);
+        if let Op::Demand(ids) = &step.action.op {
+            let positions = frame.positions(parent.rows);
             for &id in ids {
                 self.demand(
                     id,
@@ -2026,41 +2406,45 @@ impl VM<'_> {
                     &ctx,
                     frame,
                     &at,
-                    &positions,
+                    positions.indices(),
                     None,
                     &mut failures,
                 )
                 .await;
             }
-            frame.finish_failures(&at, failures, step, stages);
+            frame.finish_failures(&at, failures, step, stages, &mut self.errors);
             if let Some(writer) = writer {
                 frame.writer_scope = owner;
                 writer.publish(
-                    &mut frame.slots[step.dst].as_mut().unwrap().data,
+                    &mut frame.slots[step.action.dst.0].as_mut().unwrap().data,
                     at.indices(),
                     parent,
                     frame.writer_scope.as_mut(),
                 );
             } else {
-                frame.put(step.dst, &step.src, &at, parent, view, None);
+                frame.put(
+                    step.action.dst,
+                    step.plan.input.inplace(),
+                    &at,
+                    parent,
+                    view,
+                    None,
+                );
             }
             return;
         }
 
-        // Named writers were packed before protection. Every remaining
-        // dynamic receiver has observable identity or irregular shape.
-        let borrow = step
-            .map
-            .as_ref()
-            .is_some_and(|map| map.name.is_none() && step.access.items.is_empty());
-        let indexed = frame
-            .writer_scope
-            .as_mut()
-            .is_some_and(|scope| scope.indexed(&parent));
-        let local = step
-            .writer
-            .as_deref()
-            .filter(|w| w.has_local() && (indexed || w.accepts(&parent, trace)));
+        let local = candidate
+            .map(|(_, writer)| writer)
+            .filter(|writer| writer.has_local())
+            .and_then(|writer| {
+                writer.admit(
+                    &parent,
+                    trace,
+                    self.options.enhanced,
+                    frame.writer_scope.as_mut(),
+                )
+            });
         let selected = match local.map(|w| w.local(&parent, frame.writer_scope.as_mut())) {
             Some(fields) => fields,
             None => Selection::select(
@@ -2070,43 +2454,38 @@ impl VM<'_> {
                 &at,
                 &ctx,
                 &mut self.runner,
+                &mut self.registers,
                 self.options,
                 linked,
-                live,
                 &mut failures,
             ),
         };
-        let argument = if !view.present() || linked.is_none() {
-            View::default()
-        } else if matches!(step.select, Some(Selector::Expr(_)))
-            || step.history && step.select.is_some()
-        {
-            // Keep the result of the actual selector (including its $nodes
-            // scope), before opening a possibly projected list domain.
-            View::capture(&selected, self.host)
-        } else {
-            let source = match &step.select {
-                Some(Selector::Path(program)) => view.path(program.path().unwrap()),
-                Some(Selector::List { path, .. }) => view.path(path),
-                _ => view.clone(),
-            };
-            match &step.map {
-                Some(map) => source.path(&map.path),
-                None => source,
+        let argument = match linked.map(|call| call.view).filter(|_| view.present()) {
+            None => View::default(),
+            // Freeze the evaluated selector before opening projected items.
+            Some(ArgumentView::Selected) => View::capture(&selected, self.host),
+            Some(ArgumentView::Path) => {
+                let source = match &step.action.select {
+                    Some(Selector::Path(program)) => view.path(program.path().unwrap()),
+                    Some(Selector::List { path, .. }) => view.path(path),
+                    _ => view.clone(),
+                };
+                match &step.action.map {
+                    Some(map) => source.path(&map.path),
+                    None => source,
+                }
             }
         };
-        // Different physical sources and exceptional receivers use the
-        // same instructions on disjoint parents. An ordered activation or
-        // a conditional writer must retain its single selection schedule.
-        let groups = match &step.map {
-            Some(map) if !map.barrier && !map.ordered && step.needs.is_empty() => {
-                Domain::groups(selected.root().unwrap(), map.name.is_some())
-            }
-            _ => Vec::new(),
+        let projection = linked.and_then(bindings::Call::opening);
+        let (groups, inspection) = match step.plan.partition {
+            Partition::Whole => (Vec::new(), domain::Inspection::new(projection)),
+            Partition::Lists => Domain::groups(selected.root().unwrap(), false, projection),
+            Partition::Members => Domain::groups(selected.root().unwrap(), true, projection),
         };
         let mut issued = false;
         let (output, mut by_row, branches) = if groups.is_empty() {
-            let selection = Selection::open(step, &parent, selected, linked, borrow, &mut failures);
+            let selection =
+                Selection::open(step, &parent, selected, linked, &mut failures, inspection);
             issued = selection.data.rows != 0;
             self.execute(
                 frame,
@@ -2120,8 +2499,7 @@ impl VM<'_> {
                 argument,
                 local,
                 &mut failures,
-                reuse,
-                cache,
+                capture,
                 stages,
             )
             .await
@@ -2137,19 +2515,26 @@ impl VM<'_> {
             for group in groups {
                 Census::domain("list parent partition", group.len(), size_of::<usize>());
                 let positions = group.iter().map(|&i| at.row(i)).collect();
-                let mut errors: Vec<_> = group.iter().map(|&i| failures[i].take()).collect();
+                let mut errors = self.errors.acquire(group.len());
+                if failures.any() {
+                    for (local, &row) in group.iter().enumerate() {
+                        if let Some(error) = failures.take(row) {
+                            errors.record(local, || error);
+                        }
+                    }
+                }
                 let part = parent.pick(&group);
                 let selection = Selection::open(
                     step,
                     &part,
                     selected.pick(&group),
                     linked,
-                    borrow,
                     &mut errors,
+                    domain::Inspection::new(projection),
                 );
                 issued |= selection.data.rows != 0;
                 let mut part_view = view.pick(Some(&group));
-                let (data, mut facts, hits) = self
+                let (data, facts, hits) = self
                     .execute(
                         frame,
                         step,
@@ -2162,22 +2547,19 @@ impl VM<'_> {
                         argument.pick(Some(&group)),
                         None,
                         &mut errors,
-                        reuse,
-                        cache,
+                        capture,
                         stages,
                     )
                     .await;
-                for (index, (&row, error)) in group.iter().zip(errors).enumerate() {
-                    failures[row] = error;
-                    if observe {
-                        by_row[row] = std::mem::take(&mut facts[index]);
+                errors.transfer(|i, error| failures.record(group[i], || error));
+                self.errors.release(errors);
+                if observe {
+                    for (&row, facts) in group.iter().zip(facts) {
+                        by_row[row] = facts;
                     }
                 }
                 if let Some(hits) = hits {
-                    let all = branches.get_or_insert_with(|| vec![Vec::new(); at.len()]);
-                    for (&row, hit) in group.iter().zip(hits) {
-                        all[row] = hit;
-                    }
+                    hits.scatter(&mut branches, at.len(), group.iter().copied());
                 }
                 joined.scatter(&group, part_view);
                 fragments.push((group, data));
@@ -2186,8 +2568,10 @@ impl VM<'_> {
             // Redirects are installed before selection. Partitioned steps
             // have no conditional demands, so named groups all publish
             // through the same destination in that prepared parent.
-            let output = match &step.map {
-                Some(map) if map.name.is_some() => parent.weave_member(&map.path, fragments),
+            let output = match step.plan.partition {
+                Partition::Members => {
+                    parent.weave_member(&step.action.map.as_ref().unwrap().path, fragments)
+                }
                 _ => Data::weave(at.len(), fragments),
             };
             (output, by_row, branches)
@@ -2195,14 +2579,14 @@ impl VM<'_> {
         // Physical partitions issue the same logical instructions.
         if issued
             && matches!(
-                step.op,
+                step.action.op,
                 Op::Compute(_) | Op::Choose(_) | Op::Lookup(_) | Op::Assert(_)
             )
         {
             self.laned += stages.len().max(1);
         }
         let mut output = output;
-        if let Some(key) = &step.remember {
+        if let Some(key) = &step.action.remember {
             // A subsequent join can retain either the parent or one of
             // its children. History must reference those same receivers.
             if frame.watch {
@@ -2222,13 +2606,12 @@ impl VM<'_> {
             let (at, output) = if let Some(choices) =
                 branches.as_ref().filter(|_| !step.remember_arms.is_empty())
             {
-                let keep: Rc<[usize]> = choices
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, hits)| {
-                        hits.iter()
+                let keep: Rc<[usize]> = (0..at.len())
+                    .filter(|&i| {
+                        choices
+                            .row(i)
+                            .iter()
                             .any(|arm| step.remember_arms.contains(arm))
-                            .then_some(i)
                     })
                     .collect();
                 (
@@ -2239,25 +2622,25 @@ impl VM<'_> {
                 (at.clone(), output.clone())
             };
             let mut sub = at.pick(&frame.history);
-            let snapshot = if step.inherit {
+            let snapshot = if step.action.inherit {
                 if let Some(inherited) = &frame.inherited {
                     let inherited = at.pick(inherited);
                     if output.root().is_some() {
                         Data::whole(
                             (0..output.rows)
                                 .map(|r| {
-                                    let value = output.row(r);
+                                    let value = output.materialize_row(r);
                                     if !value.is_object() {
                                         return value;
                                     }
                                     let obj = value.depth_clone(1);
-                                    obj.dot_insert("$nodes", inherited.row(r));
+                                    obj.dot_insert("$nodes", inherited.materialize_row(r));
                                     obj
                                 })
                                 .collect(),
                         )
                     } else {
-                        output.local("$nodes".into(), inherited.read(""))
+                        output.local("$nodes".into(), inherited.materialize_field(""))
                     }
                 } else {
                     output.clone()
@@ -2265,7 +2648,7 @@ impl VM<'_> {
             } else {
                 output.clone()
             };
-            sub.write(key.clone(), snapshot.read(""));
+            sub.write(key.clone(), snapshot.materialize_field(""));
             if at.len() == frame.all.len() {
                 frame.history = sub;
             } else {
@@ -2273,11 +2656,11 @@ impl VM<'_> {
             }
         }
         let elapsed = start.map_or(0, |s| s.elapsed().as_nanos() as u64);
-        frame.finish_failures(&at, failures, step, stages);
-        if step.terminal {
+        frame.finish_failures(&at, failures, step, stages, &mut self.errors);
+        if step.action.terminal {
             frame.terminate(&at);
         }
-        if let Some(site) = step.site.filter(|_| observe) {
+        if let Trace::Site(site) = capture {
             let after = if !before.present() {
                 View::default()
             } else if view.present() {
@@ -2304,20 +2687,27 @@ impl VM<'_> {
         if let Some(writer) = writer {
             frame.writer_scope = owner;
             writer.publish(
-                &mut frame.slots[step.dst].as_mut().unwrap().data,
+                &mut frame.slots[step.action.dst.0].as_mut().unwrap().data,
                 at.indices(),
                 output,
                 frame.writer_scope.as_mut(),
             );
         } else {
-            frame.put(step.dst, &step.src, &at, output, view, branches);
+            frame.put(
+                step.action.dst,
+                step.plan.input.inplace(),
+                &at,
+                output,
+                view,
+                branches,
+            );
         }
     }
 
-    async fn execute<'a>(
+    async fn execute(
         &mut self,
         frame: &mut Frame<'a, '_>,
-        step: &Step,
+        step: &LinkedStep,
         at: &Rows,
         ctx: &EvaluationContext,
         mut parent: Data<'a>,
@@ -2325,44 +2715,64 @@ impl VM<'_> {
         linked: Option<&bindings::Call>,
         view: &mut View<'a>,
         argument: View<'a>,
-        local: Option<&bindings::Writer>,
-        failures: &mut Vec<Option<Failure>>,
-        reuse: Option<Slot>,
-        cache: bool,
-        stages: &[Step],
-    ) -> (Data<'a>, Vec<Vec<Facts<'a>>>, Option<Vec<Vec<usize>>>) {
+        local: Option<bindings::Admitted<'_>>,
+        failures: &mut Faults,
+        tracing: Trace<'_>,
+        stages: &[LinkedStep],
+    ) -> (Data<'a>, Vec<Vec<Facts<'a>>>, Option<Hits>) {
         let trace = self.options.trace;
-        let observe = trace && stages.is_empty() && step.site.is_some();
+        let observe = matches!(tracing, Trace::Site(_));
         let fields = linked.and_then(|call| call.arguments.as_ref());
         let n = selection.data.rows;
-        if matches!(&step.op, Op::Call(_))
+        if matches!(&step.action.op, Op::Call(_))
             && selection.domain.is_some()
-            && selection.data.fields.iter().any(|(k, _)| k.is_empty())
+            && selection.data.root().is_some()
         {
             Census::movement("whole child items", n, 0);
         }
-        let region = (trace && !stages.is_empty()).then(|| {
+        let region = if let Trace::Region(plan) = tracing {
             let scope = if selection.domain.is_some() {
                 &selection.data
             } else {
                 &parent
             };
-            (
+            Some((
                 Instant::now(),
                 Probes::open(
-                    stages.iter(),
+                    plan,
                     &parent,
                     scope,
                     view,
-                    frame.writer_scope.as_mut(),
+                    frame
+                        .writer_scope
+                        .as_mut()
+                        .and_then(|s| s.refresh(scope))
+                        .as_deref(),
                     self.host,
                     self.options.enhanced,
                 ),
-            )
-        });
+            ))
+        } else {
+            None
+        };
         let argument_view = match &selection.domain {
-            Some(d) if argument.present() => argument.items(d, step.select.as_ref()),
+            Some(d) if argument.present() => argument.items(d, step.action.select.as_ref()),
             _ => argument,
+        };
+        let inherited = frame.returns;
+        let returns = match linked {
+            Some(_) if inherited.len() > 1 && inherited[0].relay == Some(frame.pc) => {
+                Census::domain("relayed return", n, 0);
+                &inherited[1..]
+            }
+            Some(call) if trace && (call.observed || argument_view.present()) => {
+                if !call.demand.is_empty() {
+                    Census::domain("observed full return", n, 0);
+                }
+                &[][..]
+            }
+            Some(call) => call.demand.as_ref(),
+            None => &[],
         };
         let mut returned = View::default();
         let mut item_faults = Vec::new();
@@ -2373,33 +2783,33 @@ impl VM<'_> {
         if n != 0 {
             // Dynamic named receivers may also be read through a sibling
             // of the list. Rebind those aliases after every commit.
-            let ordered = step.map.as_ref().is_some_and(|m| m.ordered)
-                || step.member_fields
-                    && selection
-                        .domain
-                        .as_ref()
-                        .is_some_and(|d| d.items.root().is_some());
-            let barriers = step.map.as_ref().is_some_and(|m| m.barrier);
-            let mut batches = selection.batches(frame, step, ordered || barriers);
-            let ordered = ordered
-                || batches.len() > 1
-                    && selection
-                        .domain
-                        .as_ref()
-                        .is_some_and(|d| d.items.root().is_some())
-                    && step.map.as_ref().is_some_and(|m| m.name.is_some());
+            let mut batches = selection.batches(frame, step);
+            let stage = match step.plan.items {
+                Items::Named(receiver, commit) => {
+                    let handles = selection.domain.as_ref().unwrap().items.root().is_some();
+                    let ordered = match receiver {
+                        Receiver::Ordered => true,
+                        Receiver::Candidate => {
+                            !selection.domain.as_ref().unwrap().independent() && handles
+                        }
+                        Receiver::Scoped => handles && batches.len() > 1,
+                    };
+                    ordered.then(|| (commit, step.action.map.as_ref().unwrap()))
+                }
+                _ => None,
+            };
             let mut picks = Vec::new();
-            if !step.needs.is_empty()
-                || step.map.as_ref().is_some_and(|m| m.name.is_some())
-                    && matches!(step.op, Op::Lookup(_) | Op::Choose(_))
-            {
+            if matches!(
+                step.plan.predicates,
+                Predicates::Demand | Predicates::Preselect
+            ) {
                 // Select every item before demanding any writer. Across
                 // ordinals a fault suppresses further predicates for its
                 // owner only. Preserve picks in wave coordinates for commit.
                 for batch in &mut batches {
                     *batch = selection.live(batch, failures);
                     let wave = batch.clone();
-                    let mut errors = vec![None; wave.len()];
+                    let mut errors = self.errors.acquire(wave.len());
                     let location = selection.location(ctx, step, &wave);
                     let mut kernel = Kernel::new(
                         &location,
@@ -2412,18 +2822,17 @@ impl VM<'_> {
                         Picks::default()
                     } else {
                         let data = wave.pick(&selection.data);
-                        kernel.bind(step, &data);
-                        Picks::select(&step.op, &mut kernel, &data)
+                        kernel.bind(step, &data, &mut self.registers);
+                        Picks::select(step, &mut kernel, &data)
                     };
-                    drop(kernel);
-                    for (i, error) in batch.iter().zip(errors) {
-                        if let Some(e) = error {
-                            failures[selection.owner(i)].get_or_insert(e);
-                        }
-                    }
+                    kernel.release(&mut self.registers);
+                    errors.transfer(|i, error| {
+                        failures.record(selection.owner(batch.row(i)), || error);
+                    });
+                    self.errors.release(errors);
                     picks.push(selected);
                 }
-                for need in &step.needs {
+                for need in &step.action.needs {
                     let mut needed = vec![false; parent.rows];
                     for (batch, chosen) in batches.iter().zip(&picks) {
                         for (i, item) in batch.iter().enumerate() {
@@ -2447,11 +2856,11 @@ impl VM<'_> {
                         .await;
                     }
                 }
-                if !step.needs.is_empty() {
+                if step.plan.predicates == Predicates::Demand {
                     if let Some(writer) = local {
                         selection.data = writer.local(&parent, frame.writer_scope.as_mut());
                     } else {
-                        selection.update(step.map.as_ref(), &parent);
+                        selection.update(step.action.map.as_ref(), &parent);
                     }
                 }
             }
@@ -2459,7 +2868,7 @@ impl VM<'_> {
             let mut picks = picks.into_iter();
             for batch in batches {
                 let chosen = picks.next();
-                let wave = if step.select.is_none() && step.map.is_none() && step.needs.is_empty() {
+                let wave = if step.plan.predicates == Predicates::Dense {
                     batch.clone()
                 } else {
                     selection.live(&batch, failures)
@@ -2477,37 +2886,33 @@ impl VM<'_> {
                     Some(p) => p,
                     None => Picks::default(),
                 };
-                let mut compact = match (&step.map, &selection.domain) {
-                    (
-                        Some(Map {
-                            name: Some(name),
-                            owner,
-                            ..
-                        }),
-                        Some(d),
-                    ) if ordered => d.scope_at(&parent, name, owner.as_ref(), wave.indices()),
-                    _ if wave.len() == n
-                        && step.map.as_ref().is_none_or(|map| map.name.is_none()) =>
-                    {
+                let mut compact = match stage {
+                    Some((_, map)) => selection.domain.as_ref().unwrap().scope_at(
+                        &parent,
+                        map.name.as_ref().unwrap(),
+                        map.owner.as_ref(),
+                        wave.indices(),
+                    ),
+                    None if wave.len() == n && !matches!(step.plan.items, Items::Named(..)) => {
                         std::mem::replace(&mut selection.data, Data::empty(n))
                     }
-                    _ => wave.pick(&selection.data),
+                    None => wave.pick(&selection.data),
                 };
-                if step.history
-                    && !matches!(
-                        &step.op,
-                        Op::Call(_) | Op::Copy | Op::Host(_) | Op::Validate(_)
-                    )
-                {
+                if matches!(
+                    step.plan.history,
+                    History::Snapshot | History::Live | History::KeyOnly | History::Fields(_)
+                ) {
                     let history = selection.local_history(step, &frame.history, at, &wave);
                     compact = compact.local("$nodes".into(), history);
                 }
-                if let Some(map) = &step.map {
+                if let Some(map) = step
+                    .action
+                    .map
+                    .as_ref()
+                    .filter(|_| cfg!(test) || Census::on())
+                {
                     let receiver = map.name.as_deref().unwrap_or("");
-                    let issue = if compact
-                        .fields
-                        .iter()
-                        .any(|(key, _)| key.as_ref() == receiver)
+                    let issue = if compact.fields.first_slot(receiver).is_some()
                         || compact.root().is_some()
                     {
                         "list receiver issue"
@@ -2518,6 +2923,7 @@ impl VM<'_> {
                 }
                 let loc = selection.location(ctx, step, &wave);
                 let mut facts = if observe {
+                    observation::movement("trace wave facts", wave.len(), size_of::<Facts>());
                     vec![Facts::default(); wave.len()]
                 } else {
                     Vec::new()
@@ -2526,7 +2932,7 @@ impl VM<'_> {
                 let mut errors = if direct {
                     std::mem::take(failures)
                 } else {
-                    vec![None; wave.len()]
+                    self.errors.acquire(wave.len())
                 };
                 let mut result = Data::empty(wave.len());
                 {
@@ -2534,7 +2940,7 @@ impl VM<'_> {
                     let observations = &mut facts;
                     let item_errors = &mut errors;
                     let n = wave.len();
-                    match &step.op {
+                    match &step.action.op {
                         Op::Copy => result = data.clone(),
                         Op::Compute(_) | Op::Lookup(_) | Op::Choose(_) | Op::Assert(_) => {
                             let mut kernel = Kernel::new(
@@ -2544,19 +2950,18 @@ impl VM<'_> {
                                 observe,
                                 self.options.enhanced,
                             );
-                            kernel.bind(step, data);
-                            let (answer, routes) = kernel.apply(
-                                &step.op,
-                                data,
-                                observations,
-                                selected,
-                                step.observe.is_some(),
-                            );
+                            kernel.bind(step, data, &mut self.registers);
+                            let (answer, routes) = kernel.apply(step, data, observations, selected);
+                            kernel.release(&mut self.registers);
                             if let Some(hits) = routes {
-                                let all =
-                                    branches.get_or_insert_with(|| vec![Vec::new(); parent.rows]);
-                                for (row, hit) in wave.iter().zip(hits) {
-                                    all[selection.owner(row)] = hit;
+                                if direct {
+                                    branches = Some(hits);
+                                } else {
+                                    hits.scatter(
+                                        &mut branches,
+                                        parent.rows,
+                                        wave.iter().map(|row| selection.owner(row)),
+                                    );
                                 }
                                 result = wave.pick(&parent);
                             } else {
@@ -2564,14 +2969,13 @@ impl VM<'_> {
                             }
                         }
                         Op::Fail(msg) => {
-                            for error in item_errors.iter_mut() {
-                                error.get_or_insert_with(|| {
-                                    Failure::new(0, Reason::Message(msg.clone()))
-                                });
+                            for row in 0..n {
+                                item_errors
+                                    .record(row, || Failure::new(0, Reason::Message(msg.clone())));
                             }
                         }
-                        Op::Host(id) | Op::Validate(id) => {
-                            if matches!(&step.op, Op::Host(_)) {
+                        Op::Host(site) | Op::Validate(site) => {
+                            if matches!(&step.action.op, Op::Host(_)) {
                                 self.hosted += n;
                             }
                             Census::movement("external input rows", n, 0);
@@ -2579,8 +2983,8 @@ impl VM<'_> {
                                 .map(|i| {
                                     let idx = selection.owner(wave.row(i));
                                     External {
-                                        input: data.row(i),
-                                        history: frame.history.row(at.row(idx)),
+                                        input: data.materialize_row(i),
+                                        history: frame.history.materialize_row(at.row(idx)),
                                         context: loc.at(i),
                                         batch: loc.clone(),
                                         depth: frame.depth,
@@ -2588,7 +2992,7 @@ impl VM<'_> {
                                     }
                                 })
                                 .collect();
-                            let answers = self.host.invoke_many(*id, requests).await;
+                            let answers = self.host.invoke_many(*site, requests).await;
                             assert_eq!(answers.len(), n, "external result count");
                             let mut returned = Vec::with_capacity(n);
                             for (i, answer) in answers.into_iter().enumerate() {
@@ -2601,17 +3005,31 @@ impl VM<'_> {
                                     }
                                     Err(err) => {
                                         returned.push(Variable::Null);
-                                        item_errors[i] = Some(Failure::new(0, err));
+                                        item_errors.record(i, || Failure::new(0, err));
                                     }
                                 }
                             }
                             result = Data::whole(returned);
                         }
                         Op::Call(target) => {
-                            let cached = reuse
+                            let call = linked.expect("linked call");
+                            // Frame selection excludes prior faults. A
+                            // selector or demand compacts the wave again.
+                            debug_assert!(!item_errors.any());
+                            let cache = step.memo == Memo::Save;
+                            let cached = step
+                                .memo
+                                .source()
                                 .filter(|_| direct)
-                                .and_then(|slot| frame.cached.get(slot)?.as_ref());
-                            if let Some(cached) =
+                                .and_then(|slot| frame.cached.get(slot.0)?.as_ref());
+                            // A depth fault belongs to this call site, before
+                            // any child issue or reuse, on the live wave only.
+                            let depth = frame.depth.saturating_add(1);
+                            if depth >= self.options.max_depth {
+                                for row in 0..n {
+                                    item_errors.record(row, || Failure::new(0, Reason::Depth));
+                                }
+                            } else if let Some(cached) =
                                 cached.filter(|c| c.rows.same(at) && c.result.rows == n)
                             {
                                 returned = cached.view.clone();
@@ -2625,31 +3043,13 @@ impl VM<'_> {
                                 Census::movement("reused child", n, 0);
                                 #[cfg(test)]
                                 inspect::column(inspect::ColumnEvent::Reuse(n));
-                            } else if frame.depth + 1 >= self.options.max_depth {
-                                for e in item_errors.iter_mut() {
-                                    e.get_or_insert_with(|| Failure::new(0, Reason::Depth));
-                                }
                             } else {
                                 if selection.domain.is_some() {
                                     Census::movement("child loop items", n, 0);
                                 } else {
                                     Census::movement("bound child", n, 0);
                                 }
-                                let hist = step.history.then(|| {
-                                    Census::domain("history inherited rows", wave.len(), 0);
-                                    selection.history(&frame.history, at, &wave)
-                                });
-                                // A call opens an independent writer environment, including one
-                                // activation per mapped item. Demand alone shares its caller's
-                                // environment across repeated conditional/imported reads.
-                                let outer_seen = std::mem::take(&mut self.seen);
-                                let outer_roots = std::mem::replace(&mut self.roots, n);
-                                let nested_loc = step
-                                    .context
-                                    .map_or_else(|| loc.clone(), |label| loc.nested(label));
-                                let mut argument = if ordered
-                                    && step.map.as_ref().is_some_and(|m| m.name.is_some())
-                                {
+                                let mut argument = if stage.is_some() {
                                     compact.clone()
                                 } else {
                                     std::mem::replace(&mut compact, Data::empty(n))
@@ -2678,7 +3078,7 @@ impl VM<'_> {
                                         .collect(),
                                     rows: n,
                                 });
-                                let normalized = self.normalized && step.forwarded;
+                                let normalized = frame.normalized && step.forwarded;
                                 if normalized {
                                     Census::domain(
                                         "call normalized view",
@@ -2691,128 +3091,160 @@ impl VM<'_> {
                                         argument.fields.len(),
                                         0,
                                     );
-                                    for (_, field) in &mut argument.fields {
-                                        *field = crate::compiled::shred::Normalizer::child(
-                                            field.clone(),
-                                        );
+                                    for (_, field) in argument.fields.values_mut() {
+                                        crate::compiled::shred::Normalizer::normalize(field);
                                     }
                                 }
-                                // Calls start a new writer environment in local
-                                // coordinates. Only demands inherit root positions.
                                 let arguments =
                                     (self.watch_cache && cache && direct).then(|| argument.clone());
-                                let child = &self.program.functions[*target].effects;
-                                let (boundary, redirects) = frame
-                                    .boundary
-                                    .as_ref()
-                                    .filter(|_| {
-                                        selection.domain.is_none()
-                                            && (child.history || !child.writes.is_empty())
-                                    })
-                                    .map(|b| b.child(at.indices(), wave.indices()))
-                                    .unzip();
-                                let nested = Box::pin(self.enter(
-                                    *target,
-                                    argument,
-                                    &nested_loc,
-                                    frame.depth + 1,
-                                    None,
-                                    hist,
-                                    Some(std::mem::take(item_errors)),
-                                    boundary,
-                                    None,
-                                    argument_view.pick(wave.selected()).child(!normalized),
-                                    // Only a transferred argument has no
-                                    // separate caller-side receiver.
-                                    &|row, path, ids| {
-                                        !direct
-                                            || cache
-                                            || step.select.is_some()
-                                            || !step.needs.is_empty()
-                                            || step.publish.mode != Write::Replace
-                                            || frame.observed(
-                                                &parent,
-                                                row,
-                                                at.row(row),
-                                                None,
-                                                path,
-                                                ids,
-                                            )
-                                    },
-                                ))
-                                .await;
-                                frame.returned(&mut parent, None, at, &wave, redirects);
-                                self.seen = outer_seen;
-                                self.roots = outer_roots;
+                                let child_view =
+                                    argument_view.pick(wave.selected()).child(!normalized);
+                                let child_loc = step.action.context.map(|label| loc.nested(label));
+                                let nested_loc = child_loc.as_ref().unwrap_or(&loc);
+                                if !returns.is_empty() {
+                                    Census::domain("projected child return", n, 0);
+                                }
+                                let program = self.program;
+                                let issue =
+                                    call.registers.filter(|_| !self.separate).and_then(|plan| {
+                                        plan.bind(&program.functions[target.0], &mut argument)
+                                    });
+                                let mut nested = if let Some(issue) = issue {
+                                    self.register_call(
+                                        issue,
+                                        returns.first(),
+                                        child_view,
+                                        nested_loc,
+                                        std::mem::take(item_errors),
+                                    )
+                                } else {
+                                    let reason = match call.registers {
+                                        None => "general child",
+                                        Some(_) if self.separate => "separate child",
+                                        Some(_) => "register child shape rejected",
+                                    };
+                                    Census::domain(reason, n, 0);
+                                    let hist =
+                                        matches!(step.plan.history, History::Inherit).then(|| {
+                                            Census::domain("history inherited rows", wave.len(), 0);
+                                            selection.history(&frame.history, at, &wave)
+                                        });
+                                    // Calls start a fresh writer environment in local
+                                    // coordinates. Only demands inherit root positions.
+                                    let outer_seen = std::mem::take(&mut self.seen);
+                                    let outer_roots = std::mem::replace(&mut self.roots, n);
+                                    let (argument, redirects) =
+                                        call.frame(argument, frame.boundary.as_ref(), |b| {
+                                            b.child(at.indices(), wave.indices())
+                                        });
+                                    let run = match self.activate(
+                                        *target,
+                                        argument,
+                                        nested_loc,
+                                        Entry::Child {
+                                            rejected: call.registers,
+                                            returns,
+                                        },
+                                        depth,
+                                        None,
+                                        hist,
+                                        Some(std::mem::take(item_errors)),
+                                        None,
+                                        child_view,
+                                        // Only a transferred argument has no
+                                        // separate caller-side receiver.
+                                        &|row, path, ids| {
+                                            !direct
+                                                || call.retained
+                                                || frame.observed(
+                                                    &parent,
+                                                    row,
+                                                    at.row(row),
+                                                    None,
+                                                    path,
+                                                    ids,
+                                                )
+                                        },
+                                    ) {
+                                        Started::Ready(result) => result,
+                                        Started::Pending(task) => task.await,
+                                    };
+                                    frame.returned(&mut parent, None, at, &wave, redirects);
+                                    self.seen = outer_seen;
+                                    self.roots = outer_roots;
+                                    run
+                                };
                                 if direct {
                                     returned = nested.view;
-                                } else if selection.domain.is_none() && nested.view.present() {
+                                } else if nested.view.present()
+                                    && (selection.domain.is_none()
+                                        || call.collect_view && view.present())
+                                {
                                     // A selector fault or a barrier can compact a
                                     // call into multiple waves of the same slot.
-                                    returned.scatter(wave.indices(), nested.view);
+                                    if wave.len() == selection.data.rows {
+                                        returned = nested.view;
+                                    } else {
+                                        returned.scatter(wave.indices(), nested.view);
+                                    }
                                 }
                                 result = nested.data;
                                 *item_errors = nested.failures;
-                                for failure in item_errors.iter_mut() {
-                                    if let Some(child) = failure.take() {
-                                        *failure = Some(Failure {
-                                            site: step.site,
-                                            stage: 0,
-                                            reason: child.reason.clone(),
-                                            child: Some(Rc::new(child)),
-                                        });
-                                    }
-                                }
+                                item_errors.wrap(step.observation.site());
                                 // Child observations belong to the call result. The
                                 // producer itself can be anonymous while a user has a site.
-                                let children: Vec<Rc<[Event<'a>]>> =
-                                    nested.events.into_iter().map(Rc::from).collect();
-                                if observe {
-                                    for (f, events) in observations.iter_mut().zip(&children) {
-                                        f.children = events.clone();
-                                    }
-                                }
                                 if cache
                                     && direct
-                                    && item_errors.iter().all(Option::is_none)
+                                    && !item_errors.any()
                                     && arguments
                                         .as_ref()
                                         .is_none_or(|input| identity::reusable(input, &result))
                                 {
-                                    if frame.cached.is_empty() {
-                                        frame.cached.resize_with(frame.slots.len(), || None);
+                                    let children: Vec<Rc<[Event<'a>]>> =
+                                        nested.events.drain(..).map(Rc::from).collect();
+                                    for (f, events) in observations.iter_mut().zip(&children) {
+                                        f.children = events.clone();
                                     }
-                                    frame.cached[step.dst] = Some(Cached {
+                                    if frame.cached.is_empty() {
+                                        scratch::reserve(
+                                            &mut frame.cached,
+                                            frame.memo_width,
+                                            "memo storage allocated",
+                                            "memo storage reused",
+                                        );
+                                        frame.cached.resize_with(frame.memo_width, || None);
+                                    }
+                                    frame.cached[step.action.dst.0] = Some(Cached {
                                         view: returned.clone(),
                                         rows: at.clone(),
                                         result: result.clone(),
                                         events: children,
                                         arguments,
                                     });
+                                } else {
+                                    for (f, events) in
+                                        observations.iter_mut().zip(nested.events.drain(..))
+                                    {
+                                        f.children = Rc::from(events);
+                                    }
                                 }
+                                self.traces.recycle(nested.events);
                             }
                         }
                         Op::Demand(_) => unreachable!(),
                     }
                 }
-                if let (Some(map), Some(d), Some(name)) = (
-                    &step.map,
-                    &selection.domain,
-                    step.map
-                        .as_ref()
-                        .and_then(|m| m.name.as_ref())
-                        .filter(|_| ordered),
-                ) {
-                    let mut item = compact;
-                    if matches!(&step.op, Op::Lookup(_)) {
-                        item = result;
-                    } else {
-                        assign(&mut item, &result, None);
-                    }
-                    if self.options.enhanced {
+                if let Some((commit, map)) = stage {
+                    let item = commit.apply(compact, result);
+                    if observe && self.options.enhanced {
                         capture(step, &item, None, facts.iter_mut().enumerate());
                     }
-                    d.stage(name, map.owner.as_ref(), wave.indices(), &item);
+                    selection.domain.as_mut().unwrap().stage(
+                        map.name.as_ref().unwrap(),
+                        map.owner.as_ref(),
+                        wave.indices(),
+                        &item,
+                    );
                 } else if wave.len() == n {
                     complete = Some(result);
                 } else {
@@ -2820,36 +3252,26 @@ impl VM<'_> {
                 }
                 if direct {
                     *failures = errors;
-                    if observe {
+                    if observe && failures.any() {
                         for (fact, error) in facts.iter_mut().zip(failures.iter()) {
                             fact.skipped |= error.is_some();
                         }
                     }
                 } else {
-                    for (local, err) in errors.into_iter().enumerate() {
-                        if let Some(error) = err {
-                            if observe {
-                                facts[local].skipped = true;
-                            }
-                            let row = wave.row(local);
-                            if region.is_some() && selection.domain.is_some() {
-                                if item_faults.is_empty() {
-                                    item_faults.resize(n, None);
-                                }
-                                item_faults[row] = Some(error.stage);
-                            }
-                            let first = &mut failures[selection.owner(row)];
-                            // Named writers run stage by stage over the entire
-                            // list. An earlier writer wins even when its first
-                            // fault is on a later item. Equal stages keep order.
-                            if first
-                                .as_ref()
-                                .is_none_or(|prior| !stages.is_empty() && error.stage < prior.stage)
-                            {
-                                *first = Some(error);
-                            }
+                    errors.transfer(|local, error| {
+                        if observe {
+                            facts[local].skipped = true;
                         }
-                    }
+                        let row = wave.row(local);
+                        if region.is_some() && selection.domain.is_some() {
+                            if item_faults.is_empty() {
+                                item_faults.resize(n, None);
+                            }
+                            item_faults[row] = Some(error.stage);
+                        }
+                        failures.item(selection.owner(row), error, !stages.is_empty());
+                    });
+                    self.errors.release(errors);
                 }
                 if observe {
                     if wave.len() == n {
@@ -2888,7 +3310,7 @@ impl VM<'_> {
                 &mut frame.events,
                 step,
                 stages,
-                at.indices(),
+                at.selected().map(AsRef::as_ref),
                 None,
                 selection.domain.as_ref(),
                 &writes,
@@ -2909,10 +3331,7 @@ impl VM<'_> {
         // V1 needs to distinguish object-only loops from mixed loops.
         // Keep this one bit from the opened item layout instead of loading
         // every list in the tile when the first trace is requested.
-        let classify = observe
-            && matches!(step.op, Op::Compute(_))
-            && step.publish.mode == Write::Patch
-            && step.map.is_some();
+        let classify = observe && matches!(step.plan.items, Items::Patch { classify: true, .. });
         let receiver = selection
             .domain
             .as_ref()
@@ -2929,12 +3348,15 @@ impl VM<'_> {
                         .nulls
                         .as_ref()
                         .is_some_and(|bits| crate::compiled::leaf::Bits::get(bits, i))
-                        && receiver.is_none_or(|root| !root.scalar() && root.get(i).is_object());
+                        && receiver.is_none_or(|root| {
+                            !root.scalar()
+                                && root.read().shape(i) == crate::compiled::leaf::Shape::Object
+                        });
                 }
             }
             by_row[owner].push(f);
         }
-        if observe && step.map.as_ref().is_some_and(|m| m.name.is_some()) {
+        if observe && matches!(step.plan.items, Items::Named(..)) {
             for group in &mut by_row {
                 let mut blocked = false;
                 for f in group {
@@ -2946,10 +3368,10 @@ impl VM<'_> {
         // A fused region computes each field once. Its source patches
         // still commit in order: creating a missing object and merging a
         // later null sibling have different semantics from one object literal.
-        let output = if !stages.is_empty() && step.publish.mode == Write::Patch {
-            debug_assert!(step.map.is_none() && step.publish.path.is_none());
+        let output = if step.plan.publication == Publication::PatchStages {
             parent.apply_fields(values)
-        } else if let Some(writer) = local.filter(|_| matches!(step.op, Op::Lookup(_))) {
+        } else if let Some(writer) = local.filter(|_| step.plan.publication == Publication::Written)
+        {
             // Ordered cells have already applied their writes to the local
             // view. Commit only those fields, once, to the owning scope.
             writer.publish(
@@ -2967,13 +3389,14 @@ impl VM<'_> {
                 &mut by_row,
                 self.options.enhanced && observe,
                 linked,
+                returns.first(),
                 frame.writer_scope.as_mut(),
                 view,
                 returned,
                 self.host,
             )
         };
-        if observe && self.options.enhanced && step.map.is_none() {
+        if observe && self.options.enhanced && step.plan.items == Items::Rows {
             capture(
                 step,
                 &output,
@@ -2991,26 +3414,16 @@ impl VM<'_> {
 // Read each observed column once per selection. A later write through
 // a shared receiver must never change an already recorded operand.
 fn capture<'a: 'f, 'f>(
-    step: &Step,
+    step: &LinkedStep,
     data: &Data<'_>,
     scope: Option<&mut bindings::Scope>,
     facts: impl Iterator<Item = (usize, &'f mut Facts<'a>)>,
 ) {
-    let Some(paths) = &step.observe else { return };
-    if paths.is_empty() {
+    if step.observation.operands().is_none_or(|p| p.is_empty()) {
         return;
     }
     let index = scope.and_then(|s| s.refresh(data));
-    let columns: Vec<_> = paths
-        .iter()
-        .map(|path| {
-            let leaf = match &index {
-                Some(index) => index.read(data, path),
-                None => data.read(path),
-            };
-            (path, leaf)
-        })
-        .collect();
+    let columns = step.observed(data, index.as_deref());
     for (row, fact) in facts {
         if fact.skipped {
             continue;
@@ -3018,7 +3431,7 @@ fn capture<'a: 'f, 'f>(
         for &(path, ref column) in &columns {
             if column.present_at(row) {
                 fact.operands
-                    .push((path.clone(), column.get(row).deep_clone()));
+                    .push((path.clone(), column.materialize(row).deep_clone()));
             }
         }
     }

@@ -1,9 +1,9 @@
 //! Dependency order for a block of conditional joins. Independent edges have
 //! an observable order when a terminal, a fault or a history read intervenes.
-//! Exclusive routes use the normal linear schedule and edge masks. Where
-//! sibling routes can compete, prune resolved edges before choosing the next
-//! instruction. A new order never implies evaluating an operand twice.
+//! Exclusive routes and forks with a proven order use normal edge masks.
+//! Only a graph where pruning can affect order or visibility needs routes.
 use super::*;
+use crate::compiled::census::Census;
 use std::collections::BTreeMap;
 
 type Pc = usize;
@@ -14,18 +14,32 @@ struct ArcTo {
     rank: usize,
 }
 
-pub(super) struct Flow {
+struct Graph {
     entry: Pc,
     incoming: Vec<Vec<ArcTo>>,
     outgoing: Vec<Vec<ArcTo>>,
 }
 
-pub(crate) fn sequence(inputs: &[Vec<Edge>], entry: usize) -> Vec<usize> {
-    let flow = Flow::new(entry, inputs.iter().map(Vec::as_slice), |slot| slot - 1);
-    flow.walk(&[], |_, _| true)
+struct Point {
+    slot: Slot,
+    terminal: bool,
+    branches: bool,
 }
 
-impl Flow {
+pub(super) struct Flow {
+    graph: Graph,
+    points: Box<[Point]>,
+    endings: Box<[Pc]>,
+}
+
+pub(crate) fn sequence(inputs: &[Vec<Edge>], entry: Site) -> impl Iterator<Item = Site> {
+    // A graph stores node N in slot N + 1. Slot zero is the caller's input.
+    let graph = Graph::new(entry.0, inputs.iter().map(Vec::as_slice), |slot| slot.0 - 1);
+    let (order, _) = graph.walk(&[], |_, _| true, |_| false);
+    order.into_iter().map(Site)
+}
+
+impl Graph {
     fn new<'a>(
         entry: Pc,
         edges: impl Iterator<Item = &'a [Edge]>,
@@ -57,47 +71,6 @@ impl Flow {
             incoming,
             outgoing,
         }
-    }
-
-    pub fn link(code: &[Instruction], slots: usize) -> Option<Self> {
-        let entry = code.iter().position(|i| i.step.inherit)?;
-        let (last, ops) = code.split_last()?;
-        if !matches!(last.step.src, Source::Ending(_))
-            || !ops.iter().any(|i| matches!(i.step.op, Op::Choose(_)))
-        {
-            return None;
-        }
-        let mut producers = vec![0; slots];
-        for (pc, op) in ops.iter().enumerate() {
-            producers[op.step.dst] = pc;
-        }
-        let flow = Self::new(
-            entry,
-            ops.iter().map(|i| match &i.step.src {
-                Source::Join(e) => e.as_slice(),
-                _ => &[],
-            }),
-            |slot| producers[slot],
-        );
-        let competing = flow.outgoing.iter().enumerate().any(|(pc, next)| {
-            if next.len() < 2 {
-                return false;
-            }
-            if matches!(&ops[pc].step.op, Op::Choose(c) if c.first) {
-                return next
-                    .iter()
-                    .enumerate()
-                    .any(|(k, e)| next[..k].iter().any(|old| old.arm == e.arm));
-            }
-            true
-        });
-        (competing
-            || flow
-                .incoming
-                .iter()
-                .enumerate()
-                .any(|(pc, edges)| pc != entry && edges.is_empty()))
-        .then_some(flow)
     }
 
     // Several forks can share a join without any of the inner forks
@@ -144,7 +117,7 @@ impl Flow {
     // rank. The rest are pulled from the join's dependency stack in reverse
     // incoming order. Check that both choices agree, even after pruning the
     // previous first arm. Collapse inner forks before checking outer ones.
-    pub fn ordered(&self) -> bool {
+    fn ordered(&self) -> bool {
         if self.entry != 0 {
             return false;
         }
@@ -194,7 +167,12 @@ impl Flow {
         true
     }
 
-    fn walk(&self, live: &[bool], enabled: impl Fn(Pc, Option<usize>) -> bool) -> Vec<Pc> {
+    fn walk(
+        &self,
+        live: &[bool],
+        enabled: impl Fn(Pc, Option<usize>) -> bool,
+        terminal: impl Fn(Pc) -> bool,
+    ) -> (Vec<Pc>, Vec<bool>) {
         let mut visited = vec![false; self.incoming.len()];
         let active = |pc| live.is_empty() || live[pc];
         let mut stack = vec![self.entry];
@@ -218,6 +196,9 @@ impl Flow {
             }
             visited[pc] = true;
             order.push(pc);
+            if terminal(pc) {
+                break;
+            }
             stack.extend(
                 self.outgoing[pc]
                     .iter()
@@ -225,23 +206,94 @@ impl Flow {
                     .map(|e| e.pc),
             );
         }
-        order
+        (order, visited)
+    }
+}
+
+impl Flow {
+    pub fn link(code: &[Instruction], slots: usize) -> Option<Self> {
+        let (last, ops) = code.split_last()?;
+        let Source::Ending(ends) = &last.step.action.src else {
+            return None;
+        };
+        let entry = ops.iter().position(|i| i.step.action.inherit)?;
+        if !ops
+            .iter()
+            .any(|i| matches!(i.step.action.op, Op::Choose(_)))
+        {
+            return None;
+        }
+        let mut producers = vec![0; slots];
+        for (pc, op) in ops.iter().enumerate() {
+            producers[op.step.action.dst.0] = pc;
+        }
+        let graph = Graph::new(
+            entry,
+            ops.iter().map(|i| match &i.step.action.src {
+                Source::Join(e) => e.as_slice(),
+                _ => &[],
+            }),
+            |slot| producers[slot.0],
+        );
+        let connected = graph
+            .incoming
+            .iter()
+            .enumerate()
+            .all(|(pc, edges)| edges.is_empty() == (pc == entry));
+        let competing = graph.outgoing.iter().enumerate().any(|(pc, next)| {
+            if next.len() < 2 {
+                return false;
+            }
+            if matches!(&ops[pc].step.action.op, Op::Choose(c) if c.first) {
+                let mut arms = ahash::HashSet::default();
+                return next.iter().any(|e| e.arm.is_none() || !arms.insert(e.arm));
+            }
+            true
+        });
+        // This is a property of instruction order, independent of which
+        // kernels accept a particular input. Only a final terminal can
+        // stop this sequence without hiding another producer or sink.
+        let (sink, prefix) = ops.split_last()?;
+        if connected
+            && (!competing
+                || matches!(last.step.plan.input, plan::Input::Sink(id, _) if id == sink.step.action.dst)
+                    && !prefix.iter().any(|i| i.step.action.terminal)
+                    && graph.ordered())
+        {
+            return None;
+        }
+        let points = ops
+            .iter()
+            .zip(&graph.outgoing)
+            .map(|(op, edges)| Point {
+                slot: op.step.action.dst,
+                terminal: op.step.action.terminal,
+                branches: edges.iter().any(|e| e.arm.is_some()),
+            })
+            .collect();
+        let endings = ends.iter().map(|edge| producers[edge.slot.0]).collect();
+        Some(Self {
+            graph,
+            points,
+            endings,
+        })
     }
 
     // The linked order is topological. Keep only paths connecting an
     // original source to an original sink through the selected arms.
-    fn remaining(&self, enabled: impl Fn(Pc, Option<usize>) -> bool) -> Vec<Pc> {
-        let mut live = vec![true; self.incoming.len()];
-        for (pc, parents) in self.incoming.iter().enumerate() {
+    fn remaining(&self, enabled: impl Fn(Pc, Option<usize>) -> bool) -> (Vec<Pc>, Vec<bool>) {
+        let mut live = vec![true; self.points.len()];
+        for (pc, parents) in self.graph.incoming.iter().enumerate() {
             live[pc] =
                 parents.is_empty() || parents.iter().any(|e| live[e.pc] && enabled(e.pc, e.arm));
         }
-        for (pc, children) in self.outgoing.iter().enumerate().rev() {
+        for (pc, children) in self.graph.outgoing.iter().enumerate().rev() {
             live[pc] = live[pc]
                 && (children.is_empty()
                     || children.iter().any(|e| live[e.pc] && enabled(pc, e.arm)));
         }
-        self.walk(&live, enabled)
+        self.graph
+            .walk(&live, enabled, |pc| self.points[pc].terminal)
     }
 }
 
@@ -261,6 +313,7 @@ pub(super) struct Routes<'a> {
 
 impl<'a> Routes<'a> {
     pub fn new(flow: &'a Flow, rows: usize) -> Self {
+        Census::domain("branch route boundary", rows, 0);
         let mut routes = Self {
             flow,
             pending: BTreeMap::new(),
@@ -268,7 +321,7 @@ impl<'a> Routes<'a> {
         };
         routes.enqueue(Path {
             rows: (0..rows).collect(),
-            tail: (0..flow.incoming.len()).rev().collect(),
+            tail: (0..flow.points.len()).rev().collect(),
         });
         routes
     }
@@ -294,49 +347,63 @@ impl<'a> Routes<'a> {
     pub fn advance<'v>(
         &mut self,
         pc: Pc,
-        terminal: impl Fn(Pc) -> bool,
-        failed: impl Fn(usize) -> bool,
-        issued: impl Fn(Pc, usize) -> bool,
-        hits: impl Fn(Pc, usize) -> Option<&'v [usize]>,
-        mut visible: impl FnMut(usize, &[Pc]),
+        failures: &Faults,
+        issued: impl Fn(Slot, usize) -> bool,
+        hits: impl Fn(Slot, usize) -> Option<&'v [usize]>,
+        hidden: &mut ahash::HashSet<(usize, Slot)>,
     ) {
         let paths = std::mem::take(&mut self.current);
-        if terminal(pc) {
+        let flow = self.flow;
+        let point = &flow.points[pc];
+        if point.terminal {
             return;
         }
-        let branch = self.flow.outgoing[pc].iter().any(|e| e.arm.is_some());
         for mut path in paths {
-            path.rows.retain(|&r| !failed(r));
-            if !branch {
+            if failures.any() {
+                path.rows.retain(|&r| failures[r].is_none());
+            }
+            if !point.branches {
                 self.enqueue(path);
                 continue;
             }
             let mut groups = ahash::HashMap::<&[usize], Vec<usize>>::default();
             for r in path.rows {
                 groups
-                    .entry(hits(pc, r).unwrap_or_default())
+                    .entry(hits(point.slot, r).unwrap_or_default())
                     .or_default()
                     .push(r);
             }
             for (choice, rows) in groups {
                 let row = rows[0];
-                let tail = if self.flow.outgoing[pc]
+                let tail = if flow.graph.outgoing[pc]
                     .iter()
                     .all(|e| e.arm.is_none_or(|a| choice.contains(&a)))
                 {
                     path.tail.clone()
                 } else {
-                    let mut order = self.flow.remaining(|p, arm| {
-                        arm.is_none_or(|a| hits(p, row).is_none_or(|h| h.contains(&a)))
+                    Census::domain("route pruning", rows.len(), 0);
+                    let (mut order, visited) = flow.remaining(|p, arm| {
+                        arm.is_none_or(|a| {
+                            hits(flow.points[p].slot, row).is_none_or(|h| h.contains(&a))
+                        })
                     });
-                    if let Some(last) = order.iter().position(|&p| terminal(p)) {
-                        order.truncate(last + 1);
-                    }
-                    for &r in &rows {
-                        visible(r, &order);
+                    // All rows here share the same prefix and choices.
+                    // Only an already issued sink can have a stale value
+                    // when a different terminal now cuts its path short.
+                    for &end in &flow.endings {
+                        let slot = flow.points[end].slot;
+                        if issued(slot, row) {
+                            for &r in &rows {
+                                if visited[end] {
+                                    hidden.remove(&(r, slot));
+                                } else {
+                                    hidden.insert((r, slot));
+                                }
+                            }
+                        }
                     }
                     order.reverse();
-                    order.retain(|&p| !issued(p, row));
+                    order.retain(|&p| !issued(flow.points[p].slot, row));
                     order
                 };
                 self.enqueue(Path { rows, tail });

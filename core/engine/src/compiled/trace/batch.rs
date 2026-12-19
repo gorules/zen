@@ -1,23 +1,16 @@
 //! Decode physical observations using graph source metadata. Child events
 //! remain shared across callers and need no execution to render a trace.
-use super::collect::{Fact, Level, NodeT, Record, Slot, Template};
+use super::collect::{Fact, Level, NodeT, Record, Slot};
 use super::native::Kind;
-use crate::compiled::graph::link::Bundle;
-use crate::compiled::runtime::{Edge, Event, Facts, Reader};
+use crate::compiled::graph::link::{Bundle, Sites};
+use crate::compiled::runtime::{Event, Facts, Reader};
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::Variable;
 use zen_types::decision::{DecisionNodeKind, DecisionTableHitPolicy, TransformExecutionMode};
 
-// A batch can outlive the loader, the program and the root graph.
-struct Sites {
-    start: usize,
-    template: Arc<Template>,
-    parents: Arc<[Vec<Edge>]>,
-}
-
 pub(super) struct Recorded<'a> {
-    sites: Vec<Sites>,
+    sites: Arc<[Sites]>,
     pub rows: Vec<Vec<Event<'a>>>,
     logs: Vec<Option<Variable>>,
 }
@@ -28,14 +21,7 @@ impl<'a> Recorded<'a> {
         rows: Vec<Vec<Event<'a>>>,
         logs: Vec<Option<Variable>>,
     ) -> Self {
-        let sites = bundle
-            .graphs()
-            .map(|(start, graph)| Sites {
-                start,
-                template: graph.template().clone(),
-                parents: graph.parents.clone(),
-            })
-            .collect();
+        let sites = bundle.trace_sites();
         Self { sites, rows, logs }
     }
 
@@ -61,14 +47,14 @@ fn recorded<'a>(
     let mut previous: Vec<Option<&Event<'a>>> = vec![None; root.parents.len()];
     let mut children = ahash::HashMap::default();
     for event in events {
-        let index = event.site - root.start;
+        let index = event.site.0 - root.start.0;
         let slot = index as Slot;
         let template = root.template.node(slot).expect("recorded graph site");
         let (kind, attrs) = Kind::of(&template.node);
         let parents = root.parents[index]
             .iter()
             .filter_map(|edge| {
-                let parent = edge.slot - 1;
+                let parent = edge.slot.0 - 1;
                 let source = previous[parent]?;
                 if let Some(arm) = edge.arm {
                     if !source.facts.first()?.hits.contains(&arm) {
@@ -166,7 +152,7 @@ pub(super) fn mixed_loops(traces: &Recorded<'_>) -> Vec<bool> {
     }
     let mut shapes = vec![0u8; paths.len()];
     for record in traces.rows.iter().flatten() {
-        let slot = record.site;
+        let slot = record.site.0;
         if paths[slot].is_none() {
             continue;
         }
@@ -220,17 +206,19 @@ fn fact(node: &NodeT, facts: &Facts<'_>) -> Fact {
 
 #[test]
 fn observation_is_lazy() {
-    use crate::compiled::runtime::{Body, Data, Op, Options, Program, Step};
+    use crate::compiled::runtime::{
+        Body, Data, Id, Observation, Op, Options, Program, Site, Slot as FrameSlot, Step,
+    };
 
-    let mut step = Step::new(0, 1, Op::Copy);
-    step.site = Some(0);
+    let mut step = Step::new(FrameSlot::INPUT, FrameSlot(1), Op::Copy);
+    step.observation = Observation::Transition(Site(0));
     let program = Program::link(vec![Body {
         steps: vec![step],
-        result: 1,
+        result: FrameSlot(1),
     }]);
     let run = |trace| {
         program.run_sync(
-            0,
+            Id::ROOT,
             Data::empty(1),
             &Default::default(),
             Options {
@@ -242,5 +230,5 @@ fn observation_is_lazy() {
     assert!(run(false).events.is_empty());
     let observed = run(true);
     assert_eq!(observed.events[0].len(), 1);
-    assert_eq!(observed.events[0][0].site, 0);
+    assert_eq!(observed.events[0][0].site, Site(0));
 }

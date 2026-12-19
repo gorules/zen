@@ -1,8 +1,10 @@
 //! Request adapters for the closed physical program. Validate before making
 //! the runtime selection so rejected inputs cannot consume draws or publish.
 use super::artifact::Artifact;
-use super::validator::DateTexts;
+use super::requirements::Checks;
+use super::validator::{DateTexts, DatesAt, SchemaChecks};
 use super::{Key, PolicyPlan};
+use crate::compiled::census::Census;
 use crate::compiled::diagnostics::Paths;
 use crate::compiled::input::{self, Input, Selection};
 use crate::compiled::leaf::{Bits, Dated, Leaf};
@@ -24,18 +26,22 @@ struct ResultRows<'a> {
 }
 
 impl PolicyPlan {
-    pub(super) fn requests(
+    pub(super) fn requests<'r>(
         &self,
         artifact: &Artifact,
-        requests: &[EvaluateRequest],
+        requests: impl IntoIterator<Item = &'r EvaluateRequest>,
         context: &EvaluationContext,
         enhanced: bool,
     ) -> Vec<Result<EvaluationResult, EvaluationError>> {
-        let Some(first) = requests.first() else {
+        let mut requests = requests.into_iter();
+        let Some(first) = requests.next() else {
             return Vec::new();
         };
         let start = Instant::now();
-        let originals: Vec<_> = requests.iter().map(|r| r.input.shallow_clone()).collect();
+        let originals: Vec<_> = std::iter::once(first)
+            .chain(requests)
+            .map(|r| r.input.shallow_clone())
+            .collect();
         let fields = input::policy(&originals);
         let columns = fields.columns();
         let ResultRows {
@@ -46,10 +52,9 @@ impl PolicyPlan {
         } = self.evaluate(
             artifact,
             &first.policy_path,
-            &first.goals,
             Input::rows(&columns, &originals, context),
             Options {
-                trace: first.trace,
+                trace: first.trace || enhanced,
                 enhanced,
                 ..Options::default()
             },
@@ -65,7 +70,7 @@ impl PolicyPlan {
                 Ok(EvaluationResult {
                     output: match originals[i] {
                         Variable::Null => Variable::Null,
-                        _ => data.row(i),
+                        _ => data.materialize_row(i),
                     },
                     trace: traces.get_mut(i).and_then(Option::take),
                     duration,
@@ -78,7 +83,6 @@ impl PolicyPlan {
         &self,
         artifact: &Artifact,
         entry: &Key,
-        goals: &[Key],
         columns: &Columns<'a>,
         context: &EvaluationContext,
         traced: bool,
@@ -94,26 +98,19 @@ impl PolicyPlan {
             let mut traces = Vec::new();
             for (tile, selection) in parts {
                 let input = Input::native(&tile, &selection.context);
-                let (output, mut rendered) = self.tile(artifact, entry, goals, input, options);
+                let (output, mut rendered) = self.tile(artifact, entry, input, options);
                 outputs.push(output);
                 traces.append(&mut rendered);
             }
             return (ColumnarOutput::concatenate(outputs), traces);
         }
-        self.tile(
-            artifact,
-            entry,
-            goals,
-            Input::native(columns, context),
-            options,
-        )
+        self.tile(artifact, entry, Input::native(columns, context), options)
     }
 
     pub(super) fn tile<'a>(
         &self,
         artifact: &Artifact,
         entry: &Key,
-        goals: &[Key],
         input: Input<'a, '_, '_>,
         options: Options,
     ) -> (ColumnarOutput<'a>, Vec<Option<PolicyTrace>>) {
@@ -122,13 +119,13 @@ impl PolicyPlan {
             errors,
             traces,
             paths,
-        } = self.evaluate(artifact, entry, goals, input, options);
+        } = self.evaluate(artifact, entry, input, options);
         let output = ColumnarOutput {
             rows: data.rows,
             columns: data
                 .fields
                 .into_iter()
-                .map(|(key, leaf)| (OutputColumn::path(key), OutputColumn::exact(leaf)))
+                .map(|(key, leaf)| OutputColumn::field(key, leaf))
                 .collect(),
             errors: errors
                 .into_iter()
@@ -144,7 +141,6 @@ impl PolicyPlan {
         &self,
         artifact: &Artifact,
         entry: &Key,
-        goals: &[Key],
         input: Input<'a, '_, '_>,
         options: Options,
     ) -> ResultRows<'a> {
@@ -159,19 +155,20 @@ impl PolicyPlan {
             },
             paths: Paths::default(),
         };
-        let validated = Validated::new(
-            artifact,
-            entry,
-            goals,
-            input,
-            &self.derived_dates,
-            &mut output.errors,
-        );
+        if let Some(goal) = &self.inputs.unknown {
+            for error in &mut output.errors {
+                *error = Some(EvaluationError::GoalNotFound(goal.clone()));
+            }
+            return output;
+        }
+        let validated = self.validate(artifact, input, &mut output.errors);
         if validated.live.rows.is_empty() {
             return output;
         }
         let Validated { data, live, hidden } = validated;
-        let mut run = self.program.run_sync(0, data, &live.context, options);
+        let mut run = self
+            .program
+            .run_sync(runtime::Id::ROOT, data, &live.context, options);
         output.paths = Paths {
             laned: run.laned,
             hosted: run.hosted,
@@ -193,7 +190,7 @@ impl PolicyPlan {
             }
         }
         for (name, nulls) in hidden {
-            let value = run.data.read(&name);
+            let value = run.data.materialize_field(&name);
             let mut present = Vec::with_capacity(value.len());
             let values = (0..value.len())
                 .map(|row| {
@@ -202,7 +199,7 @@ impl PolicyPlan {
                     if hidden {
                         Variable::Null
                     } else {
-                        value.get(row)
+                        value.materialize(row)
                     }
                 })
                 .collect();
@@ -210,6 +207,9 @@ impl PolicyPlan {
             run.data.write(name, Leaf::masked(Leaf::Any(values), &mask));
         }
         output.data.scatter(&live.rows, run.data);
+        // Row and native results both escape here. Resolve the actual
+        // receiver identities after selection and reference hydration.
+        output.data.isolate_output(&[]);
         output
     }
 }
@@ -220,39 +220,122 @@ struct Validated<'a> {
     hidden: Vec<(Key, Vec<u64>)>,
 }
 
-impl<'a> Validated<'a> {
-    fn new(
+// These positions index the executable fields *after* expansion and
+// layering. Requirement and schema positions always address raw columns.
+#[derive(Clone, Copy)]
+struct Field(usize);
+
+struct Admission {
+    schema: SchemaChecks,
+    requirements: Checks,
+    layers: Box<[runtime::ColumnSlot]>,
+}
+
+pub(super) struct Layout {
+    whole: bool,
+    admission: Option<Admission>,
+    dates: Vec<(Field, DatesAt)>,
+    receivers: Vec<Key>,
+    derived: Vec<Field>,
+}
+
+impl PolicyPlan {
+    fn bind(
+        &self,
         artifact: &Artifact,
-        entry: &Key,
-        goals: &[Key],
+        raw: &runtime::RawLayout<'_>,
+        columns: &Columns<'_>,
+        data: &Data<'_>,
+    ) -> Layout {
+        Census::domain("policy input layout bound", columns.len(), 0);
+        let schema = &artifact.input_schema;
+        let whole = data.fields.first_slot("").is_some();
+        let admission = (!whole && artifact.targets.is_empty()).then(|| {
+            let layers = raw.layers();
+            Admission {
+                schema: schema.bind(raw, columns),
+                requirements: self.inputs.bind(raw, columns, &layers),
+                layers,
+            }
+        });
+        let mut dates = Vec::new();
+        let mut receivers = Vec::new();
+        let mut derived = Vec::new();
+        if !whole {
+            if schema.has_dates() {
+                for (i, (key, _)) in data.fields.iter().enumerate() {
+                    if let Some(at) = schema.dates_at(key) {
+                        dates.push((Field(i), at));
+                    }
+                }
+            }
+            for field in &artifact.reference_fields {
+                for key in [&field.path, &field.target] {
+                    // Keep opaque receivers intact. Separate reference
+                    // fields must not pull their siblings into the write.
+                    let path = data
+                        .fields
+                        .receiver(key)
+                        .map_or(key, |slot| &data.fields[slot].0);
+                    if !receivers.contains(path) {
+                        receivers.push(path.clone());
+                    }
+                }
+            }
+            // Hydration may collapse a subtree and shift later fields.
+            if receivers.is_empty() && !self.derived_dates.is_empty() {
+                derived.extend(data.fields.iter().enumerate().filter_map(|(i, (key, _))| {
+                    self.derived_dates.contains(key).then_some(Field(i))
+                }));
+            }
+        }
+        Census::domain("policy date positions bound", dates.len(), 0);
+        Census::domain("policy reference roots bound", receivers.len(), 0);
+        Layout {
+            whole,
+            admission,
+            dates,
+            receivers,
+            derived,
+        }
+    }
+
+    fn validate<'a>(
+        &self,
+        artifact: &Artifact,
         input: Input<'a, '_, '_>,
-        derived_dates: &[Key],
         errors: &mut [Option<EvaluationError>],
-    ) -> Self {
+    ) -> Validated<'a> {
         let columns = input.columns;
         let schema = &artifact.input_schema;
-        let texts = Rc::new(DateTexts::remembered(input.context.timezone()));
-        let mut data = Data::input(columns);
-        let whole = data.fields.iter().any(|(name, _)| name.is_empty());
-        let references = !artifact.reference_fields.is_empty();
-        let sure = if whole || references {
-            None
-        } else {
-            artifact.sure(columns, goals, true, false, false)
-        };
+        let timezone = input.context.timezone();
+        let (mut data, layout) = self.layout.bind(input, self.inputs.nested, |raw, data| {
+            self.bind(artifact, raw, columns, data)
+        });
+        Census::domain("policy input layout used", columns.rows, 0);
+        let mut sure = smallvec::SmallVec::<[bool; 16]>::new();
+        if let Some(admission) = &layout.admission {
+            sure.resize(columns.rows, true);
+            for slot in &admission.layers {
+                let column = slot.read(columns);
+                for (row, keep) in sure.iter_mut().enumerate() {
+                    *keep &= !column.valid(row);
+                }
+            }
+            schema.admit(&admission.schema, columns, timezone, &mut sure);
+            self.inputs
+                .admit(&admission.requirements, columns, &mut sure);
+        }
+        let texts = DateTexts::remembered(timezone);
         let mut valid = Vec::with_capacity(columns.rows);
         let mut stores = Vec::new();
+        let mut inspected = 0;
         for (row, error) in errors.iter_mut().enumerate() {
-            if !sure.as_ref().is_some_and(|sure| sure[row]) {
-                let request = EvaluateRequest {
-                    policy_path: entry.clone(),
-                    goals: goals.to_vec(),
-                    input: input.row(row),
-                    trace: false,
-                };
-                match artifact.validated(&request, &texts) {
+            if !sure.get(row).copied().unwrap_or(false) {
+                inspected += 1;
+                match self.inputs.validated(artifact, &input.row(row), &texts) {
                     Ok(store) => {
-                        if references || whole {
+                        if layout.whole || !layout.receivers.is_empty() {
                             stores.push(store);
                         }
                     }
@@ -264,72 +347,66 @@ impl<'a> Validated<'a> {
             }
             valid.push(row);
         }
+        if inspected != 0 {
+            Census::domain("policy rows inspected", inspected, 0);
+        }
         let live = Selection::new(valid, input.context);
-        data = data.pick(&live.rows);
-        if whole {
+        if layout.whole {
             data = Data::whole(stores);
         } else {
-            if schema.has_dates() {
-                for (name, leaf) in &mut data.fields {
-                    if let Some(at) = schema.dates_at(name) {
-                        *leaf = Dated::leaf(leaf.clone(), data.rows, schema.dating(at, &texts));
-                    }
+            if live.rows.len() != data.rows {
+                data = data.pick(&live.rows);
+            }
+            if !layout.dates.is_empty() {
+                let texts = Rc::new(texts);
+                for (Field(i), at) in &layout.dates {
+                    let leaf = data.fields.leaf_mut(*i);
+                    *leaf = Dated::leaf(leaf.clone(), data.rows, schema.dating(at.clone(), &texts));
                 }
             }
-            if references {
-                // Reference columns and their pools must use exactly the same
-                // handles. Leave unrelated columns in their original layout.
-                let mut paths = Vec::<Key>::new();
-                for field in &artifact.reference_fields {
-                    for key in [&field.path, &field.target] {
-                        // Preserve an opaque receiver intact. When the field
-                        // is already separate, hydration must not collapse
-                        // its siblings into the same mutable object.
-                        let path = data
-                            .fields
-                            .iter()
-                            .find(|(name, _)| zen_types::path::DotPath::within(key, name))
-                            .map_or(key, |(name, _)| name);
-                        if !paths.contains(path) {
-                            paths.push(path.clone());
-                        }
-                    }
-                }
-                for root in paths {
-                    let mut mask = vec![0; data.rows.div_ceil(64)];
-                    let values = stores
-                        .iter()
-                        .enumerate()
-                        .map(|(row, store)| {
-                            let Some(value) = store.dot(root.as_ref()) else {
-                                return Variable::Null;
-                            };
-                            Bits::on(&mut mask, row);
-                            value
-                        })
-                        .collect();
-                    if !Bits::none(&mask) {
-                        data.write(root, Leaf::masked(Leaf::Any(values), &mask.into()));
-                    }
+            // Hydrated references and their pools must use the same handles.
+            for root in &layout.receivers {
+                let mut mask = vec![0; data.rows.div_ceil(64)];
+                let values = stores
+                    .iter()
+                    .enumerate()
+                    .map(|(row, store)| {
+                        let Some(value) = store.dot(root.as_ref()) else {
+                            return Variable::Null;
+                        };
+                        Bits::on(&mut mask, row);
+                        value
+                    })
+                    .collect();
+                if !Bits::none(&mask) {
+                    data.write(root.clone(), Leaf::masked(Leaf::Any(values), &mask.into()));
                 }
             }
         }
-        // Declared date entities support derived fallback fields even for
-        // explicit null inputs. Their public value remains the original null.
+
+        // Declared date entities can derive fallback fields from an explicit
+        // null. Restore that public null only on the rows where it was present.
         let mut hidden = Vec::new();
-        if !derived_dates.is_empty() {
-            for (name, leaf) in &mut data.fields {
-                if !derived_dates.contains(name) {
-                    continue;
-                }
-                let nulls = Bits::of(data.rows, |i| leaf.present_at(i) && leaf.null(i));
-                if !Bits::none(&nulls) {
-                    let keep = Bits::of(data.rows, |i| leaf.present_at(i) && !Bits::get(&nulls, i));
-                    *leaf = Leaf::masked(leaf.clone(), &keep.into());
-                    hidden.push((name.clone(), nulls));
+        let mut hide = |data: &mut Data<'a>, Field(i): Field| {
+            let key = data.fields[i].0.clone();
+            let leaf = data.fields.leaf_mut(i);
+            let nulls = Bits::of(data.rows, |i| leaf.present_at(i) && leaf.null(i));
+            if !Bits::none(&nulls) {
+                let keep = Bits::of(data.rows, |i| leaf.present_at(i) && !Bits::get(&nulls, i));
+                *leaf = Leaf::masked(leaf.clone(), &keep.into());
+                hidden.push((key, nulls));
+            }
+        };
+        for &field in &layout.derived {
+            hide(&mut data, field);
+        }
+        if !layout.receivers.is_empty() {
+            for key in &self.derived_dates {
+                if let Some(i) = data.fields.first_slot(key) {
+                    hide(&mut data, Field(i));
                 }
             }
         }
-        Self { data, live, hidden }
+        Validated { data, live, hidden }
     }
 }

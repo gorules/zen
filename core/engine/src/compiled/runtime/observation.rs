@@ -15,12 +15,7 @@ pub(super) fn movement(operation: &'static str, count: usize, width: usize) {
 }
 
 fn freeze<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
-    if data::contains_handles(leaf) {
-        movement("trace frozen cells", leaf.len(), size_of::<Variable>());
-        Data::detached(leaf)
-    } else {
-        leaf.clone()
-    }
+    leaf.freeze_with(|_, value| value)
 }
 
 // Raw expression results are distinct from published patches. In particular,
@@ -45,7 +40,7 @@ impl<'a> Results<'a> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = Variable> + use<'_, 'a> {
-        self.columns.iter().map(|leaf| leaf.get(self.row))
+        self.columns.iter().map(|leaf| leaf.materialize(self.row))
     }
 }
 
@@ -70,6 +65,7 @@ enum Source<'a> {
     Join(Vec<(View<'a>, Option<Rc<[u64]>>)>, bool),
     Path(View<'a>, Key),
     Items(View<'a>, Rc<Offsets>, Vec<(Key, Key)>),
+    Collected(View<'a>, Rc<Offsets>, Vec<u64>),
     Child(View<'a>),
     Prefix(View<'a>, Key),
     Overlay(View<'a>, View<'a>),
@@ -115,37 +111,40 @@ impl<'a> View<'a> {
             data.fields.len(),
             size_of::<(Key, Leaf)>(),
         );
-        // Project opaque host metadata while identity is available. A whole
-        // receiver is already a cell; never assemble a row to do this.
+        // Projection precedes detachment so the host can still identify its
+        // own history. A list or record list can never be that root object.
         let mut view = data.clone();
         view.tracking = None;
-        for (key, value) in &mut view.fields {
-            if key.is_empty() && data::contains_handles(value) {
-                movement("trace frozen cells", data.rows, size_of::<Variable>());
-                let items = (0..data.rows)
-                    .map(|i| host.project_trace(value.get(i)).deep_clone())
-                    .collect();
-                let raw = Leaf::Any(items);
-                *value = match value.presence(data.rows) {
-                    Some(bits) => data::masked(raw, bits),
-                    None => raw,
-                };
-            } else {
-                if key.as_ref() == "$nodes" {
-                    let bits = Bits::of(data.rows, |i| {
-                        value.present_at(i) && !host.injected(&value.get(i))
-                    });
+        for (key, value) in view.fields.values_mut() {
+            if key.is_empty() {
+                *value = value.freeze_with(|_, v| match v {
+                    Variable::Object(_) => host.project_trace(v),
+                    _ => v,
+                });
+            } else if key.as_ref() == "$nodes" {
+                let mut keep = None;
+                *value = value.freeze_with(|i, v| {
+                    if matches!(v, Variable::Object(_)) && host.injected(&v) {
+                        let bits = keep.get_or_insert_with(|| Bits::ones(data.rows));
+                        Bits::set(bits, i, false);
+                        Variable::Null
+                    } else {
+                        v
+                    }
+                });
+                if let Some(bits) = keep {
                     *value = data::masked(value.clone(), bits);
-                    if let Some(order) = &mut view.order {
+                }
+                if let Some(order) = &mut view.order {
+                    if let Some(mask) = value.presence(data.rows) {
                         for (_, bits) in
                             order.iter_mut().filter(|(k, _)| k.as_ref() == key.as_ref())
                         {
-                            if let Some(mask) = value.presence(data.rows) {
-                                Bits::and(Rc::make_mut(bits), &mask);
-                            }
+                            Bits::and(Rc::make_mut(bits), &mask);
                         }
                     }
                 }
+            } else {
                 *value = freeze(value);
             }
         }
@@ -195,6 +194,15 @@ impl<'a> View<'a> {
             _ => Vec::new(),
         };
         Self::new(Source::Items(self.clone(), domain.offsets.clone(), fields))
+    }
+
+    // The nested view already contains the actual ordered patches,
+    // collisions and ending merge. Keep that version rather than opening
+    // unrelated fields for execution or replaying a merge at collection.
+    pub fn collected(self, domain: Domain<'a>) -> Self {
+        let (offsets, valid) = domain.into_list_layout();
+        movement("trace collected items", offsets.len(), 0);
+        Self::new(Source::Collected(self, offsets, valid))
     }
 
     pub fn child(self, normalize: bool) -> Self {
@@ -280,7 +288,7 @@ impl<'a> View<'a> {
 
     fn change(
         &self,
-        step: &Step,
+        step: &LinkedStep,
         values: Data<'a>,
         domain: Option<&Domain<'a>>,
         merged: &[(Key, Leaf<'a>)],
@@ -290,7 +298,7 @@ impl<'a> View<'a> {
             values.fields.len(),
             size_of::<(Key, Leaf)>(),
         );
-        if let (Some(map), Some(d)) = (&step.map, domain) {
+        if let (Some(map), Some(d)) = (&step.action.map, domain) {
             let (key, value) = values.fields.into_iter().next().unwrap();
             let field = DotPath::tail(&key, map.name.as_deref().unwrap()).unwrap();
             return Self::new(Source::Members {
@@ -301,7 +309,7 @@ impl<'a> View<'a> {
                 values: value,
             });
         }
-        Self::new(match step.publish.mode {
+        Self::new(match step.action.publish.mode {
             Write::Replace => Source::Columns(values),
             Write::Patch => Source::Patch(
                 self.clone(),
@@ -323,6 +331,9 @@ impl Sample<'_> {
     }
 }
 
+#[cfg(test)]
+mod tests;
+
 // A reader is private to one requested row. Input and output can name the
 // same version, including hundreds of outgoing edges from a single node.
 #[derive(Default)]
@@ -332,7 +343,7 @@ pub(crate) struct Reader {
 
 impl Reader {
     pub(crate) fn get(&mut self, sample: &Sample<'_>) -> Variable {
-        self.read(&sample.view, sample.row)
+        self.materialize(&sample.view, sample.row)
     }
 
     fn project(value: Variable, path: &str) -> Variable {
@@ -349,7 +360,7 @@ impl Reader {
         let result = input.depth_clone(1);
         for (key, leaf) in fields {
             if leaf.present_at(row) {
-                result.escaped_insert(key, leaf.get(row));
+                result.escaped_insert(key, leaf.materialize(row));
             } else if let Variable::Object(map) = &result {
                 map.borrow_mut().remove_str(&DotPath::unescape(key));
             }
@@ -358,7 +369,7 @@ impl Reader {
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn read(&mut self, view: &View<'_>, row: usize) -> Variable {
+    fn materialize(&mut self, view: &View<'_>, row: usize) -> Variable {
         let Some(source) = &view.0 else {
             return Variable::Null;
         };
@@ -368,11 +379,11 @@ impl Reader {
         }
         movement("trace materialized row", 1, size_of::<Variable>());
         let value = match &**source {
-            Source::Columns(data) => data.row(row),
-            Source::Pick(parent, at) => self.read(parent, at[row]),
+            Source::Columns(data) => data.materialize_row(row),
+            Source::Pick(parent, at) => self.materialize(parent, at[row]),
             Source::Scatter(parent, at, part) => match at.binary_search(&row) {
-                Ok(local) => self.read(part, local),
-                Err(_) if parent.present() => self.read(parent, row),
+                Ok(local) => self.materialize(part, local),
+                Err(_) if parent.present() => self.materialize(parent, row),
                 Err(_) => Variable::empty_object(),
             },
             Source::Join(parts, ending) => {
@@ -381,7 +392,7 @@ impl Reader {
                     if mask.as_ref().is_some_and(|bits| !Bits::get(bits, row)) {
                         continue;
                     }
-                    let next = self.read(part, row);
+                    let next = self.materialize(part, row);
                     value = Some(match value {
                         Some(base) => base.join_value(&next),
                         None => match next {
@@ -392,10 +403,10 @@ impl Reader {
                 }
                 value.unwrap_or_else(Variable::empty_object)
             }
-            Source::Path(base, path) => Self::project(self.read(base, row), path),
+            Source::Path(base, path) => Self::project(self.materialize(base, row), path),
             Source::Items(base, offsets, fields) => {
                 let owner = offsets.owner(row);
-                let item = match self.read(base, owner) {
+                let item = match self.materialize(base, owner) {
                     Variable::Array(items) => items
                         .borrow()
                         .get(row - offsets.range(owner).start)
@@ -413,20 +424,32 @@ impl Reader {
                     record
                 }
             }
+            Source::Collected(items, offsets, valid) => {
+                if !Bits::get(valid, row) {
+                    Variable::Null
+                } else {
+                    Variable::from_array(
+                        offsets
+                            .range(row)
+                            .map(|i| self.materialize(items, i))
+                            .collect(),
+                    )
+                }
+            }
             Source::Child(base) => {
-                crate::compiled::shred::Normalizer::original(self.read(base, row))
+                crate::compiled::shred::Normalizer::original(self.materialize(base, row))
             }
             Source::Prefix(base, path) => {
                 let result = Variable::empty_object();
-                result.escaped_insert(path, self.read(base, row));
+                result.escaped_insert(path, self.materialize(base, row));
                 result
             }
-            Source::Overlay(base, patch) => {
-                self.read(base, row).patch_value(&self.read(patch, row))
-            }
+            Source::Overlay(base, patch) => self
+                .materialize(base, row)
+                .patch_value(&self.materialize(patch, row)),
             Source::Committed(base, fields) => {
                 let value = if base.present() {
-                    self.read(base, row)
+                    self.materialize(base, row)
                 } else {
                     Variable::empty_object()
                 };
@@ -434,8 +457,8 @@ impl Reader {
             }
             Source::Ranked(..) => Self::ranked(view, row),
             Source::Patch(parent, fields, merged) => {
-                let input = self.read(parent, row);
-                let value = input.patch_value(&fields.row(row));
+                let input = self.materialize(parent, row);
+                let value = input.patch_value(&fields.materialize_row(row));
                 if merged.is_empty() {
                     value
                 } else {
@@ -443,10 +466,11 @@ impl Reader {
                 }
             }
             Source::Assign(parent, fields) => {
-                let mut value = self.read(parent, row);
+                let mut value = self.materialize(parent, row);
                 for (key, leaf) in &fields.fields {
                     if leaf.present_at(row) {
-                        if let Some(updated) = value.dot_insert_detached(key, leaf.get(row)) {
+                        if let Some(updated) = value.dot_insert_detached(key, leaf.materialize(row))
+                        {
                             value = updated;
                         }
                     }
@@ -460,10 +484,10 @@ impl Reader {
                 offsets,
                 values,
             } => {
-                let parent = self.read(base, row);
+                let parent = self.materialize(base, row);
                 let range = offsets.range(row);
                 let update = |item: &Variable, i| {
-                    item.dot_insert_detached(field, values.get(i))
+                    item.dot_insert_detached(field, values.materialize(i))
                         .unwrap_or_else(|| item.clone())
                 };
                 let updated = match parent.dot(path) {
@@ -502,11 +526,10 @@ impl Reader {
         }
         if let Some(Source::Columns(data)) = next.0.as_deref() {
             if let Some(order) = &data.order {
-                let by_key: HashMap<_, _> = data.fields.iter().map(|(k, v)| (k, v)).collect();
                 for (rank, (key, bits)) in order.iter().enumerate() {
                     if Bits::get(bits, row) && !changed.contains(key) {
-                        if let Some(&leaf) = by_key.get(key) {
-                            fields.push((rank, key, leaf));
+                        if let Some(slot) = data.fields.last_slot(key) {
+                            fields.push((rank, key, &data.fields[slot].1));
                         }
                     }
                 }
@@ -521,7 +544,7 @@ impl Reader {
         fields.sort_unstable_by_key(|(rank, ..)| *rank);
         let record = Variable::empty_object();
         for (_, key, value) in fields {
-            record.escaped_insert(key, value.get(row));
+            record.escaped_insert(key, value.materialize(row));
         }
         record
     }
@@ -552,6 +575,87 @@ pub(super) fn push<'a>(
 // A straight block or an independent member region has one immutable base.
 // The optional operand scope is only needed for enhanced policy diagnostics.
 // Advance that scope *after* each source write, before the next stage.
+#[derive(Default)]
+pub(super) struct ProbePlan {
+    visible: bool,
+    graph: bool,
+    // Keep the union out of non-observing instructions. Only enhanced
+    // observation reads projected operands, in their original site order.
+    operands: OperandScope,
+}
+
+#[derive(Default)]
+enum OperandScope {
+    #[default]
+    None,
+    Full,
+    Fields(Box<bindings::Projection>),
+}
+
+impl LinkedStep {
+    pub(super) fn observed<'a>(
+        &self,
+        data: &Data<'a>,
+        index: Option<&bindings::Index>,
+    ) -> Vec<(&Key, Leaf<'a>)> {
+        let Some(paths) = self.observation.operands().filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
+        if let Some(index) = index {
+            return paths
+                .iter()
+                .map(|path| (path, index.bind_field(data, path)))
+                .collect();
+        }
+        let reads = self.probes.bind(&data.fields, || {
+            layout::count("trace positions bound", paths.len());
+            paths.iter().map(|path| data.resolve(path)).collect()
+        });
+        paths
+            .iter()
+            .zip(reads.iter())
+            .map(|(key, read)| (key, data.materialize_operand(key, read)))
+            .collect()
+    }
+}
+
+impl ProbePlan {
+    // A projected child can need the full return view even when all
+    // of this interval's instructions are silent.
+    pub fn needed(&self, view: &View<'_>) -> bool {
+        self.visible || view.present()
+    }
+
+    pub fn link<'s>(sources: impl Iterator<Item = &'s LinkedStep>) -> Self {
+        let mut plan = Self::default();
+        for source in sources {
+            plan.visible |= source.observation.site().is_some();
+            match &source.observation {
+                Observation::Transition(_) => plan.graph = true,
+                Observation::Project(_, paths) => {
+                    for path in paths.iter() {
+                        if path.is_empty() {
+                            plan.operands = OperandScope::Full;
+                            break;
+                        }
+                        match &mut plan.operands {
+                            OperandScope::Full => break,
+                            OperandScope::Fields(fields) => fields.add(path),
+                            OperandScope::None => {
+                                let mut fields = Box::<bindings::Projection>::default();
+                                fields.add(path);
+                                plan.operands = OperandScope::Fields(fields);
+                            }
+                        }
+                    }
+                }
+                Observation::Silent => {}
+            }
+        }
+        plan
+    }
+}
+
 pub(super) struct Probes<'a> {
     graph: bool,
     current: View<'a>,
@@ -559,32 +663,16 @@ pub(super) struct Probes<'a> {
 }
 
 impl<'a> Probes<'a> {
-    pub fn open<'s>(
-        steps: impl Iterator<Item = &'s Step>,
+    pub fn open(
+        plan: &ProbePlan,
         parent: &Data<'a>,
         scope: &Data<'a>,
         view: &View<'a>,
-        positions: Option<&mut bindings::Scope>,
+        positions: Option<&bindings::Index>,
         host: &dyn Host,
         enhanced: bool,
     ) -> Self {
-        let mut graph = view.present();
-        let mut operands = bindings::Projection::default();
-        let mut requested = false;
-        let mut whole = false;
-        for step in steps.filter(|s| s.site.is_some()) {
-            match &step.observe {
-                None => graph = true,
-                Some(paths) if enhanced => {
-                    for path in paths {
-                        requested = true;
-                        whole |= path.is_empty();
-                        operands.add(path);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let graph = view.present() || plan.graph;
         Self {
             graph,
             current: if view.present() {
@@ -594,15 +682,18 @@ impl<'a> Probes<'a> {
             } else {
                 View::default()
             },
-            scope: requested.then(|| {
-                let mut projected = if whole {
-                    scope.snapshot()
-                } else {
+            scope: match &plan.operands {
+                OperandScope::None => None,
+                _ if !enhanced => None,
+                OperandScope::Full => Some(scope.snapshot()),
+                OperandScope::Fields(operands) => Some(
                     positions
-                        .and_then(|s| s.project(scope, &operands, None))
+                        .and_then(|s| s.project(scope, operands, None))
                         .unwrap_or_else(|| operands.bind(scope, None))
-                        .snapshot()
-                };
+                        .snapshot(),
+                ),
+            }
+            .map(|mut projected| {
                 projected.tracking = None;
                 projected
             }),
@@ -616,9 +707,9 @@ impl<'a> Probes<'a> {
     pub fn compute(
         &mut self,
         events: &mut [Vec<Event<'a>>],
-        step: &Step,
-        stages: &[Step],
-        at: &[usize],
+        step: &LinkedStep,
+        stages: &[LinkedStep],
+        at: Option<&[usize]>,
         active: Option<&[usize]>,
         domain: Option<&Domain<'a>>,
         writes: &Writes<'a>,
@@ -626,6 +717,10 @@ impl<'a> Probes<'a> {
         item_faults: &[Option<usize>],
         ns: u64,
     ) {
+        // A dense frame or an entire child interval already uses local
+        // event indices. Only sparse outer selections need a row mapping.
+        let rows = failures.len();
+        debug_assert!(at.is_none_or(|at| at.len() == rows));
         let values = writes.raw.as_slice();
         let fused = !stages.is_empty();
         // A collision makes the register issuer select individual stages.
@@ -639,7 +734,10 @@ impl<'a> Probes<'a> {
             movement("trace fused stages", steps.len(), 0);
         }
         for (stage, source) in steps.iter().enumerate() {
-            let Op::Compute(c) = &source.op else {
+            if !self.graph && self.scope.is_none() && source.observation.site().is_none() {
+                continue;
+            }
+            let Op::Compute(c) = &source.action.op else {
                 unreachable!()
             };
             let columns = Results::columns(if fused {
@@ -647,7 +745,7 @@ impl<'a> Probes<'a> {
             } else {
                 values
             });
-            let count = domain.map_or(at.len(), |d| d.items.rows);
+            let count = domain.map_or(rows, |d| d.items.rows);
             let patch = Data::from_fields(
                 count,
                 c.outputs
@@ -661,7 +759,7 @@ impl<'a> Probes<'a> {
                 self.current = prior.change(source, patch.clone(), domain, &writes.merged);
             }
             if let Some(scope) = &mut self.scope {
-                match source.publish.mode {
+                match source.action.publish.mode {
                     Write::Replace => *scope = patch,
                     Write::Patch => *scope = scope.patch(&patch),
                     Write::Assign => {
@@ -671,19 +769,14 @@ impl<'a> Probes<'a> {
                     }
                 }
             }
-            let Some(site) = source.site else { continue };
-            let operands: Vec<_> = self
+            let Some(site) = source.observation.site() else {
+                continue;
+            };
+            let operands = self
                 .scope
-                .iter()
-                .flat_map(|scope| {
-                    source
-                        .observe
-                        .iter()
-                        .flatten()
-                        .map(move |key| (key, scope.read(key)))
-                })
-                .collect();
-            for local in 0..active.map_or(at.len(), <[usize]>::len) {
+                .as_ref()
+                .map_or_else(Vec::new, |scope| source.observed(scope, None));
+            for local in 0..active.map_or(rows, <[usize]>::len) {
                 let row = active.map_or(local, |rows| rows[local]);
                 let fault = failures[row].as_ref();
                 if fused && fault.is_some_and(|e| e.stage < stage) {
@@ -702,12 +795,12 @@ impl<'a> Probes<'a> {
                         values: Results::at(&columns, item),
                         ..Default::default()
                     };
-                    if source.observe.is_some() && !skipped {
+                    if source.observation.operands().is_some() && !skipped {
                         fact.writes = c.outputs.iter().cloned().zip(fact.values.iter()).collect();
                         for &(key, ref value) in &operands {
                             if value.present_at(item) {
                                 fact.operands
-                                    .push((key.clone(), value.get(item).deep_clone()));
+                                    .push((key.clone(), value.materialize(item).deep_clone()));
                             }
                         }
                     }
@@ -716,7 +809,7 @@ impl<'a> Probes<'a> {
                 // Lane times one region. Charge it once at the first visible
                 // source, never once per constituent expression.
                 push(
-                    &mut events[at[row]],
+                    &mut events[at.map_or(row, |at| at[row])],
                     site,
                     &prior,
                     &self.current,

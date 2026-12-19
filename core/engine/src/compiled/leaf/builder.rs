@@ -37,11 +37,15 @@ impl ColumnBuilder {
         sources: &[Leaf],
         located: impl ExactSizeIterator<Item = Option<(usize, usize)>>,
     ) -> Array {
-        let views: Vec<Column> = sources.iter().map(Leaf::column).collect();
+        let views: Vec<_> = sources.iter().map(Leaf::gather_source).collect();
         let mut builder = Self::with_capacity(located.len());
         for at in located {
-            match at.and_then(|(piece, at)| Some((views.get(piece)?, at))) {
-                Some((view, at)) => builder.push_cell(view, at),
+            match at {
+                Some((piece, at)) => match views.get(piece) {
+                    Some(Some(view)) => builder.push_cell(view, at),
+                    Some(None) => builder.push_variable(sources[piece].materialize(at)),
+                    None => builder.push_null(),
+                },
                 None => builder.push_null(),
             }
         }
@@ -49,19 +53,7 @@ impl ColumnBuilder {
     }
 
     pub fn null_at(column: &Column, row: usize) -> bool {
-        if !column.valid(row) {
-            return true;
-        }
-        match column.values {
-            Values::Any(values) => values.get(row).is_none_or(|v| matches!(v, Variable::Null)),
-            Values::Dict { values, .. } => column.code(row).is_none_or(|code| {
-                !values.valid(code)
-                    || matches!(values, Dictionary::Any(v) if v.get(code).is_none_or(|v| matches!(v, Variable::Null)))
-            }),
-            Values::Dec(_) | Values::Scaled { .. } | Values::I64(_) | Values::F64(_) => column.number(row).is_none(),
-            Values::Bool { .. } | Values::List { .. } => false,
-            _ => column.text(row).is_none(),
-        }
+        column.null(row)
     }
 
     fn open(&mut self) -> usize {
@@ -189,7 +181,7 @@ impl ColumnBuilder {
             Values::Any(values) => {
                 self.push_variable(values.get(row).cloned().unwrap_or(Variable::Null))
             }
-            _ => self.push_variable(column.variable(row)),
+            _ => self.push_variable(super::materialize_native(*column, row)),
         }
     }
 

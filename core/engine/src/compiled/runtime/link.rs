@@ -25,201 +25,59 @@ impl Source {
     }
 }
 
-impl Op {
-    pub(crate) fn programs(&self) -> Vec<(&LaneProgram, bool)> {
-        let mut result = Vec::new();
-        match self {
-            Op::Compute(c) => result.push((&c.program, true)),
-            Op::Assert(a) => result.extend(a.tests.iter().flatten().map(|p| (p, false))),
-            Op::Choose(c) => {
-                for test in &c.tests {
-                    if let Test::Expr(p) = test {
-                        result.push((p, false));
-                    }
-                }
-                result.extend(c.values.iter().flatten().map(|p| (p, true)));
-            }
-            Op::Lookup(table) => {
-                for cell in table
-                    .inputs
-                    .iter()
-                    .chain(table.rules.iter().flat_map(|r| &r.tests))
-                    .flatten()
-                {
-                    if let Some(p) = &cell.program {
-                        result.push((p, false))
-                    }
-                }
-                for cell in table.rules.iter().flat_map(|r| &r.values).flatten() {
-                    if let Some(p) = &cell.program {
-                        result.push((p, true))
-                    }
-                }
-            }
-            _ => {}
-        }
-        result
-    }
-}
-
-impl Step {
-    // A direct item store can replace a column when the item itself and
-    // its synthetic owner are unobservable. Check every predicate and value,
-    // including table cells, before dropping the wrapper.
-    fn bind_member(&mut self) {
-        let Some(map) = &self.map else { return };
-        let Some(name) = &map.name else { return };
-        if !map.singleton
-            || !matches!(
-                self.op,
-                Op::Compute(_) | Op::Choose(_) | Op::Lookup(_) | Op::Assert(_)
-            )
-            || map.path.is_empty()
-            || map.ordered
-            || map.barrier
-            || self.publish.mode != Write::Assign
-            || self.publish.path.is_some()
-            || self.select.is_some()
-            || self.history
-            || !self.needs.is_empty()
-            || !self.expose.is_empty()
-            || !self.retain.is_empty()
-            || self.access.items.is_empty()
-            || !self.access.writes.first().is_some_and(|write| {
-                DotPath::tail(&write.path, &map.path).is_some_and(DotPath::plain)
-            })
-            || self.access.items.iter().any(|write| {
-                write.tree
-                    || !DotPath::plain(&write.path)
-                    || map
-                        .owner
-                        .as_ref()
-                        .is_some_and(|(key, _)| key == &write.path)
-            })
-            || self.access.writes.iter().any(|write| {
-                write.tree
-                    || write.path != map.path
-                        && !DotPath::tail(&write.path, &map.path).is_some_and(DotPath::plain)
-            })
-        {
-            return;
-        }
-        let observes = |key: &str| {
-            key.is_empty()
-                || DotPath::within(name, key)
-                || DotPath::overlaps(&map.path, key)
-                || map.owner.as_ref().is_some_and(|(owner, _)| {
-                    DotPath::tail(key, name).is_some_and(|p| DotPath::overlaps(owner, p))
-                })
-        };
-        if self.op.programs().iter().any(|(program, _)| {
-            let p = program.program();
-            p.needs_scope() || p.shared_writes || p.reads().any(observes)
-        }) || self.observe.iter().flatten().any(|key| observes(key))
-        {
-            return;
-        }
-        self.member_fields = true;
-        // A single pure calculation has no later cells that could
-        // observe a write through the synthetic owner on dynamic rows.
-        if self.composable().is_some() {
-            self.map.as_mut().unwrap().owner = None;
+impl LinkedStep {
+    pub(super) fn new(logical: Step, access: effects::Access, callee: Option<&Effects>) -> Self {
+        let proof = proof::Operation::derive(&logical, &access, callee);
+        Self {
+            plan: plan::Execution::link(&logical, &access, &proof),
+            proof,
+            memo: plan::Memo::Once,
+            inputs: registers::Layout::link(&logical.action),
+            action: logical.action,
+            observation: logical.observation,
+            probes: Default::default(),
+            access: Box::new(access),
+            forwarded: false,
+            binding: bindings::Binding::None,
+            remember_arms: Vec::new(),
+            fork: false,
+            retain: Vec::new(),
+            expose: logical.shared,
         }
     }
 
     fn composable(&self) -> Option<&Compute> {
-        let Op::Compute(c) = &self.op else {
-            return None;
-        };
-        let p = c.program.program();
-        if p.needs_scope()
-            || !p.timeless()
-            || p.shared_writes
-            || p.writes_env
-            || p.chain
-            || c.outputs.len() != 1
-            || c.outputs[0].is_empty()
-            || self.publish.path.is_some()
-            || self.publish.mode == Write::Replace
-            || self.select.is_some()
-            || self.remember.is_some()
-            || self.fork
-            || self.terminal
-            || self.history
-            || !self.needs.is_empty()
-            || !self.expose.is_empty()
-            || self.map.as_ref().is_some_and(|m| {
-                m.ordered || m.barrier || m.name.is_none() || self.publish.mode != Write::Assign
-            })
-            || self.src.direct().is_none()
-        {
-            return None;
+        match &self.action.op {
+            Op::Compute(c) if !self.fork && self.proof.fusion() => Some(c),
+            _ => None,
         }
-        Some(c)
-    }
-
-    fn stable(&self, known: &[bool]) -> bool {
-        !self.history
-            && self.needs.is_empty()
-            && self.map.is_none()
-            && (self.select.is_none()
-                || matches!(
-                    (&self.op, &self.select),
-                    (Op::Call(_), Some(Selector::Path(_)))
-                ))
-            && match &self.op {
-                Op::Copy => true,
-                Op::Compute(c) => {
-                    let p = c.program.program();
-                    p.timeless() && !p.shared_writes && !p.writes_env && !p.draws
-                }
-                Op::Call(id) => known.get(*id) == Some(&true),
-                _ => false,
-            }
     }
 }
 
 impl Program {
-    pub fn link(mut bodies: Vec<Body>) -> Self {
-        // Bottom-up proof. Recursive, cyclic and opaque functions stay
-        // non-repeatable even if a particular invocation happens to be pure.
-        let mut known = vec![false; bodies.len()];
-        let effects = Effects::link(&mut bodies);
-        loop {
-            let mut changed = false;
-            for (id, body) in bodies.iter().enumerate() {
-                if !known[id] && body.steps.iter().all(|s| s.stable(&known)) {
-                    known[id] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+    pub fn link(bodies: Vec<Body>) -> Self {
+        let (bodies, dependencies) = Effects::link(bodies);
         let mut functions: Vec<_> = bodies
             .into_iter()
-            .zip(effects)
-            .enumerate()
-            .map(|(id, (mut b, effects))| {
+            .map(|(effects, mut b)| {
                 for step in &mut b.steps {
-                    if step.publish.mode == Write::Patch && step.map.is_none() {
-                        if let Some(Selector::Expr(program)) = &step.select {
-                            step.retain.extend(program.program().reads().map(Key::from));
+                    if step.action.publish.mode == Write::Patch && step.action.map.is_none() {
+                        if let Some(Selector::Expr(program)) = &step.action.select {
+                            step.retain.extend(program.reads().map(Key::from));
                         }
-                        let selector = match &step.select {
+                        let selector = match &step.action.select {
                             Some(Selector::Path(p)) => p.path(),
                             _ => None,
                         };
-                        for (program, output) in step.op.programs() {
+                        step.action.op.expressions(|program, output| {
                             if !output {
-                                continue;
+                                return;
                             }
-                            for key in program.program().reads() {
+                            for key in program.reads() {
                                 // Resolve the destination in the caller's coordinates.
                                 // A conditional can return a receiver, including one
                                 // nested inside a newly constructed output object.
-                                let overlaps = |field: &str| match &step.publish.path {
+                                let overlaps = |field: &str| match &step.action.publish.path {
                                     Some(root) => {
                                         DotPath::tail(key, root)
                                             .is_some_and(|tail| DotPath::overlaps(tail, field))
@@ -227,7 +85,7 @@ impl Program {
                                     }
                                     None => DotPath::overlaps(key, field),
                                 };
-                                let aliases = match &step.op {
+                                let aliases = match &step.action.op {
                                     Op::Compute(c) => {
                                         c.outputs.is_empty()
                                             || c.outputs.iter().any(|k| overlaps(k))
@@ -251,30 +109,29 @@ impl Program {
                                     step.retain.push(path);
                                 }
                             }
-                        }
+                        });
                     }
                 }
-                Function::link(b, known[id], &known, effects)
+                Function::link(b, effects)
             })
             .collect();
-        bindings::link(&mut functions);
+        bindings::link(&mut functions, dependencies);
         Self { functions }
     }
 }
 
 impl Function {
-    fn link(body: Body, _repeatable: bool, known: &[bool], mut effects: Effects) -> Self {
-        let mut size = body.result + 1;
+    fn link(mut body: Body<LinkedStep>, mut effects: Effects) -> Self {
+        let mut size = body.result.0 + 1;
         for step in &body.steps {
-            size = size.max(step.dst + 1);
-            step.src.reads(|id| size = size.max(id + 1));
+            size = size.max(step.action.dst.0 + 1);
+            step.action.src.reads(|id| size = size.max(id.0 + 1));
         }
-        let mut body = body;
         let mut readers = vec![0usize; size];
         for step in &body.steps {
-            if let Source::Join(edges) = &step.src {
+            if let Source::Join(edges) = &step.action.src {
                 for edge in edges {
-                    readers[edge.slot] += 1;
+                    readers[edge.slot.0] += 1;
                 }
             }
         }
@@ -282,70 +139,98 @@ impl Function {
         // date. Follow only direct copies in a read-only activation. Schema
         // validation, computes, joins and opaque calls break the proof.
         let mut forwarded = vec![false; size];
-        forwarded[0] = !effects.host && effects.writes.is_empty() && !effects.history;
+        forwarded[Slot::INPUT.0] = !effects.host && effects.writes.is_empty() && !effects.history;
         for step in &mut body.steps {
-            step.fork = readers[step.dst] > 1;
-            step.bind_member();
-            let source = step.src.direct().is_some_and(|src| forwarded[src])
-                && step.needs.is_empty()
-                && !step.history;
+            step.fork = readers[step.action.dst.0] > 1;
+            // A single calculation has no later cell which could observe
+            // a preceding write through the synthetic owner on dynamic rows.
+            if step.proof.member.is_some() && step.composable().is_some() {
+                step.action.map.as_mut().unwrap().owner = None;
+            }
+            let source = step.action.src.direct().is_some_and(|src| forwarded[src.0])
+                && step.action.needs.is_empty()
+                && !step.action.history;
             step.forwarded = source
-                && matches!(step.op, Op::Call(_))
-                && !matches!(step.select, Some(Selector::Expr(_)))
-                && step.map.as_ref().is_none_or(|m| m.name.is_none());
-            forwarded[step.dst] = source
-                && matches!(step.op, Op::Copy)
-                && step.select.is_none()
-                && step.map.is_none()
-                && step.publish == Publish::default();
+                && matches!(step.action.op, Op::Call(_))
+                && !matches!(step.action.select, Some(Selector::Expr(_)))
+                && step.action.map.as_ref().is_none_or(|m| m.name.is_none());
+            forwarded[step.action.dst.0] = source
+                && matches!(step.action.op, Op::Copy)
+                && step.action.select.is_none()
+                && step.action.map.is_none()
+                && step.action.publish == Publish::default();
         }
         let mut last = vec![0; size];
         for (at, step) in body.steps.iter().enumerate() {
-            step.src.reads(|id| last[id] = at);
+            step.action.src.reads(|id| last[id.0] = at);
         }
-        last[body.result] = usize::MAX;
-        let history = body.steps.iter().any(|step| step.history);
+        last[body.result.0] = usize::MAX;
+        let history = body.steps.iter().any(|step| step.action.history);
         let mut code = Vec::<Instruction>::new();
+        // Borrow the remaining window to prove a fusion, then move the
+        // original operations into the instruction or its fallback stages.
+        let mut remaining = body.steps.into_iter();
         let mut start = 0;
         let mut calls = Vec::<(Id, Slot, Slot, usize, bool)>::new();
-        while start < body.steps.len() {
-            let step = &body.steps[start];
-            let mut end = start + 1;
+        while let Some(step) = remaining.as_slice().first() {
+            let window = remaining.as_slice();
+            let mut end = 1;
             if !history && step.composable().is_some() {
-                while let Some(next) = body.steps.get(end) {
-                    let prev = &body.steps[end - 1];
+                while let Some(next) = window.get(end) {
+                    let prev = &window[end - 1];
                     if next.composable().is_none()
-                        || next.src.direct() != Some(prev.dst)
-                        || next.map != step.map
-                        || next.gate != step.gate
-                        || next.publish != step.publish
-                        || (prev.dst != next.dst && last[prev.dst] > end)
-                        || next.context != step.context
+                        || next.action.src.direct() != Some(prev.action.dst)
+                        || next.action.map != step.action.map
+                        || next.action.gate != step.action.gate
+                        || next.action.publish != step.action.publish
+                        || (prev.action.dst != next.action.dst
+                            && last[prev.action.dst.0] > start + end)
+                        || next.action.context != step.action.context
                     {
                         break;
                     }
                     end += 1;
                 }
             }
-            if end > start + 1 {
-                if let Some(merged) = Self::fuse(&body.steps[start..end]) {
-                    code.push(merged);
-                    start = end;
+            if end > 1 {
+                if let Some(mut merged) = Self::fuse(&window[..end]) {
+                    let guard = plan::Forward::link(&merged);
+                    if guard == plan::Forward::Patch {
+                        merged.plan.publication = plan::Publication::PatchStages;
+                    }
+                    let stages: Vec<_> = remaining.by_ref().take(end).collect();
+                    let probes = observation::ProbePlan::link(stages.iter());
+                    code.push(Instruction {
+                        schedule: proof::Schedule::derive(&merged, &effects.receivers),
+                        branch: None,
+                        block: None,
+                        step: merged,
+                        release: Vec::new(),
+                        fusion: Some(Fusion {
+                            stages,
+                            guard,
+                            probes,
+                            forwarding: Default::default(),
+                        }),
+                    });
+                    start += end;
                     calls.clear();
                     continue;
                 }
             }
-            let mut reuse = None;
-            calls.retain(|&(_, input, dst, _, _)| input != step.dst && dst != step.dst);
-            if step.stable(known)
+            let mut memo = plan::Memo::Once;
+            calls.retain(|&(_, input, dst, _, _)| {
+                input != step.action.dst && dst != step.action.dst
+            });
+            if step.proof.repeatable
                 && step.access.writes.is_empty()
-                && step.publish.mode != Write::Assign
-                && step.gate.is_none()
+                && step.action.publish.mode != Write::Assign
+                && step.action.gate.is_none()
             {
-                if let (Op::Call(id), Some(src)) = (&step.op, step.src.direct()) {
-                    let joined = matches!(&step.src, Source::Join(_));
-                    fn selector(op: &Step) -> Option<&str> {
-                        match &op.select {
+                if let (Op::Call(id), Some(src)) = (&step.action.op, step.action.src.direct()) {
+                    let joined = matches!(&step.action.src, Source::Join(_));
+                    fn selector(op: &LinkedStep) -> Option<&str> {
+                        match &op.action.select {
                             Some(Selector::Path(p)) => p.path(),
                             _ => None,
                         }
@@ -358,42 +243,53 @@ impl Function {
                                 && selector(&code[pc].step) == selector(step)
                         })
                     {
-                        reuse = Some(slot);
-                        code[pc].cache = true;
-                    } else if src != step.dst {
-                        calls.push((*id, src, step.dst, code.len(), joined));
+                        memo = plan::Memo::Reuse(slot);
+                        code[pc].step.memo = plan::Memo::Save;
+                    } else if src != step.action.dst {
+                        calls.push((*id, src, step.action.dst, code.len(), joined));
                     }
                 }
             }
+            let mut step = remaining.next().unwrap();
+            step.memo = memo;
             code.push(Instruction {
+                schedule: proof::Schedule::derive(&step, &effects.receivers),
                 branch: None,
                 block: None,
-                step: step.clone(),
-                stages: Vec::new(),
+                step,
                 release: Vec::new(),
-                reuse,
-                cache: false,
+                fusion: None,
             });
             start += 1;
         }
         // Recompute users after rewriting, including masks and shared calls.
         let mut uses = vec![None; size];
         for (pc, op) in code.iter().enumerate() {
-            op.step.src.reads(|id| uses[id] = Some(pc));
-            uses[op.step.dst] = Some(pc);
-            if let Some(slot) = op.reuse {
-                uses[slot] = Some(pc);
+            op.step.action.src.reads(|id| uses[id.0] = Some(pc));
+            uses[op.step.action.dst.0] = Some(pc);
+            if let Some(slot) = op.step.memo.source() {
+                uses[slot.0] = Some(pc);
             }
         }
         for (pc, op) in code.iter().enumerate() {
-            for stage in &op.stages {
-                uses[stage.dst].get_or_insert(pc);
+            for stage in op.stages() {
+                uses[stage.action.dst.0].get_or_insert(pc);
             }
         }
-        for (id, at) in uses.into_iter().enumerate() {
-            if id != body.result {
-                if let Some(pc) = at {
-                    code[pc].release.push(id);
+        uses[body.result.0] = None;
+        for (index, &at) in uses.iter().enumerate() {
+            if let Some(pc) = at {
+                code[pc].release.push(Slot(index));
+            }
+        }
+        for op in &mut code {
+            op.step.plan.input.retire(&op.release);
+            if let Some(fusion) = &mut op.fusion {
+                if fusion.guard == plan::Forward::Members
+                    && op.step.action.gate.is_none()
+                    && op.step.plan.input.direct().1.transfers()
+                {
+                    fusion.guard = plan::Forward::Promote;
                 }
             }
         }
@@ -401,53 +297,45 @@ impl Function {
         // a sink or at least one outgoing arm survives pruning.
         if code
             .iter()
-            .any(|i| i.step.remember.is_some() && matches!(i.step.op, Op::Choose(_)))
+            .any(|i| i.step.action.remember.is_some() && matches!(i.step.action.op, Op::Choose(_)))
         {
             let mut arms = vec![Vec::new(); size];
             for op in &code {
-                if let Source::Join(edges) = &op.step.src {
+                if let Source::Join(edges) = &op.step.action.src {
                     for e in edges {
                         if let Some(a) = e.arm {
-                            arms[e.slot].push(a);
+                            arms[e.slot.0].push(a);
                         }
                     }
                 }
             }
             for op in &mut code {
-                if op.step.remember.is_some() {
-                    op.step.remember_arms = std::mem::take(&mut arms[op.step.dst]);
+                if op.step.action.remember.is_some() {
+                    op.step.remember_arms = std::mem::take(&mut arms[op.step.action.dst.0]);
                 }
             }
         }
-        for op in &mut code {
-            for step in std::iter::once(&mut op.step).chain(&mut op.stages) {
-                step.inputs = registers::Layout::link(step);
-            }
-        }
         let flow = super::flow::Flow::link(&code, size);
-        if flow.as_ref().is_none_or(flow::Flow::ordered) {
-            registers::Branch::link(&mut code, size, body.result, &effects.receivers);
-        }
         if flow.is_none() {
-            registers::Block::link(&mut code, &effects.receivers);
+            registers::Branch::link(&mut code, &uses);
+            registers::Block::link(&mut code);
         }
+        let scratch = scratch::Plan::link(size, &code);
         Self {
             observe_calls: false,
+            demand_targets: plan::Targets::link(&effects.writes, effects.history),
+            intake: plan::Intake::link(&effects),
             writer: None,
             code,
             result: body.result,
-            slots: size,
-            #[cfg(test)]
-            repeatable: _repeatable,
+            scratch,
             flow,
-            #[cfg(test)]
-            barrier: effects.barrier,
             receivers: std::mem::take(&mut effects.receivers).into(),
             effects,
         }
     }
 
-    fn fuse(steps: &[Step]) -> Option<Instruction> {
+    fn fuse(steps: &[LinkedStep]) -> Option<LinkedStep> {
         let mut region = Region::default();
         let mut outputs = Vec::<Key>::new();
         for step in steps {
@@ -461,7 +349,7 @@ impl Function {
             // shape before forwarding into a previously absent field.
             // A dotted assignment can be a no-op under a non-object
             // ancestor or write through an alias observed by another load.
-            if let Some(map) = &step.map {
+            if let Some(map) = &step.action.map {
                 let name = map.name.as_deref()?;
                 // A sibling of the list in its parent can be broadcast to
                 // every item. The parent cannot itself be one of its items.
@@ -474,10 +362,9 @@ impl Function {
                         && key != name
                         && DotPath::tail(key, base).is_some_and(DotPath::plain)
                 };
-                if !step.member_fields
+                if step.proof.member.is_none()
                     || !DotPath::under(key, name)
                     || c.program
-                        .program()
                         .reads()
                         .any(|input| !DotPath::under(input, name) && !sibling(input))
                 {
@@ -485,7 +372,7 @@ impl Function {
                 }
                 if let Some((owner, _)) = &map.owner {
                     if DotPath::within(DotPath::tail(key, name)?, owner)
-                        || c.program.program().reads().any(|input| {
+                        || c.program.reads().any(|input| {
                             DotPath::tail(input, name)
                                 .is_some_and(|tail| DotPath::within(tail, owner))
                         })
@@ -494,11 +381,16 @@ impl Function {
                     }
                 }
             }
-            if step.gate.as_ref().is_some_and(|g| DotPath::within(g, key)) {
+            if step
+                .action
+                .gate
+                .as_ref()
+                .is_some_and(|g| DotPath::within(g, key))
+            {
                 return None;
             }
             let mut inputs = Vec::new();
-            for input in c.program.program().reads() {
+            for input in c.program.reads() {
                 let link = if let Some(i) = outputs.iter().position(|k| &**k == input) {
                     Wire::Stage(i)
                 } else {
@@ -509,36 +401,41 @@ impl Function {
                 };
                 inputs.push((Arc::from(input), link));
             }
-            region.embed("", &c.program, 0, inputs);
+            region.embed("", c.program.lane(), 0, inputs);
             outputs.push(key.clone());
         }
-        let mut step = steps[0].clone();
-        for stage in &steps[1..] {
-            for key in &stage.retain {
-                if !step.retain.contains(key) {
-                    step.retain.push(key.clone());
-                }
-            }
-        }
-        let mut access = (*step.access).clone();
+        let first = &steps[0];
+        let op = Op::Compute(Compute {
+            program: region.observed().ok()?.into(),
+            outputs,
+        });
+        let mut fused = Step::new(Slot::INPUT, steps.last()?.action.dst, op);
+        fused.action.src = first.action.src.clone();
+        fused.action.map = first.action.map.clone();
+        fused.action.publish = first.action.publish.clone();
+        fused.action.gate = first.action.gate.clone();
+        fused.action.context = first.action.context;
+        fused.action.inherit = first.action.inherit;
+        fused.observation = first.observation.clone();
+
+        let mut access = (*first.access).clone();
+        let mut retain = first.retain.clone();
         for stage in &steps[1..] {
             access.writes.extend_from_slice(&stage.access.writes);
             access.items.extend_from_slice(&stage.access.items);
+            for key in &stage.retain {
+                if !retain.contains(key) {
+                    retain.push(key.clone());
+                }
+            }
         }
-        step.access = Arc::new(access);
-        step.dst = steps.last()?.dst;
-        step.op = Op::Compute(Compute {
-            program: region.observed().ok()?,
-            outputs,
-        });
-        Some(Instruction {
-            branch: None,
-            block: None,
-            step,
-            release: Vec::new(),
-            stages: steps.to_vec(),
-            reuse: None,
-            cache: false,
-        })
+        let mut step = LinkedStep::new(fused, access, None);
+        // Validate the generated code as well as the constituent programs.
+        // Observation requirements were checked for every retained source.
+        if step.action.map.is_some() && step.proof.member.is_none() {
+            return None;
+        }
+        step.retain = retain;
+        Some(step)
     }
 }

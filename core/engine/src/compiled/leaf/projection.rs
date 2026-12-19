@@ -19,8 +19,15 @@ fn project(bits: impl ExactSizeIterator<Item = bool>) -> Vec<u64> {
 }
 
 impl Picked<'_> {
+    fn selected_source(&self) -> Option<Column<'_>> {
+        match &self.source {
+            Leaf::Input(input) => Some(input.column.resolved()),
+            _ => self.source.native_storage(),
+        }
+    }
+
     pub(super) fn selected_validity(&self) -> Option<&Rc<[u64]>> {
-        let source = self.source.borrowed()?;
+        let source = self.selected_source()?;
         Some(
             self.validity
                 .get_or_init(|| project(Selection::new(source, &self.positions).valid()).into()),
@@ -28,10 +35,13 @@ impl Picked<'_> {
     }
 
     pub(super) fn selected_values(&self) -> Option<Vec<u64>> {
-        let source = self.source.borrowed()?;
+        let source = self.selected_source()?;
         let selection = Selection::new(source, &self.positions);
         if let Values::Any(_) = source.values {
             return Some(project(selection.valued()));
+        }
+        if self.source.len() > self.positions.len() {
+            return Some(project(self.positions.iter().map(|at| !source.null(at))));
         }
         None
     }
@@ -39,7 +49,25 @@ impl Picked<'_> {
     // Keys and validity describe the compact batch. The payload stays in
     // its original allocation. Unsupported encodings use the dense adapter.
     fn projected(&self) -> Option<Column<'_>> {
-        let source = self.source.borrowed()?;
+        let source = self.source.native_storage()?;
+        // List loads (including length-only reads) follow dictionary
+        // indirection in Lane. A sparse selection only needs compact keys.
+        if let Leaf::Input(input) = &self.source {
+            if source.items().is_some() {
+                let keys = self.positions.keys(&self.codes)?;
+                let validity = match source.validity {
+                    Some(_) => Some((self.selected_validity()?.as_ref(), 0)),
+                    None => None,
+                };
+                return Some(Column {
+                    values: Values::Dict {
+                        keys,
+                        values: Dictionary::Column(&input.column),
+                    },
+                    validity,
+                });
+            }
+        }
         let valid = match source.validity {
             Some((bits, 0)) => Some(bits),
             Some(_) => return None,
@@ -54,7 +82,7 @@ impl Picked<'_> {
                 data,
                 valid,
             },
-            Values::Any(values) => Dictionary::Any(values),
+            Values::Any(values) if self.source.stable_cells() => Dictionary::Any(values),
             Values::I64(_)
             | Values::F64(_)
             | Values::Strs(_)
@@ -85,7 +113,7 @@ impl Picked<'_> {
 
 impl<'a> Leaf<'a> {
     /// Inspect a native buffer without gathering or resolving foreign data.
-    pub(crate) fn borrowed(&self) -> Option<Column<'_>> {
+    pub(crate) fn native_storage(&self) -> Option<Column<'_>> {
         match self {
             Self::Input(input) => match input.column.values {
                 Values::Decimal128(_) | Values::Temporal(_) | Values::Float64(_) => None,
@@ -94,17 +122,17 @@ impl<'a> Leaf<'a> {
             Self::Any(values) => Some(Column::new(Values::Any(values))),
             Self::Typed(array) => Some(array.column()),
             Self::Masked(mask) => {
-                let source = mask.inner.borrowed()?;
+                let source = mask.inner.native_storage()?;
                 Some(Column::with_validity(source.values, mask.bits(), 0))
             }
-            Self::Picked(picked) => picked.dense.get()?.borrowed(),
-            Self::Scattered(part) => part.dense.get()?.borrowed(),
-            Self::Stitched(parts) => parts.dense.get()?.borrowed(),
+            Self::Picked(picked) => picked.dense.get()?.native_storage(),
+            Self::Scattered(part) => part.dense.get()?.native_storage(),
+            Self::Stitched(parts) => parts.dense.get()?.native_storage(),
             _ => None,
         }
     }
 
-    pub(crate) fn lane_column(&self) -> Column<'_> {
+    pub(crate) fn materialize_lane_column(&self) -> Column<'_> {
         match self {
             Self::Picked(picked) if picked.dense.get().is_none() => {
                 if let Some(column) = picked.projected() {
@@ -113,11 +141,15 @@ impl<'a> Leaf<'a> {
                 }
             }
             Self::Masked(mask) if matches!(mask.inner, Leaf::Picked(_)) => {
-                return Column::with_validity(mask.inner.lane_column().values, mask.bits(), 0);
+                return Column::with_validity(
+                    mask.inner.materialize_lane_column().values,
+                    mask.bits(),
+                    0,
+                );
             }
             _ => {}
         }
-        self.column()
+        self.materialize_column()
     }
 }
 
@@ -136,7 +168,7 @@ mod tests {
         assert_eq!(masked.pick(&rows).presence(4), Some(vec![0b1101]));
         assert_eq!(masked.pick(&Rc::from([5, 70])).presence(2), Some(vec![3]));
         assert_eq!(scatter.pick(&Rc::from([1, 4])).presence(2), Some(vec![1]));
-        assert!(scatter.borrowed().is_none());
+        assert!(scatter.native_storage().is_none());
     }
 
     #[test]
@@ -156,7 +188,7 @@ mod tests {
         );
         let first = source.pick(&Rc::from([3, 2, 0]));
         let second = first.pick(&Rc::from([1, 0, 0, 2]));
-        let column = second.lane_column();
+        let column = second.materialize_lane_column();
         let Values::Dict {
             keys,
             values: Dictionary::Scaled { mant: shared, .. },

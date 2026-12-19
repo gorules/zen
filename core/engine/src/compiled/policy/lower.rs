@@ -2,12 +2,12 @@
 //! conditional edge needs an invocation-local visitation bit. Other writers
 //! are emitted once in dependency order, adjacent in a single root body.
 use super::artifact::{Artifact, Iteration};
-use super::{PolicyPlan, Site};
+use super::{BlockSite, PolicyPlan};
 use crate::compiled::pinning::Located;
 use crate::compiled::runtime::lookup::{Cell, Lookup, Mode, Rule};
 use crate::compiled::runtime::{
-    Assertion, Body, Choice, Compute, Condition, Id, Key, Map, Need, Op, Program, Reduce, Step,
-    Test, Write,
+    Assertion, Body, Choice, Compute, Condition, Id, Key, Map, Need, Observation, Op, Program,
+    Reduce, Site, Slot, Step, Test, Write,
 };
 use crate::policy::blocks::{
     AssertionIr, Block, BlockKind, ConditionOperator, ConditionalReads, DecisionTableIr, ROW_ID_KEY,
@@ -20,13 +20,21 @@ use zen_expression::vm::VMError;
 use zen_expression::ExpressionKind::{self, Standard, Unary};
 use zen_expression::IsolateError;
 
+// Indices in the sorted artifact include unreachable and statically
+// inlined writers. Only demanded writers get a separate function ID.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WriterIndex(usize);
+
 struct Writer {
-    direct: Vec<Id>,
+    direct: Vec<WriterIndex>,
+    needs: Vec<Need<WriterIndex>>,
     step: Step,
 }
 
 impl PolicyPlan {
-    pub(crate) fn compile(artifact: &Artifact, roots: Vec<Key>) -> Self {
+    pub(crate) fn compile(artifact: &Artifact, goals: Arc<[Key]>) -> Self {
+        let inputs = super::requirements::Requirements::link(artifact, goals);
         let mut visible: Vec<_> = artifact.rules().collect();
         visible.sort_unstable_by(|(a, _), (b, _)| {
             (&a.policy_path, &a.block_id).cmp(&(&b.policy_path, &b.block_id))
@@ -34,33 +42,36 @@ impl PolicyPlan {
         let ids: HashMap<_, _> = visible
             .iter()
             .enumerate()
-            .map(|(i, (owner, _))| ((*owner).clone(), i))
+            .map(|(i, (owner, _))| ((*owner).clone(), WriterIndex(i)))
             .collect();
-        let resolve = |key: &str| -> Vec<Id> {
+        let resolve = |key: &str| -> Vec<WriterIndex> {
             artifact
                 .writers_of_longest_prefix(key)
                 .iter()
                 .filter_map(|owner| ids.get(owner).copied())
                 .collect()
         };
-        let roots: Vec<_> = roots.iter().flat_map(|path| resolve(path)).collect();
+        let roots: Vec<_> = inputs
+            .roots()
+            .iter()
+            .flat_map(|path| resolve(path))
+            .collect();
         let mut sites = Vec::new();
         let mut writers: Vec<Option<Writer>> = (0..visible.len()).map(|_| None).collect();
         let mut mutable = HashSet::default();
         let mut pending = roots.clone();
         while let Some(id) = pending.pop() {
-            if writers[id].is_some() {
+            if writers[id.0].is_some() {
                 continue;
             }
-            let (owner, rule) = visible[id];
-            let mut site = Site {
+            let (owner, rule) = visible[id.0];
+            let mut site = BlockSite {
                 owner: owner.clone(),
                 iteration: artifact.iteration(rule),
                 expressions: Vec::new(),
                 invalid: Vec::new(),
             };
-            let mut step = Step::new(0, 0, site.lower(rule));
-            step.site = Some(sites.len());
+            let mut step = Step::new(Slot::INPUT, Slot::INPUT, site.lower(rule));
             let mut operands: Vec<_> = artifact
                 .reads
                 .get(owner)
@@ -71,11 +82,12 @@ impl PolicyPlan {
                 .collect();
             operands.sort_unstable();
             operands.dedup();
-            step.observe = Some(operands);
-            if !matches!(step.op, Op::Copy) {
-                step.publish.mode = Write::Assign;
+            step.observation = Observation::Project(Site(sites.len()), operands.into());
+            if !matches!(step.action.op, Op::Copy) {
+                step.action.publish.mode = Write::Assign;
             }
             let mut direct = Vec::new();
+            let mut needs = Vec::new();
             if let Some(plan) = artifact.read_plans.get(owner) {
                 direct.extend(plan.unconditional.iter().flat_map(|key| resolve(key)));
                 // For a single receiver, output reads are demanded in selected
@@ -85,7 +97,7 @@ impl PolicyPlan {
                     if site.iteration.is_some() {
                         union.entry(key.clone()).or_default().push(condition);
                     } else {
-                        step.needs.push(Need {
+                        needs.push(Need {
                             any: vec![condition],
                             targets: resolve(key),
                         });
@@ -113,12 +125,12 @@ impl PolicyPlan {
                     _ => {}
                 }
                 for (key, any) in union {
-                    step.needs.push(Need {
+                    needs.push(Need {
                         any,
                         targets: resolve(&key),
                     });
                 }
-                step.needs.retain_mut(|need| {
+                needs.retain_mut(|need| {
                     need.targets
                         .retain(|&target| target != id && !direct.contains(&target));
                     !need.targets.is_empty()
@@ -126,8 +138,8 @@ impl PolicyPlan {
                 if site.iteration.is_none() && matches!(rule.kind, BlockKind::Match(_)) {
                     // Only one arm can win for a given row. Different arms with
                     // the same ordered dependencies share a single selection.
-                    let mut arms = Vec::<Need>::new();
-                    for need in std::mem::take(&mut step.needs) {
+                    let mut arms = Vec::<Need<WriterIndex>>::new();
+                    for need in std::mem::take(&mut needs) {
                         if let Some(prior) = arms.last_mut().filter(|prev| prev.any == need.any) {
                             prior.targets.extend(need.targets);
                         } else {
@@ -135,18 +147,16 @@ impl PolicyPlan {
                         }
                     }
                     for arm in arms {
-                        if let Some(prior) =
-                            step.needs.iter_mut().find(|p| p.targets == arm.targets)
-                        {
+                        if let Some(prior) = needs.iter_mut().find(|p| p.targets == arm.targets) {
                             prior.any.extend(arm.any);
                         } else {
-                            step.needs.push(arm);
+                            needs.push(arm);
                         }
                     }
                 }
             }
             pending.extend(direct.iter().copied());
-            for need in &step.needs {
+            for need in &needs {
                 pending.extend(need.targets.iter().copied());
             }
             for key in destinations(rule) {
@@ -157,18 +167,25 @@ impl PolicyPlan {
                 ancestors(&mut mutable, path);
             }
             sites.push(site);
-            writers[id] = Some(Writer { direct, step });
+            writers[id.0] = Some(Writer {
+                direct,
+                needs,
+                step,
+            });
         }
         let mut derived_dates = Vec::new();
         for writer in writers.iter().flatten() {
-            if sites[writer.step.site.unwrap()].iteration.is_some() {
+            if sites[writer.step.observation.site().unwrap().0]
+                .iteration
+                .is_some()
+            {
                 continue;
             }
             if artifact.input_schema.has_dates() {
-                if let Op::Compute(compute) = &writer.step.op {
+                if let Op::Compute(compute) = &writer.step.action.op {
                     if let Some((root, _)) = compute.outputs[0].split_once('.') {
                         if artifact.input_schema.root(root)
-                            && compute.program.program().reads().any(|input| {
+                            && compute.program.reads().any(|input| {
                                 zen_types::path::DotPath::under(input, root)
                                     && artifact.input_schema.date_property(input)
                             })
@@ -181,69 +198,77 @@ impl PolicyPlan {
             }
         }
         for writer in writers.iter_mut().flatten() {
-            let site = &sites[writer.step.site.unwrap()];
+            let site = &sites[writer.step.observation.site().unwrap().0];
             let rule = &artifact.rule_by_ref[&site.owner];
-            bindings(&mut writer.step, &site.iteration, &mutable, rule, artifact);
+            bindings(writer, &site.iteration, &mutable, rule, artifact);
         }
         order_member_reads(&mut writers, &sites, artifact);
         Self {
             program: link(roots, writers),
+            inputs,
+            layout: Default::default(),
             sites,
             derived_dates,
         }
     }
 }
 
-fn link(roots: Vec<Id>, mut writers: Vec<Option<Writer>>) -> Program {
+fn link(roots: Vec<WriterIndex>, mut writers: Vec<Option<Writer>>) -> Program {
     // Transitive static predecessors of a conditional writer can themselves
     // be requested out of order by another arm. Give them the same identity
     // wherever they are reached, including from a later unconditional root.
     let mut dynamic: Vec<_> = writers
         .iter()
         .flatten()
-        .flat_map(|w| &w.step.needs)
+        .flat_map(|w| &w.needs)
         .flat_map(|need| need.targets.iter().copied())
         .collect();
-    let mut body = vec![0; writers.len()];
+    let mut body = vec![Id::ROOT; writers.len()];
     let mut code = vec![Body::default()];
     while let Some(id) = dynamic.pop() {
-        if body[id] != 0 {
+        if body[id.0] != Id::ROOT {
             continue;
         }
-        body[id] = code.len();
+        body[id.0] = Id(code.len());
         code.push(Body::default());
-        dynamic.extend(writers[id].as_ref().unwrap().direct.iter().copied());
+        dynamic.extend(writers[id.0].as_ref().unwrap().direct.iter().copied());
     }
     for writer in writers.iter_mut().flatten() {
-        for need in &mut writer.step.needs {
-            for target in &mut need.targets {
-                *target = body[*target];
-            }
-        }
+        writer.step.action.needs = std::mem::take(&mut writer.needs)
+            .into_iter()
+            .map(|need| Need {
+                any: need.any,
+                targets: need.targets.into_iter().map(|i| body[i.0]).collect(),
+            })
+            .collect();
     }
     let mut seen = vec![false; writers.len()];
     let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, false)).collect();
     while let Some((id, emit)) = stack.pop() {
         if emit {
-            code[0].steps.push(writers[id].take().unwrap().step);
-        } else if !std::mem::replace(&mut seen[id], true) {
-            if body[id] != 0 {
-                code[0]
-                    .steps
-                    .push(Step::new(0, 0, Op::Demand(vec![body[id]])));
+            code[Id::ROOT.0]
+                .steps
+                .push(writers[id.0].take().unwrap().step);
+        } else if !std::mem::replace(&mut seen[id.0], true) {
+            if body[id.0] != Id::ROOT {
+                code[Id::ROOT.0].steps.push(Step::new(
+                    Slot::INPUT,
+                    Slot::INPUT,
+                    Op::Demand(vec![body[id.0]]),
+                ));
             } else {
                 stack.push((id, true));
-                let deps = &writers[id].as_ref().unwrap().direct;
+                let deps = &writers[id.0].as_ref().unwrap().direct;
                 stack.extend(deps.iter().rev().map(|&i| (i, false)));
             }
         }
     }
     for (id, writer) in writers.into_iter().enumerate() {
         let Some(writer) = writer else { continue };
-        let steps = &mut code[body[id]].steps;
+        let steps = &mut code[body[id].0].steps;
         if !writer.direct.is_empty() {
-            let targets = writer.direct.into_iter().map(|i| body[i]).collect();
-            steps.push(Step::new(0, 0, Op::Demand(targets)));
+            let targets = writer.direct.into_iter().map(|i| body[i.0]).collect();
+            steps.push(Step::new(Slot::INPUT, Slot::INPUT, Op::Demand(targets)));
         }
         steps.push(writer.step);
     }
@@ -270,23 +295,23 @@ fn ancestors(mutable: &mut HashSet<Key>, path: &str) {
 // receiver as a later descendant write. Pure field projections and segmented
 // reductions are safe to keep as typed, independently borrowed columns.
 fn bindings(
-    step: &mut Step,
+    writer: &mut Writer,
     iteration: &Option<Iteration>,
     mutable: &HashSet<Key>,
     rule: &Block,
     artifact: &Artifact,
 ) {
+    let step = &mut writer.step;
     let outputs = destinations(rule);
     let alias = outputs.iter().any(|key| mutable.contains(*key));
     let mut expose = Vec::<Key>::new();
     let mut ordered = false;
-    let mut inspect = |program: &LaneProgram, escapes: bool| {
-        let p = program.program();
-        if escapes && program.effects(0).is_some_and(|e| e.reads_root()) {
+    step.action.op.expressions(|program, escapes| {
+        if escapes && program.root() {
             ordered = true;
             expose.push(Key::from(""));
         }
-        for key in p.reads() {
+        for (key, exposed) in program.exposures(alias) {
             if let Some((entity, path, owner)) = iteration {
                 let synthetic = owner.as_ref().is_some_and(|name| {
                     key.strip_prefix(entity.as_ref())
@@ -305,20 +330,14 @@ fn bindings(
             }
             if escapes
                 && (mutable.contains(key) || alias)
-                && !p.itemized(key)
-                && (p.shared_writes
-                    || !p.scalar_outputs()
-                        && (alias || crate::compiled::runtime::indexed_field(program) != Some(key)))
+                && exposed
                 && !expose.iter().any(|path| path.as_ref() == key)
             {
                 expose.push(Key::from(key));
             }
         }
-    };
-    for (program, escapes) in step.op.programs() {
-        inspect(program, escapes);
-    }
-    step.expose = expose;
+    });
+    step.shared = expose;
     if let Some((name, path, owner)) = iteration {
         // A write below the synthetic owner updates the actual parent.
         // Resolve the parent receiver once so later siblings see the write.
@@ -330,17 +349,17 @@ fn bindings(
         }
         // Keep a live receiver when a selected value can first demand
         // another writer for this member, or when it exposes a nested item.
-        if !step.needs.is_empty()
+        if !writer.needs.is_empty()
             || step
-                .expose
+                .shared
                 .iter()
                 .any(|key| zen_types::path::DotPath::under(key, name))
         {
-            step.expose.push(path.clone());
+            step.shared.push(path.clone());
         }
         // The same referenced object can occupy multiple positions.
         ordered |= artifact.reference_fields.iter().any(|f| f.path == *path);
-        step.map = Some(Map {
+        step.action.map = Some(Map {
             name: Some(name.clone()),
             path: path.clone(),
             owner: owner.as_ref().and_then(|field| {
@@ -348,9 +367,8 @@ fn bindings(
                     .map(|(parent, _)| (field.clone(), Key::from(parent)))
             }),
             singleton: true,
-            ordered,
-            barrier: false,
         });
+        step.ordered = ordered;
     }
 }
 
@@ -359,10 +377,10 @@ fn bindings(
 // Follow escaped collection values through singleton assignments, including
 // imports and conditional results. A reduction that only reads item fields
 // cannot publish an alias of its input items.
-fn order_member_reads(writers: &mut [Option<Writer>], sites: &[Site], artifact: &Artifact) {
+fn order_member_reads(writers: &mut [Option<Writer>], sites: &[BlockSite], artifact: &Artifact) {
     let mut aliases = HashMap::<Key, HashSet<Key>>::default();
-    for map in writers.iter().flatten().filter_map(|w| w.step.map.as_ref()) {
-        if !map.ordered {
+    for writer in writers.iter().flatten().filter(|w| !w.step.ordered) {
+        if let Some(map) = &writer.step.action.map {
             aliases.entry(map.path.clone()).or_default();
         }
     }
@@ -370,24 +388,24 @@ fn order_member_reads(writers: &mut [Option<Writer>], sites: &[Site], artifact: 
         return;
     }
     let mut links = HashMap::<Key, HashSet<Key>>::default();
-    for writer in writers.iter().flatten().filter(|w| w.step.map.is_none()) {
-        let site = &sites[writer.step.site.unwrap()];
+    for writer in writers
+        .iter()
+        .flatten()
+        .filter(|w| w.step.action.map.is_none())
+    {
+        let site = &sites[writer.step.observation.site().unwrap().0];
         let outputs = destinations(&artifact.rule_by_ref[&site.owner]);
-        for (program, escapes) in writer.step.op.programs() {
+        writer.step.action.op.expressions(|program, escapes| {
             if !escapes {
-                continue;
+                return;
             }
-            let code = program.program();
-            for key in code.reads() {
-                if code.source_items(key).is_some_and(|items| !items.escapes) {
-                    continue;
-                }
+            for key in program.escaping_inputs() {
                 links
                     .entry(Key::from(key))
                     .or_default()
                     .extend(outputs.iter().copied().cloned());
             }
-        }
+        });
     }
     for (path, names) in &mut aliases {
         let mut pending = vec![path.clone()];
@@ -402,24 +420,24 @@ fn order_member_reads(writers: &mut [Option<Writer>], sites: &[Site], artifact: 
             }
         }
     }
-    for writer in writers.iter_mut().flatten() {
-        let Some(map) = writer.step.map.as_mut().filter(|map| !map.ordered) else {
+    for writer in writers.iter_mut().flatten().filter(|w| !w.step.ordered) {
+        let Some(map) = &writer.step.action.map else {
             continue;
         };
         let names = &aliases[&map.path];
         if !names.is_empty() {
-            map.ordered = writer.step.op.programs().iter().any(|(program, _)| {
-                program.program().reads().any(|key| {
+            writer.step.action.op.expressions(|program, _| {
+                writer.step.ordered |= program.reads().any(|key| {
                     names
                         .iter()
                         .any(|alias| zen_types::path::DotPath::overlaps(key, alias))
-                })
+                });
             });
         }
     }
 }
 
-impl Site {
+impl BlockSite {
     fn invalid(&mut self, stage: usize, error: IsolateError) -> Key {
         let text = error.to_string().into();
         self.invalid.push((stage, error));
@@ -436,7 +454,7 @@ impl Site {
                 self.expressions.push(ir.value.clone());
                 match LaneProgram::located(&ir.value, Standard, Located::block(id)) {
                     Ok(program) => Op::Compute(Compute {
-                        program,
+                        program: program.into(),
                         outputs: vec![ir.key.clone()],
                     }),
                     Err(err) => Op::Fail(self.invalid(0, err)),
@@ -450,6 +468,7 @@ impl Site {
                     let stage = tests.len();
                     tests.push(
                         LaneProgram::located(source, Standard, label)
+                            .map(Into::into)
                             .map_err(|err| self.invalid(stage, err)),
                     );
                     self.expressions.push(source.clone());
@@ -471,7 +490,7 @@ impl Site {
                         Test::Always
                     } else {
                         match LaneProgram::located(&arm.condition, Standard, label) {
-                            Ok(program) => Test::Expr(program),
+                            Ok(program) => Test::Expr(program.into()),
                             Err(err) => Test::Invalid(self.invalid(tests.len(), err)),
                         }
                     });
@@ -488,7 +507,7 @@ impl Site {
                         None
                     } else {
                         match LaneProgram::located(&arm.value, Standard, label) {
-                            Ok(program) => Some(program),
+                            Ok(program) => Some(program.into()),
                             Err(err) => {
                                 invalid_values
                                     .push((index, self.invalid(tests.len() + index, err)));
@@ -610,13 +629,11 @@ impl Site {
             .filter(|col| col.collect && !col.field.is_empty())
             .map(|col| &col.id)
             .collect();
-        lookup.reassign = ir
-            .outputs
-            .iter()
-            .enumerate()
-            .filter(|(_, col)| !col.collect && collected.contains(&col.id))
-            .map(|(index, _)| index)
-            .collect();
+        for (index, col) in ir.outputs.iter().enumerate() {
+            if !col.collect && collected.contains(&col.id) {
+                lookup.reassign(index);
+            }
+        }
         lookup
     }
 }

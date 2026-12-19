@@ -1,9 +1,96 @@
-use super::{Bits, Items, Leaf, Records};
-use crate::compiled::core::list::Positions;
+use super::{Bits, Leaf, Records};
+use crate::compiled::census::Census;
+use crate::compiled::core::list::{Layout, Offsets, Positions};
 use std::cell::OnceCell;
 use std::rc::Rc;
 use zen_expression::lane::{Column, Values};
 use zen_expression::Variable;
+
+// External list coordinates are logical, unlike the offsets of Records
+// and List. A short child need not decode to null beyond its declared
+// length (structs, booleans and nested lists are examples). Keep the
+// actual coordinates and let each selected Lane column decode them.
+pub(crate) struct NativeLayout {
+    layout: Layout,
+    physical: usize,
+    extent: usize,
+    beyond: usize,
+}
+
+pub(crate) struct NativeRows {
+    extent: usize,
+    pick: Option<Positions>,
+}
+
+impl NativeLayout {
+    pub(crate) fn new(rows: usize, physical: usize) -> Self {
+        Self {
+            layout: Layout::new(rows),
+            physical,
+            extent: 0,
+            beyond: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, span: Option<(usize, usize)>) -> bool {
+        if !self.layout.push(span) {
+            return false;
+        }
+        if let Some((start, end)) = span {
+            if start < end {
+                self.extent = self.extent.max(end);
+                self.beyond += end.saturating_sub(start.max(self.physical));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn finish(self) -> (Rc<Offsets>, Vec<u64>, NativeRows) {
+        if self.beyond != 0 {
+            Census::domain("list ordinals beyond child", self.beyond, 0);
+        }
+        // The extent is metadata only. In particular, a one-element span
+        // starting at i32::MAX - 1 must not allocate a source-sized mask.
+        let (offsets, valid, pick) = self.layout.finish(self.extent);
+        (
+            offsets,
+            valid,
+            NativeRows {
+                extent: self.extent,
+                pick,
+            },
+        )
+    }
+}
+
+impl NativeRows {
+    pub(crate) fn selection(extent: usize, pick: Option<&Positions>) -> Self {
+        Self {
+            extent,
+            pick: pick.cloned(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pick.as_ref().map_or(self.extent, Positions::len)
+    }
+
+    pub(crate) fn bind<'a>(&self, column: Column<'a>) -> Leaf<'a> {
+        let source = Leaf::input(column, self.extent);
+        match &self.pick {
+            Some(pick) => source.select(pick),
+            None => source,
+        }
+    }
+
+    pub(crate) fn mask(&self, column: Column<'_>) -> Option<Vec<u64>> {
+        let (bits, offset) = column.resolved().validity?;
+        Some(match &self.pick {
+            Some(pick) => Bits::of(pick.len(), |i| Bits::get(bits, offset + pick.at(i))),
+            None => Bits::window(bits, offset, self.extent),
+        })
+    }
+}
 
 // Unlike Records, the immediate child of this list is a single value
 // (possibly another list). Consumers can open it without decoding cells.
@@ -30,9 +117,16 @@ impl<'a> List<'a> {
             .then(|| (self.offsets[row] as usize, self.offsets[row + 1] as usize))
     }
 
-    pub fn get(&self, row: usize) -> Variable {
+    pub fn materialize(&self, row: usize) -> Variable {
         match self.range(row) {
-            Some((a, b)) => Variable::from_array((a..b).map(|i| self.child.get(i)).collect()),
+            Some((a, b)) => {
+                crate::compiled::census::Census::domain(
+                    "list items materialized",
+                    b - a,
+                    size_of::<Variable>(),
+                );
+                Variable::from_array((a..b).map(|i| self.child.materialize(i)).collect())
+            }
             None => Variable::Null,
         }
     }
@@ -45,7 +139,7 @@ impl<'a> List<'a> {
                 rows,
                 size_of::<Variable>(),
             );
-            (0..rows).map(|row| self.get(row)).collect()
+            (0..rows).map(|row| self.materialize(row)).collect()
         })
     }
 }
@@ -68,6 +162,7 @@ pub(crate) struct Stitched<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Input<'a> {
+    pub(crate) descriptor: crate::compiled::runtime::Descriptor,
     pub column: Column<'a>,
     pub rows: usize,
     pub(super) valued: OnceCell<Vec<u64>>,
@@ -145,57 +240,80 @@ impl<'a> Dated<'a> {
         }))
     }
 
+    pub(super) fn active(&self) -> &Leaf<'a> {
+        self.dense.get().unwrap_or(&self.raw)
+    }
+
     pub fn raw(&self) -> &Leaf<'a> {
         &self.raw
     }
 
-    pub fn get(&self, row: usize) -> Variable {
+    pub fn materialize(&self, row: usize) -> Variable {
         if let Some(dense) = self.dense.get() {
-            return dense.get(row);
+            return dense.materialize(row);
         }
-        let value = self.raw.get(row);
+        let value = self.raw.materialize(row);
         self.dating.convert(&value).unwrap_or(value)
     }
 
     fn listed(&self) -> Option<Leaf<'a>> {
-        let items = self.raw.items()?;
-        let Items::Input { column, .. } = &items else {
+        let Leaf::Input(input) = self.raw.base()? else {
             return None;
         };
-        let Values::List { offsets, child } = column.values else {
+        let child = input.column.items()?;
+        let Values::Struct { fields, len } = child.values else {
             return None;
         };
-        if child.column().validity.is_some() {
-            return None;
+        let mut layout = NativeLayout::new(self.len, len);
+        for row in 0..self.len {
+            let span = self
+                .raw
+                .origin(row)
+                .and_then(|(_, at)| input.column.list_range(at));
+            if !layout.push(span) {
+                return None;
+            }
         }
-        let count = items.count();
+        let (offsets, valid, rows) = layout.finish();
+        let count = rows.len();
+        let alive = rows.mask(child);
         let mut dated = false;
-        let fields = items
-            .fields()?
-            .into_iter()
-            .map(|(name, leaf, present)| {
-                let value = match self.dating.within(name.as_str()) {
+        let fields = fields
+            .iter()
+            .map(|&(name, column)| {
+                let leaf = rows.bind(column);
+                let value = match self.dating.within(name) {
                     Some(dating) => {
                         dated = true;
                         Dated::leaf(leaf, count, dating)
                     }
                     None => leaf,
                 };
-                let path = zen_types::path::DotPath::escape(name.as_str());
+                let mut present = rows.mask(column).unwrap_or_else(|| Bits::ones(count));
+                if let Some(alive) = &alive {
+                    Bits::and(&mut present, alive);
+                }
+                let path = zen_types::path::DotPath::escape(name);
                 (
                     zen_types::symbol::Symbol::from(path.as_ref()),
                     value,
-                    present,
+                    present.into(),
                 )
             })
             .collect();
         if !dated {
             return None;
         }
-        let offsets = offsets.get(..=self.len)?.to_vec();
-        let valid = Bits::of(self.len, |row| items.range(row).is_some());
+        let nulls = alive.and_then(|bits| {
+            (!Bits::full(&bits, 0, count))
+                .then(|| Bits::of(count, |row| !Bits::get(&bits, row)).into())
+        });
         Some(Leaf::Records(Rc::new(Records::new(
-            self.len, offsets, valid, fields, None,
+            self.len,
+            offsets.ends.clone(),
+            valid,
+            fields,
+            nulls,
         ))))
     }
 
@@ -207,7 +325,7 @@ impl<'a> Dated<'a> {
             let mut changed = false;
             let values: Vec<Variable> = (0..self.len)
                 .map(|row| {
-                    let value = self.raw.get(row);
+                    let value = self.raw.materialize(row);
                     match self.dating.convert(&value) {
                         Some(next) => {
                             changed = true;
@@ -232,5 +350,53 @@ impl<'a> Dated<'a> {
                 false => Leaf::masked(any, &validity.into()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Visit;
+
+    impl Dating for Visit {
+        fn convert(&self, _: &Variable) -> Option<Variable> {
+            None
+        }
+
+        fn within(&self, name: &str) -> Option<Rc<dyn Dating>> {
+            (name == "when").then(|| Rc::new(Self) as Rc<dyn Dating>)
+        }
+    }
+
+    #[test]
+    fn dated_struct_lists_rebase_repeated_reversed_and_missing_spans_before_packing() {
+        let fields = [
+            ("when", Column::new(Values::Strs(&["a", "b"]))),
+            ("n", Column::with_validity(Values::I64(&[1, 2]), &[1], 0)),
+        ];
+        let records = Column::with_validity(
+            Values::Struct {
+                fields: &fields,
+                len: 2,
+            },
+            &[0b1101],
+            0,
+        );
+        let list = Column::new(Values::List {
+            offsets: &[-1, 1, 4, 2],
+            child: (&records).into(),
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[1, 0, 1, -1, 3, 2],
+            values: (&list).into(),
+        });
+        let raw = Leaf::input(coded, 6);
+        let dated = Dated::leaf(raw.clone(), 6, Rc::new(Visit));
+        let packed = dated.records().unwrap();
+        assert_eq!(packed.offsets(), &[0, 3, 4, 7, 7, 7, 7]);
+        for i in 0..6 {
+            assert_eq!(packed.materialize(i), raw.materialize(i), "row {i}");
+        }
     }
 }

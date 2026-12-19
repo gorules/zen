@@ -204,7 +204,7 @@ impl<'a> TraceBatch<'a> {
         writer.begin(self.header(), self.context.row_seed(row), out);
         writer.records(
             &level,
-            &self.requests.row(row),
+            &self.requests.materialize_row(row),
             self.failures[row].as_deref().map(Some),
             self.mixed.get_or_init(|| batch::mixed_loops(&self.traces)),
             out,

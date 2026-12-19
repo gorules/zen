@@ -308,12 +308,7 @@ impl Array {
         }
     }
 
-    fn listed(
-        offsets: &[i32],
-        child: Dictionary,
-        valid: Option<(&[u64], usize)>,
-        positions: &[usize],
-    ) -> Option<Store> {
+    fn listed(column: &Column, child: Dictionary, positions: &[usize]) -> Option<Store> {
         if let Dictionary::Column(_) = child {
             return None;
         }
@@ -321,10 +316,9 @@ impl Array {
         ends.push(0i32);
         let mut items = Vec::new();
         for &p in positions {
-            let live = valid.is_none_or(|(bits, at)| Bits::get(bits, at + p));
-            if let (true, Some(a), Some(b)) = (live, offsets.get(p), offsets.get(p + 1)) {
-                let a = usize::try_from(*a).ok()?;
-                items.extend(a..usize::try_from(*b).ok()?.max(a));
+            if let Some((a, b)) = column.list_range(p) {
+                i32::try_from(items.len().checked_add(b - a)?).ok()?;
+                items.extend(a..b);
             }
             ends.push(i32::try_from(items.len()).ok()?);
         }
@@ -378,8 +372,8 @@ impl Array {
                 return array;
             }
         }
-        if let Values::List { offsets, child } = column.values {
-            if let Some(values) = Self::listed(offsets, child, column.validity, positions) {
+        if let Values::List { child, .. } = column.values {
+            if let Some(values) = Self::listed(column, child, positions) {
                 let valid = column.validity.map(|(bits, offset)| {
                     Bits::of(rows, |i| Bits::get(bits, offset + positions[i]))
                 });
@@ -390,35 +384,46 @@ impl Array {
                 };
             }
         }
-        let valid = column
-            .validity
-            .filter(|(bits, offset)| {
-                !Bits::full(bits, *offset, positions.iter().max().map_or(0, |m| m + 1))
-            })
-            .map(|(bits, offset)| Bits::of(rows, |i| Bits::get(bits, offset + positions[i])));
+        let valid = column.validity.and_then(|(bits, offset)| {
+            let selected = Bits::of(rows, |i| Bits::get(bits, offset + positions[i]));
+            (!Bits::full(&selected, 0, rows)).then_some(selected)
+        });
+        // A present cell outside a numeric buffer is explicit null.
+        // Substituting zero here would make it visible through a later
+        // record projection which supplies its own presence mask.
+        let cells = || Array {
+            values: Store::Any(
+                positions
+                    .iter()
+                    .map(|&p| super::materialize_native(*column, p))
+                    .collect(),
+            ),
+            valid: valid.clone(),
+            rows,
+        };
         let values = match column.values {
-            Values::Scaled { mant, scale } => Store::Scaled {
-                mant: positions
-                    .iter()
-                    .map(|&p| mant.get(p).copied().unwrap_or(0))
-                    .collect(),
-                scale: positions
-                    .iter()
-                    .map(|&p| scale.get(p).copied().unwrap_or(0))
-                    .collect(),
-            },
-            Values::I64(values) => Store::Scaled {
-                mant: positions
-                    .iter()
-                    .map(|&p| values.get(p).copied().unwrap_or(0))
-                    .collect(),
-                scale: vec![0; rows],
-            },
+            Values::Scaled { mant, scale } => {
+                let Some(mant) = gather_values(mant, positions) else {
+                    return cells();
+                };
+                let Some(scale) = gather_values(scale, positions) else {
+                    return cells();
+                };
+                Store::Scaled { mant, scale }
+            }
+            Values::I64(values) => {
+                let Some(mant) = gather_values(values, positions) else {
+                    return cells();
+                };
+                Store::Scaled {
+                    mant,
+                    scale: vec![0; rows],
+                }
+            }
             Values::Dec(values) => {
-                let values: Vec<Decimal> = positions
-                    .iter()
-                    .map(|&p| values.get(p).copied().unwrap_or_default())
-                    .collect();
+                let Some(values) = gather_values(values, positions) else {
+                    return cells();
+                };
                 Store::unpacked(&values).unwrap_or(Store::Dec(values))
             }
             Values::Bool { bits, offset } => {
@@ -438,27 +443,13 @@ impl Array {
                     match column.text(p) {
                         Some(text) => data.push_str(text),
                         None if !column.valid(p) => {}
-                        None => {
-                            return Array {
-                                values: Store::Any(
-                                    positions.iter().map(|&p| column.variable(p)).collect(),
-                                ),
-                                valid: None,
-                                rows,
-                            }
-                        }
+                        None => return cells(),
                     }
                     offsets.push(data.len() as i32);
                 }
                 Store::Text { offsets, data }
             }
-            _ => {
-                return Array {
-                    values: Store::Any(positions.iter().map(|&p| column.variable(p)).collect()),
-                    valid: None,
-                    rows,
-                }
-            }
+            _ => return cells(),
         };
         Array {
             values,
@@ -505,6 +496,42 @@ impl Array {
                 rows: positions.len(),
             },
             _ => Self::gather(&self.column(), positions),
+        }
+    }
+}
+
+fn gather_values<T: Copy>(values: &[T], positions: &[usize]) -> Option<Vec<T>> {
+    positions.iter().map(|&p| values.get(p).copied()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gathering_malformed_inline_lists_keeps_missing_numbers_null() {
+        let decimals = [Decimal::ONE, Decimal::ZERO];
+        for child in [
+            Dictionary::Scaled {
+                mant: &[1, 0],
+                scale: &[0, 0],
+                valid: None,
+            },
+            Dictionary::Dec {
+                values: &decimals,
+                valid: None,
+            },
+        ] {
+            let column = Column::new(Values::List {
+                offsets: &[0, 1, 4, 2, -1, 1],
+                child,
+            });
+            let positions = [2, 0, 1, 5, 1, 3, 4];
+            let array = Array::gather(&column, &positions);
+            assert!(matches!(array.store(), Store::List { .. }));
+            for (i, row) in positions.into_iter().enumerate() {
+                assert_eq!(array.column().variable(i), column.variable(row));
+            }
         }
     }
 }

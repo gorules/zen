@@ -42,9 +42,9 @@ impl Executor {
         let child = &child;
         for lane in Lanes::of(active) {
             let row = ctx.base + f.rows[lane] as usize;
-            let (a, b) = match list.range(row) {
+            let (a, b) = match list.list_range(row) {
                 Some(range) => range,
-                None if c.guarded && !list.valid(row) => (0, 0),
+                None if c.guarded => (0, 0),
                 None => continue,
             };
             let int = match (len, function, child.values) {
@@ -201,7 +201,7 @@ impl Executor {
                 let needle = needle.as_bytes();
                 for lane in Lanes::of(active & !done) {
                     let row = ctx.base + f.rows[lane] as usize;
-                    let Some((a, b)) = list.range(row) else {
+                    let Some((a, b)) = list.list_range(row) else {
                         continue;
                     };
                     let hit = (a..b).any(|i| child.valid(i) && child.bytes(i) == Some(needle));
@@ -562,7 +562,7 @@ impl Executor {
         };
         for lane in Lanes::of(active) {
             let row = base + f.rows[lane] as usize;
-            let item = column.range(row).and_then(|(start, end)| {
+            let item = column.list_range(row).and_then(|(start, end)| {
                 let n = start.checked_add(*index as usize)?;
                 (n < end && child.valid(n)).then_some(n)
             });
@@ -749,17 +749,21 @@ impl Executor {
             Some(Some(column)) if matches!(column.values, Values::Dict { values, .. } if values.len() <= Self::MEMO) =>
             {
                 let mut matched = [0u64; 4];
-                if let Values::Dict { values, .. } = column.values {
-                    for code in 0..values.len() {
-                        matched[code / 64] |=
-                            (values.equals(code, &k, context) as u64) << (code % 64);
-                    }
+                let Values::Dict { values, .. } = column.values else {
+                    unreachable!()
+                };
+                let len = values.len();
+                for code in 0..len {
+                    matched[code / 64] |= (values.equals(code, &k, context) as u64) << (code % 64);
                 }
                 let null = matches!(k, Variable::Null);
                 for lane in Lanes::of(active) {
                     let row = ctx.base + f.rows[lane] as usize;
                     let hit = match (column.valid(row), column.code(row)) {
-                        (true, Some(code)) => Bits::get(&matched, code),
+                        (true, Some(code)) if code < len => Bits::get(&matched, code),
+                        // A selection may address logical items past a short
+                        // buffer. Decode them just as a non-memoized load does.
+                        (true, Some(code)) => values.equals(code, &k, context),
                         _ => null,
                     };
                     word.put(lane, hit);
@@ -874,12 +878,9 @@ impl Executor {
             let hit = match list {
                 Some((column, child)) => {
                     let row = ctx.base + f.rows[lane] as usize;
-                    match (column.valid(row), column.range(row)) {
-                        (true, Some((from, to))) => {
-                            f.with(*a, lane, |needle| Self::scan(needle, &child, from, to))
-                        }
-                        _ => None,
-                    }
+                    column.list_range(row).and_then(|(from, to)| {
+                        f.with(*a, lane, |needle| Self::scan(needle, &child, from, to))
+                    })
                 }
                 None => None,
             };
@@ -915,7 +916,7 @@ impl Executor {
     fn scan(needle: &Variable, child: &Column, from: usize, to: usize) -> Option<bool> {
         let mut items = from..to;
         Some(match needle {
-            Variable::Null => items.any(|i| !child.valid(i)),
+            Variable::Null => items.any(|i| child.null(i)),
             Variable::Number(n) => items.any(|i| {
                 child.valid(i) && child.number(i).is_some_and(|x| Ops::same_number(&x, n))
             }),
@@ -1388,7 +1389,7 @@ impl Executor {
                 if let Some(child) = child {
                     for lane in Lanes::of(active) {
                         let row = index(f, lane);
-                        let Some((a, b)) = column.range(row) else {
+                        let Some((a, b)) = column.list_range(row) else {
                             slow.set(lane);
                             continue;
                         };
@@ -1401,17 +1402,6 @@ impl Executor {
                                         slow.set(lane);
                                         continue;
                                     }
-                                }
-                            }
-                            Values::Text { offsets: co, data } => {
-                                for i in a..b {
-                                    let text = co
-                                        .get(i)
-                                        .zip(co.get(i + 1))
-                                        .and_then(|(x, y)| data.get(*x as usize..*y as usize))
-                                        .unwrap_or_default();
-                                    let (x, y) = f.intern(text);
-                                    f.items.push(Item::Text(x, y));
                                 }
                             }
                             Values::Bool { bits, offset } => {
@@ -1440,6 +1430,15 @@ impl Executor {
                                     continue;
                                 }
                             },
+                            Values::Text { offsets: co, data }
+                                if co
+                                    .get(a)
+                                    .is_some_and(|&i| data.is_char_boundary(i as usize))
+                                    && Self::block(
+                                        f,
+                                        co.get(a..=b).map(|o| o.iter().map(|x| *x as i64)),
+                                        data.as_bytes(),
+                                    ) => {}
                             Values::Utf8 { offsets: co, data }
                                 if Self::block(
                                     f,
@@ -1452,7 +1451,10 @@ impl Executor {
                                     co.get(a..=b).map(|o| o.iter().copied()),
                                     data,
                                 ) => {}
-                            Values::Utf8 { .. } | Values::LargeUtf8 { .. } | Values::Strs(_) => {
+                            Values::Text { .. }
+                            | Values::Utf8 { .. }
+                            | Values::LargeUtf8 { .. }
+                            | Values::Strs(_) => {
                                 if (a..b).any(|i| child.text(i).is_none()) {
                                     slow.set(lane);
                                     continue;
@@ -1566,6 +1568,81 @@ mod dynamic_index {
     use crate::context::EvaluationContext;
     use crate::lane::{Column, Columns, LaneProgram, LaneRunner, Op, Values};
     use crate::scope::Scope;
+
+    #[test]
+    fn dictionary_equality_decodes_keys_outside_the_memoized_range() {
+        let numbers = Column::new(Values::I64(&[1, 2]));
+        let column = Column::new(Values::Dict {
+            keys: &[1, 0, 2, -1, 255, 256, 3],
+            values: (&numbers).into(),
+        });
+        let columns = Columns::new(7).column("x", column);
+        let context = EvaluationContext::default();
+        let mut vector = LaneRunner::new();
+        let mut scalar = LaneRunner::new();
+        for text in ["x == null", "x != null", "x == 2"] {
+            let plain = LaneProgram::standard(text).unwrap();
+            for program in [&plain, &plain.specialize_columns(&columns).unwrap()] {
+                let mut seen = 0;
+                vector.evaluate_columns(program, &context, &columns, |row, actual| {
+                    let scope = Scope::new(columns.row(row));
+                    let expected = scalar.evaluate_one(&plain, &context, &scope);
+                    assert_eq!(actual.unwrap(), expected.unwrap(), "{text} at {row}");
+                    seen += 1;
+                });
+                assert_eq!(seen, columns.rows);
+            }
+        }
+    }
+
+    #[test]
+    fn logical_spans_match_decoded_text_items_for_both_load_kinds() {
+        let text = Column::new(Values::Text {
+            offsets: &[0, 2, 3],
+            data: "éx",
+        });
+        let split = Column::new(Values::Text {
+            offsets: &[1, 1, 2],
+            data: "é",
+        });
+        let mut scalar = LaneRunner::new();
+        let mut vector = LaneRunner::new();
+        let context = EvaluationContext::default();
+        for child in [&text, &split] {
+            let list = Column::new(Values::List {
+                offsets: &[0, 1, 4, 1, -1, 2],
+                child: child.into(),
+            });
+            let dict = Column::new(Values::Dict {
+                keys: &[1, 0, 7, -1, 4, 2],
+                values: (&list).into(),
+            });
+            for column in [list, dict] {
+                let columns = Columns::new(7).column("a", column);
+                for expr in [
+                    "a",
+                    "len(a)",
+                    "len(a ?? [])",
+                    "null in a",
+                    "contains(a, '')",
+                    "map(a ?? [], #)",
+                    "count(a ?? [], # == null)",
+                ] {
+                    let plain = LaneProgram::standard(expr).unwrap();
+                    for program in [&plain, &plain.specialize_columns(&columns).unwrap()] {
+                        let mut seen = 0;
+                        vector.evaluate_columns(program, &context, &columns, |row, actual| {
+                            let scope = Scope::new(columns.row(row));
+                            let expected = scalar.evaluate_one(&plain, &context, &scope);
+                            assert_eq!(actual.ok(), expected.ok(), "{expr} at {row}");
+                            seen += 1;
+                        });
+                        assert_eq!(seen, columns.rows);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn dynamic_receivers_honor_offsets_masks_and_row_order() {

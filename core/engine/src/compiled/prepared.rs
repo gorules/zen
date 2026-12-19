@@ -1,54 +1,123 @@
+use crate::compiled::census::Census;
 use crate::compiled::content::Content;
 use crate::compiled::decision::CompiledDecision;
-use crate::compiled::policy::artifact::Artifact as EvalArtifact;
-use crate::loader::DynamicLoader;
-use crate::model::GraphContent;
-use crate::policy::raw::PolicyDocument;
+use crate::loader::{DynamicLoader, LoaderError, LoaderResponse, MemoryLoader};
+use crate::model::{DecisionContent, GraphContent};
 use ahash::HashMap;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Default)]
-pub(crate) struct Prepared {
-    graphs: Mutex<HashMap<Arc<str>, Kept>>,
+// Only MemoryLoader guarantees that get observes exactly what load would.
+// Other loaders may expose a different snapshot via load_sync.
+#[derive(Clone, Copy)]
+pub(super) enum Loader<'a> {
+    Memory(&'a MemoryLoader),
+    Dynamic(&'a DynamicLoader),
 }
 
+impl<'a> Loader<'a> {
+    pub(super) fn new(loader: &'a DynamicLoader) -> Self {
+        match loader.downcast_ref::<MemoryLoader>() {
+            Some(memory) => Self::Memory(memory),
+            None => Self::Dynamic(loader),
+        }
+    }
+
+    pub(super) async fn load(self, key: &str) -> LoaderResponse {
+        match self {
+            Self::Memory(memory) => {
+                Census::domain("memory loader reads", 1, 0);
+                memory
+                    .get(key)
+                    .ok_or_else(|| LoaderError::NotFound(key.to_owned()))
+            }
+            Self::Dynamic(loader) => {
+                Census::domain("async loader reads", 1, 0);
+                loader.load(key).await
+            }
+        }
+    }
+
+    // Each unchanged document proves the next lookup is still required.
+    // Stop at the first difference, including a failure or a change of kind.
+    pub(super) async fn changed<'d>(self, imports: &'d [Document]) -> Option<Replay<'d>> {
+        for (index, (key, source)) in imports.iter().enumerate() {
+            let current = self.load(key).await;
+            let same = match (source.as_ref(), current.as_deref()) {
+                (DecisionContent::Policy(a), Ok(DecisionContent::Policy(b))) => {
+                    Arc::ptr_eq(&a.0, &b.0)
+                }
+                (DecisionContent::Graph(a), Ok(DecisionContent::Graph(b))) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if !same {
+                Census::domain("import invalidation", index + 1, 0);
+                return Some(Replay {
+                    prefix: &imports[..index],
+                    changed: Some(current),
+                });
+            }
+        }
+        None
+    }
+}
+
+pub(super) type Document = (Arc<str>, Arc<DecisionContent>);
+
+// Discovery follows the same order up to and including the changed key.
+// Supply these exact answers, even if another invocation has since started.
+#[derive(Default)]
+pub(super) struct Replay<'a> {
+    prefix: &'a [Document],
+    changed: Option<LoaderResponse>,
+}
+
+impl Replay<'_> {
+    pub(super) async fn next(&mut self, loader: Loader<'_>, key: &str) -> LoaderResponse {
+        if let Some(((path, content), rest)) = self.prefix.split_first() {
+            debug_assert_eq!(path.as_ref(), key);
+            self.prefix = rest;
+            return Ok(content.clone());
+        }
+        match self.changed.take() {
+            Some(answer) => answer,
+            None => loader.load(key).await,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Prepared {
+    graphs: Mutex<HashMap<Arc<str>, Arc<Kept>>>,
+}
+
+// Prepared code is independent of live dictionary imports. A linked program
+// refers weakly to these handles, including when a graph calls itself.
 #[derive(Debug)]
-struct Kept {
-    source: Arc<GraphContent>,
-    ready: Arc<Content>,
+pub(super) struct Kept {
+    pub(super) source: Arc<GraphContent>,
+    pub(super) ready: Arc<Content>,
 }
 
 impl Prepared {
-    pub async fn graph(
-        &self,
-        key: &str,
-        source: Arc<GraphContent>,
-        loader: &DynamicLoader,
-    ) -> Arc<Content> {
-        if let Some(ready) = self.kept(key, &source) {
-            return ready;
+    pub(super) fn graph(&self, key: &str, source: Arc<GraphContent>) -> Arc<Kept> {
+        if let Ok(graphs) = self.graphs.lock() {
+            if let Some(kept) = graphs.get(key) {
+                if Arc::ptr_eq(&kept.source, &source) {
+                    return kept.clone();
+                }
+            }
         }
         let mut nested = Content::of(&source);
         nested.subdecision = true;
-        let ready = Content::loaded(Arc::new(nested), loader).await;
-        if !ready.schemas_failed() {
-            if let Ok(mut graphs) = self.graphs.lock() {
-                graphs.insert(
-                    Arc::from(key),
-                    Kept {
-                        source,
-                        ready: ready.clone(),
-                    },
-                );
-            }
+        nested.prepare();
+        let kept = Arc::new(Kept {
+            source,
+            ready: Arc::new(nested),
+        });
+        if let Ok(mut graphs) = self.graphs.lock() {
+            graphs.insert(Arc::from(key), kept.clone());
         }
-        ready
-    }
-
-    fn kept(&self, key: &str, source: &Arc<GraphContent>) -> Option<Arc<Content>> {
-        let graphs = self.graphs.lock().ok()?;
-        let kept = graphs.get(key)?;
-        Arc::ptr_eq(&kept.source, source).then(|| kept.ready.clone())
+        kept
     }
 }
 
@@ -76,59 +145,5 @@ impl Decisions {
             decisions.insert(Arc::from(key), decision.clone());
         }
         decision
-    }
-}
-
-type Documents = Vec<(Arc<str>, Arc<PolicyDocument>)>;
-
-#[derive(Default)]
-pub(crate) struct Policies {
-    artifacts: Mutex<HashMap<Arc<str>, KeptPolicy>>,
-}
-
-struct KeptPolicy {
-    documents: Documents,
-    artifact: Option<Arc<EvalArtifact>>,
-}
-
-impl std::fmt::Debug for Policies {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Policies").finish_non_exhaustive()
-    }
-}
-
-impl Policies {
-    pub fn artifact(
-        &self,
-        key: &str,
-        documents: Documents,
-        build: impl FnOnce(&Documents) -> Option<Arc<EvalArtifact>>,
-    ) -> Option<Arc<EvalArtifact>> {
-        if let Ok(artifacts) = self.artifacts.lock() {
-            if let Some(kept) = artifacts.get(key) {
-                if Self::same(&kept.documents, &documents) {
-                    return kept.artifact.clone();
-                }
-            }
-        }
-        let artifact = build(&documents);
-        if let Ok(mut artifacts) = self.artifacts.lock() {
-            artifacts.insert(
-                Arc::from(key),
-                KeptPolicy {
-                    documents,
-                    artifact: artifact.clone(),
-                },
-            );
-        }
-        artifact
-    }
-
-    fn same(kept: &Documents, loaded: &Documents) -> bool {
-        kept.len() == loaded.len()
-            && kept
-                .iter()
-                .zip(loaded)
-                .all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y))
     }
 }

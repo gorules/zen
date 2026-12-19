@@ -3,87 +3,62 @@
 //! the same field always receives a different register, including in-place
 //! policy writes. Only the last visible version escapes the block.
 mod branches;
-pub(in crate::compiled::runtime) use branches::Branch;
+pub(in crate::compiled::runtime) use branches::{Branch, Masked};
 
 use super::scratch::Bound;
 use super::*;
 use crate::compiled::leaf::{Bits, Leaf};
 use ahash::{HashMap, HashSet};
-use smallvec::SmallVec;
-use zen_expression::lane::Binding;
 use zen_types::path::DotPath;
 
-pub(super) type Reg = usize;
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Reg(pub(super) usize);
 
-// Lane's site indices and specialization keys are different namespaces.
-// Both point into the same compact argument vector.
+// A physical argument is just the register for each distinct read. Site
+// indices, length proofs and hint mappings stay on the expression.
 pub(super) struct Arguments {
-    pub columns: Vec<(Key, Reg)>,
-    sites: Vec<Binding>,
-    hints: Vec<Binding>,
+    columns: Box<[Reg]>,
 }
 
 impl Arguments {
-    pub fn link(program: &LaneProgram, mut resolve: impl FnMut(&str) -> Reg) -> Self {
-        let p = program.program();
-        let mut columns = Vec::<(Key, Reg)>::new();
-        let mut sites = Vec::with_capacity(p.sites as usize);
-        for key in p.read_sites() {
-            let Some(key) = key else {
-                sites.push(Binding::Row);
-                continue;
-            };
-            let index = columns
-                .iter()
-                .position(|(k, _)| &**k == key)
-                .unwrap_or_else(|| {
-                    columns.push((Key::from(key), resolve(key)));
-                    columns.len() - 1
-                });
-            sites.push(Binding::Column(index));
-        }
-        let hints = p
-            .keys
-            .iter()
-            .map(|key| {
-                columns
-                    .iter()
-                    .position(|(k, _)| &**k == key.as_str())
-                    .map_or(Binding::Row, Binding::Column)
-            })
-            .collect();
+    pub fn link(
+        program: expression::ColumnExpression<'_>,
+        resolve: impl FnMut(&str) -> Reg,
+    ) -> Self {
         Self {
-            columns,
-            sites,
-            hints,
+            columns: program.reads().map(resolve).collect(),
         }
+    }
+
+    pub fn columns(&self) -> &[Reg] {
+        &self.columns
     }
 
     pub fn evaluate<'a>(
         &self,
         kernel: &mut Kernel<'_, 'a>,
-        program: &LaneProgram,
+        program: &Expression,
         file: &File<'a>,
         selection: Option<&[usize]>,
         stage: usize,
         suppress: bool,
     ) -> Vec<Leaf<'a>> {
-        let leaves: SmallVec<[(&str, Leaf<'a>); 4]> = self
-            .columns
-            .iter()
-            .map(|(key, reg)| (key.as_ref(), file.get(*reg).clone()))
-            .collect();
         kernel.evaluate(
             program,
-            &leaves,
-            &self.sites,
-            Some(&self.hints),
-            &Bound::blank(file.rows),
-            selection,
+            kernel::Inputs::Registers(file, self),
+            &Bound::blank(file.rows, selection),
             stage,
             suppress,
         )
     }
+}
+
+#[derive(Clone, Copy)]
+enum StoreMode {
+    Direct,
+    Merge(Option<Reg>),
+    Nested,
 }
 
 struct Store {
@@ -93,7 +68,7 @@ struct Store {
     publish: Option<Reg>,
     // A top-level patch reads the old field even if the expression does
     // not. Merge before any subsequent read, including equality and nulls.
-    merge: Option<Reg>,
+    mode: StoreMode,
 }
 
 pub(super) struct Issue {
@@ -103,17 +78,33 @@ pub(super) struct Issue {
     // stage bindings. They share the same versions, stores and lifetime.
     stages: Vec<Arguments>,
     outputs: Vec<Store>,
+    group_patch: bool,
     retire: Vec<Reg>,
 }
 
 #[derive(Default)]
+struct Linear {
+    reject: bool,
+    objects: layout::Slots,
+    separate: layout::Slots,
+    overwritten: smallvec::SmallVec<[(usize, Reg); 2]>,
+}
+
+#[derive(Default)]
 pub(super) struct Block {
+    admission: layout::Site<Linear>,
+    operands: layout::Site<layout::Reads>,
+    pub probes: observation::ProbePlan,
+    pub inplace: bool,
     imports: HashMap<Key, Reg>,
     optional: HashSet<Reg>,
+    // A non-optional merge has a live register even when its value is
+    // absent. Otherwise only an exact optional import forces staged issue.
+    guards: Vec<(usize, Option<Vec<Key>>)>,
     missing: Option<Reg>,
     // Guard the assumptions used to resolve paths before executing Lane.
     destinations: HashMap<Key, bool>,
-    ancestors: HashSet<Key>,
+    ancestors: HashSet<Prefix>,
     retain: HashSet<Key>,
     pub issues: Vec<Issue>,
     registers: usize,
@@ -124,6 +115,23 @@ pub(super) struct Block {
     exports: HashMap<Key, Reg>,
     repeated: bool,
     dotted_patch: bool,
+}
+
+// Independent stores may be selected in advance, in publication order.
+// This controls only export from the completed register file. Every issue,
+// conditional merge, intermediate read and observation still runs.
+pub(super) struct Exports(Vec<(Key, Reg)>);
+
+impl Exports {
+    pub fn selected(&self, fields: &bindings::Projection) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|(key, _)| fields.includes(key))
+                .cloned()
+                .collect(),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -137,7 +145,7 @@ struct Allocator {
 
 impl Allocator {
     fn alloc(&mut self) -> Reg {
-        let reg = self.last.len();
+        let reg = Reg(self.last.len());
         self.last.push(self.plan.issues.len());
         reg
     }
@@ -153,7 +161,7 @@ impl Allocator {
                     .map(|&reg| (reg, &key[at + 1..]))
             });
             let reg = if let Some((base, tail)) = parent {
-                self.last[base] = self.plan.issues.len();
+                self.last[base.0] = self.plan.issues.len();
                 let reg = self.alloc();
                 project.push((base, Key::from(tail), reg));
                 reg
@@ -175,41 +183,19 @@ impl Allocator {
             self.reads.insert(Key::from(key), reg);
             reg
         };
-        self.last[reg] = self.plan.issues.len();
+        self.last[reg.0] = self.plan.issues.len();
         reg
     }
 
-    fn push(&mut self, op: &Instruction, receivers: &[Key]) -> bool {
-        let step = &op.step;
-        let Op::Compute(c) = &step.op else {
-            return false;
-        };
-        let p = c.program.program();
-        if step.src.direct().is_none()
-            || step.select.is_some()
-            || step.map.is_some()
-            || step.gate.is_some()
-            || step.history
-            || step.remember.is_some()
-            || !step.needs.is_empty()
-            || !step.expose.is_empty()
-            || step.publish.path.is_some()
-            || step.terminal
-            || p.needs_scope()
-            || p.shared_writes
-            || p.draws
-            || !p.timeless()
-            || c.outputs.len() != p.output_count()
-            || c.outputs.iter().any(|path| {
-                path.split('.').any(str::is_empty)
-                    || receivers
-                        .iter()
-                        .any(|r| r.is_empty() || DotPath::overlaps(path, r))
-            })
-        {
+    fn push(&mut self, op: &Instruction) -> bool {
+        if !op.schedule.linear() {
             return false;
         }
-        let mode = step.publish.mode;
+        let step = &op.step;
+        let Op::Compute(c) = &step.action.op else {
+            unreachable!("linear schedule");
+        };
+        let mode = step.action.publish.mode;
         if mode != Write::Replace
             && (self.plan.dotted_patch
                 && c.outputs.iter().any(|k| self.plan.exports.contains_key(k))
@@ -231,21 +217,23 @@ impl Allocator {
         // computed receiver or forwarding a recursively merged patch calls
         // for a publication boundary. Reads *below* a result are projections.
         let fields = &self.plan.exports;
-        if p.reads()
-            .any(|k| k.is_empty() || fields.keys().any(|w| DotPath::under(w, k)))
+        if c.program
+            .reads()
+            .any(|k| fields.keys().any(|w| DotPath::under(w, k)))
             || mode != Write::Replace
                 && c.outputs.iter().any(|k| {
                     fields.keys().any(|w| DotPath::nested(w, k))
                         || (mode == Write::Patch
-                            && (!op.stages.is_empty() || k.contains('.'))
+                            && (op.fusion.is_some() || k.contains('.'))
                             && fields.contains_key(k))
                 })
         {
             return false;
         }
         let mut project = Vec::new();
-        let inputs = Arguments::link(&c.program, |key| self.read(key, &mut project));
-        debug_assert!(!p.needs_rows(&inputs.sites));
+        let inputs = Arguments::link(c.program.columns().expect("linear inputs"), |key| {
+            self.read(key, &mut project)
+        });
         if !self.plan.replace {
             self.plan.retain.extend(step.retain.iter().cloned());
         }
@@ -261,28 +249,31 @@ impl Allocator {
         let mut stages = Vec::new();
         let guarded = mode == Write::Patch
             && !self.plan.replace
-            && !op.stages.is_empty()
+            && op.fusion.is_some()
             && c.outputs.iter().any(|k| !k.contains('.'));
+        let mut group_patch = false;
         for (i, key) in c.outputs.iter().enumerate() {
             if guarded {
-                let Op::Compute(stage) = &op.stages[i].op else {
+                let Op::Compute(stage) = &op.stages()[i].action.op else {
                     unreachable!()
                 };
-                stages.push(Arguments::link(&stage.program, |k| {
-                    self.read(k, &mut project)
-                }));
+                stages.push(Arguments::link(
+                    stage.program.columns().expect("fused inputs"),
+                    |k| self.read(k, &mut project),
+                ));
             }
             let dotted = mode == Write::Patch && key.contains('.');
             self.plan.dotted_patch |= dotted;
             if !self.plan.replace {
-                for (at, _) in key.match_indices('.') {
-                    self.plan.ancestors.insert(Key::from(&key[..at]));
-                }
+                self.plan.ancestors.extend(Prefix::ancestors(key));
                 *self.plan.destinations.entry(key.clone()).or_default() |= dotted;
             }
-            let merge = if mode == Write::Patch && !dotted {
-                if let Some(&old) = self.reads.get(key) {
-                    self.last[old] = self.plan.issues.len();
+            let store = if dotted {
+                group_patch = op.fusion.is_none();
+                StoreMode::Nested
+            } else if mode == Write::Patch {
+                let merge = if let Some(&old) = self.reads.get(key) {
+                    self.last[old.0] = self.plan.issues.len();
                     Some(old)
                 } else if !self.plan.replace {
                     // A patch-only input absent from the external schema has
@@ -292,9 +283,10 @@ impl Allocator {
                     Some(reg)
                 } else {
                     None
-                }
+                };
+                StoreMode::Merge(merge)
             } else {
-                None
+                StoreMode::Direct
             };
             let reg = self.alloc();
             self.reads.retain(|path, _| !DotPath::nested(path, key));
@@ -303,21 +295,38 @@ impl Allocator {
             self.plan.repeated |= !first;
             outputs.push(Store {
                 reg,
-                merge,
+                mode: store,
                 publish: first.then_some(reg),
             });
+        }
+        if guarded {
+            let mut paths = Some(Vec::new());
+            for (store, key) in outputs.iter().zip(&c.outputs) {
+                if let StoreMode::Merge(Some(reg)) = store.mode {
+                    if !self.plan.optional.contains(&reg) {
+                        paths = None;
+                        break;
+                    }
+                    paths.as_mut().unwrap().push(key.clone());
+                }
+            }
+            self.plan.guards.push((self.plan.issues.len(), paths));
         }
         self.plan.issues.push(Issue {
             project,
             inputs,
             stages,
             outputs,
+            group_patch,
             retire: vec![],
         });
         true
     }
 
     fn finish(mut self, code: &[Instruction]) -> Block {
+        self.plan.probes = observation::ProbePlan::link(code.iter().flat_map(Instruction::sources));
+        self.plan.inplace =
+            code[0].step.plan.input.direct().0 == code.last().unwrap().step.action.dst;
         self.plan.registers = self.last.len();
         for (issue, op) in self
             .plan
@@ -326,7 +335,7 @@ impl Allocator {
             .zip(code)
             .skip(self.plan.visible)
         {
-            let Op::Compute(c) = &op.step.op else {
+            let Op::Compute(c) = &op.step.action.op else {
                 unreachable!()
             };
             for (store, key) in issue.outputs.iter_mut().zip(&c.outputs) {
@@ -336,11 +345,11 @@ impl Allocator {
             }
         }
         for &reg in self.plan.exports.values() {
-            self.last[reg] = usize::MAX;
+            self.last[reg.0] = usize::MAX;
         }
         for (reg, last) in self.last.into_iter().enumerate() {
             if let Some(issue) = self.plan.issues.get_mut(last) {
-                issue.retire.push(reg);
+                issue.retire.push(Reg(reg));
             }
         }
         self.plan
@@ -348,7 +357,7 @@ impl Allocator {
 }
 
 impl Block {
-    pub fn link(code: &mut [Instruction], receivers: &[Key]) {
+    pub fn link(code: &mut [Instruction]) {
         let mut pc = 0;
         while pc < code.len() {
             let mut alloc = Allocator::default();
@@ -357,13 +366,14 @@ impl Block {
                 if end != pc {
                     let prev = &code[end - 1].step;
                     if prev.fork
-                        || op.step.src.direct() != Some(prev.dst)
-                        || (op.step.dst != prev.dst && !op.release.contains(&prev.dst))
+                        || op.step.action.src.direct() != Some(prev.action.dst)
+                        || (op.step.action.dst != prev.action.dst
+                            && !op.release.contains(&prev.action.dst))
                     {
                         break;
                     }
                 }
-                if !alloc.push(op, receivers) {
+                if !alloc.push(op) {
                     break;
                 }
                 end += 1;
@@ -378,43 +388,212 @@ impl Block {
         }
     }
 
-    pub fn accepts(&self, data: &Data<'_>) -> bool {
+    fn layout(&self, data: &Data<'_>) -> layout::Bound<Linear> {
+        self.admission.bind(&data.fields, || {
+            let mut plan = Linear::default();
+            let mut scanned = 0;
+            for (slot, (key, _)) in data.fields.iter().enumerate() {
+                scanned += 1;
+                if self.ancestors.contains(key.as_ref())
+                    || self.destinations.get(key) == Some(&true)
+                    || key.match_indices('.').any(|(at, _)| {
+                        self.destinations.contains_key(&key[..at])
+                            || self.retain.contains(&key[..at])
+                    })
+                {
+                    plan.reject = true;
+                    break;
+                }
+                if !self.replace {
+                    if let Some(&reg) = self.exports.get(key) {
+                        // One final register cannot fill two old positions.
+                        // Duplicate hand-built declarations must retain the
+                        // separate first-store and last-read semantics.
+                        if self.dotted_patch || data.fields.first_slot(key) != Some(slot) {
+                            plan.reject = true;
+                            break;
+                        }
+                        plan.overwritten.push((slot, reg));
+                    }
+                }
+                if self.retain.iter().any(|path| DotPath::within(path, key)) {
+                    plan.objects.push(slot);
+                }
+            }
+            if !plan.reject {
+                for (issue, paths) in &self.guards {
+                    if paths.as_ref().is_none_or(|keys| {
+                        keys.iter().any(|key| data.fields.last_slot(key).is_some())
+                    }) {
+                        plan.separate.push(*issue);
+                    }
+                }
+            }
+            layout::count("linear fields scanned", scanned);
+            plan
+        })
+    }
+
+    fn admit(&self, data: &Data<'_>, selected: Option<&[usize]>) -> Option<layout::Bound<Linear>> {
+        if data.nulls.is_some()
+            || data.tracking.is_some()
+            || self.dotted_patch && !self.replace && data.order.is_some()
+        {
+            return None;
+        }
         if let Some(root) = data.root() {
-            // An opaque record can supply read-only imports. An array or
-            // scalar may require Lane's receiver fault under a row mask.
+            // An opaque record can supply read-only imports. Only the
+            // active receivers can fault on an ordinary Lane name read.
+            let irregular = |i| root.read().shape(i).irregular();
             if !self.replace
                 || !self.destinations.is_empty()
                 || data.fields.len() != 1
-                || (0..data.rows)
-                    .any(|i| !matches!(root.get(i), Variable::Object(_) | Variable::Null))
+                || selected.map_or_else(
+                    || (0..data.rows).any(irregular),
+                    |at| at.iter().copied().any(irregular),
+                )
             {
-                return false;
+                return None;
             }
         }
-        if data.nulls.is_some()
-            || data.tracking.is_some()
-            || self.dotted_patch
-                && !self.replace
-                && (data.order.is_some()
-                    || data
-                        .fields
-                        .iter()
-                        .any(|(k, _)| self.exports.contains_key(k)))
-        {
-            return false;
-        }
-        // Only disjoint fresh patch fields may forward the raw Lane value
-        // through a fused wire. Assignments can overwrite an exact column,
-        // but never bypass insertion through an existing receiver.
-        !data.fields.iter().any(|(key, leaf)| {
-            self.ancestors.contains(key)
-                || self.destinations.get(key) == Some(&true)
-                || key.match_indices('.').any(|(at, _)| {
-                    self.destinations.contains_key(&key[..at]) || self.retain.contains(&key[..at])
-                })
-                || leaf.reconstructs_object()
-                    && self.retain.iter().any(|path| DotPath::within(path, key))
+        let plan = self.layout(data);
+        (!plan.reject
+            && !plan
+                .objects
+                .iter()
+                .any(|&i| data.fields[i].1.reconstructs_object()))
+        .then_some(plan)
+    }
+}
+
+// Admission consumes the actual selection. Only a dense writer can use
+// its guarded prefix in place of a block layout. The same index is lent
+// to imports, probes and publication for the lifetime of this issue.
+enum Access<'s> {
+    Independent(layout::Bound<Linear>),
+    Indexed(&'s mut bindings::Index),
+}
+
+pub(super) struct BoundBlock<'p, 'a, 's> {
+    code: &'p [Instruction],
+    block: &'p Block,
+    input: Data<'a>,
+    access: Access<'s>,
+}
+
+impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
+    pub fn bind(
+        code: &'p [Instruction],
+        input: &mut Data<'a>,
+        selected: Option<&Rc<[usize]>>,
+        ownership: plan::Ownership,
+        scope: Option<&'s mut bindings::Scope>,
+    ) -> Option<Self> {
+        let block = code.first()?.block.as_deref()?;
+        let code = &code[..block.issues.len()];
+        let index = scope
+            .filter(|_| selected.is_none() && !block.replace && block.optional.is_empty())
+            .and_then(|scope| scope.refresh(input));
+        let access = match index {
+            Some(index) => Access::Indexed(index),
+            None => {
+                let Some(layout) = block.admit(input, selected.map(AsRef::as_ref)) else {
+                    layout::count("linear layout rejected", 1);
+                    return None;
+                };
+                Access::Independent(layout)
+            }
+        };
+        let input = match selected {
+            Some(rows) => input.pick(rows),
+            None if ownership.transfers() => std::mem::replace(input, Data::empty(0)),
+            None => input.clone(),
+        };
+        Some(Self {
+            code,
+            block,
+            input,
+            access,
         })
+    }
+
+    pub fn input(&self) -> &Data<'a> {
+        &self.input
+    }
+
+    pub fn into_input(self) -> Data<'a> {
+        self.input
+    }
+
+    pub fn code(&self) -> &'p [Instruction] {
+        self.code
+    }
+
+    pub fn open(
+        mut self,
+        view: &mut observation::View<'a>,
+        host: &dyn Host,
+        trace: bool,
+        enhanced: bool,
+        scratch: &mut Scratch<'a>,
+    ) -> (Live<'p, 'a, 's>, Option<observation::Probes<'a>>) {
+        if matches!(self.code[0].step.plan.input, plan::Input::Join(..)) {
+            self.input = execute::joined(self.input, view);
+        }
+        let (plan, index) = match self.access {
+            Access::Independent(plan) => (Some(plan), None),
+            Access::Indexed(index) => (None, Some(index)),
+        };
+        let probes = (trace && self.block.probes.needed(view)).then(|| {
+            observation::Probes::open(
+                &self.block.probes,
+                &self.input,
+                &self.input,
+                view,
+                index.as_deref(),
+                host,
+                enhanced,
+            )
+        });
+        let live = self.block.open(self.code, self.input, plan, index, scratch);
+        (live, probes)
+    }
+}
+
+pub(super) fn width(op: &Instruction) -> usize {
+    let file = op.step.inputs.as_ref().map_or(0, |layout| layout.width);
+    let straight = op.block.as_ref().map_or(0, |b| b.registers);
+    let masked = op.branch.as_ref().map_or(0, |b| b.registers);
+    file.max(straight).max(masked)
+}
+
+#[derive(Default)]
+pub(super) struct Scratch<'a> {
+    width: usize,
+    values: Vec<Option<Leaf<'a>>>,
+}
+
+impl<'a> Scratch<'a> {
+    pub fn plan(&mut self, width: usize) {
+        self.width = self.width.max(width);
+    }
+
+    fn open(&mut self, rows: usize, count: usize) -> File<'a> {
+        let mut values = std::mem::take(&mut self.values);
+        scratch::reserve(
+            &mut values,
+            count.max(self.width),
+            "register storage allocated",
+            "register storage reused",
+        );
+        values.resize_with(count, || None);
+        File { rows, values }
+    }
+
+    pub fn release(&mut self, mut file: File<'a>) {
+        // Discard optional imports and live registers even on a fault.
+        file.values.clear();
+        self.values = file.values;
     }
 }
 
@@ -425,57 +604,54 @@ pub(super) struct File<'a> {
 
 impl<'a> File<'a> {
     pub fn get(&self, reg: Reg) -> &Leaf<'a> {
-        self.values[reg].as_ref().expect("retired column register")
+        self.values[reg.0]
+            .as_ref()
+            .expect("retired column register")
     }
 
     fn take(&mut self, reg: Reg) -> Leaf<'a> {
-        self.values[reg].take().expect("retired column register")
-    }
-
-    fn inputs(data: &Data<'a>, imports: &HashMap<Key, Reg>, count: usize) -> Self {
-        let mut values = vec![None; count];
-        for (key, field) in &data.fields {
-            if let Some(&reg) = imports.get(key) {
-                values[reg] = Some(field.clone());
-            }
-        }
-        Self {
-            rows: data.rows,
-            values,
-        }
+        self.values[reg.0].take().expect("retired column register")
     }
 
     fn bind(
         data: &Data<'a>,
+        site: &layout::Site<layout::Reads>,
         imports: &HashMap<Key, Reg>,
         optional: &HashSet<Reg>,
         missing: Option<Reg>,
         registers: usize,
         index: Option<&bindings::Index>,
+        scratch: &mut Scratch<'a>,
     ) -> Self {
-        let mut file = if index.is_some() {
+        let mut file = scratch.open(data.rows, registers);
+        let values = &mut file.values;
+        if let Some(index) = index {
             Census::domain("writer register imports", imports.len(), 0);
-            Self {
-                rows: data.rows,
-                values: vec![None; registers],
+            for (key, &reg) in imports {
+                if !optional.contains(&reg) {
+                    values[reg.0] = Some(index.bind_field(data, key));
+                    #[cfg(test)]
+                    inspect::column(inspect::ColumnEvent::Bind(key.clone(), reg));
+                }
             }
         } else {
-            Self::inputs(data, imports, registers)
-        };
-        let values = &mut file.values;
-        for (key, &reg) in imports {
-            if values[reg].is_none() {
-                if optional.contains(&reg) {
+            // This map is frozen at link time. Positions have its iteration
+            // order, including missing and opaque-member operands.
+            let reads = site.bind(&data.fields, || {
+                layout::count("register positions bound", imports.len());
+                imports.keys().map(|key| data.resolve(key)).collect()
+            });
+            for ((key, &reg), read) in imports.iter().zip(reads.iter()) {
+                if !matches!(read, data::Read::Field(_)) && optional.contains(&reg) {
                     continue;
                 }
-                // Resolve structural projections or absent paths once.
-                values[reg] = Some(index.map_or_else(|| data.read(key), |i| i.read(data, key)));
+                values[reg.0] = Some(data.materialize_operand(key, read));
+                #[cfg(test)]
+                inspect::column(inspect::ColumnEvent::Bind(key.clone(), reg));
             }
-            #[cfg(test)]
-            inspect::column(inspect::ColumnEvent::Bind(key.clone(), reg));
         }
         if let Some(reg) = missing {
-            values[reg] = Some(data::absent(data.rows));
+            values[reg.0] = Some(data::absent(data.rows));
         }
         file
     }
@@ -484,23 +660,67 @@ impl<'a> File<'a> {
 // Untouched columns have no register traffic. Keep them only when the
 // function's next consumer can see them. Remove overwritten payloads now,
 // retaining positions and, only for sparse updates, their presence masks.
-pub(super) struct Live<'a> {
+pub(super) struct Live<'p, 'a, 's> {
+    block: &'p Block,
+    code: &'p [Instruction],
+    index: Option<&'s mut bindings::Index>,
     file: File<'a>,
     carry: Data<'a>,
-    overwritten: Vec<(usize, Key)>,
-    indexed: bool,
+    overwritten: smallvec::SmallVec<[(usize, Key, Reg); 2]>,
+    separate: layout::Slots,
+}
+
+impl<'a> Live<'_, 'a, '_> {
+    pub fn parts(&self, i: usize) -> usize {
+        if self.separate.binary_search(&i).is_ok() {
+            self.block.issues[i].stages.len()
+        } else {
+            1
+        }
+    }
+
+    pub fn issue(
+        &mut self,
+        i: usize,
+        part: Option<usize>,
+        kernel: &mut Kernel<'_, 'a>,
+        active: Option<&Rc<[usize]>>,
+    ) -> observation::Writes<'a> {
+        let (block, code) = (self.block, self.code);
+        let op = &code[i];
+        let step = part.map_or(&op.step, |n| &op.stages()[n]);
+        block.issue(i, part, self, step, kernel, active)
+    }
+
+    pub fn publish(self, scratch: &mut Scratch<'a>, demand: Option<&bindings::Return>) -> Data<'a> {
+        self.block.publish(self, scratch, demand)
+    }
+
+    pub fn discard(self, scratch: &mut Scratch<'a>) {
+        scratch.release(self.file);
+    }
 }
 
 impl Block {
-    pub fn open<'a>(&self, data: Data<'a>, index: Option<&bindings::Index>) -> Live<'a> {
+    fn open<'p, 'a, 's>(
+        &'p self,
+        code: &'p [Instruction],
+        data: Data<'a>,
+        plan: Option<layout::Bound<Linear>>,
+        index: Option<&'s mut bindings::Index>,
+        scratch: &mut Scratch<'a>,
+    ) -> Live<'p, 'a, 's> {
         let file = File::bind(
             &data,
+            &self.operands,
             &self.imports,
             &self.optional,
             self.missing,
             self.registers,
-            index,
+            index.as_deref(),
+            scratch,
         );
+        Census::movement("register block", file.rows, 0);
         // Independent exact assignments keep their existing positions.
         // Leave the carry intact and commit by slot at the block boundary.
         if index.is_some() {
@@ -508,8 +728,11 @@ impl Block {
             return Live {
                 file,
                 carry: data,
-                overwritten: Vec::new(),
-                indexed: true,
+                overwritten: Default::default(),
+                separate: Default::default(),
+                block: self,
+                code,
+                index,
             };
         }
         let mut carry = if self.replace {
@@ -517,11 +740,12 @@ impl Block {
         } else {
             data
         };
-        let mut overwritten = Vec::new();
+        let mut overwritten = smallvec::SmallVec::<[(usize, Key, Reg); 2]>::new();
         let mut ordered = self.repeated;
-        for (i, (key, leaf)) in carry.fields.iter().enumerate() {
-            if self.exports.contains_key(key) {
-                overwritten.push((i, key.clone()));
+        if let Some(plan) = &plan {
+            for &(slot, reg) in &plan.overwritten {
+                let (key, leaf) = &carry.fields[slot];
+                overwritten.push((slot, key.clone(), reg));
                 ordered |= leaf.presence(carry.rows).is_some();
             }
         }
@@ -529,56 +753,49 @@ impl Block {
             carry.order = Some(carry.slots());
         }
         if !overwritten.is_empty() {
-            carry
-                .fields
-                .retain(|(key, _)| !self.exports.contains_key(key));
+            // Compact surviving payloads without searching the export map.
+            let mut removed = overwritten.iter().peekable();
+            let mut at = 0;
+            carry.fields.retain(|_| {
+                let take = removed.next_if(|entry| entry.0 == at).is_some();
+                at += 1;
+                !take
+            });
         }
-        Census::movement(
-            "register block",
-            file.rows,
-            self.registers * std::mem::size_of::<Option<Leaf>>(),
-        );
         Live {
             file,
             carry,
             overwritten,
-            indexed: false,
+            separate: plan.map_or_else(Default::default, |p| p.separate.clone()),
+            block: self,
+            code,
+            index,
         }
     }
 
-    // Select the schedule before issuing any stage. Forwarding a raw value
-    // over a recursively merged field could hide members from its consumer.
-    pub fn parts(&self, i: usize, live: &Live<'_>) -> usize {
-        let issue = &self.issues[i];
-        if !issue.stages.is_empty()
-            && issue
-                .outputs
-                .iter()
-                .any(|s| s.merge.is_some_and(|reg| live.file.values[reg].is_some()))
-        {
-            issue.stages.len()
-        } else {
-            1
-        }
-    }
-
-    pub fn issue<'a>(
+    fn issue<'a>(
         &self,
         i: usize,
         part: Option<usize>,
-        live: &mut Live<'a>,
-        step: &Step,
+        live: &mut Live<'_, 'a, '_>,
+        step: &LinkedStep,
         kernel: &mut Kernel<'_, 'a>,
         active: Option<&Rc<[usize]>>,
     ) -> observation::Writes<'a> {
         let file = &mut live.file;
         let issue = &self.issues[i];
-        let Op::Compute(c) = &step.op else {
+        let Op::Compute(c) = &step.action.op else {
             unreachable!()
         };
         if part.unwrap_or(0) == 0 {
             for &(src, ref path, dst) in &issue.project {
-                file.values[dst] = Some(Data::member(file.get(src), path));
+                file.values[dst.0] = Some(Data::materialize_member(file.get(src), path));
+                #[cfg(test)]
+                inspect::column(inspect::ColumnEvent::Project {
+                    source: src,
+                    path: path.clone(),
+                    dst,
+                });
             }
         }
         let (inputs, outputs) = match part {
@@ -599,7 +816,7 @@ impl Block {
         );
         #[cfg(test)]
         inspect::column(inspect::ColumnEvent::Issue {
-            reads: inputs.columns.iter().map(|(_, r)| *r).collect(),
+            reads: inputs.columns.to_vec(),
             writes: outputs.iter().map(|s| s.reg).collect(),
             rows: count,
         });
@@ -612,10 +829,10 @@ impl Block {
             if kernel.trace {
                 observed.raw.push(value.clone());
             }
-            if step.publish.mode == Write::Patch && !key.contains('.') {
-                let old = store.merge.and_then(|reg| file.values[reg].as_ref());
+            if let StoreMode::Merge(merge) = store.mode {
+                let old = merge.and_then(|reg| file.values[reg.0].as_ref());
                 value = Data::field(old, &value);
-                if kernel.trace && old.is_some() && store.merge != self.missing {
+                if kernel.trace && old.is_some() && merge != self.missing {
                     observed.merged.push((key.clone(), value.clone()));
                 }
             }
@@ -623,7 +840,7 @@ impl Block {
                 .carry
                 .order
                 .as_mut()
-                .filter(|_| !live.indexed && i >= self.visible)
+                .filter(|_| live.index.is_none() && i >= self.visible)
             {
                 let mut added = value
                     .presence(file.rows)
@@ -638,14 +855,14 @@ impl Block {
                     slots.push((key.clone(), added.into()));
                 }
             }
-            file.values[store.reg] = Some(value);
+            file.values[store.reg.0] = Some(value);
         }
         if part.is_some_and(|n| n + 1 < issue.stages.len()) {
             return observed;
         }
         let mut retired = 0;
         for &reg in &issue.retire {
-            if file.values[reg].take().is_some() {
+            if file.values[reg.0].take().is_some() {
                 retired += 1;
                 #[cfg(test)]
                 inspect::column(inspect::ColumnEvent::Retire(reg));
@@ -659,39 +876,77 @@ impl Block {
         observed
     }
 
-    pub fn publish<'a>(
+    pub fn exports(&self, code: &[Instruction]) -> Option<Exports> {
+        if self.dotted_patch {
+            return None;
+        }
+        let mut stores = Vec::with_capacity(self.exports.len());
+        for (issue, op) in self.issues.iter().zip(code).skip(self.visible) {
+            let Op::Compute(c) = &op.step.action.op else {
+                unreachable!()
+            };
+            for (store, key) in issue.outputs.iter().zip(&c.outputs) {
+                if let Some(reg) = store.publish {
+                    stores.push((key.clone(), reg));
+                }
+            }
+        }
+        Some(Exports(stores))
+    }
+
+    fn publish<'a>(
         &self,
-        mut live: Live<'a>,
-        code: &[Instruction],
-        mut index: Option<&mut bindings::Index>,
+        mut live: Live<'_, 'a, '_>,
+        scratch: &mut Scratch<'a>,
+        demand: Option<&bindings::Return>,
     ) -> Data<'a> {
         let mut output = live.carry;
-        debug_assert_eq!(index.is_some(), live.indexed);
-        for (at, key) in live.overwritten {
-            let reg = self.exports[&key];
+        let mut index = live.index;
+        for (at, key, reg) in live.overwritten {
             output.fields.insert(at, (key, live.file.take(reg)));
+        }
+        if let Some((fields, stores)) =
+            demand.and_then(|d| d.exports.as_ref().map(|e| (&d.fields, &e.0)))
+        {
+            debug_assert!(index.is_none() && !self.dotted_patch);
+            if !output.fields.is_empty() || output.order.is_some() {
+                output.retain_fields(fields);
+            }
+            for (key, reg) in stores {
+                // A carry replacement already occupied its original slot.
+                if let Some(value) = live.file.values[reg.0].take() {
+                    output.fields.push((key.clone(), value));
+                }
+            }
+            Census::domain(
+                "register exports omitted",
+                self.exports.len() - stores.len(),
+                0,
+            );
+            Census::movement("register publish", stores.len(), 0);
+            #[cfg(test)]
+            inspect::column(inspect::ColumnEvent::Publish(stores.len()));
+            scratch.release(live.file);
+            return output;
         }
         // Replay only escaping fields. Nested patches may collapse a whole
         // subtree, and a later sibling can delete a null from that subtree.
         // Keep source patch boundaries for those merges.
-        for (issue, op) in self.issues.iter().zip(code).skip(self.visible) {
-            let Op::Compute(c) = &op.step.op else {
+        for (issue, op) in self.issues.iter().zip(live.code).skip(self.visible) {
+            let Op::Compute(c) = &op.step.action.op else {
                 unreachable!()
             };
-            let group_patch = op.stages.is_empty()
-                && op.step.publish.mode == Write::Patch
-                && c.outputs.iter().any(|k| k.contains('.'));
             let mut group = Vec::new();
             for (store, key) in issue.outputs.iter().zip(&c.outputs) {
                 let Some(reg) = store.publish else { continue };
-                let Some(value) = live.file.values[reg].take() else {
+                let Some(value) = live.file.values[reg.0].take() else {
                     continue;
                 };
                 if let Some(index) = index.as_deref_mut() {
                     index.store(&mut output, key.clone(), value);
-                } else if group_patch {
+                } else if issue.group_patch {
                     group.push((key.clone(), value));
-                } else if op.step.publish.mode == Write::Patch && key.contains('.') {
+                } else if matches!(store.mode, StoreMode::Nested) {
                     output = output.patch(&Data::one(key.clone(), value));
                 } else {
                     output.fields.push((key.clone(), value));
@@ -702,6 +957,10 @@ impl Block {
             }
         }
         debug_assert!(live.file.values.iter().all(Option::is_none));
+        scratch.release(live.file);
+        if let Some(demand) = demand {
+            demand.retain(&mut output);
+        }
         Census::movement("register publish", self.exports.len(), 0);
         #[cfg(test)]
         inspect::column(inspect::ColumnEvent::Publish(self.exports.len()));
@@ -713,25 +972,31 @@ impl Block {
 // several waves. Share columns between the constituent Lane calls, with
 // separate environments on the two sides of a demand or ordered commit.
 pub(super) struct Layout {
-    fields: HashMap<Key, Reg>,
+    pub repeated: bool,
+    width: usize,
     programs: HashMap<u64, Arguments>,
+    reference: Option<Reg>,
+    members: Box<[Reg]>,
 }
 
 impl Layout {
-    pub fn link(step: &Step) -> Option<Arc<Self>> {
+    pub fn link(step: &Action) -> Option<Arc<Self>> {
         let mut fields = HashMap::default();
         let mut programs = HashMap::default();
-        let mut add = |program: &LaneProgram| {
-            let p = program.program();
-            if p.needs_scope() || p.shared_writes || p.reads().any(str::is_empty) {
+        let mut guards = usize::from(matches!(step.op, Op::Lookup(_)));
+        let mut add = |program: &Expression| {
+            guards += usize::from(program.check_receiver());
+            let Some(program) = program.columns() else {
                 return;
-            }
-            programs.entry(p.id).or_insert_with(|| {
-                Arguments::link(program, |key| {
-                    let next = fields.len();
-                    *fields.entry(Key::from(key)).or_insert(next)
-                })
-            });
+            };
+            programs
+                .entry(program.lane().program().id)
+                .or_insert_with(|| {
+                    Arguments::link(program, |key| {
+                        let next = Reg(fields.len());
+                        *fields.entry(Key::from(key)).or_insert(next)
+                    })
+                });
         };
         if let Some(Selector::Expr(program)) = &step.select {
             add(program);
@@ -741,37 +1006,93 @@ impl Layout {
             || step.select.is_some()
             || step.gate.is_some()
         {
-            for (program, _) in step.op.programs() {
-                add(program);
-            }
+            step.op.expressions(|program, _| add(program));
         }
-        (!programs.is_empty()).then(|| Arc::new(Self { fields, programs }))
+        (!programs.is_empty()).then(|| {
+            let reference = fields.get("$").copied();
+            let members = fields
+                .iter()
+                .filter_map(|(key, &reg)| DotPath::under(key, "$").then_some(reg))
+                .collect();
+            Arc::new(Self {
+                repeated: guards > 1,
+                width: fields.len(),
+                programs,
+                reference,
+                members,
+            })
+        })
     }
 
-    pub fn bind<'a>(&self, input: &Data<'a>) -> File<'a> {
-        File::inputs(input, &self.fields, self.fields.len())
+    pub fn bind<'a>(&self, input: &Data<'a>, scratch: &mut Scratch<'a>) -> File<'a> {
+        // Predicate and table slots are lazy. Unreached operands neither
+        // decode a receiver nor search the input for unused columns.
+        scratch.open(input.rows, self.width)
+    }
+
+    pub fn refresh<'a>(&self, input: &Data<'a>, file: &mut File<'a>) {
+        file.rows = input.rows;
+        file.values.fill_with(|| None);
     }
 
     pub fn reference<'a>(&self, file: &mut File<'a>, value: &Leaf<'a>) {
-        for (key, &reg) in &self.fields {
-            if key.as_ref() == "$" {
-                file.values[reg] = Some(value.clone());
-            } else if DotPath::under(key, "$") {
-                file.values[reg] = None;
-            }
+        if let Some(reg) = self.reference {
+            file.values[reg.0] = Some(value.clone());
+        }
+        for &reg in &self.members {
+            file.values[reg.0] = None;
         }
     }
 
     pub fn arguments<'a>(
         &self,
-        program: &LaneProgram,
+        program: &Expression,
         file: &mut File<'a>,
         data: &Data<'a>,
     ) -> Option<&Arguments> {
-        let args = self.programs.get(&program.program().id)?;
-        for (key, reg) in &args.columns {
-            file.values[*reg].get_or_insert_with(|| data.read(key));
+        let args = self.programs.get(&program.lane().program().id)?;
+        let mut positions = None;
+        for (i, (key, &reg)) in program.reads().zip(&args.columns).enumerate() {
+            file.values[reg.0].get_or_insert_with(|| {
+                let reads = positions.get_or_insert_with(|| program.positions(data));
+                data.materialize_operand(key, &reads[i])
+            });
         }
         Some(args)
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn a_register_export_cannot_replace_two_occurrences_of_one_key() {
+        let mut block = Block::default();
+        block.exports.insert(Key::from("x"), Reg(0));
+        let one = Data::one("x".into(), Leaf::nulls(1));
+        let duplicate = Data::from_fields(
+            1,
+            vec![("x".into(), Leaf::nulls(1)), ("x".into(), Leaf::nulls(1))],
+        );
+        assert!(block.admit(&one, None).is_some());
+        assert!(block.admit(&duplicate, None).is_none());
+    }
+
+    #[test]
+    fn layout_reuse_never_proves_the_shape_of_a_different_selection() {
+        let block = Block {
+            replace: true,
+            ..Block::default()
+        };
+        let input = Data::whole(vec![
+            Variable::empty_object(),
+            Variable::Bool(true),
+            Variable::Null,
+        ]);
+        assert!(block.admit(&input, Some(&[0, 2])).is_some());
+        assert!(block.admit(&input, Some(&[1])).is_none());
+        assert!(block.admit(&input, None).is_none());
+        assert!(block.admit(&input, Some(&[2, 0, 0])).is_some());
     }
 }

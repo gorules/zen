@@ -4,6 +4,7 @@
 pub(crate) mod artifact;
 mod lower;
 mod observe;
+mod requirements;
 mod run;
 pub(crate) mod validator;
 
@@ -13,11 +14,13 @@ use artifact::Iteration;
 
 pub(crate) struct PolicyPlan {
     program: Program,
-    sites: Vec<Site>,
+    sites: Vec<BlockSite>,
+    inputs: requirements::Requirements,
+    layout: crate::compiled::runtime::InputSite<run::Layout>,
     derived_dates: Vec<Key>,
 }
 
-struct Site {
+struct BlockSite {
     owner: BlockRef,
     iteration: Option<Iteration>,
     expressions: Vec<Key>,

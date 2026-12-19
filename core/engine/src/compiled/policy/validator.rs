@@ -5,13 +5,20 @@ use std::sync::Arc;
 use ahash::{HashMap, HashMapExt, HashSet};
 use zen_expression::variable::Variable;
 
+use crate::compiled::census::Census;
 use crate::compiled::host::input::dates::DeclaredDates;
 use crate::compiled::leaf::Dating;
+use crate::compiled::runtime::{ColumnSlot, Key, RawLayout};
 use crate::policy::ir::{DataModelIr, DictionaryIr, Property, PropertyTypeIr};
+use crate::policy::refs::RefPoolIndex;
 use crate::policy::MAX_RECURSION_DEPTH;
 use crate::workspace::db::Db;
 use crate::workspace::types::InputValidationError;
+use zen_expression::lane::{Column, Columns, Values};
 use zen_types::symbol::Symbol;
+
+type Properties = HashMap<Key, Arc<Property>>;
+type Entities = HashMap<Key, Properties>;
 
 impl InputSchema {
     pub(crate) fn of(db: &Db, policy_path: &str) -> InputSchema {
@@ -21,6 +28,22 @@ impl InputSchema {
         let (roots, ref_targets) =
             DataModelIr::classify_roots(visible_dms.iter().map(|dm| dm.as_ref()));
         let dated = InputSchema::dated(&entities);
+        // Preserve the first declaration, including duplicate properties.
+        // Native binding and irregular row validation use the same index.
+        let entities = Arc::new(
+            entities
+                .iter()
+                .map(|(name, model)| {
+                    let mut by_name = Properties::default();
+                    for prop in &model.properties {
+                        by_name
+                            .entry(prop.name.clone())
+                            .or_insert_with(|| Arc::new(prop.clone()));
+                    }
+                    (name.clone(), by_name)
+                })
+                .collect(),
+        );
         InputSchema {
             has_dates: !dated.is_empty()
                 || globals
@@ -35,18 +58,19 @@ impl InputSchema {
         }
     }
 
-    fn visible_globals(db: &Db, policy_path: &str) -> HashMap<Arc<str>, Property> {
+    fn visible_globals(db: &Db, policy_path: &str) -> Properties {
         let visible = db.visible_policies(policy_path);
         let mut sorted: Vec<Arc<str>> = visible.iter().cloned().collect();
         sorted.sort();
-        let mut out: HashMap<Arc<str>, Property> = HashMap::new();
+        let mut out: Properties = HashMap::new();
         for pp in &sorted {
             let Some(parsed) = db.parsed(pp) else {
                 continue;
             };
             for (_, dm) in parsed.policy.global_data_models() {
                 for prop in &dm.properties {
-                    out.entry(prop.name.clone()).or_insert_with(|| prop.clone());
+                    out.entry(prop.name.clone())
+                        .or_insert_with(|| Arc::new(prop.clone()));
                 }
             }
         }
@@ -78,8 +102,8 @@ impl InputSchema {
 
 pub(crate) struct InputSchema {
     has_dates: bool,
-    entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
-    globals: HashMap<Arc<str>, Property>,
+    entities: Arc<Entities>,
+    globals: Properties,
     roots: HashSet<Arc<str>>,
     ref_targets: HashSet<Arc<str>>,
     dated: Arc<HashSet<Arc<str>>>,
@@ -87,17 +111,27 @@ pub(crate) struct InputSchema {
 }
 
 impl InputSchema {
-    pub(crate) fn validate(&self, input: &Variable) -> Vec<InputValidationError> {
-        let ref_pools = RefIds::of(input, &self.ref_targets);
+    pub(super) fn targets(&self) -> &HashSet<Key> {
+        &self.ref_targets
+    }
+
+    pub(super) fn has_paths(&self) -> bool {
+        !self.roots.is_empty() || !self.globals.is_empty()
+    }
+
+    pub(super) fn validate(
+        &self,
+        input: &Variable,
+        ref_pools: Option<&RefPoolIndex>,
+    ) -> Vec<InputValidationError> {
         let mut validator = InputValidator {
             entities: &self.entities,
             dictionaries: &self.dictionaries,
-            ref_pools: &ref_pools,
+            ref_pools,
             errors: Vec::new(),
             places: smallvec::SmallVec::new(),
             depth: 0,
             path: smallvec::SmallVec::new(),
-            dates: None,
         };
 
         let Some(input_obj) = input.as_object() else {
@@ -231,7 +265,7 @@ impl InputSchema {
 }
 
 struct Dates<'s> {
-    entities: &'s HashMap<Arc<str>, Arc<DataModelIr>>,
+    entities: &'s Entities,
     dated: &'s HashSet<Arc<str>>,
 }
 
@@ -248,7 +282,7 @@ impl Dates<'_> {
         }
         let model = self.entities.get(entity)?;
         DeclaredDates::rewrite_fields(value, |key, child| {
-            let property = model.properties.iter().find(|p| *p.name == *key)?;
+            let property = model.get(key)?;
             self.convert_property(child, property, depth + 1, texts)
         })
     }
@@ -300,7 +334,7 @@ impl Dates<'_> {
             return None;
         }
         let model = self.entities.get(&entity)?;
-        let property = model.properties.iter().find(|p| *p.name == *segment)?;
+        let property = model.get(segment)?;
         Some(DatesAt::Property(property.clone(), depth + 1))
     }
 
@@ -321,7 +355,7 @@ impl Dates<'_> {
 }
 
 struct DatingAt {
-    entities: Arc<HashMap<Arc<str>, Arc<DataModelIr>>>,
+    entities: Arc<Entities>,
     dated: Arc<HashSet<Arc<str>>>,
     at: DatesAt,
     texts: Rc<DateTexts>,
@@ -388,10 +422,11 @@ impl DateTexts {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum DatesAt {
     Entity(Arc<str>, usize),
     Items(Arc<str>, usize),
-    Property(Property, usize),
+    Property(Arc<Property>, usize),
 }
 
 #[derive(Clone)]
@@ -412,33 +447,17 @@ impl Segment {
 }
 
 struct InputValidator<'a> {
-    entities: &'a HashMap<Arc<str>, Arc<DataModelIr>>,
+    entities: &'a Entities,
     dictionaries: &'a HashMap<Arc<str>, Arc<DictionaryIr>>,
-    ref_pools: &'a RefIds,
+    ref_pools: Option<&'a RefPoolIndex>,
     errors: Vec<InputValidationError>,
     places: smallvec::SmallVec<[smallvec::SmallVec<[Segment; 4]>; 2]>,
     depth: usize,
     path: smallvec::SmallVec<[Segment; 8]>,
-    dates: Option<&'a RefCell<HashMap<Box<str>, bool>>>,
 }
 
 impl InputValidator<'_> {
     const REMEMBERED: usize = 8192;
-
-    fn date(&self, text: &str) -> bool {
-        let Some(seen) = self.dates else {
-            return zen_expression::DateValue::valid(text);
-        };
-        let mut seen = seen.borrow_mut();
-        if let Some(known) = seen.get(text) {
-            return *known;
-        }
-        let known = zen_expression::DateValue::valid(text);
-        if seen.len() < Self::REMEMBERED {
-            seen.insert(Box::from(text), known);
-        }
-        known
-    }
 
     fn rendered(&self) -> String {
         let mut out = String::new();
@@ -503,20 +522,17 @@ impl InputValidator<'_> {
             self.fail(format!("object ({entity_name})"), value.type_name().into());
             return;
         };
-        let Some(dm) = self.entities.get(entity_name) else {
+        let entities = self.entities;
+        let Some(dm) = entities.get(entity_name) else {
             return;
         };
 
         self.depth += 1;
-        let dm_props = dm.clone();
         for (key, val) in obj.borrow().iter() {
             if matches!(val, Variable::Null) {
                 continue;
             }
-            let Some(prop) = dm_props.properties.iter().find(|p| {
-                let (name, key) = (p.name.as_bytes(), key.as_str().as_bytes());
-                name.len() == key.len() && name.first() == key.first() && name == key
-            }) else {
+            let Some(prop) = dm.get(key.as_str()) else {
                 continue;
             };
             self.path.push(Segment::Name(prop.name.clone()));
@@ -578,7 +594,7 @@ impl InputValidator<'_> {
             PropertyTypeIr::Number => matches!(value, Variable::Number(_)),
             PropertyTypeIr::Boolean => matches!(value, Variable::Bool(_)),
             PropertyTypeIr::Date => match value {
-                Variable::String(text) => text.is_empty() || self.date(text),
+                Variable::String(text) => text.is_empty() || zen_expression::DateValue::valid(text),
                 other => zen_expression::DateValue::is(other),
             },
             PropertyTypeIr::Reference { target } => {
@@ -640,7 +656,10 @@ impl InputValidator<'_> {
             );
             return;
         };
-        if !self.ref_pools.contains(target, &id) {
+        if !self
+            .ref_pools
+            .is_some_and(|pools| pools.contains(target, &id))
+        {
             self.fail(
                 format!("reference id present in '{target}' pool"),
                 format!("'{id}' (not found)"),
@@ -649,63 +668,17 @@ impl InputValidator<'_> {
     }
 }
 
-#[derive(Default)]
-struct RefIds(Vec<(Arc<str>, Ids)>);
-
-enum Ids {
-    Few(Vec<Rc<str>>),
-    Many(HashSet<Rc<str>>),
-}
-
-impl RefIds {
-    const FEW: usize = 16;
-
-    fn of(input: &Variable, targets: &HashSet<Arc<str>>) -> Self {
-        Self(
-            targets
-                .iter()
-                .map(|target| {
-                    let ids: Vec<Rc<str>> = input
-                        .dot(target.as_ref())
-                        .and_then(|pool| pool.as_array())
-                        .map(|items| {
-                            items
-                                .borrow()
-                                .iter()
-                                .filter_map(|item| item.dot("id")?.as_rc_str())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let ids = match ids.len() > Self::FEW {
-                        true => Ids::Many(ids.into_iter().collect()),
-                        false => Ids::Few(ids),
-                    };
-                    (target.clone(), ids)
-                })
-                .collect(),
-        )
-    }
-
-    fn contains(&self, target: &str, id: &str) -> bool {
-        self.0
-            .iter()
-            .find(|(name, _)| name.as_ref() == target)
-            .is_some_and(|(_, ids)| match ids {
-                Ids::Few(ids) => ids.iter().any(|known| known.as_ref() == id),
-                Ids::Many(ids) => ids.contains(id),
-            })
-    }
-}
-
 struct Sureness<'s> {
     schema: &'s InputSchema,
-    rows: usize,
-    sure: Vec<bool>,
-    resolved: bool,
+    timezone: zen_expression::context::Timezone,
     dates: RefCell<HashMap<Box<str>, bool>>,
 }
 
 impl Sureness<'_> {
+    fn reads(&self, text: &str) -> bool {
+        zen_expression::DateValue::reading(self.timezone, |read| read(text.as_bytes()).is_some())
+    }
+
     fn number(column: &zen_expression::lane::Column) -> bool {
         use zen_expression::lane::{Dictionary, Values};
         matches!(
@@ -748,70 +721,41 @@ impl Sureness<'_> {
         )
     }
 
-    fn scalar(
-        &self,
-        kind: &PropertyTypeIr,
-        column: &zen_expression::lane::Column,
-        at: usize,
-    ) -> bool {
+    fn scalar(&self, kind: &Scalar, column: &Column<'_>, at: usize) -> bool {
+        use crate::compiled::leaf::Shape;
         if !column.valid(at) {
             return true;
         }
         match kind {
-            PropertyTypeIr::Number => {
+            Scalar::Number => {
                 Self::number(column)
-                    || matches!(column.variable(at), Variable::Number(_) | Variable::Null)
+                    || matches!(Shape::column(*column, at), Shape::Number | Shape::Null)
             }
-            PropertyTypeIr::String => {
+            Scalar::String => {
                 Self::string(column)
-                    || matches!(column.variable(at), Variable::String(_) | Variable::Null)
+                    || matches!(Shape::column(*column, at), Shape::String | Shape::Null)
             }
-            PropertyTypeIr::Boolean => {
+            Scalar::Boolean => {
                 Self::boolean(column)
-                    || matches!(column.variable(at), Variable::Bool(_) | Variable::Null)
+                    || matches!(Shape::column(*column, at), Shape::Boolean | Shape::Null)
             }
-            PropertyTypeIr::Enum(values) if Self::string(column) => {
-                column
-                    .bytes(at)
-                    .is_some_and(|bytes| values.iter().any(|v| v.as_bytes() == bytes))
-                    || column
-                        .text(at)
-                        .is_none_or(|text| values.iter().any(|v| v.as_ref() == text))
-            }
-            PropertyTypeIr::Enum(values) => match column.variable(at) {
-                Variable::Null => true,
-                Variable::String(s) => values.iter().any(|v| v.as_ref() == s.as_str()),
+            Scalar::OneOf(values) => match Shape::column(*column, at) {
+                Shape::Null => true,
+                Shape::String => column.text(at).is_some_and(|text| values.contains(text)),
                 _ => false,
             },
-            PropertyTypeIr::Relationship { target } => self.objects(target, column, at),
-            PropertyTypeIr::Date if Self::string(column) => column
+            Scalar::Date if Self::string(column) => column
                 .text(at)
-                .is_none_or(|text| text.is_empty() || zen_expression::DateValue::reads(text)),
-            PropertyTypeIr::Date => match column.variable(at) {
-                Variable::Null => true,
-                Variable::String(text) => {
-                    text.is_empty() || zen_expression::DateValue::reads(&text)
-                }
-                other => zen_expression::DateValue::is(&other),
+                .is_none_or(|text| text.is_empty() || self.reads(text)),
+            Scalar::Date => match column.values {
+                Values::Any(values) => match values.get(at) {
+                    None | Some(Variable::Null) => true,
+                    Some(Variable::String(text)) => text.is_empty() || self.reads(text),
+                    Some(other) => zen_expression::DateValue::is(other),
+                },
+                Values::Date(_) => true,
+                _ => column.null(at),
             },
-            PropertyTypeIr::Reference { .. } => {
-                self.resolved && matches!(column.variable(at), Variable::String(_) | Variable::Null)
-            }
-        }
-    }
-
-    fn objects(&self, target: &str, column: &zen_expression::lane::Column, at: usize) -> bool {
-        use zen_expression::lane::Values;
-        if !self.schema.entities.contains_key(target) {
-            return match (self.schema.dictionaries.get(target), column.variable(at)) {
-                (Some(_), Variable::Null) => true,
-                (Some(dict), Variable::String(text)) => dict.values().any(|value| **value == *text),
-                _ => false,
-            };
-        }
-        match column.values {
-            Values::Struct { fields, .. } => self.structs(target, fields, at),
-            _ => self.loose(target, &column.variable(at)),
         }
     }
 
@@ -821,9 +765,7 @@ impl Sureness<'_> {
             (PropertyTypeIr::String, item) => Some(matches!(item, Variable::String(_))),
             (PropertyTypeIr::Number, item) => Some(matches!(item, Variable::Number(_))),
             (PropertyTypeIr::Boolean, item) => Some(matches!(item, Variable::Bool(_))),
-            (PropertyTypeIr::Reference { .. }, item) => {
-                Some(self.resolved && matches!(item, Variable::String(_)))
-            }
+            (PropertyTypeIr::Reference { .. }, _) => Some(false),
             _ => None,
         };
         if let Variable::Array(items) = value {
@@ -859,26 +801,9 @@ impl Sureness<'_> {
                     }
                 }
             }
-            if let Some(all) = known {
-                return all;
-            }
+            return known.unwrap_or(false);
         }
-        if matches!(prop.kind, PropertyTypeIr::Reference { .. }) {
-            return false;
-        }
-        let pools = RefIds::default();
-        let mut validator = InputValidator {
-            entities: &self.schema.entities,
-            dictionaries: &self.schema.dictionaries,
-            ref_pools: &pools,
-            errors: Vec::new(),
-            places: smallvec::SmallVec::new(),
-            depth: 0,
-            path: smallvec::SmallVec::new(),
-            dates: Some(&self.dates),
-        };
-        validator.validate_array_of_property(value, prop);
-        validator.errors.is_empty()
+        false
     }
 
     fn date_fits(&self, text: &str) -> bool {
@@ -934,7 +859,7 @@ impl Sureness<'_> {
             if matches!(value, Variable::Null) {
                 continue;
             }
-            let Some(prop) = model.properties.iter().find(|p| *p.name == *key.as_str()) else {
+            let Some(prop) = model.get(key.as_str()) else {
                 continue;
             };
             let fits = match (prop.array, value.as_array()) {
@@ -999,62 +924,7 @@ impl Sureness<'_> {
             Variable::Object(_) if nesting(value, 0) <= SHALLOW => {}
             _ => return false,
         }
-        if let Some(fits) = self.entity_fits(target, value, 0) {
-            return fits;
-        }
-        let pools = RefIds::default();
-        let mut validator = InputValidator {
-            entities: &self.schema.entities,
-            dictionaries: &self.schema.dictionaries,
-            ref_pools: &pools,
-            errors: Vec::new(),
-            places: smallvec::SmallVec::new(),
-            depth: 0,
-            path: smallvec::SmallVec::new(),
-            dates: Some(&self.dates),
-        };
-        validator.validate_entity(value, target);
-        validator.errors.is_empty()
-    }
-
-    fn structs(
-        &self,
-        target: &str,
-        fields: &[(&str, zen_expression::lane::Column)],
-        at: usize,
-    ) -> bool {
-        let Some(model) = self.schema.entities.get(target) else {
-            return false;
-        };
-        fields.iter().all(|(name, column)| {
-            match model.properties.iter().find(|p| p.name.as_ref() == *name) {
-                None => true,
-                Some(prop) => self.property(prop, column, at),
-            }
-        })
-    }
-
-    fn property(&self, prop: &Property, column: &zen_expression::lane::Column, at: usize) -> bool {
-        use zen_expression::lane::{Dictionary, Values};
-        if !column.valid(at) {
-            return true;
-        }
-        match prop.array {
-            false => self.scalar(&prop.kind, column, at),
-            true => {
-                let Values::List { child, .. } = column.values else {
-                    return self.loose_items(prop, &column.variable(at));
-                };
-                let Some((a, b)) = column.range(at) else {
-                    return true;
-                };
-                let child = match child {
-                    Dictionary::Column(child) => *child,
-                    other => other.column(),
-                };
-                (a..b).all(|item| self.scalar(&prop.kind, &child, item))
-            }
-        }
+        self.entity_fits(target, value, 0).unwrap_or(false)
     }
 
     fn merged(into: &mut Option<Vec<bool>>, found: Option<Vec<bool>>) {
@@ -1072,360 +942,317 @@ impl Sureness<'_> {
         bad.contains(&true).then_some(bad)
     }
 
-    fn unsure(
-        &self,
-        kind: &PropertyTypeIr,
-        column: &zen_expression::lane::Column,
-        len: usize,
-    ) -> Option<Vec<bool>> {
-        use zen_expression::lane::Values;
-        if self.kinded(kind, column) {
-            return None;
+    fn typed(check: &Check, column: Column<'_>) -> bool {
+        match (check, column.values) {
+            (Check::Scalar(Scalar::Number), _) => Self::number(&column),
+            (Check::Scalar(Scalar::String), _) => Self::string(&column),
+            (Check::Scalar(Scalar::Boolean), _) => Self::boolean(&column),
+            (Check::Scalar(Scalar::Date), Values::Date(_)) => true,
+            (Check::Struct(members), Values::Struct { fields, .. }) => members
+                .iter()
+                .all(|(i, check)| Self::typed(check, fields[*i].1.resolved())),
+            (Check::Items(item), Values::List { child, .. }) => {
+                Self::typed(item, child.column().resolved())
+            }
+            (Check::Codes(value), Values::Dict { values, .. }) => {
+                Self::typed(value, values.column().resolved())
+            }
+            _ => false,
         }
-        match (kind, column.values) {
-            (PropertyTypeIr::Relationship { target }, Values::Struct { fields, .. })
-                if self.schema.entities.contains_key(target) =>
+    }
+
+    fn single(&self, check: &Check, column: Column<'_>, row: usize) -> bool {
+        let column = column.resolved();
+        if !column.valid(row) {
+            return true;
+        }
+        match check {
+            Check::Row => false,
+            Check::Scalar(kind) => self.scalar(kind, &column, row),
+            Check::Object(target) => match column.values {
+                Values::Any(values) => values.get(row).is_none_or(|v| self.loose(target, v)),
+                _ => column.null(row),
+            },
+            Check::Array(prop) => match column.values {
+                Values::Any(values) => values.get(row).is_none_or(|v| self.loose_items(prop, v)),
+                _ => column.null(row),
+            },
+            Check::Struct(members) => {
+                let Values::Struct { fields, .. } = column.values else {
+                    return false;
+                };
+                members
+                    .iter()
+                    .all(|(slot, check)| self.single(check, fields[*slot].1, row))
+            }
+            Check::Items(item) => {
+                let Values::List { child, .. } = column.values else {
+                    return false;
+                };
+                column.list_range(row).is_none_or(|(a, b)| {
+                    Census::domain("policy list items selected", b - a, 0);
+                    (a..b).all(|i| self.single(item, child.column(), i))
+                })
+            }
+            Check::Codes(value) => {
+                let Values::Dict { values, .. } = column.values else {
+                    return false;
+                };
+                column
+                    .code(row)
+                    .is_none_or(|code| self.single(value, values.column(), code))
+            }
+        }
+    }
+
+    fn doubts(&self, check: &Check, column: Column<'_>, len: usize) -> Option<Vec<bool>> {
+        let column = column.resolved();
+        match (check, column.values) {
+            (Check::Struct(members), Values::Struct { fields, .. })
+                if column.validity.is_none() =>
             {
-                let model = self.schema.entities.get(target)?;
-                let mut bad: Option<Vec<bool>> = None;
-                for (name, field) in fields {
-                    if let Some(prop) = model.properties.iter().find(|p| p.name.as_ref() == *name) {
-                        Self::merged(&mut bad, self.doubts(prop, field, len));
-                    }
+                let mut bad = None;
+                for (slot, check) in members.iter() {
+                    Self::merged(&mut bad, self.doubts(check, fields[*slot].1, len));
                 }
-                let mut bad = bad?;
-                if column.validity.is_some() {
-                    bad.iter_mut()
-                        .enumerate()
-                        .for_each(|(at, bad)| *bad &= column.valid(at));
-                }
+                bad
+            }
+            _ if Self::typed(check, column) => None,
+            (Check::Scalar(Scalar::Date), _) if Self::string(&column) => {
+                let bad = zen_expression::DateValue::reading(self.timezone, |read| {
+                    (0..len)
+                        .map(|at| {
+                            column.valid(at)
+                                && !column
+                                    .bytes(at)
+                                    .is_some_and(|bytes| bytes.is_empty() || read(bytes).is_some())
+                        })
+                        .collect()
+                });
                 Self::kept(bad)
             }
-            (PropertyTypeIr::Reference { .. }, _) => {
-                Self::kept((0..len).map(|at| !self.scalar(kind, column, at)).collect())
-            }
-            (_, Values::Dict { keys, values }) => {
+            (Check::Codes(value), Values::Dict { values, .. }) => {
+                // A tiny selection can borrow an enormous dictionary.
+                // Allocate only for codes reached from this tile.
                 let coded = values.column();
-                let mut known: Vec<Option<bool>> = vec![None; coded.len()];
+                let mut known = HashMap::new();
                 Self::kept(
                     (0..len)
-                        .map(|at| {
-                            if !column.valid(at) {
+                        .map(|row| {
+                            if !column.valid(row) {
                                 return false;
                             }
-                            let code = keys.get(at).and_then(|key| usize::try_from(*key).ok());
-                            match code.and_then(|code| known.get_mut(code).map(|slot| (code, slot)))
-                            {
-                                Some((code, slot)) => {
-                                    *slot.get_or_insert_with(|| !self.scalar(kind, &coded, code))
-                                }
-                                None => !self.scalar(kind, column, at),
-                            }
-                        })
-                        .collect(),
-                )
-            }
-            (PropertyTypeIr::Enum(values), _) if Self::string(column) => {
-                use zen_expression::lane::ShortKey;
-                let known: smallvec::SmallVec<[(u64, &[u8]); 8]> = values
-                    .iter()
-                    .map(|value| (ShortKey::of(value.as_bytes()), value.as_bytes()))
-                    .collect();
-                let odd = Self::odd(column, len, |bytes| {
-                    let key = ShortKey::of(bytes);
-                    known.iter().any(|(head, value)| {
-                        *head == key
-                            && value.len() == bytes.len()
-                            && (bytes.len() <= 8 || *value == bytes)
-                    })
-                });
-                self.refused(kind, column, odd)
-            }
-            (PropertyTypeIr::Date, _) if Self::string(column) => {
-                let tz = zen_expression::context::system_timezone();
-                let odd = zen_expression::DateValue::reading(tz, |read| {
-                    Self::odd(column, len, |bytes| {
-                        bytes.is_empty() || read(bytes).is_some()
-                    })
-                });
-                self.refused(kind, column, odd)
-            }
-            _ => Self::kept((0..len).map(|at| !self.scalar(kind, column, at)).collect()),
-        }
-    }
-
-    fn odd(
-        column: &zen_expression::lane::Column,
-        len: usize,
-        mut known: impl FnMut(&[u8]) -> bool,
-    ) -> Vec<bool> {
-        (0..len)
-            .map(|at| column.valid(at) && !column.bytes(at).is_some_and(&mut known))
-            .collect()
-    }
-
-    fn refused(
-        &self,
-        kind: &PropertyTypeIr,
-        column: &zen_expression::lane::Column,
-        mut odd: Vec<bool>,
-    ) -> Option<Vec<bool>> {
-        for (at, odd) in odd.iter_mut().enumerate().filter(|(_, odd)| **odd) {
-            *odd = !self.scalar(kind, column, at);
-        }
-        Self::kept(odd)
-    }
-
-    fn doubts(
-        &self,
-        prop: &Property,
-        column: &zen_expression::lane::Column,
-        len: usize,
-    ) -> Option<Vec<bool>> {
-        use zen_expression::lane::{Dictionary, Values};
-        match (prop.array, column.values) {
-            (false, _) => self.unsure(&prop.kind, column, len),
-            (true, Values::List { child, .. }) => {
-                let child = match child {
-                    Dictionary::Column(child) => *child,
-                    other => other.column(),
-                };
-                let inner = self.unsure(&prop.kind, &child, child.len())?;
-                Self::kept(
-                    (0..len)
-                        .map(|at| {
-                            column.range(at).is_some_and(|(a, b)| {
-                                inner.get(a..b).map_or_else(
-                                    || (a..b).any(|item| !self.scalar(&prop.kind, &child, item)),
-                                    |items| items.contains(&true),
-                                )
+                            let Some(code) = column.code(row) else {
+                                return false;
+                            };
+                            *known.entry(code).or_insert_with(|| {
+                                Census::domain("policy dictionary codes inspected", 1, 0);
+                                !self.single(value, coded, code)
                             })
                         })
                         .collect(),
                 )
             }
-            (true, _) => Self::kept(
+            // A list can be a window into another parent's backing column.
+            // single follows only valid spans and their nested children.
+            _ => Self::kept(
                 (0..len)
-                    .map(|at| !self.property(prop, column, at))
+                    .map(|row| !self.single(check, column, row))
                     .collect(),
             ),
         }
     }
+}
 
-    fn typed(&self, prop: &Property, column: &zen_expression::lane::Column) -> bool {
-        use zen_expression::lane::{Dictionary, Values};
-        match prop.array {
-            false => self.kinded(&prop.kind, column),
-            true => match column.values {
+// Only structural operations are specialized. An I64 can be replaced by
+// text or dynamic objects without changing the raw descriptor. Primitive
+// checks therefore inspect the current column, including dictionary values.
+enum Scalar {
+    Number,
+    String,
+    Boolean,
+    Date,
+    OneOf(HashSet<Key>),
+}
+
+enum Check {
+    Row,
+    Scalar(Scalar),
+    Object(Key),
+    Array(Arc<Property>),
+    Struct(Box<[(usize, Check)]>),
+    Items(Box<Check>),
+    Codes(Box<Check>),
+}
+
+pub(super) struct SchemaChecks(Box<[(ColumnSlot, Key, Check)]>);
+
+impl InputSchema {
+    fn object(&self, target: &Key, column: Column<'_>) -> Check {
+        if let Values::Dict { values, .. } = column.values {
+            return Check::Codes(Box::new(self.object(target, values.column())));
+        }
+        let (Values::Struct { fields, .. }, Some(model)) =
+            (column.values, self.entities.get(target))
+        else {
+            return Check::Object(target.clone());
+        };
+        Census::domain("policy schema members bound", fields.len(), 0);
+        Check::Struct(
+            fields
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (name, field))| {
+                    let prop = model.get(*name)?;
+                    Some((index, self.property(prop, prop.array, *field)))
+                })
+                .collect(),
+        )
+    }
+
+    fn property(&self, prop: &Arc<Property>, array: bool, column: Column<'_>) -> Check {
+        if let Values::Dict { values, .. } = column.values {
+            return Check::Codes(Box::new(self.property(prop, array, values.column())));
+        }
+        if array {
+            return match column.values {
                 Values::List { child, .. } => {
-                    let child = match child {
-                        Dictionary::Column(child) => *child,
-                        other => other.column(),
-                    };
-                    self.kinded(&prop.kind, &child)
+                    Check::Items(Box::new(self.property(prop, false, child.column())))
                 }
-                _ => false,
-            },
-        }
-    }
-
-    fn kinded(&self, kind: &PropertyTypeIr, column: &zen_expression::lane::Column) -> bool {
-        use zen_expression::lane::Values;
-        match kind {
-            PropertyTypeIr::Number => Self::number(column),
-            PropertyTypeIr::String => Self::string(column),
-            PropertyTypeIr::Boolean => Self::boolean(column),
-            PropertyTypeIr::Relationship { target } => {
-                match (column.values, self.schema.entities.get(target)) {
-                    (Values::Struct { fields, .. }, Some(model)) => {
-                        fields.iter().all(|(name, field)| {
-                            match model.properties.iter().find(|p| p.name.as_ref() == *name) {
-                                None => true,
-                                Some(prop) => self.typed(prop, field),
-                            }
-                        })
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn pool(&self, target: &str, column: &zen_expression::lane::Column, row: usize) -> bool {
-        use zen_expression::lane::{Dictionary, Values};
-        let Values::List { child, .. } = column.values else {
-            return match column.variable(row) {
-                Variable::Null => true,
-                Variable::Array(items) => items
-                    .borrow()
-                    .iter()
-                    .all(|item| matches!(item, Variable::Null) || self.loose(target, item)),
-                _ => false,
+                _ => Check::Array(prop.clone()),
             };
-        };
-        let Some((a, b)) = column.range(row) else {
-            return true;
-        };
-        let child = match child {
-            Dictionary::Column(child) => *child,
-            other => other.column(),
-        };
-        (a..b).all(|item| !child.valid(item) || self.objects(target, &child, item))
-    }
-
-    fn nesting(column: &zen_expression::lane::Column) -> usize {
-        use zen_expression::lane::{Dictionary, Values};
-        match &column.values {
-            Values::Struct { fields, .. } => {
-                1 + fields
-                    .iter()
-                    .map(|(_, field)| Self::nesting(field))
-                    .max()
-                    .unwrap_or(0)
+        }
+        match &prop.kind {
+            PropertyTypeIr::Relationship { target } if self.entities.contains_key(target) => {
+                self.object(target, column)
             }
-            Values::List {
-                child: Dictionary::Column(child),
-                ..
-            } => 1 + Self::nesting(child),
-            Values::Dict {
-                values: Dictionary::Column(values),
-                ..
-            } => Self::nesting(values),
-            _ => 0,
-        }
-    }
-
-    fn mark(&mut self, column: &zen_expression::lane::Column, test: impl Fn(&Self, usize) -> bool) {
-        for row in 0..self.rows {
-            if self.sure[row] && column.valid(row) && !test(self, row) {
-                self.sure[row] = false;
-            }
-        }
-    }
-
-    fn path(&mut self, path: &str, column: &zen_expression::lane::Column) -> Option<()> {
-        let schema = self.schema;
-        let length = path.bytes().filter(|b| *b == b'.').count() + 1;
-        let mut segments = path.split('.');
-        let first = segments.next()?;
-        let rest = length - 1;
-        if schema.ref_targets.contains(first) {
-            if !self.resolved || rest > 0 {
-                return None;
-            }
-            self.mark(column, |s, row| s.pool(first, column, row));
-            return Some(());
-        }
-        if length + Self::nesting(column) > MAX_RECURSION_DEPTH / 2 {
-            self.mark(column, |_, _| false);
-            return Some(());
-        }
-        let global = schema.globals.get(first);
-        let start: Option<&str> = match (schema.roots.contains(first), global) {
-            (true, _) => Some(first),
-            (false, Some(prop)) if rest > 0 => match (&prop.kind, prop.array) {
-                (PropertyTypeIr::Relationship { target }, false)
-                    if schema.entities.contains_key(target) =>
-                {
-                    Some(target)
-                }
-                _ => {
-                    self.mark(column, |_, _| false);
-                    return Some(());
-                }
+            PropertyTypeIr::Relationship { target } => match self.dictionaries.get(target) {
+                Some(dict) => Check::Scalar(Scalar::OneOf(dict.values().cloned().collect())),
+                None => Check::Row,
             },
-            (false, _) => None,
-        };
-        if let Some(mut entity) = start {
-            for (depth, segment) in segments.enumerate() {
-                let model = schema.entities.get(entity)?;
-                let Some(prop) = model.properties.iter().find(|p| p.name.as_ref() == segment)
-                else {
-                    return Some(());
+            PropertyTypeIr::Enum(values) => {
+                Check::Scalar(Scalar::OneOf(values.iter().cloned().collect()))
+            }
+            PropertyTypeIr::String => Check::Scalar(Scalar::String),
+            PropertyTypeIr::Number => Check::Scalar(Scalar::Number),
+            PropertyTypeIr::Boolean => Check::Scalar(Scalar::Boolean),
+            PropertyTypeIr::Date => Check::Scalar(Scalar::Date),
+            PropertyTypeIr::Reference { .. } => Check::Row,
+        }
+    }
+
+    fn owner<'p>(&self, property: &'p Property) -> Option<&'p Key> {
+        match &property.kind {
+            PropertyTypeIr::Relationship { target }
+                if !property.array && self.entities.contains_key(target) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    fn path(&self, path: &str, column: Column<'_>) -> Option<Check> {
+        let mut segments = path.split('.').peekable();
+        let first = segments.next()?;
+        let mut entity = match self.roots.get(first) {
+            Some(root) => root,
+            None => {
+                let prop = self.globals.get(first)?;
+                if segments.peek().is_none() {
+                    return Some(self.property(prop, prop.array, column));
+                }
+                let Some(owner) = self.owner(prop) else {
+                    return Some(Check::Row);
                 };
-                if depth + 1 == rest {
-                    if let Some(bad) = self.doubts(prop, column, self.rows) {
-                        self.sure
-                            .iter_mut()
-                            .zip(bad)
-                            .for_each(|(sure, bad)| *sure &= !bad);
-                    }
-                    return Some(());
-                }
-                match (&prop.kind, prop.array) {
-                    (PropertyTypeIr::Relationship { target }, false)
-                        if schema.entities.contains_key(target) =>
-                    {
-                        entity = target
-                    }
-                    _ => {
-                        self.mark(column, |_, _| false);
-                        return Some(());
-                    }
+                owner
+            }
+        };
+        while let Some(segment) = segments.next() {
+            let Some(model) = self.entities.get(entity) else {
+                return Some(Check::Row);
+            };
+            let prop = model.get(segment)?;
+            if segments.peek().is_none() {
+                return Some(self.property(prop, prop.array, column));
+            }
+            let Some(owner) = self.owner(prop) else {
+                return Some(Check::Row);
+            };
+            entity = owner;
+        }
+        Some(self.object(entity, column))
+    }
+
+    pub(super) fn bind(&self, raw: &RawLayout<'_>, columns: &Columns<'_>) -> SchemaChecks {
+        if !self.has_paths() {
+            return SchemaChecks(Box::default());
+        }
+        Census::domain("policy schema paths bound", columns.len(), 0);
+        let checks = raw
+            .columns()
+            .filter_map(|(slot, path)| {
+                let column = slot.read(columns);
+                let depth = path.bytes().filter(|&b| b == b'.').count() + 1;
+                let check = if depth + nesting(column) > MAX_RECURSION_DEPTH / 2 {
+                    Check::Row
+                } else {
+                    self.path(path, column)?
+                };
+                Some((slot, Key::from(path), check))
+            })
+            .collect();
+        SchemaChecks(checks)
+    }
+
+    pub(super) fn admit(
+        &self,
+        checks: &SchemaChecks,
+        columns: &Columns<'_>,
+        timezone: zen_expression::context::Timezone,
+        sure: &mut [bool],
+    ) {
+        let sureness = Sureness {
+            schema: self,
+            timezone,
+            dates: RefCell::new(HashMap::new()),
+        };
+        for (slot, path, check) in &checks.0 {
+            let column = slot.read(columns);
+            let Some(bad) = sureness.doubts(check, column, columns.rows) else {
+                continue;
+            };
+            let mut dropped = 0;
+            for (keep, bad) in sure.iter_mut().zip(bad) {
+                if *keep && bad {
+                    *keep = false;
+                    dropped += 1;
                 }
             }
-            self.mark(column, |s, row| s.objects(entity, column, row));
-            return Some(());
-        }
-        if let Some(prop) = global {
-            match self.typed(prop, column) {
-                true => {}
-                false => self.mark(column, |s, row| s.property(prop, column, row)),
+            if dropped > 0 && Census::on() {
+                Census::record(
+                    format!("policy unsure | schema | {path} | {:?}", column.kind()),
+                    dropped,
+                    0,
+                );
             }
         }
-        Some(())
     }
 }
 
-impl InputSchema {
-    pub(crate) fn sure(
-        &self,
-        columns: &zen_expression::lane::Columns,
-        converted: bool,
-        resolved: bool,
-    ) -> Option<Vec<bool>> {
-        let dated_global = self.globals.values().any(|p| match &p.kind {
-            PropertyTypeIr::Date => true,
-            PropertyTypeIr::Relationship { target } => self.dated.contains(target),
-            _ => false,
-        });
-        if (!resolved && !self.ref_targets.is_empty())
-            || (!converted && (!self.dated.is_empty() || dated_global))
-        {
-            return None;
+// The ordered input guard records every structural wrapper. Count them
+// only while linking and retain a conservative limit for dynamic values.
+fn nesting(column: Column<'_>) -> usize {
+    match column.values {
+        Values::Struct { fields, .. } => {
+            1 + fields
+                .iter()
+                .map(|(_, field)| nesting(*field))
+                .max()
+                .unwrap_or(0)
         }
-        let mut sureness = Sureness {
-            schema: self,
-            rows: columns.rows,
-            sure: vec![true; columns.rows],
-            resolved,
-            dates: RefCell::new(HashMap::new()),
-        };
-        for (path, column) in columns.iter() {
-            let before = crate::compiled::census::Census::on()
-                .then(|| sureness.sure.iter().filter(|s| !**s).count());
-            if sureness.path(path, column).is_none() {
-                if crate::compiled::census::Census::on() {
-                    crate::compiled::census::Census::record(
-                        format!("policy unsure | schema refused | {:?}", column.kind()),
-                        columns.rows,
-                        0,
-                    );
-                }
-                return None;
-            }
-            if let Some(before) = before {
-                let after = sureness.sure.iter().filter(|s| !**s).count();
-                if after > before {
-                    crate::compiled::census::Census::record(
-                        format!("policy unsure | schema | {path} | {:?}", column.kind()),
-                        after - before,
-                        0,
-                    );
-                }
-            }
-        }
-        Some(sureness.sure)
+        Values::List { child, .. } => 1 + nesting(child.column()),
+        Values::Dict { values, .. } => nesting(values.column()),
+        _ => 0,
     }
 }

@@ -132,7 +132,7 @@ impl<'c, 'a> Json<'c, 'a> {
                 fields.write(row, out);
                 Some(true)
             }
-            Json::Other(leaf) => match leaf.get(row) {
+            Json::Other(leaf) => match leaf.materialize(row) {
                 Variable::Null => None,
                 value => Some(serde_json::to_writer(&mut *out, &value).is_ok()),
             },

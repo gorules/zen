@@ -9,7 +9,7 @@ use super::runtime::{
         Physical, Select, TableShape,
     },
     lookup::Mode,
-    Edge, Map, Publish, Write,
+    Edge, Id, Map, Publish, Site, Slot, Write,
 };
 use crate::workspace::{EvaluateRequest, Workspace};
 use crate::{Decision, EvaluationOptions};
@@ -70,7 +70,7 @@ async fn graph(nodes: Vec<Value>, input: Value, trace: bool) -> (Physical, Value
 }
 // Build expectations independently of both lowerers and the linker. The
 // graph has two boundary nodes and one final join. Policy writes are in place.
-fn operation(site: Option<usize>, src: Input, dst: usize, operands: Operands) -> Operation {
+fn operation(site: Option<Site>, src: Input, dst: Slot, operands: Operands) -> Operation {
     Operation {
         observe: None,
         site,
@@ -79,6 +79,8 @@ fn operation(site: Option<usize>, src: Input, dst: usize, operands: Operands) ->
         operands,
         select: None,
         map: None,
+        ordered: false,
+        barrier: false,
         publish: Publish::default(),
         needs: vec![],
         gate: None,
@@ -94,20 +96,25 @@ fn operation(site: Option<usize>, src: Input, dst: usize, operands: Operands) ->
     }
 }
 
-fn assign(site: usize, operands: Operands, observed: &[&str]) -> Operation {
-    let mut op = operation(Some(site), Input::Slot(0), 0, operands);
+fn assign(site: Site, operands: Operands, observed: &[&str]) -> Operation {
+    let mut op = operation(Some(site), Input::Slot(Slot::INPUT), Slot::INPUT, operands);
     op.publish.mode = Write::Assign;
     op.observe = Some(observed.iter().copied().map(Into::into).collect());
     op
 }
 
-fn patch(src: usize, dst: usize, operands: Operands) -> Operation {
-    let mut op = operation(Some(src), Input::Join(vec![Edge::from(src)]), dst, operands);
+fn patch(src: Slot, dst: Slot, operands: Operands) -> Operation {
+    let mut op = operation(
+        Some(Site(src.0)),
+        Input::Join(vec![Edge::from(src)]),
+        dst,
+        operands,
+    );
     op.publish.mode = Write::Patch;
     op
 }
 
-fn instruction(step: Operation, retire: &[usize]) -> InstructionShape {
+fn instruction(step: Operation, retire: &[Slot]) -> InstructionShape {
     InstructionShape {
         step,
         stages: vec![],
@@ -120,16 +127,16 @@ fn instruction(step: Operation, retire: &[usize]) -> InstructionShape {
 fn single_body(
     mutable: bool,
     repeatable: bool,
-    result: usize,
+    result: Slot,
     code: Vec<InstructionShape>,
 ) -> Physical {
     Physical {
-        entry: 0,
+        entry: Id::ROOT,
         mutable,
         functions: vec![FunctionShape {
             code,
             result,
-            slots: result + 1,
+            slots: result.0 + 1,
             repeatable,
             barrier: false,
             receivers: vec![],
@@ -138,26 +145,33 @@ fn single_body(
     }
 }
 
-fn graph_plan(last: usize, repeatable: bool, mut code: Vec<InstructionShape>) -> Physical {
-    let mut input = operation(Some(0), Input::Slot(0), 1, Operands::Copy);
+fn graph_plan(last: Slot, repeatable: bool, mut code: Vec<InstructionShape>) -> Physical {
+    let mut input = operation(
+        Some(Site(0)),
+        Input::Slot(Slot::INPUT),
+        Slot(1),
+        Operands::Copy,
+    );
     input.inherit = true;
-    code.insert(0, instruction(input, &[0]));
+    code.insert(0, instruction(input, &[Slot::INPUT]));
+    let terminal = Slot(last.0 + 1);
+    let result = Slot(last.0 + 2);
     let mut output = operation(
-        Some(last),
+        Some(Site(last.0)),
         Input::Join(vec![Edge::from(last)]),
-        last + 1,
+        terminal,
         Operands::Copy,
     );
     output.terminal = true;
     code.push(instruction(output, &[last]));
     let ending = operation(
         None,
-        Input::Ending(vec![Edge::from(last + 1)]),
-        last + 2,
+        Input::Ending(vec![Edge::from(terminal)]),
+        result,
         Operands::Copy,
     );
-    code.push(instruction(ending, &[last + 1]));
-    single_body(false, repeatable, last + 2, code)
+    code.push(instruction(ending, &[terminal]));
+    single_body(false, repeatable, result, code)
 }
 
 fn compute(output: &str, source: &str) -> Operands {
@@ -228,16 +242,22 @@ async fn account_and_two_imports_share_a_region_with_the_graph() {
         let kernel = account_kernel();
         let first = compute(a.0, a.1);
         let second = compute(b.0, b.1);
-        let mut policy_op = instruction(assign(0, kernel.clone(), &["account.x"]), &[]);
+        let mut policy_op = instruction(assign(Site(0), kernel.clone(), &["account.x"]), &[]);
         policy_op.stages = vec![
-            assign(0, first.clone(), &["account.x"]),
-            assign(1, second.clone(), &["account.first"]),
+            assign(Site(0), first.clone(), &["account.x"]),
+            assign(Site(1), second.clone(), &["account.first"]),
         ];
-        assert_eq!(direct, single_body(true, true, 0, vec![policy_op]));
+        assert_eq!(
+            direct,
+            single_body(true, true, Slot::INPUT, vec![policy_op])
+        );
 
-        let mut graph_op = instruction(patch(1, 3, kernel), &[1, 2]);
-        graph_op.stages = vec![patch(1, 2, first), patch(2, 3, second)];
-        assert_eq!(graph, graph_plan(3, true, vec![graph_op]));
+        let mut graph_op = instruction(patch(Slot(1), Slot(3), kernel), &[Slot(1), Slot(2)]);
+        graph_op.stages = vec![
+            patch(Slot(1), Slot(2), first),
+            patch(Slot(2), Slot(3), second),
+        ];
+        assert_eq!(graph, graph_plan(Slot(3), true, vec![graph_op]));
         assert_eq!(
             direct.functions[0].code[0].step.operands,
             graph.functions[0].code[1].step.operands
@@ -295,7 +315,7 @@ async fn equivalent_order_members_bind_the_same_item_operands() {
     mul["content"]["outputPath"] = json!("order.lines");
 
     let mut named = assign(
-        0,
+        Site(0),
         compute("line.amount", "line.qty * line.price"),
         &["line.price", "line.qty"],
     );
@@ -305,10 +325,8 @@ async fn equivalent_order_members_bind_the_same_item_operands() {
         // Neither the item calculation nor its trace reads line.order.
         owner: None,
         singleton: true,
-        ordered: false,
-        barrier: false,
     });
-    let mut projected = patch(1, 2, compute("amount", "qty * price"));
+    let mut projected = patch(Slot(1), Slot(2), compute("amount", "qty * price"));
     let path = LaneProgram::located("order.lines", Standard, 1).unwrap();
     projected.select = Some(Select::Path(inspect::lane(&path, &[])));
     projected.map = Some(Map::default());
@@ -317,18 +335,18 @@ async fn equivalent_order_members_bind_the_same_item_operands() {
     let policy_plan = single_body(
         true,
         false,
-        0,
+        Slot::INPUT,
         vec![
             instruction(named, &[]),
-            instruction(assign(1, aggregate.clone(), &["order.lines"]), &[]),
+            instruction(assign(Site(1), aggregate.clone(), &["order.lines"]), &[]),
         ],
     );
     let graph_expected = graph_plan(
-        3,
+        Slot(3),
         false,
         vec![
-            instruction(projected, &[1]),
-            instruction(patch(2, 3, aggregate), &[2]),
+            instruction(projected, &[Slot(1)]),
+            instruction(patch(Slot(2), Slot(3), aggregate), &[Slot(2)]),
         ],
     );
     for trace in [false, true] {
@@ -424,16 +442,19 @@ async fn linked_tables_differ_only_in_their_order_and_fault_contract() {
     let policy_plan = single_body(
         true,
         false,
-        0,
+        Slot::INPUT,
         vec![instruction(
-            assign(0, rates(Mode::Ordered, 3), &["order.total"]),
+            assign(Site(0), rates(Mode::Ordered, 3), &["order.total"]),
             &[],
         )],
     );
     let graph_expected = graph_plan(
-        2,
+        Slot(2),
         false,
-        vec![instruction(patch(1, 2, rates(Mode::First, 4)), &[1])],
+        vec![instruction(
+            patch(Slot(1), Slot(2), rates(Mode::First, 4)),
+            &[Slot(1)],
+        )],
     );
     for trace in [false, true] {
         for (total, rate) in [(15, 0.25), (6, 0.0)] {
@@ -583,8 +604,49 @@ async fn graph_and_policy_issue_the_same_bound_projection() {
             })
             .collect();
         assert_eq!(issues.len(), 2, "{events:?}");
-        assert!(issues[1].contains(&issues[0][0]));
+        let input = issues[0][0];
+        assert!(issues[1].contains(&input));
+        // Follow the version the first instruction actually produced. The
+        // second consumes its projected field alongside the original input.
+        let mut issued = events
+            .iter()
+            .enumerate()
+            .filter_map(|(at, event)| match event {
+                Issue { writes, .. } => Some((at, writes[0])),
+                _ => None,
+            });
+        let (first, object) = issued.next().unwrap();
+        let (second, result) = issued.next().unwrap();
+        let projection = events[first + 1..second]
+            .iter()
+            .find_map(|event| match event {
+                Project { source, path, dst } if *source == object && path.as_ref() == "rate" => {
+                    Some(*dst)
+                }
+                _ => None,
+            })
+            .expect("second issue must project the first definition");
+        assert!(issues[1].contains(&projection));
+        for reg in [input, projection] {
+            let deaths: Vec<_> = events
+                .iter()
+                .enumerate()
+                .filter_map(|(at, event)| matches!(event, Retire(id) if *id == reg).then_some(at))
+                .collect();
+            assert!(matches!(&deaths[..], [at] if *at > second), "{events:?}");
+        }
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Retire(id) if *id == object || *id == result)));
         assert_eq!(events.iter().filter(|e| matches!(e, Publish(_))).count(), 1);
-        assert!(matches!(events.last(), Some(Publish(2))));
+        // The public adapter may report output movement after publication.
+        let publish = events.iter().position(|e| matches!(e, Publish(2))).unwrap();
+        assert!(
+            publish > second
+                && events[publish + 1..]
+                    .iter()
+                    .all(|e| matches!(e, Domain(..))),
+            "{events:?}"
+        );
     }
 }

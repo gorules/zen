@@ -63,15 +63,23 @@ impl Shelved {
         }
     }
 
-    pub(crate) fn field(&self, at: usize) -> Option<&(Arc<str>, Leaf<'static>)> {
-        self.fields.get(at)
+    pub(super) fn into_fields(mut self) -> Fields {
+        std::mem::take(&mut self.fields)
+    }
+
+    pub(super) fn names(&self) -> Box<[Arc<str>]> {
+        self.fields
+            .iter()
+            .take(512)
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     pub(crate) fn columns(&self) -> zen_expression::lane::Columns<'_> {
         let mut columns =
             zen_expression::lane::Columns::with_capacity(self.rows, self.fields.len());
         for (path, leaf) in &self.fields {
-            columns = columns.column(path, leaf.column());
+            columns = columns.column(path, leaf.materialize_column());
         }
         columns
     }
@@ -102,23 +110,22 @@ impl Members {
         }
     }
 
-    pub fn push(&mut self, value: &Variable, include: impl Fn(&str) -> bool) -> bool {
-        let Variable::Object(object) = value else {
-            return false;
-        };
-        let object = object.borrow();
+    // The opener supplies immediate, plain fields in declaration order.
+    // A failed guard aborts before the partially packed batch is exposed.
+    pub fn push<'k>(
+        &mut self,
+        width: usize,
+        row: impl Iterator<Item = Option<(&'k str, &'k Variable)>>,
+    ) -> bool {
         let fields = &mut self.fields;
         let mut previous = 0;
         let mut next = 0;
-        for (key, field) in object.iter() {
-            if !DotPath::plain(key) {
+        for pair in row {
+            let Some((key, field)) = pair else {
                 return false;
-            }
-            if !include(key) {
-                continue;
-            }
+            };
             let at = fields.child(0, key);
-            if too_sparse(fields.rows, fields.nodes.len() - 1, object.len()) {
+            if too_sparse(fields.rows, fields.nodes.len() - 1, width) {
                 return false;
             }
             if at < previous && self.slots.is_none() {
@@ -136,7 +143,7 @@ impl Members {
                 let index = match slots[next..].iter().position(|(id, _)| *id == at) {
                     Some(index) => next + index,
                     None => {
-                        if too_sparse(fields.rows, slots.len() + 1, object.len()) {
+                        if too_sparse(fields.rows, slots.len() + 1, width) {
                             return false;
                         }
                         slots.push((at, vec![0; fields.rows.div_ceil(64)]));
@@ -206,7 +213,8 @@ impl Shredder {
         if let Some(at) = known {
             return at;
         }
-        let path: Arc<str> = match self.nodes[node].path.is_empty() {
+        // An empty first segment (".child") is still a named parent.
+        let path: Arc<str> = match node == 0 {
             true => Arc::from(key),
             false => Arc::from(format!("{}.{key}", self.nodes[node].path)),
         };
@@ -440,14 +448,13 @@ impl Shredder {
         true
     }
 
-    pub(crate) fn single(input: &Variable, seen: &[Arc<str>]) -> (Shelved, Vec<Arc<str>>) {
-        match input {
-            Variable::Null => (Shelved::whole(std::slice::from_ref(input)), Vec::new()),
-            _ => Self::one(input, seen, true),
-        }
+    pub(crate) fn row(input: &Variable) -> Shelved {
+        Self::named_row(input, &[])
     }
 
-    pub(crate) fn row(input: &Variable) -> Shelved {
+    // The caller can lend names. Only the current object supplies the
+    // fields and their order, including when an ancestor changes shape.
+    pub(super) fn named_row(input: &Variable, names: &[Arc<str>]) -> Shelved {
         let mut present: Option<Rc<[u64]>> = None;
         let (mut fields, mut path) = SPARE
             .try_with(|spare| {
@@ -469,7 +476,12 @@ impl Shredder {
             &mut path,
             true,
             &mut |path: &str, value: Variable| {
-                fields.push((Arc::from(path), Self::lone(value, &mut present)));
+                let key = names
+                    .get(fields.len())
+                    .filter(|k| k.as_ref() == path)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from(path));
+                fields.push((key, Self::lone(value, &mut present)));
             },
         );
         let _ = SPARE.try_with(|spare| {
@@ -494,84 +506,6 @@ impl Shredder {
             ),
             false => Leaf::Any(Rc::from([value])),
         }
-    }
-
-    fn one(input: &Variable, seen: &[Arc<str>], learn: bool) -> (Shelved, Vec<Arc<str>>) {
-        let mut found: Vec<Option<Variable>> = vec![None; seen.len()];
-        let mut added: Vec<(Arc<str>, Variable)> = Vec::new();
-        let mut index: Option<ahash::HashMap<&str, usize>> = None;
-        let mut cursor = 0;
-        let mut ordered = true;
-        let mut path = String::new();
-        Self::flat(
-            input,
-            &mut path,
-            true,
-            &mut |path: &str, value: Variable| {
-                let at = match seen.get(cursor).is_some_and(|known| known.as_ref() == path) {
-                    true => Some(cursor),
-                    false => index
-                        .get_or_insert_with(|| {
-                            seen.iter()
-                                .enumerate()
-                                .map(|(at, known)| (known.as_ref(), at))
-                                .collect()
-                        })
-                        .get(path)
-                        .copied(),
-                };
-                match at {
-                    Some(at) => {
-                        ordered &= at >= cursor && added.is_empty();
-                        found[at] = Some(value);
-                        cursor = at + 1;
-                    }
-                    None => added.push((Arc::from(path), value)),
-                }
-            },
-        );
-        // A learned layout can supply absent columns, but its order must not
-        // change the arrays returned by keys() and values() for this row.
-        let mixed = !added.is_empty() && found.iter().any(Option::is_none);
-        if !ordered || (mixed && (added.len() > 1 || found.iter().any(Option::is_some))) {
-            return (Self::row(input), Vec::new());
-        }
-        let mut present: Option<Rc<[u64]>> = None;
-        let clashes = |known: &str| added.iter().any(|(path, _)| Self::overlap(known, path));
-        let mut leaf = |value: Variable| Self::lone(value, &mut present);
-        let mut fields = Vec::with_capacity(seen.len() + added.len());
-        let mut vacant: Option<Leaf<'static>> = None;
-        for (known, value) in seen.iter().zip(found) {
-            let leaf = match value {
-                Some(value) => leaf(value),
-                None if !added.is_empty() && clashes(known) => continue,
-                None => vacant
-                    .get_or_insert_with(|| {
-                        Leaf::masked(Leaf::Any(Rc::from([Variable::Null])), &Rc::from([0u64]))
-                    })
-                    .clone(),
-            };
-            fields.push((known.clone(), leaf));
-        }
-        let mut fresh = Vec::with_capacity(if learn { added.len() } else { 0 });
-        for (path, value) in added {
-            if learn && !path.is_empty() && !seen.iter().any(|known| Self::overlap(known, &path)) {
-                fresh.push(path.clone());
-            }
-            fields.push((path, leaf(value)));
-        }
-        (Shelved { rows: 1, fields }, fresh)
-    }
-
-    fn overlap(a: &str, b: &str) -> bool {
-        if a.is_empty() || b.is_empty() {
-            return true;
-        }
-        let (short, long) = match a.len() < b.len() {
-            true => (a, b),
-            false => (b, a),
-        };
-        long.len() > short.len() && long.starts_with(short) && long.as_bytes()[short.len()] == b'.'
     }
 
     fn flat(value: &Variable, path: &mut String, root: bool, out: &mut impl FnMut(&str, Variable)) {
@@ -652,7 +586,11 @@ impl Shredder {
             .enumerate()
             .map(|(row, result)| match result {
                 Ok(value) => {
-                    shredder.kept(output(&value), 0, row);
+                    // An interpreted response can still borrow its input.
+                    // Detach once before splitting the visible record.
+                    let value =
+                        crate::compiled::runtime::Data::public_value(output(&value).clone(), &[]);
+                    shredder.kept(&value, 0, row);
                     None
                 }
                 Err(error) => Some(error),
@@ -702,9 +640,37 @@ impl Shredder {
 }
 
 impl Normalizer {
-    pub(crate) fn input<'a>(column: Column<'a>, rows: usize) -> Leaf<'a> {
-        Self::source_dates(column, rows)
-            .unwrap_or_else(|| Leaf::input(Self::validated(column, rows), rows))
+    // Preserve the external handle, including its cached physical descriptor
+    // and validity, unless this invocation actually changes representation.
+    pub(crate) fn input(leaf: &mut Leaf<'_>) {
+        let Leaf::Input(external) = leaf else {
+            Self::normalize(leaf);
+            return;
+        };
+        let (column, rows) = (external.column, external.rows);
+        if let Some(value) = Self::source_dates(column, rows) {
+            *leaf = match leaf.presence(rows) {
+                Some(bits) => Leaf::masked(value, &bits.into()),
+                None => value,
+            };
+            crate::compiled::census::Census::domain("source date conversion", rows, 0);
+        } else if let Some(validated) = Self::validated(column, rows) {
+            *leaf = Leaf::input(validated, rows);
+            crate::compiled::census::Census::domain("validated text input", rows, 0);
+        } else {
+            crate::compiled::census::Census::domain("external descriptor reused", 1, 0);
+        }
+    }
+
+    pub(crate) fn normalize(leaf: &mut Leaf<'_>) {
+        if matches!(leaf, Leaf::Input(_)) {
+            return;
+        }
+        let input = Self::child(leaf.clone());
+        if !leaf.same(&input) {
+            crate::compiled::census::Census::domain("child date conversion", leaf.len(), 0);
+            *leaf = input;
+        }
     }
 
     // A schema belongs to the decision that declared it. At the next
@@ -714,7 +680,7 @@ impl Normalizer {
         match &leaf {
             Leaf::Input(_) => {}
             Leaf::Any(_) | Leaf::Typed(_) => {
-                if let Some(converted) = Self::source_dates(leaf.column(), leaf.len()) {
+                if let Some(converted) = Self::source_dates(leaf.materialize_column(), leaf.len()) {
                     return converted;
                 }
             }
@@ -751,10 +717,10 @@ impl Normalizer {
                     if let Some(mapped) = records.map_fields(Self::child) {
                         return Leaf::Records(Rc::new(mapped));
                     }
-                } else if (0..leaf.len()).any(|row| DeclaredDates::dated(&leaf.get(row))) {
+                } else if (0..leaf.len()).any(|row| DeclaredDates::dated(&leaf.materialize(row))) {
                     let values = Leaf::Any(
                         (0..leaf.len())
-                            .map(|row| Self::original(leaf.get(row)))
+                            .map(|row| Self::original(leaf.materialize(row)))
                             .collect(),
                     );
                     let present = Bits::of(leaf.len(), |row| leaf.present_at(row));
@@ -797,14 +763,17 @@ impl Normalizer {
                 // The descriptor can contain unselected items. Inspect logical
                 // rows only after finding a possible source-text date.
                 Self::dynamic(&column, |values| values.iter().any(dated))
-                    && (0..rows).any(|row| dated(&column.variable(row)))
+                    && (0..rows)
+                        .any(|row| dated(&crate::compiled::leaf::materialize_native(column, row)))
             }
             _ => false,
         };
         match nested {
             true => Some(Leaf::Any(
                 (0..rows)
-                    .map(|row| Self::original(column.variable(row)))
+                    .map(|row| {
+                        Self::original(crate::compiled::leaf::materialize_native(column, row))
+                    })
                     .collect(),
             )),
             false => None,
@@ -844,22 +813,19 @@ impl Normalizer {
         false
     }
 
-    fn validated<'a>(column: Column<'a>, rows: usize) -> Column<'a> {
+    fn validated<'a>(column: Column<'a>, rows: usize) -> Option<Column<'a>> {
         let Values::Utf8 { offsets, data } = column.values else {
-            return column;
+            return None;
         };
         let text = offsets
             .get(rows)
             .and_then(|&end| usize::try_from(end).ok())
             .and_then(|end| data.get(..end))
             .and_then(|bytes| std::str::from_utf8(bytes).ok());
-        match text {
-            Some(data) => Column {
-                values: Values::Text { offsets, data },
-                validity: column.validity,
-            },
-            None => column,
-        }
+        text.map(|data| Column {
+            values: Values::Text { offsets, data },
+            validity: column.validity,
+        })
     }
 }
 
@@ -867,6 +833,39 @@ impl Normalizer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn external_normalization_keeps_the_input_handle_until_a_conversion_is_needed() {
+        let mut leaf = Leaf::input(Column::new(Values::I64(&[8, 9])), 2);
+        let first = leaf.clone();
+        Normalizer::input(&mut leaf);
+        assert!(first.same(&leaf));
+        let mut text = Leaf::input(
+            Column::new(Values::Utf8 {
+                offsets: &[0, 1, 2],
+                data: b"ab",
+            }),
+            2,
+        );
+        let raw = text.clone();
+        Normalizer::input(&mut text);
+        assert!(!text.same(&raw));
+        assert!(matches!(
+            text.materialize_column().values,
+            Values::Text { .. }
+        ));
+        let once = text.clone();
+        Normalizer::input(&mut text);
+        assert!(text.same(&once));
+        let dates = [
+            zen_expression::DateValue::from_text("2025-03-22").unwrap(),
+            Variable::Null,
+        ];
+        let mut input = Leaf::input(Column::with_validity(Values::Any(&dates), &[1], 0), 2);
+        Normalizer::input(&mut input);
+        assert_eq!(input.materialize(0).to_value(), "2025-03-22");
+        assert!(!input.present_at(1));
+    }
 
     #[test]
     fn child_views_restore_date_text_and_keep_missing_distinct_from_null() {
@@ -879,11 +878,11 @@ mod tests {
         let missing = Leaf::masked(Leaf::nulls(1), &Rc::from([0]));
         let selected = Leaf::stitched(vec![projected, missing], Rc::from([(0, 1), (1, 0), (0, 0)]));
         let input = Normalizer::child(selected);
-        assert!(matches!(input.get(0), Variable::String(_)));
-        assert_eq!(input.get(0).to_value(), original);
+        assert!(matches!(input.materialize(0), Variable::String(_)));
+        assert_eq!(input.materialize(0).to_value(), original);
         assert!(!input.present_at(1));
-        assert!(input.present_at(2) && matches!(input.get(2), Variable::Null));
-        assert!(zen_expression::DateValue::is(&dates.get(0)));
+        assert!(input.present_at(2) && matches!(input.materialize(2), Variable::Null));
+        assert!(zen_expression::DateValue::is(&dates.materialize(0)));
     }
 
     #[test]
@@ -904,8 +903,8 @@ mod tests {
         assert!(mapped.ordered_fields()[0].1.same(&count));
         let field = &mapped.fields()[0].1;
         assert!(mapped.ordered_fields()[1].1.same(field));
-        assert!(matches!(field.get(0), Variable::String(_)));
-        assert!(zen_expression::DateValue::is(&dates.get(0)));
+        assert!(matches!(field.materialize(0), Variable::String(_)));
+        assert!(zen_expression::DateValue::is(&dates.materialize(0)));
     }
 
     #[test]
@@ -945,13 +944,17 @@ mod tests {
         let fields = Shredder::pack(&inputs).unwrap();
         assert_eq!(fields.len(), 4);
         for (path, leaf) in fields {
-            let column = leaf.column();
+            let column = leaf.materialize_column();
             for (row, input) in inputs.iter().enumerate() {
                 let input = input.to_value();
                 let expected = input.get(path.as_ref());
                 assert_eq!(column.valid(row), expected.is_some(), "{path} at row {row}");
                 if let Some(value) = expected {
-                    assert_eq!(&leaf.get(row).to_value(), value, "{path} at row {row}");
+                    assert_eq!(
+                        &leaf.materialize(row).to_value(),
+                        value,
+                        "{path} at row {row}"
+                    );
                 }
             }
         }
@@ -963,9 +966,9 @@ mod tests {
         let small = Variable::from(json!(12.5));
         let values = vec![Variable::Null, small.clone(), wide.clone()];
         let leaf = Shredder::typed(values, &[0b110]);
-        assert!(!leaf.column().valid(0));
-        assert_eq!(leaf.get(1), small);
-        assert_eq!(leaf.get(2), wide);
+        assert!(!leaf.materialize_column().valid(0));
+        assert_eq!(leaf.materialize(1), small);
+        assert_eq!(leaf.materialize(2), wide);
     }
 
     fn paths(shelved: &Shelved) -> Vec<&str> {
@@ -984,7 +987,10 @@ mod tests {
         let rows = Shredder::rows(&inputs);
         assert_eq!(paths(&rows), [""]);
         for at in [0, 549, 1099] {
-            assert_eq!(rows.fields[0].1.get(at).to_value(), inputs[at].to_value());
+            assert_eq!(
+                rows.fields[0].1.materialize(at).to_value(),
+                inputs[at].to_value()
+            );
         }
         assert!(Shredder::pack(&inputs).is_none());
     }
@@ -1002,9 +1008,9 @@ mod tests {
         let shelved = Shredder::rows(&rows);
         assert_eq!(paths(&shelved), ["a.b", "z", "a.d"]);
         let whole = &shelved.fields[0].1;
-        assert_eq!(whole.get(0).to_value(), json!("x"));
-        assert_eq!(whole.get(1).to_value(), json!({"c": 1}));
-        assert_eq!(whole.get(2), Variable::Null);
+        assert_eq!(whole.materialize(0).to_value(), json!("x"));
+        assert_eq!(whole.materialize(1).to_value(), json!({"c": 1}));
+        assert_eq!(whole.materialize(2), Variable::Null);
     }
 
     #[test]
@@ -1020,39 +1026,43 @@ mod tests {
         .collect();
         let shelved = Shredder::layered(&rows);
         assert_eq!(paths(&shelved), ["a", "a.b", "a.b.c", "z"]);
-        let column = |at: usize| shelved.fields[at].1.column();
+        let column = |at: usize| shelved.fields[at].1.materialize_column();
         let shell = column(0);
         assert_eq!(
             (0..4).map(|row| shell.valid(row)).collect::<Vec<_>>(),
             [false, true, false, true]
         );
         assert_eq!(shell.variable(1).to_value(), json!({}));
-        assert_eq!(shelved.fields[1].1.get(2).to_value(), json!("x"));
+        assert_eq!(shelved.fields[1].1.materialize(2).to_value(), json!("x"));
         assert!(!column(1).valid(0));
-        assert_eq!(shelved.fields[2].1.get(0).to_value(), json!(1));
+        assert_eq!(shelved.fields[2].1.materialize(0).to_value(), json!(1));
     }
 
     #[test]
-    fn single_rows_drop_absent_paths_that_clash() {
+    fn single_rows_reuse_only_matching_names_and_never_add_absent_paths() {
         let first = Variable::from(json!({"a": {"b": {"c": 1}}, "z": 1}));
-        let (_, seen) = Shredder::single(&first, &[]);
+        let seen = Shredder::row(&first).names();
         assert_eq!(
             seen.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
             ["a.b.c", "z"]
         );
         let odd = Variable::from(json!({"a": {"b": "x"}}));
-        let (shelved, fresh) = Shredder::single(&odd, &seen);
-        assert_eq!(paths(&shelved), ["z", "a.b"]);
-        assert!(fresh.is_empty());
-        let (shelved, fresh) = Shredder::single(&first, &seen);
-        assert_eq!(paths(&shelved), ["a.b.c", "z"]);
-        assert!(fresh.is_empty());
+        assert_eq!(paths(&Shredder::named_row(&odd, &seen)), ["a.b"]);
+        let reversed = Variable::from(json!({"z": 2}));
+        reversed.dot_insert("a.b.c", json!(5).into());
+        assert_eq!(
+            paths(&Shredder::named_row(&reversed, &seen)),
+            ["z", "a.b.c"]
+        );
         let dotted = Variable::from(json!({"a.b": 1}));
-        let (shelved, fresh) = Shredder::single(&dotted, &seen);
-        assert_eq!(paths(&shelved), [""]);
-        assert!(fresh.is_empty());
-        let (_, fresh) = Shredder::single(&Variable::from(json!(5)), &[]);
-        assert!(fresh.is_empty());
+        assert_eq!(paths(&Shredder::named_row(&dotted, &seen)), [""]);
+        assert_eq!(
+            paths(&Shredder::named_row(&Variable::from(json!(5)), &seen)),
+            [""]
+        );
+        let repeated = Shredder::named_row(&first, &seen);
+        assert_eq!(paths(&repeated), ["a.b.c", "z"]);
+        assert!(Arc::ptr_eq(&repeated.fields[0].0, &seen[0]));
     }
 
     #[test]
@@ -1064,7 +1074,7 @@ mod tests {
         let shelved = Shredder::rows(&rows);
         assert_eq!(paths(&shelved), [""]);
         let root = &shelved.fields[0].1;
-        assert_eq!(root.get(1).to_value(), json!({"x": 1}));
-        assert_eq!(root.get(2).to_value(), json!(5));
+        assert_eq!(root.materialize(1).to_value(), json!({"x": 1}));
+        assert_eq!(root.materialize(2).to_value(), json!(5));
     }
 }

@@ -1,23 +1,27 @@
 use crate::compiled::leaf::{Bits, Json, Leaf};
+use crate::compiled::runtime::{BoundLayout, LayoutSite};
 use std::sync::Arc;
 use zen_expression::lane::Column;
 use zen_expression::Variable;
+use zen_types::path::DotPath;
 
 pub struct OutputColumn<'a>(
     pub(crate) Leaf<'a>,
     std::cell::OnceCell<Option<Vec<u64>>>,
-    Nulls,
+    Publication,
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Nulls {
-    Kept,
-    Nested,
+enum Publication {
+    Path { keep_null: bool },
+    // The public name is "" for both a whole value and this literal
+    // member. Carry the distinction with the column through reordering.
+    EmptyName,
 }
 
-pub(crate) enum Presence {
+pub(crate) enum Presence<'a> {
     Values,
-    Exact(Option<Vec<u64>>),
+    Exact(Option<&'a [u64]>),
 }
 
 enum Part {
@@ -25,20 +29,27 @@ enum Part {
     Branch(Box<str>, Vec<Part>),
 }
 
-pub(crate) struct Layout(Option<Vec<Part>>);
+pub(crate) struct Layout(BoundLayout<Option<Vec<Part>>>);
 
 impl Layout {
     pub(crate) fn new(columns: &[(Arc<str>, OutputColumn)]) -> Self {
-        let paths: Vec<Vec<&str>> = columns
-            .iter()
-            .map(|(path, _)| path.split('.').collect())
-            .collect();
-        let plain = columns.iter().all(|(path, _)| !path.is_empty());
-        let all: Vec<usize> = (0..paths.len()).collect();
-        Layout(match plain {
-            true => Self::parts(&paths, &all, 0),
-            false => None,
-        })
+        thread_local! {
+            static JSON: LayoutSite<Option<Vec<Part>>> = LayoutSite::default();
+        }
+        Layout(JSON.with(|site| {
+            site.for_names(columns.iter().map(|(name, _)| name), || {
+                crate::compiled::census::Census::domain("output paths bound", columns.len(), 0);
+                if columns.iter().any(|(path, _)| path.is_empty()) {
+                    return None;
+                }
+                let paths: Vec<Vec<&str>> = columns
+                    .iter()
+                    .map(|(path, _)| path.split('.').collect())
+                    .collect();
+                let all: Vec<usize> = (0..paths.len()).collect();
+                Self::parts(&paths, &all, 0)
+            })
+        }))
     }
 
     fn label(key: &str) -> Box<str> {
@@ -49,17 +60,16 @@ impl Layout {
 
     fn parts(paths: &[Vec<&str>], items: &[usize], depth: usize) -> Option<Vec<Part>> {
         let mut parts: Vec<Part> = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen = ahash::HashSet::default();
         let mut start = 0;
         while start < items.len() {
             let key = *paths[items[start]].get(depth)?;
             let end = (start..items.len())
                 .find(|&at| paths[items[at]].get(depth) != Some(&key))
                 .unwrap_or(items.len());
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return None;
             }
-            seen.push(key);
             let group = &items[start..end];
             let leaf = group.iter().any(|&index| paths[index].len() == depth + 1);
             match (leaf, group) {
@@ -78,7 +88,7 @@ impl Layout {
     fn fill(
         parts: &[Part],
         cells: &[Json],
-        present: &[Presence],
+        present: &[Presence<'_>],
         row: usize,
         out: &mut Vec<u8>,
     ) -> bool {
@@ -128,12 +138,17 @@ impl Layout {
             .collect()
     }
 
-    pub(crate) fn presence(columns: &[(Arc<str>, OutputColumn)], rows: usize) -> Vec<Presence> {
+    pub(crate) fn presence<'c>(
+        columns: &'c [(Arc<str>, OutputColumn<'_>)],
+        rows: usize,
+    ) -> Vec<Presence<'c>> {
         columns
             .iter()
             .map(|(path, column)| match column.kept(path) {
                 false => Presence::Values,
-                true => Presence::Exact(column.1.get_or_init(|| column.0.presence(rows)).clone()),
+                true => {
+                    Presence::Exact(column.1.get_or_init(|| column.0.presence(rows)).as_deref())
+                }
             })
             .collect()
     }
@@ -142,12 +157,12 @@ impl Layout {
         &self,
         columns: &[(Arc<str>, OutputColumn)],
         cells: &[Json],
-        present: &[Presence],
+        present: &[Presence<'_>],
         row: usize,
         out: &mut Vec<u8>,
         held: &mut Variable,
     ) {
-        match &self.0 {
+        match &*self.0 {
             Some(parts) => {
                 out.push(b'{');
                 Self::fill(parts, cells, present, row, out);
@@ -169,22 +184,27 @@ pub struct RecordsView<'c> {
 }
 
 impl<'a> OutputColumn<'a> {
-    // The runtime escapes an empty segment to keep it distinct from
-    // a root value. Public columns use the caller's dotted path again.
-    pub(crate) fn path(key: Arc<str>) -> Arc<str> {
-        if !key.contains('\\') || !key.contains('.') {
-            return key;
+    // Only runtime fields use encoded segments. Shredded output and
+    // caller-edited public paths already use literal dotted names. Native
+    // labels containing dots stay inside their struct at input binding.
+    pub(crate) fn field(key: Arc<str>, leaf: Leaf<'a>) -> (Arc<str>, Self) {
+        let mut column = Self::exact(leaf);
+        if !key.contains('\\') {
+            return (key, column);
         }
-        Arc::from(
-            key.split('.')
-                .map(|s| if s == "\\" { "" } else { s })
-                .collect::<Vec<_>>()
-                .join("."),
-        )
+        if key.as_ref() == "\\" {
+            column.2 = Publication::EmptyName;
+        }
+        let path = key
+            .split('.')
+            .map(DotPath::unescape)
+            .collect::<Vec<_>>()
+            .join(".");
+        (path.into(), column)
     }
 
     pub fn column(&self) -> Column<'_> {
-        self.0.column()
+        self.0.materialize_column()
     }
 
     pub fn records(&self) -> Option<RecordsView<'_>> {
@@ -200,7 +220,7 @@ impl<'a> OutputColumn<'a> {
     }
 
     pub fn get(&self, row: usize) -> Variable {
-        self.0.get(row)
+        self.0.materialize(row)
     }
 
     pub(super) fn stitch(
@@ -244,37 +264,48 @@ impl<'a> OutputColumn<'a> {
             let leaves: Vec<_> = pieces.iter().map(|c| c.0.clone()).collect();
             let leaf = crate::compiled::leaf::Records::concatenate(&leaves, &located)
                 .unwrap_or_else(|| Leaf::stitched(leaves, located.clone()));
-            columns.push((
-                key.clone(),
-                Self::planned(leaf, presence, column.2 == Nulls::Kept),
-            ));
+            columns.push((key.clone(), Self::bound(leaf, presence, column.2)));
         }
         Some(columns)
     }
 
     pub(crate) fn exact(leaf: Leaf<'a>) -> Self {
-        OutputColumn(leaf, std::cell::OnceCell::new(), Nulls::Kept)
+        OutputColumn(
+            leaf,
+            std::cell::OnceCell::new(),
+            Publication::Path { keep_null: true },
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn planned(
         leaf: Leaf<'a>,
         presence: Option<std::rc::Rc<[u64]>>,
         materialized: bool,
     ) -> Self {
+        Self::bound(
+            leaf,
+            presence,
+            Publication::Path {
+                keep_null: materialized,
+            },
+        )
+    }
+
+    fn bound(leaf: Leaf<'a>, presence: Option<std::rc::Rc<[u64]>>, mode: Publication) -> Self {
         let known = std::cell::OnceCell::new();
-        let nulls = if materialized {
-            Nulls::Kept
-        } else {
-            Nulls::Nested
-        };
         let _ = known.set(presence.map(|bits| bits.to_vec()));
-        OutputColumn(leaf, known, nulls)
+        OutputColumn(leaf, known, mode)
+    }
+
+    fn whole(&self, path: &str) -> bool {
+        path.is_empty() && self.2 != Publication::EmptyName
     }
 
     fn kept(&self, path: &str) -> bool {
         match self.2 {
-            Nulls::Kept => true,
-            Nulls::Nested => path.contains('.'),
+            Publication::Path { keep_null } => keep_null || path.contains('.'),
+            Publication::EmptyName => true,
         }
     }
 
@@ -297,7 +328,7 @@ impl<'a> OutputColumn<'a> {
             return None;
         }
         match self.get(row) {
-            Variable::Null if !kept || path.is_empty() => None,
+            Variable::Null if !kept || self.whole(path) => None,
             value => Some(value),
         }
     }
@@ -312,7 +343,7 @@ impl<'a> OutputColumn<'a> {
     ) -> Option<Variable> {
         for (path, column) in columns {
             if let Some(value) = column.visible(path, row) {
-                if path.is_empty() {
+                if column.whole(path) {
                     return Some(value);
                 }
                 sink(path, value);
@@ -340,7 +371,7 @@ impl<'a> OutputColumn<'a> {
 
     pub(crate) fn row(columns: &[(Arc<str>, OutputColumn)], row: usize) -> Variable {
         if let [(path, column)] = columns {
-            if path.is_empty() {
+            if column.whole(path) {
                 if column.kept(path) && !column.present(row) {
                     return Variable::empty_object();
                 }
@@ -350,6 +381,7 @@ impl<'a> OutputColumn<'a> {
                 };
             }
         }
+        crate::compiled::census::Census::domain("output row materialized", 1, 0);
         if columns.len() <= Self::WIDE {
             let object = Variable::empty_object();
             let mut parent: Option<(&str, Variable)> = None;
@@ -401,6 +433,86 @@ impl<'a> OutputColumn<'a> {
             object
         }
     }
+}
+
+#[test]
+fn a_literal_empty_name_stitches_with_itself_but_never_a_whole_value() {
+    use crate::compiled::ColumnarOutput;
+    use serde_json::{json, Value};
+    let tile = |path: &'static str, value: Value| ColumnarOutput {
+        rows: 1,
+        columns: vec![OutputColumn::field(
+            path.into(),
+            Leaf::Any(vec![Variable::from(value)].into()),
+        )],
+        errors: vec![None],
+        paths: Default::default(),
+        traces: None,
+    };
+    let named = ColumnarOutput::concatenate(vec![tile("\\", json!(null)), tile("\\", json!(2))]);
+    assert_eq!(named.columns.len(), 1);
+    assert_eq!(named.columns[0].0.as_ref(), "");
+    assert_eq!(named.row(0).to_value(), json!({"": null}));
+    assert_eq!(named.row(1).to_value(), json!({"": 2}));
+    let whole = tile("", json!({"value": 3}));
+    let parts = vec![named, whole];
+    assert!(OutputColumn::stitch(&parts, 3).is_none());
+    let mixed = ColumnarOutput::concatenate(parts);
+    let output = ColumnarOutput::concatenate(vec![mixed, tile("\\.child", json!(4))]);
+    let mut lines = String::new();
+    output.write_rows(&mut lines);
+    let expected = [
+        json!({"": null}),
+        json!({"": 2}),
+        json!({"value": 3}),
+        json!({"": {"child": 4}}),
+    ];
+    assert_eq!(lines.lines().count(), expected.len());
+    for (row, line) in lines.lines().enumerate() {
+        assert_eq!(output.row(row).to_value(), expected[row]);
+        assert_eq!(serde_json::from_str::<Value>(line).unwrap(), expected[row]);
+    }
+}
+
+#[test]
+fn output_binds_labels_without_caching_cells_or_mutable_column_order() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let column = |name: &str, n: i64| {
+        (
+            Arc::<str>::from(name),
+            OutputColumn::exact(Leaf::Any(vec![Variable::from(serde_json::json!(n))].into())),
+        )
+    };
+    let mut columns = vec![column("out.a", 1), column("out.b", 2)];
+    let render = |columns: &[(Arc<str>, OutputColumn)]| {
+        let layout = Layout::new(columns);
+        let mut bytes = Vec::new();
+        layout.write(
+            columns,
+            &Layout::cells(columns),
+            &Layout::presence(columns, 1),
+            0,
+            &mut bytes,
+            &mut Variable::Null,
+        );
+        String::from_utf8(bytes).unwrap()
+    };
+    inspect::record_columns();
+    assert_eq!(render(&columns), r#"{"out":{"a":1,"b":2}}"#);
+    columns[0] = column("out.a", 7);
+    assert_eq!(render(&columns), r#"{"out":{"a":7,"b":2}}"#);
+    columns.reverse();
+    assert_eq!(render(&columns), r#"{"out":{"b":2,"a":7}}"#);
+    columns.reverse();
+    assert_eq!(render(&columns), r#"{"out":{"a":7,"b":2}}"#);
+    let events = inspect::columns();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == Domain("output paths bound", 2))
+            .count(),
+        2
+    );
 }
 
 #[test]

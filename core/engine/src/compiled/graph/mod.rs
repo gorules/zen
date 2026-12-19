@@ -6,6 +6,8 @@ pub use columnar::ColumnarOutput;
 pub(in crate::compiled) mod link;
 mod lower;
 mod projection;
+#[cfg(test)]
+mod resolution;
 mod services;
 mod snapshot;
 #[cfg(test)]
@@ -14,7 +16,7 @@ mod switches;
 mod tests;
 
 use crate::compiled::content::Content;
-use crate::compiled::runtime::{Body, Edge, Key};
+use crate::compiled::runtime::{Body, Edge, Key, Step};
 use crate::compiled::trace::collect::Template;
 use crate::{DecisionGraphValidationError, EvaluationError};
 use std::fmt::{Debug, Formatter};
@@ -22,8 +24,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use zen_expression::lane::Columns;
 use zen_types::decision::DecisionNode;
 
+// Before loader resolution a call names a graph-local key. It cannot be
+// used to index the linked program's function table.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Target(usize);
+
 pub struct CompiledGraph {
-    body: Body,
+    body: Body<Step<Target>>,
     nodes: Vec<Arc<DecisionNode>>,
     pub(in crate::compiled) parents: Arc<[Vec<Edge>]>,
     targets: Vec<Key>,
@@ -31,7 +39,7 @@ pub struct CompiledGraph {
     dictionaries: bool,
     template: OnceLock<Arc<Template>>,
     layouts: super::input::GraphLayouts,
-    cache: Mutex<Option<link::Linked>>,
+    cache: Mutex<Option<Arc<link::Linked>>>,
 }
 
 pub struct CompiledPlan(Result<CompiledGraph, Invalid>);

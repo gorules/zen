@@ -254,11 +254,13 @@ impl<'a> Column<'a> {
         }
     }
 
-    // Match variable(row) without constructing the list. A valid list
-    // with missing offsets decodes as empty, while a missing dictionary
-    // key or a null referenced list decodes as null.
+    /// Logical span of `variable(row)`, without constructing the list.
+    /// Missing offsets on a valid list mean empty. Missing dictionary
+    /// codes and null referenced lists have no span. Child coordinates
+    /// can exceed `items().len()` and must be read using Column semantics.
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn list_range(&self, row: usize) -> Option<(usize, usize)> {
+    pub fn list_range(&self, row: usize) -> Option<(usize, usize)> {
         match self.values {
             Values::Dict {
                 values: Dictionary::Column(list),
@@ -416,10 +418,6 @@ impl<'a> Column<'a> {
             Values::Utf8 { offsets, data } => {
                 let (a, b) = (*offsets.get(row)? as usize, *offsets.get(row + 1)? as usize);
                 data.get(a..b)
-            }
-            Values::Text { offsets, data } => {
-                let (a, b) = (*offsets.get(row)? as usize, *offsets.get(row + 1)? as usize);
-                data.as_bytes().get(a..b)
             }
             Values::LargeUtf8 { offsets, data } => {
                 let (a, b) = (*offsets.get(row)? as usize, *offsets.get(row + 1)? as usize);

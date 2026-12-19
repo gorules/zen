@@ -158,7 +158,7 @@ struct Scope {
     input: bool,
     links: Vec<Link>,
     fields: HashMap<Key, Vec<usize>>,
-    nested: HashMap<Key, Vec<usize>>,
+    nested: HashMap<Prefix, Vec<usize>>,
 }
 
 fn parents(key: &str) -> impl Iterator<Item = &str> {
@@ -170,8 +170,8 @@ impl Scope {
         let i = self.links.len();
         let path = &link.alias.output;
         self.fields.entry(path.clone()).or_default().push(i);
-        for parent in parents(path) {
-            self.nested.entry(Key::from(parent)).or_default().push(i);
+        for parent in Prefix::ancestors(path) {
+            self.nested.entry(parent).or_default().push(i);
         }
         self.links.push(link);
     }
@@ -197,7 +197,7 @@ impl Scope {
         }
         if target.tree {
             include(self.fields.get(&target.path));
-            include(self.nested.get(&target.path));
+            include(self.nested.get(target.path.as_ref()));
         }
         found.sort_unstable();
     }
@@ -330,10 +330,15 @@ fn retain_escapes(
     let mut any = false;
     for write in writes {
         any = true;
-        affected.extend(parents(&write.path).map(Key::from));
-        // Replacing a field cannot mutate its old value. A store below
-        // that field, or an opaque tree effect, can.
-        descendants.extend(parents(write.receiver()).map(Key::from));
+        // Replacing a field cannot mutate its old value. Only proper
+        // ancestors of the receiver can be affected through a projection.
+        let receiver = write.receiver().len();
+        for path in Prefix::ancestors(&write.path) {
+            if path.len() < receiver {
+                descendants.insert(path.clone());
+            }
+            affected.insert(path);
+        }
         if write.tree || write.path.is_empty() {
             trees.insert(write.path);
         }
@@ -343,7 +348,7 @@ fn retain_escapes(
         if any
             && (path.is_empty()
                 || trees.contains("")
-                || live.contains(&path)
+                || live.contains(path.as_ref())
                 || trees.contains(&path)
                 || parents(&path).any(|p| trees.contains(p)))
         {
@@ -352,83 +357,32 @@ fn retain_escapes(
     }
 }
 
-fn operands(p: &LaneProgram) -> Vec<Key> {
-    if (0..).map_while(|i| p.effects(i)).any(|e| e.reads_root())
-        || p.program().read_sites().any(|s| s.is_none())
-    {
+fn operands(p: &Expression) -> Vec<Key> {
+    if p.opaque_inputs() {
         return vec!["".into()];
     }
-    p.program().reads().map(Key::from).collect()
+    p.reads().map(Key::from).collect()
 }
 
-// A Fetch followed by a field load can return the nested value, but
-// cannot export the selected item itself. Account for every read site:
-// the unnamed one belongs to Field, never to an opaque row load.
-pub(crate) fn indexed_field(program: &LaneProgram) -> Option<&str> {
-    use zen_expression::functions::{FunctionKind, InternalFunction};
-    let p = program.program();
-    if p.needs_scope() || p.shared_writes || program.effects(0)?.reads_root() {
-        return None;
-    }
-    let mut source = None;
-    let mut reads = 0;
-    for (i, step) in p.steps.iter().enumerate() {
-        match &step.op {
-            Lane::Fetch {
-                dst,
-                source: Some(site),
-                ..
-            } => {
-                let Lane::Field { src, .. } = &p.steps.get(i + 1)?.op else {
-                    return None;
-                };
-                if src != dst || source.is_some() {
-                    return None;
-                }
-                source = p.site_keys.get(*site as usize)?.as_deref();
-                reads += 2;
-            }
-            Lane::LoadCall(call)
-                if matches!(call.kind, FunctionKind::Internal(InternalFunction::Len)) =>
-            {
-                reads += 1;
-            }
-            _ => {}
-        }
-    }
-    let key = source?;
-    (reads == p.site_keys.len() && p.reads().all(|input| input == key)).then_some(key)
-}
-
-fn returns(p: &LaneProgram, output: &str, index: usize, aliases: &mut Vec<Alias>) {
+fn returns(p: &Expression, output: &str, index: usize, aliases: &mut Vec<Alias>) {
     if let Some(path) = p.path() {
         aliases.push(Alias::direct(output, path));
-    } else if let Some((path, _)) = p.output_read(index) {
+    } else if let Some((path, _)) = p.lane().output_read(index) {
         aliases.push(Alias::direct(output, &path));
-    } else if !p.program().scalar_outputs() {
+    } else if !p.scalar() {
         // Preserve the full collection as a possible origin of the
         // projected child. A later descendant store can mutate that child.
-        let code = p.program();
-        let projected = indexed_field(p).is_some()
-            || (!code.needs_scope()
-                && !code.shared_writes
-                && !(0..).map_while(|i| p.effects(i)).any(|e| e.reads_root())
-                && code.reads().next().is_some()
-                && code.reads().all(|key| code.itemized(key)));
-        let inputs = if projected {
-            code.reads().map(Key::from).collect()
-        } else {
-            operands(p)
+        let projected = p.projected_items();
+        let emit = |input| Alias {
+            output: output.into(),
+            input,
+            exact: false,
+            projected,
         };
-        for input in inputs {
-            if projected || !code.itemized(&input) {
-                aliases.push(Alias {
-                    output: output.into(),
-                    input,
-                    exact: false,
-                    projected,
-                });
-            }
+        if !projected && p.opaque_inputs() {
+            aliases.push(emit("".into()));
+        } else {
+            aliases.extend(p.origins().cloned().map(emit));
         }
     }
 }
@@ -437,9 +391,9 @@ fn returns(p: &LaneProgram, output: &str, index: usize, aliases: &mut Vec<Alias>
 // an input only through a value inserted earlier. Resolve direct loads
 // from the emitted operands. A more complex producer (including a closure)
 // keeps its possible source paths, never a guessed single receiver.
-fn lane_writes(p: &LaneProgram, writes: &mut Vec<Target>) {
-    let code = p.program();
-    if !code.shared_writes {
+fn lane_writes(p: &Expression, writes: &mut Vec<Target>) {
+    let code = p.lane().program();
+    if !p.shared() {
         return;
     }
     let mut fields: Vec<Alias> = Vec::new();
@@ -535,29 +489,141 @@ pub(super) struct Access {
     // A direct call executes only its selector in the caller.
     pub selector: usize,
     pub items: Vec<Target>,
+    // Identity-dependent commits must rebind the receiver between ordinals.
+    pub ordered: bool,
     pub barrier: bool,
     pub history: bool,
 }
 
+// Use the same dependency order for receiver provenance, replay, observation,
+// signatures and conditional writer layouts. Count each use, including the
+// same writer demanded by several cells. Cyclic dependencies and their users
+// stay outside the order and cannot supply proofs to other functions.
+pub(super) struct Dependencies {
+    pub order: Vec<Id>,
+    pub called: Vec<bool>,
+    pub demanded: Vec<bool>,
+}
+
+impl Dependencies {
+    fn new(bodies: &[Body]) -> Self {
+        let n = bodies.len();
+        let mut called = vec![false; n];
+        let mut demanded = vec![false; n];
+        let mut users = vec![Vec::new(); n];
+        let mut waiting = vec![0usize; n];
+        for (id, body) in bodies.iter().enumerate() {
+            let mut depend = |target: Id| {
+                waiting[id] += 1;
+                users[target.0].push(Id(id));
+            };
+            for step in &body.steps {
+                let a = &step.action;
+                let writers: &[Id] = match &a.op {
+                    Op::Call(target) => {
+                        called[target.0] = true;
+                        depend(*target);
+                        &[]
+                    }
+                    Op::Demand(ids) => ids.as_slice(),
+                    _ => &[],
+                };
+                for &target in writers
+                    .iter()
+                    .chain(a.needs.iter().flat_map(|n| &n.targets))
+                {
+                    demanded[target.0] = true;
+                    depend(target);
+                }
+            }
+        }
+        let mut order: Vec<_> = (0..n).filter(|&id| waiting[id] == 0).map(Id).collect();
+        let mut next = 0;
+        while next < order.len() {
+            for &id in &users[order[next].0] {
+                waiting[id.0] -= 1;
+                if waiting[id.0] == 0 {
+                    order.push(id);
+                }
+            }
+            next += 1;
+        }
+        Self {
+            order,
+            called,
+            demanded,
+        }
+    }
+}
+
+// Read sets constrain *movement*, never the work that may fail. Every
+// reachable issue is fallible, including selectors, calls and conditional
+// demands. A linked body retains their order and sites. Only a successful
+// result on the same live rows can discharge a repeatable sibling.
+// A transitive upper bound on simultaneously live child and demand
+// frames. Validation can suspend even though it does not affect tiling.
+// Unknown recursion is never eligible for synchronous activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Activation {
+    Ready(u8),
+    Deep,
+    External,
+    Recursive,
+}
+
+impl Default for Activation {
+    fn default() -> Self {
+        Self::Ready(1)
+    }
+}
+
+impl Activation {
+    fn include(self, child: Self) -> Self {
+        match (self, child) {
+            (Self::Recursive, _) | (_, Self::Recursive) => Self::Recursive,
+            (Self::External, _) | (_, Self::External) => Self::External,
+            (Self::Deep, _) | (_, Self::Deep) => Self::Deep,
+            (Self::Ready(_), Self::Ready(4..)) => Self::Deep,
+            (Self::Ready(here), Self::Ready(nested)) => Self::Ready(here.max(nested + 1)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
+    pub activation: Activation,
     pub writes: Vec<Target>,
     pub receivers: Vec<Key>,
     pub barrier: bool,
     pub host: bool,
     pub watch: bool,
     pub history: bool,
+    // A frozen activation can carry a separate observation of the whole
+    // environment alongside a projected physical argument. A live receiver
+    // must instead be sampled at the actual transition.
+    pub transitions: bool,
+    pub operands: bool,
+    pub frozen: bool,
+    pub repeatable: bool,
     returned: View,
 }
 
 impl Effects {
+    fn include(&mut self, child: &Self) {
+        self.activation = self.activation.include(child.activation);
+        self.host |= child.host;
+        self.watch |= child.watch;
+        self.transitions |= child.transitions;
+        self.operands |= child.operands;
+        self.frozen &= child.frozen;
+    }
+
     // Conditional writers inherit the caller's environment. Index their
     // explicit destinations only. The unchanged input already survives in
     // the caller, so it must not introduce a wildcard on every demand.
     fn demand(&mut self, writer: &Self, graph: &mut Origins, source: View) -> View {
+        self.include(writer);
         self.barrier |= writer.barrier;
-        self.host |= writer.host;
-        self.watch |= writer.watch;
         self.history |= writer.history;
         self.receivers.extend_from_slice(&writer.receivers);
         for write in &writer.writes {
@@ -596,7 +662,7 @@ impl Effects {
         });
     }
 
-    fn select(step: &Step) -> Vec<Alias> {
+    fn select(step: &Action) -> Vec<Alias> {
         let mut inputs = Vec::new();
         match &step.select {
             Some(Selector::Expr(p)) => returns(p, "", 0, &mut inputs),
@@ -625,14 +691,25 @@ impl Effects {
         inputs
     }
 
-    fn derive(body: &mut Body, known: &[Option<Self>], aliases: bool, graph: &mut Origins) -> Self {
-        let mut result = Self::default();
+    fn derive(
+        body: Body,
+        known: &[Option<Self>],
+        aliases: bool,
+        graph: &mut Origins,
+    ) -> (Self, Body<LinkedStep>) {
+        let mut steps = Vec::with_capacity(body.steps.len());
+        let mut result = Self {
+            repeatable: true,
+            frozen: true,
+            ..Self::default()
+        };
         let mut slots = HashMap::default();
         let input = graph.input();
-        slots.insert(0, input);
+        slots.insert(Slot::INPUT, input);
         let mut escaped = Vec::new();
         let mut local = Vec::new();
-        for step in &mut body.steps {
+        for logical in body.steps {
+            let step = &logical.action;
             let mut source = if aliases {
                 graph.sources(&slots, &step.src)
             } else {
@@ -641,21 +718,23 @@ impl Effects {
             // A later conditional writer can read an earlier writer's
             // publication. Keep both the pre- and post-demand alternatives.
             for &id in step.needs.iter().flat_map(|n| &n.targets) {
-                source = result.demand(known[id].as_ref().unwrap(), graph, source);
+                source = result.demand(known[id.0].as_ref().unwrap(), graph, source);
             }
             let mut access = Access::default();
+            let mut callee = None;
             let mut outputs = Vec::new();
             let mut stores = Vec::new();
-            for (program, _) in step.op.programs() {
-                access.barrier |= program.program().draws;
+            step.op.expressions(|program, _| {
+                access.barrier |= program.draws();
                 lane_writes(program, &mut access.items);
-            }
+            });
             let mut inherited = step.publish.mode != Write::Replace;
             match &step.op {
                 Op::Host(_) => {
+                    result.activation = result.activation.include(Activation::External);
                     result.host = true;
                     access.barrier = true;
-                    if !step.by_value {
+                    if !logical.by_value {
                         access.items.push(Target::tree(""));
                         access.history = step.history;
                         outputs.push(Alias {
@@ -667,21 +746,24 @@ impl Effects {
                     }
                 }
                 Op::Validate(_) | Op::Copy => {
-                    access.barrier |= matches!(step.op, Op::Validate(_));
+                    if matches!(step.op, Op::Validate(_)) {
+                        result.activation = result.activation.include(Activation::External);
+                        access.barrier = true;
+                    }
                     outputs.push(Alias::direct("", ""));
                 }
                 Op::Demand(ids) => {
                     inherited = true;
                     for &id in ids {
-                        source = result.demand(known[id].as_ref().unwrap(), graph, source);
+                        source = result.demand(known[id.0].as_ref().unwrap(), graph, source);
                     }
                 }
                 Op::Call(id) => {
-                    let child = known[*id].as_ref().unwrap();
+                    let child = known[id.0].as_ref().unwrap();
                     access.barrier |= child.barrier;
                     access.history |= child.history && step.history;
-                    result.host |= child.host;
-                    result.watch |= child.watch;
+                    result.include(child);
+                    callee = Some(child);
                     access.items.extend_from_slice(&child.writes);
                 }
                 Op::Compute(c) => {
@@ -740,7 +822,7 @@ impl Effects {
                 Op::Fail(_) => {}
             }
             if let Some(Selector::Expr(p)) = &step.select {
-                result.barrier |= p.program().draws;
+                result.barrier |= p.draws();
                 lane_writes(p, &mut access.writes);
             }
             unique(&mut access.items);
@@ -824,7 +906,7 @@ impl Effects {
                     }
                 }
                 if let Op::Call(id) = &step.op {
-                    let child = known[*id].as_ref().unwrap().returned;
+                    let child = known[id.0].as_ref().unwrap().returned;
                     // Resolve only the set of escaping inputs. Keep the
                     // precise output path relation in the callee graph.
                     for (origin, moved) in graph.resolve(child, Target::tree("")).iter() {
@@ -878,14 +960,23 @@ impl Effects {
             local.extend(access.writes.iter().cloned());
             result.history |= access.history;
             result.barrier |= access.barrier;
-            if let Some(map) = &mut step.map {
-                map.barrier = access.barrier;
-                map.ordered |= shared_parent;
-            }
-            if step.map.is_none() {
+            if step.map.is_some() {
+                access.ordered = logical.ordered || shared_parent;
+            } else {
                 access.items.clear();
             }
-            step.access = Arc::new(access);
+            result.transitions |= logical.observation.full();
+            result.operands |= logical
+                .observation
+                .operands()
+                .is_some_and(|keys| !keys.is_empty());
+            result.frozen &= step.publish.mode != Write::Assign
+                && step.needs.is_empty()
+                && access.writes.is_empty()
+                && !matches!(step.op, Op::Demand(_));
+            let linked = LinkedStep::new(logical, access, callee);
+            result.repeatable &= linked.proof.repeatable;
+            steps.push(linked);
         }
         unique(&mut escaped);
         unique(&mut result.writes);
@@ -900,61 +991,55 @@ impl Effects {
                 .iter()
                 .chain(&result.writes)
                 .any(|w| w.tree || !w.receiver().is_empty());
+        result.frozen &= !result.watch && result.writes.is_empty();
         result.returned = slots.get(&body.result).copied().unwrap_or(input);
-        result
+        (
+            result,
+            Body {
+                steps,
+                result: body.result,
+            },
+        )
     }
 
     // Resolve each acyclic function once. Unresolved recursive calls use a
     // whole receiver: no finite path suffix describes arbitrarily deep maps.
-    pub fn link(bodies: &mut [Body]) -> Vec<Self> {
+    pub fn link(mut bodies: Vec<Body>) -> (Vec<(Self, Body<LinkedStep>)>, Dependencies) {
+        let dependencies = Dependencies::new(&bodies);
         // Most graphs only replace values. Avoid constructing return
         // provenance at all when nothing can write through an alias.
-        let aliases = bodies.iter().flat_map(|b| &b.steps).any(|step| {
+        let aliases = bodies.iter().flat_map(|b| &b.steps).any(|logical| {
+            let step = &logical.action;
             step.publish.mode == Write::Assign
-                || matches!(step.op, Op::Host(_)) && !step.by_value
-                || matches!(&step.select, Some(Selector::Expr(p)) if p.program().shared_writes)
-                || step
-                    .op
-                    .programs()
-                    .iter()
-                    .any(|(p, _)| p.program().shared_writes)
+                || matches!(step.op, Op::Host(_)) && !logical.by_value
+                || matches!(&step.select, Some(Selector::Expr(p)) if p.shared())
+                || step.op.shared()
         });
         let mut graph = Origins::default();
         let mut known: Vec<Option<Self>> = (0..bodies.len()).map(|_| None).collect();
-        loop {
-            let mut changed = false;
-            for (id, body) in bodies.iter_mut().enumerate().rev() {
-                if known[id].is_some() {
-                    continue;
-                }
-                let ready = body.steps.iter().all(|s| {
-                    s.needs
-                        .iter()
-                        .flat_map(|n| &n.targets)
-                        .all(|&t| known[t].is_some())
-                        && match &s.op {
-                            Op::Call(t) => known[*t].is_some(),
-                            Op::Demand(ids) => ids.iter().all(|&t| known[t].is_some()),
-                            _ => true,
-                        }
-                });
-                if ready {
-                    known[id] = Some(Self::derive(body, &known, aliases, &mut graph));
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
+        let mut linked: Vec<_> = (0..bodies.len()).map(|_| None).collect();
+        for &id in &dependencies.order {
+            let (effects, code) = Self::derive(
+                std::mem::take(&mut bodies[id.0]),
+                &known,
+                aliases,
+                &mut graph,
+            );
+            known[id.0] = Some(effects);
+            linked[id.0] = Some(code);
         }
         let mut pending = Vec::new();
         for (id, summary) in known.iter_mut().enumerate() {
             if summary.is_none() {
-                pending.push(id);
+                pending.push(Id(id));
                 *summary = Some(Self {
+                    activation: Activation::Recursive,
                     barrier: true,
                     host: true,
                     history: true,
+                    watch: true,
+                    transitions: true,
+                    operands: true,
                     writes: vec![Target::tree("")],
                     returned: {
                         let input = graph.input();
@@ -975,10 +1060,25 @@ impl Effects {
                 });
             }
         }
+        // Never substitute one recursive expansion for another. A selector
+        // might narrow that expansion and make the next proof depend on ID
+        // order. Every unresolved edge sees the same opaque summary.
+        let mut unresolved = Vec::with_capacity(pending.len());
         for id in pending {
-            known[id] = Some(Self::derive(&mut bodies[id], &known, true, &mut graph));
+            let (effects, code) =
+                Self::derive(std::mem::take(&mut bodies[id.0]), &known, true, &mut graph);
+            unresolved.push((id, effects));
+            linked[id.0] = Some(code);
         }
-        known.into_iter().map(Option::unwrap).collect()
+        for (id, effects) in unresolved {
+            known[id.0] = Some(effects);
+        }
+        let functions = known
+            .into_iter()
+            .zip(linked)
+            .map(|(effects, body)| (effects.unwrap(), body.unwrap()))
+            .collect();
+        (functions, dependencies)
     }
 }
 
@@ -988,12 +1088,12 @@ mod tests {
 
     fn assign(output: &str, expr: &str) -> Step {
         let mut step = Step::compute(
-            0,
-            0,
+            Slot(0),
+            Slot(0),
             LaneProgram::standard(expr).unwrap(),
             vec![output.into()],
         );
-        step.publish.mode = Write::Assign;
+        step.action.publish.mode = Write::Assign;
         step
     }
 
@@ -1010,8 +1110,11 @@ mod tests {
                 })
                 .collect();
             let mut graph = Origins::default();
-            let mut body = Body { steps, result: 0 };
-            let effects = Effects::derive(&mut body, &[], true, &mut graph);
+            let body = Body {
+                steps,
+                result: Slot(0),
+            };
+            let (effects, _) = Effects::derive(body, &[], true, &mut graph);
 
             assert_eq!(effects.writes.len(), WIDTH);
             assert!(effects.receivers.is_empty());
@@ -1034,17 +1137,17 @@ mod tests {
 
     #[test]
     fn an_escaped_alias_uses_the_bindings_at_its_store() {
-        let mut body = Body {
+        let body = Body {
             steps: vec![
                 assign("current", "original"),
                 assign("saved", "current"),
                 assign("current", "later"),
                 assign("saved.n", "1"),
             ],
-            result: 0,
+            result: Slot(0),
         };
-        let effects = Effects::link(std::slice::from_mut(&mut body));
-        let writes = &effects[0].writes;
+        let (effects, _) = Effects::link(vec![body]);
+        let writes = &effects[0].0.writes;
         assert!(writes.contains(&Target::store("original.n")));
         assert!(!writes.contains(&Target::store("later.n")));
     }
@@ -1052,39 +1155,41 @@ mod tests {
     #[test]
     fn a_nested_return_resolves_demanded_aliases_in_the_selected_coordinates() {
         for mapped in [false, true] {
-            let mut call = Step::new(0, 0, Op::Call(1));
-            call.publish.path = Some("out".into());
+            let mut call = Step::new(Slot(0), Slot(0), Op::Call(Id(1)));
+            call.action.publish.path = Some("out".into());
             if mapped {
-                call.map = Some(Map {
+                call.action.map = Some(Map {
                     path: "items".into(),
                     ..Map::default()
                 });
             } else {
-                call.select = Some(Selector::Path(LaneProgram::standard("items").unwrap()));
+                call.action.select = Some(Selector::Path(
+                    LaneProgram::standard("items").unwrap().into(),
+                ));
             }
-            let mut bodies = [
+            let bodies = vec![
                 Body {
                     steps: vec![call, assign("out.copy.n", "7")],
-                    result: 0,
+                    result: Slot(0),
                 },
                 Body {
-                    steps: vec![Step::new(0, 0, Op::Call(2))],
-                    result: 0,
+                    steps: vec![Step::new(Slot(0), Slot(0), Op::Call(Id(2)))],
+                    result: Slot(0),
                 },
                 Body {
                     steps: vec![
-                        Step::new(0, 0, Op::Demand(vec![3])),
+                        Step::new(Slot(0), Slot(0), Op::Demand(vec![Id(3)])),
                         assign("copy", "selected"),
                     ],
-                    result: 0,
+                    result: Slot(0),
                 },
                 Body {
                     steps: vec![assign("selected", "raw"), assign("unused", "cold")],
-                    result: 0,
+                    result: Slot(0),
                 },
             ];
-            let effects = Effects::link(&mut bodies);
-            let writes = &effects[0].writes;
+            let (effects, _) = Effects::link(bodies);
+            let writes = &effects[0].0.writes;
             assert!(writes.contains(&Target::store("items.raw.n")), "{writes:?}");
             assert!(!writes.contains(&Target::store("items.cold.n")));
             assert!(!writes.contains(&Target::tree("items")));
@@ -1096,24 +1201,24 @@ mod tests {
         const DEPTH: usize = 16;
         let mut graph = Origins::default();
         let mut known = Vec::new();
-        let mut leaf = Body {
+        let leaf = Body {
             steps: vec![assign("picked", "raw")],
-            result: 0,
+            result: Slot(0),
         };
-        let result = Effects::derive(&mut leaf, &known, true, &mut graph);
+        let (result, _) = Effects::derive(leaf, &known, true, &mut graph);
         known.push(Some(result));
         for id in 0..DEPTH {
-            let mut join = Step::new(1, 3, Op::Copy);
-            join.src = Source::Join(vec![1.into(), 2.into()]);
-            let mut body = Body {
+            let mut join = Step::new(Slot(1), Slot(3), Op::Copy);
+            join.action.src = Source::Join(vec![Slot(1).into(), Slot(2).into()]);
+            let body = Body {
                 steps: vec![
-                    Step::new(0, 1, Op::Call(id)),
-                    Step::new(0, 2, Op::Call(id)),
+                    Step::new(Slot(0), Slot(1), Op::Call(Id(id))),
+                    Step::new(Slot(0), Slot(2), Op::Call(Id(id))),
                     join,
                 ],
-                result: 3,
+                result: Slot(3),
             };
-            let result = Effects::derive(&mut body, &known, true, &mut graph);
+            let (result, _) = Effects::derive(body, &known, true, &mut graph);
             known.push(Some(result));
         }
         let last = known[DEPTH].as_ref().unwrap().returned;
@@ -1128,21 +1233,21 @@ mod tests {
 
     #[test]
     fn a_later_demand_can_write_through_an_earlier_import() {
-        let mut bodies = [
+        let bodies = vec![
             Body {
-                steps: vec![Step::new(0, 0, Op::Demand(vec![1, 2]))],
-                result: 0,
+                steps: vec![Step::new(Slot(0), Slot(0), Op::Demand(vec![Id(1), Id(2)]))],
+                result: Slot(0),
             },
             Body {
                 steps: vec![assign("alias", "original")],
-                result: 0,
+                result: Slot(0),
             },
             Body {
                 steps: vec![assign("alias.n", "1")],
-                result: 0,
+                result: Slot(0),
             },
         ];
-        let effects = Effects::link(&mut bodies);
-        assert!(effects[0].writes.contains(&Target::store("original.n")));
+        let (effects, _) = Effects::link(bodies);
+        assert!(effects[0].0.writes.contains(&Target::store("original.n")));
     }
 }

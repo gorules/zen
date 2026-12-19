@@ -8,22 +8,56 @@ use zen_types::path::DotPath;
 
 #[derive(Clone, Default)]
 pub(super) struct Projection {
+    pub(super) selected: layout::Site<layout::Slots>,
     paths: HashSet<Key>,
-    parents: HashSet<Key>,
+    parents: HashSet<Prefix>,
+    // Only selectors introduce parent-only reads. Other ancestors can be
+    // derived from the translated paths without expanding every suffix.
+    selectors: Vec<Key>,
 }
 
 impl Projection {
     pub(super) fn add(&mut self, key: &str) {
-        if self.paths.insert(Key::from(key)) {
-            for (end, _) in key.match_indices('.') {
-                self.parents.insert(Key::from(&key[..end]));
-            }
+        if !self.paths.contains(key) {
+            let key = Key::from(key);
+            self.parents.extend(Prefix::ancestors(&key));
+            self.paths.insert(key);
+        }
+    }
+
+    fn selector(&mut self, key: Key) {
+        if self.parents.insert(Prefix::whole(key.clone())) {
+            self.parents.extend(Prefix::ancestors(&key));
+            self.selectors.push(key);
         }
     }
 
     fn extend(&mut self, other: &Self) {
         self.paths.extend(other.paths.iter().cloned());
+        for key in &other.selectors {
+            if !self.parents.contains(key.as_ref()) {
+                self.selectors.push(key.clone());
+            }
+        }
         self.parents.extend(other.parents.iter().cloned());
+    }
+
+    // Bind a record's reads under a static selector. An opaque scalar or
+    // array can change Lane's receiver checks even for a zero-operand child.
+    fn under(&mut self, path: &str, reads: &Self) {
+        if path.is_empty() {
+            self.extend(reads);
+            return;
+        }
+        for key in &reads.paths {
+            let key = prefix(path, key);
+            self.parents.extend(Prefix::ancestors(&key));
+            self.paths.insert(key);
+        }
+        for key in &reads.selectors {
+            self.selector(prefix(path, key));
+        }
+        self.selector(Key::from(path));
     }
 
     // Translate a consumer's reads back through outputPath. A read at or
@@ -41,22 +75,42 @@ impl Projection {
                 fields.add(tail);
             }
         }
+        // A path selector with no named child reads still needs to see a
+        // scalar or array receiver. Keep that requirement across wrappers.
+        for key in &self.selectors {
+            if let Some(tail) = DotPath::tail(key, path) {
+                fields.selector(Key::from(tail));
+            }
+        }
         Some(fields)
     }
 
-    fn reads(&mut self, code: &LaneProgram) -> Option<()> {
-        let p = code.program();
-        // A local or ordered Lane expression can still have a finite
-        // input layout. Dynamic keys and whole-root access need the scope.
-        if p.read_sites().any(|site| site.is_none_or(str::is_empty))
-            || (0..).map_while(|i| code.effects(i)).any(|e| e.reads_root())
-            || p.needs_scope() && !p.writes_env
-        {
-            return None;
+    fn observe(&mut self, op: &Instruction) -> Option<()> {
+        for source in op.sources() {
+            self.observation(&source.observation)?;
         }
-        for key in p.reads() {
+        Some(())
+    }
+
+    fn observation(&mut self, observation: &Observation) -> Option<()> {
+        for key in observation.operands().into_iter().flatten() {
+            if key.is_empty() {
+                return None;
+            }
             self.add(key);
         }
+        Some(())
+    }
+
+    fn inputs(&mut self, step: &LinkedStep) -> Option<()> {
+        if !step.proof.projectable {
+            return None;
+        }
+        step.action.op.expressions(|p, _| {
+            for key in p.reads() {
+                self.add(key);
+            }
+        });
         Some(())
     }
 
@@ -75,8 +129,75 @@ impl Projection {
         key.is_empty() || self.parents.contains(key) || self.covers(key)
     }
 
+    // A plain map key has neither a dot nor an empty segment. Lend the
+    // projected name from the program, even for an opaque ancestor.
+    pub(super) fn plain_name(&self, key: &str) -> Option<&str> {
+        self.paths
+            .get(key)
+            .map(Key::as_ref)
+            .or_else(|| self.parents.get(key).map(Prefix::as_ref))
+    }
+
+    fn positions(&self, data: &Data<'_>, writer: bool) -> layout::Bound<layout::Slots> {
+        self.selected.bind(&data.fields, || {
+            let fields = &data.fields;
+            let width = self.paths.len() + self.parents.len() + 1;
+            if width < fields.len() / 2 {
+                // A narrow projection can collect just the requested
+                // subtrees. Hand-built duplicate declarations require a
+                // complete ordered selection including every occurrence.
+                let mut slots = layout::Slots::new();
+                let mut duplicate = false;
+                for key in self
+                    .paths
+                    .iter()
+                    .map(Key::as_ref)
+                    .chain(self.parents.iter().map(Prefix::as_ref))
+                    .chain(std::iter::once(""))
+                {
+                    if let Some(i) = fields.first_slot(key) {
+                        if fields.last_slot(key) != Some(i) {
+                            duplicate = true;
+                            break;
+                        }
+                        slots.push(i);
+                    }
+                }
+                if !duplicate {
+                    for path in &self.paths {
+                        slots.extend(fields.descendants(path));
+                    }
+                    slots.sort_unstable();
+                    slots.dedup();
+                    layout::count("projection positions bound", slots.len());
+                    return slots;
+                }
+            }
+            if writer {
+                Census::domain("writer scanned fields", fields.len(), 0);
+            } else {
+                layout::count("projection fields scanned", fields.len());
+            }
+            fields
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, (key, _))| self.includes(key).then_some(slot))
+                .collect()
+        })
+    }
+
+    pub(super) fn slots(&self, data: &Data<'_>) -> layout::Bound<layout::Slots> {
+        self.positions(data, false)
+    }
+
+    fn writer<'a>(&self, data: &Data<'a>, at: Option<&Rc<[usize]>>) -> Data<'a> {
+        let slots = self.positions(data, true);
+        data.selected_fields(at, &slots, |key| self.includes(key))
+    }
+
     pub fn bind<'a>(&self, data: &Data<'a>, at: Option<&Rc<[usize]>>) -> Data<'a> {
-        data.selected_fields(at, self.paths.len(), |key| self.includes(key))
+        let slots = self.slots(data);
+        data.selected_fields(at, &slots, |key| self.includes(key))
     }
 }
 
@@ -90,44 +211,70 @@ fn prefix(path: &str, key: &str) -> Key {
     }
 }
 
-// None means the whole record escapes, e.g. as a pass-through result,
-// dynamic scope, schema check, inherited history, or opaque host input.
+// A replacing relay may expose a child's input under a different name.
+// Keep one edge per signature. Joining the paths here would duplicate a
+// growing prefix in every intermediate function of a generated chain.
+enum Inheritance {
+    None,
+    Input,
+    Relay {
+        target: Id,
+        selector: Option<Key>,
+        wrapper: Option<Key>,
+        // When the entire return escapes, all reads below this first
+        // selector are covered by the selector itself. No chain walk.
+        selected: Option<Key>,
+    },
+}
+
+impl Inheritance {
+    fn relay(step: &LinkedStep, target: Id, child: &Signature) -> Option<Self> {
+        // Exit proves a sole, frozen return. Only a static selection of
+        // the inherited scope can translate demand in the other direction.
+        step.action.src.direct()?;
+        child.exit.as_ref()?;
+        child.reads.as_ref()?;
+        let selector = match &step.action.select {
+            None => None,
+            Some(Selector::Path(p)) => Some(Key::from(p.path().filter(|s| !s.is_empty())?)),
+            _ => return None,
+        };
+        let wrapper = step.action.publish.path.clone();
+        let selected = match &child.inherited {
+            Self::None => return None,
+            Self::Input if selector.is_none() && wrapper.is_none() => return None,
+            Self::Input => selector.clone(),
+            Self::Relay { selected, .. } => selector.clone().or_else(|| selected.clone()),
+        };
+        Some(Self::Relay {
+            target,
+            selector,
+            wrapper,
+            selected,
+        })
+    }
+}
+
+// None in reads requires the whole input, e.g. a dynamic scope, schema
+// check, inherited history or opaque host. Inheritance is separate from
+// those mandatory reads and depends on each caller's live return.
 struct Signature {
-    observes: bool,
-    frozen: bool,
+    transitions: bool,
+    registers: Option<proof::RegisterCall>,
+    exit: Option<Exit>,
     reads: Option<Projection>,
-    inherited: bool,
+    inherited: Inheritance,
     result: Option<Vec<Key>>,
 }
 
 impl Signature {
-    // A graph site can expose a complete environment, including the input
-    // of a descendant. A policy projection needs only its named operands.
-    fn observes(fun: &Function, known: &[Option<Self>]) -> bool {
-        fun.code
-            .iter()
-            .flat_map(|op| std::iter::once(&op.step).chain(&op.stages))
-            .any(|s| {
-                s.site.is_some() && s.observe.is_none()
-                    || matches!(s.op, Op::Call(id) if known[id].as_ref().is_none_or(|c| c.observes))
-            })
-    }
-
-    fn frozen(fun: &Function, known: &[Option<Self>]) -> bool {
-        !fun.effects.watch && fun.effects.writes.is_empty() && fun.code.iter().all(|op| {
-            let step = &op.step;
-            step.publish.mode != Write::Assign
-                && step.needs.is_empty()
-                && step.access.writes.is_empty()
-                && !matches!(step.op, Op::Demand(_))
-                && !matches!(step.op, Op::Call(id) if !known[id].as_ref().is_some_and(|s| s.frozen))
-        })
-    }
-
-    fn describe(function: &Function, known: &[Option<Self>]) -> Self {
-        let mut carries = vec![false; function.slots];
-        carries[0] = true;
-        let mut shapes: Vec<Option<Vec<Key>>> = vec![None; function.slots];
+    fn describe(function: &Function, known: &[Option<Self>], enhanced: bool) -> Self {
+        let registers = proof::RegisterCall::derive(function);
+        let exit = Exit::link(function, registers);
+        let mut relay = None;
+        let mut carries = vec![false; function.scratch.slots];
+        carries[Slot::INPUT.0] = true;
+        let mut shapes: Vec<Option<Vec<Key>>> = vec![None; function.scratch.slots];
         let mut reads = (!function.receivers.iter().any(|k| k.is_empty())).then(|| {
             let mut projection = Projection::default();
             for path in function.receivers.iter() {
@@ -135,70 +282,116 @@ impl Signature {
             }
             projection
         });
-        for op in &function.code {
+        for (pc, op) in function.code.iter().enumerate() {
             let step = &op.step;
             let mut input = false;
-            step.src.reads(|s| input |= carries[s]);
-            let child = match &step.op {
-                Op::Call(id) => known[*id].as_ref(),
+            step.action.src.reads(|s| input |= carries[s.0]);
+            let child = match &step.action.op {
+                Op::Call(id) => known[id.0].as_ref(),
                 _ => None,
             };
+            // An unwrapped pass-through call preserves field coordinates
+            // even when this function does more work after the call.
+            let inherited_call = function.effects.frozen
+                && child.is_some_and(|c| matches!(c.inherited, Inheritance::Input))
+                && step.action.publish.mode == Write::Replace
+                && step.action.select.is_none()
+                && step.action.map.is_none()
+                && step.action.publish.path.is_none();
             if input {
+                let alias = exit
+                    .as_ref()
+                    .and_then(|e| e.relay.as_ref())
+                    .filter(|(at, _, _)| *at == pc)
+                    .and_then(|(_, target, _)| Inheritance::relay(step, *target, child?));
                 reads = reads.and_then(|mut fields| {
-                    for s in std::iter::once(step).chain(&op.stages) {
-                        for key in s.observe.iter().flatten() {
-                            if key.is_empty() {
-                                return None;
-                            }
-                            fields.add(key);
+                    if let Some(Inheritance::Relay {
+                        selector, wrapper, ..
+                    }) = &alias
+                    {
+                        // Include mandatory reads up to the first selector.
+                        // Reads below it are translated once at the user,
+                        // after the full chain of input names is known.
+                        if selector.is_none() {
+                            fields.extend(child?.reads.as_ref()?);
                         }
+                        if enhanced && step.observation.operands().is_some_and(|p| !p.is_empty()) {
+                            let mut probes = Projection::default();
+                            probes.observe(op)?;
+                            let demand = probes.relative(wrapper.as_deref());
+                            let required = child?.required(demand.as_ref(), known);
+                            fields.extend(&Self::inputs(step, required.as_ref())?);
+                        }
+                        return Some(fields);
                     }
-                    if let Some(call) = &step.call {
-                        fields.extend(call.arguments.as_ref()?);
+                    if enhanced {
+                        fields.observe(op)?;
+                    }
+                    if let Binding::Call(call) = &step.binding {
+                        let call = call.projection(enhanced);
+                        if inherited_call && call.arguments.is_none() {
+                            fields.extend(&Self::inputs(step, child?.reads.as_ref())?);
+                        } else {
+                            fields.extend(call.arguments.as_ref()?);
+                        }
                     } else {
-                        fields.extend(&Self::inputs(step, None, None)?);
+                        fields.extend(&Self::inputs(step, None)?);
                     }
-                    if step.publish.mode == Write::Patch {
-                        Self::patch_inputs(&mut fields, step, child)?;
+                    if step.action.publish.mode == Write::Patch {
+                        Self::patch_inputs(&mut fields, step, child, enhanced)?;
                     }
                     Some(fields)
                 });
+                if alias.is_some() {
+                    relay = alias;
+                }
             }
-            let forward = matches!(&step.op, Op::Copy | Op::Demand(_))
-                || matches!(&step.op, Op::Choose(c) if c.output.is_none());
-            carries[step.dst] = input
-                && (step.publish.mode != Write::Replace
-                    || forward && step.select.is_none() && step.map.is_none());
-            let source = match &step.src {
+            let forward = matches!(&step.action.op, Op::Copy | Op::Demand(_))
+                || matches!(&step.action.op, Op::Choose(c) if c.output.is_none());
+            carries[step.action.dst.0] = input
+                && (step.action.publish.mode != Write::Replace
+                    || inherited_call
+                    || forward && step.action.select.is_none() && step.action.map.is_none());
+            let source = match &step.action.src {
                 Source::Ending(edges) if edges.len() == 1 => Some(edges[0].slot),
-                _ => step.src.direct(),
+                _ => step.action.src.direct(),
             };
-            shapes[step.dst] = if step.publish.mode != Write::Replace {
+            shapes[step.action.dst.0] = if step.action.publish.mode != Write::Replace {
                 None
             } else if forward
-                && step.select.is_none()
-                && step.map.is_none()
-                && step.publish.path.is_none()
+                && step.action.select.is_none()
+                && step.action.map.is_none()
+                && step.action.publish.path.is_none()
             {
-                source.and_then(|src| shapes[src].clone())
+                source.and_then(|src| shapes[src.0].clone())
             } else {
                 Self::outputs(step, child)
             };
         }
         Self {
-            observes: Self::observes(function, known),
-            frozen: Self::frozen(function, known),
+            transitions: function.effects.transitions,
+            registers,
+            exit,
             reads,
-            inherited: carries[function.result],
-            result: shapes[function.result].take(),
+            inherited: relay.unwrap_or(if carries[function.result.0] {
+                Inheritance::Input
+            } else {
+                Inheritance::None
+            }),
+            result: shapes[function.result.0].take(),
         }
     }
 
     // A patch can recursively merge an existing object, even when no
     // expression mentions it. Keep just those roots and the other live
     // fields. An unwrapped, dynamic output can change any root.
-    fn patch_inputs(fields: &mut Projection, step: &Step, child: Option<&Self>) -> Option<()> {
-        if let Some(path) = step.publish.path.as_ref().filter(|p| !p.is_empty()) {
+    fn patch_inputs(
+        fields: &mut Projection,
+        step: &LinkedStep,
+        child: Option<&Self>,
+        enhanced: bool,
+    ) -> Option<()> {
+        if let Some(path) = step.action.publish.path.as_ref().filter(|p| !p.is_empty()) {
             fields.add(path.split('.').next()?);
         } else if let Some(outputs) = Self::outputs(step, child) {
             for key in outputs {
@@ -208,33 +401,94 @@ impl Signature {
                 fields.add(key.split('.').next()?);
             }
         } else {
-            let visible = step.call.as_ref()?.visible.as_ref()?;
-            for key in &visible.paths {
+            let Binding::Call(call) = &step.binding else {
+                return None;
+            };
+            let visible = call.projection(enhanced).visible.as_ref()?;
+            for key in visible.paths.iter().chain(&visible.selectors) {
                 fields.add(key.split('.').next()?);
             }
         }
         Some(())
     }
 
-    fn required(&self, requested: Option<&Projection>) -> Option<Projection> {
+    fn required<'s>(
+        &'s self,
+        requested: Option<&Projection>,
+        known: &'s [Option<Self>],
+    ) -> Option<Projection> {
         let mut fields = self.reads.clone()?;
-        if self.inherited {
-            fields.extend(requested?);
+        match &self.inherited {
+            Inheritance::None => {}
+            Inheritance::Input => fields.extend(requested?),
+            Inheritance::Relay { selected, .. } if requested.is_none() => {
+                fields.add(selected.as_deref()?);
+            }
+            Inheritance::Relay { .. } => {
+                // Resolve once per finite caller demand. Neither the
+                // signatures nor the candidate keys carry copied suffixes.
+                fn append(path: &mut String, part: &str) {
+                    if !part.is_empty() {
+                        if !path.is_empty() {
+                            path.push('.');
+                        }
+                        path.push_str(part);
+                    }
+                }
+                let mut input = String::new();
+                let mut output = String::new();
+                let mut current = self;
+                while let Inheritance::Relay {
+                    target,
+                    selector,
+                    wrapper,
+                    ..
+                } = &current.inherited
+                {
+                    let child = known[target.0].as_ref()?;
+                    if let Some(path) = wrapper {
+                        append(&mut output, path);
+                    }
+                    if let Some(path) = selector {
+                        append(&mut input, path);
+                        let reads = child.reads.as_ref()?;
+                        if !reads.paths.is_empty() || !reads.selectors.is_empty() {
+                            fields.under(&input, reads);
+                        }
+                    }
+                    current = child;
+                }
+                // A read at or above the wrapper takes the entire selected
+                // value. The enclosing input can still have unrelated keys.
+                let requested = requested?;
+                if output.is_empty() {
+                    fields.under(&input, requested);
+                } else if let Some(relative) = requested.relative(Some(&output)) {
+                    fields.under(&input, &relative);
+                } else if !input.is_empty() {
+                    fields.add(&input);
+                } else {
+                    return None;
+                }
+            }
         }
         Some(fields)
     }
 
-    fn inputs(
-        step: &Step,
-        child: Option<&Self>,
-        requested: Option<&Projection>,
-    ) -> Option<Projection> {
-        if step.history
-            || step.remember.is_some()
-            || !step.needs.is_empty()
-            || step.map.as_ref().is_some_and(|map| map.name.is_some())
-            || matches!(step.op, Op::Copy) && step.publish.path.is_some()
-            || matches!(step.op, Op::Demand(_) | Op::Host(_) | Op::Validate(_))
+    fn inputs(step: &LinkedStep, required: Option<&Projection>) -> Option<Projection> {
+        if step.action.history
+            || step.action.remember.is_some()
+            || !step.action.needs.is_empty()
+            || step
+                .action
+                .map
+                .as_ref()
+                .is_some_and(|map| map.name.is_some())
+            || matches!(step.action.op, Op::Copy) && step.action.publish.path.is_some()
+            || matches!(
+                step.action.op,
+                Op::Demand(_) | Op::Host(_) | Op::Validate(_)
+            )
         {
             return None;
         }
@@ -242,48 +496,45 @@ impl Signature {
         for path in &step.expose {
             fields.add(path);
         }
-        if let Some(key) = &step.gate {
+        if let Some(key) = &step.action.gate {
             fields.add(key);
         }
-        match &step.select {
-            Some(Selector::Expr(p)) => fields.reads(p)?,
+        match &step.action.select {
+            Some(Selector::Expr(p)) => {
+                if !p.projectable() {
+                    return None;
+                }
+                for key in p.reads() {
+                    fields.add(key);
+                }
+            }
             Some(Selector::List { path, .. }) => fields.add(path),
             Some(Selector::Path(p)) => {
                 let path = p.path()?;
-                if let Some(reads) = child
-                    .and_then(|c| c.required(requested))
-                    .filter(|_| step.map.is_none())
-                {
-                    for key in &reads.paths {
-                        fields.add(&prefix(path, key));
-                    }
-                    // Keep an actual scalar/array receiver even for a
-                    // zero-operand child. Its shape can affect Lane faults.
-                    fields.parents.insert(Key::from(path));
+                if let Some(reads) = required.filter(|_| step.action.map.is_none()) {
+                    fields.under(path, reads);
                 } else {
                     fields.add(path);
                 }
             }
             None => {
-                if let Some(map) = &step.map {
+                if let Some(map) = &step.action.map {
                     fields.add(&map.path);
-                } else if matches!(step.op, Op::Call(_)) {
-                    fields.extend(&child?.required(requested)?);
+                } else if matches!(step.action.op, Op::Call(_)) {
+                    fields.extend(required?);
                 } else {
-                    for (p, _) in step.op.programs() {
-                        fields.reads(p)?;
-                    }
+                    fields.inputs(step)?;
                 }
             }
         }
         (!fields.paths.contains("")).then_some(fields)
     }
 
-    fn outputs(step: &Step, child: Option<&Self>) -> Option<Vec<Key>> {
-        let keys = if step.map.is_some() {
+    fn outputs(step: &LinkedStep, child: Option<&Self>) -> Option<Vec<Key>> {
+        let keys = if step.action.map.is_some() {
             vec![Key::from("")]
         } else {
-            match &step.op {
+            match &step.action.op {
                 Op::Compute(c) if !c.outputs.is_empty() => c.outputs.clone(),
                 Op::Lookup(t) if t.mode == lookup::Mode::First => {
                     t.outputs.iter().map(|(key, _)| key.clone()).collect()
@@ -294,9 +545,265 @@ impl Signature {
                 _ => return None,
             }
         };
-        match &step.publish.path {
+        match &step.action.publish.path {
             Some(path) => Some(keys.iter().map(|k| prefix(path, k)).collect()),
             None => Some(keys),
+        }
+    }
+}
+
+// A sole return may pass through an output node and a silent graph
+// ending. A chain of replacing calls can carry the caller's demand back
+// through those copies, in each child's own coordinates. Neither multiple
+// endings nor a patch may be treated as a rename.
+struct Exit {
+    ending: Option<usize>,
+    relay: Option<(usize, Id, Option<Key>)>,
+    exports: Option<registers::Exports>,
+}
+
+impl Exit {
+    fn link(fun: &Function, registers: Option<proof::RegisterCall>) -> Option<Self> {
+        if !fun.effects.frozen
+            || fun.effects.host
+            || fun.effects.history
+            || fun.code.iter().any(|op| {
+                let a = &op.step.action;
+                a.history || a.remember.is_some() || matches!(a.op, Op::Validate(_))
+            })
+        {
+            return None;
+        }
+        let exports = registers.and_then(|plan| {
+            let code = &fun.code[plan.start()..plan.end()];
+            code[0].block.as_deref()?.exports(code)
+        });
+        let mut exit = Self {
+            ending: None,
+            relay: None,
+            exports,
+        };
+        if fun.flow.is_some() {
+            // A routed result can still be projected at return, after
+            // competing producers and order masks have been resolved.
+            return Some(exit);
+        }
+        let mut source = fun.result;
+        for (pc, op) in fun.code.iter().enumerate().rev() {
+            let step = &op.step;
+            let a = &step.action;
+            if a.dst != source
+                || step.fork
+                || a.gate.is_some()
+                || a.map.is_some()
+                || !step.expose.is_empty()
+                || !a.needs.is_empty()
+            {
+                break;
+            }
+            if let Op::Call(target) = a.op {
+                if a.publish.mode == Write::Replace && step.memo == plan::Memo::Once {
+                    exit.relay = Some((pc, target, a.publish.path.clone()));
+                }
+                break;
+            }
+            if step.plan.publication != plan::Publication::Pass {
+                break;
+            }
+            source = match step.plan.input {
+                plan::Input::Sink(slot, plan::Ownership::Take) if pc + 1 == fun.code.len() => {
+                    exit.ending = Some(pc);
+                    slot
+                }
+                plan::Input::Join(slot, plan::Ownership::Take)
+                | plan::Input::Slot(slot, plan::Ownership::Take) => slot,
+                _ => break,
+            };
+        }
+        Some(exit)
+    }
+}
+
+// One immutable slice per caller. A child borrows the suffix at its relay
+// instruction. No global state is changed when different parents ask for
+// different projections of the same function.
+pub(super) struct Return {
+    pub fields: Arc<Projection>,
+    pub exports: Option<registers::Exports>,
+    pub ending: Option<usize>,
+    pub relay: Option<usize>,
+}
+
+impl Return {
+    fn link(mut target: Id, fields: Projection, signatures: &[Option<Signature>]) -> Box<[Self]> {
+        let mut returns = Vec::new();
+        let mut fields = Arc::new(fields);
+        // Long generated chains with a prefix at every boundary must not
+        // replicate a deep set of ancestors at every call site. Exhaustion
+        // stops only the optional earlier narrowing. The current return
+        // still applies the complete demand supplied by its caller.
+        let mut remaining = 4096usize;
+        while let Some(exit) = signatures[target.0].as_ref().and_then(|s| s.exit.as_ref()) {
+            let next = exit.relay.as_ref().and_then(|(pc, child, prefix)| {
+                let output = match prefix.as_deref().filter(|p| !p.is_empty()) {
+                    Some(path) => {
+                        remaining =
+                            remaining.checked_sub(fields.parents.len() + fields.paths.len())?;
+                        Arc::new(fields.relative(Some(path))?)
+                    }
+                    None => fields.clone(),
+                };
+                remaining = remaining.checked_sub(1)?;
+                Some((*pc, *child, output))
+            });
+            returns.push(Self {
+                exports: exit.exports.as_ref().map(|stores| stores.selected(&fields)),
+                fields,
+                ending: exit.ending,
+                relay: next.as_ref().map(|(pc, _, _)| *pc),
+            });
+            let Some((_, child, output)) = next else {
+                break;
+            };
+            target = child;
+            fields = output;
+        }
+        returns.into_boxed_slice()
+    }
+
+    pub fn retain(&self, data: &mut Data<'_>) {
+        let width = data.fields.len();
+        data.retain_fields(&self.fields);
+        Census::domain("call fields omitted", width - data.fields.len(), 0);
+    }
+}
+
+// Item observations are in a separate domain from the list's own field.
+// A single replacing consumer may need only these fields of the producer's
+// records. Even when the projection is empty, ordinals and offsets survive.
+struct ItemDemand {
+    path: Key,
+    fields: Projection,
+}
+
+impl ItemDemand {
+    // The only use of this exact list must be an anonymous, replacing
+    // map. A patch also reads the original items at publication. A named
+    // map, singleton, gate or routed join can retain the original receiver.
+    fn source(step: &LinkedStep, readers: &[usize]) -> Option<(Slot, Key)> {
+        let a = &step.action;
+        let slot = a.src.direct()?;
+        if readers[slot.0] != 1 {
+            return None;
+        }
+        let map = a.map.as_ref()?;
+        let path = match &a.select {
+            None => map.path.clone(),
+            Some(Selector::Path(p)) => prefix(p.path()?, &map.path),
+            Some(Selector::List { path, .. }) if map.path.is_empty() => path.clone(),
+            _ => return None,
+        };
+        Some((slot, path))
+    }
+
+    // A literal list has a closed set of destination names. Even a
+    // whole-scope child can see only the explicitly selected sources.
+    fn literal(fields: &[(Key, Key)], items: Option<&Projection>) -> Projection {
+        let mut input = Projection::default();
+        for (dst, src) in fields {
+            if items.is_none_or(|items| items.includes(dst)) {
+                input.add(src);
+            }
+        }
+        input
+    }
+
+    fn expression(step: &LinkedStep, enhanced: bool) -> Option<Projection> {
+        match &step.action.op {
+            Op::Compute(_) | Op::Assert(_) => {}
+            Op::Lookup(t) if t.mode != lookup::Mode::Ordered => {}
+            Op::Choose(c) if c.output.is_some() => {}
+            _ => return None,
+        }
+        let mut items = Projection::default();
+        let projected = items.inputs(step).and_then(|()| {
+            if enhanced {
+                items.observation(&step.observation)?;
+            }
+            Some(items)
+        });
+        if let Some(Selector::List { fields, .. }) = &step.action.select {
+            if !fields.is_empty() {
+                return Some(Self::literal(fields, projected.as_ref()));
+            }
+        }
+        projected
+    }
+}
+
+pub(super) enum Binding {
+    None,
+    Call(Box<Call>),
+    Writer(WriterSelection, Box<Writer>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriterSelection {
+    Sparse,
+    Selected,
+}
+
+// A projected argument can travel with the slot or be bound later from
+// a wider parent. A patch must preserve the destination and its receivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Argument {
+    Move,
+    Keep,
+    Bind,
+    Fork,
+}
+
+enum Opening {
+    All,
+    Items,
+    Source(Projection),
+}
+
+enum Gather {
+    Argument,
+    Parent,
+    Patch(Option<Projection>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ArgumentView {
+    Selected,
+    Path,
+}
+
+// Assign responsibility for receiver isolation once. A mapped
+// invocation can span several owners and ordinals. Its parent redirects
+// aliases before opening items, never independently in each child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    Borrowed,
+    Receiver,
+    Mapped,
+}
+
+// A writable external input cannot enter a frame without its redirect
+// boundary. Private inputs include already isolated mapped receivers.
+pub(super) enum FrameInput<'a> {
+    Borrowed(Data<'a>),
+    Protected(Data<'a>, identity::Boundary<'a>),
+    Private(Data<'a>),
+}
+
+impl<'a> FrameInput<'a> {
+    pub fn writable(data: Data<'a>, boundary: Option<identity::Boundary<'a>>) -> Self {
+        match boundary {
+            Some(boundary) => Self::Protected(data, boundary),
+            None => Self::Private(data),
         }
     }
 }
@@ -305,12 +812,29 @@ pub(super) struct Call {
     // Live writes can change a hidden alias after the source was frozen.
     // Only such activations retain a separate binding for graph observers.
     mutable: Option<Box<Call>>,
+    // Present only when a projected observation is reachable. A transition
+    // already has its own logical view and never requests this variant.
+    enhanced: Option<Box<Call>>,
+    pub registers: Option<proof::RegisterCall>,
     pub arguments: Option<Projection>,
-    pub patch: Option<Projection>,
+    gather: Gather,
+    pub argument: Argument,
+    pub view: ArgumentView,
+    pub selector: layout::Site<data::SelectedPath>,
+    pub retained: bool,
+    pub access: Access,
     pub items: Option<Projection>,
-    pub source_items: Option<Projection>,
+    opening: Opening,
+    pub take_items: bool,
+    pub list_fields: Option<Vec<(Key, Key)>>,
     pub returns: HashMap<Key, Key>,
+    pub prefixed: layout::Site<smallvec::SmallVec<[Key; 4]>>,
     pub visible: Option<Projection>,
+    pub demand: Box<[Return]>,
+    pub observed: bool,
+    // Inherited items can be physically narrower than the visible list.
+    // Their full, frozen returns remain indexed by the original offsets.
+    pub collect_view: bool,
 }
 
 // None is a complete record use and dominates a finite set of readers.
@@ -326,40 +850,127 @@ fn merge(left: &mut Option<Projection>, right: &Option<Projection>) {
 }
 
 impl Call {
-    pub fn binding(&self, trace: bool) -> (&Self, bool) {
-        match self.mutable.as_deref().filter(|_| trace) {
-            Some(live) => (live, true),
-            None => (self, false),
+    fn projection(&self, enhanced: bool) -> &Self {
+        self.enhanced
+            .as_deref()
+            .filter(|_| enhanced)
+            .unwrap_or(self)
+    }
+
+    pub fn binding(&self, trace: bool, enhanced: bool) -> &Self {
+        let call = self.projection(trace && enhanced);
+        call.mutable.as_deref().filter(|_| trace).unwrap_or(call)
+    }
+
+    pub fn frame<'a>(
+        &self,
+        input: Data<'a>,
+        boundary: Option<&identity::Boundary<'a>>,
+        select: impl FnOnce(&identity::Boundary<'a>) -> (identity::Boundary<'a>, identity::Redirects),
+    ) -> (FrameInput<'a>, Option<identity::Redirects>) {
+        match self.access {
+            Access::Borrowed => (FrameInput::Borrowed(input), None),
+            Access::Mapped => (FrameInput::Private(input), None),
+            Access::Receiver => {
+                let (boundary, log) = boundary.map(select).unzip();
+                (FrameInput::writable(input, boundary), log)
+            }
+        }
+    }
+
+    pub fn gather(&self) -> Option<&Projection> {
+        match &self.gather {
+            Gather::Argument => self.arguments.as_ref(),
+            Gather::Patch(fields) => fields.as_ref(),
+            Gather::Parent => None,
+        }
+    }
+
+    pub fn opening(&self) -> Option<&Projection> {
+        match &self.opening {
+            Opening::Items => self.items.as_ref(),
+            Opening::Source(input) => Some(input),
+            Opening::All => None,
         }
     }
 
     fn link(
-        step: &Step,
+        step: &LinkedStep,
         child: Option<&Signature>,
+        known: &[Option<Signature>],
         requested: Option<&Projection>,
         visible: Option<Projection>,
+        live: bool,
+        targets: plan::Targets,
     ) -> Self {
-        let arguments = Signature::inputs(step, child, requested);
-        let items = step
-            .map
-            .as_ref()
-            .filter(|map| map.name.is_none())
-            .and_then(|_| child?.required(None));
-        let source_items = match (&step.select, &items) {
-            (Some(Selector::List { fields, .. }), Some(items)) if !fields.is_empty() => {
-                let mut input = Projection::default();
-                for (dst, src) in fields {
-                    if items.includes(dst) {
-                        input.add(src);
+        let a = &step.action;
+        let required = child
+            .filter(|_| match &a.map {
+                Some(map) => map.name.is_none(),
+                None => matches!(a.select, None | Some(Selector::Path(_))),
+            })
+            .and_then(|c| c.required(requested, known));
+        let arguments = Signature::inputs(step, required.as_ref());
+        let gather = match a.publish.mode {
+            Write::Replace if !live => Gather::Argument,
+            Write::Patch => Gather::Patch(None),
+            _ => Gather::Parent,
+        };
+        let transfer = a.publish.mode == Write::Replace
+            && a.select.is_none()
+            && a.needs.is_empty()
+            && a.map.as_ref().is_none_or(|m| m.name.is_none());
+        let argument = match a.publish.mode {
+            Write::Patch if a.map.is_none() => Argument::Fork,
+            Write::Patch => Argument::Bind,
+            _ if live && arguments.is_some() => Argument::Bind,
+            _ if transfer => Argument::Move,
+            _ => Argument::Keep,
+        };
+        let view = if matches!(a.select, Some(Selector::Expr(_))) || a.history && a.select.is_some()
+        {
+            ArgumentView::Selected
+        } else {
+            ArgumentView::Path
+        };
+        let items = required.filter(|_| a.map.as_ref().is_some_and(|map| map.name.is_none()));
+        let collect_view = items.is_some()
+            && requested.is_some()
+            && child.is_some_and(|child| !matches!(child.inherited, Inheritance::None));
+        // Literal list renames have two coordinate systems. Keep the full
+        // logical list for observation and compile its live stores once.
+        let mut list_fields: Option<Vec<(Key, Key)>> = None;
+        let mut opening = if a.publish.mode == Write::Replace && step.access.items.is_empty() {
+            Opening::Items
+        } else {
+            Opening::All
+        };
+        // The item domain has already projected imports and literal renames.
+        // Only a receiver, patch or demand can need the original item fields
+        // after the call has taken them. Keep offsets for collection.
+        let take_items = matches!(opening, Opening::Items)
+            && a.map.as_ref().is_some_and(|map| map.name.is_none())
+            && a.needs.is_empty();
+        if let Some(Selector::List { fields, .. }) = &a.select {
+            if !fields.is_empty() && a.publish.mode != Write::Patch {
+                if let Some(items) = &items {
+                    let keep = |(dst, _): &(Key, Key)| items.includes(dst);
+                    if !fields.iter().all(keep) {
+                        list_fields =
+                            Some(fields.iter().filter(|pair| keep(pair)).cloned().collect());
                     }
                 }
-                Some(input)
+                if matches!(opening, Opening::Items) {
+                    opening = Opening::Source(ItemDemand::literal(
+                        list_fields.as_deref().unwrap_or(fields),
+                        None,
+                    ));
+                }
             }
-            _ => None,
-        };
+        }
         let mut returns = HashMap::default();
-        if let Some(path) = &step.publish.path {
-            if step.map.is_some() {
+        if let Some(path) = &step.action.publish.path {
+            if step.action.map.is_some() {
                 returns.insert(Key::from(""), path.clone());
             } else if let Some(output) = child.and_then(|child| child.result.as_ref()) {
                 for key in output {
@@ -369,48 +980,126 @@ impl Call {
         }
         Self {
             mutable: None,
+            enhanced: None,
+            registers: child.and_then(|c| c.registers),
             arguments,
-            patch: None,
+            gather,
+            argument,
+            view,
+            selector: Default::default(),
+            retained: !transfer || step.memo == plan::Memo::Save,
+            access: match (targets, &a.map) {
+                (plan::Targets::None, _) => Access::Borrowed,
+                (_, Some(_)) => Access::Mapped,
+                (_, None) => Access::Receiver,
+            },
+            list_fields,
             items,
-            source_items,
+            opening,
+            take_items,
             returns,
+            prefixed: Default::default(),
             visible,
+            demand: Default::default(),
+            observed: false,
+            collect_view,
         }
     }
 
     // Walk users in reverse so every cached result includes the fields
     // needed by *all* calls, even when the wrappers have different names.
-    // Only narrow the return after the full child body has issued. The raw
-    // result is still available to the cache before per-site projection.
-    fn sites(fun: &mut Function, signatures: &[Option<Signature>]) {
-        if !fun.code.iter().any(|op| matches!(op.step.op, Op::Call(_))) {
+    // Narrow publication only after the full child body has issued. A memo
+    // producer always retains the raw result for every sibling.
+    fn sites(
+        fun: &mut Function,
+        signatures: &[Option<Signature>],
+        called: &[plan::Targets],
+        enhanced: bool,
+    ) {
+        if !fun
+            .code
+            .iter()
+            .any(|op| matches!(op.step.action.op, Op::Call(_)))
+        {
             return;
         }
-        let observes = Signature::observes(fun, signatures);
+        let observes = fun.effects.transitions;
         // Read-only scopes retain a frozen version alongside their physical
         // slots. A live receiver, including one reachable through a child,
         // must be observed again at its actual publication point.
-        fun.observe_calls = observes && Signature::frozen(fun, signatures);
-        let mut live = vec![Some(Projection::default()); fun.slots];
-        live[fun.result] = None;
+        fun.observe_calls = observes && fun.effects.frozen;
+        let mut live = vec![Some(Projection::default()); fun.scratch.slots];
+        live[fun.result.0] = None;
         let mut shared = HashMap::<Slot, Option<Projection>>::default();
+        let mut lists = HashMap::<Slot, ItemDemand>::default();
+        let frozen = fun.effects.frozen && !fun.effects.history && !fun.effects.host;
+        // A graph fork is not a complete use count. Include plain Slot
+        // operands, the public result, memo dependencies and ending edges.
+        let mut readers = vec![0usize; fun.scratch.slots];
+        readers[fun.result.0] = 1;
+        for op in &fun.code {
+            op.step.action.src.reads(|slot| readers[slot.0] += 1);
+            if let Some(slot) = op.step.memo.source() {
+                readers[slot.0] += 1;
+            }
+        }
         for op in fun.code.iter_mut().rev() {
+            let mut visible =
+                std::mem::replace(&mut live[op.step.action.dst.0], Some(Projection::default()));
+            // Enhanced operands observe the published value, including
+            // inherited fields not read by a subsequent expression.
+            if enhanced {
+                visible = visible.and_then(|mut fields| {
+                    fields.observe(op)?;
+                    Some(fields)
+                });
+            }
             let step = &mut op.step;
-            let mut visible = std::mem::replace(&mut live[step.dst], Some(Projection::default()));
-            if step.remember.is_some()
-                || step.history
+            let list = lists.remove(&step.action.dst);
+            if step.action.remember.is_some()
+                || step.action.history
                 || step.fork
-                || step.gate.is_some()
-                || step.publish.mode == Write::Assign
+                || step.action.gate.is_some()
+                || step.action.publish.mode == Write::Assign
             {
                 visible = None;
             }
-            let mut reads = if let Op::Call(target) = step.op {
-                let mut requested = visible
+            let a = &step.action;
+            let project = frozen
+                && step.memo == plan::Memo::Once
+                && !step.fork
+                && a.publish.mode == Write::Replace
+                && a.gate.is_none()
+                && !a.history
+                && a.remember.is_none()
+                && a.needs.is_empty();
+            let map = project
+                && a.map
                     .as_ref()
-                    .filter(|_| step.map.is_none())
-                    .and_then(|fields| fields.relative(step.publish.path.as_deref()));
-                if let Some(slot) = op.reuse {
+                    .is_some_and(|m| m.name.is_none() && !m.singleton)
+                && step.access.items.is_empty()
+                && step.expose.is_empty();
+            let source = if map {
+                ItemDemand::source(step, &readers)
+            } else {
+                None
+            };
+            let mut reads = if let Op::Call(target) = a.op {
+                let child = signatures[target.0].as_ref();
+                // Resolve demand in child coordinates *before* binding its
+                // arguments. The list itself is live in the outer scope,
+                // but its consumer can need just a few inherited fields.
+                let mut requested = if a.map.is_none() {
+                    visible
+                        .as_ref()
+                        .and_then(|fields| fields.relative(a.publish.path.as_deref()))
+                } else if map && child.is_some_and(|c| c.exit.is_some()) {
+                    list.filter(|d| d.path.as_ref() == a.publish.path.as_deref().unwrap_or(""))
+                        .map(|d| d.fields)
+                } else {
+                    None
+                };
+                if let Some(slot) = step.memo.source() {
                     merge(
                         shared
                             .entry(slot)
@@ -418,49 +1107,117 @@ impl Call {
                         &requested,
                     );
                 }
-                if op.cache {
-                    if let Some(others) = shared.remove(&step.dst) {
+                if step.memo == plan::Memo::Save {
+                    if let Some(others) = shared.remove(&step.action.dst) {
                         merge(&mut requested, &others);
                     }
                 }
-                let child = signatures[target].as_ref();
-                let mut call = Self::link(step, child, requested.as_ref(), visible.clone());
+                let targets = called[target.0];
+                let mut call = Self::link(
+                    step,
+                    child,
+                    signatures,
+                    requested.as_ref(),
+                    visible.clone(),
+                    false,
+                    targets,
+                );
+                // An earlier producer sees the source names *after*
+                // translating literals and adding this child's own reads.
+                if let (Some((slot, path)), Some(fields)) = (source, call.opening()) {
+                    lists.insert(
+                        slot,
+                        ItemDemand {
+                            path,
+                            fields: fields.clone(),
+                        },
+                    );
+                }
+                if project {
+                    if let Some(fields) = requested {
+                        call.demand = Return::link(target, fields, signatures);
+                        call.observed = observes || fun.effects.operands;
+                    }
+                }
                 if observes && !fun.observe_calls {
-                    let projected = child.filter(|c| !c.observes);
-                    call.mutable = Some(Box::new(Self::link(step, projected, None, None)));
+                    let projected = child.filter(|c| !c.transitions);
+                    let mut mutable = Self::link(
+                        step,
+                        projected,
+                        signatures,
+                        None,
+                        None,
+                        step.observation.full(),
+                        targets,
+                    );
+                    // A wider observation of a mutable caller does not alter
+                    // the child's proof. Guard its actual full argument.
+                    mutable.registers = call.registers;
+                    call.mutable = Some(Box::new(mutable));
                 }
                 let reads = call.arguments.clone();
-                step.call = Some(Arc::new(call));
+                if enhanced {
+                    let Binding::Call(plain) = &mut step.binding else {
+                        unreachable!()
+                    };
+                    plain.enhanced = Some(Box::new(call));
+                } else {
+                    step.binding = Binding::Call(Box::new(call));
+                }
                 reads
             } else {
-                Signature::inputs(step, None, None)
+                if let Some((slot, path)) = source {
+                    if let Some(fields) = ItemDemand::expression(step, enhanced) {
+                        lists.insert(slot, ItemDemand { path, fields });
+                    }
+                } else if project
+                    && a.map.is_none()
+                    && step.expose.is_empty()
+                    && (step.plan.publication == plan::Publication::Pass
+                        || !enhanced
+                            && step.plan.publication == plan::Publication::PassUnlessEnhanced)
+                {
+                    if let (Some(slot), Some(demand)) = (a.src.direct(), list) {
+                        if readers[slot.0] == 1 {
+                            lists.insert(slot, demand);
+                        }
+                    }
+                }
+                Signature::inputs(step, None)
             };
-            if step.publish.mode != Write::Replace
-                || matches!(step.op, Op::Copy)
-                || matches!(&step.op, Op::Choose(c) if c.output.is_none())
+            if step.action.publish.mode != Write::Replace
+                || matches!(step.action.op, Op::Copy)
+                || matches!(&step.action.op, Op::Choose(c) if c.output.is_none())
             {
                 merge(&mut reads, &visible);
-                if step.publish.mode == Write::Patch {
-                    let child = match step.op {
-                        Op::Call(target) => signatures[target].as_ref(),
+                if step.action.publish.mode == Write::Patch {
+                    let child = match step.action.op {
+                        Op::Call(target) => signatures[target.0].as_ref(),
                         _ => None,
                     };
                     reads = reads.and_then(|mut fields| {
-                        Signature::patch_inputs(&mut fields, step, child)?;
+                        Signature::patch_inputs(&mut fields, step, child, enhanced)?;
                         Some(fields)
                     });
-                    if let Some(call) = step.call.as_mut() {
+                    if let Binding::Call(call) = &mut step.binding {
                         // This includes live caller fields as well as the
                         // child argument. A fully escaping parent is moved.
-                        Arc::get_mut(call).unwrap().patch = reads.clone();
+                        let call = if enhanced {
+                            call.enhanced.as_mut().expect("enhanced projection")
+                        } else {
+                            call
+                        };
+                        call.gather = Gather::Patch(reads.clone());
                     }
                 }
             }
             // A join can observe aliases and patch order across its inputs.
-            if step.src.direct().is_none() {
+            if step.action.src.direct().is_none() {
                 reads = None;
             }
-            step.src.reads(|slot| merge(&mut live[slot], &reads));
+            step.action
+                .src
+                .reads(|slot| merge(&mut live[slot.0], &reads));
         }
     }
 }
@@ -470,14 +1227,29 @@ impl Call {
 // and the transitive read/write set of every possible demanded predecessor.
 #[derive(Clone, Default)]
 pub(super) struct Writer {
+    admission: layout::Site<bool>,
+    positions: [layout::Site<Seed>; 2],
     arguments: Projection,
+    // Only an operand outside the execution fields needs a wider binding.
+    // Its presence must not widen an ordinary writer or its local kernel.
+    observed: Option<Box<Projection>>,
     writes: Projection,
     full_trace: bool,
     // A consumer needs its own operands after demand. Its dependencies'
     // intermediate columns are visible to its caller, not to its kernel.
     local: Option<Projection>,
-    nested: bool,
-    reshapes: bool,
+    layout: Layout,
+}
+
+// A leaf may transfer only a compatible subset. A nested writer carries
+// its dependencies' fields. Indexing also requires a fixed, disjoint layout.
+#[derive(Clone, Copy, Default)]
+enum Layout {
+    #[default]
+    Leaf,
+    ReshapedLeaf,
+    Shared,
+    Indexed,
 }
 
 // The index belongs to the physical field vector. Row selections only
@@ -490,17 +1262,40 @@ pub(super) struct Scope {
 }
 
 #[derive(Default)]
+struct Seed {
+    reject: bool,
+    slots: HashMap<Key, usize>,
+}
+
 pub(super) struct Index {
     width: usize,
-    slots: HashMap<Key, usize>,
+    prefix: layout::Prefix,
+    seed: layout::Bound<Seed>,
+    added: HashMap<Key, usize>,
+}
+
+// Issued by the checked writer prefix only. The ordinary replacement
+// API always resolves an ancestor before considering a direct slot.
+pub(super) struct Destination {
+    key: Key,
+    slot: Option<usize>,
+}
+
+impl Destination {
+    pub fn parts(self) -> (Key, Option<usize>) {
+        (self.key, self.slot)
+    }
 }
 
 impl Index {
     pub fn slot(&self, key: &str) -> Option<usize> {
-        self.slots.get(key).copied()
+        self.added
+            .get(key)
+            .or_else(|| self.seed.slots.get(key))
+            .copied()
     }
 
-    pub fn read<'a>(&self, data: &Data<'a>, key: &str) -> Leaf<'a> {
+    pub fn bind_field<'a>(&self, data: &Data<'a>, key: &str) -> Leaf<'a> {
         self.slot(key).map_or_else(
             || data::absent(data.rows),
             |slot| data.fields[slot].1.clone(),
@@ -512,12 +1307,15 @@ impl Index {
         let slot = self.slot(&key);
         debug_assert!(slot.is_none_or(|i| data.fields[i].0 == key));
         if slot.is_none() {
-            self.slots.insert(key.clone(), self.width);
+            self.added.insert(key.clone(), self.width);
             self.width += 1;
             Census::domain("writer indexed fields", 1, 0);
         }
         Census::domain("writer direct stores", 1, 0);
-        data.replace_at(key, value, slot);
+        data.store(Destination { key, slot }, value);
+        if slot.is_none() {
+            self.prefix = data.fields.prefix();
+        }
     }
 }
 
@@ -528,8 +1326,9 @@ impl Scope {
             || self
                 .positions
                 .as_ref()
-                .is_some_and(|index| index.width > data.fields.len())
+                .is_some_and(|index| !index.prefix.matches(&data.fields, index.width))
         {
+            layout::count("writer prefix rejected", 1);
             self.invalidate();
         }
         self.positions.is_some()
@@ -548,10 +1347,11 @@ impl Scope {
         // fields keep their positions under exact stores.
         let start = index.width;
         for (i, (key, _)) in data.fields.iter().enumerate().skip(start) {
-            index.slots.insert(key.clone(), i);
+            index.added.insert(key.clone(), i);
         }
         index.width = data.fields.len();
         if data.fields.len() != start {
+            index.prefix = data.fields.prefix();
             Census::domain("writer indexed fields", data.fields.len() - start, 0);
         }
         Some(index)
@@ -564,17 +1364,31 @@ impl Scope {
         at: Option<&Rc<[usize]>>,
     ) -> Option<Data<'a>> {
         let index = self.refresh(data)?;
+        let result = index.project(data, fields, at);
+        if result.is_none() {
+            self.invalidate();
+        }
+        result
+    }
+}
+
+impl Index {
+    pub fn project<'a>(
+        &self,
+        data: &Data<'a>,
+        fields: &Projection,
+        at: Option<&Rc<[usize]>>,
+    ) -> Option<Data<'a>> {
         let at = at.filter(|rows| !data::identity(data.rows, rows));
         Census::domain("writer position probes", fields.paths.len(), 0);
-        let mut slots = Vec::with_capacity(fields.paths.len());
+        let mut slots = layout::Slots::with_capacity(fields.paths.len());
         for key in &fields.paths {
-            if let Some(slot) = index.slot(key) {
+            if let Some(slot) = self.slot(key) {
                 if data
                     .fields
                     .get(slot)
                     .is_none_or(|(actual, _)| actual != key)
                 {
-                    self.invalidate();
                     return None;
                 }
                 slots.push(slot);
@@ -601,30 +1415,71 @@ impl Scope {
 }
 
 impl Writer {
+    fn fields(&self, enhanced: bool) -> &Projection {
+        self.observed
+            .as_deref()
+            .filter(|_| enhanced)
+            .unwrap_or(&self.arguments)
+    }
+
+    fn observations(&mut self) -> &mut Projection {
+        self.observed
+            .get_or_insert_with(|| Box::new(self.arguments.clone()))
+    }
+
     fn include(&mut self, other: &Self) {
+        if self.observed.is_some() || other.observed.is_some() {
+            self.observations().extend(other.fields(true));
+        }
         self.arguments.extend(&other.arguments);
         self.writes.extend(&other.writes);
         self.full_trace |= other.full_trace;
-        self.nested |= other.nested;
-        self.reshapes |= other.reshapes;
+        self.layout = match (self.layout, other.layout) {
+            (Layout::Leaf, Layout::Leaf) => Layout::Leaf,
+            (Layout::ReshapedLeaf, Layout::Leaf | Layout::ReshapedLeaf)
+            | (Layout::Leaf, Layout::ReshapedLeaf) => Layout::ReshapedLeaf,
+            (Layout::Shared | Layout::ReshapedLeaf, _)
+            | (_, Layout::Shared | Layout::ReshapedLeaf) => Layout::Shared,
+            _ => Layout::Indexed,
+        };
     }
 
-    fn step(step: &Step, known: &[Option<Arc<Self>>]) -> Option<Self> {
-        if step.history
-            || step.remember.is_some()
-            || step.select.is_some()
-            || step.publish.path.is_some()
-            || step.terminal
+    fn finish(mut self) -> Self {
+        let fields = self.fields(true);
+        if matches!(self.layout, Layout::Indexed)
+            && fields
+                .paths
+                .iter()
+                .any(|key| fields.parents.contains(key.as_ref()))
+        {
+            self.layout = Layout::Shared;
+        }
+        self
+    }
+
+    fn step(step: &LinkedStep, known: &[Option<Arc<Self>>]) -> Option<Self> {
+        // A call has its own argument and result bindings. A named
+        // child can see the enclosing scope beyond the written collection.
+        if matches!(step.action.op, Op::Call(_))
+            || step.action.history
+            || step.action.remember.is_some()
+            || step.action.select.is_some()
+            || step.action.publish.path.is_some()
+            || step.action.terminal
             || step.fork
             || !step.retain.is_empty()
         {
             return None;
         }
         let mut result = Self {
-            reshapes: step.map.is_some() || !step.expose.is_empty(),
+            layout: if step.action.map.is_some() || !step.expose.is_empty() {
+                Layout::ReshapedLeaf
+            } else {
+                Layout::Leaf
+            },
             ..Self::default()
         };
-        if let Some(gate) = &step.gate {
+        if let Some(gate) = &step.action.gate {
             if gate.is_empty() {
                 return None;
             }
@@ -632,31 +1487,34 @@ impl Writer {
         }
         let add = |result: &mut Self, targets: &[Id]| -> Option<()> {
             for &target in targets {
-                result.nested = true;
-                result.include(known[target].as_deref()?);
+                result.layout = match result.layout {
+                    Layout::Leaf | Layout::Indexed => Layout::Indexed,
+                    Layout::ReshapedLeaf | Layout::Shared => Layout::Shared,
+                };
+                result.include(known[target.0].as_deref()?);
             }
             Some(())
         };
-        if let Op::Demand(ids) = &step.op {
-            if !step.expose.is_empty() || step.map.is_some() {
+        if let Op::Demand(ids) = &step.action.op {
+            if !step.expose.is_empty() || step.action.map.is_some() {
                 return None;
             }
             add(&mut result, ids)?;
             return Some(result);
         }
-        if step.publish.mode != Write::Assign {
+        if step.action.publish.mode != Write::Assign {
             return None;
         }
-        match &step.op {
-            _ if step.map.is_some() => {
-                let map = step.map.as_ref()?;
+        match &step.action.op {
+            _ if step.action.map.is_some() => {
+                let map = step.action.map.as_ref()?;
                 // A named writer commits its collection, not a new field
                 // in the enclosing record for each item-local destination.
                 // An injected owner or overlapping receiver may escape.
                 if map.name.is_none()
-                    || map.owner.is_some() && !step.member_fields
+                    || map.owner.is_some() && step.proof.member.is_none()
                     || map.path.is_empty()
-                    || (map.ordered || !step.expose.is_empty()) && map.path.contains('.')
+                    || (step.access.ordered || !step.expose.is_empty()) && map.path.contains('.')
                     || step.expose.iter().any(|path| path != &map.path)
                 {
                     return None;
@@ -679,21 +1537,15 @@ impl Writer {
             }
             _ => return None,
         }
-        for (p, _) in step.op.programs() {
-            result.arguments.reads(p)?;
-        }
-        result.full_trace |= step.site.is_some() && step.observe.is_none();
-        for key in step.observe.iter().flatten() {
-            result.arguments.add(key);
-        }
+        result.arguments.inputs(step)?;
         result.arguments.extend(&result.writes);
         for key in &step.expose {
             result.arguments.add(key);
         }
-        if !step.needs.is_empty() && step.map.is_none() {
+        if !step.action.needs.is_empty() && step.action.map.is_none() {
             result.local = Some(result.arguments.clone());
         }
-        for need in &step.needs {
+        for need in &step.action.needs {
             add(&mut result, &need.targets)?;
         }
         (!result.arguments.paths.contains("")).then_some(result)
@@ -701,16 +1553,17 @@ impl Writer {
 
     fn instruction(op: &Instruction, known: &[Option<Arc<Self>>]) -> Option<Self> {
         let mut result = Self::step(&op.step, known)?;
-        for stage in &op.stages {
-            result.full_trace |= stage.site.is_some() && stage.observe.is_none();
-            for key in stage.observe.iter().flatten() {
+        for source in op.sources() {
+            result.full_trace |= source.observation.full();
+            for key in source.observation.operands().into_iter().flatten() {
                 if key.is_empty() {
-                    return None;
+                    result.full_trace = true;
+                } else if !result.arguments.paths.contains(key) {
+                    result.observations().add(key);
                 }
-                result.arguments.add(key);
             }
         }
-        Some(result)
+        Some(result.finish())
     }
 
     fn function(fun: &Function, known: &[Option<Arc<Self>>]) -> Option<Self> {
@@ -718,7 +1571,11 @@ impl Writer {
             return None;
         }
         let mut result = Self {
-            reshapes: !fun.receivers.is_empty(),
+            layout: if fun.receivers.is_empty() {
+                Layout::Leaf
+            } else {
+                Layout::ReshapedLeaf
+            },
             ..Self::default()
         };
         for path in fun.receivers.iter() {
@@ -727,96 +1584,147 @@ impl Writer {
             }
             result.arguments.add(path);
         }
-        let mut slot = 0;
+        let mut slot = Slot::INPUT;
         for op in &fun.code {
-            if op.step.src.direct() != Some(slot) {
+            if op.step.action.src.direct() != Some(slot) {
                 return None;
             }
-            result.reshapes |= op.step.dst != slot;
+            if op.step.action.dst != slot {
+                result.layout = match result.layout {
+                    Layout::Leaf | Layout::ReshapedLeaf => Layout::ReshapedLeaf,
+                    Layout::Indexed | Layout::Shared => Layout::Shared,
+                };
+            }
             result.include(&Self::instruction(op, known)?);
-            slot = op.step.dst;
+            slot = op.step.action.dst;
         }
-        (slot == fun.result).then_some(result)
+        (slot == fun.result).then(|| result.finish())
     }
 
-    pub fn accepts(&self, data: &Data<'_>, trace: bool) -> bool {
-        // Replacing a flattened subtree may collapse multiple order slots
-        // into its ancestor. Keep that receiver in the ordinary full view.
-        !(trace && self.full_trace)
-            && data.nulls.is_none()
-            && data.tracking.is_none()
-            && !data
-                .fields
-                .iter()
-                .any(|(key, _)| key.is_empty() || self.writes.below(key))
-    }
-
-    // Nested activations share the projected field environment. A terminal
-    // writer with a narrower layout only receives its own columns.
-    pub fn shares(&self, data: &Data<'_>) -> bool {
-        self.nested
-            || data
-                .fields
-                .iter()
-                .all(|(key, _)| self.arguments.includes(key))
+    // Bind the exact projection and observation requirements together.
+    // A guarded prefix may already prove the structural part of admission.
+    pub fn admit(
+        &self,
+        data: &Data<'_>,
+        trace: bool,
+        enhanced: bool,
+        scope: Option<&mut Scope>,
+    ) -> Option<Admitted<'_>> {
+        let indexed = scope.is_some_and(|scope| scope.indexed(data));
+        if trace && self.full_trace
+            || !indexed
+                && (data.nulls.is_some()
+                    || data.tracking.is_some()
+                    || !*self.admission.bind(&data.fields, || {
+                        data.root().is_none()
+                            && !self.writes.paths.iter().any(|path| data.fields.below(path))
+                    }))
+        {
+            layout::count("writer layout rejected", 1);
+            return None;
+        }
+        Some(Admitted {
+            writer: self,
+            fields: self.fields(enhanced),
+            enhanced,
+        })
     }
 
     // Validate the entire closure once. A physical ancestor would require
     // receiver insertion, and reading an ancestor could observe row order.
     // Unrelated input columns keep their original slots without index entries.
-    fn index(&self, data: &Data<'_>) -> Option<Index> {
-        if !self.nested
-            || self.reshapes
+    fn index(&self, data: &Data<'_>, enhanced: bool) -> Option<Index> {
+        if !matches!(self.layout, Layout::Indexed)
             || data.tracking.is_some()
             || data.nulls.is_some()
-            || !self.arguments.paths.is_disjoint(&self.arguments.parents)
         {
             return None;
         }
-        let mut slots = HashMap::default();
-        for (slot, (key, _)) in data.fields.iter().enumerate() {
-            if self.arguments.paths.contains(key) {
-                slots.insert(key.clone(), slot);
-            } else if key.is_empty()
-                || self.arguments.parents.contains(key)
-                || self.arguments.below(key)
-            {
-                return None;
+        let fields = self.fields(enhanced);
+        let variant = usize::from(enhanced && self.observed.is_some());
+        let mut reused = true;
+        let seed = self.positions[variant].bind(&data.fields, || {
+            reused = false;
+            let mut seed = Seed::default();
+            let mut scanned = 0;
+            for (slot, (key, _)) in data.fields.iter().enumerate() {
+                scanned += 1;
+                if fields.paths.contains(key) {
+                    if seed.slots.insert(key.clone(), slot).is_some() {
+                        seed.reject = true;
+                        break;
+                    }
+                } else if key.is_empty()
+                    || fields.parents.contains(key.as_ref())
+                    || fields.below(key)
+                {
+                    seed.reject = true;
+                    break;
+                }
             }
+            Census::domain("writer layout fields", scanned, 0);
+            seed
+        });
+        if seed.reject {
+            layout::count("writer index rejected", 1);
+            return None;
         }
-        Census::domain("writer layout fields", data.fields.len(), 0);
-        Census::domain("writer indexed fields", slots.len(), 0);
+        if reused {
+            Census::domain("writer layout reused", data.fields.len(), 0);
+        }
+        Census::domain("writer indexed fields", seed.slots.len(), 0);
         Some(Index {
             width: data.fields.len(),
-            slots,
+            prefix: data.fields.prefix(),
+            seed,
+            added: HashMap::default(),
         })
     }
 
-    pub fn entry(&self, data: &Data<'_>, trace: bool) -> Option<Scope> {
+    pub fn entry(&self, data: &Data<'_>, trace: bool, enhanced: bool) -> Option<Scope> {
         if trace && self.full_trace {
             return None;
         }
         Some(Scope {
             entry: true,
-            positions: Some(self.index(data)?),
+            positions: Some(self.index(data, enhanced)?),
         })
+    }
+
+    pub fn has_local(&self) -> bool {
+        self.local.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Admitted<'p> {
+    writer: &'p Writer,
+    fields: &'p Projection,
+    enhanced: bool,
+}
+
+impl Admitted<'_> {
+    pub fn writes(&self) -> &Projection {
+        &self.writer.writes
+    }
+
+    pub fn shares(&self, data: &Data<'_>) -> bool {
+        matches!(self.writer.layout, Layout::Shared | Layout::Indexed)
+            || self.fields.slots(data).len() == data.fields.len()
     }
 
     pub fn scope(&self, data: &Data<'_>) -> Scope {
         Scope {
             entry: false,
-            positions: self.index(data),
+            positions: self.writer.index(data, self.enhanced),
         }
     }
 
     pub fn local<'a>(&self, data: &Data<'a>, scope: Option<&mut Scope>) -> Data<'a> {
-        let fields = self.local.as_ref().expect("local writer operands");
+        let fields = self.writer.local.as_ref().expect("local writer operands");
         let projected = scope
             .and_then(|s| s.project(data, fields, None))
-            .unwrap_or_else(|| {
-                Census::domain("writer scanned fields", data.fields.len(), 0);
-                fields.bind(data, None)
-            });
+            .unwrap_or_else(|| fields.writer(data, None));
         Census::domain(
             "writer kernel fields",
             projected.fields.len(),
@@ -825,22 +1733,16 @@ impl Writer {
         projected
     }
 
-    pub fn has_local(&self) -> bool {
-        self.local.is_some()
-    }
-
     pub fn bind<'a>(
         &self,
         data: &Data<'a>,
         at: &Rc<[usize]>,
         scope: Option<&mut Scope>,
     ) -> Data<'a> {
+        let fields = self.fields;
         let picked = scope
-            .and_then(|s| s.project(data, &self.arguments, Some(at)))
-            .unwrap_or_else(|| {
-                Census::domain("writer scanned fields", data.fields.len(), 0);
-                self.arguments.bind(data, Some(at))
-            });
+            .and_then(|s| s.project(data, fields, Some(at)))
+            .unwrap_or_else(|| fields.writer(data, Some(at)));
         Census::movement("writer input fields", picked.fields.len(), 0);
         #[cfg(test)]
         inspect::column(inspect::ColumnEvent::WriterInput {
@@ -860,60 +1762,45 @@ impl Writer {
         // An assignment through an opaque parent returns that same parent.
         // Never replay the assignment through an alias a second time.
         let index = scope.and_then(|s| s.refresh(data));
-        data.commit_fields(at, output, index, |key| self.writes.includes(key));
+        data.commit_fields(self, at, output, index);
     }
 }
 
-pub(super) fn link(functions: &mut [Function]) {
-    let mut called = vec![false; functions.len()];
-    let mut demanded = vec![false; functions.len()];
-    for op in functions.iter().flat_map(|fun| &fun.code) {
-        match &op.step.op {
-            Op::Call(id) => called[*id] = true,
-            Op::Demand(ids) => {
-                for &id in ids {
-                    demanded[id] = true;
-                }
-            }
-            _ => {}
-        }
-        for need in &op.step.needs {
-            for &id in &need.targets {
-                demanded[id] = true;
-            }
-        }
-    }
+pub(super) fn link(functions: &mut [Function], dependencies: effects::Dependencies) {
+    let effects::Dependencies {
+        order,
+        called,
+        demanded,
+    } = dependencies;
     if !called.contains(&true) && !demanded.contains(&true) {
         return;
     }
-    let mut signatures: Vec<Option<Signature>> = (0..functions.len()).map(|_| None).collect();
-    let mut writers = vec![None; functions.len()];
-    // Unresolved cycles retain the whole argument. This pass only describes
-    // data movement. Runtime depth checks and writer visits still break cycles.
-    loop {
-        let mut changed = false;
-        for (id, fun) in functions.iter_mut().enumerate().rev() {
-            if called[id]
-                && signatures[id].is_none()
-                && fun.code.iter().all(
-                    |op| !matches!(op.step.op, Op::Call(target) if signatures[target].is_none()),
-                )
-            {
-                // The local users determine which inherited child fields
-                // escape. Propagate those actual operands to the next caller.
-                Call::sites(fun, &signatures);
-                signatures[id] = Some(Signature::describe(fun, &signatures));
-                changed = true;
+    // An enhanced operand is a separate reader of the published field.
+    // Reuse ordinary signatures on unaffected edges, including all graph
+    // transitions. Overwrite an affected signature only after every plain
+    // caller has consumed it. Cyclic targets never acquire a signature.
+    if called.contains(&true) {
+        let targets: Vec<_> = functions.iter().map(|f| f.demand_targets).collect();
+        let mut signatures: Vec<Option<Signature>> = (0..functions.len()).map(|_| None).collect();
+        for enhanced in [false, true] {
+            for &id in &order {
+                let fun = &mut functions[id.0];
+                if called[id.0] && (!enhanced || fun.effects.operands) {
+                    Call::sites(fun, &signatures, &targets, enhanced);
+                    signatures[id.0] = Some(Signature::describe(fun, &signatures, enhanced));
+                }
             }
-            if demanded[id] && writers[id].is_none() {
-                if let Some(writer) = Writer::function(fun, &writers) {
-                    writers[id] = Some(Arc::new(writer));
-                    changed = true;
+            for (id, fun) in functions.iter_mut().enumerate() {
+                if signatures[id].is_none() && (!enhanced || fun.effects.operands) {
+                    Call::sites(fun, &signatures, &targets, enhanced);
                 }
             }
         }
-        if !changed {
-            break;
+    }
+    let mut writers = vec![None; functions.len()];
+    for id in order {
+        if demanded[id.0] {
+            writers[id.0] = Writer::function(&functions[id.0], &writers).map(Arc::new);
         }
     }
     for (id, fun) in functions.iter_mut().enumerate() {
@@ -921,26 +1808,31 @@ pub(super) fn link(functions: &mut [Function]) {
         // ever being demanded by another function. Prove its layout too.
         fun.writer = writers[id].clone().or_else(|| {
             if demanded[id]
-                || !fun
-                    .code
-                    .iter()
-                    .any(|op| !op.step.needs.is_empty() || matches!(op.step.op, Op::Demand(_)))
+                || !fun.code.iter().any(|op| {
+                    !op.step.action.needs.is_empty() || matches!(op.step.action.op, Op::Demand(_))
+                })
             {
                 return None;
             }
             Writer::function(fun, &writers).map(Arc::new)
         });
-        if signatures[id].is_none() {
-            Call::sites(fun, &signatures);
-        }
         for op in &mut fun.code {
             let step = &op.step;
-            if step.src.direct() == Some(step.dst)
-                && (!step.needs.is_empty()
-                    || matches!(step.op, Op::Demand(_))
-                    || step.gate.is_some())
+            if step.action.src.direct() == Some(step.action.dst)
+                && (!step.action.needs.is_empty()
+                    || matches!(step.action.op, Op::Demand(_))
+                    || step.action.gate.is_some())
             {
-                op.step.writer = Writer::instruction(op, &writers).map(Arc::new);
+                if let Some(writer) = Writer::instruction(op, &writers) {
+                    let activation = if step.action.gate.is_some()
+                        || !step.action.needs.is_empty() && writer.local.is_none()
+                    {
+                        WriterSelection::Selected
+                    } else {
+                        WriterSelection::Sparse
+                    };
+                    op.step.binding = Binding::Writer(activation, Box::new(writer));
+                }
             }
         }
     }

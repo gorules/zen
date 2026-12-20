@@ -298,24 +298,36 @@ fn gen_matches(v: &Val, d: &Step, t: usize, target: &Val) -> bool {
             _ => false,
         },
         Step::Tree(kids) => match (v, target) {
+            // inc_of emits only nonzero children, in the order of
+            // this exact base. Walk that subsequence once per candidate.
             (Val::Obj(x), Val::Obj(y)) => {
+                let mut rest = kids.as_slice();
                 x.len() == y.len()
                     && x.iter().zip(y.iter()).all(|((k, p), (tk, q))| {
                         k == tk
-                            && match kids.iter().find(|(kk, _)| kk == k) {
-                                Some((_, s)) => gen_matches(p, s, t, q),
-                                None => json_same(p, q),
+                            && match rest.split_first() {
+                                Some(((key, step), tail)) if key == k => {
+                                    rest = tail;
+                                    gen_matches(p, step, t, q)
+                                }
+                                _ => json_same(p, q),
                             }
                     })
+                    && rest.is_empty()
             }
             (Val::Arr(x), Val::Arr(y)) => {
+                let mut rest = kids.as_slice();
                 x.len() == y.len()
                     && x.iter().zip(y.iter()).enumerate().all(|(i, (p, q))| {
-                        match kids.iter().find(|(kk, _)| index_key(kk, i)) {
-                            Some((_, s)) => gen_matches(p, s, t, q),
-                            None => json_same(p, q),
+                        match rest.split_first() {
+                            Some(((key, step), tail)) if index_key(key, i) => {
+                                rest = tail;
+                                gen_matches(p, step, t, q)
+                            }
+                            _ => json_same(p, q),
                         }
                     })
+                    && rest.is_empty()
             }
             _ => false,
         },

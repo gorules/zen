@@ -2,9 +2,10 @@
 //! entire list, even when only one nested field changed. Compare through
 //! the original spans and masks so the winning leaf still owns its exact
 //! numeric forms, key ranks, receiver identities and selections.
-use super::{resolve, Census, Column, Leaf, Scalar, Shape, Values, Variable};
+use super::{resolve, Census, Column, Leaf, Scalar, Values, Variable};
 use crate::compiled::leaf::records::nested::{Group, Source};
 use crate::compiled::leaf::{Bits, Field, Records};
+use crate::compiled::merge;
 use ahash::HashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -133,13 +134,20 @@ impl<'s, 'a> Value<'s, 'a> {
                     None => Self::Scalar(Scalar::Null),
                 }
             }
+            // An outer occurrence can own a reconstructed member array.
+            // A bare directory would lose that path (including when a
+            // gather must hide a loan through the original member).
+            Leaf::Object(object) if !leaf.same(base) && object.plain_lists() => {
+                Self::Stored(Cow::Owned(leaf.materialize(logical)))
+            }
             Leaf::Object(object) => match object.comparison_group() {
                 Some(group) => Self::Object(Members::Nested(group), row),
                 None => Self::Stored(Cow::Owned(object.materialize(row))),
             },
-            Leaf::Dated(dated) => Self::Stored(Cow::Owned(dated.materialize(row))),
+            Leaf::Dated(_) => Self::Stored(Cow::Owned(leaf.materialize(logical))),
             Leaf::Input(input) => Self::column(input.column, row),
             Leaf::Typed(array) => Self::column(array.column(), row),
+            Leaf::Joined(join) => Self::column(join.array().column(), row),
             Leaf::Any(values) => Self::stored(values.get(row)),
             _ => unreachable!("origin peels selections"),
         }
@@ -209,21 +217,9 @@ impl<'s, 'a> ListComparison<'s, 'a> {
         }
     }
 
-    // Ordinary object collisions have recursive merge semantics and must
-    // stay with the publisher. Never use an unconverted date as evidence
-    // for bypassing that merge.
-    pub(crate) fn equal(
-        &mut self,
-        left: &'s Leaf<'a>,
-        i: usize,
-        right: &'s Leaf<'a>,
-        j: usize,
-    ) -> Option<bool> {
-        let list = |leaf: &Leaf<'_>, row| {
-            !matches!(leaf, Leaf::Dated(_)) && matches!(leaf.read().shape(row), Shape::List(_))
-        };
-        (list(left, i) || list(right, j))
-            .then(|| self.same(Value::leaf(left, i), Value::leaf(right, j)))
+    // The publisher has checked that at least one side is a list.
+    pub(crate) fn equal(&mut self, left: &'s Leaf<'a>, right: &'s Leaf<'a>, row: usize) -> bool {
+        self.same(Value::leaf(left, row), Value::leaf(right, row))
     }
 
     // A mapped patch has already merged each item. Equality here decides
@@ -346,7 +342,7 @@ impl<'s, 'a> ListComparison<'s, 'a> {
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn matches(&mut self, cell: Value<'s, 'a>, value: &Variable) -> bool {
         match (cell, value) {
-            (Value::Stored(v), _) => v.as_ref() == value,
+            (Value::Stored(v), _) => merge::equal(v.as_ref(), value),
             (Value::Scalar(v), _) => Scalar::variable(Some(value)).is_some_and(|u| u == v),
             (Value::List(items, span), Variable::Array(array)) => {
                 let values = array.borrow();
@@ -364,7 +360,7 @@ impl<'s, 'a> ListComparison<'s, 'a> {
                 for pair in self.bind(fields, None).iter().rev() {
                     self.fields += 1;
                     if let Some(slot) = fields.live(&pair.left, row) {
-                        let Some(other) = map.get_str(fields.name(slot)) else {
+                        let Some(other) = merge::member(&map, fields.name(slot)) else {
                             return false;
                         };
                         if !self.matches(fields.read(slot, row), other) {
@@ -373,7 +369,7 @@ impl<'s, 'a> ListComparison<'s, 'a> {
                         count += 1;
                     }
                 }
-                count == map.len()
+                count == merge::visible_len(&map)
             }
             _ => false,
         }

@@ -7,7 +7,7 @@ use super::rows::RowWriter;
 use crate::compiled::census::Census;
 
 pub(super) enum Part {
-    Root(Series),
+    Root(std::sync::Arc<Series>),
     Children {
         calls: Vec<Series>,
         looped: bool,

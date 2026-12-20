@@ -3,13 +3,15 @@
 //! rule IDs and column names in its own observation metadata.
 use super::data::IndependentFields;
 use super::expression::ReferenceRead;
+use super::faults::{Capture, Rejections};
 use super::kernel::{Active, Evaluation, PathProbe};
+use super::scratch::Outs;
 use super::{observation, Census, Condition, Data, Expression, Kernel, Key, Need};
 use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Leaf, Records};
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::intellisense::{ArmTest, IntelliSense};
-use zen_expression::lane::{CellSet, LaneProgram};
+use zen_expression::lane::{CellSet, Const, LaneProgram, Output};
 use zen_expression::{ExpressionKind, IsolateError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +34,7 @@ pub(crate) struct Cell {
 impl Cell {
     pub fn new(program: LaneProgram, stage: usize) -> Self {
         Self {
-            program: Some(program.into()),
+            program: Some(program.with_cell_constant().into()),
             stage,
         }
     }
@@ -59,35 +61,62 @@ impl Cell {
         self.program.as_ref().is_none_or(Expression::indexable)
     }
 
-    fn predicate<'a>(
+    fn constant<'a>(value: &Const, rows: usize) -> Option<Leaf<'a>> {
+        // Array::single keeps native dates typed even for a singleton.
+        if rows == 1 && !matches!(value, Const::Date(_)) {
+            return Some(Leaf::Any(Rc::from([value.variable()])));
+        }
+        let mut outs = Outs::take();
+        outs.resize_with(1, Output::new);
+        outs[0].prefer_text();
+        outs[0]
+            .reset_cell_constant(value, rows)
+            .then(|| Leaf::output(&mut outs[0]))
+    }
+
+    fn evaluate<'a>(
         &self,
         cx: &mut Kernel<'_, 'a>,
         input: &Data<'a>,
         rows: &[usize],
         header: Option<&Leaf<'a>>,
+        capture: &Capture<'_>,
     ) -> Evaluation<'a> {
         let Some(program) = &self.program else {
-            return Evaluation::Columns(smallvec::smallvec![self.eval(cx, input, rows)]);
+            for &row in rows {
+                cx.fail(row, self.stage, IsolateError::ValueCastError, capture);
+            }
+            return Evaluation::Columns(smallvec::smallvec![Leaf::nulls(rows.len())]);
         };
-        // Scan filters ordered active rows. Sparse visits sort unique
-        // (rule, row) pairs and diagnostics only filter those same rows.
-        // Only this producer can infer identity from the length alone.
+        if let Some(value) = program
+            .lane()
+            .cell_constant()
+            .and_then(|v| Self::constant(v, rows.len()))
+        {
+            // Only the compact result domain is needed. Header installation,
+            // row ordering and diagnostics still belong to the caller.
+            Census::domain("table constant cell", rows.len(), 0);
+            return Evaluation::Columns(smallvec::smallvec![value]);
+        }
+        // Kernel::active filters 0..n. A scan only removes rows and a
+        // sparse group takes each active row at most once in that order.
+        // Diagnostics filter the same rows, so full length means identity.
         let selection = (rows.len() != input.rows).then_some(rows);
-        cx.predicate(program, input, selection, self.stage, header)
+        cx.predicate(program, input, selection, self.stage, header, capture)
     }
 
-    fn eval<'a>(&self, cx: &mut Kernel<'_, 'a>, input: &Data<'a>, rows: &[usize]) -> Leaf<'a> {
+    fn eval<'a>(
+        &self,
+        cx: &mut Kernel<'_, 'a>,
+        input: &Data<'a>,
+        rows: &[usize],
+        capture: &Capture<'_>,
+    ) -> Leaf<'a> {
         if rows.is_empty() {
             return Leaf::nulls(0);
         }
-        let Some(program) = &self.program else {
-            for &row in rows {
-                cx.fail(row, self.stage, IsolateError::ValueCastError);
-            }
-            return Leaf::nulls(rows.len());
-        };
-        let selected = (rows.len() != input.rows).then_some(rows);
-        cx.eval(program, input, selected, self.stage, false)
+        self.evaluate(cx, input, rows, None, capture)
+            .columns()
             .into_iter()
             .next()
             .unwrap_or_else(|| Leaf::nulls(rows.len()))
@@ -136,6 +165,7 @@ impl HeaderRead {
         let value = probe.field()?;
         let mut column = match value {
             Leaf::Typed(array) => array.column(),
+            Leaf::Joined(join) => join.array().column(),
             Leaf::Input(input) => input.column,
             _ => return None,
         };
@@ -287,73 +317,109 @@ impl Candidates {
     }
 }
 
-// Use sorted (rule, row) coordinates only for sparse masks. Dense
-// tables keep their bitmaps, including the all-rules fallback. There
-// is no allocation per skipped rule or per Cartesian row/rule pair.
+// Dense tables use their bitmap directly. Sparse visits store rows in
+// rule order with an exclusive end offset only for occupied rules.
 enum Visits {
     Scan(std::ops::Range<usize>),
     Sparse {
-        pairs: Vec<(usize, usize)>,
-        next: usize,
+        groups: std::vec::IntoIter<(usize, usize)>,
+        rows: Vec<usize>,
+        start: usize,
     },
 }
 
 impl Visits {
-    fn plan(index: &Candidates, active: &[usize], table: &Lookup) -> Self {
-        let rules = table.rules.len();
+    fn plan(index: &Candidates, active: &[usize], rules: usize, checkpoints: &[u64]) -> Self {
+        debug_assert!(active.windows(2).all(|pair| pair[0] < pair[1]));
         let scan = || Self::Scan(0..rules);
         if index.bits.is_empty() {
             return scan();
         }
         let words = rules.div_ceil(64);
-        let mut pairs = Vec::new();
-        // Limit extra coordinate memory on dense and highly overlapping
-        // indexes. The bitmap already resides in scratch for this lookup.
-        let limit = active.len().saturating_mul(8).max(index.bits.len() / 2);
-        for &row in active {
-            let bits = &index.bits[row * words..][..words];
-            for (word, &mask) in bits.iter().enumerate() {
-                let mut pending = if index.ordinary(row) {
-                    mask | table.checkpoints.get(word).copied().unwrap_or(0)
+        let mut groups = Vec::new();
+        let mut rows = Vec::new();
+        let mut remaining = active.len().saturating_mul(8).max(index.bits.len() / 2);
+        // Count and fill one bitmap word at a time. Even a very wide
+        // sparse table needs only 64 temporary offsets. Both passes read
+        // the same classified masks, never a header or test expression.
+        for word in 0..words {
+            let base = word * 64;
+            let valid = u64::MAX >> (64 - (rules - base).min(64));
+            let required = checkpoints.get(word).copied().unwrap_or(0);
+            let candidates = |row| {
+                if index.ordinary(row) {
+                    (index.bits[row * words + word] | required) & valid
                 } else {
-                    u64::MAX
-                };
-                while pending != 0 {
-                    let rule = word * 64 + pending.trailing_zeros() as usize;
-                    if rule >= rules {
-                        break;
-                    }
-                    if pairs.len() == limit {
-                        Census::domain("table dense index", active.len(), 0);
-                        return scan();
-                    }
-                    pairs.push((rule, row));
-                    pending &= pending - 1;
+                    valid
                 }
+            };
+            let mut occupied = 0;
+            let mut offsets = [0usize; 64];
+            for &row in active {
+                let mask = candidates(row);
+                let count = mask.count_ones() as usize;
+                if count > remaining {
+                    Self::storage(rows.capacity(), groups.capacity());
+                    Census::domain("table dense index", active.len(), 0);
+                    return scan();
+                }
+                remaining -= count;
+                occupied |= mask;
+                Bits::each(mask, 0, |bit| offsets[bit] += 1);
+            }
+            if occupied == 0 {
+                continue;
+            }
+            let mut end = rows.len();
+            groups.reserve(occupied.count_ones() as usize);
+            Bits::each(occupied, 0, |bit| {
+                let count = std::mem::replace(&mut offsets[bit], end);
+                end += count;
+                groups.push((base + bit, end));
+            });
+            rows.resize(end, 0);
+            for &row in active {
+                Bits::each(candidates(row), 0, |bit| {
+                    rows[offsets[bit]] = row;
+                    offsets[bit] += 1;
+                });
             }
         }
-        pairs.sort_unstable();
-        Census::domain(
-            "table sparse candidates",
-            pairs.len(),
-            size_of::<(usize, usize)>(),
-        );
-        Self::Sparse { pairs, next: 0 }
+        Self::storage(rows.capacity(), groups.capacity());
+        Census::domain("table sparse candidates", rows.len(), 0);
+        Census::domain("table grouped rules", groups.len(), 0);
+        Self::Sparse {
+            groups: groups.into_iter(),
+            rows,
+            start: 0,
+        }
+    }
+
+    // Charge actual heap capacity, including any completed words before
+    // a dense fallback. Logical candidate and rule counts carry no bytes.
+    fn storage(rows: usize, groups: usize) {
+        if rows != 0 {
+            Census::domain("table candidate row slots", rows, size_of::<usize>());
+            Census::domain(
+                "table candidate group slots",
+                groups,
+                size_of::<(usize, usize)>(),
+            );
+        }
     }
 
     fn next(&mut self, active: &mut Active) -> Option<usize> {
         match self {
             Self::Scan(rules) => rules.next(),
-            Self::Sparse { pairs, next } => {
-                let rule = pairs.get(*next)?.0;
+            Self::Sparse {
+                groups,
+                rows,
+                start,
+            } => {
+                let (rule, end) = groups.next()?;
                 active.clear();
-                while let Some(&(at, row)) = pairs.get(*next) {
-                    if at != rule {
-                        break;
-                    }
-                    active.push(row);
-                    *next += 1;
-                }
+                active.extend_from_slice(&rows[*start..end]);
+                *start = end;
                 Some(rule)
             }
         }
@@ -621,6 +687,7 @@ impl<'a> Header<'a> {
         read: HeaderRead,
         test: &Cell,
         strict: bool,
+        rejected: &Rejections,
         mut rows: Active,
         mut passed: impl FnMut(usize),
     ) {
@@ -629,17 +696,21 @@ impl<'a> Header<'a> {
         }
         observation::movement("trace table header probes", rows.len(), size_of::<usize>());
         let mut probe = Kernel::new(cx.context, &mut *cx.runner, &mut *cx.failures, false, false);
-        let values = self.clone().bind(&mut probe, input, field, read, &rows);
-        rows.retain(|&mut row| probe.failures.take(row).is_none());
+        let capture = &Capture::Reject(rejected);
+        let values = self
+            .clone()
+            .bind(&mut probe, input, field, read, &rows, capture);
+        if rejected.any() {
+            rows.retain(|&mut row| !rejected.take(row));
+        }
         if rows.is_empty() {
             return;
         }
-        let tests = test.predicate(&mut probe, input, &rows, Some(&values));
+        let tests = test.evaluate(&mut probe, input, &rows, Some(&values), capture);
+        let predicate = tests.predicate();
+        let faulted = rejected.any();
         for (i, row) in rows.into_iter().enumerate() {
-            if probe.failures.take(row).is_none()
-                && (!strict || tests.boolean(i))
-                && tests.truthy(i)
-            {
+            if (!faulted || !rejected.take(row)) && predicate.get(i, strict) == Some(true) {
                 passed(row);
             }
         }
@@ -652,6 +723,7 @@ impl<'a> Header<'a> {
         field: &Cell,
         read: HeaderRead,
         rows: &[usize],
+        capture: &Capture<'_>,
     ) -> Leaf<'a> {
         if self.complete {
             return self.values.as_ref().expect("complete header").clone();
@@ -672,14 +744,14 @@ impl<'a> Header<'a> {
         }
         let missing: Active = rows.iter().copied().filter(|&r| !self.ready[r]).collect();
         if !missing.is_empty() {
-            let prior = cx.failures.count();
+            let prior = capture.count(cx.failures);
             let values = match probe {
-                Some(path) => path.eval(cx, &missing, field.stage),
-                None => field.eval(cx, input, &missing),
+                Some(path) => path.eval(cx, &missing, field.stage, capture),
+                None => field.eval(cx, input, &missing, capture),
             };
-            let failed = cx.failures.count() != prior;
+            let failed = capture.count(cx.failures) != prior;
             for &row in &missing {
-                self.ready[row] = !failed || cx.failures[row].is_none();
+                self.ready[row] = !failed || !capture.failed(cx.failures, row);
                 self.filled += usize::from(self.ready[row]);
             }
             self.complete = self.filled == input.rows;
@@ -884,6 +956,7 @@ impl Lookup {
         data: &Data<'a>,
         active: &[usize],
         headers: &mut [Header<'a>],
+        rejected: &Rejections,
     ) -> Candidates {
         use crate::compiled::leaf::Shape;
         use zen_expression::lane::Values;
@@ -924,16 +997,20 @@ impl Lookup {
                 }
                 selected.as_slice()
             };
-            let prior = cx.failures.count();
-            let values =
-                headers[self.cache_slots[at].0].bind(cx, data, field, self.reads[at], rows);
-            if cx.failures.count() != prior {
+            // A prefilter is not a reached header. Only the ordinary test
+            // can own this row's failure, even in an ordered table.
+            let values = headers[self.cache_slots[at].0].bind(
+                cx,
+                data,
+                field,
+                self.reads[at],
+                rows,
+                &Capture::Reject(rejected),
+            );
+            if rejected.any() {
                 for &row in rows {
-                    if cx.failures[row].is_some() {
+                    if rejected.take(row) {
                         result.skip(data.rows, row);
-                        // A prefilter is not a reached header. The ordinary
-                        // test owns this row's failure if it ever gets here.
-                        cx.failures.take(row);
                     }
                 }
             }
@@ -1020,7 +1097,13 @@ impl Lookup {
             self.inputs.iter().map(|_| Header::default()).collect();
         let mut active = cx.active(n);
         let mut known_faults = cx.failures.count();
-        let indexes = self.candidates(cx, data, &active, &mut headers);
+        let rejected = Rejections::default();
+        let capture = &if strict {
+            Capture::Commit
+        } else {
+            Capture::Reject(&rejected)
+        };
+        let indexes = self.candidates(cx, data, &active, &mut headers, &rejected);
         let words = self.rules.len().div_ceil(64);
         // A scalar in an ordered table is consumed once, except when
         // sharing its ID with a collector. Other modes only need counts.
@@ -1041,7 +1124,7 @@ impl Lookup {
         };
         let mut counts: smallvec::SmallVec<[usize; 2]> = smallvec::smallvec![0; n];
         let mut references = References::default();
-        let mut visits = Visits::plan(&indexes, &active, self);
+        let mut visits = Visits::plan(&indexes, &active, self.rules.len(), &self.checkpoints);
         let sparse = matches!(visits, Visits::Sparse { .. });
         let mut reached = if self.checkpoints.is_empty() || indexes.bits.is_empty() {
             Vec::new()
@@ -1144,6 +1227,7 @@ impl Lookup {
                         self.reads[col],
                         test,
                         strict,
+                        &rejected,
                         skipped,
                         |row| result.passes[row][rule * stride + col / 8] |= 1 << (col % 8),
                     );
@@ -1159,22 +1243,16 @@ impl Lookup {
                 if testing.is_empty() {
                     continue;
                 }
-                let failed = |cx: &mut Kernel<'_, 'a>, row: usize, reached: bool| {
-                    let fault = cx.failures[row].is_some();
-                    if fault && (!strict || !reached) {
-                        cx.failures.take(row);
-                    }
-                    fault
-                };
                 let scope = references.read(predicate.previous, cx, data, &headers);
                 let prior;
                 let values = if let Some(slot) = predicate.slot {
                     let field = self.inputs[col].as_ref().expect("linked header");
-                    let before = cx.failures.count();
-                    let values = headers[slot.0].bind(cx, scope, field, self.reads[col], &testing);
-                    if cx.failures.count() != before {
+                    let before = capture.count(cx.failures);
+                    let values =
+                        headers[slot.0].bind(cx, scope, field, self.reads[col], &testing, capture);
+                    if capture.count(cx.failures) != before {
                         testing.retain(|&mut row| {
-                            if failed(cx, row, passed[row]) {
+                            if rejected.take(row) || cx.failures[row].is_some() {
                                 passed[row] = false;
                                 return false;
                             }
@@ -1188,23 +1266,35 @@ impl Lookup {
                         references.install(slot, &testing, n);
                     }
                     prior = cx.failures.count();
-                    test.predicate(cx, data, &testing, Some(&values))
+                    test.evaluate(cx, data, &testing, Some(&values), capture)
                 } else {
                     prior = cx.failures.count();
                     Census::domain("table standard predicate", testing.len(), 0);
-                    test.predicate(cx, scope, &testing, None)
+                    let diagnostic;
+                    let capture = if strict && extra {
+                        diagnostic = Capture::Reached(&rejected, &passed);
+                        &diagnostic
+                    } else {
+                        capture
+                    };
+                    test.evaluate(cx, scope, &testing, None, capture)
                 };
-                let faulted = cx.failures.count() != prior;
+                let faulted = rejected.any() || cx.failures.count() != prior;
+                let required = strict && predicate.slot.is_some();
+                let tests = values.predicate();
                 for (i, &row) in testing.iter().enumerate() {
-                    let matches = if faulted && failed(cx, row, passed[row]) {
-                        false
-                    } else if strict && predicate.slot.is_some() && !values.boolean(i) {
-                        if passed[row] {
-                            cx.fail(row, test.stage, IsolateError::ValueCastError);
-                        }
+                    let matches = if faulted && (rejected.take(row) || cx.failures[row].is_some()) {
                         false
                     } else {
-                        values.truthy(i)
+                        match tests.get(i, required) {
+                            Some(value) => value,
+                            None => {
+                                if required && passed[row] {
+                                    cx.fail(row, test.stage, IsolateError::ValueCastError, capture);
+                                }
+                                false
+                            }
+                        }
                     };
                     if cx.enhanced && matches {
                         result.passes[row][rule * stride + col / 8] |= 1 << (col % 8);
@@ -1242,7 +1332,8 @@ impl Lookup {
                 }
             } else {
                 let scope = references.read(plan.previous, cx, data, &headers);
-                let Some(batch) = self.trial(cx, scope, rule, &mut hits, &counts, &mut result)
+                let Some(batch) =
+                    self.trial(cx, scope, rule, &mut hits, &counts, &mut result, &rejected)
                 else {
                     continue;
                 };
@@ -1261,6 +1352,7 @@ impl Lookup {
                 }
             }
         }
+        debug_assert!(!rejected.any());
         if !strict {
             result.staged = Some(self.records(&counts, batches));
         }
@@ -1277,8 +1369,10 @@ impl Lookup {
         hits: &mut Active,
         counts: &[usize],
         picks: &mut Picks<'a>,
+        rejected: &Rejections,
     ) -> Option<Batch<'a>> {
         let mut fields = BatchFields::new();
+        let capture = &Capture::Reject(rejected);
         for (col, (path, repeat)) in self.outputs.iter().enumerate() {
             if path.is_empty() {
                 continue;
@@ -1297,10 +1391,9 @@ impl Lookup {
             if rows.is_empty() {
                 continue;
             }
-            let prior = cx.failures.count();
-            let values = cell.eval(cx, scope, &rows);
-            if cx.failures.count() != prior {
-                hits.retain(|&mut r| cx.failures.take(r).is_none());
+            let values = cell.eval(cx, scope, &rows, capture);
+            if rejected.any() {
+                hits.retain(|&mut r| !rejected.take(r));
             }
             if hits.is_empty() {
                 return None;
@@ -1537,7 +1630,7 @@ impl Lookup {
                 .expect("selected value");
             Census::domain("ordered table cell", rows.len(), 0);
             let prior = cx.failures.count();
-            let values = cell.eval(cx, &result, &rows);
+            let values = cell.eval(cx, &result, &rows, &Capture::Commit);
             let (rows, values) = if prior != cx.failures.count() {
                 successful(cx, rows, values)
             } else {
@@ -1730,6 +1823,287 @@ mod tests {
     }
 
     #[test]
+    fn linked_scalar_cells_publish_only_reached_values_without_lane_submissions() {
+        use inspect::ColumnEvent::Domain;
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for mode in [Mode::First, Mode::Collect, Mode::Ordered] {
+            let next = if mode == Mode::Ordered {
+                cell("n + 1", 6)
+            } else {
+                None
+            };
+            let table = Lookup::new(
+                mode,
+                vec![None],
+                ["tag", "n", "blank", "next"]
+                    .map(|name| (name.into(), false))
+                    .to_vec(),
+                vec![
+                    Rule {
+                        tests: vec![cell("false", 0)],
+                        values: vec![Some(Cell::invalid(1))],
+                    },
+                    Rule {
+                        tests: vec![cell("true", 2)],
+                        values: vec![cell("'é'", 3), cell("2 + 3", 4), cell("null", 5), next],
+                    },
+                ],
+            );
+            for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+                for n in [1, 65, 1] {
+                    {
+                        let mut outs = Outs::take();
+                        outs.resize_with(1, Output::new);
+                        outs[0].prefer_codes();
+                    }
+                    let data = Data::empty(n);
+                    let mut faults = Faults::empty(n);
+                    let mut kernel =
+                        Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
+                    inspect::record_columns();
+                    inspect::take_vectors();
+                    let mut picks = table.select(&mut kernel, &data, Demand::default());
+                    let result = table.publish(&mut kernel, &data, &mut picks);
+                    let log = inspect::columns();
+                    let vectors = if mode == Mode::Ordered {
+                        (1, n)
+                    } else {
+                        (0, 0)
+                    };
+                    assert_eq!(inspect::take_vectors(), vectors, "{log:?}");
+                    assert_eq!(faults.count(), 0);
+                    assert_eq!(
+                        log.iter()
+                            .filter(|e| **e == Domain("predicate boolean bits", n))
+                            .count(),
+                        if n == 1 { 0 } else { 2 },
+                        "{log:?}"
+                    );
+                    assert_eq!(
+                        log.iter()
+                            .filter(|e| **e == Domain("table constant cell", n))
+                            .count(),
+                        5,
+                        "{log:?}"
+                    );
+                    let record = json!({"tag":"é","n":5,"blank":null});
+                    let expected = match mode {
+                        Mode::First => record,
+                        Mode::Collect => json!([record]),
+                        Mode::Ordered => json!({"tag":"é","n":5,"blank":null,"next":6}),
+                    };
+                    for row in 0..n {
+                        assert_eq!(result.materialize_row(row).to_value(), expected);
+                        if trace {
+                            assert_eq!(picks.hits[row], [1]);
+                            let count = if mode == Mode::Ordered { 4 } else { 3 };
+                            assert_eq!(picks.cells[row].len(), count);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_header_preserves_sparse_unary_comparison_and_live_reference() {
+        use crate::compiled::runtime::{Id, Options};
+        use inspect::ColumnEvent::Domain;
+        let table = linked(Lookup::new(
+            Mode::First,
+            vec![None, cell("7", 0)],
+            vec![("answer".into(), false)],
+            vec![
+                Rule {
+                    tests: vec![cell("v > 0", 1), test("7")],
+                    values: vec![cell("$ + v", 2)],
+                },
+                Rule {
+                    tests: vec![None, None],
+                    values: vec![cell("'fallback'", 3)],
+                },
+            ],
+        ));
+        let columns = Columns::new(3)
+            .column("v", Column::new(Values::I64(&[3, -1, 5])))
+            .column("$", Column::new(Values::I64(&[30, 40, 50])));
+        for trace in [false, true] {
+            inspect::record_columns();
+            inspect::take_vectors();
+            let result = table.run_sync(
+                Id::ROOT,
+                Data::input(&columns),
+                &EvaluationContext::default(),
+                Options {
+                    trace,
+                    ..Default::default()
+                },
+            );
+            let log = inspect::columns();
+            assert_eq!(result.failures.count(), 0);
+            // v > 0 over three rows, then the unary comparison and $ + v over two.
+            assert_eq!(inspect::take_vectors(), (3, 7), "{log:?}");
+            for rows in [1, 2] {
+                assert!(
+                    log.contains(&Domain("table constant cell", rows)),
+                    "{log:?}"
+                );
+            }
+            let answers = [json!(10), json!("fallback"), json!(12)];
+            for (row, expected) in answers.into_iter().enumerate() {
+                assert_eq!(
+                    result.data.materialize_row(row).to_value()["answer"],
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cell_broadcast_preserves_scalar_storage_and_keeps_array_receivers_fresh() {
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let mut faults = Faults::empty(2);
+        let mut kernel = Kernel::new(&context, &mut runner, &mut faults, false, false);
+        let input = Data::empty(2);
+        inspect::take_vectors();
+        for source in ["-1.250", "9223372036854775808.00"] {
+            let number = cell(source, 0).unwrap();
+            for rows in [&[1][..], &[0, 1][..]] {
+                let result = number.eval(&mut kernel, &input, rows, &Capture::Commit);
+                for row in 0..rows.len() {
+                    let value = result.materialize(row);
+                    assert_eq!(value.as_number().unwrap().to_string(), source);
+                }
+            }
+        }
+        for rows in [1, 2] {
+            let date = Cell::constant(&Const::Date(None), rows).unwrap();
+            assert!(matches!(date, Leaf::Typed(_)));
+            assert!(matches!(date.materialize(0), Variable::Dynamic(_)));
+        }
+        assert_eq!(inspect::take_vectors(), (0, 0));
+        let array = cell("[1, 2]", 1).unwrap();
+        let result = array.eval(&mut kernel, &input, &[0, 1], &Capture::Commit);
+        assert_eq!(inspect::take_vectors(), (1, 2));
+        let first = result.materialize(0);
+        let second = result.materialize(1);
+        first.as_array().unwrap().borrow_mut().clear();
+        assert_eq!(second.to_value(), json!([1, 2]));
+        assert_eq!(faults.count(), 0);
+    }
+
+    #[test]
+    fn visit_groups_keep_live_row_order_and_trim_checkpoints_in_the_last_word() {
+        use inspect::ColumnEvent::Domain;
+        // Every inactive row has all bits set. Row 1 overlaps checkpoints,
+        // and both the classifier and checkpoint mask carry padding bits.
+        let mut bits = vec![u64::MAX; 9 * 3];
+        bits[3..6].copy_from_slice(&[1 | 1 << 63, 1, u64::MAX]);
+        bits[9..12].copy_from_slice(&[0, 0, 1]);
+        bits[15..18].copy_from_slice(&[1 << 63, 1, 0]);
+        bits[24..27].copy_from_slice(&[0, 2, 1 << 63]);
+        let index = Candidates {
+            bits,
+            ..Default::default()
+        };
+        let checkpoints = [1, 1 << 63, 2 | 1 << 63];
+        let all = [1, 3, 5, 8];
+        let mut active = Active::from_slice(&all);
+        inspect::record_columns();
+        let mut visits = Visits::plan(&index, &active, 130, &checkpoints);
+        let work = inspect::columns();
+        assert!(
+            work.contains(&Domain("table sparse candidates", 19)),
+            "{work:?}"
+        );
+        assert!(work.contains(&Domain("table grouped rules", 7)), "{work:?}");
+        for (rule, rows) in [
+            (0, &all[..]),
+            (63, &[1, 5]),
+            (64, &[1, 5]),
+            (65, &[8]),
+            (127, &all),
+            (128, &[1, 3]),
+            (129, &all),
+        ] {
+            assert_eq!(visits.next(&mut active), Some(rule));
+            assert_eq!(active.as_slice(), rows);
+            // A later group must restore even rows removed after this one.
+            active.truncate(1);
+        }
+        assert_eq!(visits.next(&mut active), None);
+    }
+
+    #[test]
+    fn visit_storage_tracks_occupied_rules_even_across_long_empty_spans() {
+        use inspect::ColumnEvent::Domain;
+        let words = 4097;
+        let mut index = Candidates {
+            bits: vec![0; words],
+            ..Default::default()
+        };
+        for count in [0, 1] {
+            index.bits[words - 1] = count << 63;
+            let mut active = Active::from_slice(&[0]);
+            inspect::record_columns();
+            let mut visits = Visits::plan(&index, &active, words * 64, &[]);
+            let work = inspect::columns();
+            let slots: Vec<_> = work
+                .iter()
+                .filter_map(|event| match event {
+                    Domain("table candidate row slots" | "table candidate group slots", n) => {
+                        Some(*n)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if count == 0 {
+                assert!(slots.is_empty(), "{work:?}");
+            } else {
+                assert_eq!(slots.len(), 2);
+                assert!(slots.iter().all(|&n| (1..=8).contains(&n)), "{work:?}");
+                assert_eq!(visits.next(&mut active), Some(words * 64 - 1));
+                assert_eq!(active.as_slice(), &[0]);
+            }
+            assert_eq!(visits.next(&mut active), None);
+        }
+    }
+
+    #[test]
+    fn visits_allow_the_exact_limit_and_restart_dense_scans_at_rule_zero() {
+        use inspect::ColumnEvent::Domain;
+        let mut index = Candidates {
+            bits: vec![0xff, 0, 0, 0, 0xff, 0],
+            ..Default::default()
+        };
+        let mut active = Active::from_slice(&[0, 1]);
+        inspect::record_columns();
+        let sparse = Visits::plan(&index, &active, 129, &[]);
+        assert!(matches!(sparse, Visits::Sparse { .. }));
+        assert!(inspect::columns().contains(&Domain("table sparse candidates", 16)));
+        // Exceed the limit in a later word. The earlier groups are
+        // discarded without consuming any of the original active rows.
+        index.bits[2] = 1;
+        inspect::record_columns();
+        let mut scan = Visits::plan(&index, &active, 129, &[]);
+        let work = inspect::columns();
+        assert!(work.contains(&Domain("table dense index", 2)), "{work:?}");
+        assert!(work
+            .iter()
+            .any(|e| matches!(e, Domain("table candidate row slots", _))));
+        assert!(!work
+            .iter()
+            .any(|e| matches!(e, Domain("table grouped rules", _))));
+        for rule in 0..129 {
+            assert_eq!(scan.next(&mut active), Some(rule));
+            assert_eq!(active.as_slice(), &[0, 1]);
+        }
+        assert_eq!(scan.next(&mut active), None);
+    }
+
+    #[test]
     fn table_root_fields_borrow_columns_while_a_whole_root_sees_the_live_header() {
         use crate::compiled::runtime::{Id, Options};
         use inspect::ColumnEvent::Domain;
@@ -1811,7 +2185,7 @@ mod tests {
                 let mut header = Header::default();
                 inspect::record_columns();
                 layout::record();
-                let result = header.bind(&mut kernel, &data, &field, read, &[0]);
+                let result = header.bind(&mut kernel, &data, &field, read, &[0], &Capture::Commit);
                 let work = layout::counts();
                 let log = inspect::columns();
                 assert_eq!(faults.count(), 0);
@@ -2457,6 +2831,216 @@ mod tests {
     }
 
     #[test]
+    fn trial_faults_reuse_one_mask_without_publishing_failures() {
+        use inspect::ColumnEvent::Domain;
+        let mut numbers = [1; 67];
+        for row in [0, 64, 66] {
+            numbers[row] = 0;
+        }
+        let columns = Columns::new(numbers.len()).column("n", Column::new(Values::I64(&numbers)));
+        let data = Data::input(&columns);
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for mode in [Mode::First, Mode::Collect] {
+            let table = Lookup::new(
+                mode,
+                vec![None, cell("n == 0 ? 1 + {} : n", 0)],
+                vec![("v".into(), false), ("ok".into(), false)],
+                vec![
+                    Rule {
+                        tests: vec![cell("n == 0 ? 1 + {} : false", 1), None],
+                        values: vec![],
+                    },
+                    Rule {
+                        tests: vec![None, test("> 1")],
+                        values: vec![],
+                    },
+                    Rule {
+                        tests: vec![None, None],
+                        values: vec![cell("17", 2), cell("10 / n > 0", 3)],
+                    },
+                    Rule {
+                        tests: vec![cell("n == 0", 4), None],
+                        values: vec![Some(Cell::invalid(5))],
+                    },
+                    Rule {
+                        tests: vec![cell("n == 0", 6), None],
+                        values: vec![cell("42", 7)],
+                    },
+                ],
+            );
+            for (trace, enhanced, prior) in [
+                (false, false, false),
+                (true, false, true),
+                (true, true, false),
+            ] {
+                let mut faults = Faults::empty(data.rows);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
+                if prior {
+                    kernel.fail(64, 23, IsolateError::ValueCastError, &Capture::Commit);
+                }
+                inspect::record_columns();
+                let mut picks = table.select(&mut kernel, &data, Demand::default());
+                let out = table.publish(&mut kernel, &data, &mut picks);
+                let log = inspect::columns();
+                let count = |event| log.iter().filter(|e| **e == event).count();
+                assert_eq!(count(Domain("table rejection words", 2)), 1, "{log:?}");
+                // Predicate, computed header, late atomic value, invalid value.
+                assert_eq!(
+                    count(Domain("table rejection", 1)),
+                    if prior { 8 } else { 12 }
+                );
+                assert!(!log.iter().any(|event| matches!(
+                    event,
+                    Domain(
+                        "failure storage allocated" | "failure storage reused" | "failure recorded",
+                        _
+                    )
+                )));
+                assert_eq!(faults.count(), usize::from(prior));
+                for (row, number) in numbers.iter().enumerate() {
+                    if prior && row == 64 {
+                        assert_eq!(faults[row].as_ref().unwrap().stage, 23);
+                        assert!(picks.hits[row].is_empty());
+                        continue;
+                    }
+                    let (rule, value) = if *number == 0 {
+                        (4, json!({"v":42}))
+                    } else {
+                        (2, json!({"v":17,"ok":true}))
+                    };
+                    let expected = if mode == Mode::Collect {
+                        json!([value])
+                    } else {
+                        value
+                    };
+                    assert_eq!(out.materialize_row(row).to_value(), expected);
+                    if trace {
+                        assert_eq!(picks.hits[row], [rule]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unary_cast_faults_require_a_reached_ordered_cell() {
+        let flags = [
+            Variable::Bool(true),
+            Variable::Bool(false),
+            Variable::Null,
+            Variable::Number(1.into()),
+            Variable::Null,
+        ];
+        let input = Columns::new(5)
+            .column("gate", Column::new(Values::I64(&[1, 1, 1, 1, 0])))
+            .column("flag", Column::new(Values::Any(&flags)));
+        let data = Data::input(&input);
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for mode in [Mode::First, Mode::Collect, Mode::Ordered] {
+            let table = Lookup::new(
+                mode,
+                vec![None, cell("flag", 2)],
+                vec![("ok".into(), false)],
+                vec![Rule {
+                    tests: vec![cell("gate > 0", 1), cell("$", 3)],
+                    values: vec![cell("true", 4)],
+                }],
+            );
+            for enhanced in [false, true] {
+                let mut faults = Faults::empty(5);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, enhanced);
+                let picks = table.select(&mut kernel, &data, Demand::default());
+                assert_eq!(picks.hits[0], [0]);
+                assert!(picks.hits[1..].iter().all(Vec::is_empty));
+                for row in 0..5 {
+                    let cast = mode == Mode::Ordered && matches!(row, 2 | 3);
+                    assert_eq!(faults[row].as_ref().map(|f| f.stage), cast.then_some(3));
+                }
+                if enhanced {
+                    assert_eq!(picks.passes, [vec![3], vec![1], vec![1], vec![1], vec![0]]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enhanced_ordered_probes_reject_only_unreached_faults_in_a_shared_issue() {
+        use inspect::ColumnEvent::Domain;
+        let table = Lookup::new(
+            Mode::Ordered,
+            vec![None, None, cell("m == 0 ? 1 + {} : m", 5)],
+            vec![("v".into(), false)],
+            vec![
+                Rule {
+                    tests: vec![
+                        cell("gate > 0", 1),
+                        cell("n == 0 ? 1 + {} : true", 3),
+                        test("> 0"),
+                    ],
+                    values: vec![cell("7", 6)],
+                },
+                Rule {
+                    tests: vec![None, None, None],
+                    values: vec![cell("8", 7)],
+                },
+            ],
+        );
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for live_fault in [false, true] {
+            let n = [0, if live_fault { 0 } else { 1 }, 1, 1];
+            let input = Columns::new(4)
+                .column("gate", Column::new(Values::I64(&[0, 1, 0, 1])))
+                .column("n", Column::new(Values::I64(&n)))
+                .column("m", Column::new(Values::I64(&n)));
+            let data = Data::input(&input);
+            for enhanced in [false, true] {
+                let mut faults = Faults::empty(4);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, enhanced);
+                inspect::record_columns();
+                let mut picks = table.select(&mut kernel, &data, Demand::default());
+                let out = table.publish(&mut kernel, &data, &mut picks);
+                let log = inspect::columns();
+                let count = |event| log.iter().filter(|e| **e == event).count();
+                // The enhanced standard diagnostic shares its single issue
+                // with reached rows, including when both groups fault.
+                assert_eq!(
+                    count(Domain("table standard predicate", 4)),
+                    1 + usize::from(enhanced)
+                );
+                assert_eq!(
+                    count(Domain("table rejection", 1)),
+                    if enhanced { 2 } else { 0 }
+                );
+                assert_eq!(
+                    count(Domain("table rejection words", 1)),
+                    usize::from(enhanced)
+                );
+                assert_eq!(
+                    count(Domain("failure storage allocated", 4)),
+                    usize::from(live_fault)
+                );
+                assert_eq!(faults.count(), usize::from(live_fault));
+                if live_fault {
+                    assert_eq!(faults[1].as_ref().unwrap().stage, 3);
+                } else {
+                    assert_eq!(out.materialize_row(1).to_value()["v"], 7);
+                }
+                if enhanced {
+                    assert_eq!(picks.passes[0][0], 0);
+                    assert_eq!(picks.passes[2][0], 6);
+                    assert_eq!(picks.passes[3][0], 7);
+                }
+                for (row, value) in [(0, 8), (2, 8), (3, 7)] {
+                    assert_eq!(out.materialize_row(row).to_value()["v"], value);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn failed_candidate_cannot_win_or_leak_a_value() {
         let columns = Columns::new(3).column("n", Column::new(Values::I64(&[2, 0, -1])));
         let data = Data::input(&columns);
@@ -2754,6 +3338,7 @@ mod tests {
 
     #[test]
     fn rejected_record_keeps_one_draw_and_no_committed_fault() {
+        use inspect::ColumnEvent::Domain;
         use zen_expression::context::Pinned;
         let draw = cell("rand(100)", 0);
         let site = draw
@@ -2800,8 +3385,12 @@ mod tests {
             let expected = fresh();
             let mut faults = Faults::empty(1);
             let mut kernel = Kernel::new(&ctx, &mut runner, &mut faults, trace, true);
+            inspect::record_columns();
             let mut picks = table.select(&mut kernel, &data, Demand::default());
             let result = table.publish(&mut kernel, &data, &mut picks);
+            let log = inspect::columns();
+            assert!(log.contains(&Domain("table rejection", 1)));
+            assert!(!log.contains(&Domain("failure recorded", 1)));
             assert_eq!(result.materialize_row(0).to_value(), json!({"value":42}));
             assert_eq!(faults.count(), 0);
             assert!(faults[0].is_none());
@@ -2816,6 +3405,7 @@ mod tests {
 
     #[test]
     fn intersecting_indexes_keep_fallbacks_and_only_bypass_dynamic_rows() {
+        use inspect::ColumnEvent::Domain;
         // Cross the second word of the rule bitmap. Row 0 has no candidate
         // in the first 64 rules. Row 1 sees the fallback in the second
         // indexed column. A dynamic value must run the ordinary first test.
@@ -2837,33 +3427,56 @@ mod tests {
         );
         assert!(table.indexes[1].is_some() && table.indexes[2].is_some());
         let date = Column::new(Values::Date(&[None])).variable(0);
-        let any = [
+        let mut any = vec![
             Variable::from(json!(66)),
             Variable::from(json!(65)),
             date,
             Variable::from(json!(66)),
         ];
-        let columns = Columns::new(4)
-            .column("a", Column::new(Values::Any(&any)))
-            .column("b", Column::new(Values::I64(&[66, 42, 2, 0])));
-        let data = Data::input(&columns);
+        let mut b = vec![66, 42, 2, 0];
         let context = EvaluationContext::default();
         let mut runner = LaneRunner::new();
-        let mut faults = Faults::empty(4);
-        let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
-        let mut picks = table.select(&mut kernel, &data, Demand::default());
-        let output = table.publish(&mut kernel, &data, &mut picks);
-        assert_eq!(faults.count(), 1);
-        assert_eq!(faults[2].as_ref().unwrap().stage, 9);
-        assert_eq!(
-            output.materialize_row(0).to_value(),
-            json!({"a":66,"b":66,"v":66})
-        );
-        assert_eq!(
-            output.materialize_row(1).to_value(),
-            json!({"a":65,"b":42,"v":65})
-        );
-        assert!(picks.hits[3].is_empty());
+        // The dynamic row contributes all 67 rules. Adding ordinary rows
+        // moves that same case inside the sparse visit budget.
+        for n in [4, 12] {
+            any.resize(n, Variable::from(json!(66)));
+            b.resize(n, 66);
+            let columns = Columns::new(n)
+                .column("a", Column::new(Values::Any(&any)))
+                .column("b", Column::new(Values::I64(&b)));
+            let data = Data::input(&columns);
+            let mut faults = Faults::empty(n);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
+            inspect::record_columns();
+            let mut picks = table.select(&mut kernel, &data, Demand::default());
+            let output = table.publish(&mut kernel, &data, &mut picks);
+            let log = inspect::columns();
+            assert_eq!(
+                log.contains(&Domain("table dense index", n)),
+                n == 4,
+                "{log:?}"
+            );
+            assert_eq!(
+                log.contains(&Domain("table grouped rules", 67)),
+                n == 12,
+                "{log:?}"
+            );
+            assert_eq!(faults.count(), 1);
+            assert_eq!(faults[2].as_ref().unwrap().stage, 9);
+            assert_eq!(
+                output.materialize_row(0).to_value(),
+                json!({"a":66,"b":66,"v":66})
+            );
+            assert_eq!(
+                output.materialize_row(1).to_value(),
+                json!({"a":65,"b":42,"v":65})
+            );
+            assert!(picks.hits[3].is_empty());
+            for row in 4..n {
+                assert_eq!(picks.hits[row], [66]);
+                assert_eq!(output.materialize_row(row).to_value()["v"], 66);
+            }
+        }
     }
 
     #[test]

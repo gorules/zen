@@ -55,7 +55,13 @@ impl Picked<'_> {
     // Keys and validity describe the compact batch. The payload stays in
     // its original allocation. Unsupported encodings use the dense adapter.
     fn projected(&self) -> Option<Column<'_>> {
-        let source = self.source.native_storage()?;
+        let source = match &self.source {
+            Leaf::Joined(join) => join.array().column(),
+            Leaf::Masked(mask) if matches!(&mask.inner, Leaf::Joined(_)) => {
+                self.source.materialize_column()
+            }
+            _ => self.source.native_storage()?,
+        };
         // List loads (including length-only reads) follow dictionary
         // indirection in Lane. A sparse selection only needs compact keys.
         if let Leaf::Input(input) = &self.source {
@@ -125,7 +131,12 @@ impl<'a> Leaf<'a> {
         if sparse
             && !matches!(
                 self,
-                Self::Input(_) | Self::Typed(_) | Self::Any(_) | Self::List(_) | Self::Records(_)
+                Self::Input(_)
+                    | Self::Typed(_)
+                    | Self::Joined(_)
+                    | Self::Any(_)
+                    | Self::List(_)
+                    | Self::Records(_)
             )
         {
             return LengthBinding::Rows(self);
@@ -135,7 +146,7 @@ impl<'a> Leaf<'a> {
             _ => self,
         };
         match inner {
-            Self::Any(_) | Self::Typed(_) => return LengthBinding::Column,
+            Self::Any(_) | Self::Typed(_) | Self::Joined(_) => return LengthBinding::Column,
             Self::Input(input) => {
                 let mut column = input.column;
                 while let Values::Dict { values, .. } = column.values {
@@ -147,8 +158,10 @@ impl<'a> Leaf<'a> {
                 };
             }
             Self::Picked(p)
-                if matches!(&p.source, Self::Input(_) | Self::Typed(_) | Self::Any(_))
-                    && (p.dense.get().is_some() || p.projected().is_some()) =>
+                if matches!(
+                    &p.source,
+                    Self::Input(_) | Self::Typed(_) | Self::Joined(_) | Self::Any(_)
+                ) && (p.dense.get().is_some() || p.projected().is_some()) =>
             {
                 // The selected native descriptor reuses these keys and
                 // validity. An unrepresentable key needs the row view.
@@ -173,6 +186,7 @@ impl<'a> Leaf<'a> {
             },
             Self::Any(values) => Some(Column::new(Values::Any(values))),
             Self::Typed(array) => Some(array.column()),
+            Self::Joined(join) => Some(join.ready()?.column()),
             Self::Masked(mask) => {
                 let source = mask.inner.native_storage()?;
                 Some(Column::with_validity(source.values, mask.bits(), 0))

@@ -9,6 +9,7 @@ use inline::Code;
 pub(super) use inline::Inline;
 
 use super::effects::{Retention, Storage};
+use super::faults::Capture;
 use super::scratch::Bound;
 use super::*;
 use crate::compiled::leaf::{Bits, Leaf};
@@ -65,14 +66,14 @@ impl Arguments {
         file: &File<'a>,
         selection: Option<&[usize]>,
         stage: usize,
-        suppress: bool,
+        capture: &Capture<'_>,
     ) -> kernel::Evaluation<'a> {
         kernel.evaluate(
             program,
             kernel::Inputs::Registers(file, self),
             &Bound::blank(file.rows, selection),
             stage,
-            suppress,
+            capture,
         )
     }
 }
@@ -106,39 +107,36 @@ enum Programs {
 fn choose<'a>(
     cells: &[Option<Arguments>],
     choice: &Choice,
+    delivery: plan::ChoiceDelivery,
     file: &File<'a>,
     kernel: &mut Kernel<'_, 'a>,
     active: Option<&Rc<[usize]>>,
     domain: Option<&Domain<'a>>,
     observed: &mut observation::Writes<'a>,
 ) -> Leaf<'a> {
-    let mut hits = kernel::Hits::empty(true, file.rows);
     let prior = kernel.failures.count();
-    let at = active.map_or_else(
-        || (0..file.rows).collect(),
-        |a| kernel::Active::from_slice(a),
-    );
-    let passes = kernel.route(
+    let (mut decisions, passes) = kernel.decide(
         choice,
         file.rows,
-        at,
-        kernel.enhanced,
-        |k, p, rows, stage, suppress| {
+        kernel::Candidates::ordered(file.rows, active),
+        delivery,
+        |k, p, rows, stage, capture| {
             let args = cells[stage].as_ref().expect("linked predicate");
-            Census::domain("register choice predicate", rows.len(), 0);
+            let count = rows.map_or(file.rows, <[usize]>::len);
+            Census::domain("register choice predicate", count, 0);
             #[cfg(test)]
             inspect::column(inspect::ColumnEvent::Operand {
                 reads: args.columns.to_vec(),
-                rows: rows.len(),
+                rows: count,
             });
-            args.evaluate(k, p, file, Some(rows), stage, suppress)
+            args.evaluate(k, p, file, rows, stage, capture)
         },
-        |row, arm| hits.push(row, arm),
     );
     // A member match tests the entire sibling set before committing
     // values. Even a value fault at item zero must not take precedence
     // over a later sibling's predicate fault.
     if let Some(domain) = domain.filter(|_| kernel.failures.count() != prior) {
+        let mut hits = decisions.into_hits(file.rows);
         let kernel::Hits::First(arms) = &mut hits else {
             unreachable!()
         };
@@ -153,8 +151,19 @@ fn choose<'a>(
                 arms[range].fill(None);
             }
         }
+        decisions = kernel::Decisions::Rows(hits);
     }
-    let result = kernel.values(choice, file.rows, &hits, |k, p, rows, stage| {
+    let groups = match decisions {
+        kernel::Decisions::Groups(groups) => groups,
+        kernel::Decisions::Rows(hits) => {
+            let groups = kernel.groups(choice, file.rows, &hits);
+            if kernel.trace {
+                observed.choice = Some((hits, passes));
+            }
+            groups
+        }
+    };
+    let result = kernel.values(choice, file.rows, groups, |k, p, rows, stage| {
         let args = cells[stage].as_ref().expect("linked value");
         let count = rows.map_or(file.rows, <[usize]>::len);
         Census::domain("register choice value", count, 0);
@@ -163,11 +172,8 @@ fn choose<'a>(
             reads: args.columns.to_vec(),
             rows: count,
         });
-        args.evaluate(k, p, file, rows, stage, false)
+        args.evaluate(k, p, file, rows, stage, &Capture::Commit)
     });
-    if kernel.trace {
-        observed.choice = Some((hits, passes));
-    }
     #[cfg(test)]
     inspect::committed();
     result
@@ -193,6 +199,17 @@ struct Linear {
     overwritten: smallvec::SmallVec<[(usize, Reg); 2]>,
 }
 
+// A single replacing issue has no intermediate versions. A compute
+// without register-only receiver bindings can also borrow its operands
+// directly from the admitted call argument.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Delivery {
+    #[default]
+    Registers,
+    Direct,
+    Fields,
+}
+
 #[derive(Default)]
 pub(super) struct Block {
     admission: layout::Site<Linear>,
@@ -216,7 +233,7 @@ pub(super) struct Block {
     registers: usize,
     // A sole replacing issue can target its final fields directly.
     // A projected invocation still needs the linked subset of stores.
-    direct_return: bool,
+    delivery: Delivery,
     replace: bool,
     // From the last replacement onward, only insertion order and final
     // values escape. Earlier overwritten payloads need not stay resident.
@@ -600,7 +617,7 @@ impl Allocator {
         }
         self.plan.inplace =
             outer[0].step.action.src.direct() == Some(outer.last().unwrap().step.action.dst);
-        self.plan.direct_return = self.plan.issues.len() == 1
+        let direct = self.plan.issues.len() == 1
             && self.plan.replace
             && !self.plan.repeated
             && self.plan.members.is_none()
@@ -611,7 +628,20 @@ impl Allocator {
         // Replacing stores occupy the final contiguous register range.
         // The input file need not reserve or initialize those return slots.
         self.plan.registers = self.last.len();
-        if self.plan.direct_return {
+        if direct {
+            let step = &code.op(0).step;
+            // Retention of an entry operand is checked by admission. Any
+            // retained output still needs Storage::bind at the store.
+            self.plan.delivery = if matches!(step.action.op, Op::Compute(_))
+                && !self.plan.exports.is_empty()
+                && step.inputs.is_none()
+                && self.plan.issues[0].project.is_empty()
+                && self.retained.is_empty()
+            {
+                Delivery::Fields
+            } else {
+                Delivery::Direct
+            };
             self.plan.registers -= self.plan.exports.len();
         }
         for (i, (issue, op)) in self.plan.issues.iter_mut().zip(code.iter()).enumerate() {
@@ -786,6 +816,7 @@ impl Block {
 enum Access<'s> {
     Independent(layout::Bound<Linear>),
     Indexed(&'s mut bindings::Index),
+    Argument(layout::Bound<Linear>),
 }
 
 pub(super) struct BoundBlock<'p, 'a, 's> {
@@ -867,6 +898,18 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
         &self.input
     }
 
+    // Reachable only after admission of the actual child input. This
+    // replacement cannot need an overwrite, a rank or a writer index.
+    pub fn call(mut self) -> Self {
+        if self.block.delivery == Delivery::Fields {
+            let Access::Independent(plan) = self.access else {
+                unreachable!("independent replacement")
+            };
+            self.access = Access::Argument(plan);
+        }
+        self
+    }
+
     pub fn prepare_argument(
         &mut self,
         call: &bindings::Call,
@@ -912,10 +955,6 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
                 self.input = execute::joined(self.input, view);
             }
         }
-        let (plan, index) = match self.access {
-            Access::Independent(plan) => (Some(plan), None),
-            Access::Indexed(index) => (None, Some(index)),
-        };
         let probes = if trace && self.code.replacing() {
             // A caller with graph transitions already holds the full
             // immutable view. Projected diagnostics see the replacing
@@ -930,17 +969,37 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
                 &self.input,
                 &self.input,
                 view,
-                index.as_deref(),
+                match &self.access {
+                    Access::Indexed(index) => Some(&**index),
+                    _ => None,
+                },
                 host,
                 enhanced && self.block.scope_probes,
             ))
         } else {
             None
         };
+        let (plan, index) = match self.access {
+            Access::Argument(_) if !projected => {
+                let Op::Compute(compute) = &self.code.op(0).step.action.op else {
+                    unreachable!("single replacing call")
+                };
+                let (dates, ending) = self.code.entry(0);
+                let live = Live::Fields {
+                    data: self.input,
+                    compute,
+                    dates,
+                    ending,
+                };
+                return (live, probes);
+            }
+            Access::Argument(plan) | Access::Independent(plan) => (Some(plan), None),
+            Access::Indexed(index) => (None, Some(index)),
+        };
         let live = self.block.open(
             self.code, self.input, plan, index, projected, access, scratch,
         );
-        (live, probes)
+        (Live::Registers(live), probes)
     }
 }
 
@@ -1118,15 +1177,13 @@ impl<'a> File<'a> {
     fn enter(
         &mut self,
         args: &Arguments,
-        _first: &LinkedStep,
+        op: &Compute,
         dates: dates::Bound<'_>,
         rows: usize,
         strategy: &'static str,
     ) {
         let count = args.columns.len();
-        Census::domain(strategy, rows, 0);
-        Census::domain("register child", rows, 0);
-        Census::domain("call argument fields", count, 0);
+        argument(op, rows, count, strategy);
         dates.visit(count, |i| {
             use crate::compiled::shred::Normalizer;
             let reg = args.columns[i];
@@ -1160,16 +1217,6 @@ impl<'a> File<'a> {
             }
             true
         });
-        #[cfg(test)]
-        {
-            let Op::Compute(c) = &_first.action.op else {
-                unreachable!()
-            };
-            inspect::column(inspect::ColumnEvent::CallInput {
-                keys: c.program.reads().map(Key::from).collect(),
-                rows,
-            });
-        }
     }
 
     fn take(&mut self, reg: Reg) -> Leaf<'a> {
@@ -1220,10 +1267,31 @@ impl<'a> File<'a> {
     }
 }
 
+pub(super) fn argument(_op: &Compute, rows: usize, count: usize, strategy: &'static str) {
+    Census::domain(strategy, rows, 0);
+    Census::domain("register child", rows, 0);
+    Census::domain("call argument fields", count, 0);
+    #[cfg(test)]
+    inspect::column(inspect::ColumnEvent::CallInput {
+        keys: _op.program.reads().map(Key::from).collect(),
+        rows,
+    });
+}
+
+pub(super) enum Live<'p, 'a, 's> {
+    Fields {
+        data: Data<'a>,
+        compute: &'p Compute,
+        dates: Option<dates::Bound<'p>>,
+        ending: bool,
+    },
+    Registers(Registers<'p, 'a, 's>),
+}
+
 // Untouched columns have no register traffic. Keep them only when the
 // function's next consumer can see them. Exact overwrites keep their
 // positions. Only sparse overwrites and repeated stores need rank lookup.
-pub(super) struct Live<'p, 'a, 's> {
+pub(super) struct Registers<'p, 'a, 's> {
     block: &'p Block,
     code: Code<'p>,
     index: Option<&'s mut bindings::Index>,
@@ -1237,10 +1305,13 @@ pub(super) struct Live<'p, 'a, 's> {
 
 impl<'a> Live<'_, 'a, '_> {
     pub fn parts(&self, i: usize, nullable_members: bool) -> usize {
-        if nullable_members || self.separate.binary_search(&i).is_ok() {
-            self.block.issues[i].stages.len().max(1)
-        } else {
-            1
+        match self {
+            Self::Registers(live)
+                if nullable_members || live.separate.binary_search(&i).is_ok() =>
+            {
+                live.block.issues[i].stages.len().max(1)
+            }
+            _ => 1,
         }
     }
 
@@ -1252,18 +1323,43 @@ impl<'a> Live<'_, 'a, '_> {
         active: Option<&Rc<[usize]>>,
         domain: Option<&Domain<'a>>,
     ) -> observation::Writes<'a> {
-        let (block, code) = (self.block, self.code);
-        let op = code.op(i);
-        let step = part.map_or(&op.step, |n| &op.stages()[n]);
-        block.issue(i, part, self, step, kernel, active, domain)
+        match self {
+            Self::Fields {
+                data,
+                compute,
+                dates,
+                ending,
+            } => {
+                debug_assert!(i == 0 && part.is_none() && active.is_none() && domain.is_none());
+                let writes = kernel.field_call(compute, data, *dates);
+                if *ending {
+                    data.end_fields();
+                }
+                writes
+            }
+            Self::Registers(live) => {
+                let op = live.code.op(i);
+                let step = part.map_or(&op.step, |n| &op.stages()[n]);
+                live.block
+                    .issue(i, part, live, step, kernel, active, domain)
+            }
+        }
     }
 
     pub fn publish(self, scratch: &mut Scratch<'a>, demand: Option<&bindings::Return>) -> Data<'a> {
-        self.block.publish(self, scratch, demand)
+        match self {
+            Self::Fields { data, .. } => {
+                debug_assert!(demand.is_none());
+                data
+            }
+            Self::Registers(live) => live.block.publish(live, scratch, demand),
+        }
     }
 
     pub fn discard(self, scratch: &mut Scratch<'a>) {
-        scratch.release(self.file);
+        if let Self::Registers(live) = self {
+            scratch.release(live.file);
+        }
     }
 }
 
@@ -1277,8 +1373,8 @@ impl Block {
         projected: bool,
         access: data::RowAccess<'_>,
         scratch: &mut Scratch<'a>,
-    ) -> Live<'p, 'a, 's> {
-        let extra = if self.direct_return && projected {
+    ) -> Registers<'p, 'a, 's> {
+        let extra = if self.delivery != Delivery::Registers && projected {
             self.exports.len()
         } else {
             0
@@ -1299,7 +1395,7 @@ impl Block {
         // Leave the carry intact and commit by slot at the block boundary.
         if index.is_some() {
             debug_assert!(!self.replace && self.optional.is_empty());
-            return Live {
+            return Registers {
                 file,
                 direct_return: false,
                 carry: data,
@@ -1311,7 +1407,7 @@ impl Block {
                 index,
             };
         }
-        let direct_return = self.direct_return && !projected;
+        let direct_return = self.delivery != Delivery::Registers && !projected;
         let mut carry = if direct_return {
             Data::from_fields(data.rows, Vec::with_capacity(self.exports.len()))
         } else if self.replace {
@@ -1339,7 +1435,7 @@ impl Block {
                 }
             }
         }
-        Live {
+        Registers {
             file,
             direct_return,
             carry,
@@ -1356,7 +1452,7 @@ impl Block {
         &self,
         i: usize,
         part: Option<usize>,
-        live: &mut Live<'_, 'a, '_>,
+        live: &mut Registers<'_, 'a, '_>,
         step: &LinkedStep,
         kernel: &mut Kernel<'_, 'a>,
         active: Option<&Rc<[usize]>>,
@@ -1382,14 +1478,24 @@ impl Block {
         let (values, ending, scatter) = match (&issue.inputs, &step.action.op) {
             (Programs::Compute(args), Op::Compute(c)) => {
                 let inputs = part.map_or(args, |n| &issue.stages[n]);
-                let ending = live.code.enter(i, inputs, file, count);
+                let (dates, ending) = live.code.entry(i);
+                if let Some(dates) = dates {
+                    file.enter(inputs, c, dates, count, "inline child");
+                }
+                if active.is_none() && part.is_none() {
+                    if let Some(layout) = step.inputs.as_deref() {
+                        for receiver in &layout.receivers {
+                            receiver.registers(file, inputs);
+                        }
+                    }
+                }
                 let values = inputs.evaluate(
                     kernel,
                     &c.program,
                     file,
                     active.map(AsRef::as_ref),
                     0,
-                    false,
+                    &Capture::Commit,
                 );
                 #[cfg(test)]
                 inspect::column(inspect::ColumnEvent::Issue {
@@ -1401,7 +1507,16 @@ impl Block {
             }
             (Programs::Choice(cells), Op::Choose(choice)) => {
                 Census::domain("register choice rows", count, 0);
-                let value = choose(cells, choice, file, kernel, active, domain, &mut observed);
+                let value = choose(
+                    cells,
+                    choice,
+                    step.plan.choice,
+                    file,
+                    kernel,
+                    active,
+                    domain,
+                    &mut observed,
+                );
                 // The disjoint-arm mapping already uses file coordinates.
                 (kernel::Outputs::from_buf([value]), false, None)
             }
@@ -1427,7 +1542,7 @@ impl Block {
                 value = Leaf::masked(value, writable);
             }
             if ending && !key.contains('.') {
-                value = Data::field(None, &value);
+                Data::end_field(&mut value);
             }
             if let StoreMode::Merge(merge) = store.mode {
                 let old = merge.and_then(|reg| file.optional(reg));
@@ -1520,7 +1635,7 @@ impl Block {
 
     fn publish<'a>(
         &self,
-        mut live: Live<'_, 'a, '_>,
+        mut live: Registers<'_, 'a, '_>,
         scratch: &mut Scratch<'a>,
         demand: Option<&bindings::Return>,
     ) -> Data<'a> {
@@ -1618,6 +1733,127 @@ pub(super) struct Layout {
     programs: HashMap<u64, Arguments>,
     reference: Option<Reg>,
     members: Box<[Reg]>,
+    receivers: Box<[Receiver]>,
+}
+
+// Group independent named reads at link time. A patch through this
+// receiver also needs its untouched siblings, in their original order.
+// A replacing expression only needs the requested columns.
+struct Receiver {
+    root: Key,
+    reads: Vec<(usize, Key)>,
+    projection: Option<bindings::Projection>,
+}
+
+impl Receiver {
+    fn link(step: &Action) -> Box<[Self]> {
+        let Op::Compute(op) = &step.op else {
+            return Box::default();
+        };
+        if op.program.shared()
+            || op.program.root()
+            || step.map.as_ref().is_some_and(|m| m.name.is_some())
+        {
+            return Box::default();
+        }
+        #[derive(Default)]
+        struct Group {
+            reads: Vec<(usize, Key)>,
+            patch: bool,
+        }
+        let mut groups = HashMap::<&str, Group>::default();
+        for (column, path) in op.program.reads().enumerate() {
+            if let Some((root, key)) = path.split_once('.') {
+                if DotPath::plain(root) && !root.starts_with('$') && DotPath::plain(key) {
+                    groups
+                        .entry(root)
+                        .or_default()
+                        .reads
+                        .push((column, key.into()));
+                }
+            }
+        }
+        if groups.is_empty() {
+            return Box::default();
+        }
+        // Never substitute a projection for a whole receiver or for an
+        // overlapping deeper read. Scan the linked operands once.
+        for path in op.program.reads() {
+            let root = match path.split_once('.') {
+                Some((_, key)) if DotPath::plain(key) => continue,
+                Some((root, _)) => root,
+                None => path,
+            };
+            groups.remove(root);
+        }
+        // Anonymous maps patch each item before collecting and prefixing.
+        // A prefixed ordinary patch writes in the enclosing record instead.
+        if step.publish.mode == Write::Patch && (step.map.is_some() || step.publish.path.is_none())
+        {
+            for path in &op.outputs {
+                if let Some((root, _)) = path.split_once('.') {
+                    if let Some(group) = groups.get_mut(root) {
+                        group.patch = true;
+                    }
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .filter_map(|(root, Group { reads, patch })| {
+                if !patch && reads.len() < 2 {
+                    return None;
+                }
+                let projection = (!patch).then(|| {
+                    let mut fields = bindings::Projection::default();
+                    for (_, key) in &reads {
+                        fields.add(key);
+                    }
+                    fields
+                });
+                Some(Self {
+                    root: root.into(),
+                    reads,
+                    projection,
+                })
+            })
+            .collect()
+    }
+
+    // A register can already refer to a computed field, a sparse
+    // occurrence or a deferred date conversion. Only consume unmodified
+    // member imports of the very same physical receiver.
+    fn registers(&self, file: &File<'_>, args: &Arguments) {
+        let member = |column: usize, key: &Key| {
+            let reg = args.columns[column];
+            let read = file.members.get(&reg)?;
+            let (path, offset) = read.member.as_ref()?;
+            (!read.normalize && file.deferred(reg) && &path[*offset..] == key.as_ref())
+                .then_some(read)
+        };
+        let Some(first) = member(self.reads[0].0, &self.reads[0].1) else {
+            return;
+        };
+        if first.source.len() != file.rows
+            || !self.reads[1..]
+                .iter()
+                .all(|(i, key)| member(*i, key).is_some_and(|read| read.source.same(&first.source)))
+        {
+            return;
+        }
+        let Some(fields) = Domain::bind_receiver(&first.source, self.projection.as_ref()) else {
+            return;
+        };
+        for (i, key) in &self.reads {
+            let read = &file.members[&args.columns[*i]];
+            let value = fields.fields.last_slot(key).map_or_else(
+                || data::absent(file.rows),
+                |slot| fields.fields[slot].1.clone(),
+            );
+            let _ = read.dense.set(value);
+        }
+        Census::domain("member register reads", self.reads.len(), 0);
+    }
 }
 
 impl Layout {
@@ -1649,7 +1885,8 @@ impl Layout {
         {
             step.op.expressions(|program, _| add(program));
         }
-        (!programs.is_empty()).then(|| {
+        let receivers = Receiver::link(step);
+        (!programs.is_empty() || !receivers.is_empty()).then(|| {
             let reference = fields.get("$").copied();
             let members = fields
                 .iter()
@@ -1661,8 +1898,51 @@ impl Layout {
                 programs,
                 reference,
                 members,
+                receivers,
             })
         })
+    }
+
+    pub fn registers(&self) -> bool {
+        !self.programs.is_empty()
+    }
+
+    // Only the private expression input is changed. The parent retains
+    // the actual receiver, including its shell and any aliases, until
+    // publication has established exactly which rows changed.
+    pub fn prepare<'a>(
+        &self,
+        program: &Expression,
+        data: &mut Data<'a>,
+        opened: &mut Vec<data::Opened<'a>>,
+    ) {
+        if self.receivers.is_empty()
+            || data.root().is_some()
+            || data.nulls.is_some()
+            || data.tracking.is_some()
+            || !data.fields.record_layout()
+            || program.columns().is_none() && !program.column_chain(data)
+        {
+            return;
+        }
+        for receiver in &self.receivers {
+            let Some(slot) = data.fields.last_slot(&receiver.root) else {
+                continue;
+            };
+            let source = data.fields.leaf_mut(slot);
+            if source.len() != data.rows {
+                continue;
+            }
+            let Some(fields) = Domain::bind_receiver(source, receiver.projection.as_ref()) else {
+                continue;
+            };
+            let members = Object::record(fields);
+            if receiver.projection.is_none() {
+                opened.push(data::Opened::new(source.clone(), members.clone()));
+            }
+            *source = members;
+            Census::domain("member input reads", receiver.reads.len(), 0);
+        }
     }
 
     pub fn bind<'a>(&self, input: &Data<'a>, scratch: &mut Scratch<'a>) -> File<'a> {

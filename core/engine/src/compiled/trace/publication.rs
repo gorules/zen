@@ -3,17 +3,17 @@
 //! row is a tuple of cells, not one object per segment per iteration.
 use super::collect::{NodeT, Template};
 use super::core::{self, Packing};
-use super::native::{self, Kind};
+use super::native::{self, Kind, Members};
 use super::rows::{RowWriter, REFERENCE_FROM};
 use super::shape::{ordinal, Order, Pattern, Shape, TablePlan};
 use super::value::{self, FastMap, Obj, Val};
 use crate::compiled::census::Census;
-use crate::compiled::leaf::{Bits, Leaf, Records};
-use crate::compiled::runtime::{Event, Reader};
+use crate::compiled::leaf::{Bits, BorrowedScalar, Leaf, Records};
+use crate::compiled::runtime::{Event, Reader, Sample};
 use rust_decimal::Decimal;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 
@@ -29,9 +29,11 @@ pub(super) enum Publication {
 pub(super) enum Payload {
     Record(Rows),
     List(Rows),
+    Unchanged,
+    Cell { pointer: String, value: Cell },
 }
 
-enum Cell {
+pub(super) enum Cell {
     Missing,
     Null,
     Bool(bool),
@@ -40,14 +42,26 @@ enum Cell {
 }
 
 impl Cell {
-    fn capture(value: Variable) -> Option<Self> {
-        Some(match value {
-            Variable::Null => Self::Null,
-            Variable::Bool(v) => Self::Bool(v),
-            Variable::Number(v) => Self::Number(v),
-            Variable::String(v) => Self::Text(v.as_str().into()),
-            _ => return None,
+    fn capture(leaf: &Leaf<'_>, row: usize) -> Option<Self> {
+        Some(match leaf.trace_scalar(row, &mut None)? {
+            BorrowedScalar::Null => Self::Null,
+            BorrowedScalar::Bool(v) => Self::Bool(v),
+            BorrowedScalar::Number(v) => Self::Number(v),
+            BorrowedScalar::Text(v) => {
+                Census::domain("trace table text bytes copied", v.len(), 1);
+                Self::Text(v.into())
+            }
         })
+    }
+
+    fn write(&self, out: &mut String) {
+        match self {
+            Self::Missing => unreachable!("absent field"),
+            Self::Null => out.push_str("null"),
+            Self::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            Self::Number(v) => value::write_num(v, out),
+            Self::Text(v) => value::write_str(v, out),
+        }
     }
 
     fn value(&self) -> Val {
@@ -61,7 +75,7 @@ impl Cell {
     }
 }
 
-pub(super) struct Rows {
+pub(crate) struct Rows {
     shape: Arc<Shape>,
     cells: Vec<Cell>,
     nulls: Vec<bool>,
@@ -69,7 +83,55 @@ pub(super) struct Rows {
     groups: Option<Vec<Range<usize>>>,
 }
 
+impl std::fmt::Debug for Rows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordWrite")
+            .field("items", &self.nulls.len())
+            .field("fields", &self.shape.heads.len())
+            .finish()
+    }
+}
+
 impl Rows {
+    pub(crate) fn capture(leaf: &Leaf<'_>, row: usize) -> Option<Arc<Self>> {
+        let (leaf @ Leaf::Records(_), row) = leaf.origin(row)? else {
+            return None;
+        };
+        let rows = Self::list(None, leaf, row)?;
+        Census::domain(
+            "trace policy record cells",
+            rows.cells.len(),
+            size_of::<Cell>(),
+        );
+        Some(Arc::new(rows))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn variable(&self) -> Variable {
+        let width = self.shape.heads.len();
+        let items = (0..self.nulls.len())
+            .map(|row| {
+                if self.nulls[row] {
+                    return Variable::Null;
+                }
+                let fields = &self.cells[row * width..(row + 1) * width];
+                let object = Variable::empty_object();
+                for i in self.order(row, fields).iter() {
+                    let value = match &fields[i] {
+                        Cell::Missing => unreachable!("absent field"),
+                        Cell::Null => Variable::Null,
+                        Cell::Bool(v) => Variable::Bool(*v),
+                        Cell::Number(v) => Variable::Number(*v),
+                        Cell::Text(v) => Variable::String(v.as_ref().into()),
+                    };
+                    object.escaped_insert(&self.shape.paths[i], value);
+                }
+                object
+            })
+            .collect();
+        Variable::from_array(items)
+    }
+
     fn new(shape: Arc<Shape>, len: usize) -> Self {
         Self {
             cells: Vec::with_capacity(len * shape.heads.len()),
@@ -80,7 +142,7 @@ impl Rows {
         }
     }
 
-    fn list(plan: &TablePlan, list: &Leaf<'_>, row: usize) -> Option<Self> {
+    fn list(plan: Option<&TablePlan>, list: &Leaf<'_>, row: usize) -> Option<Self> {
         let (records, start, end, groups) = match list {
             Leaf::Records(records) => {
                 let (start, end) = records.range(row)?;
@@ -99,9 +161,7 @@ impl Rows {
                 let mut end = start;
                 for i in a..b {
                     let (lo, hi) = records.range(i)?;
-                    // Independently packable inner arrays must be priced
-                    // and compared *after* their own compression.
-                    if lo != end || hi - lo >= core::PACK_MIN {
+                    if lo != end {
                         return None;
                     }
                     groups.push(lo - start..hi - start);
@@ -112,7 +172,13 @@ impl Rows {
             _ => return None,
         };
         let fields = records.fields();
-        let shape = plan.bind(None, fields.iter().map(|(path, ..)| path.as_str()))?;
+        if fields.iter().any(|(_, field, _)| field.reconstructs_at("")) {
+            return None;
+        }
+        let shape = match plan {
+            Some(plan) => plan.bind(None, fields.iter().map(|(path, ..)| path.as_str()))?,
+            None => Shape::policy(records)?,
+        };
         let orders = shape.orders(records, start, end)?;
         let mut rows = Self::new(shape, end - start);
         rows.orders = orders;
@@ -128,7 +194,7 @@ impl Rows {
                     return None;
                 }
                 rows.cells.push(if live {
-                    Cell::capture(leaf.materialize(i))?
+                    Cell::capture(leaf, i)?
                 } else {
                     Cell::Missing
                 });
@@ -137,20 +203,98 @@ impl Rows {
         Some(rows)
     }
 
+    fn order(&self, row: usize, fields: &[Cell]) -> Order {
+        self.orders.get(row).cloned().unwrap_or_else(|| {
+            let mut order = Order::default();
+            for (i, cell) in fields.iter().enumerate() {
+                if !matches!(cell, Cell::Missing) {
+                    order.insert(i);
+                }
+            }
+            order
+        })
+    }
+
+    fn write_item(
+        &self,
+        row: usize,
+        record: bool,
+        local: &mut FastMap<Order, Arc<Pattern>>,
+        out: &mut String,
+    ) {
+        if self.nulls[row] {
+            return out.push_str("null");
+        }
+        let width = self.shape.heads.len();
+        let fields = &self.cells[row * width..(row + 1) * width];
+        let mut order = self.order(row, fields);
+        if record && width >= REFERENCE_FROM {
+            order.growing();
+        }
+        self.shape
+            .plan(order, local)
+            .write_cells(out, |i, out| fields[i].write(out));
+    }
+
+    pub(super) fn write_policy(&self, out: &mut String) {
+        let mut local = FastMap::default();
+        super::v1::policy::list(0..self.nulls.len(), out, |row, out| {
+            self.write_item(row, false, &mut local, out);
+        });
+    }
+
+    // A graph reference may select any wide object in an unpacked
+    // publication. Never elide the selector when the source has a matching
+    // kind, including dynamically supplied values.
+    fn object_candidate(&self, source: &Variable) -> bool {
+        if !self.shape.wide() {
+            return false;
+        }
+        let possible = |candidate: &Variable| match candidate {
+            Variable::Object(map) => self.shape.candidate(&map.borrow()),
+            Variable::Dynamic(_) => true,
+            _ => false,
+        };
+        possible(source)
+            || matches!(source, Variable::Object(o) if o.borrow().iter().any(|(_, v)| possible(v)))
+    }
+
     // A root or one immediate child of a source may be referenced. A
     // different first live member disproves equality without constructing
     // the output. A possible match stays with the exact reference selector.
     fn may_reference(&self, source: &Variable) -> bool {
         let count = self.groups.as_ref().map_or(self.nulls.len(), Vec::len);
-        if count < REFERENCE_FROM {
+        if self.object_candidate(source) {
+            return true;
+        }
+        let inner = self
+            .groups
+            .as_ref()
+            .filter(|groups| groups.iter().any(|r| r.len() >= REFERENCE_FROM));
+        if count < REFERENCE_FROM && inner.is_none() {
             return false;
         }
-        let possible = |candidate: &Variable| {
+        let mut sizes: Option<ahash::HashSet<usize>> = None;
+        let mut possible = |candidate: &Variable| {
             let Variable::Array(items) = candidate else {
                 return matches!(candidate, Variable::Dynamic(_));
             };
             let items = items.borrow();
-            if items.len() != count {
+            if items.len() >= REFERENCE_FROM {
+                if let Some(groups) = inner {
+                    let matches = if groups.len() < REFERENCE_FROM {
+                        groups.iter().any(|r| r.len() == items.len())
+                    } else {
+                        sizes
+                            .get_or_insert_with(|| groups.iter().map(|r| r.len()).collect())
+                            .contains(&items.len())
+                    };
+                    if matches {
+                        return true;
+                    }
+                }
+            }
+            if count < REFERENCE_FROM || items.len() != count {
                 return false;
             }
             if self.groups.is_some() {
@@ -163,18 +307,87 @@ impl Rows {
                 return matches!(items[0], Variable::Dynamic(_));
             };
             let first = first.borrow();
+            let Some(first) = Members::bind(&first) else {
+                return true;
+            };
             self.shape
                 .heads
                 .iter()
                 .zip(&self.cells)
-                .all(|(head, cell)| matches!(cell, Cell::Missing) || first.contains_key_str(head))
+                .all(|(head, cell)| matches!(cell, Cell::Missing) || first.contains(head))
         };
         possible(source)
             || matches!(source, Variable::Object(o) if o.borrow().iter().any(|(_, v)| possible(v)))
     }
 
+    // A packable inner array must be compressed before comparing its
+    // parent. Only that case needs actual wire keys in the packer's tree.
+    // Never reconstruct a VariableMap or invoke a host conversion here.
+    fn tree(&self) -> Val {
+        let mut local = FastMap::default();
+        let items: Vec<_> = self
+            .cells
+            .chunks_exact(self.shape.heads.len())
+            .enumerate()
+            .map(|(row, fields)| {
+                if self.nulls[row] {
+                    return Val::Null;
+                }
+                let plan = self.shape.plan(self.order(row, fields), &mut local);
+                let mut obj = Obj::default();
+                for i in plan.fields() {
+                    obj.push_path(self.shape.segments(i), fields[i].value());
+                }
+                Val::obj(obj)
+            })
+            .collect();
+        match &self.groups {
+            Some(groups) => Val::arr(
+                groups
+                    .iter()
+                    .map(|r| Val::arr(items[r.clone()].to_vec()))
+                    .collect(),
+            ),
+            None => Val::arr(items),
+        }
+    }
+
+    fn needs_sources(&self) -> bool {
+        self.shape.wide()
+            || self.groups.as_ref().map_or(self.nulls.len(), Vec::len) >= REFERENCE_FROM
+            || self
+                .groups
+                .as_ref()
+                .is_some_and(|groups| groups.iter().any(|r| r.len() >= REFERENCE_FROM))
+    }
+
     pub(super) fn write(&self, list: bool, out: &mut String) {
         let width = self.shape.heads.len();
+        Census::domain("trace encoded table tuples", self.nulls.len(), 0);
+        if self
+            .groups
+            .as_ref()
+            .is_some_and(|groups| groups.iter().any(|r| r.len() >= core::PACK_MIN))
+        {
+            Census::domain("trace nested table pack rows", self.nulls.len(), 0);
+            return value::write_json(&core::pack(&self.tree()), out);
+        }
+        if !list || self.groups.is_none() && self.nulls.len() < core::PACK_MIN {
+            let mut local = FastMap::default();
+            if !list {
+                return self.write_item(0, true, &mut local, out);
+            }
+            out.push('[');
+            for row in 0..self.nulls.len() {
+                if row > 0 {
+                    out.push(',');
+                }
+                self.write_item(row, false, &mut local, out);
+            }
+            out.push(']');
+            Census::domain("trace table literal rows", self.nulls.len(), 0);
+            return;
+        }
         // One live leaf needs no tuple container, including explicit nulls.
         let scalar = width == 1 && !self.cells.iter().any(|v| matches!(v, Cell::Missing));
         let mut shapes = Patterns {
@@ -187,13 +400,15 @@ impl Rows {
         // Tuple ordinals are internal to the packer. Its Rc keys stay on the
         // writing thread, outside the shared template and frozen document.
         thread_local! {
-            static KEYS: [Rc<str>; REFERENCE_FROM - 1] = std::array::from_fn(|i| Rc::from(ordinal(i)));
+            static KEYS: std::cell::RefCell<Vec<Rc<str>>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let items: Vec<_> = if scalar {
             self.cells.iter().map(Cell::value).collect()
         } else {
             let regroup = self.shape.interleaved || !self.orders.is_empty();
-            KEYS.with(|keys| {
+            KEYS.with_borrow_mut(|keys| {
+                let from = keys.len();
+                keys.extend((from..width).map(ordinal));
                 self.cells
                     .chunks_exact(width)
                     .enumerate()
@@ -210,15 +425,7 @@ impl Rows {
                             }
                             return Val::obj(obj);
                         }
-                        let order = self.orders.get(row).copied().unwrap_or_else(|| {
-                            let mut order = Order::default();
-                            for (i, cell) in fields.iter().enumerate() {
-                                if !matches!(cell, Cell::Missing) {
-                                    order.insert(i);
-                                }
-                            }
-                            order
-                        });
+                        let order = self.order(row, fields);
                         for i in self.shape.plan(order, &mut shapes.sparse).fields() {
                             obj.push_unique(keys[i].clone(), fields[i].value());
                         }
@@ -227,7 +434,6 @@ impl Rows {
                     .collect()
             })
         };
-        Census::domain("trace encoded table tuples", items.len(), 0);
         let items = if let Some(groups) = &self.groups {
             groups
                 .iter()
@@ -236,10 +442,6 @@ impl Rows {
         } else {
             items
         };
-        if !list {
-            shapes.write(&items[0], out);
-            return;
-        }
         let packed = (items.len() >= core::PACK_MIN)
             .then(|| {
                 let hashes: Vec<_> = items.iter().map(core::hash_of).collect();
@@ -319,7 +521,7 @@ impl Patterns<'_> {
             order.insert(0);
         } else if let Val::Obj(o) = value {
             for key in o.keys() {
-                order.insert((key.as_bytes()[0] - b'a') as usize);
+                order.insert(key[1..].parse().expect("internal table ordinal"));
             }
         } else {
             return None;
@@ -399,7 +601,7 @@ impl Patterns<'_> {
 // In-place lists and existing output ancestors need the normal edit pricer.
 fn list_field<'s, 'a>(
     node: &NodeT,
-    event: &'s Event<'a>,
+    event: &'s Event<'_, 'a>,
     input: Option<&Variable>,
 ) -> Option<(&'s Leaf<'a>, usize)> {
     let (fields, row, prefix, overlay) = event.output.publication(&event.input)?;
@@ -408,24 +610,33 @@ fn list_field<'s, 'a>(
         return None;
     }
     let key = if prefix.is_some() { "" } else { physical };
+    if (overlay || !node.pass) && fields.len() != 1 {
+        return None;
+    }
+    let target = fields.first_slot(key)?;
+    let list = &fields[target].1;
+    if fields.last_slot(key)? != target || !list.present_at(row) {
+        return None;
+    }
     if node.pass {
         let Variable::Object(old) = input? else {
             return None;
         };
         let old = old.borrow();
-        if old.contains_key_str(node.at.as_deref()?.first()?) {
+        let old = Members::bind(&old)?;
+        if old.contains(node.at.as_deref()?.first()?) {
             return None;
         }
         if !overlay {
             let mut kept = 0;
             for (slot, (name, value)) in fields.iter().enumerate() {
-                if name.as_ref() == key || !value.present_at(row) {
+                if slot == target || !value.present_at(row) {
                     continue;
                 }
                 if !DotPath::plain(name)
-                    || fields[..slot].iter().any(|(key, _)| key == name)
+                    || fields.first_slot(name) != Some(slot)
                     || !old
-                        .get_str(name)
+                        .get(name)
                         .is_some_and(|v| native::stable_equal(v, &value.materialize(row)))
                 {
                     return None;
@@ -437,34 +648,589 @@ fn list_field<'s, 'a>(
             }
         }
     }
-    if (overlay || !node.pass) && fields.len() != 1 {
-        return None;
-    }
-    let mut matched = fields.iter().filter(|(k, _)| k.as_ref() == key);
-    let (_, list) = matched.next()?;
-    if matched.next().is_some() || !list.present_at(row) {
-        return None;
-    }
     list.origin(row)
+}
+
+// A nested table and its callers can expose the very same collected
+// output under different prefixes. Keep the unwrapped value separate
+// from the winning wire edit. Only the value crosses a return boundary.
+#[derive(Clone)]
+pub(super) struct Collection {
+    body: Arc<Collected>,
+    at: Vec<Arc<str>>,
+    // Only a complete body and path can be a caller's entire return.
+    // An inherited wrapper also contains fields from this invocation.
+    wrapper: Wrapper,
+}
+
+#[derive(Clone)]
+enum Wrapper {
+    Literal,
+    Patch(String),
+    Inherited { open: String, close: usize },
+}
+
+enum Contents {
+    Table(Rows),
+    Items(Vec<Collection>),
+}
+
+struct Collected {
+    contents: Contents,
+    encoded: OnceLock<String>,
+}
+
+impl Contents {
+    fn needs_sources(&self) -> bool {
+        match self {
+            Self::Table(rows) => rows.needs_sources(),
+            Self::Items(items) => {
+                items.len() >= REFERENCE_FROM
+                    || items.iter().any(|item| item.body.contents.needs_sources())
+            }
+        }
+    }
+
+    fn may_reference(&self, source: &Variable) -> bool {
+        match self {
+            Self::Table(rows) => rows.may_reference(source),
+            Self::Items(items) => {
+                let possible = |v: &Variable| match v {
+                    Variable::Array(a) => a.borrow().len() == items.len(),
+                    Variable::Dynamic(_) => true,
+                    _ => false,
+                };
+                items.len() >= REFERENCE_FROM
+                    && (possible(source)
+                        || matches!(source, Variable::Object(o) if o.borrow().iter().any(|(_, v)| possible(v))))
+                    || items
+                        .iter()
+                        .any(|item| item.body.contents.may_reference(source))
+            }
+        }
+    }
+
+    fn tree(&self) -> Val {
+        match self {
+            Self::Table(rows) => rows.tree(),
+            Self::Items(items) => Val::arr(items.iter().map(Collection::tree).collect()),
+        }
+    }
+
+    fn write(&self, out: &mut String) {
+        match self {
+            Self::Table(rows) => rows.write(true, out),
+            Self::Items(items) if items.len() >= core::PACK_MIN => {
+                value::write_json(&core::pack(&self.tree()), out)
+            }
+            Self::Items(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.emit(false, out);
+                }
+                out.push(']');
+            }
+        }
+    }
+}
+
+impl Collection {
+    fn new(contents: Contents) -> Self {
+        Self {
+            body: Arc::new(Collected {
+                contents,
+                encoded: OnceLock::new(),
+            }),
+            at: Vec::new(),
+            wrapper: Wrapper::Literal,
+        }
+    }
+
+    pub fn table(node: &NodeT, event: &Event<'_, '_>, input: &Variable) -> Option<Self> {
+        if !(node.looped || node.multiple) {
+            return None;
+        }
+        let (list, row) = list_field(node, event, node.pass.then_some(input))?;
+        let rows = Rows::list(Some(node.table.as_deref()?), list, row)?;
+        Some(Self::new(Contents::Table(rows)))
+    }
+
+    // Accumulate in fact order as each child finishes. A missing or
+    // unproved item leaves a gap, so no suffix can complete this return.
+    pub fn returned<'a>(
+        node: &NodeT,
+        event: &Event<'_, 'a>,
+        call: &super::chain::Series,
+        terminal: &Sample<'a>,
+        i: usize,
+        items: &mut Vec<Self>,
+    ) -> Option<Self> {
+        use super::bound::Output;
+        use super::chain::Edit;
+        if items.len() != i {
+            return None;
+        }
+        let [.., value, end] = &*call.tail else {
+            return None;
+        };
+        let Edit::Bound(bound) = &value.edit else {
+            return None;
+        };
+        let Output::Collection(item) = &bound.output else {
+            return None;
+        };
+        if matches!(&item.wrapper, Wrapper::Inherited { .. }) {
+            Census::domain("trace inherited collection returns", 1, 0);
+            return None;
+        }
+        let count = event.facts.len();
+        if !matches!(&end.edit, Edit::Output)
+            || !event.output.returns_collection(
+                terminal,
+                node.pass.then_some(&event.input),
+                node.physical.as_deref(),
+                node.looped.then_some((i, count)),
+            )
+        {
+            return None;
+        }
+        if !node.looped {
+            return Some(item.as_ref().clone());
+        }
+        if i == 0 {
+            items.reserve(count);
+        }
+        items.push(item.as_ref().clone());
+        (items.len() == count).then(|| Self::new(Contents::Items(std::mem::take(items))))
+    }
+
+    // For a fresh chain of singleton objects all candidates share this
+    // exact array. Cancel it and price the wrapper and any deletions.
+    pub fn bind(
+        mut self,
+        node: &NodeT,
+        input: &Variable,
+        request: Option<&Variable>,
+        guarded: &mut usize,
+        capture: &mut super::bound::Capture,
+        event: &Event<'_, '_>,
+    ) -> Option<Self> {
+        let path = node.at.as_deref().unwrap_or_default();
+        if node.pass && (path.is_empty() || !input.is_object()) {
+            return None;
+        }
+        if path.iter().any(|name| {
+            name.starts_with('$') || name.is_empty() || value::array_index(name).is_some()
+        }) {
+            return None;
+        }
+        self.at.splice(..0, path.iter().cloned());
+        if matches!(input, Variable::Dynamic(_)) {
+            return None;
+        }
+        if let (Some(first), Variable::Object(object)) = (self.at.first(), input) {
+            if Members::bind(&object.borrow())?.contains(first) {
+                return None;
+            }
+        } else if self.at.is_empty() && matches!(input, Variable::Array(_)) {
+            return None;
+        }
+        if self.body.contents.needs_sources() {
+            let request = request?;
+            if self.body.contents.may_reference(request) || self.body.contents.may_reference(input)
+            {
+                return None;
+            }
+            *guarded += 1;
+        }
+        self.wrapper =
+            if node.pass && matches!(input, Variable::Object(o) if !o.borrow().is_empty()) {
+                // An overlay installs the new root after all existing members.
+                // A separately captured Data can prove a patch without proving
+                // that order. Only the literal needs the insertion position.
+                let appended = node.kind == Kind::Decision
+                    || event.output.publication(&event.input).is_some_and(
+                        |(fields, row, _, overlay)| {
+                            if overlay {
+                                return true;
+                            }
+                            let Variable::Object(old) = input else {
+                                return false;
+                            };
+                            let old = old.borrow();
+                            let order = old
+                                .iter()
+                                .map(|(key, _)| key.as_str())
+                                .chain(node.physical.as_deref());
+                            fields
+                                .iter()
+                                .filter(|(_, leaf)| leaf.present_at(row))
+                                .map(|(key, _)| key.as_ref())
+                                .eq(order)
+                        },
+                    );
+                Self::added(&self.at, input, request, guarded, capture, appended)?
+            } else {
+                Self::wrapper(&self.at, input).map_or(Wrapper::Literal, Wrapper::Patch)
+            };
+        if node.kind == Kind::Table {
+            let Contents::Table(rows) = &self.body.contents else {
+                unreachable!()
+            };
+            Census::domain(
+                "trace table cells captured",
+                rows.cells.len(),
+                size_of::<Cell>(),
+            );
+        } else {
+            Census::domain("trace table returns shared", 1, 0);
+        }
+        Some(self)
+    }
+
+    fn literal_len(path: &[Arc<str>]) -> usize {
+        let mut quoted = String::new();
+        for key in path {
+            value::write_str(key, &mut quoted);
+        }
+        quoted.len() + 3 * path.len()
+    }
+
+    fn edit(path: &[Arc<str>], tag: &[&str], deletes: &[String]) -> String {
+        let mut out = String::from("{");
+        let sets = [(core::to_ptr(path), ())];
+        super::rows::write_edits(tag, deletes, &sets, &mut out, |_, _| true);
+        out
+    }
+
+    // diff_objects sees only an addition, so the empty base is dominated.
+    // Both alternatives emit precisely the same array with the same
+    // reference sources. Price only the surrounding object and prior keys.
+    fn added(
+        path: &[Arc<str>],
+        input: &Variable,
+        request: Option<&Variable>,
+        guarded: &mut usize,
+        capture: &mut super::bound::Capture,
+        appended: bool,
+    ) -> Option<Wrapper> {
+        let Variable::Object(o) = input else {
+            return None;
+        };
+        let fields = o.borrow();
+        // bind() has already proved the inherited input's membership.
+        let width = fields.len() + 1;
+        if fields.iter().any(|(key, _)| key.starts_with('$')) {
+            return None;
+        }
+        if width >= REFERENCE_FROM {
+            // The complete inherited object can itself be a reference.
+            let possible = |value: &Variable| match value {
+                Variable::Object(map) => {
+                    let map = map.borrow();
+                    map.len() == width && Members::bind(&map).is_none_or(|m| m.contains(&path[0]))
+                }
+                Variable::Dynamic(_) => true,
+                _ => false,
+            };
+            for source in [request?, input] {
+                if possible(source)
+                    || matches!(source, Variable::Object(o)
+                    if o.borrow().iter().any(|(_, value)| possible(value)))
+                {
+                    return None;
+                }
+            }
+            *guarded += 1;
+        }
+        let mut patch = Self::edit(path, &[], &[]);
+        let literal = Self::literal_len(path);
+        let minimum = fields.iter().fold(literal, |size, (key, value)| {
+            let bytes = match value {
+                Variable::Number(_) => 1,
+                Variable::Null | Variable::Bool(_) => 4,
+                Variable::Array(a) if a.borrow().len() > 1 => 5,
+                Variable::String(_) | Variable::Object(_) | Variable::Array(_) => 2,
+                Variable::Dynamic(_) => 1,
+            };
+            size + key.len() + 4 + bytes
+        });
+        if minimum <= patch.len() {
+            // Only a genuinely close race needs the inherited bytes.
+            // Narrow shaped additions retain the old insertion order.
+            if !appended || fields.shape().is_none() || width >= REFERENCE_FROM {
+                return None;
+            }
+            let mut open = String::new();
+            capture.detach(input)?.write(&mut open);
+            Census::domain("trace inherited wrapper bytes priced", open.len(), 1);
+            if literal + open.len() - 1 <= patch.len() {
+                open.pop();
+                for (i, key) in path.iter().enumerate() {
+                    open.push(if i == 0 { ',' } else { '{' });
+                    value::write_str(key, &mut open);
+                    open.push(':');
+                }
+                Census::domain("trace inherited table literals", 1, 0);
+                return Some(Wrapper::Inherited {
+                    open,
+                    close: path.len(),
+                });
+            }
+        }
+        patch.truncate(patch.len() - 2);
+        Census::domain("trace inherited table patches", 1, 0);
+        Some(Wrapper::Inherited {
+            open: patch,
+            close: 2,
+        })
+    }
+
+    fn wrapper(path: &[Arc<str>], input: &Variable) -> Option<String> {
+        if path.len() <= 1 {
+            return None;
+        }
+        let literal = Self::literal_len(path);
+        // Even a bare $set cannot win on a tie. The input candidate
+        // deletes *every* unrelated key. Only the empty input may omit
+        // those deletions without selecting a different base.
+        let mut best = Self::edit(path, &[], &[]);
+        if best.len() >= literal {
+            return None;
+        }
+        match input {
+            Variable::Object(map) if map.borrow().is_empty() => {}
+            _ => {
+                best = Self::edit(path, &[r#""$from":"empty""#], &[]);
+                if let Variable::Object(map) = input {
+                    let mut deletes: Vec<String> = map
+                        .borrow()
+                        .iter()
+                        .map(|(name, _)| {
+                            let mut path = String::new();
+                            core::escape_seg(name, &mut path);
+                            path
+                        })
+                        .collect();
+                    deletes.sort_unstable();
+                    let edited = Self::edit(path, &[], &deletes);
+                    if edited.len() <= best.len() {
+                        best = edited;
+                    }
+                }
+            }
+        }
+        if best.len() >= literal {
+            return None;
+        }
+        best.truncate(best.len() - 2);
+        Some(best)
+    }
+
+    pub fn object(&self) -> bool {
+        !self.at.is_empty()
+    }
+
+    fn tree(&self) -> Val {
+        self.at
+            .iter()
+            .rev()
+            .fold(self.body.contents.tree(), |v, key| {
+                let mut obj = Obj::with_capacity(1);
+                obj.push_unique(Rc::from(key.as_ref()), v);
+                Val::obj(obj)
+            })
+    }
+
+    pub fn emit(&self, edit: bool, out: &mut String) {
+        let close = match (&self.wrapper, edit) {
+            (Wrapper::Patch(open), true) => {
+                out.push_str(open);
+                2
+            }
+            (Wrapper::Inherited { open, close }, true) => {
+                out.push_str(open);
+                *close
+            }
+            (Wrapper::Inherited { .. }, false) => unreachable!("partial collection return"),
+            _ => {
+                for key in &self.at {
+                    out.push('{');
+                    value::write_str(key, out);
+                    out.push(':');
+                }
+                self.at.len()
+            }
+        };
+        if Arc::strong_count(&self.body) == 1 {
+            self.body.contents.write(out);
+        } else {
+            let body = self.body.encoded.get_or_init(|| {
+                let mut body = String::new();
+                self.body.contents.write(&mut body);
+                body
+            });
+            Census::domain("trace collection wire bytes copied", body.len(), 1);
+            out.push_str(body);
+        }
+        out.extend(std::iter::repeat_n('}', close));
+    }
+}
+
+impl Payload {
+    // Equal lengths and presence masks preserve every ancestor. Compare
+    // the two frozen spans before owning a value. A second change still
+    // needs the ordinary recursive pricer.
+    pub(super) fn list<'a>(
+        plan: &TablePlan,
+        node: &NodeT,
+        list: &Leaf<'a>,
+        row: usize,
+        old: Option<(&Leaf<'a>, usize)>,
+    ) -> Option<Self> {
+        let replace = || Rows::list(Some(plan), list, row).map(Self::List);
+        let Some((leaf, at)) = old else {
+            return replace();
+        };
+        let (Leaf::Records(before), at) = leaf.origin(at)? else {
+            return None;
+        };
+        let Leaf::Records(after) = list else {
+            return None;
+        };
+        let (a, b) = before.range(at)?;
+        let (start, end) = after.range(row)?;
+        if b - a != end - start {
+            return replace();
+        }
+        let fields = after.fields();
+        if before.fields().len() != fields.len()
+            || before
+                .fields()
+                .iter()
+                .zip(fields)
+                .any(|((key, left, _), (name, right, _))| {
+                    key != name || left.reconstructs_at("") || right.reconstructs_at("")
+                })
+        {
+            return None;
+        }
+        let shape = plan.bind(None, fields.iter().map(|(name, ..)| name.as_str()))?;
+        let span = (end - start) * fields.len();
+        let mut inspected = 0;
+        let mut comparisons = 0;
+        let result = (|| {
+            let old_nulls = before.nulls();
+            let nulls = after.nulls();
+            let null = |i| nulls.as_ref().is_some_and(|mask| Bits::get(mask, i));
+            if (old_nulls.is_some() || nulls.is_some())
+                && (a..b).zip(start..end).any(|(l, r)| {
+                    old_nulls.as_ref().is_some_and(|mask| Bits::get(mask, l)) != null(r)
+                })
+            {
+                return None;
+            }
+            let old_orders = shape.orders(before, a, b)?;
+            let orders = shape.orders(after, start, end)?;
+            let mut changed = None;
+            for (j, ((_, left, lm), (_, right, rm))) in
+                before.fields().iter().zip(fields).enumerate()
+            {
+                let shared = a == start && left.same(right) && left.known_scalar();
+                if shared && Rc::ptr_eq(lm, rm) && old_orders.is_empty() && orders.is_empty() {
+                    continue;
+                }
+                for (i, (l, r)) in (a..b).zip(start..end).enumerate() {
+                    if null(r) {
+                        continue;
+                    }
+                    inspected += 1;
+                    let live = Bits::get(rm, r);
+                    if live != Bits::get(lm, l)
+                        || old_orders
+                            .get(i)
+                            .is_some_and(|order| order.contains(j) != live)
+                        || orders.get(i).is_some_and(|order| order.contains(j) != live)
+                    {
+                        return None;
+                    }
+                    if !live || shared {
+                        continue;
+                    }
+                    let (mut old, mut new) = (None, None);
+                    let previous = left.trace_scalar(l, &mut old)?;
+                    let current = right.trace_scalar(r, &mut new)?;
+                    comparisons += 1;
+                    if previous != current && changed.replace((i, j)).is_some() {
+                        return None;
+                    }
+                }
+            }
+            Some(changed)
+        })();
+        Census::domain("trace table cells inspected", inspected, 0);
+        Census::domain("trace table scalar comparisons", comparisons, 0);
+        let changed = result?;
+        Census::domain("trace table prior cells compared", span, 0);
+        let Some((i, j)) = changed else {
+            return Some(Self::Unchanged);
+        };
+        let mut pointer = core::to_ptr(node.at.as_deref()?);
+        pointer.push('/');
+        pointer.push_str(itoa::Buffer::new().format(i));
+        for segment in shape.segments(j) {
+            core::escape_seg(segment, &mut pointer);
+        }
+        let value = Cell::capture(&fields[j].1, start + i)?;
+        Some(Self::Cell { pointer, value })
+    }
+
+    pub(super) fn write(&self, node: &NodeT, out: &mut String) {
+        if matches!(self, Self::Unchanged) {
+            Census::domain("trace table unchanged lists", 1, 0);
+            return;
+        }
+        out.push_str(",\"output\":");
+        match self {
+            Self::Record(rows) => rows.write(false, out),
+            Self::List(rows) => {
+                let plan = node.table.as_ref().expect("published table");
+                out.push_str(&plan.open);
+                rows.write(true, out);
+                out.push_str(&plan.close);
+            }
+            Self::Cell { pointer, value } => {
+                Census::domain("trace table single edits", 1, 0);
+                out.push_str("{\"$set\":{");
+                value::write_str(pointer, out);
+                out.push(':');
+                value.write(out);
+                out.push_str("}}");
+            }
+            Self::Unchanged => unreachable!(),
+        }
+    }
 }
 
 impl Publication {
     pub fn project(
         template: &Template,
         node: &NodeT,
-        event: &Event<'_>,
-        previous: &Event<'_>,
+        event: &Event<'_, '_>,
+        previous: &Event<'_, '_>,
         reader: &mut Reader,
         request: Option<&Variable>,
     ) -> Option<Self> {
         if event
             .facts
             .iter()
-            .any(|f| f.skipped || !f.children.is_empty() || f.host.is_some())
+            .any(|f| f.skipped || f.children.is_some() || f.host.is_some())
         {
             return None;
         }
-        let input = node.pass.then(|| reader.get(&event.input));
         match node.kind {
             Kind::Table => {
                 // Direct tables only. Nested rows may prefer an alternative
@@ -472,15 +1238,31 @@ impl Publication {
                 let request = request?;
                 let plan = node.table.as_deref()?;
                 let payload = if node.looped || node.multiple {
-                    let (list, row) = list_field(node, event, input.as_ref())?;
-                    let rows = Rows::list(plan, list, row)?;
-                    if rows.groups.as_ref().map_or(rows.nulls.len(), Vec::len) >= REFERENCE_FROM
-                        && (rows.may_reference(request)
-                            || rows.may_reference(&reader.get(&previous.output)))
-                    {
-                        return None;
+                    let change = node
+                        .pass
+                        .then(|| {
+                            event
+                                .output
+                                .list_change(&event.input, node.physical.as_deref()?)
+                        })
+                        .flatten();
+                    let ((list, row), old) = match change {
+                        Some(changed) => changed,
+                        None => {
+                            let input = node.pass.then(|| reader.get(&event.input));
+                            (list_field(node, event, input.as_ref())?, None)
+                        }
+                    };
+                    let payload = Payload::list(plan, node, list, row, old)?;
+                    if let Payload::List(rows) = &payload {
+                        if rows.needs_sources()
+                            && (rows.may_reference(request)
+                                || rows.may_reference(&reader.get(&previous.output)))
+                        {
+                            return None;
+                        }
                     }
-                    Payload::List(rows)
+                    payload
                 } else {
                     let (fields, row, prefix, overlay) = event.output.publication(&event.input)?;
                     if overlay {
@@ -491,10 +1273,15 @@ impl Publication {
                     rows.nulls.push(false);
                     for (_, leaf) in fields {
                         rows.cells.push(if leaf.present_at(row) {
-                            Cell::capture(leaf.materialize(row))?
+                            Cell::capture(leaf, row)?
                         } else {
                             Cell::Missing
                         });
+                    }
+                    if rows.object_candidate(request)
+                        || rows.shape.wide() && rows.object_candidate(&reader.get(&previous.output))
+                    {
+                        return None;
                     }
                     Payload::Record(rows)
                 };
@@ -503,7 +1290,7 @@ impl Publication {
                 if node.looped {
                     ends.reserve(event.facts.len());
                 }
-                for fact in &event.facts {
+                for fact in event.facts.iter() {
                     for &rule in fact
                         .hits
                         .iter()
@@ -516,14 +1303,12 @@ impl Publication {
                         ends.push(hits.len());
                     }
                 }
-                let rows = match &payload {
-                    Payload::List(rows) | Payload::Record(rows) => rows,
+                let retained = match &payload {
+                    Payload::List(rows) | Payload::Record(rows) => rows.cells.len(),
+                    Payload::Unchanged => 0,
+                    Payload::Cell { .. } => 1,
                 };
-                Census::domain(
-                    "trace table cells captured",
-                    rows.cells.len(),
-                    size_of::<Cell>(),
-                );
+                Census::domain("trace table cells captured", retained, size_of::<Cell>());
                 Census::domain("trace table hits captured", hits.len(), size_of::<u32>());
                 Census::domain("trace table item offsets", ends.len(), size_of::<usize>());
                 Some(Self::Table {
@@ -532,9 +1317,7 @@ impl Publication {
                     ends,
                 })
             }
-            Kind::Expression
-                if node.independent && (!node.pass || node.looped && request.is_some()) =>
-            {
+            Kind::Expression if node.column_expression(request.is_some()) => {
                 if event.facts.is_empty() || (!node.looped && event.facts.len() != 1) {
                     return None;
                 }
@@ -543,8 +1326,8 @@ impl Publication {
                     .iter()
                     .map(|_| Vec::with_capacity(event.facts.len()))
                     .collect();
-                for fact in &event.facts {
-                    let mut cells = fact.values.iter();
+                for fact in event.facts.iter() {
+                    let mut cells = fact.values.observed(reader);
                     for column in &mut columns {
                         let v = cells.next()?;
                         if !plain_literal(&v) {
@@ -556,6 +1339,7 @@ impl Publication {
                         return None;
                     }
                 }
+                let input = node.pass.then(|| reader.get(&event.input));
                 let items = if node.looped {
                     let (Leaf::Records(records), row) = list_field(node, event, input.as_ref())?
                     else {
@@ -604,18 +1388,27 @@ impl Publication {
 // No host-defined conversion and no candidate for a source reference
 // anywhere in this literal. A child may render under a different request.
 fn plain_literal(value: &Variable) -> bool {
-    match value {
-        Variable::Array(_) | Variable::Object(_) => {
-            !crate::compiled::exact::any_nested(value, |v| match v {
-                Variable::Array(a) => a.borrow().len() >= REFERENCE_FROM,
-                Variable::Object(o) => o.borrow().len() >= REFERENCE_FROM,
-                Variable::Dynamic(_) => true,
-                _ => false,
-            })
-        }
-        Variable::Dynamic(_) => false,
-        _ => true,
-    }
+    !crate::compiled::exact::any_nested(value, |v| match v {
+        Variable::Array(a) => a.borrow().len() >= REFERENCE_FROM,
+        Variable::Object(o) => o.borrow().len() >= REFERENCE_FROM,
+        Variable::Dynamic(_) => true,
+        _ => false,
+    })
+}
+
+#[test]
+fn literal_eligibility_follows_current_nested_size_and_dynamic_content() {
+    let item = Variable::from_array(vec![Variable::Null; REFERENCE_FROM - 1]);
+    let root = Variable::from_array(vec![item.clone(), item.clone()]);
+    assert!(plain_literal(&root));
+    let items = item.as_array().unwrap();
+    items.borrow_mut().push(Variable::Null);
+    assert!(!plain_literal(&root));
+    let date = zen_expression::DateValue::from_text("2025-03-22").unwrap();
+    *items.borrow_mut() = vec![date];
+    assert!(!plain_literal(&root));
+    items.borrow_mut().clear();
+    assert!(plain_literal(&root));
 }
 
 fn verify_items(
@@ -674,18 +1467,17 @@ fn verify_items(
     }
     let slots: Vec<_> = fields
         .iter()
-        .map(|(name, ..)| {
-            node.order
-                .binary_search_by(|k| node.exprs[k.ordinal].1.as_ref().cmp(name.as_str()))
-                .ok()
-                .map(|i| node.order[i].ordinal)
-        })
+        .map(|(name, ..)| node.result_slot(name.as_str()))
         .collect();
     let mut objects = false;
     for (j, item) in items.iter().enumerate() {
         let old = match item {
             Variable::Object(o) => Some(o.borrow()),
             _ => None,
+        };
+        let old = match old.as_deref() {
+            Some(map) => Some(Members::bind(map)?),
+            None => None,
         };
         objects |= old.is_some();
         let mut writes = 0;

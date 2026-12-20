@@ -1,7 +1,7 @@
 use crate::context::EvaluationContext;
 use crate::lane::date::Date;
 use crate::lane::{Binding, Column, Columns, LaneProgram, LaneRunner, Values};
-use crate::lane::{Bits, ShortKey};
+use crate::lane::{Bits, Scaled, ShortKey};
 use crate::lexer::{ComparisonOperator, Lexer, LogicalOperator, Operator};
 use crate::parser::{Node, Parser};
 use crate::scope::Scope;
@@ -211,6 +211,11 @@ impl CellSet {
     }
 
     fn scaling(&self, scale: u8) -> Option<Scaling> {
+        // Even a zero bound can compare differently after an input
+        // mantissa is truncated to the largest representable scale.
+        if u32::from(scale) > Decimal::MAX_SCALE {
+            return None;
+        }
         let (target, bounds) = self.scaled.as_ref()?;
         let (mult, lift) = match (scale as u32).checked_sub(*target) {
             None => (10i64.checked_pow(target - scale as u32)?, 1i128),
@@ -836,7 +841,9 @@ impl CellSet {
                 .numbers_into(
                     pieces,
                     column,
-                    mant.iter().zip(scale).map(|(m, s)| Some((*m, *s))),
+                    mant.iter()
+                        .zip(scale)
+                        .map(|(m, s)| Some(Scaled::normalize(*m, *s))),
                     out,
                 ),
             Values::I64(values) if values.len() >= rows => {
@@ -960,6 +967,61 @@ impl CellSet {
             values.len(),
             out,
             context,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lane::Dictionary;
+
+    #[test]
+    fn zero_bound_classifies_normalized_values_in_uniform_mixed_and_coded_columns() {
+        let cells = CellSet::compile(&[Some("> 0"), Some("0"), Some("< 0")], &[]);
+        assert_eq!(cells.others(), 0);
+        assert!(cells.scaling(28).is_some());
+        assert!(cells.scaling(29).is_none() && cells.scaling(255).is_none());
+        let context = EvaluationContext::default();
+        let check = |column: Column<'_>, expected: &[u64]| {
+            let mut actual = Vec::new();
+            cells.evaluate_indexed_column(&column, expected.len(), &mut actual, &context);
+            assert_eq!(actual, expected);
+            let rows: Vec<_> = (0..expected.len()).map(|i| column.variable(i)).collect();
+            cells.evaluate_indexed(&rows, &mut actual, &context);
+            assert_eq!(actual, expected);
+        };
+        check(
+            Column::new(Values::Scaled {
+                mant: &[9],
+                scale: &[29],
+            }),
+            &[2],
+        );
+        check(
+            Column::new(Values::Scaled {
+                mant: &[9],
+                scale: &[28],
+            }),
+            &[1],
+        );
+        let mant = &[9, -9, 19, -19, i64::MAX, 1, 1];
+        let scale = &[29, 29, 29, 29, 255, 28, 0];
+        let valid = &[0b0111111];
+        check(
+            Column::with_validity(Values::Scaled { mant, scale }, valid, 0),
+            &[2, 2, 1, 4, 2, 1, 0],
+        );
+        check(
+            Column::new(Values::Dict {
+                keys: &[3, 0, 2, 1, 5, 4, 0, 6, -1],
+                values: Dictionary::Scaled {
+                    mant,
+                    scale,
+                    valid: Some(valid),
+                },
+            }),
+            &[4, 2, 1, 2, 1, 2, 2, 0, 0],
         );
     }
 }

@@ -469,9 +469,36 @@ fn chained_matches_consume_singleton_predicates_without_publishing_them() {
                 input: json!({"acct":{"seed":seed}}).into(),
             })
             .collect();
+        let columns =
+            Columns::new(seeds.len()).column("acct.seed", Column::new(Values::I64(&seeds)));
+        inspect::record_columns();
+        let (joined, traces) =
+            plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, trace);
+        let actual: Vec<_> = (0..seeds.len()).map(|i| joined.row(i).to_value()).collect();
+        let log = inspect::columns();
+        let count = |name, rows| log.iter().filter(|e| **e == Domain(name, rows)).count();
+        assert!(joined.errors.iter().all(Option::is_none), "{log:?}");
+        assert_eq!(count("register choice predicate", 4), 2, "{log:?}");
+        assert_eq!(count("register choice value", 2), 4, "{log:?}");
+        assert_eq!(count("choice typed rows", 4), 2, "{log:?}");
+        assert_eq!(count("choice scaled destination", 4), 2, "{log:?}");
+        assert_eq!(count("Lane inline descriptors", 1), 6, "{log:?}");
+        assert!(
+            !log.iter().any(|e| matches!(
+                e,
+                Domain("choice output mapping" | "woven cells" | "full scatter", _)
+            )),
+            "{log:?}"
+        );
         let batch = artifact.evaluate_batch(&requests, &context);
         for (index, request) in requests.iter().enumerate() {
             let expected = artifact.base().evaluate(request, false, None).unwrap();
+            assert_eq!(actual[index], expected.output.to_value());
+            if trace {
+                let document = traces[index].as_ref().unwrap().as_v1().unwrap().to_value();
+                assert_eq!(document["executions"][0]["block"], "first");
+                assert_eq!(document["executions"][1]["block"], "second");
+            }
             let single = artifact.evaluate(request, &context).unwrap();
             assert_eq!(single.output.to_value(), expected.output.to_value());
             assert_eq!(
@@ -3323,6 +3350,47 @@ fn imported_indexed_cells_preserve_duplicate_priority_and_commit_scope() {
 }
 
 #[test]
+fn a_shared_projection_formats_imports_relative_to_each_entry() {
+    use inspect::ColumnEvent::Domain;
+
+    let artifact = policy(
+        json!({"id":"fee","type":"expression","props":{"data":{
+            "key":"acct.fee","value":"acct.seed * 2"
+        }}}),
+        json!({"id":"answer","type":"expression","props":{"data":{
+            "key":"acct.result","value":"acct.fee + 1"
+        }}}),
+    );
+    let plan = PolicyPlan::compile(&artifact, vec![Arc::<str>::from("acct.result")].into());
+    let columns = Columns::new(1).column("acct.seed", Column::new(Values::I64(&[3])));
+    let context = EvaluationContext::default();
+    for entry in ["main", "lib", "main"] {
+        inspect::record_columns();
+        let (_, docs) = plan.evaluate_columns(&artifact, &entry.into(), &columns, &context, true);
+        let log = inspect::columns();
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("trace policy write pointer reused", 1))
+                .count(),
+            2
+        );
+        let json = docs[0].as_ref().unwrap().as_v1().unwrap().json();
+        let suffix = if entry == "main" {
+            concat!(
+                r#","executions":[{"block":"fee","kind":"expression","policy":"lib","writes":{"/acct/fee":6}},"#,
+                r#"{"block":"answer","kind":"expression","writes":{"/acct/result":7}}]}"#
+            )
+        } else {
+            concat!(
+                r#","executions":[{"block":"fee","kind":"expression","writes":{"/acct/fee":6}},"#,
+                r#"{"block":"answer","kind":"expression","policy":"main","writes":{"/acct/result":7}}]}"#
+            )
+        };
+        assert!(json.ends_with(suffix), "{json}");
+    }
+}
+
+#[test]
 fn observed_imports_bind_once_without_leaking_mode_or_selected_arm() {
     use crate::workspace::EvaluateRequest;
     use inspect::ColumnEvent::Domain;
@@ -3363,12 +3431,16 @@ fn observed_imports_bind_once_without_leaking_mode_or_selected_arm() {
             enhanced,
         );
         let log = inspect::columns();
-        assert_eq!(
-            log.iter()
-                .filter(|e| **e == Domain("trace policy sites bound", 1))
-                .count(),
-            binds
-        );
+        for name in [
+            "trace policy sites bound",
+            "trace policy write pointers bound",
+        ] {
+            assert_eq!(
+                log.iter().filter(|e| **e == Domain(name, 1)).count(),
+                binds,
+                "{name}"
+            );
+        }
         for (result, expected) in results.into_iter().zip([4, 0, 6]) {
             let result = result.unwrap();
             assert_eq!(result.output.to_value()["acct"]["result"], expected);

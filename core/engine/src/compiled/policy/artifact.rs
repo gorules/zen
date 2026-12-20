@@ -1,6 +1,7 @@
 use super::{Key, PolicyPlan};
 use crate::compiled::core::special::Specialized;
 use crate::compiled::policy::validator::InputSchema;
+use crate::compiled::runtime::InputEdits;
 use crate::policy::evaluator::EvalArtifact;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -449,70 +450,64 @@ impl Artifact {
 }
 
 pub(crate) trait StoreOps {
-    fn hydrate_references(&self, reference_fields: &[ReferenceField], pool_index: &RefPoolIndex);
-    fn unshared_insert(&self, path: &str, value: Variable);
+    fn hydrate_references(
+        &mut self,
+        reference_fields: &[ReferenceField],
+        pool_index: &RefPoolIndex,
+    ) -> InputEdits;
 }
 
 impl StoreOps for Variable {
-    fn hydrate_references(&self, reference_fields: &[ReferenceField], pool_index: &RefPoolIndex) {
+    fn hydrate_references(
+        &mut self,
+        reference_fields: &[ReferenceField],
+        pool_index: &RefPoolIndex,
+    ) -> InputEdits {
+        let mut edits = InputEdits::default();
+        // Preserve declaration order. A later path to the same list
+        // observes hydrated objects, even if it names another pool.
         for field in reference_fields {
             let Some(lookup) = pool_index.pool_for(field.target.as_ref()) else {
                 continue;
             };
-            let Some(ref_var) = self.dot(field.path.as_ref()) else {
+            let Some(value) = self.dot(field.path.as_ref()) else {
                 continue;
             };
-            let replaced = match (field.array, ref_var.as_array()) {
-                (true, Some(items)) => {
-                    let items = items.borrow();
-                    let found = |slot: &Variable| {
-                        slot.as_rc_str()
-                            .and_then(|id| lookup.get(&id).map(Variable::shallow_clone))
-                    };
-                    match items.iter().any(|slot| found(slot).is_some()) {
-                        true => Some(Variable::from_array(
-                            items
-                                .iter()
-                                .map(|slot| found(slot).unwrap_or_else(|| slot.shallow_clone()))
-                                .collect(),
-                        )),
-                        false => None,
-                    }
+            let resolve = |slot: &Variable| slot.as_rc_str().and_then(|id| lookup.get(&id));
+            if field.array {
+                let Some(items) = value.as_array() else {
+                    continue;
+                };
+                let matches: smallvec::SmallVec<[_; 4]> = items
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| resolve(slot).map(|item| (i, item)))
+                    .collect();
+                if matches.is_empty() {
+                    continue;
                 }
-                (true, None) => None,
-                (false, _) => ref_var
-                    .as_rc_str()
-                    .and_then(|id| lookup.get(&id).map(Variable::shallow_clone)),
-            };
-            if let Some(value) = replaced {
-                self.unshared_insert(field.path.as_ref(), value);
+                let fill = edits.isolate(self, &value);
+                let Variable::Array(items) = &fill.receiver else {
+                    unreachable!()
+                };
+                for (i, item) in matches {
+                    let current = fill.item(item);
+                    items.borrow_mut()[i] = current;
+                }
+            } else if let Some(item) = resolve(&value) {
+                let parent = match field.path.rsplit_once('.') {
+                    Some((path, _)) => self.dot(path),
+                    None => Some(self.clone()),
+                };
+                let Some(parent @ Variable::Object(_)) = parent else {
+                    continue;
+                };
+                let fill = edits.isolate(self, &parent);
+                self.dot_insert(field.path.as_ref(), fill.item(item));
             }
         }
-    }
-
-    fn unshared_insert(&self, path: &str, value: Variable) {
-        let (parents, last) = match path.rsplit_once('.') {
-            Some((parents, last)) => (Some(parents), last),
-            None => (None, path),
-        };
-        let mut head = self.shallow_clone();
-        for part in parents.into_iter().flat_map(|parents| parents.split('.')) {
-            let Some(object) = head.as_object() else {
-                return;
-            };
-            let Some(child) = object.borrow().get_str(part).map(Variable::shallow_clone) else {
-                return;
-            };
-            if !child.is_object() {
-                return;
-            }
-            let copied = child.depth_clone(1);
-            object.borrow_mut().insert_str(part, copied.shallow_clone());
-            head = copied;
-        }
-        if let Some(object) = head.as_object() {
-            object.borrow_mut().insert_str(last, value);
-        }
+        edits
     }
 }
 

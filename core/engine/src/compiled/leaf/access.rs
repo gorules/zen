@@ -93,7 +93,7 @@ pub(super) fn resolve<'a>(mut column: Column<'a>, mut row: usize) -> Option<(Col
 // compares numerically and its previous representation survives equality.
 // Unknown cells, including dates and containers, confer no such proof.
 #[derive(PartialEq)]
-enum Scalar<'s> {
+pub(crate) enum Scalar<'s> {
     Null,
     Number(rust_decimal::Decimal),
     Bool(bool),
@@ -133,18 +133,38 @@ impl<'s> Scalar<'s> {
 }
 
 impl Leaf<'_> {
-    fn scalar_at(&self, row: usize) -> Option<Scalar<'_>> {
+    fn scalar_at(&self, row: usize, read: bool) -> Option<Scalar<'_>> {
         let Some((base, at)) = self.origin(row) else {
             return Some(Scalar::Null);
         };
-        let Some((column, at)) = resolve(base.native_storage()?, at) else {
+        let column = match base {
+            Self::Input(input) if read => input.column,
+            Self::Joined(join) if read => join.array().column(),
+            _ => base.native_storage()?,
+        };
+        let Some((column, at)) = resolve(column, at) else {
             return Some(Scalar::Null);
         };
         Scalar::column(column, at)
     }
 
     pub(crate) fn scalar_equal(&self, row: usize, other: &Self, at: usize) -> Option<bool> {
-        Some(self.scalar_at(row)? == other.scalar_at(at)?)
+        Some(self.scalar_at(row, false)? == other.scalar_at(at, false)?)
+    }
+
+    // An actual trace read can resolve a foreign or joined buffer. A date
+    // adapter may still need the normal point conversion. Keep its result
+    // alive only for the comparison or capture, without lending a handle.
+    pub(crate) fn trace_scalar<'s>(
+        &'s self,
+        row: usize,
+        scratch: &'s mut Option<Variable>,
+    ) -> Option<Scalar<'s>> {
+        if let Some(value) = self.scalar_at(row, true) {
+            return Some(value);
+        }
+        Census::domain("trace table scalar fallbacks", 1, 0);
+        Scalar::variable(Some(scratch.insert(self.materialize(row))))
     }
 }
 
@@ -172,6 +192,49 @@ pub(crate) fn materialize_native(column: Column<'_>, row: usize) -> Variable {
 pub(crate) struct Borrowed<'s, 'a>(&'s Leaf<'a>);
 
 impl<'a> Leaf<'a> {
+    // A plain scalar buffer or an existing dynamic cell can be borrowed
+    // at a different ordinal. Structural sources can instead own receiver
+    // directories, or need a return, length or date adapter.
+    pub(crate) fn flat_operand(&self, rows: usize) -> bool {
+        // Logical length alone doesn't authorize a gather. A foreign
+        // buffer can be shorter, and scaled values have two buffers.
+        let covers = |column: Column<'_>| match column.values {
+            Values::Scaled { mant, scale } => rows <= mant.len().min(scale.len()),
+            _ => rows <= column.len(),
+        };
+        match self {
+            Self::Any(values) => values.len() == rows,
+            Self::Joined(join) => join.rows == rows,
+            Self::Typed(array) => {
+                array.len() == rows
+                    && !matches!(array.store(), super::Store::List { .. })
+                    && covers(array.column())
+            }
+            Self::Input(input) => {
+                input.rows == rows && !NativeRows::structural(input.column) && covers(input.column)
+            }
+            Self::Masked(m) => m.inner.flat_operand(rows),
+            _ => false,
+        }
+    }
+
+    // The scatter constructor proved increasing, unique ordinals. A
+    // sibling mask of the same size is insufficient, as is a partial
+    // match after a fault. Never strip a mask outside the scatter.
+    pub(crate) fn compact_operand(&self, at: &[usize]) -> Option<(&Rc<[usize]>, &Self)> {
+        let Self::Scattered(part) = self else {
+            return None;
+        };
+        let positions = &part.positions;
+        if (!std::ptr::eq(positions.as_ref(), at) && positions.as_ref() != at)
+            || at.last().is_some_and(|&i| i >= part.rows)
+            || !part.inner.flat_operand(at.len())
+        {
+            return None;
+        }
+        Some((positions, &part.inner))
+    }
+
     pub(crate) fn read(&self) -> Borrowed<'_, 'a> {
         Borrowed(self)
     }
@@ -217,6 +280,7 @@ impl Borrowed<'_, '_> {
             Leaf::Object(_) => Shape::Object,
             Leaf::Input(input) => Shape::column(input.column, row),
             Leaf::Typed(array) => Shape::column(array.column(), row),
+            Leaf::Joined(join) => Shape::column(join.array().column(), row),
             Leaf::Records(records) => records
                 .range(row)
                 .map_or(Shape::Null, |(a, b)| Shape::List(b - a)),
@@ -401,14 +465,17 @@ impl<'a> Leaf<'a> {
     // A sparse Lane issue is a read of the existing argument. If another
     // operand triggers a gather, keep this argument's already lent rows.
     pub(crate) fn operand_view(&self, selected: Option<&Rc<[usize]>>, usage: MemberUse) -> Self {
-        match selected {
-            Some(at) if usage == MemberUse::Length && self.has_lent_list() => {
-                Census::domain("length argument rows", at.len(), 0);
-                self.borrow_rows(at)
-            }
-            Some(at) => self.borrow_rows(at),
-            None => self.clone(),
+        let Some(at) = selected else {
+            return self.clone();
+        };
+        if let Some((_, inner)) = self.compact_operand(at) {
+            Census::domain("compact operand rows", at.len(), 0);
+            return inner.clone();
         }
+        if usage == MemberUse::Length && self.has_lent_list() {
+            Census::domain("length argument rows", at.len(), 0);
+        }
+        self.borrow_rows(at)
     }
 
     fn member_cell(&self, row: usize) -> Option<Cell<'_, 'a>> {

@@ -6,7 +6,8 @@ use super::super::observation::movement;
 use super::super::Domain;
 use super::{contains_handles, detach, masked, Copies, Data, Leaf, Rc, Variable};
 use crate::compiled::census::Census;
-use crate::compiled::leaf::{Bits, List, ListMask, Records};
+use crate::compiled::core::list::Positions;
+use crate::compiled::leaf::{Bits, List, ListMask, NativeRows, ObservedRows, Occurrences, Records};
 use std::ops::Range;
 use zen_types::path::DotPath;
 
@@ -22,153 +23,290 @@ enum Destination {
 // through one outer row, even through nested lists, share a single memo.
 // Changing a leaf also discards caches containing the original handles.
 enum Transfer<'a> {
+    Sealed(Leaf<'a>),
     Buffer(Leaf<'a>),
     Selected(Vec<Variable>, Option<Vec<u64>>, Option<Box<Overlay<'a>>>),
     Records(Rc<Records<'a>>, Vec<(usize, Self)>),
-    List(Rc<[i32]>, ListMask, Box<Self>),
+    List(Rc<[i32]>, ListMask, Box<Self>, Option<Box<ObservedRows>>),
     Object(Box<Data<'a>>, Vec<(usize, Self)>),
 }
 
-// A sparse write can leave a structural source and explicit handles in the
-// same column. Keep that source intact. Only mutable rows need an owned
-// value in the new overlay, still using their outer request's memo.
+// Nested records are never host projection sites. In particular, when
+// an indexed return retains one stored receiver beside structural items,
+// the remaining items can be transferred one member column at a time.
+#[derive(Clone, Copy)]
+enum Site {
+    Host,
+    Root,
+    Member,
+}
+
+impl Site {
+    fn project(self, object: &super::Object<'_>) -> bool {
+        match self {
+            Self::Host => false,
+            Self::Root => object.fields().any(|(_, field)| field.reconstructs_at("")),
+            Self::Member => true,
+        }
+    }
+}
+
+// A conditional write can leave several packed layouts, explicit receiver
+// cells and holes in one column. Each structural piece gets *only* its
+// winning rows, in encounter order. Its fields may in turn be overlays.
+// The last piece is reserved for the compact, opaque slots in Selected.
 struct Overlay<'a> {
-    borrowed: Vec<Leaf<'a>>,
+    pieces: Vec<Transfer<'a>>,
     locations: Vec<(usize, usize)>,
 }
 
-impl<'a> Overlay<'a> {
-    // A live plain array may cover just one small row of a large
-    // immutable list. Retain the cold child columns in a fresh shell
-    // directory. Neither future lending nor a hidden source cache can
-    // mutate a published row through the original view.
-    fn plain(leaf: &Leaf<'a>, hidden: &[&str]) -> Option<(Self, usize)> {
-        let Some(base @ Leaf::List(list)) = leaf.list_base() else {
-            return Self::bind(leaf, hidden);
-        };
-        if !hidden.is_empty() && list.child.holds_key(hidden) {
-            return None;
-        }
-        let nested = list.child.dynamic_storage();
-        let mut copied = 0;
-        let locations = (0..leaf.len())
-            .map(|row| {
-                let Some((_, at)) = leaf.origin(row) else {
-                    return (1, 0);
-                };
-                // The outer shell wins over its old span. An untouched
-                // shell can still lead to a borrowed child array.
-                let live = if nested {
-                    super::super::identity::stores_handle(leaf, row)
-                } else {
-                    matches!(leaf.lent_row(row), Some(Variable::Array(_)))
-                };
-                if live {
-                    copied += 1;
-                    (2, copied - 1)
-                } else {
-                    (0, at)
-                }
-            })
-            .collect();
-        if copied == leaf.len() {
-            return None;
-        }
-        Some((
-            Self {
-                borrowed: vec![base.clone(), Leaf::nulls(1)],
-                locations,
-            },
-            copied,
-        ))
-    }
+struct Winners<'s, 'a> {
+    source: &'s Leaf<'a>,
+    outputs: Vec<usize>,
+    inputs: Vec<usize>,
+}
 
-    fn bind(leaf: &Leaf<'a>, hidden: &[&str]) -> Option<(Self, usize)> {
-        // Ordinary native structs can also have one mutable descendant
-        // among otherwise typed rows, including when the writer never ran.
-        let (sources, positions) = match leaf {
-            // A live weave may have its own distinct repeated arrays.
-            // Keep the full path for both the probe and the row read.
-            Leaf::Stitched(stitch) if !leaf.plain_lists() => {
-                let (sources, positions) = stitch.parts();
-                (sources, Some(positions))
+impl<'a> Winners<'_, 'a> {
+    fn project(&mut self, leaf: &Leaf<'a>, site: Site) -> Result<Option<Leaf<'a>>, ()> {
+        let mut rows = || Rc::<[usize]>::from(std::mem::take(&mut self.inputs));
+        let view = match self.source {
+            Leaf::Records(_) | Leaf::List(_) => {
+                // Loaned shells were excluded before grouping. For immutable
+                // items keep the original spans and select just the winning
+                // parents on a fresh directory. Repeated picks can still
+                // acquire independent shells after the transfer.
+                let compact = match self.source {
+                    Leaf::List(list) if list.child.known_scalar() => List::packed(
+                        list.child.clone(),
+                        list.offsets.clone(),
+                        list.parents.clone(),
+                    )
+                    .pick(&rows()),
+                    source => source.borrow_rows(&rows()).transfer_spans()?.ok_or(())?,
+                };
+                Census::domain("transfer packed parents", self.outputs.len(), 0);
+                compact
             }
-            _ => (std::slice::from_ref(leaf), None),
-        };
-        let mut borrowed = Vec::new();
-        let pieces: Vec<_> = sources
-            .iter()
-            .map(|source| {
-                // The caller already classified the entire view. Only
-                // distinct pieces need their own storage proof.
-                let dynamic = positions.is_none() || contains_handles(source);
-                // An earlier conditional return can still name the input
-                // list in a now-overwritten piece. Check handles at the
-                // effective row below, keeping the full occurrence path.
-                if (!dynamic || source.reconstructs_at(""))
-                    && (hidden.is_empty() || !source.holds_key(hidden))
-                {
-                    borrowed.push(source.clone());
-                    Some((borrowed.len() - 1, dynamic))
+            Leaf::Object(object) if site.project(object) => {
+                let occurrences = if object.plain_lists() {
+                    leaf.member_occurrences(&self.outputs)
                 } else {
-                    None
+                    Occurrences::Borrowed
+                };
+                let data = object.project_rows(&Positions::Rows(rows()), &occurrences);
+                Census::domain("transfer structural items", self.outputs.len(), 0);
+                super::Object::record(data)
+            }
+            Leaf::Input(input)
+                if !matches!(site, Site::Host)
+                    && matches!(input.column.values, zen_expression::lane::Values::Struct { fields, .. }
+                    if matches!(site, Site::Member)
+                        || fields.iter().any(|(_, field)| NativeRows::structural(*field))) =>
+            {
+                let data = Data::native_record(self.source, "", None, Some(&rows())).ok_or(())?;
+                Census::domain("transfer native records", self.outputs.len(), 0);
+                super::Object::record(data)
+            }
+            Leaf::Input(_) | Leaf::Typed(_)
+                if self
+                    .source
+                    .native_storage()
+                    .is_some_and(|col| col.items().is_some()) =>
+            {
+                Domain::transfer_list(&self.source.borrow_rows(&rows())).ok_or(())?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(view))
+    }
+}
+
+impl<'a> Overlay<'a> {
+    fn bind(
+        leaf: &Leaf<'a>,
+        hidden: &[&str],
+        destination: Destination,
+        site: Site,
+    ) -> Option<(Self, usize)> {
+        let mut groups = Vec::<Winners<'_, 'a>>::new();
+        let mut slots = ahash::HashMap::default();
+        let mut pieces = Vec::new();
+        let mut hole = None;
+        let mut locations = vec![(usize::MAX, 0); leaf.len()];
+        let exposed = leaf.exposed_lists();
+        for (row, location) in locations.iter_mut().enumerate() {
+            let Some((source, at)) = leaf.origin(row) else {
+                let empty = *hole.get_or_insert_with(|| {
+                    pieces.push(Transfer::Sealed(Leaf::nulls(1)));
+                    pieces.len() - 1
+                });
+                *location = (empty, 0);
+                continue;
+            };
+            // A live outer shell supersedes its entire original span.
+            // Resolve it through the original occurrence path before
+            // grouping. A sibling gather can have the same physical row.
+            if matches!(source, Leaf::Dated(_))
+                || source.stable_cells()
+                || exposed && matches!(source, Leaf::List(_)) && leaf.lent_row(row).is_some()
+            {
+                continue;
+            }
+            let slot = *slots.entry(std::ptr::from_ref(source)).or_insert_with(|| {
+                groups.push(Winners {
+                    source,
+                    outputs: Vec::new(),
+                    inputs: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            groups[slot].outputs.push(row);
+            groups[slot].inputs.push(at);
+        }
+        for mut group in groups {
+            let slot = pieces.len();
+            let observed = match (destination, group.source) {
+                (Destination::Observation, Leaf::List(list)) => list
+                    .observations(&group.inputs, |field| {
+                        !field.can_lend() && !contains_handles(field)
+                    }),
+                _ => None,
+            };
+            match group.project(leaf, site) {
+                Ok(Some(view)) => {
+                    for (local, row) in group.outputs.into_iter().enumerate() {
+                        locations[row] = (slot, local);
+                    }
+                    let mut piece = Transfer::projected(view, hidden, destination, site);
+                    if let Transfer::List(_, _, _, rows) = &mut piece {
+                        *rows = observed;
+                    }
+                    pieces.push(piece);
+                    continue;
                 }
-            })
-            .collect();
-        if borrowed.is_empty() {
+                // Unsupported spans and layered native declarations keep
+                // the original cell semantics, just for their own rows.
+                Err(()) => continue,
+                Ok(None) => {}
+            }
+            // For a flat receiver or host projection, retain cold rows
+            // behind the route. An exposed occurrence or a structural
+            // key to clean requires the effective logical cell.
+            let source = group.source;
+            if source.plain_lists() && exposed
+                || !hidden.is_empty() && source.reconstructs_at("") && source.holds_key(hidden)
+            {
+                continue;
+            }
+            let mut used = false;
+            let dynamic = source.receiver_storage();
+            for (&row, at) in group.outputs.iter().zip(group.inputs) {
+                if !dynamic || !super::super::identity::stores_handle(source, at) {
+                    locations[row] = (slot, at);
+                    used = true;
+                }
+            }
+            if used {
+                pieces.push(Transfer::sealed(source.clone()));
+            }
+        }
+        if pieces.is_empty() {
             return None;
         }
-        let mut copied = 0;
-        let locations = (0..leaf.len())
-            .map(|row| {
-                let (piece, at) = positions.map_or((0, row), |indices| indices.at(row));
-                if let Some((source, dynamic)) = pieces[piece] {
-                    if !dynamic || !super::super::identity::stores_handle(&borrowed[source], at) {
-                        return (source, at);
-                    }
-                }
-                copied += 1;
-                (borrowed.len(), copied - 1)
-            })
-            .collect();
-        (copied < leaf.len()).then_some((
-            Self {
-                borrowed,
-                locations,
-            },
-            copied,
-        ))
+        let mut count = 0;
+        for location in &mut locations {
+            if location.0 == usize::MAX {
+                *location = (pieces.len(), count);
+                count += 1;
+            }
+        }
+        Census::domain(
+            "transfer routed rows",
+            locations.len(),
+            size_of::<(usize, usize)>(),
+        );
+        Some((Self { pieces, locations }, count))
     }
 
-    // Keep the original occurrence paths until the last live row has
-    // been read. Then discard even unopened directories before consume
-    // tests whether a selected handle is exclusive.
-    fn seal(&mut self) {
-        for source in &mut self.borrowed {
-            source.seal_lists();
+    // Most top-level calls visit a single winner. A nested item range
+    // can alternate between many pieces. Dispatch consecutive runs, so
+    // work depends on reached rows, never pieces times parent count.
+    fn append<'v>(
+        &'v mut self,
+        rows: Range<usize>,
+        request: &mut Request<'_>,
+        pending: &mut Pending<'v>,
+    ) {
+        let mut locations = &self.locations[rows];
+        if let &[(piece, at)] = locations {
+            if let Some(child) = self.pieces.get_mut(piece) {
+                child.append(at..at + 1, request, pending, unchanged);
+            }
+            return;
+        }
+        while let Some((&(piece, start), rest)) = locations.split_first() {
+            locations = rest;
+            let Some(child) = self.pieces.get_mut(piece) else {
+                continue;
+            };
+            if matches!(child, Transfer::Sealed(_)) {
+                continue;
+            }
+            let mut end = start + 1;
+            while locations.first() == Some(&(piece, end)) {
+                locations = &locations[1..];
+                end += 1;
+            }
+            // A later run may reborrow this same piece. Flush only its
+            // exclusive-slot candidates. Copies remain pinned to the
+            // current request across runs, levels and other fields.
+            let mut local = Pending::new();
+            child.append(start..end, request, &mut local, unchanged);
+            request.resolve(&mut local);
         }
     }
 
-    fn finish(mut self, owned: Leaf<'a>) -> Leaf<'a> {
-        self.borrowed.push(owned);
-        Leaf::stitched(self.borrowed, self.locations.into())
+    fn finish(self, owned: Leaf<'a>, destination: Destination) -> Leaf<'a> {
+        let mut sources: Vec<_> = self
+            .pieces
+            .into_iter()
+            .map(|piece| piece.finish(destination))
+            .collect();
+        if owned.len() != 0 {
+            sources.push(owned);
+        }
+        Leaf::borrowed_route(sources, self.locations.into())
     }
 }
 
 impl<'a> Transfer<'a> {
+    fn sealed(mut leaf: Leaf<'a>) -> Self {
+        leaf.seal_lists();
+        Self::Sealed(leaf)
+    }
+
+    // A projection can exclude the last handle in the backing storage.
+    // Even when it needs no further work the compact view must replace
+    // the old one. A public reader can inspect raw values behind masks.
+    fn projected(view: Leaf<'a>, hidden: &[&str], destination: Destination, site: Site) -> Self {
+        Self::bind(&view, view.len(), hidden, destination, site)
+            .unwrap_or_else(|| Self::sealed(view))
+    }
+
     // Both the outer frame and a structural object own their field
     // directory. Seal cold siblings here without entering the row loop.
     fn fields(
         data: &mut Data<'a>,
         hidden: &[&str],
         destination: Destination,
+        site: Site,
     ) -> Vec<(usize, Self)> {
         let rows = data.rows;
         data.fields
             .values_mut()
             .enumerate()
             .filter_map(|(i, (_, leaf))| {
-                if let Some(transfer) = Self::bind(leaf, rows, hidden, destination) {
+                if let Some(transfer) = Self::bind(leaf, rows, hidden, destination, site) {
                     Some((i, transfer))
                 } else {
                     leaf.seal_lists();
@@ -183,6 +321,7 @@ impl<'a> Transfer<'a> {
         rows: usize,
         hidden: &[&str],
         destination: Destination,
+        site: Site,
     ) -> Option<Self> {
         // A physical tail beyond the enclosing list is not an additional
         // request. Never export it unvisited, even behind a presence mask.
@@ -202,15 +341,25 @@ impl<'a> Transfer<'a> {
             return Some(Self::Selected(values, Some(present), None));
         }
         let mutable = || match (destination, leaf) {
-            (Destination::Observation | Destination::History, Leaf::Picked(_)) => {
-                super::super::identity::selected_handles(leaf)
+            // A capture can only reach these aligned winners. Publication
+            // still checks the entire backing storage for public readers.
+            (
+                Destination::Observation | Destination::History | Destination::Snapshot,
+                Leaf::Stitched(route),
+            ) if route.aligned_lists() => {
+                leaf.receiver_storage() && super::super::identity::selected_handles(leaf)
             }
+            (
+                Destination::Observation | Destination::History | Destination::Snapshot,
+                Leaf::Picked(_),
+            ) => super::super::identity::selected_handles(leaf),
             _ => contains_handles(leaf),
         };
         match leaf {
             Leaf::Object(object)
                 if matches!(destination, Destination::History)
-                    || leaf.exposed_lists()
+                    || !matches!(site, Site::Host) && leaf.exposed_lists()
+                    || site.project(object)
                     || matches!(destination, Destination::Output)
                         && !hidden.is_empty()
                         && object.fields().any(|(name, _)| {
@@ -245,30 +394,53 @@ impl<'a> Transfer<'a> {
                         0,
                     );
                 }
-                let changes = Self::fields(&mut data, hidden, destination);
+                let changes = Self::fields(&mut data, hidden, destination, Site::Member);
                 (before != data.fields.len() || !changes.is_empty())
                     .then(|| Self::Object(Box::new(data), changes))
             }
-            _ if leaf.exposed_lists() => Some(Self::selected(leaf, Overlay::plain(leaf, hidden))),
+            _ if leaf.exposed_lists() => Some(Self::selected(
+                leaf,
+                Overlay::bind(leaf, hidden, destination, site),
+            )),
             Leaf::Records(records) => {
-                // A hidden physical member can be the only evidence of an
-                // empty parent. Keep the established row cleaning rule here.
-                if records.offsets().first() != Some(&0)
-                    || !hidden.is_empty()
-                        && records.fields().iter().any(|(key, _, _)| {
-                            key.as_str()
-                                .split('.')
-                                .any(|k| hidden.contains(&DotPath::unescape(k).as_ref()))
-                        })
-                {
+                if records.offsets().first() != Some(&0) {
                     return Some(Self::selected(leaf, None));
+                }
+                if !hidden.is_empty() {
+                    if let Some(visible) = records.retain_fields(|path| {
+                        !hidden.contains(&DotPath::unescape(super::head(path)).as_ref())
+                    }) {
+                        Census::domain(
+                            "record hidden fields removed",
+                            records.fields().len() - visible.fields().len(),
+                            0,
+                        );
+                        return Some(Self::projected(
+                            Leaf::Records(Rc::new(visible)),
+                            hidden,
+                            destination,
+                            site,
+                        ));
+                    }
+                    // A nested hidden member may be the only evidence of
+                    // a present, empty dotted parent. Retain that parent.
+                    if records.fields().iter().any(|(key, _, _)| {
+                        key.as_str()
+                            .split('.')
+                            .skip(1)
+                            .any(|k| hidden.contains(&DotPath::unescape(k).as_ref()))
+                    }) {
+                        return Some(Self::selected(leaf, None));
+                    }
                 }
                 let fields: Vec<_> = records
                     .fields()
                     .iter()
                     .enumerate()
                     .filter_map(|(i, (_, value, _))| {
-                        Some((i, Self::bind(value, records.count(), hidden, destination)?))
+                        let field =
+                            Self::bind(value, records.count(), hidden, destination, Site::Member)?;
+                        Some((i, field))
                     })
                     .collect();
                 (!fields.is_empty()).then(|| Self::Records(records.clone(), fields))
@@ -278,22 +450,22 @@ impl<'a> Transfer<'a> {
                     return Some(Self::selected(leaf, None));
                 }
                 let count = list.offsets[rows] as usize;
-                let child = Self::bind(&list.child, count, hidden, destination)?;
+                let child = Self::bind(&list.child, count, hidden, destination, Site::Member)?;
                 Some(Self::List(
                     list.offsets.clone(),
                     list.parents.clone(),
                     Box::new(child),
+                    None,
                 ))
             }
-            Leaf::Dated(dated) => Self::bind(dated.dense(), rows, hidden, destination),
+            Leaf::Dated(dated) => Self::bind(dated.dense(), rows, hidden, destination, site),
             // A sparse frozen result owns only its selected positions.
             // Inspect those origins before asking for a dense date column
             // or scanning dynamic cells elsewhere in a shared buffer.
-            Leaf::Picked(_)
-                if matches!(destination, Destination::Observation | Destination::History)
-                    && leaf.has_dating() =>
+            Leaf::Picked(_) | Leaf::Scattered(_) | Leaf::Masked(_) | Leaf::Stitched(_)
+                if leaf.has_dating() =>
             {
-                Some(Self::selected(leaf, None))
+                Some(Self::selection(leaf, hidden, destination, site))
             }
             _ if leaf.scalar() => None,
             // Never search through dynamic history. Detachment below drops
@@ -305,28 +477,27 @@ impl<'a> Transfer<'a> {
             {
                 Some(Self::Buffer(leaf.clone()))
             }
-            _ => {
-                // Use compact item coordinates for repeated selections.
-                // Binding the original record would isolate by source row.
-                match leaf.rebase_lent_items() {
-                    Ok(Some(view)) => return Self::bind(&view, rows, hidden, destination),
-                    Err(()) => return Some(Self::selected(leaf, None)),
-                    Ok(None) => {}
-                }
-                if let Some(records) = leaf.records() {
-                    return Self::bind(&Leaf::Records(records), rows, hidden, destination);
-                }
-                if leaf.reconstructs_object() || leaf.routed_container() {
-                    if let Some(overlay) = Overlay::bind(leaf, hidden) {
-                        return Some(Self::selected(leaf, Some(overlay)));
-                    }
-                }
-                match Domain::transfer_list(leaf) {
-                    Some(list) => Self::bind(&list, rows, hidden, destination),
-                    None => Some(Self::selected(leaf, None)),
-                }
+            _ => Some(Self::selection(leaf, hidden, destination, site)),
+        }
+    }
+
+    fn selection(leaf: &Leaf<'a>, hidden: &[&str], destination: Destination, site: Site) -> Self {
+        // A uniform selection needs just one offsets directory. A route
+        // with different sources needs a compact directory per winner.
+        match leaf.transfer_spans() {
+            Ok(Some(view)) => return Self::projected(view, hidden, destination, site),
+            Err(()) => return Self::selected(leaf, None),
+            Ok(None) => {}
+        }
+        if leaf.reconstructs_object() || leaf.routed_container() {
+            return Self::selected(leaf, Overlay::bind(leaf, hidden, destination, site));
+        }
+        if !leaf.has_dating() {
+            if let Some(list) = Domain::transfer_list(leaf) {
+                return Self::projected(list, hidden, destination, site);
             }
         }
+        Self::selected(leaf, None)
     }
 
     // Always seal a selection in logical coordinates. A repeated position
@@ -335,14 +506,13 @@ impl<'a> Transfer<'a> {
     fn selected(leaf: &Leaf<'a>, overlay: Option<(Overlay<'a>, usize)>) -> Self {
         let present = leaf.presence(leaf.len());
         let (values, overlay) = match overlay {
-            Some((mut overlay, count)) => {
+            Some((overlay, count)) => {
                 let mut values = Vec::with_capacity(count);
                 for (i, &(piece, _)) in overlay.locations.iter().enumerate() {
-                    if piece == overlay.borrowed.len() {
+                    if piece == overlay.pieces.len() {
                         values.push(leaf.materialize(i));
                     }
                 }
-                overlay.seal();
                 (values, Some(Box::new(overlay)))
             }
             None => ((0..leaf.len()).map(|i| leaf.materialize(i)).collect(), None),
@@ -368,13 +538,18 @@ impl<'a> Transfer<'a> {
                     field.consume(empty);
                 }
             }
-            Self::List(_, _, child) => child.consume(empty),
+            Self::List(_, _, child, _) => child.consume(empty),
             Self::Buffer(source) => {
                 if source.unique_cells().is_none() {
                     *self = Self::selected(source, None);
                 }
             }
-            Self::Selected(..) => {}
+            Self::Selected(_, _, Some(overlay)) => {
+                for piece in &mut overlay.pieces {
+                    piece.consume(empty);
+                }
+            }
+            Self::Selected(_, _, None) | Self::Sealed(_) => {}
         }
     }
 
@@ -400,7 +575,7 @@ impl<'a> Transfer<'a> {
                     field.append(items.clone(), request, pending, unchanged);
                 }
             }
-            Self::List(offsets, _, child) => {
+            Self::List(offsets, _, child, _) => {
                 child.append(children(offsets), request, pending, unchanged)
             }
             Self::Buffer(leaf) => {
@@ -409,15 +584,16 @@ impl<'a> Transfer<'a> {
                     request.isolate(value, pending);
                 }
             }
+            Self::Sealed(_) => {}
             Self::Selected(values, _, overlay) => {
                 // Selection and overlay both pack owned slots in logical
                 // order. Each mutable slot can enter the request only once.
                 let mut values = values.iter_mut();
                 let mut next = 0;
-                for i in rows {
+                for i in rows.clone() {
                     let at = if let Some(overlay) = overlay.as_ref() {
                         let (piece, at) = overlay.locations[i];
-                        if piece < overlay.borrowed.len() {
+                        if piece < overlay.pieces.len() {
                             continue;
                         }
                         at
@@ -429,12 +605,16 @@ impl<'a> Transfer<'a> {
                     *value = project(i, std::mem::replace(value, Variable::Null));
                     request.isolate(value, pending);
                 }
+                if let Some(overlay) = overlay {
+                    overlay.append(rows, request, pending);
+                }
             }
         }
     }
 
     fn finish(self, destination: Destination) -> Leaf<'a> {
         match self {
+            Self::Sealed(leaf) => leaf,
             Self::Object(mut data, fields) => {
                 for (slot, change) in fields {
                     *data.fields.leaf_mut(slot) = change.finish(destination);
@@ -454,10 +634,14 @@ impl<'a> Transfer<'a> {
                     Destination::Observation => movement("trace frozen cells", count, width),
                     Destination::History => Census::domain("history detached cells", count, width),
                 }
-                Self::assembled(values, present, overlay)
+                Self::assembled(values, present, overlay, destination)
             }
-            Self::List(offsets, parents, child) => {
-                List::packed(child.finish(destination), offsets, parents)
+            Self::List(offsets, parents, child, observed) => {
+                let mut value = List::packed(child.finish(destination), offsets, parents);
+                if let (Some(rows), Leaf::List(list)) = (observed, &mut value) {
+                    Rc::get_mut(list).expect("fresh list").observed = Some(rows);
+                }
+                value
             }
             Self::Records(records, fields) => {
                 let mut changes = fields.into_iter().peekable();
@@ -479,10 +663,11 @@ impl<'a> Transfer<'a> {
         values: Vec<Variable>,
         present: Option<Vec<u64>>,
         overlay: Option<Box<Overlay<'a>>>,
+        destination: Destination,
     ) -> Leaf<'a> {
         let output = Leaf::Any(values.into());
         let output = match overlay {
-            Some(overlay) => overlay.finish(output),
+            Some(overlay) => overlay.finish(output, destination),
             None => output,
         };
         match present {
@@ -508,7 +693,8 @@ struct Request<'h> {
 // Only the first shared handles below already exclusive storage qualify.
 // Hold their actual output slots, never clones that inflate the owner count.
 // Flush in encounter order at inline capacity, even for very wide lists.
-type Pending<'v> = smallvec::SmallVec<[&'v mut Variable; 8]>;
+type Slots<T> = smallvec::SmallVec<[T; 8]>;
+type Pending<'v> = Slots<Option<&'v mut Variable>>;
 
 fn shared(value: &mut Variable) -> bool {
     match value {
@@ -534,17 +720,21 @@ impl Request<'_> {
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     fn resolve_shared(&mut self, pending: &mut Pending<'_>) {
         self.probed += pending.len();
-        while !pending.is_empty() {
-            let first = pending.remove(0);
-            let mut aliases = Pending::new();
-            for i in (0..pending.len()).rev() {
-                let same = match (&*first, &*pending[i]) {
-                    (Variable::Object(a), Variable::Object(b)) => Rc::ptr_eq(a, b),
-                    (Variable::Array(a), Variable::Array(b)) => Rc::ptr_eq(a, b),
+        let mut slots = pending.as_mut_slice();
+        while let Some((next, tail)) = slots.split_first_mut() {
+            slots = tail;
+            let Some(first) = next.take() else { continue };
+            // Leave a hole for each consumed alias. Unrelated candidates
+            // retain their exact encounter order, including across flushes.
+            let mut aliases = Slots::new();
+            for candidate in &mut *slots {
+                let same = match (&*first, candidate.as_deref()) {
+                    (Variable::Object(a), Some(Variable::Object(b))) => Rc::ptr_eq(a, b),
+                    (Variable::Array(a), Some(Variable::Array(b))) => Rc::ptr_eq(a, b),
                     _ => false,
                 };
                 if same {
-                    let slot = pending.remove(i);
+                    let slot = candidate.take().unwrap();
                     *slot = Variable::Null;
                     aliases.push(slot);
                 }
@@ -563,13 +753,21 @@ impl Request<'_> {
                 *slot = first.clone();
             }
         }
+        pending.clear();
     }
 
     // The graph row adapter and native columns construct fresh shells.
     // Transfer them directly and visit only their mutable descendants.
     // A borrowed field must be copied even if its parent was unique.
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    #[inline]
     fn isolate<'v>(&mut self, slot: &'v mut Variable, pending: &mut Pending<'v>) {
+        if matches!(slot, Variable::Object(_) | Variable::Array(_)) {
+            self.isolate_container(slot, pending);
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn isolate_container<'v>(&mut self, slot: &'v mut Variable, pending: &mut Pending<'v>) {
         // Move the slot out of the stack-growth closure for the full row lifetime.
         let value = slot;
         if shared(value) {
@@ -577,7 +775,7 @@ impl Request<'_> {
                 if pending.len() == pending.capacity() {
                     self.resolve_shared(pending);
                 }
-                pending.push(value);
+                pending.push(Some(value));
             } else {
                 *value = detach(value, &mut self.copies, self.hidden);
             }
@@ -591,17 +789,13 @@ impl Request<'_> {
                     fields.remove_str(key);
                 }
                 for child in fields.values_mut() {
-                    if matches!(child, Variable::Object(_) | Variable::Array(_)) {
-                        self.isolate(child, pending);
-                    }
+                    self.isolate(child, pending);
                 }
             }
             Variable::Array(items) => {
                 self.transferred += 1;
                 for child in Rc::get_mut(items).unwrap().get_mut() {
-                    if matches!(child, Variable::Object(_) | Variable::Array(_)) {
-                        self.isolate(child, pending);
-                    }
+                    self.isolate(child, pending);
                 }
             }
             _ => {}
@@ -674,7 +868,7 @@ impl Data<'_> {
     }
 
     fn transfer(&mut self, hidden: &[&str], destination: Destination) {
-        let mut work = Transfer::fields(self, hidden, destination);
+        let mut work = Transfer::fields(self, hidden, destination, Site::Root);
         if work.is_empty() {
             return;
         }
@@ -726,14 +920,24 @@ impl Leaf<'_> {
         })
     }
 
-    // A raw result or changed register needs no temporary Data or field
-    // vector. Only opaque root cells can have a host projection. Nested
-    // list items and record members retain all of their user fields.
+    // A raw result or changed register has no host projection.
+    pub(in crate::compiled::runtime) fn freeze_stored(&self) -> Self {
+        self.freeze_at(Site::Root, unchanged)
+    }
+
+    // A structural root can contain an injected opaque $nodes. Resolve
+    // the host projection while the original handle is still identifiable,
+    // even beside live arrays. Nested objects are never projection sites.
     pub(in crate::compiled::runtime) fn freeze_with(
         &self,
-        mut project: impl FnMut(usize, Variable) -> Variable,
+        project: impl FnMut(usize, Variable) -> Variable,
     ) -> Self {
-        let Some(mut transfer) = Transfer::bind(self, self.len(), &[], Destination::Observation)
+        self.freeze_at(Site::Host, project)
+    }
+
+    fn freeze_at(&self, site: Site, mut project: impl FnMut(usize, Variable) -> Variable) -> Self {
+        let Some(mut transfer) =
+            Transfer::bind(self, self.len(), &[], Destination::Observation, site)
         else {
             return self.fresh_lists().unwrap_or_else(|| self.clone());
         };
@@ -1040,6 +1244,129 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_slots_keep_local_handles_and_pin_copies_across_two_flushes() {
+        fn address(value: &Variable) -> *const () {
+            match value {
+                Variable::Object(map) => Rc::as_ptr(map).cast(),
+                Variable::Array(items) => Rc::as_ptr(items).cast(),
+                _ => panic!("expected a container"),
+            }
+        }
+        let a = Variable::from(json!({"n":1,"$nodes":[0]}));
+        let b = Variable::from(json!([2]));
+        let external = Variable::from(json!({"n":3,"$nodes":[0]}));
+        let across = Variable::from(json!({"n":4,"$nodes":[0]}));
+        let c = Variable::from(json!([5]));
+        let d = Variable::from(json!({"n":6}));
+        let originals = [&a, &b, &external, &across, &c, &d].map(address);
+        let input = Variable::from_array(vec![
+            // Only a and b can transfer in the first eight slots.
+            a.clone(),
+            b.clone(),
+            external.clone(),
+            across.clone(),
+            b.clone(),
+            a.clone(),
+            b,
+            a,
+            // The memo must still pin across when its last local copies
+            // have been taken. c and then d can transfer independently.
+            across.clone(),
+            external.clone(),
+            c.clone(),
+            across.clone(),
+            c,
+            across,
+            external.clone(),
+            external.clone(),
+            external.clone(),
+            d.clone(),
+            d,
+        ]);
+        inspect::record_columns();
+        let output = Data::public_value(input, &["$nodes"]);
+        let log = inspect::columns();
+        for event in [
+            Domain("output shared slots inspected", 19),
+            Domain("output containers transferred", 5),
+            Domain("output aliased containers transferred", 4),
+            Domain("output containers copied", 2),
+            Domain("output container slots copied", 2),
+        ] {
+            assert!(log.contains(&event), "{log:?}");
+        }
+        let array = output.as_array().unwrap();
+        let values = array.borrow();
+        let first = [0, 1, 2, 3, 10, 17];
+        for (id, position) in first.into_iter().enumerate() {
+            assert_eq!(
+                address(&values[position]) == originals[id],
+                id != 2 && id != 3
+            );
+        }
+        let order = [0, 1, 2, 3, 1, 0, 1, 0, 3, 2, 4, 3, 4, 3, 2, 2, 2, 5, 5];
+        for (value, id) in values.iter().zip(order) {
+            assert_eq!(address(value), address(&values[first[id]]));
+            assert!(value.to_value().get("$nodes").is_none());
+        }
+        values[16].dot_insert("n", json!(9).into());
+        assert_eq!(values[2].to_value(), json!({"n":9}));
+        assert_eq!(external.to_value(), json!({"n":3,"$nodes":[0]}));
+    }
+
+    #[test]
+    fn the_first_nested_occurrence_owns_the_forward_edge_across_flushes() {
+        for reverse in [false, true] {
+            let left = Variable::empty_object();
+            let right = Variable::empty_object();
+            left.dot_insert("other", right.clone());
+            right.dot_insert("other", left.clone());
+            let (first, next) = if reverse {
+                (&right, &left)
+            } else {
+                (&left, &right)
+            };
+            let mut items = vec![Variable::from_array(vec![first.clone()])];
+            for i in 1..18 {
+                items.push(if i % 2 == 0 {
+                    first.clone()
+                } else {
+                    next.clone()
+                });
+            }
+            inspect::record_columns();
+            let output = Data::public_value(Variable::from_array(items), &[]);
+            let log = inspect::columns();
+            left.as_object().unwrap().borrow_mut().remove_str("other");
+            right.as_object().unwrap().borrow_mut().remove_str("other");
+            assert!(
+                log.contains(&Domain("output shared slots inspected", 18)),
+                "{log:?}"
+            );
+            assert!(
+                log.contains(&Domain("output containers copied", 2)),
+                "{log:?}"
+            );
+            let array = output.as_array().unwrap();
+            let slots = array.borrow();
+            let head = slots[0].as_array().unwrap().borrow()[0].clone();
+            let second = slots[1].as_object().unwrap();
+            assert!(Rc::ptr_eq(
+                &head.dot("other").unwrap().as_object().unwrap(),
+                &second
+            ));
+            assert!(matches!(slots[1].dot("other"), Some(Variable::Null)));
+            for pair in slots[2..].chunks_exact(2) {
+                assert!(Rc::ptr_eq(
+                    &pair[0].as_object().unwrap(),
+                    &head.as_object().unwrap()
+                ));
+                assert!(Rc::ptr_eq(&pair[1].as_object().unwrap(), &second));
+            }
+        }
+    }
+
+    #[test]
     fn physical_record_masks_cannot_export_a_borrowed_child_or_a_surplus_tail() {
         let input = Variable::from(json!({"n":7,"$nodes":{"secret":8}}));
         let cells = Leaf::Any(Rc::from([input.clone(), input.clone(), input.clone()]));
@@ -1061,6 +1388,277 @@ mod tests {
         assert_eq!(values[0].to_value(), json!({"n":7}));
         assert_eq!(result.row(1).to_value(), json!({}));
         assert_eq!(input.to_value(), json!({"n":7,"$nodes":{"secret":8}}));
+    }
+
+    fn work(log: &[inspect::ColumnEvent], operation: &str) -> usize {
+        log.iter()
+            .filter_map(|event| match event {
+                Domain(name, count) if *name == operation => Some(*count),
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn nested_equal_arrays_keep_their_receiver_and_rebase_only_the_winning_items() {
+        use crate::compiled::leaf::{Dated, Dating, Field};
+
+        struct Declare(Rc<std::cell::Cell<usize>>);
+        impl Dating for Declare {
+            fn convert(&self, value: &Variable) -> Option<Variable> {
+                self.0.set(self.0.get() + 1);
+                assert_eq!(value, &Variable::Bool(true), "visited a masked date");
+                zen_expression::DateValue::from_text("2025-03-22T13:15:00+02:00")
+            }
+
+            fn within(&self, _: &str) -> Option<Rc<dyn Dating>> {
+                None
+            }
+        }
+
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let dates = Dated::leaf(
+            Leaf::Any(Rc::from([
+                Variable::Bool(true),
+                Variable::Bool(true),
+                Variable::Bool(false),
+            ])),
+            3,
+            Rc::new(Declare(calls.clone())),
+        );
+        let stale = Variable::from(json!({"unselected":1}));
+        let live = Variable::from(json!({"n":2}));
+        let empty = Variable::from(json!([]));
+        let receivers = |rows| Leaf::Any(vec![empty.clone(); rows].into());
+        let fields: Vec<Field<'_>> = vec![
+            (
+                "v".into(),
+                Leaf::Any(Rc::from([live.clone(), live.clone(), stale.clone()])),
+                Rc::from([7]),
+            ),
+            (
+                Symbol::from(DotPath::escape("a.b").as_ref()),
+                dates,
+                Rc::from([7]),
+            ),
+            (
+                "$nodes".into(),
+                Leaf::Any(Rc::from([json!(5).into(), json!(6).into(), stale.clone()])),
+                Rc::from([7]),
+            ),
+        ];
+        let order = vec![
+            (
+                fields[0].0.clone(),
+                fields[0].1.clone(),
+                Rc::<[u64]>::from([1]),
+            ),
+            fields[1].clone(),
+            (
+                fields[0].0.clone(),
+                fields[0].1.clone(),
+                Rc::<[u64]>::from([6]),
+            ),
+            fields[2].clone(),
+        ];
+        let items = Leaf::Records(Rc::new(
+            Records::new(4, vec![0, 1, 1, 2, 3], vec![15], fields, None).with_order(Some(order)),
+        ));
+        let items = Data::field(Some(&receivers(4)), &items);
+        let groups = Leaf::Records(Rc::new(Records::new(
+            3,
+            vec![0, 3, 3, 4],
+            vec![7],
+            vec![
+                ("items".into(), items, Rc::from([15])),
+                ("same".into(), receivers(4), Rc::from([15])),
+            ],
+            None,
+        )));
+        let merged = Data::field(Some(&receivers(3)), &groups);
+        let view = Leaf::masked(merged.pick(&Rc::from([0, 1, 0, 2])), &Rc::from([7]));
+        let data = Data::from_fields(
+            4,
+            vec![
+                ("groups".into(), view.clone()),
+                (
+                    "first".into(),
+                    Leaf::Any(Rc::from([
+                        live.clone(),
+                        Variable::Null,
+                        live.clone(),
+                        Variable::Null,
+                    ])),
+                ),
+            ],
+        );
+        let stale_map = stale.as_object().unwrap();
+        let _unreadable = stale_map.borrow_mut();
+        calls.set(0);
+        inspect::record_columns();
+        let snapshot = data.snapshot();
+        let private = data.clone().private();
+        let observed = view.freeze_stored();
+        let output = publish(data);
+        let log = inspect::columns();
+        assert_eq!(
+            work(&log, "transfer packed parents"),
+            4 * (2 + 4),
+            "{log:?}"
+        );
+        assert_eq!(work(&log, "transfer routed rows"), 4 * (4 + 6), "{log:?}");
+        assert_eq!(work(&log, "record hidden fields removed"), 1, "{log:?}");
+        assert_eq!(work(&log, "output containers copied"), 5, "{log:?}");
+        assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+        assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+        assert_eq!(calls.get(), 4 * 4);
+
+        let groups = output.columns[0].1.get(0).as_array().unwrap();
+        let selected = groups.borrow();
+        let original = selected[1].dot("items").unwrap().as_array().unwrap();
+        let alias = selected[0].dot("same").unwrap().as_array().unwrap();
+        assert!(Rc::ptr_eq(&original, &alias));
+        original.borrow_mut().push(json!(17).into());
+        output.columns[1].1.get(0).dot_insert("n", json!(9).into());
+        inspect::record_columns();
+        let mut lines = String::new();
+        output.write_rows(&mut lines);
+        let encoded = inspect::columns();
+        assert_eq!(work(&encoded, "record item objects"), 0, "{encoded:?}");
+        assert_eq!(work(&encoded, "list items materialized"), 0, "{encoded:?}");
+        assert!(!lines.contains("$nodes") && !lines.contains("unselected"));
+        assert!(lines.contains(r#"{"v":{"n":9},"a.b":"#), "{lines}");
+        assert!(lines.contains(r#"{"a.b":"#), "{lines}");
+        assert_eq!(
+            output.row(0).to_value()["groups"][2]["items"][0]["v"]["n"],
+            9
+        );
+        assert_eq!(output.row(0).to_value()["groups"][2]["same"], json!([17]));
+        assert_eq!(output.row(1).to_value()["groups"], json!([]));
+        assert_eq!(output.row(2).to_value()["groups"][1]["items"], json!([]));
+        assert_eq!(
+            output.row(2).to_value()["groups"][2]["items"][0]["v"]["n"],
+            2
+        );
+        assert!(output.row(3).dot("groups").is_none());
+        assert_eq!(live.to_value(), json!({"n":2}));
+        assert_eq!(empty.to_value(), json!([]));
+        live.dot_insert("n", json!(99).into());
+        for frozen in [&snapshot.fields[0].1, &private.fields[0].1, &observed] {
+            let row = frozen.materialize(0).to_value();
+            assert_eq!(row[0]["items"][0]["v"]["n"], 2);
+            assert_eq!(row[2]["items"][0]["$nodes"], 6);
+            assert_eq!(row[1]["items"], json!([]));
+        }
+    }
+
+    #[test]
+    fn repeated_native_records_cross_only_the_selected_spans_and_seal_surplus_cells() {
+        let poison = Variable::from(json!({"secret":true}));
+        let live = Variable::from(json!({"n":7}));
+        let mut physical = vec![poison.clone(); 4099];
+        physical[4096] = live.clone();
+        let values = Column::new(Values::Any(&physical));
+        let keys = [4096, 4096, -1, 1];
+        let child = Column::new(Values::Dict {
+            keys: &keys,
+            values: Dictionary::Column(&values),
+        });
+        let lists = Column::new(Values::List {
+            offsets: &[0, 3, 3, 4],
+            child: Dictionary::Column(&child),
+        });
+        let members = [("a.b", lists)];
+        let source = Leaf::input(
+            Column::new(Values::Struct {
+                fields: &members,
+                len: 3,
+            }),
+            3,
+        );
+        let selected = source.pick(&Rc::from([1, 0, 2, 0]));
+        let view = Leaf::masked(selected, &Rc::from([0b1011]));
+        let object = poison.as_object().unwrap();
+        let _unreadable = object.borrow_mut();
+        inspect::record_columns();
+        let out = publish(Data::one("record".into(), view));
+        let log = inspect::columns();
+        assert_eq!(work(&log, "transfer native records"), 3, "{log:?}");
+        assert_eq!(work(&log, "output containers copied"), 2, "{log:?}");
+        assert_eq!(work(&log, "native list materialized"), 0, "{log:?}");
+        assert_eq!(work(&log, "native object materialized"), 0, "{log:?}");
+        assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+        let Values::Any(raw) = out.columns[0].1.column().values else {
+            panic!()
+        };
+        assert_eq!(raw.len(), 4);
+        assert_eq!(raw[0].to_value(), json!({"a.b":[]}));
+        assert_eq!(raw[2], Variable::Null);
+        let held = raw[1].as_object().unwrap();
+        let array = held.borrow().get_str("a.b").unwrap().as_array().unwrap();
+        array.borrow()[0].dot_insert("n", json!(9).into());
+        assert_eq!(
+            out.row(1).to_value()["record"]["a.b"],
+            json!([{"n":9},{"n":9},null])
+        );
+        assert_eq!(
+            out.row(3).to_value()["record"]["a.b"],
+            json!([{"n":7},{"n":7},null])
+        );
+        assert_eq!(live.to_value(), json!({"n":7}));
+    }
+
+    #[test]
+    fn an_irregular_winner_never_publishes_hidden_backing_through_a_struct_member() {
+        let secret = Variable::from(json!({"secret":1}));
+        let shared = Variable::from(json!({"n":3}));
+        let cells = [secret.clone(), shared.clone(), json!(4).into()];
+        let field = Leaf::input(Column::new(Values::Any(&cells)), 3);
+        let object = Data::one("x".into(), field).history_object();
+        let other = Leaf::Any(Rc::from([
+            secret.clone(),
+            json!(true).into(),
+            shared.clone(),
+        ]));
+        let mixed = Leaf::stitched(
+            vec![object, other],
+            Rc::from([(0, 1), (1, 2), (1, 1), (0, 2), (1, 0), (0, 0)]),
+        );
+        let masked = Leaf::masked(mixed, &Rc::from([15]));
+        let records = Leaf::Records(Rc::new(Records::new(
+            2,
+            vec![0, 3, 6],
+            vec![3],
+            vec![("nested.item".into(), masked, Rc::from([15]))],
+            None,
+        )));
+        let secret_map = secret.as_object().unwrap();
+        let _unreadable = secret_map.borrow_mut();
+        inspect::record_columns();
+        let output = publish(Data::one("items".into(), records));
+        let log = inspect::columns();
+        assert_eq!(work(&log, "transfer structural items"), 2, "{log:?}");
+        assert_eq!(work(&log, "output containers copied"), 1, "{log:?}");
+        assert_eq!(work(&log, "structural receiver materialized"), 0, "{log:?}");
+        let directory = output.columns[0].1.records().unwrap();
+        let Values::Struct { fields, .. } = directory.fields[0].1.values else {
+            panic!()
+        };
+        let Values::Any(raw) = fields[0].1.values else {
+            panic!()
+        };
+        assert_eq!(raw.len(), 6);
+        assert_eq!(raw[4], Variable::Null);
+        assert_eq!(raw[5], Variable::Null);
+        assert_eq!(raw[2], Variable::Bool(true));
+        assert_eq!(raw[3].to_value(), json!({"x":4}));
+        raw[1].dot_insert("n", json!(23).into());
+        assert_eq!(raw[0].to_value()["x"]["n"], 23);
+        assert_eq!(shared.to_value(), json!({"n":3}));
+        assert_eq!(
+            output.row(1).to_value()["items"],
+            json!([{"nested":{"item":{"x":4}}},{},{}])
+        );
     }
 
     #[test]
@@ -1746,8 +2344,8 @@ mod tests {
         inspect::record_columns();
         data.isolate_output(&[]);
         let log = inspect::columns();
-        // Two record levels on each of two affected rows. Neither
-        // the untouched parent nor the masked repeat builds an item.
+        // Each active array is reached in item coordinates. Neither
+        // record level needs a shell, even on a repeated parent.
         let built = log
             .iter()
             .map(|event| match event {
@@ -1755,7 +2353,11 @@ mod tests {
                 _ => 0,
             })
             .sum::<usize>();
-        assert_eq!(built, 4, "{log:?}");
+        assert_eq!(built, 0, "{log:?}");
+        assert!(
+            log.contains(&Domain("transfer structural items", 2)),
+            "{log:?}"
+        );
         assert!(log.contains(&Domain("output cells adapted", 2)), "{log:?}");
         let output = OutputColumn::exact(data.fields[0].1.clone());
         assert!(output.records().is_none());
@@ -1849,7 +2451,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(built, [1], "{log:?}");
+        assert!(built.is_empty(), "{log:?}");
+        assert!(
+            log.contains(&Domain("transfer packed parents", 2)),
+            "{log:?}"
+        );
         // The third inner array had no handle at capture. Its first
         // loan must not retroactively edit the untouched outer span.
         let third = inner.lane_rows(&owner, Some(&[2]))[2].as_array().unwrap();

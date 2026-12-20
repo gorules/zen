@@ -7,6 +7,7 @@ mod load;
 mod number;
 mod switch;
 mod text;
+pub(super) mod workspace;
 
 use crate::context::EvaluationContext;
 use crate::functions::{FunctionKind, InternalFunction};
@@ -15,7 +16,7 @@ use crate::lane::date::{Date, DynamicVariableExt};
 use crate::lane::effect::Effect;
 use crate::lane::interval::{Interval, IntervalData};
 use crate::lane::mask::{LaneSet, Lanes};
-use crate::lane::ops::Ops;
+use crate::lane::ops::{Ops, Subscript};
 use crate::lane::output::Item;
 use crate::lane::program::{
     Binary, Const, FetchProjection, Input, Kind, NumCmp, ObjectKey, Op, Operand, Program,
@@ -311,7 +312,7 @@ impl Executor {
             return;
         };
         Self::enter_dense(program, frame, width);
-        Self::execute(program, frames, ctx);
+        Self::execute_top(program, frames, ctx);
     }
 
     pub(super) fn enter_dense<M: LaneSet>(program: &Program, frame: &mut Frame<M>, width: usize) {
@@ -332,10 +333,11 @@ impl Executor {
             return;
         };
         Self::enter_rows(program, frame, rows.iter().map(|&row| row as u32), true);
-        Self::execute(program, frames, ctx);
+        Self::execute_top(program, frames, ctx);
     }
 
     pub fn execute_top<M: LaneSet>(program: &Program, frames: &mut [Frame<M>], ctx: &mut Context) {
+        ctx.reset_receivers();
         Self::execute(program, frames, ctx);
     }
 
@@ -364,8 +366,6 @@ impl Executor {
     ) {
         Self::enter_rows(program, frame, rows.iter().copied(), parent.is_none());
         if let Some((parent, parents, imports)) = parent {
-            frame.parents.clear();
-            frame.parents.extend_from_slice(parents);
             for (from, to) in imports {
                 for (lane, p) in parents.iter().enumerate() {
                     frame.import(*to, lane, parent, *from, *p as usize);
@@ -393,6 +393,43 @@ impl Executor {
         }
     }
 
+    // The linked projection proves an exclusive, same-mask chain.
+    fn project_fields<M: LaneSet>(
+        steps: &mut std::slice::Iter<'_, crate::lane::Step>,
+        frame: &mut Frame<M>,
+        target: Reg,
+        writes: &[Reg],
+    ) -> Reg {
+        let Some(&last) = writes.last() else {
+            return target;
+        };
+        *steps = steps.as_slice()[writes.len()..].iter();
+        frame.views.retain(|r| !writes.contains(r));
+        last
+    }
+
+    // A packed provider supplies its own prefix at execution. Keep the
+    // existing check on every supplied field, unlike a linked target list.
+    fn packed_fields<M: LaneSet>(
+        steps: &mut std::slice::Iter<'_, crate::lane::Step>,
+        frame: &mut Frame<M>,
+        mut target: Reg,
+        count: usize,
+    ) -> Reg {
+        for _ in 0..count {
+            let Some(crate::lane::Step {
+                op: Op::Field { dst, .. },
+                ..
+            }) = steps.next()
+            else {
+                unreachable!("sealed packed field")
+            };
+            target = *dst;
+            frame.views.retain(|r| *r != target);
+        }
+        target
+    }
+
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub(super) fn execute<M: LaneSet>(
         program: &Program,
@@ -405,7 +442,7 @@ impl Executor {
         let mut steps = program.steps.iter();
         while let Some(step) = steps.next() {
             if program.isolated && matches!(step.op, Op::Stage { .. }) {
-                frame.revive();
+                frame.revive(program);
             }
             let active = frame.masks[step.mask as usize] & frame.alive;
             if active.is_empty() {
@@ -414,6 +451,66 @@ impl Executor {
             if !frame.views.is_empty() {
                 if let Some(dst) = step.op.dst() {
                     frame.views.retain(|r| *r != dst);
+                }
+            }
+            if !ctx.members.is_empty() {
+                match &step.op {
+                    Op::Fetch {
+                        dst,
+                        b,
+                        source: Some(site),
+                        guarded,
+                        ..
+                    } => {
+                        if let Some((read, fields)) = ctx
+                            .member(*site)
+                            .and_then(|read| Some((read, read.item_fields()?)))
+                        {
+                            let target =
+                                Self::project_fields(&mut steps, frame, *dst, read.targets());
+                            let shared = ctx.sharing(*site);
+                            for lane in Lanes::of(active) {
+                                let row = ctx.base + frame.rows[lane] as usize;
+                                let mut root =
+                                    shared.then(|| ctx.receiver(*site, frame.request(lane)));
+                                let key = Subscript::Fetch(frame.take(*b, lane), *guarded);
+                                let value = read.indexed(row, key, fields, root.as_deref_mut());
+                                frame.settle(target, lane, value);
+                            }
+                            continue;
+                        }
+                    }
+                    Op::Field { src, dst, site, .. } if frame.views.contains(src) => {
+                        if let Some(read) = ctx.member(*site) {
+                            let fields = read.suffix();
+                            let target =
+                                Self::project_fields(&mut steps, frame, *dst, read.targets());
+                            let origin = ctx.origin(frame.program, *src);
+                            for lane in Lanes::of(active) {
+                                let item = frame.elements[lane] as usize;
+                                let value = read.read(
+                                    item,
+                                    |column, at| match &origin {
+                                        Some(origin) if column.native_receiver() => origin
+                                            .projected(
+                                                ctx,
+                                                frame.request(lane),
+                                                frame.rows[lane],
+                                                item,
+                                                column,
+                                                at,
+                                                fields,
+                                            ),
+                                        _ => column.variable(at),
+                                    },
+                                    std::convert::identity,
+                                );
+                                frame.set(target, lane, value);
+                            }
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if !ctx.records.is_empty() {
@@ -452,18 +549,12 @@ impl Executor {
                         if let Some(RecordBinding::Packed(view)) = ctx.record(*site) {
                             if let Some(path) = view.projection(*site) {
                                 let parent = ctx.view(frame.program, *src).expect("element view");
-                                let mut target = *dst;
-                                for _ in 1..path.fields {
-                                    let Some(crate::lane::Step {
-                                        op: Op::Field { dst, .. },
-                                        ..
-                                    }) = steps.next()
-                                    else {
-                                        unreachable!("sealed element path")
-                                    };
-                                    target = *dst;
-                                    frame.views.retain(|r| *r != target);
-                                }
+                                let target = Self::packed_fields(
+                                    &mut steps,
+                                    frame,
+                                    *dst,
+                                    path.fields.saturating_sub(1),
+                                );
                                 if let crate::lane::Projected::Column(field) = path.read {
                                     Self::element_column(
                                         frame,
@@ -496,6 +587,7 @@ impl Executor {
                         b,
                         source: Some(site),
                         projection,
+                        guarded,
                         ..
                     } => {
                         let member = match projection {
@@ -505,28 +597,16 @@ impl Executor {
                         if let Some(RecordBinding::Packed(view)) = ctx.record(*site) {
                             let column = ctx.column(*site).flatten().expect("packed list");
                             let child = column.items().expect("packed child");
-                            let mut target = *dst;
                             let path = view.projection(*site);
                             let count = path.map_or(usize::from(member.is_some()), |p| p.fields);
-                            for _ in 0..count {
-                                let Some(crate::lane::Step {
-                                    op: Op::Field { dst, .. },
-                                    ..
-                                }) = steps.next()
-                                else {
-                                    unreachable!("sealed item projection")
-                                };
-                                target = *dst;
-                                frame.views.retain(|r| *r != target);
-                            }
+                            let target = Self::packed_fields(&mut steps, frame, *dst, count);
                             let field = member
                                 .filter(|_| path.is_none())
                                 .map(|key| child.field(key));
                             for lane in Lanes::of(active) {
                                 let row = ctx.base + frame.rows[lane] as usize;
-                                let value = Ops::list_item(
+                                let value = Subscript::Fetch(frame.take(*b, lane), *guarded).item(
                                     column.list_range(row),
-                                    frame.take(*b, lane),
                                     |start, item| match field {
                                         _ if !child.valid(item) => Variable::Null,
                                         Some(Some(field)) => field.variable(item),
@@ -622,6 +702,9 @@ impl Executor {
             }
             Self::step(&step.op, active, frame, rest, ctx);
         }
+        if program.isolated {
+            frame.finish_isolated(program);
+        }
     }
 
     pub(super) fn step<M: LaneSet>(
@@ -668,7 +751,13 @@ impl Executor {
                 f.bits[d] = (f.bits[d] & !active) | bits;
                 f.boxed[d] = (f.boxed[d] & !active) | boxed;
             }
-            Op::Stage { index } | Op::FaultSite { index } => f.stage = *index,
+            Op::Stage { index } => {
+                f.position = frame::Position {
+                    stage: *index,
+                    site: *index,
+                }
+            }
+            Op::FaultSite { index } => f.position.site = *index,
             Op::Num { dst, op, a, b } => Self::num(*op, *dst, *a, *b, active, f),
             Op::Quotient {
                 dst,
@@ -695,11 +784,29 @@ impl Executor {
                 site,
             } => match ctx.column(*site) {
                 Some(Some(column)) => {
-                    let view = match ctx.record(*site) {
-                        Some(RecordBinding::Packed(view)) => Some((view, *site)),
-                        _ => None,
-                    };
-                    Self::indexed(*dst, column, &path[*at..], active, f, ctx.base, view)
+                    if let Some(read) = ctx.member(*site) {
+                        if let Some(fields) = read.item_fields() {
+                            let crate::compiler::FetchFastTarget::Number(index) = &path[*at] else {
+                                unreachable!("linked static subscript")
+                            };
+                            let shared = ctx.sharing(*site);
+                            for lane in Lanes::of(active) {
+                                let row = ctx.base + f.rows[lane] as usize;
+                                let mut root = shared.then(|| ctx.receiver(*site, f.request(lane)));
+                                let result = read.indexed(
+                                    row,
+                                    Subscript::Static(*index),
+                                    fields,
+                                    root.as_deref_mut(),
+                                );
+                                f.settle(*dst, lane, result);
+                            }
+                            return;
+                        }
+                        Self::column_load(site, dst, active, f, ctx)
+                    } else {
+                        Self::indexed(*dst, column, &path[*at..], active, f, ctx, *site)
+                    }
                 }
                 Some(None) => f.fill_null(*dst, active),
                 None => Self::path(dst, path, site, active, f, ctx),
@@ -1183,7 +1290,7 @@ impl Executor {
             }
             Op::RootEnv { dst } => {
                 for lane in Lanes::of(active) {
-                    let v = ctx.envs.get(f.rows[lane]).materialize();
+                    let v = ctx.envs.get(ctx.scope_row(f, lane)).materialize();
                     f.set(*dst, lane, v);
                 }
             }
@@ -1200,7 +1307,12 @@ impl Executor {
                 dst, load, site, ..
             } => match ctx.column(*site) {
                 Some(Some(column))
-                    if matches!(op, Op::IndexSource { .. }) && column.items().is_some() => {}
+                    if matches!(op, Op::IndexSource { .. })
+                        && (column.items().is_some()
+                            || ctx
+                                .member(*site)
+                                .and_then(|read| read.item_fields())
+                                .is_some()) => {}
                 Some(_) => Self::column_load(site, dst, active, f, ctx),
                 None => match load {
                     crate::lane::program::Load::Env(key) => {
@@ -1212,23 +1324,41 @@ impl Executor {
                 },
             },
             Op::Fetch {
-                dst, a, b, source, ..
+                dst,
+                a,
+                b,
+                source,
+                guarded,
+                ..
             } => {
                 let list = source
                     .and_then(|site| ctx.column(site).flatten())
                     .and_then(|column| Some((column, column.items()?)));
                 if let Some((column, child)) = list {
+                    let shared =
+                        source.filter(|site| ctx.sharing(*site) && child.native_receiver());
                     for lane in Lanes::of(active) {
                         let row = ctx.base + f.rows[lane] as usize;
-                        let r =
-                            Ops::list_item(column.list_range(row), f.take(*b, lane), |_, item| {
+                        let r = Subscript::Fetch(f.take(*b, lane), *guarded).item(
+                            column.list_range(row),
+                            |start, item| {
+                                if let Some(site) = shared {
+                                    return ctx.receiver(site, f.request(lane)).item(
+                                        item - start,
+                                        &[],
+                                        &child,
+                                        item,
+                                    );
+                                }
                                 child.variable(item)
-                            });
+                            },
+                        );
                         f.settle(*dst, lane, r);
                     }
                 } else {
                     for lane in Lanes::of(active) {
-                        let r = Ops::fetch(f.take(*a, lane), f.take(*b, lane));
+                        let receiver = f.take(*a, lane);
+                        let r = Subscript::Fetch(f.take(*b, lane), *guarded).fetch(receiver);
                         f.settle(*dst, lane, r);
                     }
                 }
@@ -1615,7 +1745,8 @@ impl Executor {
                         }
                     };
                     let (obj, val) = (f.value(*object, lane), f.take(*value, lane));
-                    let r = match ctx.envs.get_mut(f.rows[lane]) {
+                    let row = ctx.scope_row(f, lane);
+                    let r = match ctx.envs.get_mut(row) {
                         Some(env) => Ops::assign(env, &obj, &key, val),
                         None => Err(Ops::error(
                             "AssignedObjectStep",
@@ -1630,13 +1761,14 @@ impl Executor {
             Op::Closure(closure) => Self::closure(closure, active, f, rest, ctx),
             Op::Rewind => {
                 for lane in Lanes::of(active) {
-                    let row = f.rows[lane];
+                    let row = ctx.scope_row(f, lane);
                     let root = ctx.roots.get(row).clone();
                     if let Some(env) = ctx.envs.get_mut(row) {
                         *env = root;
                     }
                 }
             }
+            Op::ListHandle { value } => f.box_list(*value, active),
             Op::Snapshot { value } => {
                 // Scalars cannot retain a receiver. Do not box a typed
                 // number, date or string just to discover this.
@@ -1657,17 +1789,23 @@ impl Executor {
                 value,
                 copy,
                 object,
+                refresh_unpacks,
             } => {
+                // A supplied dollar can replace a closure receiver while
+                // the guarded reads retain the same external binding.
+                if *refresh_unpacks {
+                    f.unpacks.keys.clear();
+                    f.unpacks.ranges.clear();
+                }
                 for lane in Lanes::of(active) {
-                    let row = f.rows[lane];
+                    let row = ctx.scope_row(f, lane);
                     let v = f.value(*value, lane);
-                    let v = match copy {
-                        true => {
-                            let copied = v.deep_clone();
-                            f.set(*value, lane, copied.clone());
-                            copied
-                        }
-                        false => v,
+                    let v = if *copy || ctx.feeds_dollar(row, &v) {
+                        let copied = v.deep_clone();
+                        f.set(*value, lane, copied.clone());
+                        copied
+                    } else {
+                        v
                     };
                     // The result register is only observed by the trace
                     // for assembled outputs. Keep the live alias in $.

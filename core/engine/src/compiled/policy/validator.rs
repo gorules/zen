@@ -974,6 +974,7 @@ impl Sureness<'_> {
 
     fn typed(check: &Check, column: Column<'_>) -> bool {
         match (check, column.values) {
+            (Check::Linked, _) => true,
             (Check::Scalar(Scalar::Number), _) => Self::number(&column),
             (Check::Scalar(Scalar::String), _) => Self::string(&column),
             (Check::Scalar(Scalar::Boolean), _) => Self::boolean(&column),
@@ -995,6 +996,17 @@ impl Sureness<'_> {
         }
         match check {
             Check::Row => false,
+            Check::Linked => true,
+            Check::Pool(target) => match column.values {
+                Values::Any(values) => match values.get(row) {
+                    None | Some(Variable::Null) => true,
+                    Some(Variable::Array(items)) => {
+                        items.borrow().iter().all(|item| self.loose(target, item))
+                    }
+                    _ => false,
+                },
+                _ => column.null(row),
+            },
             Check::Scalar(kind) => self.scalar(kind, &column, row),
             Check::Object(target) => match column.values {
                 Values::Any(values) => values.get(row).is_none_or(|v| self.loose(target, v)),
@@ -1103,6 +1115,10 @@ enum Scalar {
 
 enum Check {
     Row,
+    // Only the matching executable field can take this responsibility.
+    // The bound reference guard checks shape, element types and membership.
+    Linked,
+    Pool(Key),
     Scalar(Scalar),
     Object(Key),
     Array(Arc<Property>),
@@ -1118,9 +1134,14 @@ pub(super) struct SchemaChecks {
 }
 
 impl InputSchema {
-    fn object(&self, target: &Key, column: Column<'_>) -> Check {
+    fn object(
+        &self,
+        target: &Key,
+        column: Column<'_>,
+        linked: Option<&super::references::Bound>,
+    ) -> Check {
         if let Values::Dict { values, .. } = column.values {
-            return Check::Codes(Box::new(self.object(target, values.column())));
+            return Check::Codes(Box::new(self.object(target, values.column(), None)));
         }
         let (Values::Struct { fields, .. }, Some(model)) =
             (column.values, self.entities.get(target))
@@ -1134,6 +1155,9 @@ impl InputSchema {
                 .enumerate()
                 .filter_map(|(index, (name, field))| {
                     let prop = model.get(*name)?;
+                    if linked.is_some_and(|links| links.covers(Some(target), name, prop)) {
+                        return Some((index, Check::Linked));
+                    }
                     Some((index, self.property(prop, prop.array, *field)))
                 })
                 .collect(),
@@ -1154,7 +1178,7 @@ impl InputSchema {
         }
         match &prop.kind {
             PropertyTypeIr::Relationship { target } if self.entities.contains_key(target) => {
-                self.object(target, column)
+                self.object(target, column, None)
             }
             PropertyTypeIr::Relationship { target } => match self.dictionaries.get(target) {
                 Some(dict) => Check::Scalar(Scalar::OneOf(dict.values().cloned().collect())),
@@ -1182,14 +1206,36 @@ impl InputSchema {
         }
     }
 
-    fn path(&self, path: &str, column: Column<'_>) -> Option<Check> {
+    fn path(
+        &self,
+        path: &str,
+        column: Column<'_>,
+        links: &super::references::Bound,
+    ) -> Option<Check> {
         let mut segments = path.split('.').peekable();
         let first = segments.next()?;
+        if let Some(target) = self.ref_targets.get(first) {
+            return Some(if segments.peek().is_some() {
+                Check::Row
+            } else if let Some(child) = column.items() {
+                // Keep dictionary code checks at their outer position.
+                if matches!(column.values, Values::List { .. }) {
+                    Check::Items(Box::new(self.object(target, child, None)))
+                } else {
+                    Check::Row
+                }
+            } else {
+                Check::Pool(target.clone())
+            });
+        }
         let mut entity = match self.roots.get(first) {
             Some(root) => root,
             None => {
                 let prop = self.globals.get(first)?;
                 if segments.peek().is_none() {
+                    if links.covers(None, path, prop) {
+                        return Some(Check::Linked);
+                    }
                     return Some(self.property(prop, prop.array, column));
                 }
                 let Some(owner) = self.owner(prop) else {
@@ -1204,6 +1250,9 @@ impl InputSchema {
             };
             let prop = model.get(segment)?;
             if segments.peek().is_none() {
+                if links.covers(None, path, prop) {
+                    return Some(Check::Linked);
+                }
                 return Some(self.property(prop, prop.array, column));
             }
             let Some(owner) = self.owner(prop) else {
@@ -1211,12 +1260,17 @@ impl InputSchema {
             };
             entity = owner;
         }
-        Some(self.object(entity, column))
+        Some(self.object(entity, column, Some(links)))
     }
 
-    pub(super) fn bind(&self, raw: &RawLayout<'_>, columns: &Columns<'_>) -> SchemaChecks {
+    pub(super) fn bind(
+        &self,
+        raw: &RawLayout<'_>,
+        columns: &Columns<'_>,
+        links: &super::references::Bound,
+    ) -> SchemaChecks {
         let mut checks = SchemaChecks::default();
-        if !self.has_paths() {
+        if !self.has_paths() && self.ref_targets.is_empty() {
             return checks;
         }
         Census::domain("policy schema paths bound", columns.len(), 0);
@@ -1230,7 +1284,7 @@ impl InputSchema {
                 if depth + nesting(column) > MAX_RECURSION_DEPTH / 2 {
                     Some(Check::Row)
                 } else {
-                    self.path(path, column)
+                    self.path(path, column, links)
                 }
             };
             if let Some(slots) = raw.repeated(path) {

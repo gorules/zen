@@ -11,7 +11,7 @@ use crate::compiled::runtime::{
     Step,
 };
 use crate::compiled::switches::SWITCHES;
-use crate::compiled::trace::collect::Template;
+use crate::compiled::trace::{batch::Admission, collect::Template};
 use crate::loader::LoaderResponse;
 use crate::model::DecisionContent;
 use ahash::HashMap;
@@ -61,7 +61,27 @@ pub(in crate::compiled) struct Sites {
     pub start: Site,
     pub template: Arc<Template>,
     pub parents: Arc<[Vec<Edge>]>,
+    pub linear: Option<Box<[Site]>>,
     pub children: Box<[Option<Id>]>,
+    pub admission: Admission,
+}
+
+// Every recorded transition must follow the preceding site through
+// exactly one unconditional edge. Compare against execution order, which
+// need not be document order. The silent ending has no trace coordinate.
+fn linear(graph: &CompiledGraph, start: Site) -> Option<Box<[Site]>> {
+    let mut previous = None;
+    let mut order = Vec::with_capacity(graph.parents.len());
+    for site in graph.body.steps.iter().filter_map(|s| s.observation.site()) {
+        match graph.parents[site.0].as_slice() {
+            [] if previous.is_none() => {}
+            [edge] if edge.arm.is_none() && previous == Some(edge.slot.0) => {}
+            _ => return None,
+        }
+        previous = Some(site.0 + 1);
+        order.push(Site(start.0 + site.0));
+    }
+    (order.len() == graph.parents.len()).then(|| order.into_boxed_slice())
 }
 
 impl Bundle<'_> {
@@ -88,7 +108,7 @@ impl Bundle<'_> {
                     .enumerate()
                     .map(|(i, dep)| (dep.key.as_ref(), Id(i + 1)))
                     .collect();
-                self.linked
+                let mut sites: Vec<_> = self.linked
                     .starts
                     .iter()
                     .enumerate()
@@ -106,14 +126,25 @@ impl Bundle<'_> {
                                 }
                             }
                         }
+                        // Two unconditional successors of the input cannot share
+                        // one linear trace. A table can still retain a useful
+                        // prefix before the second branch needs its own input.
+                        let entry = graph.body.steps.first().map(|s| s.action.dst);
+                        let explicit_fork = graph.parents.iter().filter(|edges| {
+                            matches!(edges.as_slice(), [e] if Some(e.slot) == entry && e.arm.is_none())
+                        }).nth(1).is_some() && !graph.body.steps.iter().any(|s| matches!(s.action.op, Op::Lookup(_)));
                         Sites {
                             start,
+                            admission: if explicit_fork { Admission::Explicit } else { Admission::Try },
+                            linear: linear(graph, start),
                             children: children.into_boxed_slice(),
                             template: graph.template().clone(),
                             parents: graph.parents.clone(),
                         }
                     })
-                    .collect()
+                    .collect();
+                Admission::bind(&mut sites);
+                sites.into()
             })
             .clone()
     }

@@ -3,8 +3,11 @@
 use super::*;
 use crate::compiled::census::Census;
 use crate::compiled::leaf::ListComparison;
+use crate::compiled::merge;
 use crate::compiled::runtime::Domain;
+use rust_decimal::Decimal;
 use std::borrow::Cow;
+use zen_expression::lane::Scaled;
 
 pub(in crate::compiled::runtime) struct MergeResult<'a> {
     pub value: Leaf<'a>,
@@ -74,12 +77,147 @@ enum Collision {
     Object(Variable),
 }
 
+// A direct, occupied numeric column has neither absent rows nor deletes.
+// A gathered or masked column cannot supply that proof through a cached
+// dense projection. Check physical coverage, including both scale buffers.
+#[derive(Clone, Copy)]
+enum Numbers<'s> {
+    Scaled(&'s [i64], &'s [u8]),
+    Integers(&'s [i64]),
+    Decimals(&'s [Decimal]),
+}
+
+impl<'s> Numbers<'s> {
+    fn direct(leaf: &'s Leaf<'_>, rows: usize) -> Option<Values<'s>> {
+        if !matches!(leaf, Leaf::Typed(_) | Leaf::Input(_) | Leaf::Any(_)) || leaf.len() != rows {
+            return None;
+        }
+        let column = leaf.native_storage()?;
+        column.validity.is_none().then_some(column.values)
+    }
+
+    fn bind(values: Values<'s>, rows: usize) -> Option<Self> {
+        Some(match values {
+            Values::Scaled { mant, scale } => Self::Scaled(mant.get(..rows)?, scale.get(..rows)?),
+            Values::I64(v) => Self::Integers(v.get(..rows)?),
+            Values::Dec(v) => Self::Decimals(v.get(..rows)?),
+            _ => return None,
+        })
+    }
+
+    fn get(self, row: usize) -> Decimal {
+        match self {
+            Self::Scaled(m, s) => Scaled::decimal(m[row], s[row]),
+            Self::Integers(v) => Decimal::from(v[row]),
+            Self::Decimals(v) => v[row],
+        }
+    }
+}
+
+impl<'a> MergeResult<'a> {
+    fn numeric(old: &Leaf<'a>, patch: &Leaf<'a>, changed: Option<&mut [u64]>) -> Option<Self> {
+        let rows = patch.len();
+        let next = Numbers::bind(Numbers::direct(patch, rows)?, rows)?;
+        let previous = Numbers::direct(old, rows)?;
+        if let Values::Any(values) = previous {
+            // Only an actual Number can equal a number. Never open a
+            // previous array or object to prove this type mismatch.
+            let values = values.get(..rows)?;
+            Census::domain("field dense dynamic comparisons", rows, 0);
+            return Some(Self::dense(
+                old,
+                patch,
+                changed,
+                |i| !matches!(&values[i], Variable::Number(n) if *n == next.get(i)),
+            ));
+        }
+        let prior = Numbers::bind(previous, rows)?;
+        Census::domain("field dense numeric comparisons", rows, 0);
+        Some(match (prior, next) {
+            (Numbers::Scaled(a, sa), Numbers::Scaled(b, sb)) => {
+                Self::dense(old, patch, changed, |i| {
+                    // Overscale raw values can truncate to the same decimal.
+                    if sa[i] == sb[i] && u32::from(sa[i]) <= Decimal::MAX_SCALE {
+                        a[i] != b[i]
+                    } else {
+                        Scaled::decimal(a[i], sa[i]) != Scaled::decimal(b[i], sb[i])
+                    }
+                })
+            }
+            _ => Self::dense(old, patch, changed, |i| prior.get(i) != next.get(i)),
+        })
+    }
+
+    // Accumulate exact receiver changes in place. Only mixed winners
+    // need routing. The uniform prefix can be recovered from a single bit.
+    fn dense(
+        old: &Leaf<'a>,
+        patch: &Leaf<'a>,
+        mut changed: Option<&mut [u64]>,
+        differs: impl Fn(usize) -> bool,
+    ) -> Self {
+        let rows = patch.len();
+        let mut positions = Vec::new();
+        let (mut incoming, mut keep) = (false, false);
+        for word in 0..rows.div_ceil(64) {
+            let base = word * 64;
+            let width = (rows - base).min(64);
+            let mut delta = 0;
+            for bit in 0..width {
+                delta |= u64::from(differs(base + bit)) << bit;
+            }
+            if let Some(bits) = changed.as_deref_mut() {
+                bits[word] |= delta;
+            }
+            let prefix = incoming;
+            incoming |= delta != 0;
+            keep |= delta.count_ones() as usize != width;
+            if incoming && keep {
+                if positions.is_empty() {
+                    Census::domain("field routed rows", rows, size_of::<(usize, usize)>());
+                    positions.reserve_exact(rows);
+                    positions.extend((0..base).map(|r| (usize::from(prefix), r)));
+                }
+                positions.extend((0..width).map(|i| (((delta >> i) & 1) as usize, base + i)));
+            }
+        }
+        if changed.is_some() {
+            Census::domain("field dense change words", rows.div_ceil(64), 0);
+        }
+        let value = if !incoming {
+            old.clone()
+        } else if !keep {
+            patch.clone()
+        } else {
+            Leaf::stitched(vec![old.clone(), patch.clone()], positions.into())
+        };
+        Self {
+            value,
+            ranks: Ranks::Same,
+        }
+    }
+}
+
+// Complete decompositions live only from the dense read to its patch.
+// The original leaf, not the shape or field name, identifies the rows.
+pub(in crate::compiled::runtime) struct Opened<'a> {
+    source: Leaf<'a>,
+    members: Leaf<'a>,
+}
+
+impl<'a> Opened<'a> {
+    pub(in crate::compiled::runtime) fn new(source: Leaf<'a>, members: Leaf<'a>) -> Self {
+        Self { source, members }
+    }
+}
+
 // Coordinates in the parent field and the corresponding compact record.
 // Only rows with a real change can take the new shell. The others must
 // continue to resolve to the original receiver, including later writes.
 struct RecordMerge<'a> {
     checked: Vec<u64>,
     changed: Vec<u64>,
+    selected: Option<Rc<[usize]>>,
     value: Leaf<'a>,
 }
 
@@ -114,6 +252,7 @@ impl<'a> RecordMerge<'a> {
         patch: &Leaf<'a>,
         previous: Option<&[u64]>,
         take: &[u64],
+        opened: &[Opened<'a>],
     ) -> Option<Self> {
         let rows = patch.len();
         let mut checked = take.to_vec();
@@ -123,7 +262,9 @@ impl<'a> RecordMerge<'a> {
         if Bits::none(&checked) {
             return None;
         }
-        let source = Self::source(old);
+        let bound = opened.iter().find(|read| read.source.same(old));
+        let receiver = bound.map_or(old, |read| &read.members);
+        let source = Self::source(receiver);
         let native = matches!(source, Leaf::Input(input)
             if matches!(input.column.values, Values::Struct { .. }));
         let stored = if native || matches!(source, Leaf::Object(_)) {
@@ -138,20 +279,25 @@ impl<'a> RecordMerge<'a> {
             None if native => Data::native_record(old, "", None, selected.as_ref())?,
             // A retained structural result can have denser storage than
             // its insertion ranks. Compare only actually occupied keys.
-            None => Self::fields(old, selected.as_ref())?.into_owned().writes(),
+            None => Self::fields(receiver, selected.as_ref())?
+                .into_owned()
+                .writes(),
         };
         if base.nulls.is_some() {
             return None;
         }
         let incoming = Self::fields(patch, selected.as_ref())?;
+        if bound.is_some() {
+            Census::domain("member receiver merges reused", base.rows, 0);
+        }
         let mut changed = vec![0; base.rows.div_ceil(64)];
         Census::domain("structural object merges", base.rows, 0);
-        let result = base.combine_fields(&incoming, Some(&mut changed));
+        let result = base.combine_fields(&incoming, Some(&mut changed), &[]);
         if cfg!(test) || Census::on() {
             let updates = changed.iter().map(|word| word.count_ones() as usize).sum();
             Census::domain("structural object changes", updates, 0);
         }
-        let changed = if let Some(at) = selected {
+        let changed = if let Some(at) = &selected {
             let mut mask = vec![0; checked.len()];
             for row in Bits::rows(&changed) {
                 Bits::on(&mut mask, at[row]);
@@ -163,8 +309,33 @@ impl<'a> RecordMerge<'a> {
         Some(Self {
             checked,
             changed,
+            selected,
             value: Object::record(result),
         })
+    }
+
+    // A dotted list assignment can have both existing and new parents.
+    // Only the old parents were compacted. Reuse their exact selection
+    // if every row took the patch and the member itself came back intact.
+    fn list_patch(&self, patch: &Leaf<'a>, old: &Leaf<'a>, take: &[u64]) -> Option<Leaf<'a>> {
+        let at = self.selected.as_ref()?;
+        let (Leaf::Object(full), Leaf::Object(compact)) = (patch, &self.value) else {
+            return None;
+        };
+        let [(key, list @ Leaf::List(_))] = full.snapshot().fields.as_slice() else {
+            return None;
+        };
+        let ObjectSlot::Stored(slot) = compact.projected_slot(key)? else {
+            return None;
+        };
+        let Leaf::Picked(pick) = compact.field_at(slot) else {
+            return None;
+        };
+        if !pick.returns_to(list, at) || old.plain_lists() || !Bits::full(take, 0, patch.len()) {
+            return None;
+        }
+        Census::domain("joined list patch parents", at.len(), 0);
+        Some(patch.patched_record(self.value.clone(), at.clone()))
     }
 }
 
@@ -205,7 +376,14 @@ impl<'s, 'a> Work<'s, 'a> {
         // loads. Distinct objects still delete matching null members.
         let (a, i) = old.origin(row).expect("present previous field");
         let (b, j) = patch.origin(row).expect("present incoming field");
-        if i == j && a.same(b) && !a.reconstructs_object() && !matches!(a, Leaf::Dated(_)) {
+        // Two gathers can own different edits of the same plain array.
+        // A shared physical row alone cannot prove those values equal.
+        if i == j
+            && a.same(b)
+            && !a.reconstructs_object()
+            && !matches!(a, Leaf::Dated(_))
+            && (!matches!(a, Leaf::List(_)) || old.same(patch))
+        {
             self.shared += 1;
             return Collision::Previous;
         }
@@ -219,13 +397,19 @@ impl<'s, 'a> Work<'s, 'a> {
             self.scalars += 1;
             return equal(matches);
         }
-        if let Some(matches) = self.lists.equal(a, i, b, j) {
+        // Inspect the physical kind, but read each value in the original
+        // occurrence. A declaration can turn a raw value into an object,
+        // which still needs the recursive object merge below.
+        let list = |leaf: &Leaf<'_>, at| {
+            !matches!(leaf, Leaf::Dated(_)) && matches!(leaf.read().shape(at), Shape::List(_))
+        };
+        if list(a, i) || list(b, j) {
             self.packed += 1;
-            return equal(matches);
+            return equal(self.lists.equal(old, patch, row));
         }
-        let left = a.materialize(i);
+        let left = old.materialize(row);
         self.fallback += 1;
-        let right = b.materialize(j);
+        let right = patch.materialize(row);
         if left.is_object() && right.is_object() {
             let merged = left.merge_nested(&right);
             if let (Variable::Object(a), Variable::Object(b)) = (&left, &merged) {
@@ -235,35 +419,54 @@ impl<'s, 'a> Work<'s, 'a> {
             }
             return Collision::Object(merged);
         }
-        equal(left == right)
+        equal(merge::equal(&left, &right))
     }
 }
 
 impl<'a> Data<'a> {
+    // A dynamic result carries every row explicitly. A fresh field
+    // only needs a mask once a real null is found.
+    fn dynamic_mask(values: &[Variable]) -> Option<Mask> {
+        Census::domain("dynamic field values inspected", values.len(), 0);
+        let mut nulls = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| matches!(value, Variable::Null).then_some(i));
+        let first = nulls.next()?;
+        Census::domain("field merge masks", values.len(), 0);
+        let mut present = Bits::ones(values.len());
+        Bits::set(&mut present, first, false);
+        for row in nulls {
+            Bits::set(&mut present, row, false);
+        }
+        Some(present.into())
+    }
+
+    // An owned ending already holds its final column. Leave the handle
+    // in place whenever deleting explicit nulls cannot change it.
+    pub(in crate::compiled::runtime) fn end_field(value: &mut Leaf<'a>) {
+        if let Leaf::Any(values) = value {
+            if let Some(mask) = Self::dynamic_mask(values) {
+                *value = Leaf::masked(value.clone(), &mask);
+                return;
+            }
+        } else if !value.dense_values() {
+            *value = Self::field(None, value);
+            return;
+        }
+        Census::domain("ending field retained", value.len(), 0);
+    }
+
     pub(in crate::compiled::runtime) fn field(
         old: Option<&Leaf<'a>>,
         patch: &Leaf<'a>,
     ) -> Leaf<'a> {
-        // A dynamic result carries every row explicitly. A fresh field
-        // only needs a mask once a real null is found, including in the
-        // silent ending of a mapped decision.
         if let (None, Leaf::Any(values)) = (old, patch) {
-            Census::domain("dynamic field values inspected", values.len(), 0);
-            let mut nulls = values
-                .iter()
-                .enumerate()
-                .filter_map(|(i, value)| matches!(value, Variable::Null).then_some(i));
-            let Some(first) = nulls.next() else {
+            let Some(mask) = Self::dynamic_mask(values) else {
                 Census::domain("dense field transfer", values.len(), 0);
                 return patch.clone();
             };
-            Census::domain("field merge masks", values.len(), 0);
-            let mut present = Bits::ones(values.len());
-            Bits::set(&mut present, first, false);
-            for row in nulls {
-                Bits::set(&mut present, row, false);
-            }
-            return Leaf::masked(patch.clone(), &present.into());
+            return Leaf::masked(patch.clone(), &mask);
         }
         Self::merge_field(old, patch, None).value
     }
@@ -276,14 +479,15 @@ impl<'a> Data<'a> {
         patch: &Leaf<'a>,
         first: Option<&[u64]>,
     ) -> MergeResult<'a> {
-        Self::merge_member(old, patch, first, None)
+        Self::merge_member(old, patch, first, None, &[])
     }
 
     pub(super) fn merge_member(
         old: Option<&Leaf<'a>>,
         patch: &Leaf<'a>,
         first: Option<&[u64]>,
-        changed: Option<&mut [u64]>,
+        mut changed: Option<&mut [u64]>,
+        opened: &[Opened<'a>],
     ) -> MergeResult<'a> {
         let rows = patch.len();
         let shared = old.is_some_and(|old| {
@@ -313,6 +517,11 @@ impl<'a> Data<'a> {
                 ranks: Ranks::Same,
             };
         }
+        if let Some(old) = old {
+            if let Some(result) = MergeResult::numeric(old, patch, changed.as_deref_mut()) {
+                return result;
+            }
+        }
         Census::domain("field merge masks", rows, 0);
         let written = patch.presence(rows);
         if let Some(old) = old {
@@ -341,7 +550,7 @@ impl<'a> Data<'a> {
         debug_assert_eq!(old.len(), rows);
         let previous = old.presence(rows);
         let records = if matches!(RecordMerge::source(patch), Leaf::Object(_)) {
-            RecordMerge::bind(old, patch, previous.as_deref(), &take)
+            RecordMerge::bind(old, patch, previous.as_deref(), &take, opened)
         } else {
             None
         };
@@ -416,6 +625,15 @@ impl<'a> Data<'a> {
             old.clone()
         } else if transfer {
             records.map_or_else(|| patch.clone(), |record| record.value)
+        } else if let Some(value) = records
+            .as_ref()
+            .filter(|_| !keep && changes.is_empty())
+            .and_then(|record| record.list_patch(patch, old, &take))
+        {
+            value
+        } else if let Some(lists) = old.merge_lists(patch, &take) {
+            debug_assert!(changes.is_empty() && records.is_none());
+            lists
         } else {
             Census::domain("field routed rows", rows, size_of::<(usize, usize)>());
             let mut positions: Vec<_> = (0..rows)
@@ -473,6 +691,143 @@ mod tests {
 
     fn number(n: &str) -> Variable {
         Variable::Number(n.parse().unwrap())
+    }
+
+    #[test]
+    fn owned_ending_keeps_dense_fields_and_masks_only_explicit_top_level_nulls() {
+        let typed = Leaf::input(Column::new(Values::I64(&[3, 4])), 2);
+        let handle = Variable::from(json!({"v":1}));
+        let dynamic = Leaf::Any(Rc::from([handle.clone(), handle.clone()]));
+        let mixed = Leaf::Any(Rc::from([Variable::Null, handle.clone()]));
+        let input = Data::from_fields(
+            2,
+            vec![
+                ("typed".into(), typed.clone()),
+                ("dynamic".into(), dynamic.clone()),
+                ("mixed".into(), mixed.clone()),
+                ("nested.keep".into(), mixed.clone()),
+            ],
+        );
+        inspect::record_columns();
+        let result = input.into_ending();
+        let log = inspect::columns();
+        let count = |name| log.iter().filter(|e| **e == Domain(name, 2)).count();
+        assert_eq!(count("dense field transfer"), 0, "{log:?}");
+        assert_eq!(count("ending field retained"), 2, "{log:?}");
+        assert_eq!(count("dynamic field values inspected"), 2, "{log:?}");
+        assert_eq!(count("field merge masks"), 1, "{log:?}");
+        assert!(result.fields[0].1.same(&typed));
+        assert!(result.fields[1].1.same(&dynamic));
+        assert!(!result.fields[2].1.present_at(0));
+        assert!(mixed.present_at(0));
+        assert!(result.fields[3].1.same(&mixed));
+        handle.dot_insert("v", number("7"));
+        let row = result.materialize_row(1).to_value();
+        assert_eq!(row["dynamic"], json!({"v":7}));
+        assert_eq!(row["mixed"], row["dynamic"]);
+        assert_eq!(row["nested"]["keep"], row["dynamic"]);
+    }
+
+    #[test]
+    fn only_complete_uniform_receivers_can_lend_their_member_columns() {
+        use crate::compiled::runtime::Domain as Rows;
+        use zen_types::variable::{Shape, VariableMap};
+        let key = Symbol::from("k");
+        let shape = Shape::of([&key]);
+        let object = |values: Vec<Variable>| {
+            Variable::from_object(VariableMap::from_shape(shape.clone(), values))
+        };
+        let valid = object(vec![Variable::Null]);
+        let cells = Leaf::Any(Rc::from([valid.clone(), object(vec![number("2")])]));
+        let fields = Rows::bind_receiver(&cells, None).unwrap();
+        assert!(fields.fields[0].1.present_at(0));
+        assert!(matches!(fields.fields[0].1.materialize(0), Variable::Null));
+        assert!(!fields.materialize_field("absent").present_at(0));
+        assert!(Rows::bind_receiver(&cells.pick(&Rc::from([1, 0])), None).is_none());
+        assert!(Rows::bind_receiver(&masked(cells, vec![1]), None).is_none());
+        for invalid in [
+            Variable::Null,
+            number("1"),
+            object(vec![]),
+            object(vec![Variable::Null, number("3")]),
+            json!({"different":1}).into(),
+        ] {
+            let mixed = Leaf::Any(Rc::from([valid.clone(), invalid]));
+            assert!(Rows::bind_receiver(&mixed, None).is_none());
+        }
+        for invalid in [
+            Variable::from_object(VariableMap::from_shape(
+                Shape::of([&key, &key]),
+                [number("1"), number("2")],
+            )),
+            json!({"k.x":1}).into(),
+        ] {
+            assert!(Rows::bind_receiver(&Leaf::Any(Rc::from([invalid])), None).is_none());
+        }
+    }
+
+    #[test]
+    fn a_patch_reuses_only_its_own_receiver_and_keeps_unchanged_handles() {
+        use crate::compiled::runtime::Domain as Rows;
+        let old = Variable::from(json!({"k":1,"inside":[7],"nullable":null}));
+        let other = Variable::from(json!({"k":1,"inside":[8],"nullable":null}));
+        let source = Leaf::Any(Rc::from([old.clone(), old.clone()]));
+        let fields = Rows::bind_receiver(&source, None).unwrap();
+        let opened = [Opened::new(source.clone(), Object::record(fields))];
+        let base = Data::from_fields(
+            2,
+            vec![
+                ("a".into(), source),
+                (
+                    "b".into(),
+                    Leaf::Any(Rc::from([other.clone(), other.clone()])),
+                ),
+            ],
+        );
+        let values = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+        let patch = Data::from_fields(
+            2,
+            vec![("a.k".into(), values.clone()), ("b.k".into(), values)],
+        );
+        inspect::record_columns();
+        let result = base.clone().patch_opened(&patch, &opened);
+        let work = inspect::columns();
+        for event in [
+            Domain("member receiver merges reused", 2),
+            Domain("object receivers opened", 2),
+        ] {
+            assert_eq!(work.iter().filter(|e| **e == event).count(), 1, "{work:?}");
+        }
+        assert_eq!(
+            work.iter()
+                .filter(|e| **e == Domain("field dense numeric comparisons", 2))
+                .count(),
+            2,
+            "{work:?}"
+        );
+        for row in 0..2 {
+            let value = result.materialize_row(row);
+            let expected = base
+                .materialize_row(row)
+                .patch_value(&patch.materialize_row(row));
+            assert_eq!(
+                serde_json::to_string(&value).unwrap(),
+                serde_json::to_string(&expected).unwrap()
+            );
+            for (name, before) in [("a", &old), ("b", &other)] {
+                let after = value.dot(name).unwrap();
+                assert_eq!(
+                    Rc::ptr_eq(&before.as_object().unwrap(), &after.as_object().unwrap()),
+                    row == 0
+                );
+                assert!(Rc::ptr_eq(
+                    &before.dot("inside").unwrap().as_array().unwrap(),
+                    &after.dot("inside").unwrap().as_array().unwrap(),
+                ));
+            }
+        }
+        assert_eq!(old.to_value()["k"], 1);
+        assert_eq!(other.to_value()["k"], 1);
     }
 
     #[test]
@@ -883,6 +1238,156 @@ mod tests {
     }
 
     #[test]
+    fn dense_receiver_words_preserve_both_prefixes_and_equal_decimal_forms() {
+        use crate::compiled::leaf::{Array, Store};
+
+        for replace_prefix in [false, true] {
+            let mut before = vec![10; 130];
+            let mut after = vec![1; 130];
+            let mut prior = vec![1; 130];
+            let mut next = vec![0; 130];
+            if replace_prefix {
+                after[..64].fill(2);
+            }
+            for i in [65, 127, 129] {
+                after[i] = 3;
+            }
+            // Identical raw scales do not imply exact unboxed values
+            // when Lane has to truncate a foreign scale.
+            before[66] = 20;
+            after[66] = 21;
+            prior[66] = 29;
+            next[66] = 29;
+            let old = Leaf::typed(Array::parts(
+                Store::Scaled {
+                    mant: before,
+                    scale: prior,
+                },
+                None,
+                130,
+            ));
+            let patch = Leaf::input(
+                Column::new(Values::Scaled {
+                    mant: &after,
+                    scale: &next,
+                }),
+                130,
+            );
+            // Simulate a sibling which already changed three receivers.
+            let mut changed = [1, 8, 1];
+            inspect::record_columns();
+            let merged = Data::merge_member(Some(&old), &patch, None, Some(&mut changed), &[]);
+            let work = inspect::columns();
+            assert!(work.contains(&Domain("field dense numeric comparisons", 130)));
+            assert!(work.contains(&Domain("field dense change words", 3)));
+            assert!(work.contains(&Domain("field routed rows", 130)));
+            assert!(merged.same_positions());
+            assert_eq!(
+                changed,
+                [if replace_prefix { u64::MAX } else { 1 }, (1 << 63) | 10, 3]
+            );
+            for row in 0..130 {
+                let a = old.materialize(row);
+                let b = patch.materialize(row);
+                let Variable::Number(want) = (if a == b { a } else { b }) else {
+                    panic!()
+                };
+                let Variable::Number(got) = merged.value.materialize(row) else {
+                    panic!()
+                };
+                assert_eq!(got.serialize(), want.serialize(), "row {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_number_over_dynamic_cells_never_opens_containers() {
+        let next = [Decimal::from(2); 6];
+        let list = Variable::from(json!([1, 2]));
+        let old = Leaf::Any(Rc::from([
+            list.clone(),
+            number("2.00"),
+            Variable::Null,
+            Variable::Bool(true),
+            Variable::from(json!("2")),
+            Variable::empty_object(),
+        ]));
+        let patch = Leaf::input(Column::new(Values::Dec(&next)), 6);
+        let mut changed = [0];
+        let handle = list.as_array().unwrap();
+        let held = handle.borrow_mut();
+        inspect::record_columns();
+        let merged = Data::merge_member(Some(&old), &patch, None, Some(&mut changed), &[]);
+        let work = inspect::columns();
+        drop(held);
+        assert_eq!(changed, [0b111101]);
+        assert!(merged.same_positions());
+        assert!(work.contains(&Domain("field dense dynamic comparisons", 6)));
+        assert!(!work.iter().any(|event| matches!(
+            event,
+            Domain(
+                "field merge masks"
+                    | "field packed comparisons"
+                    | "field scalar comparisons"
+                    | "field value comparisons",
+                _
+            )
+        )));
+        for row in 0..6 {
+            let Variable::Number(n) = merged.value.materialize(row) else {
+                panic!()
+            };
+            assert_eq!(n, next[row]);
+            assert_eq!(n.scale(), if row == 1 { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn only_complete_unmasked_direct_buffers_prove_numeric_replacement() {
+        use zen_expression::lane::Decimal128;
+
+        let foreign = Decimal128::new(&[2, i128::MAX], 0);
+        let old = Leaf::input(Column::new(Values::I64(&[1, 2])), 2);
+        let short = Leaf::input(
+            Column::new(Values::Scaled {
+                mant: &[1, 2],
+                scale: &[0],
+            }),
+            2,
+        );
+        for other in [
+            short.clone(),
+            Leaf::input(Column::new(Values::I64(&[2])), 2),
+            Leaf::input(Column::new(Values::Decimal128(&foreign)), 2),
+            Leaf::input(Column::new(Values::Strs(&["1", "2"])), 2),
+            Leaf::input(Column::new(Values::Date(&[None, None])), 2),
+            Leaf::input(
+                Column::new(Values::Bool {
+                    bits: &[1],
+                    offset: 0,
+                }),
+                2,
+            ),
+            Leaf::input(Column::with_validity(Values::I64(&[1, 2]), &[2], 1), 2),
+            old.pick(&Rc::from([1, 0])),
+            masked(old.clone(), vec![2]),
+        ] {
+            let mut changed = [2];
+            assert!(MergeResult::numeric(&old, &other, Some(&mut changed)).is_none());
+            assert!(MergeResult::numeric(&other, &old, Some(&mut changed)).is_none());
+            assert_eq!(changed, [2]);
+        }
+        // A truncated cell is a present null, so it deletes an existing
+        // value unless this is the first predecessor for the row.
+        for first in [0, 2] {
+            let merged = Data::merge_field(Some(&old), &short, Some(&[first]));
+            assert!(merged.value.present_at(0));
+            assert_eq!(merged.value.present_at(1), first != 0);
+            assert_eq!(merged.value.materialize(1), Variable::Null);
+        }
+    }
+
+    #[test]
     fn common_container_storage_is_not_always_shared_object_identity() {
         let children = [Variable::Null];
         let fields = [("n", Column::new(Values::Any(&children)))];
@@ -979,6 +1484,241 @@ mod tests {
         )))
     }
 
+    fn plain(values: &[&str]) -> Leaf<'static> {
+        let rows = values.len();
+        crate::compiled::leaf::List::leaf(
+            Leaf::Any(values.iter().map(|n| number(n)).collect()),
+            (0..=rows as i32).collect(),
+            Bits::ones(rows).into(),
+        )
+    }
+
+    #[test]
+    fn long_list_rewrites_visit_only_surviving_sources_at_capture() {
+        let rows = 20;
+        let mut current = records(vec![number("1.00"); rows]);
+        let first = current.clone();
+        let mut expected = vec![1; rows];
+        let mut stale = None;
+        let mut visits = 0;
+        inspect::record_columns();
+        for step in 0..600 {
+            let row = 1 + step % (rows - 1);
+            expected[row] = step + 2;
+            let next = records(vec![number(&(step + 2).to_string()); rows]);
+            if step == 0 {
+                let Leaf::Records(list) = &next else { panic!() };
+                stale = Some(Rc::downgrade(list));
+            }
+            current = Data::field(Some(&current), &masked(next, vec![1 << row]));
+            let Leaf::Stitched(route) = &current else {
+                panic!()
+            };
+            assert!(route.aligned_lists());
+            let sources = route.parts().0;
+            assert_eq!(sources.len(), (step + 2).min(rows));
+            assert!(sources.iter().all(|s| matches!(s, Leaf::Records(_))));
+            visits += sources.len();
+            let snapshot = current.freeze_with(|_, value| value);
+            assert!(snapshot.same(&current));
+        }
+        let log = inspect::columns();
+        let units = |name| {
+            log.iter()
+                .filter_map(|event| match event {
+                    Domain(op, count) if *op == name => Some(*count),
+                    _ => None,
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(units("aligned list sources"), visits);
+        assert_eq!(units("identity dynamic cells inspected"), 0);
+        assert!(units("identity row cells inspected") <= 600 * rows);
+        assert_eq!(units("field routed rows"), 600 * rows);
+        assert_eq!(units("record item objects"), 0);
+        assert!(stale.unwrap().upgrade().is_none());
+        for (row, n) in expected.into_iter().enumerate() {
+            assert_eq!(current.materialize(row), Variable::from(json!([{"v": n}])));
+            assert_eq!(current.origin(row).unwrap().1, row);
+        }
+        let owner = Rc::new(());
+        let retained = first.lane_value(&owner, 0, None).as_array().unwrap();
+        let winner = current.lane_value(&owner, 0, None).as_array().unwrap();
+        assert!(Rc::ptr_eq(&retained, &winner));
+        let Variable::Number(n) = winner.borrow()[0].dot("v").unwrap() else {
+            panic!()
+        };
+        assert_eq!(n.scale(), 2);
+    }
+
+    #[test]
+    fn aligned_history_keeps_late_loans_and_cold_captures_keep_the_old_values() {
+        use crate::compiled::leaf::{List, ListMask};
+
+        // The final row is present null. The preceding one is absent.
+        let base = List::packed(
+            Leaf::Any(vec![number("1"); 4].into()),
+            Rc::from([0, 1, 2, 3, 4, 4]),
+            ListMask::bind(vec![15], &Leaf::nulls(5)),
+        );
+        let original = masked(base.clone(), vec![0b10111]);
+        let next = plain(&["1", "2", "3", "4", "5"]);
+        let history = Data::field(Some(&original), &masked(next.clone(), vec![3]));
+        let mut current = history.clone();
+        let cold = history.freeze_with(|_, value| value);
+        for i in 0..128 {
+            let patch = plain(&["1", "2", if i % 2 == 0 { "7" } else { "8" }, "4", "5"]);
+            current = Data::field(Some(&current), &masked(patch, vec![4]));
+        }
+        assert_eq!(current.presence(5), Some(vec![0b10111]));
+        assert_eq!(current.valued(5), vec![7]);
+        assert!(current.origin(3).is_none());
+        assert!(current.present_at(4) && current.null(4));
+        let owner = Rc::new(());
+        let held = history.lane_value(&owner, 0, None).as_array().unwrap();
+        held.borrow_mut().push(number("7"));
+        assert!(Rc::ptr_eq(
+            &held,
+            &current.lane_value(&owner, 0, None).as_array().unwrap()
+        ));
+        assert_eq!(base.materialize(0).to_value(), json!([1, 7]));
+        assert_eq!(cold.materialize(0).to_value(), json!([1]));
+        let captured = current.freeze_with(|_, value| value);
+        held.borrow_mut().clear();
+        next.lane_value(&owner, 1, None)
+            .as_array()
+            .unwrap()
+            .borrow_mut()
+            .clear();
+        assert_eq!(captured.materialize(0).to_value(), json!([1, 7]));
+        assert_eq!(captured.materialize(1).to_value(), json!([2]));
+        assert_eq!(history.materialize(1).to_value(), json!([]));
+        assert_eq!(history.materialize(2).to_value(), json!([1]));
+        assert_eq!(current.materialize(2).to_value(), json!([8]));
+        let deleted = Data::field(Some(&current), &masked(Leaf::nulls(5), vec![2]));
+        let Leaf::Stitched(route) = &deleted else {
+            panic!()
+        };
+        assert!(!route.parts().0.iter().any(|part| part.same(&next)));
+        assert_eq!(deleted.presence(5), Some(vec![0b10101]));
+        let dense = deleted.materialize_column();
+        assert!(!dense.valid(1) && !dense.valid(3));
+        assert!(dense.valid(4) && dense.null(4));
+        let Values::Any(cells) = dense.values else {
+            panic!()
+        };
+        assert_eq!(cells[1], Variable::Null);
+        assert_eq!(cells[3], Variable::Null);
+    }
+
+    #[test]
+    fn aligned_captures_detach_only_the_winning_handles() {
+        let hidden = Variable::from(json!({"private": true}));
+        let live = Variable::from(json!({"n": 7}));
+        let cold = records(vec![number("1"), hidden.clone(), number("3")]);
+        let hot = records(vec![hidden.clone(), live.clone(), hidden]);
+        let Leaf::Records(directory) = &hot else {
+            panic!()
+        };
+        let retired = Rc::downgrade(directory);
+        let route = Leaf::stitched(vec![cold, hot], Rc::from([(0, 0), (1, 1), (0, 2)]));
+        let data = Data::one("v".into(), route);
+        inspect::record_columns();
+        let observation = data.fields[0].1.freeze_with(|_, value| value);
+        let history = data.clone().private();
+        let snapshot = data.snapshot();
+        let log = inspect::columns();
+        assert!(!log
+            .iter()
+            .any(|event| { matches!(event, Domain("identity dynamic cells inspected", _)) }));
+        assert!(log.contains(&Domain("snapshot cells adapted", 1)));
+        assert!(log.contains(&Domain("history detached cells", 1)));
+        let mut output = data;
+        output.isolate_output(&[]);
+        assert!(retired.upgrade().is_none());
+        live.dot_insert("n", number("9"));
+        for frozen in [
+            &observation,
+            &history.fields[0].1,
+            &snapshot.fields[0].1,
+            &output.fields[0].1,
+        ] {
+            let dense = frozen.materialize_column();
+            assert_eq!(dense.variable(0).to_value(), json!([{"v": 1}]));
+            assert_eq!(dense.variable(1).to_value(), json!([{"v": {"n": 7}}]));
+            assert_eq!(dense.variable(2).to_value(), json!([{"v": 3}]));
+        }
+    }
+
+    #[test]
+    fn repeated_weave_retains_its_future_secondary_loan_after_a_partial_write() {
+        let source = plain(&["1", "2", "3"]);
+        let earlier = Leaf::stitched(vec![source.clone()], Rc::from([(0, 0), (0, 0), (0, 2)]));
+        let current = Data::field(Some(&earlier), &plain(&["1", "1", "4"]));
+        let Leaf::Stitched(route) = &current else {
+            panic!()
+        };
+        assert!(!route.aligned_lists());
+        assert!(route.parts().0[0].same(&earlier));
+        let owner = Rc::new(());
+        let primary = earlier.lane_value(&owner, 1, None).as_array().unwrap();
+        let secondary = current.lane_value(&owner, 0, None).as_array().unwrap();
+        assert!(!Rc::ptr_eq(&primary, &secondary));
+        secondary.borrow_mut().clear();
+        assert_eq!(earlier.materialize(0).to_value(), json!([]));
+        assert_eq!(source.materialize(0).to_value(), json!([1]));
+        assert_eq!(current.materialize(1).to_value(), json!([1]));
+        assert_eq!(current.materialize(2).to_value(), json!([4]));
+    }
+
+    #[test]
+    fn equal_physical_keys_do_not_hide_distinct_gather_edits() {
+        use crate::compiled::leaf::{Dated, Dating};
+
+        struct Pass;
+        impl Dating for Pass {
+            fn convert(&self, _: &Variable) -> Option<Variable> {
+                None
+            }
+
+            fn within(&self, _: &str) -> Option<Rc<dyn Dating>> {
+                None
+            }
+        }
+
+        let raw = plain(&["1", "2"]);
+        let dated = Dated::leaf(raw.clone(), 2, Rc::new(Pass));
+        let Leaf::Dated(declaration) = &dated else {
+            panic!()
+        };
+        let _ = declaration.dense();
+        let object = Object::record(Data::one("a".into(), raw.clone()));
+        let owner = Rc::new(());
+        let rows: Rc<[usize]> = Rc::from([0, 1]);
+        for base in [&raw, &object, &dated] {
+            let array = |value: Variable| {
+                let items = if value.is_object() {
+                    value.dot("a").unwrap()
+                } else {
+                    value
+                };
+                items.as_array().unwrap()
+            };
+            let left = base.pick(&rows);
+            let right = base.pick(&rows);
+            array(left.lane_value(&owner, 0, None)).borrow_mut().clear();
+            let old = array(left.lane_value(&owner, 1, None));
+            let new = array(right.lane_value(&owner, 0, None));
+            let result = Data::field(Some(&left), &right);
+            assert!(Rc::ptr_eq(&new, &array(result.materialize(0))));
+            assert!(Rc::ptr_eq(&old, &array(result.materialize(1))));
+            if let Leaf::Stitched(route) = &result {
+                assert!(!route.aligned_lists());
+            }
+            assert_eq!(array(left.materialize(0)).borrow().len(), 0);
+        }
+    }
+
     #[test]
     fn consecutive_dotted_returns_forward_the_packed_list_operands() {
         let base = Data::one(
@@ -1057,6 +1797,31 @@ mod tests {
                     "row {row}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn list_collision_checks_stored_arity_before_looking_up_a_native_field() {
+        use zen_types::variable::{Shape, VariableMap};
+        let keys = [Symbol::from("other"), Symbol::from("x")];
+        let short = Variable::from_object(VariableMap::from_shape(Shape::of(&keys), [number("9")]));
+        let fields = [("x", Column::new(Values::I64(&[9])))];
+        let items = Column::new(Values::Struct {
+            fields: &fields,
+            len: 1,
+        });
+        let previous = Leaf::Any(Rc::from([Variable::from_array(vec![short])]));
+        let stored = Leaf::Any(Rc::from([Variable::from(json!([{"x":9}]))]));
+        let native = Leaf::input(
+            Column::new(Values::List {
+                offsets: &[0, 1],
+                child: (&items).into(),
+            }),
+            1,
+        );
+        for incoming in [&stored, &native] {
+            let merged = Data::field(Some(&previous), incoming);
+            assert_eq!(merged.materialize(0).to_value(), json!([{"x":9}]));
         }
     }
 

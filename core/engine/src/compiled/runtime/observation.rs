@@ -1,12 +1,16 @@
 //! A trace is indexed by request, but its values stay in the domain that
 //! produced them. Freeze escaping handles here. Only a reader of the trace
 //! needs a graph record, including for intermediate results of a fused wire.
+use super::events::Payload;
 use super::*;
 use crate::compiled::core::list::Offsets;
-use crate::compiled::leaf::{Bits, Leaf, ScalarSpan};
-use crate::compiled::merge::Merge;
+use crate::compiled::core::special::Specialized;
+use crate::compiled::leaf::{Bits, Leaf, ListRow, ScalarSpan};
+use crate::compiled::merge::{self, Merge};
 use ahash::{HashMap, HashSet};
+use std::sync::OnceLock;
 use zen_types::path::DotPath;
+use zen_types::variable::VariableMap;
 
 pub(super) fn movement(operation: &'static str, count: usize, width: usize) {
     Census::movement(operation, count, count.saturating_mul(width));
@@ -18,7 +22,7 @@ fn freeze<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
     if let Leaf::Dated(dated) = leaf {
         return dated.snapshot(freeze);
     }
-    leaf.freeze_with(|_, value| value)
+    leaf.freeze_stored()
 }
 
 // A policy write is observed before receiver publication. Immutable list
@@ -28,20 +32,25 @@ fn freeze<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
 pub(crate) enum Written {
     Value(Variable),
     List(ScalarSpan),
+    Records(Arc<crate::compiled::trace::RecordWrite>),
 }
 
 impl Written {
     pub(super) fn capture(leaf: &Leaf<'_>, row: usize) -> Self {
         match leaf.scalar_span(row) {
             Some(span) => Self::List(span),
-            None => Self::Value(leaf.materialize(row).deep_clone()),
+            None => crate::compiled::trace::RecordWrite::capture(leaf, row)
+                .map(Self::Records)
+                .unwrap_or_else(|| Self::Value(leaf.materialize(row).deep_clone())),
         }
     }
 
     fn frozen(leaf: &Leaf<'_>, row: usize) -> Self {
         match leaf.scalar_span(row) {
             Some(span) => Self::List(span),
-            None => Self::Value(leaf.materialize(row)),
+            None => crate::compiled::trace::RecordWrite::capture(leaf, row)
+                .map(Self::Records)
+                .unwrap_or_else(|| Self::Value(leaf.materialize(row))),
         }
     }
 
@@ -50,6 +59,7 @@ impl Written {
         match self {
             Self::Value(value) => value.clone(),
             Self::List(span) => Variable::from_array(span.iter().collect()),
+            Self::Records(rows) => rows.variable(),
         }
     }
 
@@ -87,12 +97,61 @@ impl<'a> Results<'a> {
         }
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = Variable> + use<'_, 'a> {
+    pub(crate) fn observed<'s>(
+        &'s self,
+        reader: &'s mut Reader,
+    ) -> impl Iterator<Item = Variable> + use<'s, 'a> {
         self.columns
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|leaf| leaf.materialize(self.row))
+            .map(move |leaf| reader.cell(leaf, self.row))
+    }
+
+    // Probes and shared publications can use the same frozen cells.
+    // Check the exact occurrence and the entire flat write, including
+    // holes. A committed collision or a different base needs the reader.
+    pub(crate) fn published(
+        &self,
+        output: &Sample<'a>,
+        input: &Sample<'a>,
+        keys: &[(Key, Key)],
+        patch: bool,
+    ) -> bool {
+        let (view, row) = output.origin();
+        let Some(columns) = self.columns.as_deref() else {
+            return false;
+        };
+        if row != self.row || columns.len() != keys.len() {
+            return false;
+        }
+        let data = match view.0.as_deref() {
+            Some(Source::Columns(data)) if !patch => data,
+            Some(Source::Patch(base, data, merged))
+                if patch && merged.is_empty() && base.at(row).same_occurrence(input) =>
+            {
+                data
+            }
+            Some(Source::Overlay(base, value)) if patch && base.at(row).same_occurrence(input) => {
+                let Some(Source::Columns(data)) = value.0.as_deref() else {
+                    return false;
+                };
+                data
+            }
+            _ => return false,
+        };
+        row < data.rows
+            && data.order.is_none()
+            && data.nulls.is_none()
+            && data.fields.len() == keys.len()
+            && data
+                .fields
+                .iter()
+                .zip(keys)
+                .zip(columns)
+                .all(|(((key, leaf), (_, name)), cell)| {
+                    key == name && leaf.same(cell) && leaf.present_at(row)
+                })
     }
 
     pub(super) fn writes(&self) -> impl Iterator<Item = Written> + use<'_, 'a> {
@@ -251,6 +310,72 @@ impl<'a> View<'a> {
         self.0.is_some()
     }
 
+    // The linked plain names use exactly the same freeze as Results.
+    // Share the immutable leaves only. Publication still owns the live
+    // fields, and the caller applies the ordinary overlay and merge.
+    pub(super) fn results(&self, step: &LinkedStep, raw: &Data<'a>, columns: &[Leaf<'a>]) -> Self {
+        debug_assert!(matches!(step.plan.view, plan::ResultView::Results));
+        let names = step.action.op.columns_written();
+        if raw.fields.len() != columns.len()
+            || names.len() != columns.len()
+            || columns.iter().any(|leaf| leaf.len() != raw.rows)
+        {
+            return Self::default();
+        }
+        if step.action.publish.mode == Write::Patch && !self.fresh_roots(raw) {
+            return Self::default();
+        }
+        movement(
+            "trace shared result fields",
+            columns.len(),
+            size_of::<(Key, Leaf)>(),
+        );
+        Self::new(Source::Columns(Data::from_fields(
+            raw.rows,
+            names.iter().cloned().zip(columns.iter().cloned()).collect(),
+        )))
+    }
+
+    // V1 prices edits using retained handles. Even an equal empty array
+    // inside a colliding object can change the chosen edit. Prove fresh
+    // roots on the complete frozen input, including any wider caller view.
+    fn fresh_roots(&self, raw: &Data<'a>) -> bool {
+        let mut base = self;
+        // Child date normalization preserves root names. A prefixed call
+        // changes only its named root. Bound this walk independently of
+        // the number of preceding calls and never inspect their payloads.
+        for _ in 0..4 {
+            base = match base.0.as_deref() {
+                Some(Source::Child(parent)) => parent,
+                Some(Source::Overlay(parent, patch)) => {
+                    let Some(Source::Prefix(_, path)) = patch.0.as_deref() else {
+                        return false;
+                    };
+                    if !DotPath::plain(path)
+                        || path.as_ref() == "$nodes"
+                        || raw.fields.last_slot(path).is_some()
+                    {
+                        return false;
+                    }
+                    parent
+                }
+                _ => break,
+            };
+        }
+        let Some(Source::Columns(data)) = base.0.as_deref() else {
+            return false;
+        };
+        data.rows == raw.rows
+            && data.nulls.is_none()
+            && data.order.is_none()
+            && data.fields.plain_trace_fields()
+            && data.fields.record_layout()
+            && raw
+                .fields
+                .iter()
+                .all(|(key, _)| data.fields.last_slot(key).is_none())
+    }
+
     pub fn pick(&self, rows: Option<&Rc<[usize]>>) -> Self {
         match rows.filter(|_| self.present()) {
             Some(at) => Self::new(Source::Pick(self.clone(), at.clone())),
@@ -329,6 +454,7 @@ impl<'a> View<'a> {
         parent: Data<'a>,
         output: &Data<'a>,
         visible: Option<&bindings::Projection>,
+        opened: &[data::Opened<'a>],
     ) -> Data<'a> {
         let mut collisions = HashSet::default();
         for (key, value) in &output.fields {
@@ -343,7 +469,7 @@ impl<'a> View<'a> {
                 }
             }
         }
-        let result = parent.into_patch(output);
+        let result = parent.patch_opened(output, opened);
         if !collisions.is_empty() {
             let committed = result
                 .fields
@@ -530,7 +656,271 @@ fn ranked_value(field: &Ranked<'_>, row: usize) -> Option<Variable> {
     position(&field.2, row).map(|_| field.1.materialize(row))
 }
 
+// A projected branch uses real edge masks instead of insertion ranks.
+// Preserve duplicate edges: even two occurrences of the same object can
+// require a merge. The first live edge alone is insufficient.
+fn only_edge<'s, 'a>(
+    parts: &'s [(View<'a>, Option<Rc<[u64]>>)],
+    row: usize,
+) -> Option<&'s View<'a>> {
+    let mut active = parts
+        .iter()
+        .filter(|(_, mask)| mask.as_ref().is_none_or(|bits| Bits::get(bits, row)));
+    let (edge, _) = active.next()?;
+    active.next().is_none().then_some(edge)
+}
+
+// A public from_shape record can be wider than a map grown by ordinary
+// insertions, or contain repeated keys. Ask the same empty-base merge
+// planner as join_value. A spill or duplicate rejects its shaped plan.
+// Cache only immutable layout evidence, never the candidate or its cells.
+fn preserves_ending(fields: &VariableMap) -> bool {
+    thread_local! {
+        static ENDINGS: std::cell::RefCell<Specialized<u64, bool, 128>> =
+            std::cell::RefCell::new(Default::default());
+    }
+    let Some((shape, values)) = fields.slots() else {
+        return false;
+    };
+    // Value count is independent of the public shape. Checking iter()
+    // would see only the common prefix of keys and values.
+    if shape.len() != values.len()
+        || values
+            .iter()
+            .any(|v| matches!(v, Variable::Null | Variable::Dynamic(_)))
+    {
+        return false;
+    }
+    ENDINGS.with_borrow_mut(|cache| {
+        cache.get_or_insert_with(&shape.id(), || {
+            movement("trace ending layouts bound", 1, 0);
+            let empty = VariableMap::new();
+            match empty.merge_cow(fields, |_, _| unreachable!("empty base")) {
+                Some(Some(result)) => result.shape_id() == Some(shape.id()),
+                Some(None) => shape.is_empty(),
+                None => false,
+            }
+        })
+    })
+}
+
+// An irregular shell still needs the normal commit to repair its arity.
+// Occupied slots are replaced independently of live shape transitions.
+fn ordinary_commit(fields: &VariableMap) -> bool {
+    fields
+        .shape()
+        .is_none_or(|shape| shape.len() == fields.len())
+}
+
+// Both growing and reserved maps use the same spill boundary. Bind the
+// first dictionary width once, stopping at the first actual spill rather
+// than reserving a trace's (potentially enormous) physical directory.
+static FIRST_SPILL: OnceLock<usize> = OnceLock::new();
+
+impl Reader {
+    pub(crate) fn dictionary(width: usize) -> bool {
+        width
+            >= *FIRST_SPILL.get_or_init(|| {
+                let mut probe = VariableMap::new();
+                while probe.shape().is_some() {
+                    let next = probe.len();
+                    probe.insert_new_str(itoa::Buffer::new().format(next), Variable::Null);
+                }
+                probe.len()
+            })
+    }
+}
+
+// Only a shrinking ranked dictionary can need its insertion order restored.
+// Its keys are unique, so the first natural spill while reinserting them
+// proves the minimum dictionary width for every such reconstruction. Keep
+// only that width. A spill leaves the original dictionary intact.
+fn restore_ranked_shape(result: &mut VariableMap, first_spill: &OnceLock<usize>) {
+    if first_spill
+        .get()
+        .is_some_and(|&width| result.len() >= width)
+    {
+        return;
+    }
+    let mut rebuilt = VariableMap::new();
+    let mut visited = 0;
+    for (key, value) in result.iter() {
+        visited += 1;
+        rebuilt.insert_new(key.clone(), value.shallow_clone());
+        if rebuilt.shape().is_none() {
+            let _ = first_spill.set(rebuilt.len());
+            break;
+        }
+    }
+    movement(
+        "trace ranked dictionary entries visited",
+        visited,
+        size_of::<Variable>(),
+    );
+    if rebuilt.shape().is_some() {
+        movement("trace ranked dictionary rebuilds", 1, 0);
+        *result = rebuilt;
+    }
+}
+
+// A committed root can override even a single live edge. Compare its
+// frozen register against the *actual* input, including absence, numeric
+// form and container identity. No dynamic equality or recursive merge.
+fn unchanged_roots(value: &Variable, writes: &[(Key, Leaf<'_>)], row: usize) -> bool {
+    let Variable::Object(object) = value else {
+        return false;
+    };
+    let fields = object.borrow();
+    if !ordinary_commit(&fields) {
+        return false;
+    }
+    writes.iter().all(|(key, leaf)| {
+        if !DotPath::plain(key) || key.as_ref() == "$nodes" {
+            return false;
+        }
+        let old = crate::compiled::trace::native::Members::first(&fields, key);
+        if !leaf.present_at(row) {
+            return old.is_none();
+        }
+        let Some(old) = old else { return false };
+        let next = leaf.materialize(row);
+        match (old, &next) {
+            (Variable::Number(a), Variable::Number(b)) => a.serialize() == b.serialize(),
+            (Variable::Array(a), Variable::Array(b)) => Rc::ptr_eq(a, b),
+            (Variable::Object(a), Variable::Object(b)) => Rc::ptr_eq(a, b),
+            (Variable::Null, Variable::Null) => true,
+            _ => scalar(old, &next),
+        }
+    })
+}
+
+fn plain_scope(data: &Data<'_>, at: usize) -> bool {
+    at < data.rows
+        && data.order.is_none()
+        && !data.nulls.as_ref().is_some_and(|bits| Bits::get(bits, at))
+        && data.fields.plain_trace_fields()
+        && data.fields.record_layout()
+}
+
+// A mapped return can be captured as a column before the output prefix
+// is applied. Only a sole unnamed field supplies the row itself. A named
+// member, even one containing a list, would produce an object instead.
+fn sole_root<'s, 'a>(data: &'s Data<'a>, row: usize) -> Option<&'s Leaf<'a>> {
+    let [(name, leaf)] = data.fields.as_slice() else {
+        return None;
+    };
+    (name.is_empty()
+        && data.order.is_none()
+        && row < data.rows
+        && row < leaf.len()
+        && !data.nulls.as_ref().is_some_and(|bits| Bits::get(bits, row)))
+    .then_some(leaf)
+}
+
+// A routed table can be selected into a new record directory. Verify
+// the actual item span, masks and ordered payloads, including duplicate
+// insertion slots. Never compare opaque handles or call a dynamic value.
+fn same_records<'a>(
+    left: &crate::compiled::leaf::Records<'a>,
+    row: usize,
+    right: &crate::compiled::leaf::Records<'a>,
+    at: usize,
+) -> bool {
+    let mut items = 0;
+    let mut cells = 0;
+    let matched = (|| {
+        let (Some((a, b)), Some((x, y))) = (left.range(row), right.range(at)) else {
+            return false;
+        };
+        let (l, r) = (left.ordered_fields(), right.ordered_fields());
+        if b - a != y - x || l.len() != r.len() {
+            return false;
+        }
+        let (ln, rn) = (left.nulls(), right.nulls());
+        let null = |i| ln.as_ref().is_some_and(|mask| Bits::get(mask, i));
+        if (a..b).zip(x..y).any(|(i, j)| {
+            items += 1;
+            null(i) != rn.as_ref().is_some_and(|m| Bits::get(m, j))
+        }) {
+            return false;
+        }
+        l.iter().zip(r).all(|((key, left, lm), (name, right, rm))| {
+            key == name
+                && (a..b).zip(x..y).all(|(i, j)| {
+                    cells += 1;
+                    let live = Bits::get(lm, i);
+                    null(i)
+                        || live == Bits::get(rm, j)
+                            && (!live
+                                || i == j && left.same(right)
+                                || left.scalar_equal(i, right, j) == Some(true))
+                })
+        })
+    })();
+    Census::domain("trace routed records compared", 1, 0);
+    Census::domain("trace routed record items inspected", items, 0);
+    Census::domain("trace routed record cells inspected", cells, 0);
+    matched
+}
+
+fn same_column<'a>(x: &Leaf<'a>, row: usize, y: &Leaf<'a>, at: usize) -> bool {
+    if row == at && x.same(y) {
+        return true;
+    }
+    if x.present_at(row) != y.present_at(at) {
+        return false;
+    }
+    match (x.origin(row), y.origin(at)) {
+        (None, None) => true,
+        // Freezing separates list loan directories. The same immutable
+        // span still describes both values unless a loan shadows it.
+        (Some((Leaf::List(l), i)), Some((Leaf::List(r), j))) => {
+            i == j
+                && Rc::ptr_eq(&l.offsets, &r.offsets)
+                && Rc::ptr_eq(l.parents.spans(), r.parents.spans())
+                && Rc::ptr_eq(l.parents.presence(), r.parents.presence())
+                && l.child.same(&r.child)
+                && x.lent_row(row).is_none()
+                && y.lent_row(at).is_none()
+        }
+        (Some((Leaf::Records(l), i)), Some((Leaf::Records(r), j))) => {
+            i == j && Rc::ptr_eq(l, r) || same_records(l, i, r, j)
+        }
+        (Some((l, i)), Some((r, j))) => {
+            i == j && l.same(r) || l.scalar_equal(i, r, j) == Some(true)
+        }
+        _ => false,
+    }
+}
+
 impl<'a> Sample<'a> {
+    // For disjoint result writes, a preceding list under one fresh root
+    // contributes only its name. The caller checks the object's arity,
+    // that the name is new, and that at least one old member survives.
+    pub(crate) fn list_base(&self) -> Option<(Self, &str)> {
+        let (view, row) = self.origin();
+        let view = match view.0.as_deref()? {
+            Source::Join(parts, false) => only_edge(parts, row)?,
+            _ => view,
+        };
+        let Source::Overlay(base, patch) = view.0.as_deref()? else {
+            return None;
+        };
+        let Source::Prefix(values, key) = patch.0.as_deref()? else {
+            return None;
+        };
+        let Source::Columns(data) = values.0.as_deref()? else {
+            return None;
+        };
+        if !DotPath::plain(key) || key.starts_with('$') {
+            return None;
+        }
+        match sole_root(data, row)?.origin(row)? {
+            (Leaf::List(_) | Leaf::Records(_), _) => Some((base.at(row), key)),
+            _ => None,
+        }
+    }
+
     // Two observer boundaries may have captured the same frozen registers
     // separately. A picked row is still the same cell. Resolve coordinates
     // before comparing identities and never infer inheritance from a subset
@@ -563,27 +953,171 @@ impl<'a> Sample<'a> {
             .fields
             .iter()
             .zip(&before.fields)
-            .all(|((a, x), (b, y))| {
-                a == b
-                    && x.present_at(row) == y.present_at(at)
-                    && match (x.origin(row), y.origin(at)) {
-                        (None, None) => true,
-                        // Freezing separates list loan directories. The same
-                        // immutable span still describes both values unless
-                        // a loan shadows it on either logical occurrence.
-                        (Some((Leaf::List(l), i)), Some((Leaf::List(r), j))) => {
-                            i == j
-                                && Rc::ptr_eq(&l.offsets, &r.offsets)
-                                && Rc::ptr_eq(l.parents.spans(), r.parents.spans())
-                                && Rc::ptr_eq(l.parents.presence(), r.parents.presence())
-                                && l.child.same(&r.child)
-                                && x.lent_row(row).is_none()
-                                && y.lent_row(at).is_none()
-                        }
-                        (Some((l, i)), Some((r, j))) => i == j && l.same(r),
-                        _ => false,
+            .all(|((a, x), (b, y))| a == b && same_column(x, row, y, at))
+    }
+
+    // A pass-through table can publish an entire Data or a prefix over
+    // the actual predecessor. For Data, prove every other member was
+    // preserved, including holes. Read the *committed* list on collisions.
+    // A reordered, opaque or overlapping scope needs the ordinary reader.
+    pub(crate) fn list_change<'s>(
+        &'s self,
+        prior: &'s Self,
+        key: &str,
+    ) -> Option<((&'s Leaf<'a>, usize), Option<(&'s Leaf<'a>, usize)>)> {
+        if key == "$nodes" || !DotPath::plain(key) {
+            return None;
+        }
+        let (view, row) = self.origin();
+        let (before, at) = prior.origin();
+        let Some(Source::Columns(old)) = before.0.as_deref() else {
+            return None;
+        };
+        if !plain_scope(old, at) {
+            return None;
+        }
+        let old_slot = old.fields.last_slot(key);
+        let previous = old_slot.and_then(|slot| {
+            let value = &old.fields[slot].1;
+            value.present_at(at).then_some((value, at))
+        });
+        let leaf = match view.0.as_deref()? {
+            Source::Columns(after) if plain_scope(after, row) => {
+                let slot = after.fields.last_slot(key)?;
+                if old.fields.len() + usize::from(old_slot.is_none()) != after.fields.len() {
+                    return None;
+                }
+                for (i, (name, value)) in after.fields.iter().enumerate() {
+                    if i == slot {
+                        continue;
                     }
-            })
+                    let (old_key, old_value) = old.fields.get(i)?;
+                    if name != old_key || !same_column(value, row, old_value, at) {
+                        return None;
+                    }
+                }
+                &after.fields[slot].1
+            }
+            Source::Overlay(base, patch) if base.at(row).inherits(prior) => {
+                let Source::Prefix(values, path) = patch.0.as_deref()? else {
+                    return None;
+                };
+                let Source::Columns(data) = values.0.as_deref()? else {
+                    return None;
+                };
+                if path.as_ref() != key {
+                    return None;
+                }
+                sole_root(data, row)?
+            }
+            _ => return None,
+        };
+        if !leaf.present_at(row) || leaf.lent_row(row).is_some() {
+            return None;
+        }
+        Some((leaf.origin(row)?, previous))
+    }
+
+    // A known object or list survives an ordinary sole-edge join intact.
+    // An ending or committed write needs a separate proof.
+    pub(crate) fn receives_container(&self, prior: &Self) -> bool {
+        let (view, row) = self.origin();
+        let Some(Source::Join(parts, false)) = view.0.as_deref() else {
+            return false;
+        };
+        only_edge(parts, row).is_some_and(|edge| edge.at(row).inherits(prior))
+    }
+
+    fn same_occurrence(&self, prior: &Self) -> bool {
+        let (a, i) = self.origin();
+        let (b, j) = prior.origin();
+        i == j && a.same(b)
+    }
+
+    // Check the silent ending against this caller's actual child terminal.
+    pub(crate) fn returns_results(&self, terminal: &Self) -> bool {
+        let (view, row) = self.origin();
+        let Some(Source::Join(parts, true)) = view.0.as_deref() else {
+            return false;
+        };
+        only_edge(parts, row).is_some_and(|edge| edge.at(row).same_occurrence(terminal))
+    }
+
+    // The current child stream has proved a non-null flat replacement
+    // with publishes(). Verify the insertion order and terminal edge while
+    // both samples are still open. Only the terminal needs to survive.
+    pub(crate) fn ends_results(&self, result: &Self) -> bool {
+        if !self.same_occurrence(result) {
+            let (view, row) = self.origin();
+            let Some(Source::Join(parts, false)) = view.0.as_deref() else {
+                return false;
+            };
+            if !only_edge(parts, row).is_some_and(|edge| edge.at(row).same_occurrence(result)) {
+                return false;
+            }
+        }
+        let (view, row) = result.origin();
+        match view.0.as_deref() {
+            Some(Source::Columns(_) | Source::Committed(..)) => true,
+            Some(Source::Ranked(_, fields, Ranks::Store)) => {
+                let mut last = None;
+                fields.iter().all(|(_, _, ranks)| {
+                    let Some(rank) = position(ranks, row) else {
+                        return false;
+                    };
+                    last.replace(rank).is_none_or(|prev| prev < rank)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    // The visible child terminal still precedes the silent ending.
+    // Only the caller can prove the result has no nullable top-level
+    // members. Follow that exact return through wrappers and item offsets.
+    pub(crate) fn returns_collection(
+        &self,
+        terminal: &Self,
+        inherited: Option<&Self>,
+        prefix: Option<&str>,
+        item: Option<(usize, usize)>,
+    ) -> bool {
+        let (mut view, mut row) = self.origin();
+        if let Some(input) = inherited {
+            let Some(Source::Overlay(base, patch)) = view.0.as_deref() else {
+                return false;
+            };
+            if prefix.is_none() || !base.at(row).inherits(input) {
+                return false;
+            }
+            view = patch;
+        }
+        if let Some(path) = prefix {
+            let Some(Source::Prefix(base, key)) = view.0.as_deref() else {
+                return false;
+            };
+            if path != key.as_ref() {
+                return false;
+            }
+            view = base;
+        }
+        if let Some((ordinal, count)) = item {
+            let Some(Source::Collected(items, offsets, valid)) = view.0.as_deref() else {
+                return false;
+            };
+            let range = offsets.range(row);
+            if !Bits::get(valid, row) || range.len() != count || ordinal >= count {
+                return false;
+            }
+            view = items;
+            row = range.start + ordinal;
+        }
+        let published = view.at(row);
+        let (owner, row) = published.origin();
+        if let Some(Source::Join(parts, true)) = owner.0.as_deref() {
+            return only_edge(parts, row).is_some_and(|edge| edge.at(row).inherits(terminal));
+        }
+        published.inherits(terminal)
     }
 
     // Columns from the actual event, before a structural outputPath and
@@ -592,7 +1126,7 @@ impl<'a> Sample<'a> {
     pub(crate) fn publication(
         &self,
         prior: &Self,
-    ) -> Option<(&[(Key, Leaf<'a>)], usize, Option<&str>, bool)> {
+    ) -> Option<(&super::layout::Fields<'a>, usize, Option<&str>, bool)> {
         let (view, row) = self.origin();
         let mut source = view.0.as_deref()?;
         let overlay = if let Source::Overlay(parent, patch) = source {
@@ -683,6 +1217,47 @@ impl<'a> Sample<'a> {
         }
     }
 
+    // A table-fed route can rejoin through several selected edges. If
+    // the actual input still equals the sole open output, the decoder
+    // inherits it. Plain scalar assignments then need only the changed
+    // registers. Any lost field or conflicting receiver rejects the proof.
+    pub(crate) fn scalar_patch(
+        &self,
+        prior: &Self,
+        values: &[Variable],
+        slot: impl Fn(&str) -> Option<usize>,
+    ) -> bool {
+        let (view, row) = self.origin();
+        let (base, at) = prior.origin();
+        let (Some(Source::Columns(after)), Some(Source::Columns(old))) =
+            (view.0.as_deref(), base.0.as_deref())
+        else {
+            return false;
+        };
+        if !plain_scope(after, row) || !plain_scope(old, at) {
+            return false;
+        }
+        let mut kept = 0;
+        let mut writes = 0;
+        for (name, leaf) in &after.fields {
+            let prior = old.fields.last_slot(name);
+            if let Some(i) = slot(name) {
+                if !leaf.present_at(row)
+                    || !values
+                        .get(i)
+                        .is_some_and(|v| scalar(&leaf.materialize(row), v))
+                {
+                    return false;
+                }
+                writes += 1;
+            } else if prior.is_none_or(|i| !same_column(leaf, row, &old.fields[i].1, at)) {
+                return false;
+            }
+            kept += usize::from(prior.is_some());
+        }
+        kept == old.fields.len() && writes == values.len()
+    }
+
     // The writer can inherit a flat result or a non-null root patch only
     // when the published fields agree with the raw result columns. Caller
     // proves distinct plain names and, for a patch, an object receiver.
@@ -767,17 +1342,197 @@ impl Sample<'_> {
 #[cfg(test)]
 mod tests;
 
+struct CachedList {
+    items: std::rc::Weak<std::cell::RefCell<Vec<Variable>>>,
+    patched: Option<usize>,
+}
+
+type ListCells = HashMap<ListRow, CachedList>;
+
 // A reader is private to one requested row. Input and output can name the
 // same version, including hundreds of outgoing edges from a single node.
 #[derive(Default)]
 pub(crate) struct Reader {
     project_aliases: bool,
     rows: HashMap<(*const (), usize), Variable>,
+    lists: Option<ListCells>,
+}
+
+// V1 treats pointer equality as a retained value. Two distinct copies
+// have that same effect only if diff sees a scalar and can unambiguously
+// traverse every member. In particular, [[]] has no retained leaf.
+fn diff_keeps(value: &Variable, remaining: &mut usize) -> Option<bool> {
+    *remaining = remaining.checked_sub(1)?;
+    let mut kept = false;
+    match value {
+        Variable::Array(items) => {
+            let items = items.borrow();
+            if items.len() > *remaining {
+                return None;
+            }
+            for item in items.iter() {
+                kept |= diff_keeps(item, remaining)?;
+            }
+        }
+        Variable::Object(fields) => {
+            let fields = fields.borrow();
+            if fields.len() > *remaining {
+                return None;
+            }
+            crate::compiled::trace::native::Members::bind(&fields)?;
+            for (_, field) in fields.iter() {
+                kept |= diff_keeps(field, remaining)?;
+            }
+        }
+        Variable::Null | Variable::Number(_) | Variable::String(_) | Variable::Bool(_) => {
+            kept = true
+        }
+        _ => return None,
+    }
+    Some(kept)
+}
+
+// Separate captures of a lent item can disagree even when all its
+// siblings are immutable. Compare only the captured slot, including
+// decimal form and key order. An opaque value never proves equivalence.
+// Bound total work even on deeply shared subgraphs. Exhaustion takes
+// the ordinary materialization path for this one parent.
+fn same_snapshot(left: &Variable, right: &Variable, remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match (left, right) {
+        (Variable::Array(a), Variable::Array(b)) => {
+            let (a, b) = (a.borrow(), b.borrow());
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(a, b)| same_snapshot(a, b, remaining))
+        }
+        (Variable::Object(a), Variable::Object(b)) => {
+            let (a, b) = (a.borrow(), b.borrow());
+            a.len() == b.len()
+                && ordinary_commit(&a)
+                && ordinary_commit(&b)
+                && a.shape().is_some() == b.shape().is_some()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((k, a), (l, b))| k == l && same_snapshot(a, b, remaining))
+        }
+        (Variable::Number(a), Variable::Number(b)) => a.serialize() == b.serialize(),
+        (Variable::Null, Variable::Null) => true,
+        _ => scalar(left, right),
+    }
 }
 
 impl Reader {
     pub(crate) fn get(&mut self, sample: &Sample<'_>) -> Variable {
         self.materialize(&sample.view, sample.row)
+    }
+
+    // A projected child and its callers may reach the same frozen array
+    // via raw results, a published record and a selected return. Only
+    // borrow arrays still owned by this request's read-only projection.
+    fn cell(&mut self, leaf: &Leaf<'_>, row: usize) -> Variable {
+        if !self.project_aliases
+            || matches!(
+                leaf,
+                Leaf::Any(_) | Leaf::Typed(_) | Leaf::Input(_) | Leaf::Joined(_)
+            )
+            || row >= leaf.len()
+        {
+            return leaf.materialize(row);
+        }
+        let Some((source, at)) = leaf.origin(row) else {
+            return Variable::Null;
+        };
+        match source {
+            Leaf::List(list) if !leaf.exposed_lists() => {
+                let Some((key, check)) = list.observed_row(at) else {
+                    return list.materialize(at);
+                };
+                let Some((a, b)) = list.range(at) else {
+                    return Variable::Null;
+                };
+                // A previous override must never leak back into the base
+                // or into a view patched at a different position.
+                if let Some(items) = self
+                    .lists
+                    .as_ref()
+                    .and_then(|m| m.get(&key))
+                    .filter(|entry| entry.patched.is_none() || entry.patched == check)
+                    .and_then(|entry| entry.items.upgrade())
+                {
+                    let same = items.borrow().len() == b - a
+                        && check.is_none_or(|slot| {
+                            items.borrow().get(slot).is_some_and(|old| {
+                                same_snapshot(old, &list.child.materialize(a + slot), &mut 64)
+                            })
+                        });
+                    if same {
+                        movement("trace list items reused", b - a, 0);
+                        return Variable::Array(items);
+                    }
+                }
+                let value = list.materialize_with(at, |child, i| self.cell(child, i));
+                if let Variable::Array(items) = &value {
+                    if diff_keeps(&value, &mut 128) == Some(true) {
+                        self.lists.get_or_insert_with(HashMap::default).insert(
+                            key,
+                            CachedList {
+                                items: Rc::downgrade(items),
+                                patched: check,
+                            },
+                        );
+                    }
+                }
+                value
+            }
+            Leaf::Object(object) if leaf.plain_lists() && !leaf.exposed_lists() => {
+                object.materialize_with(at, |field| self.cell(field, at))
+            }
+            Leaf::Records(records) if records.projects_lists() && !leaf.exposed_lists() => {
+                records.materialize_with(at, |field, i| self.cell(field, i))
+            }
+            _ => leaf.materialize(row),
+        }
+    }
+
+    fn record(&mut self, data: &Data<'_>, row: usize) -> Variable {
+        data.row_with(row, |leaf| self.cell(leaf, row))
+    }
+
+    // Single-edge joins normalize scalar inputs, and projected joins
+    // additionally install the merged root registers. Resolve the actual
+    // edge *and* verify those writes before inheriting this predecessor.
+    pub(crate) fn selected_input<'a>(&mut self, sample: &Sample<'a>, prior: &Sample<'a>) -> bool {
+        if !self.project_aliases {
+            return false;
+        }
+        let (view, row) = sample.origin();
+        let (base, writes) = match view.0.as_deref() {
+            Some(Source::Committed(base, fields)) => (base, fields.as_slice()),
+            _ => (view, &[][..]),
+        };
+        let Some(Source::Join(parts, false)) = base.0.as_deref() else {
+            return false;
+        };
+        let Some(edge) = only_edge(parts, row) else {
+            return false;
+        };
+        let sample = edge.at(row);
+        let (selected, at) = sample.origin();
+        let (old, previous) = prior.origin();
+        if at != previous || !old.same(selected) {
+            return false;
+        }
+        let value = self.get(prior);
+        if !unchanged_roots(&value, writes, row) {
+            return false;
+        }
+        movement("trace projected joins verified", 1, 0);
+        true
     }
 
     pub(crate) fn for_calls(project_aliases: bool) -> Self {
@@ -802,22 +1557,100 @@ impl Reader {
         path.split('.')
             .try_fold(value, |value, key| {
                 let fields = value.as_object()?;
-                let item = fields.borrow().get_str(&DotPath::unescape(key)).cloned();
+                let item = merge::member(&fields.borrow(), &DotPath::unescape(key)).cloned();
                 item
             })
             .unwrap_or(Variable::Null)
     }
 
     fn committed(input: Variable, fields: &[(Key, Leaf<'_>)], row: usize) -> Variable {
-        let result = input.depth_clone(1);
+        let result = match &input {
+            Variable::Object(fields) => {
+                merge::repaired(&fields.borrow()).map(Variable::from_object)
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| input.depth_clone(1));
         for (key, leaf) in fields {
-            if leaf.present_at(row) {
-                result.escaped_insert(key, leaf.materialize(row));
-            } else if let Variable::Object(map) = &result {
-                map.borrow_mut().remove_str(&DotPath::unescape(key));
+            match (&result, leaf.present_at(row)) {
+                (Variable::Object(map), true) if !key.contains('.') => {
+                    let value = leaf.materialize(row);
+                    merge::write_member(&mut map.borrow_mut(), &DotPath::unescape(key), value);
+                }
+                (_, true) => {
+                    result.escaped_insert(key, leaf.materialize(row));
+                }
+                (Variable::Object(map), false) => {
+                    map.borrow_mut().remove_str(&DotPath::unescape(key));
+                }
+                _ => {}
             }
         }
         result
+    }
+
+    // The committed root already includes the exact recursive merge. A
+    // single live list underneath it can only replace that one root
+    // in place or append it. An invalid list could delete and reinsert a
+    // key, changing order, and a dotted path could affect other aliases.
+    fn replaced_list<'s, 'a>(
+        base: &'s View<'a>,
+        fields: &[(Key, Leaf<'a>)],
+        row: usize,
+    ) -> Option<&'s View<'a>> {
+        let [(name, root)] = fields else { return None };
+        let Source::Overlay(input, patch) = base.0.as_deref()? else {
+            return None;
+        };
+        let Source::Prefix(list, path) = patch.0.as_deref()? else {
+            return None;
+        };
+        if name != path || !DotPath::plain(path) || path.as_ref() == "$nodes" {
+            return None;
+        }
+        let live = match list.0.as_deref()? {
+            Source::Collected(_, offsets, valid) => row < offsets.rows() && Bits::get(valid, row),
+            Source::Columns(data) => {
+                let leaf = sole_root(data, row)?;
+                // Presence includes explicit nulls. Probe the frozen row's
+                // actual shape without rebuilding any of its items.
+                leaf.present_at(row)
+                    && leaf.lent_row(row).is_none()
+                    && matches!(
+                        leaf.read().shape(row),
+                        crate::compiled::leaf::Shape::List(_)
+                    )
+            }
+            _ => false,
+        };
+        (live && row < root.len() && root.present_at(row)).then_some(input)
+    }
+
+    fn overlay(&mut self, base: &View<'_>, patch: &View<'_>, row: usize) -> Variable {
+        let input = self.materialize(base, row);
+        if self.project_aliases {
+            if let (Variable::Object(map), Some(Source::Prefix(value, path))) =
+                (&input, patch.0.as_deref())
+            {
+                // A fresh field needs no singleton wrapper or merge.
+                // Existing members retain equality and deletion semantics.
+                if DotPath::plain(path)
+                    && path.as_ref() != "$nodes"
+                    && ordinary_commit(&map.borrow())
+                    && !map.borrow().contains_key_str(path)
+                {
+                    let value = self.materialize(value, row);
+                    if matches!(value, Variable::Null) {
+                        return input;
+                    }
+                    let mut output = map.borrow().clone();
+                    output.insert_str(path, value);
+                    movement("trace fresh observation roots", 1, 0);
+                    return Variable::from_object(output);
+                }
+            }
+        }
+        input.patch_value(&self.materialize(patch, row))
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
@@ -853,13 +1686,6 @@ impl Reader {
                     movement("trace projected paths", 1, 0);
                     return Self::project(self.materialize(base, row), path);
                 }
-                Source::Join(parts, false) if matches!(parts.as_slice(), [(_, None)]) => {
-                    let input = self.materialize(&parts[0].0, row);
-                    if matches!(input, Variable::Array(_) | Variable::Object(_)) {
-                        movement("trace projected edges", 1, 0);
-                        return input;
-                    }
-                }
                 _ => {}
             }
         }
@@ -867,9 +1693,42 @@ impl Reader {
         if let Some(value) = self.rows.get(&id) {
             return value.clone();
         }
+        if self.project_aliases {
+            match &**source {
+                Source::Join(parts, ending) => {
+                    if let Some(edge) = only_edge(parts, row) {
+                        let input = self.materialize(edge, row);
+                        let unchanged = match &input {
+                            Variable::Array(_) => true,
+                            Variable::Object(o) if *ending => preserves_ending(&o.borrow()),
+                            Variable::Object(_) => true,
+                            _ => false,
+                        };
+                        if unchanged {
+                            movement("trace projected edges", 1, 0);
+                            if *ending {
+                                movement("trace ending records reused", 1, 0);
+                            }
+                            return input;
+                        }
+                    }
+                }
+                Source::Committed(base, writes)
+                    if matches!(base.0.as_deref(), Some(Source::Join(parts, false))
+                        if only_edge(parts, row).is_some()) =>
+                {
+                    let input = self.materialize(base, row);
+                    if unchanged_roots(&input, writes, row) {
+                        movement("trace unchanged commits", 1, 0);
+                        return input;
+                    }
+                }
+                _ => {}
+            }
+        }
         movement("trace materialized row", 1, size_of::<Variable>());
         let value = match &**source {
-            Source::Columns(data) => data.materialize_row(row),
+            Source::Columns(data) => self.record(data, row),
             Source::Pick(parent, at) => self.materialize(parent, at[row]),
             Source::Scatter(parent, at, part) => match at.binary_search(&row) {
                 Ok(local) => self.materialize(part, local),
@@ -930,14 +1789,27 @@ impl Reader {
                 result.escaped_insert(path, self.materialize(base, row));
                 result
             }
-            Source::Overlay(base, patch) => self
-                .materialize(base, row)
-                .patch_value(&self.materialize(patch, row)),
+            Source::Overlay(base, patch) => self.overlay(base, patch, row),
             Source::Committed(base, fields) => {
-                let value = if base.present() {
-                    self.materialize(base, row)
+                let value = if self.project_aliases {
+                    Self::replaced_list(base, fields, row).and_then(|input| {
+                        let value = self.materialize(input, row);
+                        let Variable::Object(fields) = &value else {
+                            return None;
+                        };
+                        let safe = ordinary_commit(&fields.borrow());
+                        safe.then_some(value)
+                    })
                 } else {
-                    Variable::empty_object()
+                    None
+                };
+                let value = match value {
+                    Some(input) => {
+                        movement("trace superseded list overlays", 1, 0);
+                        input
+                    }
+                    None if base.present() => self.materialize(base, row),
+                    None => Variable::empty_object(),
                 };
                 Self::committed(value, fields, row)
             }
@@ -946,7 +1818,7 @@ impl Reader {
                 .unwrap_or_else(|| Self::ranked(view, row)),
             Source::Patch(parent, fields, merged) => {
                 let input = self.materialize(parent, row);
-                let value = input.patch_value(&fields.materialize_row(row));
+                let value = input.patch_value(&self.record(fields, row));
                 if merged.is_empty() {
                     value
                 } else {
@@ -1017,14 +1889,18 @@ impl Reader {
             }
         };
         let previous = self.rows.get(&(source.cast::<()>(), row))?;
-        if single {
-            movement("trace selected versions reused", 1, 0);
-            return Some(previous.clone());
-        }
         let Variable::Object(map) = previous else {
             return None;
         };
+        if single {
+            // plain_roots excludes whole receivers. A cached predecessor
+            // was built from distinct columns or canonical ranked roots,
+            // including any earlier incremental deletion below the spill.
+            movement("trace selected versions reused", 1, 0);
+            return Some(previous.clone());
+        }
         let mut result = map.borrow().clone();
+        let dictionary_width = result.shape().is_none().then_some(result.len());
         movement("trace ranked ancestors", 1, 0);
         movement("trace ranked fields consulted", fields.len(), 0);
         movement(
@@ -1033,25 +1909,42 @@ impl Reader {
             size_of::<Variable>(),
         );
         let mut additions = Vec::new();
+        let mut removed = false;
         for (key, value, positions) in fields {
             match position(positions, row) {
                 None => {
-                    result.remove_str(key);
+                    removed |= result.remove_str(key).is_some();
                 }
                 Some(rank) if rank >= appended => {
                     // A later edge can delete and restore the same key.
                     // New ranks append in edge order, not merge-list order.
-                    result.remove_str(key);
+                    removed |= result.remove_str(key).is_some();
                     additions.push((rank, key, value));
                 }
                 Some(_) => {
-                    result.insert_str(key, value.materialize(row));
+                    // An occupied rank is a replacement even if a public
+                    // duplicate-key shape has installed a live transition.
+                    let value = value.materialize(row);
+                    if let Some(old) = result.get_mut_str(key) {
+                        *old = value;
+                    } else {
+                        result.insert_new_str(key, value);
+                    }
                 }
             }
         }
         additions.sort_unstable_by_key(|(rank, ..)| *rank);
         for (_, key, value) in additions {
             result.insert_str(key, value.materialize(row));
+        }
+        // Removal cannot turn a dictionary back into a shape. Cold ranked
+        // reconstruction inserts only the surviving keys. Rebuild when
+        // the final width may fit, including transient spill before delete.
+        if removed
+            && result.shape().is_none()
+            && dictionary_width.is_none_or(|width| result.len() < width)
+        {
+            restore_ranked_shape(&mut result, &FIRST_SPILL);
         }
         Some(Variable::from_object(result))
     }
@@ -1110,42 +2003,24 @@ impl Reader {
 // expression facts, both in a fresh activation and in a caller's mask.
 pub(super) fn pass<'a>(
     step: &LinkedStep,
-    events: &mut Vec<Event<'a>>,
+    events: &mut Events<'a>,
     before: &View<'a>,
-    row: usize,
     ns: u64,
+    rows: usize,
+    dense: bool,
+    mut destination: impl FnMut(usize) -> Option<usize>,
 ) {
     let Some(site) = step.observation.site() else {
         return;
     };
     let transition = step.observation.full() && (step.action.inherit || step.action.terminal);
     let facts = if transition {
-        Vec::new()
+        Payload::None
     } else {
-        vec![Facts::default()]
+        Payload::Blank
     };
-    push(events, site, before, before, row, facts, ns, false);
-}
-
-pub(super) fn push<'a>(
-    events: &mut Vec<Event<'a>>,
-    site: Site,
-    input: &View<'a>,
-    output: &View<'a>,
-    row: usize,
-    facts: Vec<Facts<'a>>,
-    ns: u64,
-    failed: bool,
-) {
-    movement("trace event", 1, size_of::<Event>());
-    movement("trace facts", facts.len(), size_of::<Facts>());
-    events.push(Event {
-        site,
-        input: input.at(row),
-        output: output.at(row),
-        facts,
-        ns,
-        failed,
+    events.push(site, before, before, ns, facts, None, rows, dense, |i| {
+        Some((destination(i)?, i, i, false))
     });
 }
 
@@ -1238,15 +2113,17 @@ impl ProbePlan {
 // from a larger VM frame. Never use the event index as a fault position.
 #[derive(Clone, Copy)]
 pub(super) struct FaultRows<'r> {
-    errors: &'r [Option<Failure>],
+    errors: &'r Faults,
     positions: Option<&'r [usize]>,
+    failed: bool,
 }
 
 impl<'r> FaultRows<'r> {
-    pub fn dense(errors: &'r [Option<Failure>]) -> Self {
+    pub fn dense(errors: &'r Faults) -> Self {
         Self {
             errors,
             positions: None,
+            failed: errors.any(),
         }
     }
 
@@ -1337,7 +2214,7 @@ impl<'a> Probes<'a> {
 
     pub fn compute(
         &mut self,
-        events: &mut [Vec<Event<'a>>],
+        events: &mut Events<'a>,
         step: &LinkedStep,
         stages: &[LinkedStep],
         at: Option<&[usize]>,
@@ -1381,10 +2258,10 @@ impl<'a> Probes<'a> {
                     count,
                     keys.iter().cloned().zip(columns.iter().cloned()).collect(),
                 );
-                if self.graph {
-                    self.current = prior.change(source, patch.clone(), domain, &writes.merged);
-                }
                 if let Some(scope) = &mut self.scope {
+                    if self.graph {
+                        self.current = prior.change(source, patch.clone(), domain, &writes.merged);
+                    }
                     match source.action.publish.mode {
                         Write::Replace => *scope = patch,
                         Write::Patch => *scope = scope.patch(&patch),
@@ -1398,11 +2275,49 @@ impl<'a> Probes<'a> {
                             }
                         }
                     }
+                } else {
+                    self.current = prior.change(source, patch, domain, &writes.merged);
                 }
             }
             let Some(site) = source.observation.site() else {
                 continue;
             };
+            let reached = active.map_or(rows, <[usize]>::len);
+            // Request selections are ordered and unique. As in Frame::put,
+            // a full-width gather restores the original row coordinates.
+            let dense = active.is_none() && rows == events.len() && !failures.failed;
+            let locate = |local| {
+                let row = active.map_or(local, |rows| rows[local]);
+                let fault = failures.get(row);
+                if fused && fault.is_some_and(|e| e.stage < stage) {
+                    return None;
+                }
+                Some((row, fault.is_some_and(|e| !fused || e.stage == stage)))
+            };
+            // The first constituent owns the timing of the entire issue.
+            let elapsed = if stage == 0 { ns } else { 0 };
+            let simple = domain.is_none()
+                || active.is_none()
+                    && !failures.failed
+                    && item_faults.is_empty()
+                    && source.action.map.as_ref().is_some_and(|map| !map.singleton);
+            if simple && source.observation.full() && writes.choice.is_none() {
+                events.push(
+                    site,
+                    &prior,
+                    &self.current,
+                    elapsed,
+                    Payload::Results(columns),
+                    domain.map(|d| d.offsets.clone()),
+                    reached,
+                    dense,
+                    |local| {
+                        let (row, failed) = locate(local)?;
+                        Some((at.map_or(row, |at| at[row]), row, row, failed))
+                    },
+                );
+                continue;
+            }
             let operands = if let Some(bound) = writes.operands.get(stage) {
                 source
                     .observation
@@ -1416,15 +2331,29 @@ impl<'a> Probes<'a> {
                     .as_ref()
                     .map_or_else(Vec::new, |scope| source.observed(scope, None))
             };
-            for local in 0..active.map_or(rows, <[usize]>::len) {
-                let row = active.map_or(local, |rows| rows[local]);
-                let fault = failures.get(row);
-                if fused && fault.is_some_and(|e| e.stage < stage) {
-                    continue;
+            // A selected member interval can contain very few of its
+            // original items. Compact its offsets only on divergence.
+            let compact = active.is_some() || fused && failures.failed;
+            let mut offsets = domain.map(|d| d.offsets.clone());
+            let mut size = count;
+            if compact {
+                if let Some(domain) = domain {
+                    let mut ends = Vec::with_capacity(reached + 1);
+                    ends.push(0);
+                    size = 0;
+                    for (row, _) in (0..reached).filter_map(locate) {
+                        size += domain.range(row).len();
+                        ends.push(size as i32);
+                    }
+                    movement("trace fact offsets", ends.capacity(), size_of::<i32>());
+                    offsets = Some(Rc::new(Offsets::new(ends.into())));
+                } else {
+                    size = reached;
                 }
-                let failed = fault.is_some_and(|e| !fused || e.stage == stage);
+            }
+            let mut facts = events::facts(size);
+            for (row, failed) in (0..reached).filter_map(locate) {
                 let range = domain.map_or(row..row + 1, |d| d.range(row));
-                let mut facts = Vec::with_capacity(range.len());
                 let mut skipped = domain.is_none() && failed;
                 for (ordinal, item) in range.enumerate() {
                     skipped |= item_faults
@@ -1454,21 +2383,26 @@ impl<'a> Probes<'a> {
                             }
                         }
                     }
-                    facts.push(fact);
+                    events::push_fact(&mut facts, fact);
                 }
-                // Lane times one region. Charge it once at the first visible
-                // source, never once per constituent expression.
-                push(
-                    &mut events[at.map_or(row, |at| at[row])],
-                    site,
-                    &prior,
-                    &self.current,
-                    row,
-                    facts,
-                    if stage == 0 { ns } else { 0 },
-                    failed,
-                );
             }
+            let mut next = 0;
+            events.push(
+                site,
+                &prior,
+                &self.current,
+                elapsed,
+                Payload::full(facts),
+                offsets,
+                reached,
+                dense,
+                |local| {
+                    let (row, failed) = locate(local)?;
+                    let fact = next;
+                    next += 1;
+                    Some((at.map_or(row, |at| at[row]), row, fact, failed))
+                },
+            );
         }
     }
 }
@@ -1479,8 +2413,20 @@ impl<'a> Probes<'a> {
 pub(super) struct ChildTrace<'a> {
     input: View<'a>,
     probes: Probes<'a>,
-    events: Vec<Vec<Event<'a>>>,
+    events: Events<'a>,
+    live: Option<Rc<[usize]>>,
+    exits: Vec<EarlyExit<'a>>,
     elapsed: u64,
+}
+
+// A failing stage freezes its caller coordinates immediately. The
+// child's immutable owner is installed when its last live row exits.
+// No parent instruction can run between stages of the linked child.
+struct EarlyExit<'a> {
+    before: View<'a>,
+    after: View<'a>,
+    ns: u64,
+    rows: Vec<(usize, usize, usize)>,
 }
 
 impl<'a> ChildTrace<'a> {
@@ -1494,13 +2440,13 @@ impl<'a> ChildTrace<'a> {
         enhanced: bool,
         rows: CallRows<'_>,
         writes: &Writes<'a>,
-        events: &mut [Vec<Event<'a>>],
-        traces: &mut scratch::Rows<Vec<Event<'a>>>,
+        events: &mut Events<'a>,
         elapsed: u64,
     ) -> Option<View<'a>> {
         let faults = FaultRows {
             errors: rows.failures,
             positions: rows.selected.map(AsRef::as_ref),
+            failed: rows.failed,
         };
         let len = faults.len();
         if stage.first {
@@ -1510,12 +2456,10 @@ impl<'a> ChildTrace<'a> {
                 _ => input.clone(),
             };
             let view = argument.child(!caller.dates.bind(normalized).ready());
-            let mut nested = traces.take(len);
-            movement("trace child event slots", len, size_of::<Vec<Event>>());
+            let mut nested = Events::new(len, stage.events(functions));
+            movement("trace child event slots", len, 0);
             if let Some(entry) = stage.entry(functions) {
-                for (local, log) in nested.iter_mut().enumerate() {
-                    pass(entry, log, &view, local, 0);
-                }
+                pass(entry, &mut nested, &view, 0, len, true, Some);
             }
             // A null selected input is visible at the input node. Its
             // outgoing edge supplies an empty record to the first body.
@@ -1531,11 +2475,16 @@ impl<'a> ChildTrace<'a> {
                 input,
                 probes: Probes::replacing(view, operands),
                 events: nested,
+                live: None,
+                exits: Vec::new(),
                 elapsed: 0,
             });
         }
         let child = activation.as_mut().expect("linked child entry");
-        debug_assert_eq!(child.events.len(), len);
+        debug_assert_eq!(
+            child.live.as_ref().map_or(child.events.len(), |v| v.len()),
+            len
+        );
         debug_assert!(writes.raw.iter().all(|field| field.len() == len));
         child.elapsed += elapsed;
         movement("trace child result rows", len, 0);
@@ -1543,7 +2492,7 @@ impl<'a> ChildTrace<'a> {
             &mut child.events,
             &stage.instruction(functions).step,
             &[],
-            None,
+            child.live.as_deref(),
             None,
             None,
             writes,
@@ -1582,68 +2531,132 @@ impl<'a> ChildTrace<'a> {
         } else {
             Vec::new()
         };
-        for (local, log) in child.events.iter_mut().enumerate() {
-            let failed = faults.get(local).is_some();
-            if !failed {
-                if !stage.last {
-                    continue;
-                }
-                if let Some(terminal) = terminal {
-                    pass(terminal, log, &raw, local, 0);
-                }
-            }
-            if let Some(site) = caller.observation.site() {
-                let mut fact = Facts {
-                    skipped: failed,
-                    children: Children::Owned(std::mem::take(log)),
-                    ..Default::default()
-                };
-                if !failed {
-                    for &(key, ref field) in &observed {
-                        if field.present_at(local) {
-                            fact.operands
-                                .push((key.clone(), field.materialize(local).deep_clone()));
+        let origins = child.live.as_deref();
+        let origin = |local| origins.map_or(local, |live| live[local]);
+        let target = |local| {
+            let row = faults.row(local);
+            rows.outer.map_or(row, |at| at[row])
+        };
+        let silent = View::default();
+        let (before, after) = if caller.observation.full() {
+            (&child.input, &output)
+        } else {
+            (&silent, &silent)
+        };
+        if !stage.last {
+            let kept: Rc<[usize]> = (0..len).filter(|&i| faults.get(i).is_none()).collect();
+            movement("trace child survivors", kept.len(), size_of::<usize>());
+            if !kept.is_empty() {
+                if caller.observation.site().is_some() {
+                    let mut failed = Vec::with_capacity(len - kept.len());
+                    for local in 0..len {
+                        if faults.get(local).is_some() {
+                            failed.push((target(local), local, origin(local)));
                         }
                     }
+                    movement(
+                        "trace early exit rows",
+                        failed.capacity(),
+                        size_of::<(usize, usize, usize)>(),
+                    );
+                    let capacity = child.exits.capacity();
+                    child.exits.push(EarlyExit {
+                        before: before.clone(),
+                        after: after.clone(),
+                        ns: child.elapsed,
+                        rows: failed,
+                    });
+                    if child.exits.capacity() != capacity {
+                        movement(
+                            "trace early exits",
+                            child.exits.capacity() - capacity,
+                            size_of::<EarlyExit>(),
+                        );
+                    }
                 }
-                let row = faults.row(local);
-                let event = rows.outer.map_or(row, |at| at[row]);
-                let silent = View::default();
-                let (before, after) = if caller.observation.full() {
-                    (&child.input, &output)
+                child.live = Some(if child.live.is_none() {
+                    kept.clone()
                 } else {
-                    (&silent, &silent)
-                };
-                push(
-                    &mut events[event],
-                    site,
-                    before,
-                    after,
-                    local,
-                    vec![fact],
-                    child.elapsed,
-                    failed,
-                );
-            }
-        }
-        if !stage.last {
-            // Compact in original order. The immutable samples emitted
-            // above still refer to the previous local row numbers.
-            let kept: Rc<[usize]> = (0..len).filter(|&i| faults.get(i).is_none()).collect();
-            movement("trace child survivors", kept.len(), 0);
-            let mut index = 0;
-            child.events.retain(|_| {
-                let keep = faults.get(index).is_none();
-                index += 1;
-                keep
-            });
-            child.input = child.input.pick(Some(&kept));
-            child.probes.replace(raw.pick(Some(&kept)));
-            if !kept.is_empty() {
+                    movement("trace survivor indices", kept.len(), size_of::<usize>());
+                    kept.iter().copied().map(origin).collect()
+                });
+                child.input = child.input.pick(Some(&kept));
+                child.probes.replace(raw.pick(Some(&kept)));
                 return None;
             }
         }
-        traces.recycle(activation.take().unwrap().events);
+        if let Some(terminal) = terminal {
+            pass(
+                terminal,
+                &mut child.events,
+                &raw,
+                0,
+                len,
+                !rows.failed && child.live.is_none(),
+                |i| faults.get(i).is_none().then(|| origin(i)),
+            );
+        }
+        if let Some(site) = caller.observation.site() {
+            let source = std::mem::take(&mut child.events).freeze();
+            for exit in child.exits.drain(..) {
+                events.push(
+                    site,
+                    &exit.before,
+                    &exit.after,
+                    exit.ns,
+                    Payload::Call(source.clone()),
+                    None,
+                    exit.rows.len(),
+                    false,
+                    |i| {
+                        let (target, sample, fact) = exit.rows[i];
+                        Some((target, sample, fact, true))
+                    },
+                );
+            }
+            let simple = observed.is_empty();
+            let payload = if simple {
+                Payload::Call(source)
+            } else {
+                let mut facts = events::facts(len);
+                for local in 0..len {
+                    let mut fact = Facts {
+                        skipped: faults.get(local).is_some(),
+                        children: Children::new(&source, origin(local)),
+                        ..Default::default()
+                    };
+                    if !fact.skipped {
+                        for &(key, ref field) in &observed {
+                            if field.present_at(local) {
+                                fact.operands
+                                    .push((key.clone(), field.materialize(local).deep_clone()));
+                            }
+                        }
+                    }
+                    events::push_fact(&mut facts, fact);
+                }
+                Payload::full(facts)
+            };
+            events.push(
+                site,
+                before,
+                after,
+                child.elapsed,
+                payload,
+                None,
+                len,
+                len == events.len() && !rows.failed && child.live.is_none(),
+                |i| {
+                    Some((
+                        target(i),
+                        i,
+                        if simple { origin(i) } else { i },
+                        faults.get(i).is_some(),
+                    ))
+                },
+            );
+        }
+        *activation = None;
         if !stage.last {
             return None;
         }

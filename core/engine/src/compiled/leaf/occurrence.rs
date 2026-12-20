@@ -286,6 +286,16 @@ impl Path {
 }
 
 impl<'a> Leaf<'a> {
+    // The physical positions of a selected object and the owning
+    // occurrence of each member array are independent coordinates.
+    pub(crate) fn member_occurrences(&self, rows: &[usize]) -> Occurrences {
+        let mut projection = Projection::default();
+        for (local, &row) in rows.iter().enumerate() {
+            projection.retain(local, Path::of(self, row));
+        }
+        projection.finish()
+    }
+
     // A peer group can discard unrelated physical sources. Its caller
     // already selected these rows, including any repeated occurrences.
     pub(crate) fn project_origins(&self, base: &Self, rows: Rc<[usize]>) -> Self {

@@ -12,7 +12,7 @@ use crate::lane::ops::Ops;
 use crate::lane::output::Item;
 use crate::lane::program::{Kind, Load, LoadCall, Reg};
 use crate::lane::scaled::Scaled;
-use crate::lane::{Bits, LengthInput, RecordBinding};
+use crate::lane::{Bits, LengthInput, LengthView, RecordBinding};
 use crate::variable::Variable;
 use crate::vm::VMError;
 use rust_decimal::Decimal;
@@ -140,11 +140,15 @@ impl Executor {
                 &RowContext::new(context, drawn.get()),
             )
         };
-        if !ctx.records.is_empty()
-            && c.args.is_empty()
-            && matches!(c.kind, FunctionKind::Internal(InternalFunction::Len))
-        {
-            if let Some(RecordBinding::Lengths(view)) = ctx.record(c.site) {
+        if (!ctx.records.is_empty() || !ctx.members.is_empty()) && c.length_only() {
+            let view = match ctx.member(c.site) {
+                Some(read) => Some(read as &dyn LengthView),
+                None => match ctx.record(c.site) {
+                    Some(RecordBinding::Lengths(view)) => Some(view),
+                    _ => None,
+                },
+            };
+            if let Some(view) = view {
                 // No cumulative offsets or child column. Strict nulls,
                 // dates, strings and faults still use the normal overloads.
                 let mut object = None;
@@ -168,6 +172,16 @@ impl Executor {
         }
         let column = ctx.column(c.site);
         if let Some(Some(col)) = column {
+            // The call still runs once per occurrence. Only its input
+            // (including children borrowed by Merge and Values) is shared.
+            if ctx.sharing(c.site) {
+                for lane in Lanes::of(active) {
+                    let row = ctx.base + f.rows[lane] as usize;
+                    let value = ctx.shared_value(c.site, f.request(lane), col, row);
+                    f.settle(c.dst, lane, call(Arg::of(&value)));
+                }
+                return;
+            }
             let cheap = matches!(col.values, Values::Dict { .. })
                 && f.kind(c.scratch) == Kind::Str
                 && matches!(
@@ -237,12 +251,30 @@ impl Executor {
             }
         }
         let slot = c.memo as usize;
-        if f.memo.len() <= slot {
-            f.memo.resize_with(slot + 1, Vec::new);
-        }
         let text = f.kind(c.dst) == Kind::Str;
         let pure = Effect::function(&c.kind) != Effect::Random;
-        for lane in Lanes::of(active & !done) {
+        let pending = active & !done;
+        if pending.is_empty() {
+            return;
+        }
+        let dictionary = match column.flatten().map(|col| col.values) {
+            Some(Values::Dict { values, .. }) if pure => {
+                let source = values.column();
+                // Guarded calls and list dictionaries may bypass the
+                // wide-column path. Bound their slots too.
+                let size = source.len().min(Self::MEMO);
+                if f.memo.len() <= slot {
+                    f.memo.resize_with(slot + 1, Vec::new);
+                }
+                f.memo[slot].resize_with(size, Default::default);
+                if text {
+                    Frame::<M>::cached(&mut f.shared, slot, size);
+                }
+                Some(source)
+            }
+            _ => None,
+        };
+        for lane in Lanes::of(pending) {
             let mut share = None;
             if !pure {
                 drawn.set(ctx.drawn_row(f.rows[lane]));
@@ -250,49 +282,23 @@ impl Executor {
             let r = match column {
                 Some(Some(col)) => {
                     let row = ctx.base + f.rows[lane] as usize;
-                    match (col.values, col.valid(row), col.code(row)) {
-                        (Values::Dict { values, .. }, true, Some(code)) if text && pure => {
-                            let span = Frame::<M>::cached(&mut f.shared, slot, values.len())
-                                .get(code)
-                                .copied();
-                            if let Some(span) = span.filter(|s| *s != Frame::<M>::UNSET) {
-                                let at = f.at(c.dst, lane);
-                                f.spans[at] = span;
-                                f.boxed[c.dst as usize].unset(lane);
-                                continue;
-                            }
-                            share = Some(code);
-                            let memo = &mut f.memo[slot];
-                            if memo.len() < values.len() {
-                                memo.resize(values.len(), None);
-                            }
-                            match memo.get(code) {
-                                Some(Some(done)) => done.clone(),
-                                _ => {
-                                    let r =
-                                        Self::with_column_arg(&values.column(), code, &mut call);
-                                    if let Some(entry) = f.memo[slot].get_mut(code) {
-                                        *entry = Some(r.clone());
+                    match (dictionary, col.code(row)) {
+                        (Some(source), Some(code)) if col.valid(row) => {
+                            let mut evaluate = || Self::with_column_arg(&source, code, &mut call);
+                            if code < f.memo[slot].len() {
+                                if text {
+                                    let span = f.shared[slot][code];
+                                    if span != Frame::<M>::UNSET {
+                                        let at = f.at(c.dst, lane);
+                                        f.spans[at] = span;
+                                        f.boxed[c.dst as usize].unset(lane);
+                                        continue;
                                     }
-                                    r
+                                    share = Some(code);
                                 }
-                            }
-                        }
-                        (Values::Dict { values, .. }, true, Some(code)) if pure => {
-                            let memo = &mut f.memo[slot];
-                            if memo.len() < values.len() {
-                                memo.resize(values.len(), None);
-                            }
-                            match memo.get(code) {
-                                Some(Some(done)) => done.clone(),
-                                _ => {
-                                    let r =
-                                        Self::with_column_arg(&values.column(), code, &mut call);
-                                    if let Some(entry) = f.memo[slot].get_mut(code) {
-                                        *entry = Some(r.clone());
-                                    }
-                                    r
-                                }
+                                f.memo[slot][code].evaluate(evaluate)
+                            } else {
+                                evaluate()
                             }
                         }
                         _ => Self::with_column_arg(col, row, &mut call),
@@ -309,9 +315,7 @@ impl Executor {
                 (share, f.boxed[c.dst as usize].get(lane), f.alive.get(lane))
             {
                 let span = f.spans[f.at(c.dst, lane)];
-                if let Some(entry) = f.shared.get_mut(slot).and_then(|e| e.get_mut(code)) {
-                    *entry = span;
-                }
+                f.shared[slot][code] = span;
             }
         }
     }
@@ -412,26 +416,23 @@ impl Executor {
         ctx: &Context,
         then: impl FnOnce(Result<&Variable, VMError>) -> T,
     ) -> T {
-        let slot = site as usize * SEGMENTS;
-        let row = f.rows[lane];
-        let env = ctx.envs.get(row);
-        let null = Variable::Null;
+        if let Some(value) = ctx.live_value(site, f, lane) {
+            return then(Ok(&value));
+        }
+        let row = ctx.scope_row(f, lane);
         match load {
-            Load::Env(key) => match env.local_str(key) {
-                Some(v) => then(Ok(v)),
-                None => match env.base() {
-                    Variable::Object(o) => {
-                        let o = o.borrow();
-                        then(Ok(o.get_hinted(&mut f.hints[slot], key).unwrap_or(&null)))
-                    }
-                    Variable::Null => then(Ok(&null)),
-                    _ => then(Err(Ops::error("FetchEnv", "Unsupported type"))),
-                },
-            },
-            Load::Path(_) => match Self::row_value(load, site, lane, f, ctx) {
-                Ok(v) => then(Ok(&v)),
-                Err(e) => then(Err(e)),
-            },
+            Load::Env(key) => Self::lookup(key, site, row, f, ctx, |_, result| then(result)),
+            Load::Path(path) => {
+                let env = ctx.envs.get(row);
+                let slot = site as usize * SEGMENTS;
+                if Self::simple(path) && env.locals().is_empty() {
+                    Self::path_with(env.base(), &path[1..], &mut f.hints[slot..], |v| {
+                        then(Ok(v))
+                    })
+                } else {
+                    then(Ok(&Ops::fetch_fast(path, ctx.roots.get(row), env)))
+                }
+            }
         }
     }
 
@@ -442,20 +443,7 @@ impl Executor {
         f: &mut Frame<M>,
         ctx: &Context,
     ) -> Result<Variable, VMError> {
-        let row = f.rows[lane];
-        match load {
-            Load::Env(key) => Self::lookup(key, site, row, f, ctx, |_, r| r.cloned()),
-            Load::Path(path) => {
-                let env = ctx.envs.get(row);
-                let slot = site as usize * SEGMENTS;
-                Ok(match Self::simple(path) && env.locals().is_empty() {
-                    true => {
-                        Self::path_with(env.base(), &path[1..], &mut f.hints[slot..], |v| v.clone())
-                    }
-                    false => Ops::fetch_fast(path, ctx.roots.get(row), env),
-                })
-            }
-        }
+        Self::with_row_value(load, site, lane, f, ctx, |value| value.cloned())
     }
 
     fn fill_codes<M: LaneSet>(
@@ -508,17 +496,33 @@ impl Executor {
         f: &mut Frame<M>,
         ctx: &mut Context,
     ) {
-        match ctx.column(*site).flatten() {
-            Some(column)
+        match (ctx.column(*site).flatten(), ctx.member(*site)) {
+            (Some(column), member) if ctx.sharing(*site) => {
+                for lane in Lanes::of(active) {
+                    let row = ctx.base + f.rows[lane] as usize;
+                    let request = f.request(lane);
+                    let value = match member {
+                        Some(read) => read.shared(row, &mut ctx.receiver(*site, request)),
+                        None => ctx.shared_value(*site, request, column, row),
+                    };
+                    f.set(*dst, lane, value);
+                }
+            }
+            (Some(_), Some(read)) => {
+                for lane in Lanes::of(active) {
+                    f.set(*dst, lane, read.variable(ctx.base + f.rows[lane] as usize));
+                }
+            }
+            (Some(column), _)
                 if Self::fill_codes(f, (*site, *dst), column, active, |f, lane| {
                     ctx.base + f.rows[lane] as usize
                 }) => {}
-            Some(column) => Self::fill(f, *dst, column, ctx.base, active),
-            None if f.kind(*dst) == Kind::Dyn && active == M::all(f.width) => {
+            (Some(column), _) => Self::fill(f, *dst, column, ctx.base, active),
+            (None, _) if f.kind(*dst) == Kind::Dyn && active == M::all(f.width) => {
                 let base = *dst as usize * f.width;
                 f.regs[base..base + f.width].fill(Variable::Null);
             }
-            None => {
+            (None, _) => {
                 for lane in Lanes::of(active) {
                     f.set(*dst, lane, Variable::Null);
                 }
@@ -537,7 +541,11 @@ impl Executor {
     ) {
         let slot = *site as usize * SEGMENTS;
         for lane in Lanes::of(active) {
-            let env = ctx.envs.get(f.rows[lane]);
+            if let Some(value) = ctx.live_value(*site, f, lane) {
+                f.set(*dst, lane, value);
+                continue;
+            }
+            let env = ctx.envs.get(ctx.scope_row(f, lane));
             if let Some(v) = env.local_str(key) {
                 let v = v.clone();
                 f.set(*dst, lane, v);
@@ -557,18 +565,22 @@ impl Executor {
         }
     }
 
-    /// Resolve a list offset and, when possible, the child field once per
-    /// block. Unselected elements and sibling fields need no Variables.
+    /// Use the bound item field and read only the selected list offset.
     #[inline(never)]
-    pub(super) fn indexed<M: LaneSet>(
+    pub(super) fn indexed<'c, M: LaneSet>(
         dst: Reg,
-        column: &Column,
+        column: &Column<'c>,
         path: &[FetchFastTarget],
         active: M,
         f: &mut Frame<M>,
-        base: usize,
-        packed: Option<(&dyn crate::lane::PackedView, u32)>,
+        ctx: &Context<'c>,
+        site: u32,
     ) {
+        let base = ctx.base;
+        let packed = match ctx.record(site) {
+            Some(RecordBinding::Packed(view)) => Some((view, site)),
+            _ => None,
+        };
         let (Some(child), [FetchFastTarget::Number(index), tail @ ..]) = (column.items(), path)
         else {
             for lane in Lanes::of(active) {
@@ -580,6 +592,16 @@ impl Executor {
         let projection = packed.and_then(|(view, site)| view.projection(site));
         let (value, rest) = match (projection, child.values, tail) {
             (Some(projected), _, _) => (None, &tail[projected.fields..]),
+            // Native layered reads already carry a bound winner path.
+            // The remaining ordinary single-field case is unique.
+            (None, Values::Struct { .. }, [FetchFastTarget::String(key), rest @ ..])
+                if ctx.record(site).is_none() =>
+            {
+                let Some(field) = ctx.field(site, &child, key) else {
+                    return f.fill_null(dst, active);
+                };
+                (Some(field), rest)
+            }
             (None, Values::Struct { fields, .. }, [FetchFastTarget::String(key), rest @ ..]) => {
                 let mut matches = fields.iter().filter(|(name, _)| *name == key.as_ref());
                 match (matches.next(), matches.next()) {
@@ -590,6 +612,7 @@ impl Executor {
             }
             _ => (packed.is_none().then_some(child), tail),
         };
+        let shared = ctx.sharing(site) && value.is_some_and(|c| c.native_receiver());
         for lane in Lanes::of(active) {
             let row = base + f.rows[lane] as usize;
             let item = column.list_range(row).and_then(|(start, end)| {
@@ -599,6 +622,15 @@ impl Executor {
             let result = match item {
                 Some((start, n)) => {
                     let v = match value {
+                        Some(column) if shared => {
+                            let prefix = &tail[..tail.len() - rest.len()];
+                            ctx.receiver(site, f.request(lane)).item(
+                                *index as usize,
+                                prefix,
+                                &column,
+                                n,
+                            )
+                        }
                         Some(column) => column.variable(n),
                         None => {
                             let (view, _) = packed.expect("ordered item");
@@ -629,7 +661,11 @@ impl Executor {
         let simple = Self::simple(path);
         let mut hints = std::mem::take(&mut f.hints);
         for lane in Lanes::of(active) {
-            let row = f.rows[lane];
+            if let Some(value) = ctx.live_value(*site, f, lane) {
+                f.set(*dst, lane, value);
+                continue;
+            }
+            let row = ctx.scope_row(f, lane);
             let env = ctx.envs.get(row);
             if simple && env.locals().is_empty() {
                 Self::path_with(env.base(), &path[1..], &mut hints[slot..], |v| {
@@ -686,16 +722,33 @@ impl Executor {
         let Some(parent) = ctx.view(f.program, *src) else {
             return;
         };
-        let Some(field) = parent.field(key).copied() else {
+        let Some(field) = ctx.field(site, &parent, key) else {
             for lane in Lanes::of(active) {
                 f.set(*dst, lane, Variable::Null);
             }
             return;
         };
         let field = ctx.text(field);
+        let origin = field
+            .native_receiver()
+            .then(|| ctx.origin(f.program, *src))
+            .flatten()
+            .map(|origin| origin.field(key));
         if let (true, Values::Struct { .. }, None) = (nested, field.values, parent.validity) {
-            ctx.register(f.program, *dst, field);
+            ctx.register(f.program, *dst, field, origin);
             f.views.push(*dst);
+            return;
+        }
+        if let Some(origin) = origin {
+            for lane in Lanes::of(active) {
+                let at = f.elements[lane] as usize;
+                let value = if parent.valid(at) {
+                    origin.item(ctx, f.request(lane), f.rows[lane], &field, at)
+                } else {
+                    Variable::Null
+                };
+                f.set(*dst, lane, value);
+            }
             return;
         }
         Self::element_column(f, (site, *dst), &parent, &field, active);
@@ -876,28 +929,10 @@ impl Executor {
                 }
             }
             None => {
-                let slot = *site as usize * SEGMENTS;
                 for lane in Lanes::of(active) {
-                    let row = f.rows[lane];
-                    let env = ctx.envs.get(row);
-                    let hit = match load {
-                        Load::Env(key) => Self::lookup(key, *site, row, f, ctx, |_, r| {
-                            r.map(|v| Ops::equal(v, &k, context))
-                        }),
-                        Load::Path(path) => match Self::simple(path) && env.locals().is_empty() {
-                            true => Ok(Self::path_with(
-                                env.base(),
-                                &path[1..],
-                                &mut f.hints[slot..],
-                                |v| Ops::equal(v, &k, context),
-                            )),
-                            false => Ok(Ops::equal(
-                                &Ops::fetch_fast(path, ctx.roots.get(row), env),
-                                &k,
-                                context,
-                            )),
-                        },
-                    };
+                    let hit = Self::with_row_value(load, *site, lane, f, ctx, |r| {
+                        r.map(|v| Ops::equal(v, &k, context))
+                    });
                     match hit {
                         Ok(h) => word.put(lane, h),
                         Err(e) => f.fail(lane, e),
@@ -1137,6 +1172,11 @@ impl Executor {
                 else {
                     return false;
                 };
+                // A malformed scale needs the same conversion as a
+                // scalar read. Keep the block copy for normal inputs.
+                if !Scaled::valid_scales(sc) {
+                    return false;
+                }
                 f.mant[at..at + width].copy_from_slice(m);
                 f.scales[at..at + width].copy_from_slice(sc);
             }
@@ -1174,23 +1214,12 @@ impl Executor {
             (
                 Kind::Num,
                 Values::Dict {
-                    keys,
-                    values:
-                        Dictionary::Scaled {
-                            mant,
-                            scale,
-                            valid: None,
-                        },
+                    values: Dictionary::Scaled { .. },
+                    ..
                 },
             ) => {
-                let Some(codes) = keys.get(base..base + width) else {
-                    return false;
-                };
-                for (lane, code) in codes.iter().enumerate() {
-                    match usize::try_from(*code)
-                        .ok()
-                        .and_then(|c| Some((*mant.get(c)?, *scale.get(c)?)))
-                    {
+                for lane in 0..width {
+                    match column.parts(base + lane) {
                         Some((m, sc)) => {
                             f.mant[at + lane] = m;
                             f.scales[at + lane] = sc;
@@ -1320,13 +1349,20 @@ impl Executor {
                     }
                 }
             }
-            (Kind::Num, Values::Scaled { mant, scale }) => {
+            (
+                Kind::Num,
+                Values::Scaled { .. }
+                | Values::Dict {
+                    values: Dictionary::Scaled { .. },
+                    ..
+                },
+            ) => {
                 for lane in Lanes::of(active) {
                     let row = index(f, lane);
-                    match (column.valid(row), mant.get(row), scale.get(row)) {
-                        (true, Some(m), Some(s)) => {
-                            f.mant[at + lane] = *m;
-                            f.scales[at + lane] = *s;
+                    match (column.valid(row), column.parts(row)) {
+                        (true, Some((m, s))) => {
+                            f.mant[at + lane] = m;
+                            f.scales[at + lane] = s;
                         }
                         _ => slow.set(lane),
                     }
@@ -1356,33 +1392,6 @@ impl Executor {
                     let row = index(f, lane);
                     match (column.valid(row), column.text(row)) {
                         (true, Some(t)) => f.put_text(dst, lane, t),
-                        _ => slow.set(lane),
-                    }
-                }
-            }
-            (
-                Kind::Num,
-                Values::Dict {
-                    keys,
-                    values:
-                        Dictionary::Scaled {
-                            mant,
-                            scale,
-                            valid: None,
-                        },
-                },
-            ) => {
-                for lane in Lanes::of(active) {
-                    let row = index(f, lane);
-                    let parts = keys
-                        .get(row)
-                        .and_then(|code| usize::try_from(*code).ok())
-                        .and_then(|c| Some((*mant.get(c)?, *scale.get(c)?)));
-                    match (column.valid(row), parts) {
-                        (true, Some((m, s))) => {
-                            f.mant[at + lane] = m;
-                            f.scales[at + lane] = s;
-                        }
                         _ => slow.set(lane),
                     }
                 }
@@ -1449,7 +1458,7 @@ impl Executor {
                         match child.values {
                             Values::Scaled { mant, scale } => {
                                 match mant.get(a..b).zip(scale.get(a..b)) {
-                                    Some((m, sc)) => f.items.extend_nums(m, sc),
+                                    Some((m, sc)) => f.items.extend_scaled_column(m, sc),
                                     None => {
                                         slow.set(lane);
                                         continue;
@@ -1618,8 +1627,330 @@ impl Executor {
 #[cfg(test)]
 mod dynamic_index {
     use crate::context::EvaluationContext;
-    use crate::lane::{Column, Columns, LaneProgram, LaneRunner, Op, Values};
+    use crate::lane::{
+        Column, Columns, Dictionary, LaneProgram, LaneRunner, Op, Output, Values, LANES,
+    };
     use crate::scope::Scope;
+    use crate::variable::Variable;
+    use rust_decimal::Decimal;
+    use std::rc::Rc;
+
+    #[test]
+    fn repeated_codes_reuse_text_and_failures_but_never_share_split_arrays() {
+        use crate::lane::builtins::Out;
+        use serde_json::json;
+        use std::collections::HashSet;
+
+        let keys: Vec<i32> = (0..LANES + 5).map(|i| (i % 2) as i32).collect();
+        let column = Column::new(Values::Dict {
+            keys: &keys,
+            values: Dictionary::Text {
+                offsets: &[0, 3, 6],
+                data: "a,bc,d",
+                valid: None,
+            },
+        });
+        let columns = Columns::new(keys.len()).column("s", column);
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let split = LaneProgram::standard("split(s, ',')").unwrap();
+        for program in [&split, &split.specialize_columns(&columns).unwrap()] {
+            let mut rows = Vec::new();
+            let mut handles = HashSet::new();
+            runner.evaluate_columns(program, &context, &columns, |i, result| {
+                let value = result.unwrap();
+                let handle = value.as_array().unwrap();
+                assert!(
+                    handles.insert(Rc::as_ptr(&handle)),
+                    "duplicate receiver at {i}"
+                );
+                rows.push(value);
+            });
+            assert_eq!(rows.len(), keys.len());
+            assert_eq!(runner.wide[0].memo[0].len(), 2);
+            rows[0].as_array().unwrap().borrow_mut().clear();
+            assert_eq!(rows[2].to_value(), json!(["a", "b"]));
+            assert_eq!(rows[LANES].to_value(), json!(["a", "b"]));
+            assert_eq!(rows[LANES + 1].to_value(), json!(["c", "d"]));
+        }
+
+        let upper = LaneProgram::standard("upper(s)").unwrap();
+        let expected = ["A,B", "C,D"];
+        runner.evaluate_columns(&upper, &context, &columns, |i, result| {
+            assert_eq!(result.unwrap().as_str(), Some(expected[i % 2]));
+        });
+        let frame = &mut runner.wide[0];
+        for (i, expected) in expected.into_iter().enumerate() {
+            let (a, b) = frame.shared[0][i];
+            assert_eq!(&frame.arena[a as usize..b as usize], expected);
+            let hit = frame.memo[0][i].evaluate(|| panic!("missing text result"));
+            assert!(matches!(hit, Ok(Out::Str(s)) if s.as_str() == expected));
+        }
+
+        let fail = LaneProgram::standard("number(s)").unwrap();
+        let mut failures = 0;
+        runner.evaluate_columns(&fail, &context, &columns, |i, result| {
+            assert!(result.is_err());
+            assert_eq!(i, failures);
+            failures += 1;
+        });
+        assert_eq!(failures, columns.rows);
+        for i in 0..2 {
+            let hit = runner.wide[0].memo[0][i].evaluate(|| panic!("missing failure"));
+            assert!(hit.is_err());
+        }
+    }
+
+    #[test]
+    fn scaled_loads_agree_for_dense_selected_dictionary_and_exported_values() {
+        use crate::lane::Kind;
+
+        let mant = &[10, -19, i64::MAX, 1230, 10];
+        let scale = &[29, 29, 255, 3, 255];
+        let valid = &[0b01111];
+        let expected = [
+            Decimal::new(1, 28),
+            Decimal::new(-1, 28),
+            Decimal::new(0, 28),
+            Decimal::new(1230, 3),
+        ];
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for column in [
+            Column::with_validity(Values::Scaled { mant, scale }, valid, 0),
+            Column::new(Values::Dict {
+                keys: &[0, 1, 2, 3, -1],
+                values: Dictionary::Scaled {
+                    mant,
+                    scale,
+                    valid: None,
+                },
+            }),
+            Column::new(Values::Dict {
+                keys: &[0, 1, 2, 3, 4],
+                values: Dictionary::Scaled {
+                    mant,
+                    scale,
+                    valid: Some(valid),
+                },
+            }),
+        ] {
+            let columns = Columns::new(5).column("x", column);
+            let program = LaneProgram::standard("x")
+                .unwrap()
+                .specialize_columns(&columns)
+                .unwrap();
+            let mut output = Output::default();
+            runner.evaluate_columns_into(&program, &context, &columns, &mut output);
+            assert_eq!(output.kind(), Kind::Num);
+            assert_eq!(&output.scales()[..4], &[28, 28, 28, 3]);
+            assert_eq!(&output.mantissas()[..4], &[1, -1, 0, 1230]);
+            for (i, n) in expected.into_iter().enumerate() {
+                assert_eq!(column.number(i).unwrap().serialize(), n.serialize());
+                let Variable::Number(actual) = output.variable(i).unwrap().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(actual.serialize(), n.serialize());
+            }
+            assert_eq!(output.variable(4).unwrap().unwrap(), Variable::Null);
+
+            let roots: Vec<_> = (0..5).map(|_| Scope::default()).collect();
+            let subset = [2, 4, 1, 3, 0, 2];
+            let mut seen = Vec::new();
+            runner.evaluate_bound(
+                &program,
+                &context,
+                &roots,
+                &columns,
+                &|name| columns.bind(name),
+                Some(&subset),
+                |row, actual| {
+                    seen.push(row);
+                    let want = expected
+                        .get(row)
+                        .copied()
+                        .map_or(Variable::Null, Variable::Number);
+                    assert_eq!(actual.unwrap(), [want]);
+                },
+            );
+            assert_eq!(seen, subset);
+
+            // The raw second value is -19e-29. Truncating only after
+            // multiplication would return -19e-28 instead of -10e-28.
+            let test = LaneProgram::standard("(x ?? 0) * 10")
+                .unwrap()
+                .specialize_columns(&columns)
+                .unwrap();
+            runner.evaluate_columns(&test, &context, &columns, |i, actual| {
+                let n = expected.get(i).copied().unwrap_or_default();
+                assert_eq!(actual.unwrap(), Variable::Number(n * Decimal::from(10)));
+            });
+        }
+    }
+
+    fn check_lists(column: Column<'_>, expressions: &[&str]) {
+        use crate::lane::{Kind, Shape};
+        let columns = Columns::new(column.len()).column("xs", column);
+        let roots: Vec<_> = (0..columns.rows)
+            .map(|i| Scope::new(columns.row(i)))
+            .collect();
+        let subset = [3, 0, 2, 1, 0, 4];
+        let context = EvaluationContext::default();
+        let mut scalar = LaneRunner::new();
+        let mut vector = LaneRunner::new();
+        for &source in expressions {
+            let plain = LaneProgram::standard(source).unwrap();
+            let typed = plain.specialize_columns(&columns).unwrap();
+            let expected: Vec<_> = roots
+                .iter()
+                .map(|row| scalar.evaluate_one(&plain, &context, row).unwrap())
+                .collect();
+            for program in [&plain, &typed] {
+                let mut output = Output::default();
+                vector.evaluate_columns_into(program, &context, &columns, &mut output);
+                for (i, want) in expected.iter().enumerate() {
+                    assert_eq!(
+                        &output.variable(i).unwrap().unwrap(),
+                        want,
+                        "{source} at {i}"
+                    );
+                }
+                if let Shape::List(child) = output.shape() {
+                    if child.kind() == Kind::Num {
+                        assert!(child.scales().iter().all(|s| *s <= 28), "{source}");
+                    }
+                }
+                let mut seen = Vec::new();
+                vector.evaluate_bound(
+                    program,
+                    &context,
+                    &roots,
+                    &columns,
+                    &|name| columns.bind(name),
+                    Some(&subset),
+                    |i, result| {
+                        seen.push(i);
+                        assert_eq!(&result.unwrap()[0], &expected[i], "{source} selected {i}");
+                    },
+                );
+                assert_eq!(seen, subset);
+            }
+        }
+    }
+
+    #[test]
+    fn list_reductions_normalize_each_member_before_combining_mantissas() {
+        let numbers = Dictionary::Scaled {
+            mant: &[9, 9, 19, -9, 123, 77, i64::MAX, i64::MIN, 19, 9],
+            scale: &[29, 29, 29, 29, 2, 2, 255, 255, 29, 28],
+            valid: None,
+        };
+        let offsets = &[0, 2, 4, 6, 8, 10];
+        let list = Column::new(Values::List {
+            offsets,
+            child: numbers,
+        });
+        let sum = LaneProgram::standard("sum(xs)").unwrap();
+        assert!(sum
+            .program()
+            .steps
+            .iter()
+            .any(|s| matches!(&s.op, Op::LoadCall(_))));
+        let mut output = Output::default();
+        LaneRunner::new().evaluate_columns_into(
+            &sum,
+            &EvaluationContext::default(),
+            &Columns::new(5).column("xs", list),
+            &mut output,
+        );
+        let expected = [
+            Decimal::ZERO,
+            Decimal::new(1, 28),
+            Decimal::TWO,
+            Decimal::ZERO,
+            Decimal::new(10, 28),
+        ];
+        for (i, value) in expected.into_iter().enumerate() {
+            assert_eq!(
+                output.variable(i).unwrap().unwrap(),
+                Variable::Number(value)
+            );
+        }
+
+        let children = Column::new(Values::Dict {
+            keys: &[1, 0, 3, 2, 5, 4, 7, 6, 9, 8],
+            values: numbers,
+        });
+        let coded_items = Column::new(Values::List {
+            offsets,
+            child: (&children).into(),
+        });
+        let parents = Column::new(Values::Dict {
+            keys: &[0, 0, 4, 2, 3],
+            values: (&list).into(),
+        });
+        for column in [list, coded_items, parents] {
+            check_lists(
+                column,
+                &[
+                    "xs",
+                    "sum(xs)",
+                    "min(xs)",
+                    "max(xs)",
+                    "avg(xs)",
+                    "sum(map(xs, #))",
+                    "map(xs, # * 10)",
+                    "len(filter(xs, # > 0))",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_struct_projections_and_filtered_folds_match_scalar_rows() {
+        let raw = Values::Scaled {
+            mant: &[9, 9, 19, -9, 123, 77, i64::MAX, i64::MIN, 19, 9],
+            scale: &[29, 29, 29, 29, 2, 2, 255, 255, 29, 28],
+        };
+        let fields = [
+            ("v", Column::new(raw)),
+            ("nullable", Column::with_validity(raw, &[0b11_0101_0111], 0)),
+            (
+                "keep",
+                Column::new(Values::Bool {
+                    bits: &[0b01_0101_0111],
+                    offset: 0,
+                }),
+            ),
+        ];
+        let items = Column::new(Values::Struct {
+            fields: &fields,
+            len: 10,
+        });
+        let list = Column::new(Values::List {
+            offsets: &[0, 2, 4, 6, 8, 10],
+            child: (&items).into(),
+        });
+        let fold = LaneProgram::standard("sum(map(xs, #.v))").unwrap();
+        assert!(fold
+            .program()
+            .steps
+            .iter()
+            .any(|s| matches!(&s.op, Op::Fold(_))));
+        check_lists(
+            list,
+            &[
+                "map(xs, #.v)",
+                "map(filter(xs, #.keep), #.v)",
+                "sum(map(xs, #.v))",
+                "sum(map(filter(xs, #.keep), #.v))",
+                "sum(map(xs, #.nullable ?? 0))",
+                "avg(map(xs, #.v))",
+                "min(map(xs, #.v))",
+                "max(map(xs, #.v))",
+            ],
+        );
+    }
 
     #[test]
     fn dictionary_equality_decodes_keys_outside_the_memoized_range() {

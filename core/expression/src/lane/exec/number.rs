@@ -4,7 +4,7 @@ use crate::compiler::Compare;
 use crate::context::EvaluationContext;
 use crate::functions::{FunctionKind, InternalFunction};
 use crate::lane::builtins::{Arg, Builtins, RowContext};
-use crate::lane::columns::{Column, Values};
+use crate::lane::columns::Column;
 use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
 use crate::lane::program::{Input, Kind, NumCmp, NumOp, Operand, Reg};
@@ -138,7 +138,9 @@ impl Executor {
         scale: &[u8],
     ) -> Option<(i64, u8)> {
         let (&first, &unit) = (mant.first()?, scale.first()?);
-        if scale.iter().any(|s| *s != unit) {
+        // When the unit exceeds the decimal limit, truncate each
+        // element through child_number before doing any arithmetic.
+        if u32::from(unit) > Decimal::MAX_SCALE || scale.iter().any(|s| *s != unit) {
             return None;
         }
         match function {
@@ -151,12 +153,7 @@ impl Executor {
     }
 
     pub(super) fn child_number(child: &Column, index: usize) -> Option<(i64, u8)> {
-        match (child.values, child.valid(index)) {
-            (Values::I64(v), true) => v.get(index).map(|n| (*n, 0)),
-            (Values::Dec(v), true) => v.get(index).and_then(Scaled::parts),
-            (Values::Scaled { mant, scale }, true) => Some((*mant.get(index)?, *scale.get(index)?)),
-            _ => None,
-        }
+        child.valid(index).then(|| child.parts(index)).flatten()
     }
 
     pub(super) fn list_call<M: LaneSet>(

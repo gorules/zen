@@ -62,6 +62,47 @@ pub use plan::Effects;
 use plan::Mode;
 use plan::Plan;
 
+/// One component of Program::keys. A trailing pair of brackets denotes
+/// an element access, repeated for lists of lists. Brackets inside the
+/// field name are literal. These markers never appear in read bindings
+/// unless they are part of the actual name.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct HintSegment<'a> {
+    pub name: &'a str,
+    pub items: usize,
+}
+
+impl<'a> HintSegment<'a> {
+    pub fn parse(segment: &'a str) -> Self {
+        let name = segment.trim_end_matches("[]");
+        Self {
+            name,
+            items: (segment.len() - name.len()) / 2,
+        }
+    }
+
+    /// Return the physical input path, its first item descent and
+    /// any following member path. A scalar hint has no item descent.
+    pub fn first_item(key: &'a str) -> Option<(Self, &'a str)> {
+        if !key.contains('[') {
+            return None;
+        }
+        let mut start = 0;
+        for part in key.split('.') {
+            let segment = Self::parse(part);
+            let end = start + part.len();
+            if segment.items != 0 {
+                let name = &key[..start + segment.name.len()];
+                let tail = key[end..].strip_prefix('.').unwrap_or_default();
+                return Some((Self { name, ..segment }, tail));
+            }
+            start = end + 1;
+        }
+        None
+    }
+}
+
 /// A dense, immutable object column. The engine owns presence, spelling,
 /// order and row coordinates. Lane owns subscript and builtin semantics.
 #[doc(hidden)]
@@ -266,7 +307,13 @@ impl LaneProgram {
 
     /// A direct input path, optionally coalesced with a scalar constant.
     /// Only independent outputs are eligible for column aliasing.
+    /// This describes the original input only for independent reads. For
+    /// chained outputs, apply the scope guard in [Self::project_outputs]
+    /// before forwarding an input in place of an evaluation.
     pub fn output_read(&self, index: usize) -> Option<(String, Option<Const>)> {
+        if self.program.snapshots_stage(self.plan.output_stage(index)?) {
+            return None;
+        }
         self.plan.read(index)
     }
 
@@ -274,10 +321,34 @@ impl LaneProgram {
     /// receiver alias through a subsequent shared write.
     #[doc(hidden)]
     pub fn detached_output(&self, index: usize) -> bool {
-        !self.program.shared_writes && self.plan.snapshots(index)
+        !self.program.shared_writes
+            && !self.program.assembled
+            && self
+                .plan
+                .output_stage(index)
+                .is_some_and(|i| self.program.snapshots_stage(i))
+    }
+
+    /// Every graph result which may see this injected local owns a snapshot.
+    /// This assumes the local is fresh, the remaining scope is immutable and
+    /// there is no supplied dollar receiver. It does not make other outputs
+    /// independent, reorderable or safe to omit.
+    #[doc(hidden)]
+    pub fn snapshots_local(&self, name: &str) -> bool {
+        !self.program.has_dynamic_scope()
+            && !self.program.shared_writes
+            && !self.program.assembled
+            && self.plan.snapshots_local(name, |i| self.detached_output(i))
     }
 
     /// Compile a subset of independent outputs, preserving their original labels.
+    ///
+    /// For a chain, use the original program with [LaneRunner::evaluate_many]
+    /// if an active scope supplies an object through `scope.local_str("$")`.
+    /// Writes to that local can reach inputs through aliases, even under
+    /// unrelated names. For example, adding a key to a full shaped object
+    /// can collapse duplicate members and change a later scalar read.
+    /// A field named `$` in the base input alone does not supply this local.
     pub fn project_outputs(&self, indices: &[usize]) -> Option<Self> {
         let plan = self.plan.project(indices)?;
         let program = plan.lower(None).ok()?;
@@ -580,10 +651,11 @@ impl LaneProgram {
     pub fn specialize(&self, samples: &[Scope]) -> Result<Self, IsolateError> {
         let mut hints = Hints::default();
         for key in &self.program.keys {
-            let segments: smallvec::SmallVec<[&str; 4]> = key.split('.').collect();
+            let segments: smallvec::SmallVec<[HintSegment<'_>; 4]> =
+                key.split('.').map(HintSegment::parse).collect();
             let mut counts = [0usize; 5];
             for scope in samples {
-                Self::observe(scope.base(), &segments, &mut counts);
+                Self::observe(scope.base(), 0, &segments, &mut counts);
             }
             if let Some(kind) = Self::vote(counts) {
                 hints.insert(key.clone(), kind);
@@ -604,63 +676,81 @@ impl LaneProgram {
         }
     }
 
-    fn column_hint(columns: &Columns, key: &str) -> Option<Kind> {
-        let segments: smallvec::SmallVec<[&str; 4]> = key.split('.').collect();
-        let mut end = key.len();
-        for split in (1..=segments.len()).rev() {
-            let last = segments[split - 1];
-            let (name, each) = match last.strip_suffix("[]") {
-                Some(name) => (name, true),
-                None => (last, false),
+    fn column_hint(columns: &Columns, key: &str, explicit: Option<Binding>) -> Option<Kind> {
+        // A callback may explicitly bind a genuine item hint. The built-in
+        // resolver instead starts at its physical owner, even if a literal
+        // sibling column happens to have the generated spelling.
+        let item = HintSegment::first_item(key);
+        let source = item.map_or(key, |(input, _)| input.name);
+        let (index, tail, suffix) = if let Some(Binding::Column(i)) = explicit {
+            (i, None, "")
+        } else {
+            let mut path = match (explicit, item) {
+                (Some(_), None) => source.rsplit_once('.')?.0,
+                _ => source,
             };
-            let path = &key[..end - (last.len() - name.len())];
-            let Some(i) = columns.find(path) else {
-                end = end.saturating_sub(last.len() + 1);
-                continue;
+            let index = loop {
+                if let Binding::Column(i) = columns.bind(path) {
+                    break i;
+                }
+                path = path.rsplit_once('.')?.0;
             };
-            let column = &columns[i].1;
-            let rest = &segments[split..];
-            if !each
-                && rest.is_empty()
-                && matches!(column.values, Values::List { .. } | Values::Struct { .. })
-            {
+            // Projection ends at the list itself. The hint suffix also
+            // retains any element markers belonging to that last field.
+            let tail = source[path.len()..].strip_prefix('.');
+            (index, tail, &key[path.len()..])
+        };
+        let column = &columns.get(index)?.1;
+        if suffix.is_empty() {
+            let kind = column.kind();
+            if kind != Kind::Dyn {
+                return Some(kind);
+            }
+        }
+        let (sample, column, depth) = columns::RowValue::sample(column, tail)?;
+        let mut parts = suffix.split('.').skip(depth).map(HintSegment::parse);
+        let levels = parts.next()?.items;
+        if let Some(mut member) = column.items() {
+            if levels == 0 {
                 return None;
             }
-            let items = column.items().filter(|_| each);
-            if let (true, Some(child)) = (rest.is_empty(), items) {
-                return match child.kind() {
-                    Kind::Dyn => None,
-                    kind => Some(kind),
-                };
+            for _ in 1..levels {
+                member = member.items()?;
             }
-            if let Some(child) = items {
-                let mut field = Some(child);
-                for segment in rest {
-                    field = field.and_then(|f| f.field(segment).copied());
-                }
-                if let Some(field) = field {
-                    return match field.kind() {
-                        Kind::Dyn => None,
-                        kind => Some(kind),
-                    };
+            for field in parts {
+                member = *member.field(field.name)?;
+                for _ in 0..field.items {
+                    member = member.items()?;
                 }
             }
-            let mut counts = [0usize; 5];
-            for row in 0..columns.rows.min(256) {
-                let value = column.variable(row);
-                match (each, &value) {
-                    (true, Variable::Array(items)) => {
-                        for item in items.borrow().iter().take(64) {
-                            Self::observe(item, rest, &mut counts);
-                        }
-                    }
-                    (true, _) => {}
-                    (false, v) => Self::observe(v, rest, &mut counts),
-                }
-            }
-            return Self::vote(counts);
+            return match member.kind() {
+                Kind::Dyn => None,
+                kind => Some(kind),
+            };
         }
-        None
+        if column.record_fields().is_some() {
+            return None;
+        }
+        let segments: smallvec::SmallVec<[HintSegment<'_>; 4]> = parts.collect();
+        let mut counts = [0usize; 5];
+        for row in 0..columns.rows.min(256) {
+            Self::observe(&sample.sample_value(row), levels, &segments, &mut counts);
+        }
+        Self::vote(counts)
+    }
+
+    fn specialize_inputs(
+        &self,
+        columns: &Columns,
+        bind: Option<&dyn Fn(&str) -> Binding>,
+    ) -> Result<Self, IsolateError> {
+        let mut hints = Hints::default();
+        for key in &self.program.keys {
+            if let Some(kind) = Self::column_hint(columns, key, bind.map(|f| f(key))) {
+                hints.insert(key.clone(), kind);
+            }
+        }
+        self.recompile(&hints)
     }
 
     pub fn specialize_bound(
@@ -668,46 +758,28 @@ impl LaneProgram {
         columns: &Columns,
         bind: &dyn Fn(&str) -> Binding,
     ) -> Result<Self, IsolateError> {
-        let mut hints = Hints::default();
-        for key in &self.program.keys {
-            let kind = match bind(key) {
-                Binding::Column(i) => {
-                    columns
-                        .get(i)
-                        .and_then(|(name, column)| match column.kind() {
-                            Kind::Dyn => Self::column_hint(columns, name),
-                            kind => Some(kind),
-                        })
-                }
-                _ => match columns.find(key).map(|i| columns[i].1.kind()) {
-                    Some(Kind::Dyn) | None => Self::column_hint(columns, key),
-                    other => other,
-                },
-            };
-            if let Some(kind) = kind {
-                hints.insert(key.clone(), kind);
-            }
-        }
-        self.recompile(&hints)
+        self.specialize_inputs(columns, Some(bind))
     }
 
     pub fn specialize_columns(&self, columns: &Columns) -> Result<Self, IsolateError> {
-        let mut hints = Hints::default();
-        for key in &self.program.keys {
-            let exact = columns.find(key).map(|i| columns[i].1.kind());
-            let kind = match exact {
-                Some(Kind::Dyn) | None => Self::column_hint(columns, key),
-                other => other,
-            };
-            if let Some(kind) = kind {
-                hints.insert(key.clone(), kind);
-            }
-        }
-        self.recompile(&hints)
+        self.specialize_inputs(columns, None)
     }
 
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    fn observe(value: &Variable, segments: &[&str], counts: &mut [usize; 5]) {
+    fn observe(
+        value: &Variable,
+        levels: usize,
+        segments: &[HintSegment<'_>],
+        counts: &mut [usize; 5],
+    ) {
+        if levels != 0 {
+            if let Variable::Array(items) = value {
+                for item in items.borrow().iter().take(64) {
+                    Self::observe(item, levels - 1, segments, counts);
+                }
+            }
+            return;
+        }
         let Some((segment, rest)) = segments.split_first() else {
             match value {
                 Variable::Number(_) => counts[0] += 1,
@@ -718,23 +790,15 @@ impl LaneProgram {
             }
             return;
         };
-        let (name, each) = match segment.strip_suffix("[]") {
-            Some(name) => (name, true),
-            None => (*segment, false),
-        };
         let next = match value {
-            Variable::Object(o) => o.borrow().get_str(name).cloned().unwrap_or(Variable::Null),
+            Variable::Object(o) => o
+                .borrow()
+                .get_str(segment.name)
+                .cloned()
+                .unwrap_or(Variable::Null),
             _ => Variable::Null,
         };
-        match (each, &next) {
-            (true, Variable::Array(items)) => {
-                for item in items.borrow().iter().take(64) {
-                    Self::observe(item, rest, counts);
-                }
-            }
-            (true, _) => {}
-            (false, v) => Self::observe(v, rest, counts),
-        }
+        Self::observe(&next, segment.items, rest, counts);
     }
 
     pub fn object_fields(source: &str) -> Option<Vec<(String, String)>> {
@@ -818,6 +882,30 @@ impl LaneProgram {
         self.constant_output().map(Const::variable)
     }
 
+    /// Link a table cell before layout specialization. In addition to a
+    /// source literal, retain a successful fold only for a single closed
+    /// term. Such a result is independent of hints and incoming bindings.
+    /// A unary comparison with a literal still reads its reference.
+    #[doc(hidden)]
+    pub fn with_cell_constant(mut self) -> Self {
+        if self.constant.is_none()
+            && self.single_term().is_some()
+            && self.effects(0).is_some_and(Effects::foldable)
+        {
+            self.constant = self.constant_output().cloned();
+        }
+        self
+    }
+
+    /// An array literal describes fresh receivers, even when every member
+    /// is constant. Only scalar cells can bypass execution and broadcast.
+    #[doc(hidden)]
+    pub fn cell_constant(&self) -> Option<&Const> {
+        self.constant
+            .as_ref()
+            .filter(|c| !matches!(c, Const::Array(_)))
+    }
+
     fn constant_output(&self) -> Option<&Const> {
         let p = self.program();
         match (p.steps.as_slice(), &p.layout, p.outputs.is_empty()) {
@@ -832,6 +920,48 @@ impl LaneProgram {
     pub fn program(&self) -> &Program {
         &self.program
     }
+
+    fn for_rows(
+        &self,
+        scopes: &[Scope],
+        selection: Option<&[usize]>,
+        mask: Option<&[bool]>,
+    ) -> &Program {
+        let Some(incoming) = self.program.incoming.as_deref() else {
+            return self.program();
+        };
+        let supplied = |i: usize| {
+            #[cfg(test)]
+            SUPPLIED_PROBES.set(SUPPLIED_PROBES.get() + 1);
+            mask.is_none_or(|m| m.get(i) == Some(&true))
+                && matches!(
+                    scopes.get(i).and_then(|s| s.local_str("$")),
+                    Some(Variable::Object(_))
+                )
+        };
+        let live = match selection {
+            Some(indices) => indices.iter().copied().any(supplied),
+            None => (0..scopes.len()).any(supplied),
+        };
+        if live {
+            incoming
+        } else {
+            self.program()
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUPPLIED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Only Lane can create the scopes for a blank domain. Actual caller
+// values always go through the active-row guard, including graph inputs.
+#[doc(hidden)]
+pub enum RecordScopes<'s> {
+    Blank(usize),
+    Supplied(&'s [Scope]),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -846,6 +976,7 @@ pub struct LaneRunner {
     wide: Vec<Frame<Mask>>,
     scopes: Vec<Scope>,
     graph: GraphRun,
+    workspace: bool,
     // Every kernel in one engine invocation borrows the same runner.
     // A weak owner can identify this invocation without pinning frames,
     // result variables or the source descriptor.
@@ -875,13 +1006,34 @@ impl LaneRunner {
         self
     }
 
+    /// Compiled invocations check out each width on first use. Abandoning
+    /// the invocation drops its private storage just like an ordinary runner.
+    #[doc(hidden)]
+    pub fn with_workspace(mut self) -> Self {
+        self.workspace = true;
+        self
+    }
+
+    /// Consume a completed invocation after binding all escaped receivers.
+    /// Returns retained and discarded candidate backing bytes, respectively.
+    #[doc(hidden)]
+    pub fn recycle_workspace(self) -> (usize, usize) {
+        exec::workspace::recycle(self.frames, self.wide)
+    }
+
     fn frames(&mut self, program: &Program) {
+        if self.frames.is_empty() && self.workspace {
+            self.frames = exec::workspace::words();
+        }
         if self.frames.len() < program.frames {
             self.frames.resize_with(program.frames, Frame::default);
         }
     }
 
     fn wide(&mut self, program: &Program) {
+        if self.wide.is_empty() && self.workspace {
+            self.wide = exec::workspace::wide();
+        }
         if self.wide.len() < program.frames {
             self.wide.resize_with(program.frames, Frame::default);
         }
@@ -889,6 +1041,8 @@ impl LaneRunner {
 
     thread_local! {
         static FOLD: std::cell::RefCell<Vec<Frame<Word>>> = Default::default();
+        static BLANK: std::cell::RefCell<std::rc::Rc<[Scope]>> =
+            std::cell::RefCell::new(std::rc::Rc::from([]));
     }
 
     pub(crate) fn constant(program: &Program) -> Option<Variable> {
@@ -910,9 +1064,9 @@ impl LaneRunner {
         context: &EvaluationContext,
         scope: &Scope,
     ) -> Result<Variable, IsolateError> {
-        let p = program.program();
-        self.frames(p);
         let roots = std::slice::from_ref(scope);
+        let p = program.for_rows(roots, None, None);
+        self.frames(p);
         let mut ctx = Context::for_rows(p, roots, context, self.graph);
         Executor::run_dense(p, &mut self.frames, &mut ctx, 1);
         self.frames[0]
@@ -938,7 +1092,7 @@ impl LaneRunner {
         scopes: &[Scope],
         mut sink: impl FnMut(usize, Result<Variable, IsolateError>),
     ) {
-        let p = program.program();
+        let p = program.for_rows(scopes, None, None);
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
             let roots = &scopes[start..start + n];
@@ -963,7 +1117,7 @@ impl LaneRunner {
         mask: Option<&[bool]>,
         mut sink: impl FnMut(usize, Option<Result<Vec<Variable>, (usize, IsolateError)>>),
     ) {
-        let p = program.program();
+        let p = program.for_rows(scopes, None, mask);
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
             let roots = &scopes[start..start + n];
@@ -1001,10 +1155,26 @@ impl LaneRunner {
     }
 
     fn bindings(p: &Program, bind: &dyn Fn(&str) -> Binding) -> Vec<Binding> {
+        if p.dollar_only {
+            // Only the dollar local is shadowed by these instructions.
+            // Other names retain the caller's explicit operand choice.
+            return p
+                .read_sites()
+                .map(|key| match key {
+                    Some(k) if k != "$" && !k.starts_with("$.") => bind(k),
+                    _ => Binding::Row,
+                })
+                .collect();
+        }
+        Self::bind_sites(p, |_, key| bind(key))
+    }
+
+    fn bind_sites(p: &Program, mut bind: impl FnMut(usize, &str) -> Binding) -> Vec<Binding> {
         p.site_keys
             .iter()
-            .map(|key| match key.as_deref() {
-                Some(k) if !p.writes_env || Term::field_at(k).is_some() => bind(k),
+            .enumerate()
+            .map(|(site, key)| match key.as_deref() {
+                Some(k) if !p.writes_env || Term::field_at(k).is_some() => bind(site, k),
                 _ => Binding::Row,
             })
             .collect()
@@ -1021,8 +1191,8 @@ impl LaneRunner {
         subset: Option<&[usize]>,
         mut sink: impl FnMut(usize, Result<Vec<Variable>, (usize, IsolateError)>),
     ) {
-        let p = program.program();
-        let bound = Self::bindings(p, bind);
+        let bound = Self::bindings(program.program(), bind);
+        let p = program.for_rows(scopes, subset, None);
         let total = subset.map_or(scopes.len(), <[usize]>::len);
         match total <= Word::LANES {
             true => {
@@ -1126,13 +1296,107 @@ impl LaneRunner {
         records: &[(usize, RecordBinding<'_>)],
         subset: Option<&[usize]>,
         outs: &mut Vec<Output>,
-        mut failure: impl FnMut(usize, usize, Fault),
+        failure: impl FnMut(usize, usize, Fault),
     ) {
-        let p = program.program();
+        self.evaluate_record_scopes(
+            program,
+            context,
+            RecordScopes::Supplied(scopes),
+            columns,
+            bound,
+            records,
+            subset,
+            outs,
+            failure,
+        );
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_record_scopes(
+        &mut self,
+        program: &LaneProgram,
+        context: &EvaluationContext,
+        scopes: RecordScopes<'_>,
+        columns: &Columns,
+        bound: &[Binding],
+        records: &[(usize, RecordBinding<'_>)],
+        subset: Option<&[usize]>,
+        outs: &mut Vec<Output>,
+        failure: impl FnMut(usize, usize, Fault),
+    ) {
+        self.evaluate_record_result(
+            program,
+            context,
+            scopes,
+            columns,
+            bound,
+            records,
+            subset,
+            false,
+            || outs,
+            failure,
+        );
+    }
+
+    // An engine consumer of one plain scalar can take the completed
+    // value without borrowing output scratch. All other results request
+    // the column buffers once, including failed and nullable singletons.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_record_result<'o>(
+        &mut self,
+        program: &LaneProgram,
+        context: &EvaluationContext,
+        scopes: RecordScopes<'_>,
+        columns: &Columns,
+        bound: &[Binding],
+        records: &[(usize, RecordBinding<'_>)],
+        subset: Option<&[usize]>,
+        allow_cell: bool,
+        outputs: impl FnOnce() -> &'o mut Vec<Output>,
+        mut failure: impl FnMut(usize, usize, Fault),
+    ) -> Option<Variable> {
+        // A guarded dollar path is a private local read. Extra caller
+        // bindings beyond the public layout cannot shadow it.
+        let bound = bound
+            .get(..program.program().site_keys.len())
+            .unwrap_or(bound);
+        let blank;
+        let (p, scopes) = match scopes {
+            RecordScopes::Supplied(rows) => (program.for_rows(rows, subset, None), rows),
+            RecordScopes::Blank(rows) => {
+                // Release the pool borrow before executing any callbacks.
+                blank = Self::BLANK.with_borrow_mut(|pool| {
+                    if pool.len() < rows {
+                        *pool = (0..rows.next_power_of_two())
+                            .map(|_| Scope::default())
+                            .collect();
+                    }
+                    pool.clone()
+                });
+                (program.program(), &blank[..rows])
+            }
+        };
         let total = subset.map_or(scopes.len(), <[usize]>::len);
-        Self::reset_outputs(p, outs, total);
+        // Use the actual guarded program. Stages (including projected
+        // and observed prefixes) always have an explicit output list.
+        let single = allow_cell
+            && total == 1
+            && records.is_empty()
+            && p.outputs.is_empty()
+            && p.layout.is_none()
+            && matches!(p.kinds[p.out as usize], Kind::Num | Kind::Bool | Kind::Str);
+        let mut outputs = Some(outputs);
+        let mut prepare = || {
+            let outs = outputs.take().expect("one output reset")();
+            Self::reset_outputs(p, outs, total);
+            outs
+        };
         match total <= Word::LANES {
             true => {
+                let mut outs = (!single).then(&mut prepare);
+                let mut cell = None;
                 self.frames(p);
                 Self::run_blocks(
                     self.graph,
@@ -1144,10 +1408,21 @@ impl LaneRunner {
                     bound,
                     records,
                     subset,
-                    |frame, start, n| frame.export_outputs(p, outs, start, n, &mut failure),
+                    |frame, start, n| {
+                        if single {
+                            cell = frame.scalar_result(p.out);
+                            if cell.is_some() {
+                                return;
+                            }
+                        }
+                        let out = outs.get_or_insert_with(&mut prepare);
+                        frame.export_outputs(p, out, start, n, &mut failure);
+                    },
                 );
+                cell
             }
             false => {
+                let outs = prepare();
                 self.wide(p);
                 Self::run_blocks(
                     self.graph,
@@ -1161,6 +1436,7 @@ impl LaneRunner {
                     subset,
                     |frame, start, n| frame.export_outputs(p, outs, start, n, &mut failure),
                 );
+                None
             }
         }
     }
@@ -1178,6 +1454,10 @@ impl LaneRunner {
         subset: Option<&[usize]>,
         mut emit: impl FnMut(&mut Frame<M>, usize, usize),
     ) {
+        let mut members = p.bound_members(columns, bound);
+        let writable = Context::writable(p, columns, bound, records);
+        let shared = p.shared_sites(columns, bound, records, &members);
+        p.bind_items(columns, bound, records, &mut members);
         frames.iter_mut().for_each(Frame::forget);
         let total = subset.map_or(scopes.len(), <[usize]>::len);
         let blocks = Executor::blocks(total, M::LANES, p.draws, context, |i| match subset {
@@ -1188,11 +1468,34 @@ impl LaneRunner {
             matches!(binding, RecordBinding::Packed(view) if view.element_receivers())
         });
         for (start, n) in blocks {
+            // Scopes are per invocation even when several active lanes
+            // select the same input. Keep the source rows for columns
+            // and random streams, including inside nested closures.
+            let selected = subset
+                .filter(|_| p.writes_env && !graph.owned)
+                .map(|indices| {
+                    indices[start..start + n]
+                        .iter()
+                        .map(|&i| scopes[i].clone())
+                        .collect::<Vec<_>>()
+                });
             let (roots, base) = match subset {
                 None => (&scopes[start..start + n], start),
-                Some(_) => (scopes, 0),
+                Some(_) => (selected.as_deref().unwrap_or(scopes), 0),
             };
-            let mut ctx = Context::bound(p, roots, columns, bound, base, context, graph);
+            let mut ctx = Context::bound(
+                p,
+                roots,
+                columns,
+                bound,
+                base,
+                context,
+                graph,
+                std::borrow::Cow::Borrowed(&writable),
+            );
+            ctx.selected_scopes = selected.is_some();
+            ctx.members = std::borrow::Cow::Borrowed(&members);
+            ctx.shared = std::borrow::Cow::Borrowed(&shared);
             ctx.records = records;
             ctx.element_receivers = element_receivers;
             match subset {
@@ -1318,24 +1621,119 @@ impl LaneRunner {
         mut chunk: impl FnMut(&mut Frame<Mask>, usize, usize),
     ) {
         self.wide(p);
-        let bound = Self::bindings(p, &|key| columns.bind(key));
-        let rows = p.needs_rows(&bound);
-        let roots = match rows {
-            true => p.row_roots(&bound),
-            false => None,
-        };
+        // A length reached through a record has its own operand, since
+        // other sites may read different members of that physical column.
+        let mut lengths = smallvec::SmallVec::<[(usize, columns::MemberInput<'_>); 2]>::new();
+        let mut members = Vec::new();
+        let mut bound = Self::bind_sites(p, |site, key| {
+            if let Some(suffix) = p.member_suffix(site) {
+                let Some((slot, read)) = columns.bind_member(key, suffix) else {
+                    return Binding::Absent;
+                };
+                members.push((site as u32, read));
+                return Binding::Column(slot);
+            }
+            let length = p.length_site(site);
+            if length {
+                if let Some(i) = lengths
+                    .iter()
+                    .position(|(first, _)| p.site_keys[*first].as_deref() == Some(key))
+                {
+                    return Binding::Column(columns.len() + i);
+                }
+            }
+            columns.bind_site(
+                key,
+                length,
+                p.literal_site(site),
+                p.direct_site(site),
+                |index, view| {
+                    if !length {
+                        members.push((site as u32, view));
+                        return Binding::Column(index);
+                    }
+                    let slot = columns.len() + lengths.len();
+                    lengths.push((site, view));
+                    Binding::Column(slot)
+                },
+            )
+        });
+        let records: smallvec::SmallVec<[(usize, RecordBinding<'_>); 2]> = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, (_, view))| (columns.len() + i, RecordBinding::Lengths(view)))
+            .collect();
+        let mut paths = p.column_paths(&bound);
+        if paths.as_ref().is_none_or(|paths| !paths.is_empty()) {
+            // Only built-in scopes are synthesized from these columns.
+            // When a scope already needs a whole receiver, use that
+            // value for its ordinary reads and projections as well.
+            let mut widened = false;
+            for (site, binding) in bound.iter_mut().enumerate() {
+                let Binding::Column(slot) = *binding else {
+                    continue;
+                };
+                let Some((_, column)) = columns.get(slot) else {
+                    continue;
+                };
+                let Some(key) = p.site_keys[site].as_deref() else {
+                    continue;
+                };
+                let row = if p.literal_site(site) {
+                    paths
+                        .as_ref()
+                        .is_some_and(|paths| paths.literals.contains(&key))
+                } else {
+                    column.native_receiver()
+                        && paths.as_ref().is_none_or(|paths| {
+                            paths
+                                .fields
+                                .iter()
+                                .any(|path| zen_types::path::DotPath::overlaps(key, path))
+                        })
+                };
+                if row {
+                    *binding = Binding::Row;
+                    widened = true;
+                }
+            }
+            if widened {
+                members.retain(|(site, _)| matches!(bound[*site as usize], Binding::Column(_)));
+                paths = p.column_paths(&bound);
+            }
+        }
+        let shared = p.shared_sites(columns, &bound, &records, &members);
+        let writable = Context::writable(p, columns, &bound, &records);
+        p.bind_items(columns, &bound, &records, &mut members);
+        let rows = paths.as_ref().is_none_or(|paths| !paths.is_empty());
+        let reader = paths
+            .as_ref()
+            .filter(|paths| !paths.is_empty())
+            .map(|paths| columns.row_reader(paths));
         self.wide.iter_mut().for_each(Frame::forget);
         for (start, n) in Executor::blocks(columns.rows, LANES, p.draws, context, |i| i) {
             self.scopes.clear();
             if rows {
                 self.scopes.extend((start..start + n).map(|r| {
-                    Scope::new(match &roots {
-                        Some(roots) => columns.row_of(roots, r),
-                        None => columns.row(r),
+                    Scope::new(match &reader {
+                        Some(read) => read(r),
+                        None => columns.scope_row(r, false),
                     })
                 }));
             }
-            let mut ctx = Context::columnar(p, &self.scopes, columns, &bound, start, context);
+            let mut ctx = Context::bound(
+                p,
+                &self.scopes,
+                columns,
+                &bound,
+                start,
+                context,
+                Default::default(),
+                std::borrow::Cow::Borrowed(&writable),
+            );
+            ctx.members = std::borrow::Cow::Borrowed(&members);
+            ctx.shared = std::borrow::Cow::Borrowed(&shared);
+            ctx.records = &records;
             Executor::run_dense(p, &mut self.wide, &mut ctx, n);
             chunk(&mut self.wide[0], start, n);
         }

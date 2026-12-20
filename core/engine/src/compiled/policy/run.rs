@@ -163,7 +163,12 @@ impl PolicyPlan {
         if validated.live.rows.is_empty() {
             return output;
         }
-        let Validated { data, live, hidden } = validated;
+        let Validated {
+            data,
+            live,
+            hidden,
+            bindings,
+        } = validated;
         let runtime::Run {
             mut data,
             failures,
@@ -171,9 +176,13 @@ impl PolicyPlan {
             laned,
             hosted,
             ..
-        } = self
-            .program
-            .run_sync(runtime::Id::ROOT, data, &live.context, options);
+        } = self.program.run_with_references(
+            runtime::Id::ROOT,
+            data,
+            &live.context,
+            options,
+            bindings.as_ref(),
+        );
         output.paths = Paths { laned, hosted };
         for (local, failure) in failures.into_iter().enumerate() {
             let row = live.rows[local];
@@ -185,7 +194,7 @@ impl PolicyPlan {
                 output.traces[row] = Some(self.trace(
                     artifact,
                     entry,
-                    &events[local],
+                    events.row(local),
                     &live.context.at(local),
                     options.enhanced,
                 ));
@@ -209,10 +218,16 @@ impl PolicyPlan {
                 .collect();
             data.write(name, Leaf::stitched(vec![value, Leaf::nulls(1)], locations));
         }
-        output.data.scatter(&live.rows, data);
-        // Row and native results both escape here. Resolve the actual
-        // receiver identities after selection and reference hydration.
-        output.data.isolate_output(&[]);
+        // First isolate the selected payloads. Newly created pool item
+        // shells can then escape together with all their repeated picks.
+        if let Some(bindings) = bindings {
+            data.isolate_output(&[]);
+            bindings.publish(&mut data);
+            output.data.scatter(&live.rows, data);
+        } else {
+            output.data.scatter(&live.rows, data);
+            output.data.isolate_output(&[]);
+        }
         output
     }
 }
@@ -221,6 +236,7 @@ struct Validated<'a> {
     data: Data<'a>,
     live: Selection,
     hidden: Vec<(Key, Vec<u64>)>,
+    bindings: Option<runtime::references::Bindings>,
 }
 
 // These positions index the executable fields *after* expansion and
@@ -229,6 +245,7 @@ struct Validated<'a> {
 struct Field(usize);
 
 struct Admission {
+    references: super::references::Bound,
     schema: SchemaChecks,
     requirements: Checks,
     layers: Box<[runtime::ColumnSlot]>,
@@ -253,14 +270,19 @@ impl PolicyPlan {
         Census::domain("policy input layout bound", columns.len(), 0);
         let schema = &artifact.input_schema;
         let whole = data.fields.first_slot("").is_some();
-        let admission = (!whole && artifact.targets.is_empty()).then(|| {
-            let layers = raw.layers();
-            Admission {
-                schema: schema.bind(raw, columns),
-                requirements: self.inputs.bind(raw, columns, &layers),
-                layers,
-            }
-        });
+        let admission = if whole {
+            None
+        } else {
+            self.references.bind(raw, data).map(|references| {
+                let layers = raw.layers();
+                Admission {
+                    schema: schema.bind(raw, columns, &references),
+                    requirements: self.inputs.bind(raw, columns, &layers),
+                    layers,
+                    references,
+                }
+            })
+        };
         let mut dates = Vec::new();
         let mut receivers = Vec::new();
         let mut derived = Vec::new();
@@ -317,7 +339,7 @@ impl PolicyPlan {
         });
         Census::domain("policy input layout used", columns.rows, 0);
         let mut sure = smallvec::SmallVec::<[bool; 16]>::new();
-        if let Some(admission) = &layout.admission {
+        let selected = layout.admission.as_ref().and_then(|admission| {
             sure.resize(columns.rows, true);
             for slot in &admission.layers {
                 let column = slot.read(columns);
@@ -328,17 +350,39 @@ impl PolicyPlan {
             schema.admit(&admission.schema, columns, timezone, &mut sure);
             self.inputs
                 .admit(&admission.requirements, columns, &mut sure);
-        }
+            let selected = admission
+                .references
+                .select(&self.references, &data, &mut sure);
+            if selected.is_none() {
+                Census::domain("reference layout guard rejected", columns.rows, 0);
+                sure.fill(false);
+            }
+            selected
+        });
         let texts = DateTexts::remembered(timezone);
         let mut valid = Vec::with_capacity(columns.rows);
         let mut stores = Vec::new();
         let mut inspected = 0;
+        let mut fallback = Vec::new();
+        let mut aliases = Vec::new();
         for (row, error) in errors.iter_mut().enumerate() {
             if !sure.get(row).copied().unwrap_or(false) {
                 inspected += 1;
-                match self.inputs.validated(artifact, &input.row(row), &texts) {
-                    Ok(store) => {
+                // Reuse the effective native masks, insertion ranks and
+                // stored handles. Columns::row copies each Any separately,
+                // severing aliases to paths outside the declared schema.
+                let source = match input.originals {
+                    Some(rows) => rows[row].clone(),
+                    None if !layout.receivers.is_empty() => data.materialize_row(row),
+                    None => input.row(row),
+                };
+                match self.inputs.validated(artifact, &source, &texts) {
+                    Ok((store, edits)) => {
                         if layout.whole || !layout.receivers.is_empty() {
+                            if !layout.whole {
+                                fallback.push(valid.len());
+                                aliases.push((valid.len(), edits));
+                            }
                             stores.push(store);
                         }
                     }
@@ -354,12 +398,14 @@ impl PolicyPlan {
             Census::domain("policy rows inspected", inspected, 0);
         }
         let live = Selection::new(valid, input.context);
+        let mut bindings = None;
         if layout.whole {
             data = Data::whole(stores);
         } else {
             if live.rows.len() != data.rows {
                 data = data.pick(&live.rows);
             }
+            runtime::InputEdits::install(&mut data, aliases);
             if !layout.dates.is_empty() {
                 let texts = Rc::new(texts);
                 for (Field(i), at) in &layout.dates {
@@ -367,22 +413,41 @@ impl PolicyPlan {
                     *leaf = Dated::leaf(leaf.clone(), data.rows, schema.dating(at.clone(), &texts));
                 }
             }
-            // Hydrated references and their pools must use the same handles.
-            for root in &layout.receivers {
-                let mut mask = vec![0; data.rows.div_ceil(64)];
-                let values = stores
-                    .iter()
-                    .enumerate()
-                    .map(|(row, store)| {
-                        let Some(value) = store.dot(root.as_ref()) else {
-                            return Variable::Null;
-                        };
-                        Bits::on(&mut mask, row);
-                        value
-                    })
-                    .collect();
-                if !Bits::none(&mask) {
-                    data.write(root.clone(), Leaf::masked(Leaf::Any(values), &mask.into()));
+            if let Some(selected) = selected {
+                bindings = selected.bind(&self.references, &live.rows, &sure, &mut data);
+            }
+            // Row diagnostics may also succeed. Install those hydrated
+            // handles only at their compact coordinates. An absent root
+            // on such a row cannot borrow an unrelated winner.
+            if !stores.is_empty() {
+                for root in &layout.receivers {
+                    let mut mask = vec![0; stores.len().div_ceil(64)];
+                    let values = stores
+                        .iter()
+                        .enumerate()
+                        .map(|(row, store)| {
+                            let Some(value) = store.dot(root.as_ref()) else {
+                                return Variable::Null;
+                            };
+                            Bits::on(&mut mask, row);
+                            value
+                        })
+                        .collect();
+                    if Bits::none(&mask) {
+                        continue;
+                    }
+                    let mut leaf = Leaf::masked(Leaf::Any(values), &mask.into());
+                    if stores.len() != data.rows {
+                        let mut locations: Vec<_> = (0..data.rows).map(|i| (0, i)).collect();
+                        for (i, &row) in fallback.iter().enumerate() {
+                            locations[row] = (1, i);
+                        }
+                        leaf = Leaf::stitched(
+                            vec![data.materialize_field(root), leaf],
+                            locations.into(),
+                        );
+                    }
+                    data.write(root.clone(), leaf);
                 }
             }
         }
@@ -410,6 +475,11 @@ impl PolicyPlan {
                 }
             }
         }
-        Validated { data, live, hidden }
+        Validated {
+            data,
+            live,
+            hidden,
+            bindings,
+        }
     }
 }

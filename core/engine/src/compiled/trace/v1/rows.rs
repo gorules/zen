@@ -2,14 +2,14 @@ use super::collect::{Fact, Level, NodeT, Slot, Template};
 use super::core::escape_seg;
 use super::native::{
     build_results, deep_merge, empty_fact, function_log, place_at, present, result_rows,
-    row_shaped, same_prim, sorted_results, veq, write_variable, Kind, ResultRows,
+    row_shaped, same_prim, sorted_results, veq, write_variable, Kind, Members, ResultRows,
 };
 use super::value::write_str;
 use crate::compiled::census::Census;
 use crate::compiled::trace::bound::{Capture, Detail, Output, Patch};
-use crate::compiled::trace::chain::{Edit, Paths, Series, Step};
+use crate::compiled::trace::chain::{Edit, Field, Group, Paths, Series, Source, Span, Step};
 use crate::compiled::trace::frozen::{Part, Pending};
-use crate::compiled::trace::publication::{Payload, Publication};
+use crate::compiled::trace::publication::Publication;
 use smallvec::SmallVec;
 use zen_types::variable::Variable;
 
@@ -58,14 +58,7 @@ impl Frontier {
             let value = (*outputs.get(slot as usize)?)?;
             match (&self.value, value) {
                 (Some(Variable::Object(base)), Variable::Object(next)) => {
-                    let mut map = base.borrow_mut();
-                    super::native::each_entry(&next.borrow(), |key, value| {
-                        let updated = match map.get(key) {
-                            Some(old) => deep_merge(old, value),
-                            None => value.clone(),
-                        };
-                        map.insert(key.clone(), updated);
-                    });
+                    super::native::merge_into(&mut base.borrow_mut(), &next.borrow());
                 }
                 _ => self.value = Some(value.depth_clone(1)),
             }
@@ -91,6 +84,7 @@ pub(crate) struct RowWriter<'t> {
     hoist: bool,
     reused: bool,
     timings: Timings,
+    spans: Option<Vec<Span>>,
     packed: std::cell::RefCell<super::value::FastMap<usize, (Variable, Option<Box<str>>)>>,
     cap: std::cell::Cell<usize>,
 }
@@ -113,6 +107,7 @@ impl<'t> RowWriter<'t> {
             hoist: false,
             reused: false,
             timings: Timings::new(),
+            spans: None,
             packed: Default::default(),
             cap: std::cell::Cell::new(usize::MAX),
         }
@@ -232,8 +227,14 @@ impl<'t> RowWriter<'t> {
             (Some(a), _) if same_prim(a, b) => return (None, 0, true),
             (Some(Variable::Object(x)), Variable::Object(y)) => {
                 let (x, y) = (x.borrow(), y.borrow());
+                let (Some(left), Some(right)) = (Members::bind(&x), Members::bind(&y)) else {
+                    // There is no unambiguous member edit. Keep the
+                    // complete subtree at its existing array/object path.
+                    let (len, cost) = self.set(path, b);
+                    return (len, cost, false);
+                };
                 for (k, _) in x.iter() {
-                    if !y.contains_key_str(k) {
+                    if !right.contains(k) {
                         escape_seg(k, path);
                         cost += path.len() + 3;
                         self.deletes.push(path.clone());
@@ -241,7 +242,7 @@ impl<'t> RowWriter<'t> {
                     }
                 }
                 for (k, v) in y.iter() {
-                    let was = x.get_str(k);
+                    let was = left.get(k);
                     if was.is_some_and(|a| same_prim(a, v)) {
                         lens.push(None);
                         kept = true;
@@ -293,7 +294,12 @@ impl<'t> RowWriter<'t> {
     fn added(&mut self, path: &mut String, value: &Variable) -> (usize, usize) {
         let mark = path.len();
         let len = match value {
-            Variable::Object(map) if !map.borrow().is_empty() => {
+            // A malformed shape can have no visible entries despite a
+            // nonzero length, or several children at one pointer. Set
+            // the complete wire value at this path in either case.
+            Variable::Object(map)
+                if !map.borrow().is_empty() && Members::bind(&map.borrow()).is_some() =>
+            {
                 let map = map.borrow();
                 let start = self.sets.len();
                 let mut len = 1 + map.len();
@@ -524,8 +530,14 @@ fn reference(sources: &[(&str, Variable)], v: &Variable, out: &mut String) -> bo
         let Variable::Object(o) = source else {
             continue;
         };
-        for (k, child) in o.borrow().iter() {
+        let fields = o.borrow();
+        // A path through a duplicate name could point at the other
+        // occurrence even if this particular child compared equal.
+        for (k, child) in fields.iter() {
             if same(child) {
+                if Members::bind(&fields).is_none() {
+                    break;
+                }
                 let mut text = prefix.to_string();
                 escape_seg(k, &mut text);
                 out.push_str("{\"$ref\":");
@@ -752,9 +764,12 @@ fn may_follow(a: &Variable, b: &Variable) -> bool {
                     .iter()
                     .zip(y.iter())
                     .all(|((_, p), (_, q))| may_follow(p, q)),
-                _ => x
-                    .iter()
-                    .all(|(k, p)| y.get_str(k).is_some_and(|q| may_follow(p, q))),
+                _ => match (Members::bind(&x), Members::bind(&y)) {
+                    (Some(_), Some(right)) => x
+                        .iter()
+                        .all(|(k, p)| right.get(k).is_some_and(|q| may_follow(p, q))),
+                    _ => true,
+                },
             }
         }
         (Variable::Dynamic(_), _) | (_, Variable::Dynamic(_)) => true,
@@ -887,10 +902,18 @@ struct Runs {
     ids: Vec<u32>,
     found: super::value::FastMap<u64, SmallVec<[u32; 1]>>,
     timings: Vec<Timings>,
+    spans: Vec<Span>,
+    ends: Vec<usize>,
 }
 
 impl Runs {
-    fn push(&mut self, start: usize, timings: Timings, out: &mut String) {
+    fn track(&mut self, enabled: bool, child: &mut RowWriter<'_>) {
+        if enabled {
+            child.spans = Some(std::mem::take(&mut self.spans));
+        }
+    }
+
+    fn push(&mut self, start: usize, child: RowWriter<'_>, out: &mut String) {
         use std::hash::BuildHasher;
         // Keep one copy of each path, even for deep subtrees. A digest
         // only finds candidates. Compare the original bytes on every hit.
@@ -918,10 +941,18 @@ impl Runs {
             self.texts.push(start..out.len());
         }
         self.ids.push(known.unwrap_or(next));
-        self.timings.push(timings);
+        self.timings.push(child.timings);
+        if let Some(mut spans) = child.spans {
+            if known.is_some() {
+                spans.truncate(self.ends.last().copied().unwrap_or_default());
+            } else {
+                self.ends.push(spans.len());
+            }
+            self.spans = spans;
+        }
     }
 
-    fn paths(&self, base: usize, calls: &[Series], out: &mut String) {
+    fn paths<'a>(&self, base: usize, source: impl Fn(usize) -> Source<'a>, out: &mut String) {
         let body = out.split_off(base);
         let text = |id: usize| &body[self.texts[id].start - base..self.texts[id].end - base];
         out.truncate(base - "\"path\":".len());
@@ -933,7 +964,13 @@ impl Runs {
             let packed = (0..self.texts.len())
                 .map(|id| {
                     let (item, _) = firsts.find(|(_, found)| **found as usize == id)?;
-                    paths.read(calls.get(item), self.timings[item].len(), text(id))
+                    let first = if id == 0 { 0 } else { self.ends[id - 1] };
+                    paths.read(
+                        source(item),
+                        self.texts[id].start,
+                        text(id),
+                        &self.spans[first..self.ends[id]],
+                    )
                 })
                 .collect::<Option<Vec<_>>>()
                 .map(|runs| {
@@ -987,16 +1024,30 @@ fn disjoint(base: &Variable, output: &Variable) -> bool {
         return false;
     };
     let base = base.borrow();
+    let Some(base) = Members::bind(&base) else {
+        return false;
+    };
     output.borrow().iter().all(|(key, value)| {
         !key.starts_with('$')
             && !matches!(value, Variable::Object(map) if !map.borrow().is_empty())
-            && !base.contains_key(key)
+            && !base.contains(key)
     })
 }
 
 fn shorter(v: &Variable, limit: usize) -> bool {
     let mut budget = limit as isize;
     lower_len(v, &mut budget)
+}
+
+pub(in crate::compiled::trace) const INPUT_RESULTS: &str = "input+results";
+
+// Same lower bound as lower_len for an object, taking one byte for
+// each value and allowing the sole inherited key to be empty.
+pub(in crate::compiled::trace) fn results_tag_fits(
+    keys: &[(std::sync::Arc<str>, std::sync::Arc<str>)],
+) -> bool {
+    let minimum = 1 + 5 + keys.iter().map(|(_, key)| key.len() + 5).sum::<usize>();
+    minimum >= r#"{"$from":""}"#.len() + INPUT_RESULTS.len()
 }
 
 fn lower_len(v: &Variable, budget: &mut isize) -> bool {
@@ -1279,9 +1330,11 @@ impl<'t> RowWriter<'t> {
             return None;
         };
         let (a, b) = (a.borrow(), b.borrow());
+        let left = Members::bind(&a)?;
+        let right = Members::bind(&b)?;
         let mut edits = ObjectEdits::Additions;
         for (key, value) in b.iter() {
-            let old = a.get(key);
+            let old = left.get(key);
             if let Some(old) = old {
                 if self.same_edit(old, value) {
                     continue;
@@ -1291,7 +1344,7 @@ impl<'t> RowWriter<'t> {
             self.touched(key, old, Some(value));
         }
         for (key, value) in a.iter() {
-            if !b.contains_key(key) {
+            if !right.contains(key) {
                 edits = ObjectEdits::Changes;
                 self.touched(key, Some(value), None);
             }
@@ -1330,11 +1383,14 @@ impl<'t> RowWriter<'t> {
             return false;
         }
         let output = output.borrow();
+        let Some(output) = Members::bind(&output) else {
+            return false;
+        };
         // A replacing expression can return lists and aliases unchanged.
         // Verify the committed values before using the results as its
         // default. put() still selects real references and escaped literals.
         if !results.iter().all(|(key, value)| {
-            output.get_str(key).is_some_and(|v| {
+            output.get(key).is_some_and(|v| {
                 if node.pass {
                     matches!(
                         value,
@@ -1352,19 +1408,17 @@ impl<'t> RowWriter<'t> {
                 return false;
             };
             let input = input.borrow();
+            let Some(members) = Members::bind(&input) else {
+                return false;
+            };
             let overlap = results
                 .iter()
-                .filter(|(key, _)| input.contains_key_str(key))
+                .filter(|(key, _)| members.contains(key))
                 .count();
             if output.len() != input.len() + results.len() - overlap
                 || !input.iter().all(|(key, v)| {
                     output.get(key).is_some_and(|after| same_prim(v, after))
-                        || node
-                            .order
-                            .binary_search_by(|k| {
-                                node.exprs[k.ordinal].1.as_ref().cmp(key.as_str())
-                            })
-                            .is_ok()
+                        || node.result_slot(key.as_str()).is_some()
                 })
             {
                 return false;
@@ -1378,6 +1432,7 @@ impl<'t> RowWriter<'t> {
             return false;
         }
         Census::domain("trace verified results", results.len(), 0);
+        let start = out.len();
         out.push_str(",\"results\":{");
         for key in &node.order {
             out.push_str(&key.prefix);
@@ -1388,6 +1443,20 @@ impl<'t> RowWriter<'t> {
             };
         }
         out.push('}');
+        if let Some(spans) = &mut self.spans {
+            if results.iter().all(|(_, cell)| {
+                matches!(
+                    cell,
+                    Variable::Null | Variable::Bool(_) | Variable::Number(_) | Variable::String(_)
+                )
+            }) {
+                spans.push(Span {
+                    node: self.count,
+                    bytes: start..out.len(),
+                    field: Field::Results,
+                });
+            }
+        }
         true
     }
 
@@ -1592,6 +1661,22 @@ impl<'t> RowWriter<'t> {
         self.project_edits(capture, output, sources, &[("input", input)])
     }
 
+    // For an input node the default editable base is request. Its input
+    // and null alternatives are both null; {} and null themselves always
+    // cost less as literals than as tags. Only the request can supply a ref.
+    pub(in crate::compiled::trace) fn project_entry(
+        &mut self,
+        capture: &mut Capture,
+        request: &Variable,
+        output: &Variable,
+    ) -> Option<Output> {
+        let sources = Some([request, &Variable::Null]);
+        if !output.is_object() || disjoint(request, output) {
+            return Some(Output::Literal(capture.output(output, sources)?));
+        }
+        self.project_edits(capture, output, sources, &[("request", request)])
+    }
+
     fn project_edits(
         &mut self,
         capture: &mut Capture,
@@ -1675,7 +1760,9 @@ impl<'t> RowWriter<'t> {
             return None;
         };
         let map = map.borrow();
-        if !same_prim(map.get_str(key)?, value) || map.iter().any(|(k, _)| k.starts_with('$')) {
+        if !same_prim(Members::bind(&map)?.get(key)?, value)
+            || map.iter().any(|(k, _)| k.starts_with('$'))
+        {
             return None;
         }
         if map.len() == 1 {
@@ -1802,11 +1889,11 @@ impl<'t> RowWriter<'t> {
     ) -> bool {
         let many = matches!(shown.fact, Fact::Items(_));
         let sorted: SmallVec<[Vec<(super::value::Key, Variable)>; 1]> =
-            found.iter().map(|m| sorted_results(m)).collect();
+            found.iter().map(|m| sorted_results(node, m)).collect();
         let rows: SmallVec<[Option<ResultRows>; 1]> = found
             .iter()
             .zip(&sorted)
-            .map(|(m, s)| result_rows(node, m, many && row_shaped(s)))
+            .map(|(m, s)| result_rows(node, m, m.len() != s.len() || many && row_shaped(s)))
             .collect();
         if rows.iter().any(Option::is_some) {
             self.rows.set(true);
@@ -1937,7 +2024,7 @@ impl<'t> RowWriter<'t> {
                 let Variable::Object(o) = data else {
                     return true;
                 };
-                match o.borrow().get_str("log") {
+                match super::native::function_data(&o.borrow()) {
                     Some(log @ Variable::Array(a)) if !a.borrow().is_empty() => {
                         out.push_str(",\"log\":");
                         write_variable(log, true, out)
@@ -1997,19 +2084,37 @@ impl<'t> RowWriter<'t> {
         hoist
     }
 
-    fn close_children(
+    fn close_children<'a>(
         &mut self,
         looped: bool,
         hoist: bool,
         runs: Runs,
-        calls: &[Series],
+        source: impl Fn(usize) -> Source<'a>,
         out: &mut String,
     ) {
         match (looped, hoist) {
-            (true, true) => self.iterations(runs, calls, out),
+            (true, true) => self.iterations(&runs, source, out),
             (true, false) => out.push(']'),
             (false, true) => out.push('}'),
             (false, false) => {}
+        }
+        if let Some(spans) = &mut self.spans {
+            // A nested child of a tracked group always hoists timings.
+            // The wrapper starts before "path", even if paths() replaced
+            // that member by iterationPaths.
+            if let Some(first) = runs.texts.first().filter(|_| hoist) {
+                spans.push(Span {
+                    node: self.count,
+                    bytes: first.start - "{\"path\":".len()..out.len(),
+                    field: Field::Children(Box::new(Group {
+                        looped,
+                        ids: runs.ids,
+                        texts: runs.texts,
+                        spans: runs.spans,
+                        ends: runs.ends,
+                    })),
+                });
+            }
         }
     }
 
@@ -2064,10 +2169,11 @@ impl<'t> RowWriter<'t> {
         // timings until the consumer asks for the document. Keep a whole
         // mapped group together. Irregular children use the ordinary loop.
         if !shown.failed && (self.pending.is_some() || is_loop && count >= COLUMNS_FROM) {
+            let mut capture = Capture::default();
             let calls: Option<Vec<_>> = subs
                 .iter()
                 .enumerate()
-                .map(|(i, level)| Series::bind(level, request(i)))
+                .map(|(i, level)| Series::bind_child(level, request(i), &mut capture))
                 .collect();
             if let Some(calls) = calls {
                 if let Some(pending) = &mut self.pending {
@@ -2085,23 +2191,27 @@ impl<'t> RowWriter<'t> {
                 return true;
             }
         }
-        for (i, level) in subs.into_iter().enumerate() {
+        for (i, &level) in subs.iter().enumerate() {
             let request = request(i);
             let start = out.len();
             let mut nested = RowWriter::new(&level.template);
             nested.hoist = hoist;
             nested.reused = reused;
+            runs.track(count >= COLUMNS_FROM || self.spans.is_some(), &mut nested);
             ok &= nested.level(level, request, shown.failed && i + 1 == count, out);
             if nested.rows_used() {
                 self.rows.set(true);
             }
             if hoist && is_loop {
-                runs.push(start, nested.timings, out);
+                runs.push(start, nested, out);
+            } else if hoist && self.spans.is_some() {
+                self.timings.extend(nested.timings.iter().copied());
+                runs.push(start, nested, out);
             } else if hoist {
                 self.timings.extend(nested.timings);
             }
         }
-        self.close_children(is_loop, hoist, runs, &[], out);
+        self.close_children(is_loop, hoist, runs, |i| Source::Level(subs[i]), out);
         ok
     }
 
@@ -2120,23 +2230,35 @@ impl<'t> RowWriter<'t> {
             let mut child = RowWriter::new(&call.template);
             child.hoist = hoist;
             child.reused = reused || self.reused;
+            runs.track(
+                calls.len() >= COLUMNS_FROM || self.spans.is_some(),
+                &mut child,
+            );
             out.push_str("{\"nodes\":[");
             child.series(call, out);
             out.push_str("]}");
             if hoist && looped {
-                runs.push(start, child.timings, out);
+                runs.push(start, child, out);
+            } else if hoist && self.spans.is_some() {
+                self.timings.extend(child.timings.iter().copied());
+                runs.push(start, child, out);
             } else if hoist {
                 self.timings.extend(child.timings);
             }
         }
-        self.close_children(looped, hoist, runs, calls, out);
+        self.close_children(looped, hoist, runs, |i| Source::Call(&calls[i]), out);
     }
 
-    fn iterations(&mut self, runs: Runs, calls: &[Series], out: &mut String) {
+    fn iterations<'a>(
+        &mut self,
+        runs: &Runs,
+        source: impl Fn(usize) -> Source<'a>,
+        out: &mut String,
+    ) {
         let rows = &runs.timings;
         let uniform = runs.texts.len() == 1;
         match runs.texts.as_slice() {
-            [first, _, ..] => runs.paths(first.start, calls, out),
+            [first, _, ..] => runs.paths(first.start, source, out),
             _ => {
                 out.push_str(",\"iterations\":");
                 push_digits(runs.ids.len(), out);
@@ -2211,16 +2333,20 @@ impl<'t> RowWriter<'t> {
         // untouched. Native columns can materialize it twice, so use the
         // source edge for the same reference the row writer would see.
         let base = base.borrow();
-        if base.len() < REFERENCE_FROM
-            || !rest.iter().all(|&slot| match output(slot) {
-                Some(Variable::Null) => true,
-                Some(Variable::Object(fields)) => fields
-                    .borrow()
-                    .iter()
-                    .all(|(key, value)| matches!(value, Variable::Null) && !base.contains_key(key)),
-                _ => false,
-            })
-            || !veq(first, input)
+        if base.len() < REFERENCE_FROM {
+            return input;
+        }
+        let Some(base) = Members::bind(&base) else {
+            return input;
+        };
+        if !rest.iter().all(|&slot| match output(slot) {
+            Some(Variable::Null) => true,
+            Some(Variable::Object(fields)) => fields
+                .borrow()
+                .iter()
+                .all(|(key, value)| matches!(value, Variable::Null) && !base.contains(key)),
+            _ => false,
+        }) || !veq(first, input)
         {
             return input;
         }
@@ -2246,15 +2372,40 @@ impl<'t> RowWriter<'t> {
         let node = self.template.node(series.slot).expect("input site");
         self.append_head(&node.head, ns, None, out);
         if let Some(entry) = &series.entry {
-            entry.write(out);
+            self.bound_output(0, entry, out);
         }
         out.push('}');
         self.inherited(&series.tail, out);
     }
 
+    fn bound_output(&mut self, node: usize, output: &Output, out: &mut String) {
+        let start = out.len();
+        if let Some(chosen) = output.write(out) {
+            if let Some(spans) = &mut self.spans {
+                spans.push(Span {
+                    node,
+                    bytes: start..out.len(),
+                    field: Field::Output(chosen),
+                });
+            }
+        }
+    }
+
+    fn finish_results(&mut self, node: usize, start: usize, out: &mut String) {
+        out.push('}');
+        if let Some(spans) = &mut self.spans {
+            spans.push(Span {
+                node,
+                bytes: start..out.len(),
+                field: Field::Results,
+            });
+        }
+    }
+
     fn inherited(&mut self, steps: &[Step], out: &mut String) {
         Census::domain("trace encoded edits", steps.len(), 0);
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
+            self.count = index + 1;
             out.push(',');
             let ns = self.timing(step.ns);
             let node = self.template.node(step.slot).expect("inherited site");
@@ -2265,7 +2416,7 @@ impl<'t> RowWriter<'t> {
             match &step.edit {
                 Edit::Output => {}
                 Edit::Bound(bound) => {
-                    bound.output.write(out);
+                    self.bound_output(index + 1, &bound.output, out);
                     match &bound.detail {
                         Detail::Decision {
                             scope,
@@ -2281,12 +2432,13 @@ impl<'t> RowWriter<'t> {
                             }
                         }
                         Detail::Results(values) => {
+                            let start = out.len();
                             out.push_str(",\"results\":{");
                             for key in &node.order {
                                 out.push_str(&key.prefix);
                                 values[key.ordinal].write(out);
                             }
-                            out.push('}');
+                            self.finish_results(index + 1, start, out);
                         }
                         Detail::Table { hits, ends } => {
                             self.table_hits(step.slot, node, hits, ends, out);
@@ -2301,12 +2453,13 @@ impl<'t> RowWriter<'t> {
                     if node.pass {
                         self.output_from("input+results", out);
                     }
+                    let start = out.len();
                     out.push_str(",\"results\":{");
                     for key in &node.order {
                         out.push_str(&key.prefix);
                         values[key.ordinal].write(out);
                     }
-                    out.push('}');
+                    self.finish_results(index + 1, start, out);
                 }
             }
             out.push('}');
@@ -2363,16 +2516,7 @@ impl<'t> RowWriter<'t> {
                 ends,
             } => (payload, hits, ends),
         };
-        out.push_str(",\"output\":");
-        match payload {
-            Payload::Record(rows) => rows.write(false, out),
-            Payload::List(rows) => {
-                let plan = node.table.as_ref().expect("published table");
-                out.push_str(&plan.open);
-                rows.write(true, out);
-                out.push_str(&plan.close);
-            }
-        }
+        payload.write(node, out);
         self.table_hits(slot, node, hits, ends, out);
     }
 
@@ -2411,7 +2555,7 @@ impl<'t> RowWriter<'t> {
     ) -> bool {
         if let Some(series) = Series::bind(level, request) {
             if let Some(pending) = &mut self.pending {
-                pending.push(out.len(), Part::Root(series));
+                pending.push(out.len(), Part::Root(std::sync::Arc::new(series)));
             } else {
                 self.series(&series, out);
             }
@@ -2422,6 +2566,20 @@ impl<'t> RowWriter<'t> {
         let mut head = String::new();
         let mut frontier = Frontier::default();
         let mut live = vec![false; self.template.nodes.len()];
+        if let Some(series) = &level.prefix {
+            if let Some(pending) = &mut self.pending {
+                pending.push(out.len(), Part::Root(series.clone()));
+            } else {
+                self.series(series, out);
+            }
+            for (slot, value) in &level.sources {
+                outputs[*slot as usize] = Some(value);
+            }
+            let last = series.tail.last().expect("nonempty prefix").slot;
+            self.count = series.tail.len() + 1;
+            self.open.push(last);
+            live[last as usize] = true;
+        }
         let total = level.records.len();
         let mut ok = true;
         for (at, record) in level.records.iter().enumerate() {
@@ -2513,6 +2671,72 @@ impl<'t> RowWriter<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_require_a_unique_source_path_and_checked_log_and_merge_slots() {
+        use super::super::native::function_data;
+        use zen_types::symbol::Symbol;
+        use zen_types::variable::{Shape, VariableMap};
+
+        let key = Symbol::from("saved/~");
+        let log = Symbol::from("log");
+        let items = Variable::from_array(vec![Variable::Bool(true); REFERENCE_FROM]);
+        let duplicate =
+            VariableMap::from_shape(Shape::of([&key, &key]), [Variable::Null, items.clone()]);
+        let missing = VariableMap::from_shape(Shape::of([&key, &log]), [items.clone()]);
+        assert!(function_data(&missing).is_none());
+        for fields in [duplicate, missing] {
+            let source = Variable::from_object(fields);
+            let mut out = String::new();
+            assert!(!reference(&[("request", source.clone())], &items, &mut out));
+            assert!(out.is_empty());
+            let patch =
+                Variable::from_object(VariableMap::from_shape(Shape::of([&log]), [items.clone()]));
+            let merged = deep_merge(&source, &patch);
+            let object = merged.as_object().unwrap();
+            let fields = object.borrow();
+            let checked = Members::bind(&fields).unwrap();
+            assert_eq!(checked.get(&key), Some(&items));
+            assert_eq!(checked.get(&log), Some(&items));
+        }
+        let source =
+            Variable::from_object(VariableMap::from_shape(Shape::of([&key]), [items.clone()]));
+        let mut out = String::new();
+        assert!(reference(&[("request", source)], &items, &mut out));
+        assert_eq!(out, r#"{"$ref":"request/saved~1~0"}"#);
+    }
+
+    #[test]
+    fn nested_frontier_merges_only_the_last_visible_value_of_each_incoming_key() {
+        use serde_json::json;
+        use zen_types::symbol::Symbol;
+        use zen_types::variable::{Shape, VariableMap};
+
+        let name = Symbol::from("x");
+        let absent = Symbol::from("missing");
+        let repeated = |last: Variable| {
+            place_at(
+                &["z"],
+                Variable::from_object(VariableMap::from_shape(
+                    Shape::of([&name, &name, &absent]),
+                    [json!({"hidden":1}).into(), last],
+                )),
+            )
+        };
+        let left: Variable = json!({"z":{"x":{"keep":1}}}).into();
+        let right = repeated(json!({"b":2}).into());
+        let last = repeated(Variable::empty_object());
+        let parts = [Some(&left), Some(&right), Some(&last)];
+        let mut frontier = Frontier::default();
+        let first = frontier.merge(&parts, &[0, 1]).unwrap();
+        let next = frontier.merge(&parts, &[0, 1, 2]).unwrap();
+        let expected = json!({"z":{"x":{"keep":1,"b":2}}});
+        assert_eq!(next.to_value(), expected);
+        assert_eq!(first.to_value(), expected);
+        assert_eq!(deep_merge(&right, &left).to_value(), expected);
+        assert_eq!(left.to_value(), json!({"z":{"x":{"keep":1}}}));
+        assert_eq!(right.to_value(), json!({"z":{"x":{"b":2}}}));
+    }
 
     #[test]
     fn outstanding_outputs_match_a_fresh_merge_after_growth_and_removal() {
@@ -2625,6 +2849,25 @@ mod tests {
             out,
             format!("{}true{}", r#"{"a":"#.repeat(DEPTH), "}".repeat(DEPTH))
         );
+    }
+
+    #[test]
+    fn identity_of_a_retained_empty_array_changes_the_price_of_nested_deletions() {
+        use serde_json::json;
+        let template = Template::new([]);
+        let mut writer = RowWriter::new(&template);
+        let before = Variable::from(json!({
+            "a":{"b":[[]],"long_deleted_one":null,"long_deleted_two":null}
+        }));
+        let after = Variable::from(json!({"a":{"b":[[]]}}));
+        assert!(writer.diff_objects(&before, &after, false).is_some());
+        assert_eq!(writer.sets.len(), 1);
+        assert_eq!(writer.sets[0].0, "/a");
+        assert!(writer.deletes.is_empty());
+        after.dot_insert("a.b", before.dot("a.b").unwrap());
+        assert!(writer.diff_objects(&before, &after, false).is_some());
+        assert!(writer.sets.is_empty());
+        assert_eq!(writer.deletes.len(), 2);
     }
 
     #[test]

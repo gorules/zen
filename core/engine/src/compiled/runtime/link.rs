@@ -83,6 +83,13 @@ impl Program {
             registers::Inline::prepare(&mut functions);
         }
         for (id, uses) in retire.into_iter().enumerate() {
+            // Inline::prepare has identified every potential embedded
+            // call, including ones that may defer a child's ending.
+            if functions[id].effects.calls {
+                if let Some(input) = proof::Ending::forward(&functions[id], &functions) {
+                    functions[id].code.last_mut().unwrap().step.plan.input = input;
+                }
+            }
             registers::Branch::link(&mut functions, Id(id), &uses);
         }
         if calls {
@@ -134,6 +141,15 @@ impl Function {
             // a preceding write through the synthetic owner on dynamic rows.
             if step.proof.member.is_some() && step.composable().is_some() {
                 step.action.map.as_mut().unwrap().owner = None;
+            } else if step.access.owner_store {
+                // A replacement may alias the original parent, even via
+                // another input name. Stabilize it once per parent before
+                // binding any item wrappers or selecting a table wave.
+                let map = step.action.map.as_ref().expect("named owner destination");
+                let (_, parent) = map.owner.as_ref().expect("linked owner");
+                if !step.expose.contains(parent) {
+                    step.expose.push(parent.clone());
+                }
             }
         }
         let mut last = vec![0; size];
@@ -299,6 +315,7 @@ impl Function {
         let function = Self {
             // Projected calls can omit fields still visible in the trace.
             carry_trace: effects.calls && effects.transitions && effects.frozen,
+            mapped_root: None,
             demand_targets: plan::Targets::link(&effects.writes, effects.history),
             intake: plan::Intake::link(&effects),
             writer: None,

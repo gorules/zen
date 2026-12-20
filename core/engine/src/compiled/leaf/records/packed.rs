@@ -1247,13 +1247,71 @@ impl<'a> Leaf<'a> {
         Some(Variable::from_object(map))
     }
 
+    // A joined List can contain packed arrays lent independently after
+    // the wave. An existing outer loan wins, including any reordering.
+    // Otherwise resolve just the selected span, without pinning another
+    // runner's inner handles in the ordinary List shell cache.
+    fn joined_live_row(&self, row: usize, owner: &Rc<()>) -> Option<Variable> {
+        let mut path = OccurrencePath::default();
+        let (Leaf::List(list), at) = path.extend(self, row)? else {
+            return None;
+        };
+        if !list.child.any_records(|origin| origin.escaped(owner)) {
+            return None;
+        }
+        if let Some(lent) = path.lent(list, at) {
+            return Some(lent);
+        }
+        let (start, end) = list.range(at)?;
+        let mut seen = |_| true;
+        let mut read = ReceiverRead::Observe {
+            owner,
+            seen: &mut seen,
+        };
+        let mut live = (start..end)
+            .filter_map(|item| {
+                list.child
+                    .receiver_at(item, path.clone(), &mut read)
+                    .map(|value| (item, value))
+            })
+            .peekable();
+        // Older, expired or unrelated loans must not change the normal
+        // borrowing convention for the current outer row.
+        live.peek()?;
+        Census::domain(
+            "list items materialized",
+            end - start,
+            size_of::<Variable>(),
+        );
+        Some(Variable::from_array(
+            (start..end)
+                .map(|item| {
+                    live.next_if(|(at, _)| *at == item)
+                        .map_or_else(|| list.child.materialize(item), |(_, value)| value)
+                })
+                .collect(),
+        ))
+    }
+
     // A consumer that needs whole objects (e.g. map(..., #)) uses the
     // same identity table as a point read. Keep the adapted array local
     // to this kernel. No cached decoded list can pin an escaped result.
     pub(crate) fn lane_rows(&self, owner: &Rc<()>, selection: Option<&[usize]>) -> Vec<Variable> {
         let mut receivers = ReceiverRead::lend(owner);
         let mut cells = vec![Variable::Null; self.len()];
+        let joined = self.joined_lists().is_some_and(|route| {
+            route.parts().0.iter().any(|source| {
+                matches!(source, Leaf::List(list)
+                    if list.child.any_records(|origin| origin.escaped(owner)))
+            })
+        });
         let read = |row: usize| {
+            if joined {
+                if let Some(live) = self.joined_live_row(row, owner) {
+                    cells[row] = live;
+                    return;
+                }
+            }
             cells[row] = self
                 .receiver_at(row, OccurrencePath::default(), &mut receivers)
                 .unwrap_or_else(|| self.materialize(row));
@@ -1290,6 +1348,35 @@ impl Origin<'_, '_> {
 }
 
 impl<'s> ListParents<'s> {
+    // Lane addresses one logical item domain. Only its offsets and span
+    // validity are needed: the point binding translates reached items back
+    // through the existing wave map. Field presence stays on each piece.
+    pub(crate) fn joined(route: &crate::compiled::leaf::Stitched<'_>) -> Option<Self> {
+        let (pieces, rows) = route.parts();
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut valid = vec![0; rows.len().div_ceil(64)];
+        let mut total = 0i32;
+        offsets.push(total);
+        for row in 0..rows.len() {
+            let (piece, at) = rows.at(row);
+            let Leaf::List(list) = &pieces[piece] else {
+                return None;
+            };
+            if let Some((start, end)) = list.range(at) {
+                total = total.checked_add(i32::try_from(end.checked_sub(start)?).ok()?)?;
+                Bits::on(&mut valid, row);
+            }
+            offsets.push(total);
+        }
+        Census::domain("indexed joined parents", rows.len(), size_of::<i32>());
+        Some(Self {
+            offsets: Cow::Owned(offsets),
+            keys: None,
+            validity: Some(Cow::Owned(valid)),
+            selected_mask: None,
+        })
+    }
+
     fn source(&self, row: usize) -> usize {
         self.keys
             .as_ref()

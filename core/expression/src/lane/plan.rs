@@ -10,7 +10,7 @@ use super::{Const, Hints, Kind, Program, Term};
 use crate::compiler::CompilerError;
 use crate::functions::{DateMethod, FunctionKind, InternalFunction, MethodKind};
 use crate::intellisense::type_provider::TypesProvider;
-use crate::lexer::{ArithmeticOperator, Bracket, LogicalOperator, Operator};
+use crate::lexer::{ArithmeticOperator, Bracket, ComparisonOperator, LogicalOperator, Operator};
 use crate::parser::Node;
 use crate::variable::VariableType;
 pub(super) use bindings::Link;
@@ -47,6 +47,8 @@ impl Effects {
     // An explicit graph write owns its snapshot even if it is relocated
     // into another region. This bit lives on the output, never on a load.
     const SNAPSHOT: u16 = 1 << 12;
+    // A supplied dollar may have written a member observed by this output.
+    const PRIOR_MEMBER: u16 = 1 << 13;
 
     pub fn reads_environment(self) -> bool {
         self.0 & Self::READ != 0
@@ -86,8 +88,8 @@ impl Effects {
         self.0 & Self::FAULT != 0
     }
 
-    pub(super) fn dynamic_dollar(self) -> bool {
-        self.0 & (Self::ROOT | Self::DYNAMIC_DOLLAR) != 0
+    fn dynamic_dollar(self) -> bool {
+        self.0 & Self::DYNAMIC_DOLLAR != 0
     }
 
     pub(super) fn snapshot(self, exports: Exports) -> bool {
@@ -120,6 +122,10 @@ pub(super) enum Expr {
     Number(Decimal),
     String(Arc<str>),
     Identifier(Arc<str>),
+    // Explicit external wires stay external across relocation unless
+    // explicitly rebound. Preserve the bare Env vs member Path distinction.
+    External(Arc<str>),
+    Qualified(Arc<[Arc<str>]>),
     Pointer(u32),
     Root,
     TemplateString(Box<[Id]>),
@@ -131,6 +137,8 @@ pub(super) enum Expr {
     },
     Closure(Id),
     Parenthesized(Id),
+    // Detach a selected value without affecting the other choice arms.
+    Snapshot(Id),
     Member {
         node: Id,
         property: Id,
@@ -181,7 +189,7 @@ pub(super) struct Tree {
     sites: Vec<(u32, u32)>,
     // Output projection here is physical. Even a dead stage must execute
     // in source order, since it can raise a row-local fault.
-    pub(super) exports: Option<Box<[bool]>>,
+    pub(super) exports: Option<Box<[u32]>>,
     pub(super) retire: Vec<Vec<usize>>,
     pub(super) observe_prefix: bool,
 }
@@ -235,20 +243,6 @@ impl Tree {
                 .map(Const::Array),
             _ => self.literal(id),
         }
-    }
-
-    pub fn list_input(&self, id: Id) -> (Id, bool) {
-        if let Expr::Binary {
-            left,
-            operator: Operator::Logical(LogicalOperator::NullishCoalescing),
-            right,
-        } = self[id]
-        {
-            if matches!(&self[right], Expr::Array(items) if items.is_empty()) {
-                return (left, true);
-            }
-        }
-        (id, false)
     }
 }
 
@@ -361,7 +355,8 @@ impl<'a> Capture<'a> {
                     self.effects.0 |= Effects::NO_FOLD;
                     Expr::Pointer(depth as u32)
                 } else {
-                    self.effects.0 |= Effects::READ;
+                    // A bare Env read can fail on a scalar or list scope.
+                    self.effects.0 |= Effects::READ | Effects::FAULT;
                     if name.starts_with('$') {
                         self.effects.0 |= Effects::BUILT;
                     }
@@ -408,6 +403,11 @@ impl<'a> Capture<'a> {
             Node::Member { node, property } => {
                 let base = self.save(node);
                 if let Node::String(field) = property {
+                    // A static path uses nullable lookup for its lexical
+                    // head. Only discharge the direct identifier's fault.
+                    if matches!(self.tree[base], Expr::Identifier(_)) {
+                        self.effects.0 &= !Effects::FAULT;
+                    }
                     if matches!(self.tree[base], Expr::Root) && record_key(field) {
                         self.effects.0 &= !Effects::ROOT_SCOPE;
                     }
@@ -580,11 +580,22 @@ pub(super) enum Exports {
     None,
     Dollar,
     // A chained graph with disjoint outputs and static root reads.
-    // Preserve detached results even when no later entry reads '$'.
+    // Only a record lowering can bind its earlier dollar results.
     Snapshots,
     DynamicDollar,
     Object,
     Named,
+}
+
+impl Exports {
+    // Snapshots keeps its own copy rule and uses Dollar's prior outputs.
+    // Scope lowering switches these stages to DynamicDollar before use.
+    pub(super) fn bindings(self) -> Self {
+        match self {
+            Self::Snapshots => Self::Dollar,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -604,8 +615,8 @@ impl Stages {
         }
     }
 
-    pub(super) fn projects_outputs(self) -> bool {
-        self.independent
+    fn projects(self, root: Id) -> bool {
+        self.independent && root.effects.0 & Effects::PRIOR_MEMBER == 0
     }
 
     pub(super) fn resolve(mode: Mode, roots: &[(Box<str>, Id)]) -> Result<Self, CompilerError> {
@@ -638,17 +649,15 @@ impl Stages {
             Mode::Outputs { chain } => {
                 let exports = if !chain {
                     Exports::None
-                } else if private_locals || nested(false) {
-                    Exports::DynamicDollar
-                } else if roots.iter().any(|(_, id)| id.effects.dynamic_dollar()) {
-                    if roots
+                } else if private_locals
+                    || nested(false)
+                    || roots
                         .iter()
-                        .all(|(_, id)| !id.effects.reads_root_scope() && !id.effects.reads_dollar())
-                    {
-                        Exports::Snapshots
-                    } else {
-                        Exports::DynamicDollar
-                    }
+                        .any(|(_, id)| id.effects.dynamic_dollar() || id.effects.reads_root_scope())
+                {
+                    Exports::DynamicDollar
+                } else if roots.iter().any(|(_, id)| id.effects.reads_root()) {
+                    Exports::Snapshots
                 } else {
                     Exports::Dollar
                 };
@@ -726,12 +735,16 @@ impl Plan {
         }
     }
 
-    pub(super) fn snapshots(&self, index: usize) -> bool {
-        // An assembled result can still acquire an alias at a later
-        // descendant store. Region outputs can have hidden stages.
-        matches!(&self.input, Input::Entries { stages, roots, tree }
-            if stages.exports != Exports::Object && tree.exports.is_none()
-                && roots.get(index).is_some_and(|(_, id)| id.effects.snapshot(stages.exports)))
+    pub(super) fn output_stage(&self, index: usize) -> Option<usize> {
+        // Synthetic results (an assembled object or an empty program's
+        // null) have no source expression to relocate.
+        match &self.input {
+            Input::Single { .. } => (index == 0).then_some(0),
+            Input::Entries { tree, roots, .. } => match &tree.exports {
+                Some(exports) => exports.get(index).map(|&i| i as usize),
+                None => (index < roots.len()).then_some(index),
+            },
+        }
     }
 
     pub(super) fn local_assignments(&self) -> Option<Vec<&str>> {
@@ -766,6 +779,27 @@ impl Plan {
     }
 
     pub(super) fn observes_local(&self, name: &str) -> bool {
+        self.observes_local_where(name, |_| true)
+    }
+
+    // Only ordinary graph outputs have one result per source stage and
+    // no implicit named connections. Never discharge a condition, a
+    // closure or one arm separately from the result which contains it.
+    pub(super) fn snapshots_local(&self, name: &str, detached: impl Fn(usize) -> bool) -> bool {
+        let Input::Entries { stages, tree, .. } = &self.input else {
+            return false;
+        };
+        !stages.isolated
+            && !stages.private_locals
+            && matches!(
+                stages.exports,
+                Exports::None | Exports::Dollar | Exports::Snapshots
+            )
+            && tree.exports.is_none()
+            && !self.observes_local_where(name, |i| !detached(i))
+    }
+
+    fn observes_local_where(&self, name: &str, include: impl Fn(usize) -> bool) -> bool {
         let tree: &Tree = match &self.input {
             Input::Single { tree, .. } => tree,
             Input::Entries { tree, .. } => tree,
@@ -774,7 +808,21 @@ impl Plan {
         // needs the incoming binding, then discharge that requirement only
         // when a preceding unconditional assignment protects every use.
         let mut free = Vec::with_capacity(tree.nodes.len());
-        for node in &tree.nodes {
+        let named = matches!(&self.input, Input::Entries { stages, .. } if stages.exports == Exports::Named);
+        let mut bound = tree
+            .links
+            .iter()
+            .filter_map(|(slot, link)| {
+                matches!(link, Link::Output { .. } | Link::Missing).then_some(*slot as usize)
+            })
+            .peekable();
+        for (slot, node) in tree.nodes.iter().enumerate() {
+            // A stage reads its own inputs at its definition. Its user
+            // does not also read a local with the old lexical spelling.
+            if named && bound.next_if_eq(&slot).is_some() {
+                free.push(false);
+                continue;
+            }
             let reads = |id: &Id| free[id.slot as usize];
             let observed = match node {
                 Expr::Null
@@ -783,7 +831,10 @@ impl Plan {
                 | Expr::String(_)
                 | Expr::Pointer(_) => false,
                 Expr::Root | Expr::Error => true,
-                Expr::Identifier(key) => key.as_ref() == name || key.as_ref() == "$root",
+                Expr::Identifier(key) | Expr::External(key) => {
+                    key.as_ref() == name || key.as_ref() == "$root"
+                }
+                Expr::Qualified(parts) => parts[0].as_ref() == name || parts[0].as_ref() == "$root",
                 Expr::Assignments { list, output } => {
                     let mut incoming = true;
                     let mut used = false;
@@ -806,9 +857,10 @@ impl Plan {
                 Expr::MethodCall {
                     this, arguments, ..
                 } => reads(this) || arguments.iter().any(reads),
-                Expr::Closure(id) | Expr::Parenthesized(id) | Expr::Unary { node: id, .. } => {
-                    reads(id)
-                }
+                Expr::Closure(id)
+                | Expr::Parenthesized(id)
+                | Expr::Snapshot(id)
+                | Expr::Unary { node: id, .. } => reads(id),
                 Expr::Member { node, property } => reads(node) || reads(property),
                 Expr::Slice { node, from, to } => {
                     reads(node)
@@ -828,8 +880,11 @@ impl Plan {
         }
         let reads = |id: &Id| free[id.slot as usize] || id.effects.reads_root();
         match &self.input {
-            Input::Single { root, .. } => reads(root),
-            Input::Entries { roots, .. } => roots.iter().any(|(_, root)| reads(root)),
+            Input::Single { root, .. } => include(0) && reads(root),
+            Input::Entries { roots, .. } => roots
+                .iter()
+                .enumerate()
+                .any(|(i, (_, root))| include(i) && reads(root)),
         }
     }
 
@@ -882,7 +937,7 @@ impl Plan {
             shared: Some(Default::default()),
             ..Default::default()
         };
-        let roots: Box<[(Box<str>, Id)]> = input
+        let mut roots: Box<[(Box<str>, Id)]> = input
             .iter()
             .map(|(name, node)| {
                 capture.next_draw = 0;
@@ -894,7 +949,12 @@ impl Plan {
             })
             .collect();
         let stages = Stages::resolve(mode, &roots)?;
-        capture.tree.bind(stages.exports, &roots);
+        if stages.independent && stages.exports == Exports::Dollar && roots.len() > 1 {
+            capture.tree.mark_prior_members(&mut roots);
+        }
+        capture
+            .tree
+            .bind(stages.exports, &roots, &Default::default());
         let labels = if labels.iter().any(|&x| x != 0) {
             labels.into()
         } else {
@@ -951,15 +1011,12 @@ impl Plan {
         else {
             return None;
         };
-        if !stages.projects_outputs()
-            || indices.is_empty()
-            || indices.windows(2).any(|w| w[0] >= w[1])
-        {
+        if indices.is_empty() || indices.windows(2).any(|w| w[0] >= w[1]) {
             return None;
         }
         let roots = indices
             .iter()
-            .map(|&i| roots.get(i).cloned())
+            .map(|&i| roots.get(i).filter(|(_, id)| stages.projects(*id)).cloned())
             .collect::<Option<Box<[_]>>>()?;
         let labels = if self.labels.is_empty() {
             Box::default()
@@ -988,10 +1045,10 @@ impl Plan {
         else {
             return None;
         };
-        if !stages.projects_outputs() || self.snapshots(index) {
+        let mut id = roots.get(index)?.1;
+        if !stages.projects(id) {
             return None;
         }
-        let mut id = roots.get(index)?.1;
         let mut fallback = None;
         if let Expr::Binary {
             left,
@@ -1035,6 +1092,41 @@ impl Plan {
 }
 
 impl Tree {
+    // The incoming dollar can be the input itself or a descendant reached
+    // through a different name. Like Load::invalidated_by, compare every
+    // component. A computed member or whole-object operation has no fixed
+    // component. Capture resets its shared nodes between source entries.
+    fn mark_prior_members(&self, roots: &mut [(Box<str>, Id)]) {
+        let mut written = ahash::HashSet::<&str>::default();
+        let mut start = 0;
+        for (key, root) in roots {
+            let end = root.slot as usize + 1;
+            if !written.is_empty() && root.effects.reads_environment()
+                && self.nodes[start..end].iter().any(|node| match node {
+                    Expr::Identifier(name) | Expr::External(name) => written.contains(name.as_ref()),
+                    Expr::Qualified(parts) => parts.iter().any(|p| written.contains(p.as_ref())),
+                    Expr::Member { property, .. } => match &self[*property] {
+                        Expr::String(field) => written.contains(field.as_ref()),
+                        Expr::Number(_) => false,
+                        _ => true,
+                    },
+                    Expr::FunctionCall {
+                        kind: FunctionKind::Internal(InternalFunction::Keys | InternalFunction::Values
+                            | InternalFunction::Merge | InternalFunction::MergeDeep), ..
+                    }
+                    | Expr::Binary {
+                        operator: Operator::Comparison(ComparisonOperator::In | ComparisonOperator::NotIn), ..
+                    } => true,
+                    _ => false,
+                })
+            {
+                root.effects.0 |= Effects::PRIOR_MEMBER;
+            }
+            written.extend(key.split('.'));
+            start = end;
+        }
+    }
+
     pub fn split_at(&self, id: Id) -> Option<(Id, Arc<str>, usize)> {
         use rust_decimal::prelude::ToPrimitive;
         let Expr::Member { node, property } = self[id] else {
@@ -1064,7 +1156,7 @@ impl Tree {
 impl Plan {
     pub(super) fn link(
         &mut self,
-        env: Option<&[super::region::Environment]>,
+        wires: &super::region::Wires<'_>,
         exports: &[bool],
         observe_prefix: bool,
     ) -> Result<(), CompilerError> {
@@ -1080,23 +1172,12 @@ impl Plan {
         if exports.len() != roots.len() || !exports.contains(&true) {
             return Err(invalid);
         }
-        // Isolated stages revive rows after an error. A load or call
-        // cached after the fault need not have run on those rows. Keep
-        // explicit output edges but never forward implicit temporaries.
-        stages.private_locals |= stages.isolated;
         if observe_prefix && (stages.isolated || exports.contains(&false)) {
             return Err(invalid);
         }
         let tree = Arc::get_mut(tree).ok_or(invalid)?;
         tree.observe_prefix = observe_prefix;
-        if let Some(env) = env {
-            let mut start = 0;
-            for (stage, (_, root)) in roots.iter().enumerate() {
-                tree.connect(start, root.slot, stage, &env[stage])?;
-                start = root.slot + 1;
-            }
-            tree.links.sort_unstable_by_key(|(slot, _)| *slot);
-        }
+        tree.bind(stages.exports, roots, wires);
         tree.propagate(roots);
         if exports.contains(&false) {
             let mut last: Vec<usize> = (0..roots.len()).collect();
@@ -1115,7 +1196,13 @@ impl Plan {
                     tree.retire[end].push(stage);
                 }
             }
-            tree.exports = Some(exports.into());
+            tree.exports = Some(
+                exports
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &keep)| keep.then_some(i as u32))
+                    .collect(),
+            );
         }
         Ok(())
     }

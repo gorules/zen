@@ -3,7 +3,7 @@ use super::{expression::Signature, plan::Memo, registers, Census, Expression, In
 use crate::compiled::core::special::Specialized;
 use std::cell::RefCell;
 use std::rc::Rc;
-use zen_expression::lane::{Columns, Hints, Kind, LaneProgram, Output};
+use zen_expression::lane::{Columns, Hints, Kind, LaneProgram, Output, RecordScopes};
 use zen_expression::Scope;
 
 // Slots and saved results can be live across calls. Only one register
@@ -14,6 +14,7 @@ pub(super) struct Plan {
     pub slots: usize,
     pub cached: usize,
     pub registers: usize,
+    pub events: usize,
 }
 
 impl Plan {
@@ -22,8 +23,20 @@ impl Plan {
             slots,
             cached: 0,
             registers: 0,
+            events: 0,
         };
         for op in code {
+            // One column per visible source. Keep the first reservation
+            // bounded even when a large function faults or branches early.
+            const INITIAL_EVENTS: usize = 8;
+            if plan.events < INITIAL_EVENTS {
+                plan.events += op
+                    .sources()
+                    .iter()
+                    .filter(|s| s.observation.site().is_some())
+                    .take(INITIAL_EVENTS - plan.events)
+                    .count();
+            }
             if op.step.memo == Memo::Save {
                 plan.cached = plan.cached.max(op.step.action.dst.0 + 1);
             }
@@ -52,54 +65,6 @@ pub(super) fn reserve<T>(
     }
 }
 
-// A parent can lend a dense error vector directly. Separate selections,
-// nested visits and observed calls check out their own row coordinates.
-// The outermost result leaves the VM with its final vectors.
-pub(super) struct Rows<T> {
-    free: smallvec::SmallVec<[Vec<T>; 1]>,
-    allocated: &'static str,
-    reused: &'static str,
-}
-
-impl<T: Default> Rows<T> {
-    pub fn new(allocated: &'static str, reused: &'static str) -> Self {
-        Self {
-            free: Default::default(),
-            allocated,
-            reused,
-        }
-    }
-
-    pub fn take(&mut self, count: usize) -> Vec<T> {
-        let mut values = self.free.pop().unwrap_or_default();
-        // Clean failure slots remain initialized across waves. Reusing
-        // the same size requires neither clearing nor rewriting the rows.
-        if values.is_empty() || count > values.capacity() {
-            values.clear();
-            reserve(&mut values, count, self.allocated, self.reused);
-        } else if count != 0 {
-            Census::domain(self.reused, count, 0);
-        }
-        values.resize_with(count, T::default);
-        values
-    }
-
-    pub fn recycle(&mut self, mut values: Vec<T>) {
-        values.clear();
-        if values.capacity() != 0 {
-            self.free.push(values);
-        }
-    }
-}
-
-impl Rows<Option<super::Failure>> {
-    pub(super) fn keep_clean(&mut self, values: Vec<Option<super::Failure>>) {
-        if values.capacity() != 0 {
-            self.free.push(values);
-        }
-    }
-}
-
 pub(super) struct Bound;
 
 // Lane applies its subset to scopes, columns and draw streams together.
@@ -107,7 +72,6 @@ pub(super) struct Bound;
 // in source order of first use, including one slot per repeated receiver.
 pub(super) enum Scopes<'s> {
     Blank {
-        values: Rc<[Scope]>,
         rows: usize,
         selected: Option<&'s [usize]>,
         source: Option<&'s [usize]>,
@@ -120,10 +84,17 @@ pub(super) enum Scopes<'s> {
 }
 
 impl Scopes<'_> {
-    pub fn slice(&self) -> &[Scope] {
+    pub fn len(&self) -> usize {
         match self {
-            Self::Blank { values, rows, .. } => &values[..*rows],
-            Self::Owned { values, .. } => values,
+            Self::Blank { rows, .. } => *rows,
+            Self::Owned { values, .. } => values.len(),
+        }
+    }
+
+    pub fn records(&self) -> RecordScopes<'_> {
+        match self {
+            Self::Blank { rows, .. } => RecordScopes::Blank(*rows),
+            Self::Owned { values, .. } => RecordScopes::Supplied(values),
         }
     }
 
@@ -203,37 +174,24 @@ struct Programs {
 impl Bound {
     thread_local! {
         static SPECIALIZED: RefCell<Programs> = RefCell::new(Programs::default());
-        static BLANK: RefCell<Rc<[Scope]>> = RefCell::new(Rc::from([]));
     }
 
     pub fn blank(rows: usize, selected: Option<&[usize]>) -> Scopes<'_> {
-        Self::unscoped(rows, selected, None)
+        Scopes::Blank {
+            rows,
+            selected,
+            source: None,
+        }
     }
 
     // Every column, including a transient table header, was picked into
     // this dense domain. Faults and draws still use caller coordinates.
     pub fn gathered(source: &[usize]) -> Scopes<'_> {
-        Self::unscoped(source.len(), None, Some(source))
-    }
-
-    fn unscoped<'s>(
-        rows: usize,
-        selected: Option<&'s [usize]>,
-        source: Option<&'s [usize]>,
-    ) -> Scopes<'s> {
-        Self::BLANK.with_borrow_mut(|blank| {
-            if blank.len() < rows {
-                *blank = (0..rows.next_power_of_two())
-                    .map(|_| Scope::default())
-                    .collect();
-            }
-            Scopes::Blank {
-                values: blank.clone(),
-                rows,
-                selected,
-                source,
-            }
-        })
+        Scopes::Blank {
+            rows: source.len(),
+            selected: None,
+            source: Some(source),
+        }
     }
 
     pub(super) fn specialized_over<'d>(

@@ -4,7 +4,6 @@
 //! never the answers. Cloning a graph or importing a table keeps the proof.
 use super::*;
 use ahash::HashMap;
-use zen_expression::functions::{FunctionKind, InternalFunction};
 use zen_expression::lane::{
     Binding, FetchProjection, Op as Lane, PackedAccess, PackedRead, Program as Code,
 };
@@ -185,6 +184,12 @@ impl Positions {
         let mut access = RecordAccess::Columns;
         let fields = &input.fields;
         let base = fields.root();
+        // An explicit base makes '$' a real local. Even if every later
+        // dollar read links to an output, this local can alias the base or
+        // block a dotted insertion. Let Lane guard the selected scopes.
+        if input.has_dollar_local() {
+            return RecordAccess::Scope;
+        }
         for (read, column) in reads.iter().zip(columns) {
             let slot = match read {
                 Read::Whole => return RecordAccess::Scope,
@@ -283,7 +288,18 @@ impl From<LaneProgram> for Expression {
             RootRead::None
         };
         let mut unnamed = false;
-        let mut reference = ReferenceRead::Independent;
+        // A linked prior result has no external read site. A table
+        // reference can still supply the chain's initial dollar object.
+        let mut reference = if p.record_roots()
+            && p.output_count() > 1
+            && (0..)
+                .map_while(|i| lane.effects(i))
+                .any(|e| e.reads_dollar())
+        {
+            ReferenceRead::Scope
+        } else {
+            ReferenceRead::Independent
+        };
         let mut empty_path = false;
         let mut indices = HashMap::default();
         let mut columns = Vec::<Input>::new();
@@ -344,7 +360,7 @@ impl From<LaneProgram> for Expression {
                     });
                     columns.len() - 1
                 });
-            columns[index].length_only &= usage.lengths.get(at) == Some(&true);
+            columns[index].length_only &= p.length_site(at);
             columns[index].loaded |= usage.loads.get(at) == Some(&true);
             sites.push(Binding::Column(index));
         }
@@ -399,6 +415,14 @@ impl From<LaneProgram> for Expression {
             for path in plan.read.paths().iter().filter(|path| path.element) {
                 let bindings = packed_sites.get_or_insert_with(|| sites.clone().into_boxed_slice());
                 bindings[path.site as usize] = Binding::Column(slot);
+            }
+        }
+        // A field on a closure element has no standalone environment key.
+        // Lane's element paths tie it to its named list, even alongside
+        // ordinary scalar reads. Keep any unresolved receiver opaque.
+        if unnamed && scope == Scope::Columns {
+            if let Some(bindings) = &packed_sites {
+                unnamed = bindings.contains(&Binding::Row);
             }
         }
         // A second payload operand can expose the same receiver through
@@ -797,7 +821,7 @@ impl Expression {
             let Binding::Column(slot) = binding else {
                 return true;
             };
-            if self.length_only(*slot) && usage.lengths.get(site) != Some(&true) {
+            if self.length_only(*slot) && !code.length_site(site) {
                 return false;
             }
             match (self.record_use(*slot), usage.records.get(site)) {
@@ -817,6 +841,16 @@ impl Expression {
         // Knowing which fields to bind does not identify the receiver of
         // a dynamic lookup for alias tracking.
         self.root == RootRead::Scope || self.unnamed
+    }
+
+    // An item can be consumed without a packed lowering, for example
+    // through a closure over a separately loaded list. Keep the original
+    // per-operand Lane escape proof in that case.
+    pub(super) fn consumes_items(&self, slot: usize) -> bool {
+        matches!(
+            self.operands.columns[slot].items,
+            Items::Consumed | Items::Projected | Items::LoadedProjection
+        ) || self.item_fields(slot).is_some()
     }
 
     pub(super) fn projected_items(&self) -> bool {
@@ -842,7 +876,6 @@ impl Expression {
 #[derive(Default)]
 struct Usage {
     loads: Vec<bool>,
-    lengths: Vec<bool>,
     records: Vec<RecordUse>,
     indexed: bool,
     subscript: bool,
@@ -868,9 +901,8 @@ impl Usage {
         let mut indexed = false;
         let mut eligible = true;
         let mut reads = 0;
-        // Closure bodies share their parent's site numbers. Every named
-        // site, including reads inside a closure, contributes to the proof
-        // for its column. Only direct (possibly guarded) Len can skip items.
+        // Closure bodies share their parent's site numbers. Lane has
+        // already classified their length reads in the sealed program.
         let mut pending: smallvec::SmallVec<[(&Code, bool); 4]> = smallvec::smallvec![(p, true)];
         while let Some((body, outer)) = pending.pop() {
             for (i, step) in body.steps.iter().enumerate() {
@@ -913,18 +945,8 @@ impl Usage {
                         pending.push((&c.body, false));
                     }
                     Lane::Fold(_) => usage.items = true,
-                    Lane::LoadCall(call)
-                        if call.args.is_empty()
-                            && matches!(
-                                call.kind,
-                                FunctionKind::Internal(InternalFunction::Len)
-                            ) =>
-                    {
-                        if usage.lengths.is_empty() {
-                            usage.lengths.resize(p.site_keys.len(), false);
-                        }
-                        usage.lengths[call.site as usize] = true;
-                        reads += usize::from(outer);
+                    Lane::LoadCall(call) if outer && p.length_site(call.site as usize) => {
+                        reads += 1
                     }
                     // A single Fetch followed by a field load can expose
                     // the result, never its containing item.
@@ -967,6 +989,22 @@ mod tests {
         assert!(expr("$root.catalog").projectable());
         assert!(!expr("$root[which].x").projectable());
         assert!(!expr("keys($root)").projectable());
+    }
+
+    #[test]
+    fn named_item_fields_do_not_hide_the_origins_of_sibling_reads() {
+        let expr = |source| Expression::from(LaneProgram::standard(source).unwrap());
+        let mixed = expr("{many: map(cart.picks as p, p.price), one: cart.primary.price}");
+        assert!(mixed.sites().contains(&Row));
+        assert!(!mixed.opaque_inputs());
+        let mut origins = mixed
+            .origins()
+            .map(|(key, _)| key.as_ref())
+            .collect::<Vec<_>>();
+        origins.sort_unstable();
+        assert_eq!(origins, ["cart.picks", "cart.primary.price"]);
+        let dynamic = expr("{many: map(cart.picks as p, p.price), one: catalog[which].x}");
+        assert!(dynamic.opaque_inputs());
     }
 
     #[test]

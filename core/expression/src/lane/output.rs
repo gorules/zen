@@ -34,7 +34,7 @@ pub(crate) enum Item {
 impl Item {
     pub(crate) fn variable(&self, arena: &str) -> Variable {
         match self {
-            Item::Num(m, s) => Variable::Number(Decimal::new(*m, *s as u32)),
+            Item::Num(m, s) => Variable::Number(Scaled::decimal(*m, *s)),
             Item::Text(a, b) => Variable::String(Symbol::from(
                 arena.get(*a as usize..*b as usize).unwrap_or_default(),
             )),
@@ -100,6 +100,23 @@ impl Items {
         self.tags.resize(self.tags.len() + mant.len(), Self::NUM);
         self.payload.extend_from_slice(mant);
         self.scales.extend_from_slice(scales);
+    }
+
+    // Only raw column spans need the guard. Registers already contain
+    // normalized pairs and can still append a block with extend_nums.
+    pub(crate) fn extend_scaled_column(&mut self, mant: &[i64], scales: &[u8]) {
+        debug_assert_eq!(mant.len(), scales.len());
+        if Scaled::valid_scales(scales) {
+            return self.extend_nums(mant, scales);
+        }
+        self.payload.reserve(mant.len());
+        self.scales.reserve(scales.len());
+        for (&m, &s) in mant.iter().zip(scales) {
+            let (m, s) = Scaled::normalize(m, s);
+            self.payload.push(m);
+            self.scales.push(s);
+        }
+        self.tags.resize(self.payload.len(), Self::NUM);
     }
 
     pub(crate) fn get(&self, index: usize) -> Item {
@@ -440,6 +457,26 @@ impl Output {
             (Kind::Str, Const::String(text)) if !self.coding => {
                 self.repeat_text(text.as_bytes(), self.rows);
             }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Export a linked table scalar using the same physical representation
+    /// as Frame::scalar, including wide or signed-zero decimals and dates.
+    #[doc(hidden)]
+    pub fn reset_cell_constant(&mut self, value: &Const, rows: usize) -> bool {
+        self.reset(value.kind().unwrap_or(Kind::Dyn), rows);
+        if self.fill_constant(value) {
+            return true;
+        }
+        match value {
+            Const::Number(n) => {
+                for row in 0..rows {
+                    self.box_at(row, Variable::Number(*n));
+                }
+            }
+            Const::Date(date) => self.dates.fill(*date),
             _ => return false,
         }
         true
@@ -833,7 +870,7 @@ impl Output {
             return Self::find(&self.extra, row).map(Cell::Value);
         }
         Some(match self.kind {
-            Kind::Num => Cell::Number(Decimal::new(self.mant[row], self.scale[row] as u32)),
+            Kind::Num => Cell::Number(Scaled::decimal(self.mant[row], self.scale[row])),
             Kind::Str => Cell::Str(self.text(row)?),
             Kind::Date => Cell::Date(*self.dates.get(row)?),
             _ => Cell::Bool(Bits::get(&self.bits, row)),

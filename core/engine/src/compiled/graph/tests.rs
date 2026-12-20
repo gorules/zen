@@ -45,6 +45,12 @@ fn program(source: &str) -> Arc<Content> {
 #[test]
 fn only_escaping_snapshots_require_the_invoker_history() {
     for (source, expected) in [
+        ("$root != null", false),
+        ("(null) == (($root))", false),
+        ("[$root == null, $nodes.input.o.k, $nodes != null]", false),
+        ("[$root != null, $root]", true),
+        ("[$root != null, $nodes.input]", true),
+        ("$root == $nodes.input", true),
         ("$nodes.input.o.k", false),
         ("$nodes.input != null", false),
         ("null == $nodes.input", false),
@@ -117,6 +123,12 @@ fn only_value_positions_can_forward_a_hidden_root() {
     let lookup = &Call::compiled(&table).unwrap().body.steps[1].action;
     assert!(matches!(select.history.selector, HistoryRead::Whole));
     assert!(matches!(lookup.history.body, HistoryRead::Whole));
+    let guarded = graph(
+        "decisionNode",
+        json!({"key":"child","inputField":"(null) == ($root) ? [] : items"}),
+    );
+    let select = &Call::compiled(&guarded).unwrap().body.steps[1].action;
+    assert!(matches!(&select.history.selector, HistoryRead::Fields(v) if v.is_empty()));
 }
 
 #[test]
@@ -754,7 +766,8 @@ async fn root_shape_does_not_copy_inherited_lists_and_later_reads_still_see_them
         "expressions":[
             {"id":"a","key":"a","value":"a ?? 'na'"},
             {"id":"k","key":"k","value":"keys($root ?? {})"},
-            {"id":"t","key":"t","value":"type($root)"}
+            {"id":"t","key":"t","value":"type($root)"},
+            {"id":"p","key":"p","value":"null != ($root)"}
         ]
     }});
     let items: [Variable; 3] = [
@@ -1128,6 +1141,102 @@ async fn mapped_root_fields_issue_three_operands_across_wide_native_records() {
             result.row(2).to_value(),
             json!({"out":[{"x":65,"y":"c","z":3}]})
         );
+    }
+}
+
+#[tokio::test]
+async fn nested_root_and_prior_output_reads_keep_the_history_in_parent_coordinates() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let score = json!({"type":"expressionNode","id":"score","name":"score","content":{
+        "executionMode":"loop","inputField":"items","outputPath":"rows",
+        "expressions":[
+            {"id":"v","key":"v","value":"v"},
+            {"id":"tag","key":"tag","value":"tag ?? $nodes.seed.parent"},
+            {"id":"hit","key":"hit","value":"$.tag == $nodes.input.tag"},
+            {"id":"raw","key":"raw","value":"$root.v"},
+            {"id":"mark","key":"mark","value":"$.v == $nodes.seed.cut"}
+        ]
+    }});
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "child",
+        DecisionContent::Graph(chain(vec![writer("seed", "parent", "tag", true), score])),
+    );
+    let graph = Decision::from(chain(vec![map("child", "groups")]))
+        .with_loader(loader)
+        .compiled_engine();
+    let groups: [Variable; 3] = [
+        json!([
+            {"tag":"a","cut":1,"items":[{"v":1,"tag":null},{"v":2,"tag":"b"}],"cold":7},
+            {"tag":"b","cut":1,"items":[],"cold":8}
+        ])
+        .into(),
+        json!([]).into(),
+        json!([{"tag":"c","cut":2,"items":[{"v":1,"tag":null},{"v":2,"tag":"c"}],"cold":9}]).into(),
+    ];
+    let input = Columns::new(3).column("groups", Column::new(Values::Any(&groups)));
+    let rows: Vec<_> = (0..3).map(|i| input.row(i)).collect();
+    let expected = graph
+        .interpreted()
+        .evaluate_batch(&rows, Default::default())
+        .await;
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        inspect::record_columns();
+        let result = graph.evaluate_columns(&input, options).await;
+        let log = inspect::columns();
+        assert!(result.errors.iter().all(Option::is_none), "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("root column rows", 4))
+                .count(),
+            1,
+            "{log:?}"
+        );
+        assert!(
+            !log.iter().any(|e| matches!(e, Domain("scope slots", _))),
+            "{log:?}"
+        );
+        let batch = graph.evaluate_batch(&rows, options).await;
+        for (i, row) in rows.iter().enumerate() {
+            let want = expected[i].as_ref().unwrap().result.to_value();
+            let one = graph
+                .evaluate_with_opts(row.deep_clone(), options)
+                .await
+                .unwrap();
+            assert_eq!(one.result.to_value(), want);
+            assert_eq!(batch[i].as_ref().unwrap().result.to_value(), want);
+            assert_eq!(result.row(i).to_value(), want);
+            assert_eq!(result.trace_json(i).is_some(), trace);
+        }
+        assert_eq!(
+            result.row(0).to_value()["out"][0]["rows"],
+            json!([
+                {"v":1,"raw":1,"tag":"a","hit":true,"mark":true},
+                {"v":2,"raw":2,"tag":"b","hit":false,"mark":false}
+            ])
+        );
+        if trace {
+            let Some(Traced::Columns(trace)) = &result.traces else {
+                panic!("column trace")
+            };
+            let level = trace.recorded(2);
+            let Fact::Items(items) = &level.records[1].fact else {
+                panic!("items")
+            };
+            let Fact::Sub { level: child, .. } = &items[0] else {
+                panic!("child")
+            };
+            assert_eq!(child.records[0].output.to_value()["cold"], 9);
+            assert_eq!(child.records[1].output.to_value()["parent"], "c");
+            assert_eq!(child.records[2].output.to_value()["rows"][1]["mark"], true);
+        }
     }
 }
 
@@ -3407,6 +3516,11 @@ async fn graph_call_observers_share_the_base_and_never_bind_the_cold_columns() {
                         writes,
                         rows,
                     } => issued.push((reads.len(), writes.len(), *rows)),
+                    FieldIssue {
+                        reads,
+                        writes,
+                        rows,
+                    } => issued.push((*reads, *writes, *rows)),
                     CallInput { keys, rows: 2 } => inputs.push(keys.clone()),
                     CallReturn { keys, rows: 2 } => outputs.push(keys.clone()),
                     Domain("call normalize fields" | "call normalized view", n) => {
@@ -4430,6 +4544,163 @@ async fn mixed_loop_classification_does_not_expand_the_other_requests() {
         "{rendered:?}"
     );
     assert!(!rendered.iter().any(|e| matches!(e, Issue { .. })));
+}
+
+#[tokio::test]
+async fn mixed_nested_collect_weaves_the_replaced_and_appended_destination_ranks() {
+    mixed_nested_collect(false).await;
+}
+
+#[tokio::test]
+async fn mixed_nested_collect_projects_only_the_indexed_inner_lists() {
+    mixed_nested_collect(true).await;
+}
+
+async fn mixed_nested_collect(indexed: bool) {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    // One irregular list splits the inner map. In the ordinary partition
+    // dst either keeps its slot before tail or is first written after it.
+    let items: [Variable; 5] = [
+        json!([{"v":1},{"v":2}]).into(),
+        json!([null, 1, {"v":3}]).into(),
+        json!([]).into(),
+        json!([{"v":4}]).into(),
+        Variable::Null,
+    ];
+    let dst: Vec<_> = (0..items.len())
+        .map(|_| Variable::from(json!({"old":true})))
+        .collect();
+    let fields = [
+        ("items", Column::new(Values::Any(&items))),
+        (
+            "dst",
+            Column::with_validity(Values::Any(&dst), &[0b01111], 0),
+        ),
+        ("tail", Column::new(Values::I64(&[1, 2, 3, 4, 5]))),
+    ];
+    let parents = Column::new(Values::Struct {
+        fields: &fields,
+        len: items.len(),
+    });
+    let input = Columns::new(3).column(
+        "group",
+        Column::new(Values::List {
+            offsets: &[0, 2, 5, 5],
+            child: Dictionary::Column(&parents),
+        }),
+    );
+    let ordinary = input.row(1).to_value();
+    assert_eq!(ordinary["group"][0]["dst"], json!({"old":true}));
+    assert!(ordinary["group"][2].get("dst").is_none());
+    for path in ["dst", "dst.hits"] {
+        let table = json!({"type":"decisionTableNode","id":"score","name":"score","content":{
+            "inputField":"items ?? []","executionMode":"loop","outputPath":path,
+            "passThrough":true,"hitPolicy":"collect",
+            "inputs":[{"id":"i","field":"v"}],
+            "outputs":[{"id":"o","field":"score"}],
+            "rules":[{"_id":"match","i":"","o":"1"}]
+        }});
+        let after = if indexed {
+            json!({"type":"expressionNode","id":"after","name":"after","content":{
+                "expressions":[
+                    {"id":"all","key":"all","value":path},
+                    {"id":"first","key":"first","value":format!("{path}[0]")},
+                    {"id":"count","key":"count","value":format!("len({path})")}
+                ]
+            }})
+        } else {
+            writer("count", "n", &format!("len({path}) + tail"), false)
+        };
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add("body", DecisionContent::Graph(chain(vec![table, after])));
+        let mut call = map("body", "group");
+        call["content"]["passThrough"] = json!(true);
+        let graph = Decision::from(chain(vec![call, writer("read", "all", "out", false)]))
+            .with_loader(loader)
+            .compiled_engine();
+        let rows: Vec<_> = (0..input.rows).map(|row| input.row(row)).collect();
+        let reference = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            inspect::record_columns();
+            let output = graph.evaluate_columns(&input, options).await;
+            let work = inspect::columns();
+            let units = |op: &str| {
+                work.iter()
+                    .map(|event| match event {
+                        Domain(name, n) if *name == op => *n,
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+            };
+            assert!(
+                output.errors.iter().all(Option::is_none),
+                "{:?}",
+                output.errors
+            );
+            // Only the count expression reads tail. In the indexed case
+            // projection can align both pieces on the sole destination.
+            if indexed {
+                assert_eq!(units("join output mapping"), items.len(), "{path} {work:?}");
+            } else {
+                assert_eq!(units("wave rows ranked"), items.len(), "{path} {work:?}");
+            }
+            // There are six inner arrays, but only three parents have
+            // a first array. Each reached array contains one rule hit.
+            let reached = if indexed { 3 } else { 0 };
+            let parents = if indexed { items.len() } else { 0 };
+            assert_eq!(units("indexed joined parents"), parents, "{path} {work:?}");
+            assert_eq!(units("indexed list receivers"), reached, "{path} {work:?}");
+            assert_eq!(units("record item objects"), reached, "{path} {work:?}");
+            for op in [
+                "wave rows materialized",
+                "list items materialized",
+                "receiver cells owned",
+            ] {
+                assert_eq!(units(op), 0, "{path} {op} {work:?}");
+            }
+            let many = graph.evaluate_batch(&rows, options).await;
+            for (row, expected) in reference.iter().enumerate() {
+                let want = expected.as_ref().unwrap().result.to_value();
+                assert_eq!(output.row(row).to_value(), want);
+                assert_eq!(many[row].as_ref().unwrap().result.to_value(), want);
+                let single = graph
+                    .evaluate_with_opts(rows[row].deep_clone(), options)
+                    .await
+                    .unwrap();
+                assert_eq!(single.result.to_value(), want);
+                if trace {
+                    let Some(Traced::Columns(batch)) = &output.traces else {
+                        panic!("column trace")
+                    };
+                    let level = batch.recorded(row);
+                    assert_eq!(level.records[1].output.to_value()["out"], want["all"]);
+                    assert_eq!(level.records[2].input.to_value()["out"], want["all"]);
+                }
+            }
+            if indexed {
+                let before = output.trace_json(0);
+                let groups = output.row(0).dot("all").unwrap().as_array().unwrap();
+                // Row zero includes one parent from each physical piece.
+                for group in groups.borrow().iter() {
+                    let all = group.dot("all").unwrap().as_array().unwrap();
+                    let head = group.dot("first").unwrap().as_array().unwrap();
+                    assert!(Rc::ptr_eq(&head, &all.borrow()[0].as_array().unwrap()));
+                    head.borrow_mut().clear();
+                    assert_eq!(all.borrow()[0].to_value(), json!([]));
+                }
+                assert_eq!(output.trace_json(0), before);
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -5473,6 +5744,53 @@ async fn mapped_dotted_publication_keeps_the_receiver_in_columns_and_history_in_
                     log.contains(&Domain("structural object merges", 3)),
                     "{log:?}"
                 );
+                // The raw list contains three distinct shaped receivers.
+                // Native struct fields are already columns. Neither input
+                // should have to open the receiver again for the patch.
+                let dynamic = std::ptr::eq(input, &flat);
+                for event in [
+                    Domain("member receivers bound", 3),
+                    Domain("member columns bound", 2),
+                    Domain("member receiver merges reused", 3),
+                ] {
+                    assert_eq!(
+                        log.iter().filter(|e| **e == event).count(),
+                        usize::from(dynamic),
+                        "{history} {trace} {log:?}"
+                    );
+                }
+                if dynamic && !history {
+                    for (event, calls) in [
+                        (Domain("field dense numeric comparisons", 3), 1),
+                        (Domain("field dense dynamic comparisons", 3), 1),
+                        (Domain("field dense change words", 1), 2),
+                    ] {
+                        assert_eq!(
+                            log.iter().filter(|e| **e == event).count(),
+                            calls,
+                            "{trace} {log:?}"
+                        );
+                    }
+                    assert!(
+                        !log.iter().any(|event| matches!(
+                            event,
+                            Domain("field scalar comparisons" | "field packed comparisons", 3)
+                        )),
+                        "{trace} {log:?}"
+                    );
+                }
+                assert!(
+                    !log.iter()
+                        .any(|e| matches!(e, Domain("object receivers opened", _))),
+                    "{log:?}"
+                );
+                if !history {
+                    assert!(
+                        !log.iter()
+                            .any(|e| matches!(e, Domain("decoded member rows", _))),
+                        "{log:?}"
+                    );
+                }
                 assert!(
                     !log.iter()
                         .any(|e| matches!(e, Domain("field object merges", _))),
@@ -6619,7 +6937,7 @@ async fn static_switch_history_retains_branch_fields_and_presence_per_row() {
                 json!({"type":"inputNode","id":"in","name":"input"}),
                 json!({"type":"switchNode","id":"sw","name":"sw","content":{
                     "hitPolicy":policy,"statements":[
-                        {"id":"a","condition":"$nodes.input.x > 0"},
+                        {"id":"a","condition":"$root != null and $nodes.input.x > 0"},
                         {"id":"b","condition":"$nodes.input.x < 2"},
                         {"id":"c","condition":"$nodes.input.x == 4"}
                     ]
@@ -6680,6 +6998,113 @@ async fn static_switch_history_retains_branch_fields_and_presence_per_row() {
                     .any(|e| matches!(e, Domain("history full rows", _))),
                 "{log:?}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mapped_collect_root_null_checks_keep_the_binding_without_copying_parent_lists() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let fields = [
+        ("t", Column::new(Values::Strs(&["a", "b", "a"]))),
+        ("v", Column::new(Values::I64(&[0, 2, 3]))),
+    ];
+    let item = Column::new(Values::Struct {
+        fields: &fields,
+        len: 3,
+    });
+    let native = Columns::new(3).column(
+        "items",
+        Column::new(Values::List {
+            offsets: &[0, 2, 2, 3],
+            child: Dictionary::Column(&item),
+        }),
+    );
+    let rows: Vec<_> = (0..3).map(|i| native.row(i)).collect();
+    let lists: Vec<_> = rows.iter().map(|row| row.dot("items").unwrap()).collect();
+    let flat = Columns::new(3).column("items", Column::new(Values::Any(&lists)));
+    for (guard, value, full) in [
+        ("$root != null", "'A'", false),
+        (
+            "(null) != (($root))",
+            "$root == null ? 'missing' : 'A'",
+            false,
+        ),
+        (
+            "$root != null",
+            "len(keys($nodes.input)) > 0 ? 'A' : 'missing'",
+            true,
+        ),
+    ] {
+        let table = json!({"type":"decisionTableNode","id":"t","name":"t","content":{
+            "hitPolicy":"collect","executionMode":"loop","inputField":"items","outputPath":"out",
+            "inputs":[{"id":"key","field":"t"},{"id":"guard"}],
+            "outputs":[{"id":"result","field":"r"}],
+            "rules":[
+                {"_id":"a","key":"'a'","guard":guard,"result":value},
+                {"_id":"big","key":"","guard":"v > 1","result":"'big'"},
+                {"_id":"all","key":"","guard":"","result":"t + string(v)"}
+            ]
+        }});
+        let graph = Decision::from(chain(vec![table])).compiled_engine();
+        let expected = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let batch = graph.evaluate_batch(&rows, options).await;
+            let single = graph
+                .evaluate_with_opts(rows[2].clone(), options)
+                .await
+                .unwrap();
+            assert_eq!(
+                single.result.to_value(),
+                json!({
+                    "out":[[{"r":"A"},{"r":"big"},{"r":"a3"}]]
+                })
+            );
+            for input in [&flat, &native] {
+                inspect::record_columns();
+                let result = graph.evaluate_columns(input, options).await;
+                let log = inspect::columns();
+                let units = |operation: &str| {
+                    log.iter()
+                        .filter_map(|event| match event {
+                            Domain(name, rows) if *name == operation => Some(*rows),
+                            _ => None,
+                        })
+                        .sum::<usize>()
+                };
+                assert!(result.errors.iter().all(Option::is_none), "{log:?}");
+                assert_eq!(
+                    units("history key only"),
+                    if full { 0 } else { 3 },
+                    "{log:?}"
+                );
+                assert_eq!(
+                    units("history full rows"),
+                    if full { 3 } else { 0 },
+                    "{log:?}"
+                );
+                if !full {
+                    assert_eq!(units("history copied slots"), 0, "{log:?}");
+                    assert_eq!(units("history complete versions"), 0, "{log:?}");
+                } else if std::ptr::eq(input, &flat) {
+                    assert!(units("history copied slots") > 0, "{log:?}");
+                }
+                for (i, row) in expected.iter().enumerate() {
+                    let want = row.as_ref().unwrap().result.to_value();
+                    assert_eq!(result.row(i).to_value(), want);
+                    assert_eq!(batch[i].as_ref().unwrap().result.to_value(), want);
+                    assert_eq!(result.trace_json(i).is_some(), trace);
+                }
+                assert_eq!(result.row(2).to_value(), single.result.to_value());
+            }
         }
     }
 }
@@ -6776,6 +7201,148 @@ async fn mapped_history_checks_presence_without_copying_unobserved_members() {
 }
 
 #[tokio::test]
+async fn projected_history_lends_the_original_list_alongside_live_mapped_outputs() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let fields = [("v", Column::new(Values::I64(&[3, 5, 7])))];
+    let item = Column::new(Values::Struct {
+        fields: &fields,
+        len: 3,
+    });
+    let native = Columns::new(2).column(
+        "items",
+        Column::new(Values::List {
+            offsets: &[0, 2, 3],
+            child: Dictionary::Column(&item),
+        }),
+    );
+    let rows = [native.row(0), native.row(1)];
+    let lists = rows.each_ref().map(|row| row.dot("items").unwrap());
+    let flat = Columns::new(2).column("items", Column::new(Values::Any(&lists)));
+    for destination in ["items", "result"] {
+        let mut each = writer("each", "v", "v + 1", false);
+        each["content"]["inputField"] = json!("items");
+        each["content"]["executionMode"] = json!("loop");
+        each["content"]["outputPath"] = json!(destination);
+        let read = json!({"id":"read","name":"read","type":"expressionNode","content":{
+            "expressions":[
+                {"id":"values","key":"values","value":format!("map({destination}, #.v)")},
+                {"id":"rows","key":"rows","value":destination},
+                {"id":"original","key":"original","value":"$nodes.input.items[0].v"}
+            ]
+        }});
+        let graph = Decision::from(chain(vec![writer("seed", "seed", "1", true), each, read]))
+            .compiled_engine();
+        let reference = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        for trace in [false, true] {
+            let opts = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let batch = graph.evaluate_batch(&rows, opts).await;
+            for input in [&flat, &native, &flat] {
+                inspect::record_columns();
+                let out = graph.evaluate_columns(input, opts).await;
+                let log = inspect::columns();
+                assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+                assert!(
+                    log.contains(&Domain("history projected loans", 2)),
+                    "{log:?}"
+                );
+                assert!(
+                    !log.iter().any(|e| matches!(
+                        e,
+                        Domain("history copied slots" | "history detached cells", _)
+                    )),
+                    "{log:?}"
+                );
+                for (i, row) in rows.iter().enumerate() {
+                    let expected = reference[i].as_ref().unwrap().result.to_value();
+                    let single = graph
+                        .evaluate_with_opts(row.deep_clone(), opts)
+                        .await
+                        .unwrap();
+                    assert_eq!(single.result.to_value(), expected);
+                    assert_eq!(batch[i].as_ref().unwrap().result.to_value(), expected);
+                    assert_eq!(out.row(i).to_value(), expected);
+                    assert_eq!(expected["original"], [3, 7][i]);
+                }
+                let before = out.trace_json(0);
+                if trace {
+                    let Some(Traced::Columns(trace)) = &out.traces else {
+                        panic!("column trace")
+                    };
+                    let level = trace.recorded(0);
+                    assert_eq!(level.records.len(), 5);
+                    assert_eq!(level.records[0].output.to_value()["items"][0]["v"], 3);
+                    assert_eq!(level.records[2].output.to_value()[destination][0]["v"], 4);
+                    assert_eq!(level.records[3].output.to_value(), out.row(0).to_value());
+                }
+                let values = out.row(0).dot("rows").unwrap().as_array().unwrap();
+                values.borrow()[0].dot_insert("v", json!(99).into());
+                assert_eq!(out.trace_json(0), before);
+                assert_eq!(lists[0].to_value()[0]["v"], 3);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sibling_history_snapshots_are_independent_of_each_other_and_live_aliases() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let read = json!({"id":"read","name":"read","type":"expressionNode","content":{
+        "expressions":[
+            {"id":"live","key":"live","value":"record"},
+            {"id":"mirror","key":"mirror","value":"record"},
+            {"id":"prior","key":"prior","value":"$nodes.input.record"},
+            {"id":"guard","key":"guard","value":"active ? $nodes.input.record : null"}
+        ]
+    }});
+    let graph = Decision::from(chain(vec![read])).compiled_engine();
+    let shared = Variable::from(json!({"v":3}));
+    let cells = [shared.clone(), shared.clone()];
+    let input = Columns::new(2)
+        .column("record", Column::new(Values::Any(&cells)))
+        .column(
+            "active",
+            Column::new(Values::Bool {
+                bits: &[1],
+                offset: 0,
+            }),
+        );
+    for trace in [false, true] {
+        let opts = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        inspect::record_columns();
+        let out = graph.evaluate_columns(&input, opts).await;
+        let log = inspect::columns();
+        assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+        assert!(
+            log.contains(&Domain("history projected loans", 2)),
+            "{log:?}"
+        );
+        let before = out.trace_json(0);
+        let value = out.row(0);
+        value.dot("prior").unwrap().dot_insert("v", json!(6).into());
+        assert_eq!(value.to_value()["guard"]["v"], 3);
+        assert_eq!(value.to_value()["live"]["v"], 3);
+        value.dot("live").unwrap().dot_insert("v", json!(9).into());
+        assert_eq!(value.to_value()["prior"]["v"], 6);
+        assert_eq!(value.to_value()["guard"]["v"], 3);
+        assert_eq!(value.to_value()["mirror"]["v"], 9);
+        assert_eq!(out.row(1).to_value()["prior"]["v"], 3);
+        assert_eq!(shared.to_value()["v"], 3);
+        assert_eq!(before, out.trace_json(0));
+    }
+}
+
+#[tokio::test]
 async fn nested_history_does_not_copy_siblings_and_overlapping_reads_keep_the_parent() {
     use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
 
@@ -6793,6 +7360,7 @@ async fn nested_history_does_not_copy_siblings_and_overlapping_reads_keep_the_pa
     dotted = dotted.column("o.k", Column::new(Values::I64(&[21, 22])));
     for (source, narrow) in [
         ("$nodes.input.o.k", true),
+        ("prior = $nodes.input.o; [prior.k, prior]", false),
         ("[$nodes.input.o.k, $nodes.input.o]", false),
         ("[$nodes.input.o, $nodes.input.o.k]", false),
         (
@@ -6841,12 +7409,28 @@ async fn nested_history_does_not_copy_siblings_and_overlapping_reads_keep_the_pa
                         "{log:?}"
                     );
                 } else if std::ptr::eq(input, &opaque) {
-                    assert!(
-                        log.iter()
-                            .any(|e| matches!(e, Domain("history copied slots", n)
-                        if *n >= 512)),
-                        "{log:?}"
-                    );
+                    if source.starts_with("prior =") {
+                        // Local writes still require the protected operand.
+                        assert!(
+                            log.iter().any(|e| matches!(e,
+                                Domain("history copied slots", n) if *n >= 512
+                            )),
+                            "{log:?}"
+                        );
+                    } else {
+                        // The observing array is already a Lane snapshot.
+                        assert!(
+                            log.contains(&Domain("history projected loans", 2)),
+                            "{log:?}"
+                        );
+                        assert!(
+                            !log.iter().any(|e| matches!(
+                                e,
+                                Domain("history copied slots" | "history detached cells", _)
+                            )),
+                            "{log:?}"
+                        );
+                    }
                 }
                 for row in 0..2 {
                     let original = input.row(row).to_value();

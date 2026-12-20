@@ -243,6 +243,19 @@ impl ListCells {
     }
 }
 
+// A trace projection can compact the same partition several times.
+// Coordinates belong to the physical source, never to an offsets buffer.
+// A patched list uses the immutable record directory and absolute start.
+// The reader checks span length and the one possibly altered slot.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct ListRow(super::occurrence::Identity, usize);
+
+#[derive(Debug)]
+pub(crate) struct ObservedRows {
+    source: super::occurrence::Identity,
+    rows: Vec<(usize, usize)>,
+}
+
 // Unlike Records, the immediate child of this list is a single value
 // (possibly another list). Consumers can open it without decoding cells.
 #[derive(Debug)]
@@ -252,6 +265,7 @@ pub(crate) struct List<'a> {
     pub offsets: Rc<[i32]>,
     pub parents: ListMask,
     pub(super) projected: crate::compiled::runtime::ItemCache,
+    pub(crate) observed: Option<Box<ObservedRows>>,
     selected: ListCells,
     editable: std::cell::Cell<bool>,
     dense: OnceCell<Vec<Variable>>,
@@ -277,6 +291,7 @@ impl<'a> List<'a> {
             offsets,
             parents,
             projected: Default::default(),
+            observed: None,
             selected: Default::default(),
             editable: Default::default(),
             dense: OnceCell::new(),
@@ -288,7 +303,80 @@ impl<'a> List<'a> {
             .then(|| (self.offsets[row] as usize, self.offsets[row + 1] as usize))
     }
 
+    // IndexedReturn installed at most one captured item in each parent.
+    // The caller proves that the untouched record fields are immutable.
+    // Retain just the winning coordinates and the slot to verify on read.
+    pub(crate) fn observations(
+        &self,
+        rows: &[usize],
+        immutable: impl Fn(&Leaf<'a>) -> bool,
+    ) -> Option<Box<ObservedRows>> {
+        let Leaf::Stitched(route) = &self.child else {
+            return None;
+        };
+        let Locations::Patched { positions, .. } = &route.located else {
+            return None;
+        };
+        let [Leaf::Records(records), Leaf::Any(_)] = route.sources.as_slice() else {
+            return None;
+        };
+        if !rows.is_sorted_by(|a, b| a < b)
+            || !records
+                .ordered_fields()
+                .iter()
+                .all(|(_, field, _)| immutable(field))
+        {
+            return None;
+        }
+        let mut selected = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let (a, b) = self.range(row).unwrap_or_default();
+            let i = positions.partition_point(|&at| at < a);
+            if positions.get(i + 1).is_some_and(|&at| at < b) {
+                return None;
+            }
+            let check = positions
+                .get(i)
+                .filter(|&&at| at < b)
+                .map_or(usize::MAX, |&at| at - a);
+            selected.push((a, check));
+        }
+        Census::domain(
+            "trace indexed list coordinates",
+            rows.len(),
+            size_of::<(usize, usize)>(),
+        );
+        Some(Box::new(ObservedRows {
+            source: *records.observed.get_or_init(Default::default),
+            rows: selected,
+        }))
+    }
+
+    pub(crate) fn observed_row(&self, row: usize) -> Option<(ListRow, Option<usize>)> {
+        if let Some(source) = &self.observed {
+            let (at, check) = source.rows[row];
+            return Some((
+                ListRow(source.source, at),
+                (check != usize::MAX).then_some(check),
+            ));
+        }
+        if let Leaf::Records(records) = &self.child {
+            return Some((ListRow(*records.observed.get()?, self.range(row)?.0), None));
+        }
+        self.child
+            .plain_lists()
+            .then_some((ListRow(self.id, row), None))
+    }
+
     pub fn materialize(&self, row: usize) -> Variable {
+        self.materialize_with(row, Leaf::materialize)
+    }
+
+    pub(crate) fn materialize_with(
+        &self,
+        row: usize,
+        mut read: impl FnMut(&Leaf<'a>, usize) -> Variable,
+    ) -> Variable {
         match self.range(row) {
             Some((a, b)) => {
                 crate::compiled::census::Census::domain(
@@ -302,13 +390,13 @@ impl<'a> List<'a> {
                     if matches!(parts.occurrences, Occurrences::Borrowed) {
                         if let Some(rows) = parts.located.span(a..b) {
                             return Variable::from_array(
-                                rows.map(|(piece, at)| parts.sources[piece].materialize(at))
+                                rows.map(|(piece, at)| read(&parts.sources[piece], at))
                                     .collect(),
                             );
                         }
                     }
                 }
-                Variable::from_array((a..b).map(|i| self.child.materialize(i)).collect())
+                Variable::from_array((a..b).map(|i| read(&self.child, i)).collect())
             }
             None => Variable::Null,
         }
@@ -392,20 +480,28 @@ pub(crate) struct Stitched<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum Locations {
     Dense(Rc<[(usize, usize)]>),
+    // A complete disjoint wave, in the original coordinates of its
+    // pieces. Projecting an exact stored member preserves this proof.
+    Partition(Rc<[(usize, usize)]>),
+    // Only the piece changes. The physical and logical parent ordinal
+    // are identical. See aligned for the construction proof.
+    Aligned(super::aligned::Aligned),
     Patched { len: usize, positions: Rc<[usize]> },
 }
 
 impl Locations {
     pub(super) fn len(&self) -> usize {
         match self {
-            Self::Dense(rows) => rows.len(),
+            Self::Dense(rows) | Self::Partition(rows) => rows.len(),
+            Self::Aligned(rows) => rows.len(),
             Self::Patched { len, .. } => *len,
         }
     }
 
     pub(crate) fn at(&self, row: usize) -> (usize, usize) {
         match self {
-            Self::Dense(rows) => rows[row],
+            Self::Dense(rows) | Self::Partition(rows) => rows[row],
+            Self::Aligned(rows) => (rows.piece(row), row),
             Self::Patched { positions, .. } => match positions.binary_search(&row) {
                 Ok(i) => (1, i),
                 Err(_) => (0, row),
@@ -425,11 +521,12 @@ impl Locations {
             return None;
         }
         let mut next = match self {
-            Self::Dense(_) => 0,
+            Self::Dense(_) | Self::Partition(_) | Self::Aligned(_) => 0,
             Self::Patched { positions, .. } => positions.partition_point(|&i| i < range.start),
         };
         Some(range.map(move |row| match self {
-            Self::Dense(rows) => rows[row],
+            Self::Dense(rows) | Self::Partition(rows) => rows[row],
+            Self::Aligned(rows) => (rows.piece(row), row),
             Self::Patched { positions, .. } if positions.get(next) == Some(&row) => {
                 next += 1;
                 (1, next - 1)
@@ -493,6 +590,11 @@ impl<'a> Picked<'a> {
 impl<'a> Stitched<'a> {
     pub(crate) fn parts(&self) -> (&[Leaf<'a>], &Locations) {
         (&self.sources, &self.located)
+    }
+
+    pub(crate) fn with_pieces(&self, sources: Vec<Leaf<'a>>) -> Leaf<'a> {
+        debug_assert_eq!(sources.len(), self.sources.len());
+        Leaf::routed(sources, self.located.clone(), self.occurrences.clone())
     }
 }
 

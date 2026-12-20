@@ -252,7 +252,7 @@ impl Flow {
         let (sink, prefix) = ops.split_last()?;
         if connected
             && (!competing
-                || matches!(last.step.plan.input, plan::Input::Sink(id, _) if id == sink.step.action.dst)
+                || matches!(last.step.plan.input, plan::Input::Sink(id, ..) if id == sink.step.action.dst)
                     && !prefix.iter().any(|i| i.step.action.terminal)
                     && graph.ordered())
         {

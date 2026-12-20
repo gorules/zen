@@ -19,11 +19,19 @@ use zen_types::symbol::Symbol;
 mod field;
 mod publication;
 
-pub(super) use field::MergeResult;
+pub(super) use field::{MergeResult, Opened};
 
 type Mask = Rc<[u64]>;
 type Order = Vec<(Key, Mask)>;
 type Locations = Rc<[(usize, usize)]>;
+
+// A projection joins records into an initially empty scope. An unaligned
+// execution wave publishes completed values, with null at skipped positions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disjoint {
+    Projection,
+    Wave,
+}
 
 // Binding a partial return is independent of the fields it carries.
 // Repeat consumers share both the residual selection and its inverse.
@@ -121,6 +129,39 @@ impl ReceiverEdits {
         self.steps.iter().map(|(slot, _)| *slot)
     }
 
+    // Each competing path owns its replacement shells, but untouched
+    // children (including arrays shared by another input column) retain
+    // their identity. An existing non-object blocks the entire edit.
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn insert(receiver: &mut Variable, path: &str, value: Variable) -> bool {
+        let Variable::Object(object) = receiver else {
+            return false;
+        };
+        let (part, tail) = path
+            .split_once('.')
+            .map_or((path, None), |(a, b)| (a, Some(b)));
+        let part = DotPath::unescape(part);
+        let value = if let Some(tail) = tail {
+            let mut child = merge::member(&object.borrow(), &part)
+                .cloned()
+                .unwrap_or_else(Variable::empty_object);
+            if !Self::insert(&mut child, tail, value) {
+                return false;
+            }
+            child
+        } else {
+            value
+        };
+        // A blocked descendant must leave the original shell alone.
+        // Only detach an irregular prefix once this write will commit.
+        let repaired = merge::repaired(&object.borrow());
+        if let Some(map) = repaired {
+            *object = Rc::new(std::cell::RefCell::new(map));
+        }
+        merge::write_member(Rc::make_mut(object).get_mut(), &part, value);
+        true
+    }
+
     pub(super) fn apply<'s, 'a: 's>(
         &self,
         rows: usize,
@@ -143,11 +184,13 @@ impl ReceiverEdits {
                         continue;
                     }
                     Bits::on(&mut present, row);
-                    let value = leaf.materialize(row).deep_clone();
+                    let value = leaf.materialize(row);
                     if let Some(path) = path {
-                        current
-                            .get_or_insert_with(Variable::empty_object)
-                            .escaped_insert(path, value);
+                        Self::insert(
+                            current.get_or_insert_with(Variable::empty_object),
+                            path,
+                            value,
+                        );
                     } else {
                         current = Some(value);
                     }
@@ -175,7 +218,12 @@ impl Storage {
         match self {
             Self::Borrowed | Self::Projected => false,
             Self::Operand => {
-                !matches!(leaf, Leaf::List(_) | Leaf::Records(_)) && leaf.reconstructs_at("")
+                // A dense point/return issue can borrow a disjoint list
+                // directory. Kernel::adapt owns the fallback cells when
+                // the actual issue is sparse or has a live receiver.
+                !matches!(leaf, Leaf::List(_) | Leaf::Records(_))
+                    && leaf.joined_lists().is_none()
+                    && leaf.reconstructs_at("")
             }
             Self::Shared => leaf.reconstructs_at(""),
             Self::Items => match leaf.base() {
@@ -953,6 +1001,12 @@ impl<'a> Data<'a> {
         self.row_with(row, |leaf| access.field(leaf, row))
     }
 
+    // Only a layered scope can supply a dollar receiver to Lane. A
+    // record property is part of the base, never an injected local.
+    pub(super) fn has_dollar_local(&self) -> bool {
+        self.fields.root().is_some() && self.fields.first_slot("$").is_some()
+    }
+
     // An explicit base owns $root. Named locals shadow its members for
     // lexical loads only. A shredded record uses its actual insertion ranks.
     pub(super) fn lane_scope(&self, row: usize, access: RowAccess<'_>) -> zen_expression::Scope {
@@ -969,7 +1023,11 @@ impl<'a> Data<'a> {
         }
     }
 
-    fn row_with(&self, row: usize, mut read: impl FnMut(&Leaf<'a>) -> Variable) -> Variable {
+    pub(super) fn row_with(
+        &self,
+        row: usize,
+        mut read: impl FnMut(&Leaf<'a>) -> Variable,
+    ) -> Variable {
         if row >= self.rows || self.nulls.as_ref().is_some_and(|bits| Bits::get(bits, row)) {
             return Variable::Null;
         }
@@ -1048,6 +1106,14 @@ impl<'a> Data<'a> {
         // Route the original view, including every mask, pick and
         // scatter above the stored field. A mixed source that cannot
         // share one route keeps the reached fields by row instead.
+        if usage == MemberUse::Value && value.list_parent() {
+            if let Some(field) = value
+                .stored_member(path)
+                .filter(|v| matches!(v, Leaf::List(_)) || v.joined_lists().is_some())
+            {
+                return field;
+            }
+        }
         if matches!(base, Leaf::Object(_))
             || usage == MemberUse::Length
                 && matches!(
@@ -1093,6 +1159,7 @@ impl<'a> Data<'a> {
     // Repeated native labels use the last present occurrence here.
     pub(super) fn decoded_member(value: &Leaf<'a>, path: &str) -> Leaf<'a> {
         let rows = value.len();
+        crate::compiled::census::Census::domain("decoded member rows", rows, 0);
         let mut present = vec![0; rows.div_ceil(64)];
         let values = (0..rows)
             .map(|row| {
@@ -1854,40 +1921,70 @@ impl<'a> Data<'a> {
     // Merge insertion masks by local rank and key, then weave once. In
     // particular, never rescan previous groups' order masks for a new row.
     pub(super) fn projections(rows: usize, groups: Vec<(Rc<[usize]>, Self)>) -> Self {
-        use crate::compiled::census::Census;
         if groups.len() < 2 {
             return Self::weave(rows, groups);
         }
-        Census::domain("join groups", groups.len(), 0);
+        Self::weave_groups(rows, groups, Disjoint::Projection)
+    }
+
+    fn weave_groups(rows: usize, groups: Vec<(Rc<[usize]>, Self)>, kind: Disjoint) -> Self {
+        use crate::compiled::census::Census;
+        let mut aligned = kind == Disjoint::Projection;
+        let mut covered = 0;
+        let width = groups[0].1.fields.len();
         let mut index = HashMap::default();
         let mut columns = Vec::<(Key, Vec<(usize, Leaf<'a>)>)>::new();
         let mut conflict = false;
         let mut inputs = 0;
         for (group, (at, part)) in groups.iter().enumerate() {
             debug_assert_eq!(part.rows, at.len());
-            for (key, leaf) in &part.fields {
+            covered += at.len();
+            aligned &= part.order.is_none() && part.fields.len() == width;
+            for (slot, (key, leaf)) in part.fields.iter().enumerate() {
                 let field = *index.entry(key.clone()).or_insert_with(|| {
                     columns.push((key.clone(), Vec::new()));
                     columns.len() - 1
                 });
+                aligned &= field == slot;
                 let sources = &mut columns[field].1;
                 conflict |= key.is_empty() || sources.last().is_some_and(|(g, _)| *g == group);
                 sources.push((group, leaf.clone()));
                 inputs += 1;
             }
         }
+        if kind == Disjoint::Projection {
+            Census::domain("join groups", groups.len(), 0);
+        }
         if conflict || !overlaps(index.keys().map(|k| k.as_ref()), false).is_empty() {
-            // Opaque values, duplicates and parent/child conflicts need scatter's
-            // receiver normalization. Never treat those as missing fields.
+            // Opaque values, duplicate physical keys and receiver overlaps
+            // need the original per-part semantics. A projection normalizes
+            // receivers while a completed wave must preserve its actual row.
+            if kind == Disjoint::Wave {
+                Census::domain("wave rows materialized", covered, size_of::<Variable>());
+                let mut items = vec![Variable::Null; rows];
+                for (positions, part) in groups {
+                    for (i, &row) in positions.iter().enumerate() {
+                        items[row] = part.materialize_row(i);
+                    }
+                }
+                return Self::whole(items);
+            }
             let mut result = Self::empty(rows);
             for (at, part) in groups {
                 result.scatter(&at, part);
             }
             return result;
         }
-        Census::domain("join source fields", inputs, size_of::<Leaf>());
-        if Self::aligned(&groups) {
-            return Self::weave(rows, groups);
+        let (fields_op, slots_op) = match kind {
+            Disjoint::Projection => ("join source fields", "join order slots"),
+            Disjoint::Wave => ("wave source fields", "wave order slots"),
+        };
+        Census::domain(fields_op, inputs, size_of::<Leaf>());
+        if aligned {
+            return Self::weave_aligned(rows, &groups);
+        }
+        if kind == Disjoint::Wave {
+            Census::domain("wave rows ranked", covered, 0);
         }
         let mut slots = HashMap::<(usize, Key), Vec<u64>>::default();
         for (at, part) in &groups {
@@ -1913,28 +2010,49 @@ impl<'a> Data<'a> {
                 }
             }
         }
-        Census::domain(
-            "join order slots",
-            slots.len(),
-            rows.div_ceil(64) * size_of::<u64>(),
-        );
+        Census::domain(slots_op, slots.len(), rows.div_ceil(64) * size_of::<u64>());
         let mut slots: Vec<_> = slots.into_iter().collect();
         slots.sort_unstable_by_key(|((rank, _), _)| *rank);
         let mut result = Self::empty(rows);
-        let (locations, gaps) = result.weave_positions(&groups);
-        let mut missing: Vec<_> = groups.iter().map(|(_, part)| absent(part.rows)).collect();
-        if gaps {
-            missing.push(absent(1));
-        }
+        let gaps = result.weave_layout(&groups, kind == Disjoint::Wave && covered < rows);
+        let mut positions = None;
+        let mut missing = None;
         for (key, parts) in columns {
             let leaf = if let [(group, leaf)] = parts.as_slice() {
                 Leaf::scattered(leaf.clone(), groups[*group].0.clone(), rows)
+            } else if let Some(value) = (!gaps && parts.len() == groups.len())
+                .then(|| {
+                    let pieces = parts
+                        .iter()
+                        .map(|(group, leaf)| (groups[*group].0.clone(), leaf.clone()));
+                    Leaf::partition(rows, pieces)
+                })
+                .flatten()
+            {
+                value
             } else {
-                let mut sources = missing.clone();
-                for (group, leaf) in parts {
-                    sources[group] = leaf;
+                let at = positions.get_or_insert_with(|| Self::weave_positions(rows, &groups));
+                // Full columns already have one source per group in order.
+                // Only a missing group needs an absent source.
+                let mut sources = if parts.len() == groups.len() {
+                    parts.into_iter().map(|(_, leaf)| leaf).collect::<Vec<_>>()
+                } else {
+                    let empty = missing.get_or_insert_with(|| vec![None; groups.len()]);
+                    let mut parts = parts.into_iter().peekable();
+                    let mut sources = Vec::with_capacity(groups.len() + usize::from(gaps));
+                    for (i, (_, part)) in groups.iter().enumerate() {
+                        if parts.peek().is_some_and(|(group, _)| *group == i) {
+                            sources.push(parts.next().unwrap().1);
+                        } else {
+                            sources.push(empty[i].get_or_insert_with(|| absent(part.rows)).clone());
+                        }
+                    }
+                    sources
+                };
+                if gaps {
+                    sources.push(absent(1));
                 }
-                Leaf::stitched(sources, locations.clone())
+                Leaf::woven(sources, at.clone())
             };
             result.fields.push((key, leaf));
         }
@@ -1942,21 +2060,8 @@ impl<'a> Data<'a> {
         result
     }
 
-    fn aligned(waves: &[(Rc<[usize]>, Self)]) -> bool {
-        waves.iter().all(|(_, part)| {
-            part.order.is_none()
-                && waves[0]
-                    .1
-                    .fields
-                    .iter()
-                    .map(|(k, _)| k)
-                    .eq(part.fields.iter().map(|(k, _)| k))
-        })
-    }
-
-    // Execution waves are disjoint. Locate every result once, then share
-    // that mapping across the output fields. Scattering every ordinal back
-    // into a full column would do quadratic work for a single long list.
+    // Execution waves are disjoint. Compatible fields reuse their row
+    // sets. The remaining fields share one inverse map, including holes.
     pub(super) fn weave(rows: usize, mut waves: Vec<(Rc<[usize]>, Self)>) -> Self {
         if waves.is_empty() {
             return Self::empty(rows);
@@ -1971,48 +2076,87 @@ impl<'a> Data<'a> {
             return result;
         }
         let first = &waves[0].1;
-        if !Self::aligned(&waves) {
-            // Different object layouts require the actual per-item key order
-            // at publication. No input fields or earlier stages are rebuilt.
-            let mut items = vec![Variable::Null; rows];
-            for (positions, part) in waves {
-                for (i, &row) in positions.iter().enumerate() {
-                    items[row] = part.materialize_row(i);
+        if first.order.is_some()
+            || waves[1..].iter().any(|(_, part)| {
+                part.order.is_some()
+                    || part.fields.len() != first.fields.len()
+                    || first
+                        .fields
+                        .iter()
+                        .zip(&part.fields)
+                        .any(|(a, b)| a.0 != b.0)
+            })
+        {
+            return Self::weave_groups(rows, waves, Disjoint::Wave);
+        }
+        Self::weave_aligned(rows, &waves)
+    }
+
+    fn weave_aligned(rows: usize, waves: &[(Rc<[usize]>, Self)]) -> Self {
+        let mut values = Self::empty(rows);
+        let gaps = values.weave_layout(waves, false);
+        let mut locations = None;
+        for (i, (key, _)) in waves[0].1.fields.iter().enumerate() {
+            if !gaps {
+                let parts = waves
+                    .iter()
+                    .map(|(at, d)| (at.clone(), d.fields[i].1.clone()));
+                if let Some(value) = Leaf::partition(rows, parts) {
+                    values.fields.push((key.clone(), value));
+                    continue;
                 }
             }
-            return Self::whole(items);
-        }
-        let mut values = Self::empty(rows);
-        let (locations, gaps) = values.weave_positions(&waves);
-        for (i, (key, _)) in first.fields.iter().enumerate() {
             let mut sources: Vec<_> = waves.iter().map(|(_, d)| d.fields[i].1.clone()).collect();
             if gaps {
                 sources.push(absent(1));
             }
+            let at = locations.get_or_insert_with(|| Self::weave_positions(rows, waves));
             values
                 .fields
-                .push((key.clone(), Leaf::stitched(sources, locations.clone())));
+                .push((key.clone(), Leaf::woven(sources, at.clone())));
         }
         values
     }
 
-    fn weave_positions(&mut self, waves: &[(Rc<[usize]>, Self)]) -> (Locations, bool) {
-        let mut locations = vec![(waves.len(), 0); self.rows];
-        let mut nulls = vec![0; self.rows.div_ceil(64)];
+    // Keep the parent mask separate from field presence and insertion rank.
+    // Unaligned waves formerly filled a whole-value buffer with nulls.
+    fn weave_layout(&mut self, waves: &[(Rc<[usize]>, Self)], null_holes: bool) -> bool {
         let mut count = 0;
-        for (index, (positions, part)) in waves.iter().enumerate() {
+        let mut nulls = null_holes.then(|| Bits::ones(self.rows));
+        for (positions, part) in waves {
+            debug_assert_eq!(positions.len(), part.rows);
             count += positions.len();
-            for (i, &row) in positions.iter().enumerate() {
-                locations[row] = (index, i);
-                if part.nulls.as_ref().is_some_and(|mask| Bits::get(mask, i)) {
-                    Bits::on(&mut nulls, row);
+            if null_holes {
+                let bits = nulls.as_mut().unwrap();
+                for (i, &row) in positions.iter().enumerate() {
+                    if !part.nulls.as_ref().is_some_and(|mask| Bits::get(mask, i)) {
+                        Bits::set(bits, row, false);
+                    }
+                }
+            } else if let Some(mask) = &part.nulls {
+                for i in Bits::rows(mask).take_while(|&i| i < part.rows) {
+                    let bits = nulls.get_or_insert_with(|| vec![0; self.rows.div_ceil(64)]);
+                    Bits::on(bits, positions[i]);
                 }
             }
         }
-        if !Bits::none(&nulls) {
-            self.nulls = Some(nulls.into());
+        self.nulls = nulls.map(Into::into);
+        count < self.rows
+    }
+
+    fn weave_positions(rows: usize, waves: &[(Rc<[usize]>, Self)]) -> Locations {
+        crate::compiled::census::Census::domain(
+            "join output mapping",
+            rows,
+            size_of::<(usize, usize)>(),
+        );
+        let mut locations = vec![(waves.len(), 0); rows];
+        for (index, (positions, _)) in waves.iter().enumerate() {
+            for (i, &row) in positions.iter().enumerate() {
+                locations[row] = (index, i);
+            }
         }
-        (locations.into(), count < self.rows)
+        locations.into()
     }
 
     // Each output position chooses exactly one input row. All fields share
@@ -2410,7 +2554,7 @@ impl<'a> Data<'a> {
         }
     }
 
-    fn combine(self, patch: &Self, pass: bool) -> Self {
+    fn combine(self, patch: &Self, pass: bool, opened: &[Opened<'a>]) -> Self {
         use crate::compiled::census::Census;
         debug_assert_eq!(patch.rows, self.rows);
         // A missed table row has no top-level patch. Never turn it into
@@ -2443,12 +2587,17 @@ impl<'a> Data<'a> {
                     .collect(),
             );
         }
-        self.combine_fields(patch, None)
+        self.combine_fields(patch, None, opened)
     }
 
     // Merging inside a stored receiver also needs the exact set of changed
     // rows. Equal writes must keep the earlier receiver and its aliases.
-    fn combine_fields(mut self, patch: &Self, mut changed: Option<&mut [u64]>) -> Self {
+    fn combine_fields(
+        mut self,
+        patch: &Self,
+        mut changed: Option<&mut [u64]>,
+        opened: &[Opened<'a>],
+    ) -> Self {
         use crate::compiled::census::Census;
         let selected;
         let patch = if patch.nulls.is_some() || patch.order.is_some() {
@@ -2493,7 +2642,13 @@ impl<'a> Data<'a> {
                     self.subtree(top)
                 }
             });
-            let merged = Self::merge_member(left.as_ref(), &incoming, None, changed.as_deref_mut());
+            let merged = Self::merge_member(
+                left.as_ref(),
+                &incoming,
+                None,
+                changed.as_deref_mut(),
+                opened,
+            );
             if left.as_ref().is_some_and(|old| old.same(&merged.value)) {
                 continue;
             }
@@ -2602,7 +2757,11 @@ impl<'a> Data<'a> {
     }
 
     pub(super) fn into_patch(self, other: &Self) -> Self {
-        self.combine(other, true)
+        self.patch_opened(other, &[])
+    }
+
+    pub(super) fn patch_opened(self, other: &Self, opened: &[Opened<'a>]) -> Self {
+        self.combine(other, true, opened)
     }
 
     // A null table result becomes an empty record at its next join.
@@ -2652,11 +2811,7 @@ impl<'a> Data<'a> {
         if self.nulls.is_some() {
             self = self.writes();
         }
-        for (path, leaf) in self.fields.values_mut() {
-            if !path.contains('.') {
-                *leaf = Self::field(None, leaf);
-            }
-        }
+        self.end_fields();
         if let Some(order) = &mut self.order {
             let sparse: ahash::HashMap<_, _> = self
                 .fields
@@ -2670,6 +2825,14 @@ impl<'a> Data<'a> {
             }
         }
         self
+    }
+
+    pub(super) fn end_fields(&mut self) {
+        for (path, leaf) in self.fields.values_mut() {
+            if !path.contains('.') {
+                Self::end_field(leaf);
+            }
+        }
     }
 
     pub fn join(parts: &[Self], ending: bool) -> Self {
@@ -2707,7 +2870,7 @@ impl<'a> Data<'a> {
             (base, &parts[1..])
         };
         for part in rest {
-            out = out.combine(part, false);
+            out = out.combine(part, false, &[]);
         }
         out
     }
@@ -3187,6 +3350,7 @@ pub(super) fn contains_handles(leaf: &Leaf<'_>) -> bool {
         Leaf::List(list) => list.has_lent_cells() || contains_handles(&list.child),
         Leaf::Input(input) => dynamic(input.column),
         Leaf::Typed(array) => dynamic(array.column()),
+        Leaf::Joined(_) => false,
         Leaf::Any(values) => dynamic_cells(values),
         // A declaration can replace handles. Avoid opening unrelated
         // rows here. The selected probe examines the effective value.
@@ -3222,6 +3386,16 @@ impl Copies {
 
 #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
 fn detach(value: &Variable, seen: &mut Copies, hidden: &[&str]) -> Variable {
+    // Only a nested container can extend this traversal. Copy scalar
+    // slots directly without entering the stack-growth guard.
+    #[inline]
+    fn child(value: &Variable, seen: &mut Copies, hidden: &[&str]) -> Variable {
+        match value {
+            Variable::Object(_) | Variable::Array(_) => detach(value, seen, hidden),
+            _ => value.clone(),
+        }
+    }
+
     let ptr = match value {
         Variable::Object(o) => (Rc::strong_count(o) > 1).then(|| Rc::as_ptr(o).cast()),
         Variable::Array(a) => (Rc::strong_count(a) > 1).then(|| Rc::as_ptr(a).cast()),
@@ -3250,12 +3424,12 @@ fn detach(value: &Variable, seen: &mut Copies, hidden: &[&str]) -> Variable {
                 &*object
             };
             seen.slots += fields.len();
-            Variable::from_object(fields.map_values(|v| detach(v, seen, hidden)))
+            Variable::from_object(fields.map_values(|v| child(v, seen, hidden)))
         }
         Variable::Array(items) => {
             let items = items.borrow();
             seen.slots += items.len();
-            Variable::from_array(items.iter().map(|v| detach(v, seen, hidden)).collect())
+            Variable::from_array(items.iter().map(|v| child(v, seen, hidden)).collect())
         }
         _ => unreachable!(),
     };
@@ -3302,7 +3476,7 @@ fn changed_children(before: &Variable, after: &Variable, changes: &mut Changes) 
         let Variable::Object(original) = old else {
             continue;
         };
-        let Some(new @ Variable::Object(updated)) = right.get_str(key) else {
+        let Some(new @ Variable::Object(updated)) = merge::member(&right, key) else {
             continue;
         };
         if !Rc::ptr_eq(original, updated) {
@@ -3515,6 +3689,56 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_waves_share_ordinals_and_keep_parent_nulls_and_field_ranks() {
+        use inspect::ColumnEvent::Domain;
+
+        let field = |name: &str, a: i64, b: i64| {
+            let values = Leaf::Any(Rc::from([json!(a).into(), json!(b).into()]));
+            (Key::from(name), values)
+        };
+        for reverse in [false, true] {
+            let left = Data::from_fields(2, vec![field("a", 1, 2), field("b", 3, 4)]);
+            let fields = if reverse {
+                vec![field("b", 7, 8), field("a", 5, 6)]
+            } else {
+                vec![field("a", 5, 6), field("b", 7, 8)]
+            };
+            let mut right = Data::from_fields(2, fields);
+            right.nulls = Some(Rc::from([2]));
+            let groups = vec![(Rc::from([3, 0]), left), (Rc::from([2, 1]), right)];
+            inspect::record_columns();
+            let result = Data::projections(4, groups);
+            let log = inspect::columns();
+            assert_eq!(
+                log.iter()
+                    .filter(|e| **e == Domain("partition typed rows", 4))
+                    .count(),
+                2
+            );
+            assert!(
+                !log.iter().any(|e| matches!(
+                    e,
+                    Domain(
+                        "join output mapping" | "choice scaled destination" | "woven cells",
+                        _
+                    )
+                )),
+                "{log:?}"
+            );
+            assert_eq!(result.materialize_row(0).to_value(), json!({"a":2,"b":4}));
+            assert_eq!(result.materialize_row(1), Variable::Null);
+            let row = result.materialize_row(2);
+            assert_eq!(row.to_value(), json!({"a":5,"b":7}));
+            let text = row.to_string();
+            assert_eq!(
+                text.find(r#""b""#).unwrap() < text.find(r#""a""#).unwrap(),
+                reverse
+            );
+            assert_eq!(result.materialize_row(3).to_value(), json!({"a":1,"b":3}));
+        }
+    }
+
+    #[test]
     fn disjoint_projections_keep_local_order_nulls_gaps_and_shared_receivers() {
         let object = Variable::from(json!({"n": 5}));
         let leaf = Leaf::Any(Rc::from([object.clone(), object]));
@@ -3555,6 +3779,158 @@ mod tests {
             &row.dot("obj").unwrap().as_object().unwrap(),
             &row.dot("copy").unwrap().as_object().unwrap(),
         ));
+    }
+
+    #[test]
+    fn ranked_execution_waves_keep_nested_lists_lent_aliases_and_null_holes() {
+        use crate::compiled::leaf::List;
+        use inspect::ColumnEvent::Domain;
+
+        let nested = |n: i64| {
+            let values = Leaf::Any(Rc::from([
+                json!(n).into(),
+                json!(n + 1).into(),
+                Variable::Null,
+            ]));
+            let hits = Records::new(
+                2,
+                vec![0, 1, 3],
+                vec![3],
+                vec![("score".into(), values, Rc::from([7]))],
+                None,
+            );
+            List::leaf(
+                Leaf::Records(Rc::new(hits)),
+                Rc::from([0, 1, 2]),
+                Rc::from([3]),
+            )
+        };
+        let list = nested(10);
+        let owner = Rc::new(());
+        let held = list.lane_value(&owner, 1, None).as_array().unwrap();
+        let mut left = Data::from_fields(
+            2,
+            vec![
+                ("dst.hits".into(), list.clone()),
+                ("tag".into(), Leaf::nulls(2)),
+                ("copy".into(), list),
+            ],
+        );
+        left.order = Some(vec![
+            ("dst.hits".into(), Rc::from([1])),
+            ("tag".into(), Rc::from([3])),
+            ("dst.hits".into(), Rc::from([2])),
+            ("copy".into(), Rc::from([3])),
+        ]);
+        let mut right = Data::from_fields(
+            2,
+            vec![
+                ("tag".into(), Leaf::nulls(2)),
+                ("dst.hits".into(), nested(20)),
+                ("extra".into(), Leaf::nulls(2)),
+            ],
+        );
+        right.nulls = Some(Rc::from([2]));
+        let sparse = Data::one("tag".into(), Leaf::nulls(1));
+        let waves: Vec<(Rc<[usize]>, _)> = vec![
+            (Rc::from([65, 0]), left),
+            (Rc::from([1, 64]), right),
+            (Rc::from([2]), sparse),
+        ];
+        let mut expected = vec![Variable::Null; 67];
+        for (positions, data) in &waves {
+            for (i, &row) in positions.iter().enumerate() {
+                expected[row] = data.materialize_row(i);
+            }
+        }
+        inspect::record_columns();
+        let result = Data::weave(67, waves);
+        let work = inspect::columns();
+        assert!(work.contains(&Domain("wave rows ranked", 5)), "{work:?}");
+        assert!(work.contains(&Domain("wave order slots", 7)), "{work:?}");
+        assert_eq!(
+            work.iter()
+                .filter(|e| **e == Domain("join output mapping", 67))
+                .count(),
+            1
+        );
+        assert!(
+            !work.iter().any(|e| matches!(
+                e,
+                Domain(
+                    "join groups"
+                        | "wave rows materialized"
+                        | "record row materialized"
+                        | "list items materialized"
+                        | "record item objects"
+                        | "list dense cells"
+                        | "woven cells",
+                    _
+                )
+            )),
+            "{work:?}"
+        );
+        assert!(result.root().is_none());
+        for (row, want) in expected.iter().enumerate() {
+            assert_eq!(
+                result.materialize_row(row).to_string(),
+                want.to_string(),
+                "{row}"
+            );
+        }
+        let dst = result.materialize_field("dst.hits");
+        assert!(!dst.present_at(2));
+        assert!(!dst.present_at(66));
+        assert!(result.materialize_field("extra").present_at(1));
+        let copy = result.materialize_field("copy");
+        for field in [&dst, &copy] {
+            assert!(Rc::ptr_eq(
+                &field.lane_value(&owner, 0, None).as_array().unwrap(),
+                &held
+            ));
+        }
+        held.borrow_mut().clear();
+        assert_eq!(
+            result.materialize_row(0).to_value(),
+            json!({"tag":null,"dst":{"hits":[]},"copy":[]})
+        );
+        let joined = result.into_join();
+        for row in [3, 64, 66] {
+            assert_eq!(joined.materialize_row(row).to_value(), json!({}));
+        }
+    }
+
+    #[test]
+    fn unaligned_waves_keep_opaque_overlapping_and_duplicate_writes_in_row_order() {
+        use inspect::ColumnEvent::Domain;
+
+        let value = || Leaf::Any(Rc::from([Variable::Bool(true)]));
+        for first in [
+            Data::whole(vec![json!(["opaque"]).into()]),
+            Data::one("dst".into(), value()),
+            Data::from_fields(1, vec![("x".into(), value()), ("x".into(), Leaf::nulls(1))]),
+        ] {
+            let next = Data::one("dst.hits".into(), value());
+            let expected = [
+                next.materialize_row(0),
+                Variable::Null,
+                first.materialize_row(0),
+            ];
+            inspect::record_columns();
+            let result = Data::weave(3, vec![(Rc::from([2]), first), (Rc::from([0]), next)]);
+            let work = inspect::columns();
+            assert!(
+                work.contains(&Domain("wave rows materialized", 2)),
+                "{work:?}"
+            );
+            assert!(!work
+                .iter()
+                .any(|e| matches!(e, Domain("wave rows ranked", _))));
+            assert!(result.root().is_some());
+            for (row, want) in expected.iter().enumerate() {
+                assert_eq!(result.materialize_row(row).to_string(), want.to_string());
+            }
+        }
     }
 
     #[test]
@@ -3695,6 +4071,88 @@ mod tests {
         let reduced = Data::join(&[data], true);
         assert_eq!(reduced.materialize_row(0).to_value(), json!({"k":1}));
         assert_eq!(reduced.materialize_row(1).to_value(), json!({}));
+    }
+
+    #[test]
+    fn layered_replacements_do_not_follow_the_original_duplicate_shape() {
+        use zen_types::variable::{Shape, VariableMap};
+        let x = Symbol::from("x");
+        let duplicate = Shape::of([&x, &x]);
+        let short = Variable::from_object(VariableMap::from_shape(
+            duplicate.clone(),
+            [json!(1).into()],
+        ));
+        let base = [short.clone()];
+        let columns = Columns::new(1)
+            .column("p", Column::new(Values::Any(&base)))
+            .column("p.x", Column::new(Values::I64(&[2])));
+        let row = Data::input(&columns).materialize_row(0);
+        assert_eq!(row.to_value(), json!({"p":{"x":2}}));
+        assert_eq!(row.dot("p.x").unwrap().to_value(), json!(2));
+        let p = row.dot("p").unwrap().as_object().unwrap();
+        assert!(p.borrow().keys().eq([&x]));
+
+        // Revisit the repaired child alongside an ordinary sibling with
+        // the same shape and a third child with two real occupied slots.
+        let parent = Variable::from(json!({"ordinary":{"x":1}}));
+        parent.dot_insert("short", short.clone());
+        parent.dot_insert(
+            "both",
+            Variable::from_object(VariableMap::from_shape(
+                duplicate.clone(),
+                [json!(1).into(), json!(9).into()],
+            )),
+        );
+        let nested = [parent];
+        let columns = Columns::new(1)
+            .column("p", Column::new(Values::Any(&nested)))
+            .column("p.short.x", Column::new(Values::I64(&[2])))
+            .column("p.ordinary.x", Column::new(Values::I64(&[4])))
+            .column("p.both.x", Column::new(Values::I64(&[5])))
+            .column("p.short.x", Column::new(Values::I64(&[3])));
+        let row = Data::input(&columns).materialize_row(0);
+        assert_eq!(row.dot("p.short.x").unwrap().to_value(), json!(3));
+        let fixed = row.dot("p.short").unwrap().as_object().unwrap();
+        assert!(fixed.borrow().keys().eq([&x]));
+        let ordinary = row.dot("p.ordinary").unwrap().as_object().unwrap();
+        assert!(ordinary.borrow().keys().eq([&x]));
+        assert_eq!(row.dot("p.ordinary.x").unwrap().to_value(), json!(4));
+        let both = row.dot("p.both").unwrap().as_object().unwrap();
+        assert!(both.borrow().keys().eq([&x, &x]));
+        assert_eq!(row.dot("p.both.x").unwrap().to_value(), json!(5));
+        assert_eq!(
+            row.to_value(),
+            json!({"p":{"short":{"x":3},"ordinary":{"x":4},"both":{"x":9}}})
+        );
+        assert_eq!(short.dot("x").unwrap().to_value(), json!(1));
+    }
+
+    #[test]
+    fn layered_inputs_repair_only_the_receivers_touched_by_an_edit() {
+        use zen_types::variable::{Shape, VariableMap};
+        let short =
+            Variable::from_object(VariableMap::from_shape(Shape::of(&[Symbol::from("x")]), []));
+        let base = [Variable::from_object(VariableMap::from_shape(
+            Shape::of(&[Symbol::from("inner"), Symbol::from("missing")]),
+            [short],
+        ))];
+        let extra = [Variable::from_object(VariableMap::from_shape(
+            Shape::root(),
+            [Variable::Bool(false)],
+        ))];
+        let columns = Columns::new(1)
+            .column("p", Column::new(Values::Any(&base)))
+            .column("p.missing.y", Column::new(Values::I64(&[1])))
+            .column("p.inner.x", Column::new(Values::I64(&[2])))
+            .column("q", Column::new(Values::Any(&extra)))
+            .column("q.add", Column::new(Values::I64(&[3])));
+        let row = Data::input(&columns).materialize_row(0);
+        assert_eq!(
+            row.to_value(),
+            json!({"p":{"inner":{"x":2},"missing":{"y":1}},"q":{"add":3}})
+        );
+        assert_eq!(base[0].to_value(), json!({"inner":{}}));
+        assert_eq!(extra[0].to_value(), json!({}));
     }
 
     #[test]

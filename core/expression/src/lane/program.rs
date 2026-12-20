@@ -1,3 +1,4 @@
+mod lists;
 mod packed;
 mod semantics;
 pub use packed::{PackedAccess, PackedPath, PackedRead};
@@ -273,6 +274,7 @@ pub enum Op {
         a: Reg,
         b: Reg,
         source: Option<u32>,
+        guarded: bool,
         projection: Option<FetchProjection>,
     },
     Negate {
@@ -460,6 +462,11 @@ pub enum Op {
         index: u32,
     },
     Rewind,
+    /// Several observers of this definition need the same array handle.
+    /// Scalar consumers and single-owner list spans need no instruction.
+    ListHandle {
+        value: Reg,
+    },
     /// Detach a chained result without constructing an unobserved '$'.
     Snapshot {
         value: Reg,
@@ -469,6 +476,7 @@ pub enum Op {
         key: Arc<str>,
         value: Reg,
         copy: bool,
+        refresh_unpacks: bool,
     },
     Fold(Box<FoldOp>),
     Quotient {
@@ -501,6 +509,9 @@ pub struct FoldOp {
     pub dst: Reg,
     pub function: crate::functions::InternalFunction,
     pub site: u32,
+    // Use the same field bindings as the masked closure fallback.
+    pub field_site: u32,
+    pub filter_site: Option<u32>,
     pub filter: Option<Arc<str>>,
     pub field: Arc<str>,
     pub default: Option<(i64, u8)>,
@@ -522,6 +533,37 @@ pub struct LoadCall {
     pub call: Op,
 }
 
+impl LoadCall {
+    // The null guard substitutes an empty list. Extra arguments, even
+    // constants, must keep the ordinary call and its arity checks.
+    pub(crate) fn length_only(&self) -> bool {
+        self.args.is_empty()
+            && matches!(
+                self.kind,
+                FunctionKind::Internal(crate::functions::InternalFunction::Len)
+            )
+    }
+
+    pub(super) fn direct_length(&self) -> bool {
+        self.length_only()
+            && !matches!(&self.load, Load::Path(path) if literal_members(path).is_some())
+    }
+}
+
+// A literal wire has exactly one physical key. Its member names cannot
+// be joined onto that key, even if they individually look like paths.
+pub(super) fn literal_members(path: &[FetchFastTarget]) -> Option<&[FetchFastTarget]> {
+    let [FetchFastTarget::Begin, FetchFastTarget::String(head), fields @ ..] = path else {
+        return None;
+    };
+    (!DotPath::plain(head)
+        && !fields.is_empty()
+        && fields
+            .iter()
+            .all(|p| matches!(p, FetchFastTarget::String(_))))
+    .then_some(fields)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Input {
     Reg(Reg),
@@ -534,7 +576,9 @@ pub enum ObjectKey {
     Reg(Reg),
 }
 
-#[derive(Debug, Clone)]
+// Lookup identity includes the operation, its lexical or root origin
+// and every literal component. Site keys are only column addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Load {
     Env(Arc<str>),
     Path(Box<[FetchFastTarget]>),
@@ -543,6 +587,19 @@ pub enum Load {
 impl Load {
     pub(super) fn from_root(&self) -> bool {
         matches!(self, Self::Path(path) if matches!(path.first(), Some(FetchFastTarget::Root)))
+    }
+
+    // The incoming dollar can alias the base or any of its descendants.
+    // Each component of a dotted insertion can become a new field.
+    pub(super) fn invalidated_by(&self, key: &str) -> bool {
+        let written = |name: &str| name == "$" || key.split('.').any(|part| part == name);
+        match self {
+            Self::Env(name) => written(name),
+            Self::Path(path) => path.iter().any(|p| {
+                matches!(p,
+                FetchFastTarget::String(name) if written(name))
+            }),
+        }
     }
 }
 
@@ -565,6 +622,7 @@ pub struct Tally {
     pub dst: Reg,
     pub function: crate::functions::InternalFunction,
     pub field: Arc<str>,
+    pub field_site: u32,
     pub default: Option<(i64, u8)>,
     pub rest: MaskId,
 }
@@ -627,6 +685,12 @@ pub(super) enum RootBinding {
     Record,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StageResult {
+    pub reg: Reg,
+    pub export: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     pub steps: Vec<Step>,
@@ -641,6 +705,10 @@ pub struct Program {
     /// A write through a local or an earlier output can reach another read.
     pub shared_writes: bool,
     pub chain: bool,
+    // A linked dollar chain assumes that its first write creates a fresh
+    // local. A supplied object needs the actual ordered insertions.
+    pub(super) incoming: Option<Arc<Program>>,
+    pub(super) dollar_only: bool,
     pub(crate) assembled: bool,
     pub frames: usize,
     pub kinds: Vec<Kind>,
@@ -650,10 +718,17 @@ pub struct Program {
     pub fixed: Vec<bool>,
     pub keys: Vec<String>,
     pub site_keys: Vec<Option<String>>,
+    reads: semantics::ReadPlan,
     pub(super) roots: RootBinding,
     pub rows: bool,
     pub consts: Vec<Const>,
     pub outputs: Vec<Reg>,
+    // Source stage ordinals, recorded at the instructions that detach
+    // their results. Dynamic dollar fallback can change this decision.
+    pub(super) snapshots: Box<[u32]>,
+    // Isolated stages may feed another stage even when they do not
+    // escape. Only projected programs need a separate directory.
+    pub(super) projected: Box<[StageResult]>,
     pub memos: u32,
     pub layout: Option<Layout>,
     pub isolated: bool,
@@ -741,6 +816,20 @@ impl Program {
         self.read_sites().flatten()
     }
 
+    pub(super) fn snapshots_stage(&self, stage: usize) -> bool {
+        u32::try_from(stage).is_ok_and(|i| self.snapshots.binary_search(&i).is_ok())
+    }
+
+    pub(super) fn stage_result(&self, stage: usize) -> StageResult {
+        self.projected
+            .get(stage)
+            .copied()
+            .unwrap_or_else(|| StageResult {
+                reg: self.outputs[stage],
+                export: Some(stage),
+            })
+    }
+
     pub fn has_dynamic_scope(&self) -> bool {
         self.writes_env || self.chain || self.opaque()
     }
@@ -825,20 +914,59 @@ impl Program {
             })
     }
 
-    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
     pub fn finish(&mut self, sites: u32) {
+        self.incoming = None;
+        self.finish_instructions(sites);
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn finish_instructions(&mut self, sites: u32) -> lists::Captures {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if self.id != 0
+            && self
+                .steps
+                .iter()
+                .any(|s| matches!(s.op, Op::ListHandle { .. }))
+        {
+            self.install_handles(Vec::new());
+        }
         self.sites = sites;
         self.whole_element = self.element.is_some_and(|reg| self.whole(reg));
         self.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut filters = false;
+        let mut lists = self
+            .kinds
+            .contains(&Kind::List)
+            .then(|| lists::Observers::new(self));
         for at in 0..self.steps.len() {
             if let Op::Closure(c) = &mut self.steps[at].op {
                 filters |= c.kind == ClosureFunction::Filter;
-                c.body.finish(sites);
+                let exposed = c.body.finish_instructions(sites);
+                if let Some(lists) = &mut lists {
+                    for &(parent, child) in &c.imports {
+                        if self.kinds[parent as usize] == Kind::List
+                            && exposed.get(child as usize).is_some_and(|&n| n > 0)
+                        {
+                            lists.capture(at, parent);
+                        }
+                    }
+                }
                 continue;
             }
             let flag = match &self.steps[at].op {
+                Op::Branch {
+                    on_true: a,
+                    on_false: b,
+                    ..
+                }
+                | Op::NullBranch {
+                    null: a, other: b, ..
+                } => {
+                    if let Some(lists) = &mut lists {
+                        lists.split(*a, *b);
+                    }
+                    continue;
+                }
                 Op::GuardedRecord {
                     out, skip, query, ..
                 } => {
@@ -870,12 +998,22 @@ impl Program {
                 *nested = flag;
             }
         }
+        let exposed = lists.map(|proof| proof.link(self)).unwrap_or_default();
         if filters {
             self.bind_selections();
         }
         self.frames = self.depth() + 1;
         self.draws = !self.stable();
-        self.sealed = self.opaque_with(&self.site_keys);
+        // Closures share the parent's site directory. Finish the proof on
+        // the final root lowering, after all folds and projections.
+        if self.site_keys.len() == sites as usize {
+            self.reads = semantics::ReadPlan::link(self);
+            self.sealed = self.reads.opaque();
+        } else {
+            self.reads = semantics::ReadPlan::default();
+            self.sealed = self.opaque_with(&self.site_keys);
+        }
+        exposed
     }
 
     fn fields_only(&self, at: usize, reg: Reg) -> bool {
@@ -1121,15 +1259,7 @@ impl Program {
                     }
                     false
                 }
-                Op::LoadCall(call)
-                    if source == Some(key)
-                        && matches!(
-                            call.kind,
-                            FunctionKind::Internal(crate::functions::InternalFunction::Len)
-                        ) =>
-                {
-                    false
-                }
+                Op::LoadCall(call) if source == Some(key) && call.direct_length() => false,
                 Op::LoadEq { id, .. }
                     if source == Some(key)
                         && matches!(self.consts.get(*id as usize), Some(Const::Null)) =>

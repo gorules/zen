@@ -128,6 +128,9 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                         right,
                     } => match (unwrap(left), unwrap(right)) {
                         (Ast::Null, other) | (other, Ast::Null) => match other {
+                            // The root test needs the same binding as
+                            // type($root), without reading any history.
+                            Ast::Root => true,
                             Ast::Identifier("$nodes") => {
                                 // Like type($nodes), this needs the injected
                                 // object but no entries or parent versions.

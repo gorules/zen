@@ -177,7 +177,7 @@ pub(super) fn link(
             plan::Input::Slot(id, _)
             | plan::Input::Join(id, _)
             | plan::Input::Arm(id, _, _)
-            | plan::Input::Sink(id, _) => versions.get(&id).cloned().unwrap_or_default(),
+            | plan::Input::Sink(id, ..) => versions.get(&id).cloned().unwrap_or_default(),
             _ => {
                 let mut state = State::Ready;
                 a.src.reads(|id| {

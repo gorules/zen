@@ -8,8 +8,8 @@ use super::{proof, Data, Key};
 use crate::compiled::census::Census;
 use crate::compiled::core::list::{Layout, Offsets, Positions};
 use crate::compiled::leaf::{
-    Bits, ColumnBuilder, Leaf, List, ListComparison, ListMask, NativeLayout, NativeRows, Records,
-    Shape, Store,
+    Bits, ColumnBuilder, Leaf, List, ListComparison, ListMask, ListParents, NativeLayout,
+    NativeRows, Records, Shape, Stitched, Store,
 };
 use crate::compiled::shred::Members;
 use smallvec::SmallVec;
@@ -51,6 +51,7 @@ pub(crate) struct Domain<'a> {
     named: bool,
     // An optional receiver of another type is untouched by a named map.
     untouched: Option<Leaf<'a>>,
+    pub(super) owner_store: bool,
     staged: bool,
     pending: Vec<Deferred>,
 }
@@ -59,13 +60,28 @@ pub(crate) struct Domain<'a> {
 // Lane all the other payloads. Lane resolves the subscript on its actual
 // mask. Keep the resulting handles in absolute item coordinates, including
 // when only a descendant survives in an output.
-pub(super) struct IndexedReturn<'a> {
+pub(super) enum IndexedReturn<'a> {
+    Direct(IndexedPiece<'a>),
+    Joined {
+        route: Rc<Stitched<'a>>,
+        pieces: Vec<IndexedPiece<'a>>,
+    },
+}
+
+pub(super) struct IndexedPiece<'a> {
     items: Leaf<'a>,
     captured: RefCell<(Vec<usize>, Vec<Variable>)>,
 }
 
-impl<'a> IndexedReturn<'a> {
-    pub fn bind(source: &Leaf<'a>, owner: Option<&Rc<()>>) -> Option<Self> {
+impl<'a> IndexedPiece<'a> {
+    fn new(items: Leaf<'a>) -> Self {
+        Self {
+            items,
+            captured: Default::default(),
+        }
+    }
+
+    fn bind(source: &Leaf<'a>, owner: Option<&Rc<()>>) -> Option<Self> {
         let items = match source {
             // A dense adapter can already have lent a list or item.
             Leaf::List(list) if !list.has_lent_cells() => list.child.clone(),
@@ -85,14 +101,20 @@ impl<'a> IndexedReturn<'a> {
             // direct domains guarantee a unique absolute position here.
             _ => return None,
         };
-        Some(Self {
-            items,
-            captured: Default::default(),
-        })
+        Some(Self::new(items))
     }
 
-    pub fn publish(&self, source: &Leaf<'a>) -> Leaf<'a> {
-        Census::domain("indexed list forwarded", source.len(), 0);
+    fn item(&self, item: usize) -> Variable {
+        let value = self.items.materialize(item);
+        if matches!(value, Variable::Array(_) | Variable::Object(_)) {
+            let mut captured = self.captured.borrow_mut();
+            captured.0.push(item);
+            captured.1.push(value.clone());
+        }
+        value
+    }
+
+    fn publish(&self, source: &Leaf<'a>, joined: bool) -> Leaf<'a> {
         let (positions, values) = self.captured.take();
         if positions.is_empty() {
             return source.clone();
@@ -102,12 +124,90 @@ impl<'a> IndexedReturn<'a> {
             positions.len(),
             size_of::<Variable>(),
         );
-        let items =
-            Data::overlay_cells(self.items.len(), &positions, values, || self.items.clone());
+        let items = if joined {
+            self.items.captured_items(positions, values)
+        } else {
+            Data::overlay_cells(self.items.len(), &positions, values, || self.items.clone())
+        };
         match source {
             Leaf::List(list) => List::packed(items, list.offsets.clone(), list.parents.clone()),
             Leaf::Records(records) => records.with_items(items),
             _ => unreachable!("direct item coordinates"),
+        }
+    }
+}
+
+impl<'a> IndexedReturn<'a> {
+    // A disjoint partition proves unique ordinals within each piece.
+    // It does not prove distinct list directories, or rule out a loan
+    // after the join. Check those at the actual dense issue.
+    pub fn cold_join<'s>(
+        source: &'s Leaf<'a>,
+        owner: Option<&Rc<()>>,
+    ) -> Option<&'s Rc<Stitched<'a>>> {
+        let route = source.joined_lists()?;
+        if source.has_lent_list() {
+            return None;
+        }
+        let pieces = route.parts().0;
+        if matches!(pieces, [left, right] if left.same(right)) {
+            return None;
+        }
+        let mut seen = (pieces.len() > 2).then(ahash::HashSet::default);
+        for piece in pieces {
+            let Leaf::List(list) = piece else { return None };
+            // The outer shell check stops at List. Inner arrays may
+            // have a separate loan, or already contain a sparse edit.
+            if seen
+                .as_mut()
+                .is_some_and(|ids| !ids.insert(Rc::as_ptr(list)))
+                || matches!(list.child, Leaf::Stitched(_))
+                || list.child.has_lent_list()
+                || owner.is_some_and(|id| list.child.any_records(|r| r.escaped(id)))
+            {
+                return None;
+            }
+        }
+        Some(route)
+    }
+
+    pub fn bind<'s>(
+        source: &'s Leaf<'a>,
+        owner: Option<&Rc<()>>,
+    ) -> Option<(Self, ListParents<'s>)> {
+        if matches!(source, Leaf::Stitched(_)) {
+            let route = Self::cold_join(source, owner)?;
+            let parents = ListParents::joined(route)?;
+            let pieces = route
+                .parts()
+                .0
+                .iter()
+                .map(|piece| match piece {
+                    Leaf::List(list) => IndexedPiece::new(list.child.clone()),
+                    _ => unreachable!("bound list partition"),
+                })
+                .collect();
+            let view = Self::Joined {
+                route: route.clone(),
+                pieces,
+            };
+            return Some((view, parents));
+        }
+        let piece = IndexedPiece::bind(source, owner)?;
+        Some((Self::Direct(piece), ListParents::bind(source)?))
+    }
+
+    pub fn publish(&self, source: &Leaf<'a>) -> Leaf<'a> {
+        Census::domain("indexed list forwarded", source.len(), 0);
+        match self {
+            Self::Direct(piece) => piece.publish(source, false),
+            Self::Joined { route, pieces } => route.with_pieces(
+                pieces
+                    .iter()
+                    .zip(route.parts().0)
+                    .map(|(piece, source)| piece.publish(source, true))
+                    .collect(),
+            ),
         }
     }
 }
@@ -129,14 +229,18 @@ impl zen_expression::lane::PackedView for IndexedReturn<'_> {
         unreachable!("no projected fields")
     }
 
-    fn item(&self, _: usize, _: usize, item: usize) -> Variable {
-        let value = self.items.materialize(item);
-        if matches!(value, Variable::Array(_) | Variable::Object(_)) {
-            let mut captured = self.captured.borrow_mut();
-            captured.0.push(item);
-            captured.1.push(value.clone());
+    fn item(&self, row: usize, start: usize, item: usize) -> Variable {
+        match self {
+            Self::Direct(piece) => piece.item(item),
+            Self::Joined { route, pieces } => {
+                let (sources, rows) = route.parts();
+                let (piece, at) = rows.at(row);
+                let Leaf::List(list) = &sources[piece] else {
+                    unreachable!("bound list partition")
+                };
+                pieces[piece].item(list.offsets[at] as usize + (item - start))
+            }
         }
-        value
     }
 
     fn list(&self, _: usize, _: usize, _: usize) -> Variable {
@@ -164,9 +268,16 @@ impl<'s, 'a> ListReturn<'s, 'a> {
 // the wrapper. Keep that distinction through row selection.
 #[derive(Clone, Debug)]
 pub(super) struct Tracking {
-    name: Key,
     targets: Rc<[Variable]>,
-    saved: Rc<RefCell<Vec<Deferred>>>,
+    injected: Option<Rc<[Option<Variable>]>>,
+    writes: Rc<Writes>,
+}
+
+#[derive(Debug)]
+struct Writes {
+    name: Key,
+    owner: Option<Key>,
+    saved: RefCell<Vec<Deferred>>,
 }
 
 #[derive(Debug)]
@@ -192,9 +303,23 @@ impl Deferred {
 impl Tracking {
     pub(super) fn pick(&self, rows: &[usize]) -> Self {
         Self {
-            name: self.name.clone(),
             targets: rows.iter().map(|&row| self.targets[row].clone()).collect(),
-            saved: self.saved.clone(),
+            injected: self
+                .injected
+                .as_ref()
+                .map(|owners| rows.iter().map(|&row| owners[row].clone()).collect()),
+            writes: self.writes.clone(),
+        }
+    }
+
+    fn original_owner(&self, row: usize, value: &Variable) -> bool {
+        let Some(owners) = &self.injected else {
+            return false;
+        };
+        match (&owners[row], value) {
+            (Some(Variable::Object(a)), Variable::Object(b)) => Rc::ptr_eq(a, b),
+            (Some(Variable::Array(a)), Variable::Array(b)) => Rc::ptr_eq(a, b),
+            _ => false,
         }
     }
 
@@ -202,9 +327,14 @@ impl Tracking {
         if !matches!(value, Variable::Object(_) | Variable::Array(_)) {
             return false;
         }
-        let Some(path) = DotPath::tail(key, &self.name) else {
+        let Some(path) = DotPath::tail(key, &self.writes.name) else {
             return false;
         };
+        // The parent reaches the original member, never its wrapper.
+        // Freezing it here would turn an unchanged binding into a write.
+        if self.writes.owner.as_deref() == Some(path) && self.original_owner(row, value) {
+            return false;
+        }
         let original = &self.targets[row];
         let Variable::Object(target) = original else {
             return false;
@@ -223,7 +353,7 @@ impl Tracking {
             match prior {
                 Some(next) if fields.peek().is_some() => receiver = next,
                 value => {
-                    self.saved.borrow_mut().push(Deferred {
+                    self.writes.saved.borrow_mut().push(Deferred {
                         receiver,
                         field: Key::from(field),
                         value,
@@ -285,6 +415,15 @@ enum Dictionaries<'p> {
     Unchecked,
     Plain,
     Ordered(SmallVec<[&'p str; 4]>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Packing {
+    List,
+    Collision,
+    // A single current receiver layout shared by the expression and
+    // publication. Irregular input keeps its normal per-member reads.
+    Receiver,
 }
 
 #[derive(Default)]
@@ -1209,6 +1348,7 @@ impl<'a> Domain<'a> {
             singles,
             named: singleton,
             untouched,
+            owner_store: false,
             staged: false,
             pending: Vec::new(),
         };
@@ -1228,7 +1368,7 @@ impl<'a> Domain<'a> {
         dictionaries: &Dictionaries<'_>,
         visit: impl Fn(&mut dyn FnMut(&Variable) -> bool) -> bool,
     ) -> Option<Data<'a>> {
-        let data = Self::pack_fields(count, projection, dictionaries, visit, "list bound slots")?;
+        let data = Self::pack_fields(count, projection, dictionaries, visit, Packing::List)?;
         Census::domain("list dynamic fields", count, 0);
         Some(data)
     }
@@ -1268,10 +1408,44 @@ impl<'a> Domain<'a> {
             None,
             &inspection.dictionaries,
             |accept| Bits::rows(active).all(|row| stored(row).is_some_and(&mut *accept)),
-            "object bound slots",
+            Packing::Collision,
         )?;
         Census::domain("object receivers opened", count, 0);
         Some(data)
+    }
+
+    // Open only direct stored objects, never a declaration or an
+    // unselected backing extent. Check arity on every row, even when
+    // the object shape and slot mapping are already known.
+    pub(super) fn bind_receiver(
+        leaf: &Leaf<'a>,
+        projection: Option<&Projection>,
+    ) -> Option<Data<'a>> {
+        if !matches!(leaf, Leaf::Typed(_) | Leaf::Any(_) | Leaf::Input(_)) {
+            return None;
+        }
+        let column = leaf.native_storage()?;
+        let Values::Any(values) = column.values else {
+            return None;
+        };
+        let rows = leaf.len();
+        if rows == 0 || column.validity.is_some() {
+            return None;
+        }
+        let values = values.get(..rows)?;
+        let data = Self::pack_fields(
+            rows,
+            projection,
+            &Dictionaries::Unchecked,
+            |accept| values.iter().all(accept),
+            Packing::Receiver,
+        );
+        if data.is_some() {
+            Census::domain("member receivers bound", rows, 0);
+        } else {
+            Census::domain("member receiver guard rejected", rows, 0);
+        }
+        data
     }
 
     // Different source shapes can still fill the same final Lane columns
@@ -1282,7 +1456,7 @@ impl<'a> Domain<'a> {
         projection: Option<&Projection>,
         dictionaries: &Dictionaries<'_>,
         visit: impl Fn(&mut dyn FnMut(&Variable) -> bool) -> bool,
-        bound_slots: &'static str,
+        packing: Packing,
     ) -> Option<Data<'a>> {
         let mut bound: Option<Rc<Item>> = None;
         let mut columns = Vec::new();
@@ -1300,9 +1474,15 @@ impl<'a> Domain<'a> {
                 return false;
             }
             if bound.as_ref().is_none_or(|plan| !plan.matches(shape)) {
+                if packing == Packing::Receiver && (bound.is_some() || shape.is_empty()) {
+                    return false;
+                }
                 let Some(plan) = Item::bind(shape, projection) else {
                     return false;
                 };
+                if packing == Packing::Receiver && !plan.unique(shape) {
+                    return false;
+                }
                 if let Some(previous) = &bound {
                     if !previous.compatible(&plan) {
                         general = true;
@@ -1322,12 +1502,20 @@ impl<'a> Domain<'a> {
             }
             true
         }) {
-            Census::domain(bound_slots, columns.len(), 0);
+            let slots = match packing {
+                Packing::List => "list bound slots",
+                Packing::Collision => "object bound slots",
+                Packing::Receiver => "member columns bound",
+            };
+            Census::domain(slots, columns.len(), 0);
             let mut data = Data::empty(count);
             if let Some(plan) = bound {
                 data.fields = plan.fields(columns.into_iter().map(|c| Leaf::typed(c.finish())));
             }
             return Some(data);
+        }
+        if packing == Packing::Receiver {
+            return None;
         }
         if !general {
             layout::count("list irregular fallback", 1);
@@ -1561,12 +1749,75 @@ impl<'a> Domain<'a> {
             }
             None => {
                 let name = map.name.as_ref().expect("named map");
-                parent.write(
-                    map.path.clone(),
-                    self.finish(name, map.owner.as_ref(), scope),
-                );
+                let output = self.finish(name, map.owner.as_ref(), scope);
+                // A named map updates the member receivers. Repacking a
+                // stored array would detach the outer shell from sibling
+                // paths even when every item still has its original identity.
+                let retained = self.retained_arrays(parent, &map.path, &output);
+                if retained.len() == parent.rows {
+                    return;
+                }
+                let mut result = self.collect(output);
+                if !retained.is_empty() {
+                    result = result.replace_present(parent.rows, retained);
+                }
+                parent.write(map.path.clone(), result);
             }
         }
+    }
+
+    // Check the current parent after redirects, including any that ran
+    // during a conditional demand. Only stored arrays can have an alias.
+    // Never retain an equal but distinct item or a synthesized list.
+    fn retained_arrays(
+        &self,
+        parent: &Data<'a>,
+        path: &str,
+        output: &Data<'a>,
+    ) -> Vec<(usize, Variable)> {
+        let mut kept = Vec::new();
+        let Some(root) = output.root() else {
+            return kept;
+        };
+        let source = parent.materialize_field(path);
+        let mut checked = 0;
+        for row in 0..parent.rows {
+            if self.singleton(row) || !Bits::get(self.parent_mask.spans(), row) {
+                continue;
+            }
+            let range = self.range(row);
+            let retained = Self::objects(&source, row, |array, items| {
+                let array = array?;
+                if range.len() != items.values.len() {
+                    return None;
+                }
+                items
+                    .iter()
+                    .zip(range)
+                    .all(|(prior, item)| {
+                        checked += 1;
+                        match (prior, &root.materialize(item)) {
+                            (Variable::Object(a), Variable::Object(b)) => Rc::ptr_eq(a, b),
+                            (Variable::Array(a), Variable::Array(b)) => Rc::ptr_eq(a, b),
+                            (Variable::Dynamic(a), Variable::Dynamic(b)) => Rc::ptr_eq(a, b),
+                            (Variable::Null, Variable::Null) => true,
+                            (Variable::Bool(a), Variable::Bool(b)) => a == b,
+                            (Variable::String(a), Variable::String(b)) => a == b,
+                            (Variable::Number(a), Variable::Number(b)) => {
+                                a.serialize() == b.serialize()
+                            }
+                            _ => false,
+                        }
+                    })
+                    .then(|| array.clone())
+            });
+            if let Some(Some(array)) = retained {
+                kept.push((row, array));
+            }
+        }
+        Census::domain("named array members checked", checked, 0);
+        Census::domain("named array receivers retained", kept.len(), 0);
+        kept
     }
 
     pub(super) fn parents(&self, parent: &Data<'a>) -> Data<'a> {
@@ -1577,7 +1828,7 @@ impl<'a> Domain<'a> {
     // Bind a named item beside the caller fields. Inject a parent reference
     // only where the item does not declare that field, including explicit null.
     pub fn scope(&self, parent: &Data<'a>, name: &str, owner: Option<&(Key, Key)>) -> Data<'a> {
-        Self::wrap(self.parents(parent), self.items.clone(), name, owner)
+        self.wrap(self.parents(parent), self.items.clone(), name, owner)
     }
 
     pub(super) fn scope_at(
@@ -1588,7 +1839,7 @@ impl<'a> Domain<'a> {
         at: &Rc<[usize]>,
     ) -> Data<'a> {
         let owners = at.iter().map(|&i| self.offsets.owner(i)).collect();
-        Self::wrap(
+        self.wrap(
             parent.borrow_rows(&owners),
             self.items.borrow_rows(at),
             name,
@@ -1597,6 +1848,7 @@ impl<'a> Domain<'a> {
     }
 
     fn wrap(
+        &self,
         base: Data<'a>,
         mut items: Data<'a>,
         name: &str,
@@ -1605,6 +1857,7 @@ impl<'a> Domain<'a> {
         let targets: Option<Rc<[Variable]>> = items
             .root()
             .map(|leaf| (0..items.rows).map(|row| leaf.materialize(row)).collect());
+        let mut injected = None;
         if let Some((alias, path)) = owner {
             let original = items.materialize_field(alias);
             if let Some(mut present) = original.presence(items.rows) {
@@ -1619,6 +1872,14 @@ impl<'a> Domain<'a> {
                             Bits::on(&mut present, row);
                         }
                     }
+                }
+                if self.owner_store && !Bits::full(&present, 0, items.rows) {
+                    let source = base.materialize_field(path);
+                    injected = Some(
+                        (0..items.rows)
+                            .map(|row| (!Bits::get(&present, row)).then(|| source.materialize(row)))
+                            .collect(),
+                    );
                 }
                 if Bits::none(&present) {
                     items = items.overlay(alias, &base.project(path));
@@ -1636,9 +1897,15 @@ impl<'a> Domain<'a> {
         let mut scope = base.overlay(name, &items);
         if let Some(targets) = targets {
             scope.tracking = Some(Tracking {
-                name: Key::from(name),
                 targets,
-                saved: Rc::default(),
+                writes: Rc::new(Writes {
+                    name: Key::from(name),
+                    owner: injected
+                        .as_ref()
+                        .and_then(|_| owner.map(|(key, _)| key.clone())),
+                    saved: RefCell::default(),
+                }),
+                injected,
             });
         }
         scope
@@ -1649,8 +1916,25 @@ impl<'a> Domain<'a> {
         mut data: Data<'a>,
         owner: Option<&(Key, Key)>,
         at: Option<&Rc<[usize]>>,
+        tracking: Option<&Tracking>,
     ) -> Data<'a> {
         let Some((alias, _)) = owner else { return data };
+        if let Some(tracking) = tracking.filter(|t| t.injected.is_some()) {
+            // The wrapper may have been left untouched, assigned the same
+            // parent, or given a replacement, including an explicit null.
+            // Only the original injection is absent on write-back.
+            let field = data.materialize_field(alias);
+            let clean: Rc<[usize]> = (0..data.rows)
+                .filter(|&row| tracking.original_owner(row, &field.materialize(row)))
+                .collect();
+            if clean.len() == data.rows {
+                return data.without(alias);
+            }
+            if !clean.is_empty() {
+                data.scatter(&clean, data.borrow_rows(&clean).without(alias));
+            }
+            return data;
+        }
         let field = match at {
             Some(rows) => self.items.borrow_rows(rows).materialize_field(alias),
             None => self.items.materialize_field(alias),
@@ -1685,7 +1969,12 @@ impl<'a> Domain<'a> {
         if self.items.root().is_none() {
             return;
         }
-        let written = self.strip(scope.project(name), owner, Some(at));
+        let written = self.strip(
+            scope.project(name),
+            owner,
+            Some(at),
+            scope.tracking.as_ref(),
+        );
         let mut receiver = self.items.receiver().expect("writable items");
         for (index, &item) in at.iter().enumerate() {
             receiver.update(item, written.materialize_row(index));
@@ -1693,7 +1982,7 @@ impl<'a> Domain<'a> {
         if let Some(tracking) = &scope.tracking {
             let pending = &mut self.pending;
             let start = pending.len();
-            for saved in tracking.saved.borrow_mut().drain(..).rev() {
+            for saved in tracking.writes.saved.borrow_mut().drain(..).rev() {
                 pending.push(saved.swap());
             }
             pending[start..].reverse();
@@ -1701,27 +1990,27 @@ impl<'a> Domain<'a> {
         self.staged = true;
     }
 
-    pub fn finish(&mut self, name: &str, owner: Option<&(Key, Key)>, scope: Data<'a>) -> Leaf<'a> {
+    fn finish(&mut self, name: &str, owner: Option<&(Key, Key)>, scope: Data<'a>) -> Data<'a> {
         if self.staged {
             for field in self.pending.drain(..) {
                 field.swap();
             }
-            return self.collect(self.items.clone());
+            return self.items.clone();
         }
-        self.commit(self.strip(scope.project(name), owner, None))
+        self.commit(self.strip(scope.project(name), owner, None, scope.tracking.as_ref()))
     }
 
     // Publish an updated item through the private receiver, if it has one.
     // Typed records have no external handles and keep their column layout.
-    fn commit(&mut self, output: Data<'a>) -> Leaf<'a> {
+    fn commit(&mut self, output: Data<'a>) -> Data<'a> {
         let rows = self.items.rows;
         let Some(mut receiver) = self.items.receiver() else {
-            return self.collect(output);
+            return output;
         };
         let values = (0..rows)
             .map(|row| receiver.update(row, output.materialize_row(row)))
             .collect();
-        self.collect(Data::whole(values))
+        Data::whole(values)
     }
 
     // A flat record item retains every scalar's form through a COW merge.
@@ -1995,7 +2284,7 @@ impl<'a> Domain<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use zen_expression::lane::{Columns, Dictionary};
 
     fn round_trip(leaf: &Leaf<'_>) {
@@ -2631,6 +2920,39 @@ mod tests {
     }
 
     #[test]
+    fn owner_writes_only_strip_the_original_injection_in_each_wave() {
+        for staged in [false, true] {
+            let source = json!({"group":{"members":[
+                {"n":1}, {"n":2}, {"n":3}, {"n":4}, {"n":5,"group":null}
+            ]}});
+            let data = Data::whole(vec![source.clone().into()]).private();
+            let (mut domain, _) = Domain::open(&data, "group.members", true);
+            domain.owner_store = true;
+            let owner = (Key::from("group"), Key::from("group"));
+            let mut scope = domain.scope(&data, "item", Some(&owner));
+            // Leave one binding untouched, rewrite another with the
+            // original parent and one with a distinct but equal object.
+            let parent = scope.materialize_field("item.group").materialize(0);
+            scope.write_rows(
+                "item.group".into(),
+                &[1, 2, 3],
+                Leaf::Any(Rc::from([parent.deep_clone(), parent, Variable::Null])),
+            );
+            if staged {
+                let rows: Rc<[usize]> = Rc::from([3, 2, 4, 0, 1]);
+                domain.stage("item", Some(&owner), &rows, &scope.pick(&rows));
+            }
+            let items = domain.finish("item", Some(&owner), scope);
+            let output = domain.collect(items).materialize(0).to_value();
+            assert!(output[0].get("group").is_none());
+            assert_eq!(output[1]["group"], source["group"]);
+            assert!(output[2].get("group").is_none());
+            assert_eq!(output[3].get("group"), Some(&Value::Null));
+            assert_eq!(output[4].get("group"), Some(&Value::Null));
+        }
+    }
+
+    #[test]
     fn ordered_writes_defer_only_the_back_edge() {
         let source = json!({"group":{"members":[{"n":1},{"n":3}]}});
         let data = Data::whole(vec![source.clone().into()]).private();
@@ -2657,10 +2979,8 @@ mod tests {
             );
             domain.stage("item", Some(&owner), &indices, &active);
         }
-        let output = domain
-            .finish("item", Some(&owner), scope)
-            .materialize(0)
-            .to_value();
+        let items = domain.finish("item", Some(&owner), scope);
+        let output = domain.collect(items).materialize(0).to_value();
         assert_eq!(output[0]["saved"], source["group"]);
         assert_eq!(
             output[1]["saved"],

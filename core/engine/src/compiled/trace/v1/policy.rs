@@ -2,6 +2,7 @@ use super::core::dot_to_ptr;
 use super::rows::emit_packed;
 use super::value::{from_variable, write_json, write_num, write_str, FastMap};
 use super::Evaluation;
+use crate::compiled::census::Census;
 use crate::compiled::runtime::Written;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -16,10 +17,63 @@ thread_local! {
 
 type FieldValue = (Arc<str>, Variable);
 
+// Immutable fragments belong to the site's lazy projection. Keep the
+// import separate: its visibility depends on the caller, and member
+// coordinates precede it on the wire.
+pub(crate) struct PolicySite {
+    block: Arc<str>,
+    head: Box<str>,
+    import: Box<str>,
+    write: Option<(Arc<str>, Box<str>)>,
+}
+
+impl PolicySite {
+    pub(crate) fn bind(
+        block: &Arc<str>,
+        policy: &str,
+        kind: &'static str,
+        write: Option<&Arc<str>>,
+    ) -> Self {
+        let mut head = String::from("{\"block\":");
+        write_str(block, &mut head);
+        head.push_str(",\"kind\":");
+        write_str(kind, &mut head);
+        let mut import = String::from(",\"policy\":");
+        write_str(policy, &mut import);
+        Census::domain("trace policy sites bound", 1, head.len() + import.len());
+        let write = write.map(|path| {
+            let mut key = String::new();
+            pointer(path, &mut key);
+            Census::domain("trace policy write pointers bound", 1, key.len());
+            (path.clone(), key.into_boxed_str())
+        });
+        Self {
+            block: block.clone(),
+            head: head.into_boxed_str(),
+            import: import.into_boxed_str(),
+            write,
+        }
+    }
+
+    // The event's actual write is authoritative, including table
+    // selections, member paths and writes projected from fused stages.
+    fn write_pointer(&self, path: &Arc<str>, out: &mut String) {
+        if let Some((key, text)) = &self.write {
+            if Arc::ptr_eq(path, key) || path == key {
+                #[cfg(test)]
+                Census::domain("trace policy write pointer reused", 1, 0);
+                out.push_str(text);
+                return;
+            }
+        }
+        pointer(path, out);
+    }
+}
+
 // Policy serialization borrows frozen event columns. A dense sweep carries
 // its collection and ordinal directly, including a sparse first ordinal.
 pub(crate) struct Execution<'a> {
-    pub(crate) block: &'a str,
+    pub(crate) site: &'a PolicySite,
     pub(crate) policy: Option<&'a str>,
     pub(crate) member: Option<(&'a str, Option<usize>)>,
     pub(crate) outcome: Outcome<'a>,
@@ -44,15 +98,6 @@ pub(crate) enum Outcome<'a> {
 }
 
 impl Outcome<'_> {
-    fn kind(&self) -> &'static str {
-        match self {
-            Outcome::Expression => "\"expression\"",
-            Outcome::Match(_) | Outcome::First { .. } => "\"match\"",
-            Outcome::Assertion(_) => "\"assertion\"",
-            Outcome::Table { .. } => "\"decisionTable\"",
-        }
-    }
-
     fn column(&self, out: &mut String) -> Option<&'static str> {
         match self {
             Outcome::Expression => None,
@@ -112,7 +157,7 @@ impl PolicyDocument<'_> {
                     rest.iter()
                         .enumerate()
                         .take_while(|(at, e)| {
-                            e.block == lead.block
+                            e.site.block == lead.site.block
                                 && e.policy == lead.policy
                                 && sweep(e) == Some((coll, *at))
                         })
@@ -171,14 +216,8 @@ fn entry(key: &str, text: &str, out: &mut String) {
     out.push_str(text);
 }
 
-fn head(e: &Execution, out: &mut String) {
-    out.push_str("{\"block\":");
-    write_str(e.block, out);
-    entry("kind", e.outcome.kind(), out);
-}
-
 fn single(e: &Execution, out: &mut String) {
-    head(e, out);
+    out.push_str(&e.site.head);
     if let Some((member, index)) = e.member {
         out.push_str(",\"member\":");
         match index {
@@ -186,9 +225,8 @@ fn single(e: &Execution, out: &mut String) {
             None => pointer(member, out),
         }
     }
-    if let Some(policy) = &e.policy {
-        out.push_str(",\"policy\":");
-        write_str(policy, out);
+    if e.policy.is_some() {
+        out.push_str(&e.site.import);
     }
     let mut text = String::new();
     if let Some(name) = e.outcome.column(&mut text) {
@@ -196,7 +234,7 @@ fn single(e: &Execution, out: &mut String) {
     }
     if !e.writes.is_empty() {
         out.push_str(",\"writes\":");
-        writes(e.writes, out);
+        writes(e, out);
     }
     for (name, write) in SHARED {
         text.clear();
@@ -235,14 +273,13 @@ const SHARED: [(&str, Field); 3] = [
 
 fn run(members: &[Execution], coll: &str, out: &mut String) {
     let lead = &members[0];
-    head(lead, out);
+    out.push_str(&lead.site.head);
     out.push_str(",\"members\":");
     pointer(coll, out);
     out.push_str(",\"count\":");
     out.push_str(itoa::Buffer::new().format(members.len()));
-    if let Some(policy) = &lead.policy {
-        out.push_str(",\"policy\":");
-        write_str(policy, out);
+    if lead.policy.is_some() {
+        out.push_str(&lead.site.import);
     }
     let mut own: SmallVec<[String; 8]> = members.iter().map(|_| String::new()).collect();
     let mut column = Items::default();
@@ -273,7 +310,7 @@ fn run(members: &[Execution], coll: &str, out: &mut String) {
             for (e, text) in members.iter().zip(own.iter_mut()) {
                 if !e.writes.is_empty() {
                     text.push_str(",\"writes\":");
-                    writes(e.writes, text);
+                    writes(e, text);
                 }
             }
         }
@@ -337,7 +374,7 @@ fn write_columns(members: &[Execution], out: &mut String) {
     };
     if let [only] = lead.writes {
         out.push('{');
-        pointer(&only.0, out);
+        lead.site.write_pointer(&only.0, out);
         out.push(':');
         out.push_str(&values(0));
         out.push('}');
@@ -429,10 +466,10 @@ impl Items {
     }
 }
 
-fn list<T>(
+pub(in crate::compiled::trace) fn list<T>(
     items: impl ExactSizeIterator<Item = T>,
     out: &mut String,
-    write: impl Fn(T, &mut String),
+    mut write: impl FnMut(T, &mut String),
 ) {
     if items.len() >= PACK_MIN {
         let mut texts = Items::default();
@@ -471,20 +508,21 @@ fn named(rows: &[usize], ids: &[Option<Arc<str>>], out: &mut String) {
 fn write_value(value: &Written, out: &mut String) {
     match value {
         Written::Value(value) => put(value, out),
+        Written::Records(rows) => rows.write_policy(out),
         Written::List(span) => list(span.iter(), out, |item, text| put(&item, text)),
     }
 }
 
-fn writes(writes: &[(Arc<str>, Written)], out: &mut String) {
-    if let [only] = writes {
+fn writes(e: &Execution, out: &mut String) {
+    if let [only] = e.writes {
         out.push('{');
-        pointer(&only.0, out);
+        e.site.write_pointer(&only.0, out);
         out.push(':');
         write_value(&only.1, out);
         out.push('}');
         return;
     }
-    list(writes.iter(), out, |w, item| {
+    list(e.writes.iter(), out, |w, item| {
         item.push_str("{\"path\":");
         pointer(&w.0, item);
         item.push_str(",\"value\":");
@@ -525,23 +563,104 @@ fn put(v: &Variable, out: &mut String) {
                 return;
             }
             out.push('{');
-            let mut entries: SmallVec<[(&str, &Variable); 8]> =
-                map.iter().map(|(k, x)| (&**k, x)).collect();
-            if map.shape().is_none() {
-                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            }
-            for (at, (key, item)) in entries.into_iter().enumerate() {
-                if at > 0 {
+            let mut first = true;
+            super::native::each_entry(&map, |key, item| {
+                if !first {
                     out.push(',');
                 }
+                first = false;
                 write_str(key, out);
                 out.push(':');
                 put(item, out);
-            }
+            });
             out.push('}');
         }
         Variable::Dynamic(d) => put(&Variable::from(d.to_value()), out),
     }
+}
+
+#[test]
+fn bound_sites_keep_member_order_policy_identity_and_actual_write_paths() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    fn member<'a>(
+        site: &'a PolicySite,
+        policy: Option<&'a str>,
+        ordinal: usize,
+        writes: &'a [(Arc<str>, Written)],
+    ) -> Execution<'a> {
+        Execution {
+            site,
+            policy,
+            member: Some(("rows/~", Some(ordinal))),
+            outcome: Outcome::Expression,
+            writes,
+            reads: std::borrow::Cow::Borrowed(&[]),
+            operands: &[],
+        }
+    }
+
+    let block: Arc<str> = "b\"\n".into();
+    let path: Arc<str> = "acct.f~/\"".into();
+    let policy = "lib\\é\t";
+    let site = PolicySite::bind(&block, policy, "expression", Some(&path));
+    let other = PolicySite::bind(&block, "other", "expression", None);
+    let ordinary = [(path, Written::Value(Variable::Bool(true)))];
+    let changed = [(
+        Arc::<str>::from("alt.key\n"),
+        Written::Value(Variable::Null),
+    )];
+    let events = [
+        member(&site, Some(policy), 0, &ordinary),
+        member(&site, Some(policy), 1, &ordinary),
+        // Identical block names and consecutive ordinals in different
+        // policies must never turn into a single member run.
+        member(&site, Some(policy), 0, &changed),
+        member(&other, Some("other"), 1, &ordinary),
+        member(&site, None, 0, &ordinary),
+        member(&site, None, 1, &changed),
+    ];
+    inspect::record_columns();
+    let text = PolicyDocument {
+        executions: &events,
+        evaluation: &Evaluation::default(),
+    }
+    .write();
+    // One key for the dense column, one for the matching sparse member.
+    let log = inspect::columns();
+    assert_eq!(
+        log.iter()
+            .filter(|e| **e == Domain("trace policy write pointer reused", 1))
+            .count(),
+        2
+    );
+    let suffix = concat!(
+        r#","executions":[{"block":"b\"\n","kind":"expression","members":"/rows~1~0","count":2,"#,
+        r#""policy":"lib\\é\t","writes":{"/acct/f~0~1\"":[true,true]}},"#,
+        r#"{"block":"b\"\n","kind":"expression","member":"/rows~1~0/0","#,
+        r#""policy":"lib\\é\t","writes":{"/alt/key\n":null}},"#,
+        r#"{"block":"b\"\n","kind":"expression","member":"/rows~1~0/1","#,
+        r#""policy":"other","writes":{"/acct/f~0~1\"":true}},"#,
+        r#"{"block":"b\"\n","kind":"expression","members":"/rows~1~0","count":2,"#,
+        r#""perMember":[{"writes":{"/acct/f~0~1\"":true}},{"writes":{"/alt/key\n":null}}]}]}"#
+    );
+    assert!(text.ends_with(suffix), "{text}");
+}
+
+#[test]
+fn public_policy_operands_write_each_visible_key_once_in_first_position() {
+    use zen_types::symbol::Symbol;
+    use zen_types::variable::{Shape, VariableMap};
+
+    let x = Symbol::from("x");
+    let b = Symbol::from("b");
+    let item = Variable::from_object(VariableMap::from_shape(
+        Shape::of([&x, &b, &x]),
+        [Variable::Bool(true), Variable::Null, Variable::Bool(false)],
+    ));
+    let mut text = String::new();
+    put(&item, &mut text);
+    assert_eq!(text, r#"{"x":false,"b":null}"#);
 }
 
 #[test]
@@ -586,4 +705,55 @@ fn scalar_list_writes_use_the_existing_literal_and_packing_rules() {
     let lists = Leaf::typed(Array::lists(vec![0, 1], opaque));
     assert!(!lists.immutable_scalar_list());
     assert!(lists.scalar_span(0).is_none());
+}
+
+#[test]
+fn policy_record_writes_keep_sparse_order_nulls_and_packing_without_item_objects() {
+    use crate::compiled::leaf::{Field, Leaf, Records};
+    use crate::compiled::runtime::inspect::{self, ColumnEvent};
+    use crate::compiled::trace::RecordWrite;
+    use std::rc::Rc;
+
+    for width in [3, 33, 65] {
+        let fields: Vec<Field<'static>> = (0..width)
+            .rev()
+            .map(|index| {
+                let values = (0..8)
+                    .map(|i| {
+                        if i == 4 && index == 1 {
+                            Variable::Null
+                        } else {
+                            Variable::from(serde_json::json!(index + i % 2))
+                        }
+                    })
+                    .collect();
+                let mask = if index % 3 == 0 { 0x55 } else { 0xff };
+                (
+                    format!("part{index}.n").as_str().into(),
+                    Leaf::Any(values),
+                    Rc::from([mask]),
+                )
+            })
+            .collect();
+        let mut slots = fields.clone();
+        slots[0].2 = Rc::from([1]);
+        slots.push(fields[0].clone());
+        let records = Records::new(1, vec![0, 8], vec![1], fields, Some(Rc::from([2])))
+            .with_order(Some(slots));
+        let leaf = Leaf::Records(Rc::new(records));
+        let ordinary = leaf.materialize(0);
+        let mut expected = String::new();
+        put(&ordinary, &mut expected);
+        inspect::record_columns();
+        let write = Written::Records(RecordWrite::capture(&leaf, 0).unwrap());
+        let mut actual = String::new();
+        write_value(&write, &mut actual);
+        assert_eq!(actual, expected);
+        let work = inspect::columns();
+        assert!(work.contains(&ColumnEvent::Domain("trace policy record cells", width * 8)));
+        assert!(!work
+            .iter()
+            .any(|event| matches!(event, ColumnEvent::Domain("record item objects", _))));
+        assert_eq!(write.to_value(), ordinary.to_value());
+    }
 }

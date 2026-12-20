@@ -204,8 +204,10 @@ impl PolicyPlan {
             bindings(writer, &site.iteration, &mutable, rule, artifact);
         }
         order_member_reads(&mut writers, &sites, artifact);
+        let program = link(roots, writers);
         Self {
-            program: link(roots, writers),
+            references: super::references::Plan::link(artifact, &inputs, &program),
+            program,
             inputs,
             layout: Default::default(),
             sites,

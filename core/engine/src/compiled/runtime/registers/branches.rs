@@ -2,6 +2,7 @@
 //! a reach mask and a compile-time environment. Equal field versions cross
 //! a join without an operand. Only different versions need a merge.
 use super::*;
+use crate::compiled::leaf::OrderedRows;
 use std::ops::Range;
 
 mod scopes;
@@ -9,6 +10,50 @@ use scopes::{Scope, Scopes};
 
 type Mask = usize;
 type BitsRef = Rc<[u64]>;
+
+// A linked mask has one producer. Its bits keep the original reached
+// rows for merges and observation, even when a failure removes a row
+// from subsequent issues. Faults only accumulate during this interval.
+#[derive(Clone)]
+struct Reach {
+    bits: BitsRef,
+    live: Option<(usize, OrderedRows)>,
+}
+
+impl Reach {
+    fn new(bits: BitsRef) -> Self {
+        Self { bits, live: None }
+    }
+
+    fn selection(
+        &mut self,
+        rows: usize,
+        initial: Option<&OrderedRows>,
+        failures: &Faults,
+    ) -> Option<OrderedRows> {
+        let count = failures.count();
+        if let Some((prior, live)) = &self.live {
+            if *prior == count {
+                Census::domain("branch selection reused", live.indices().len(), 0);
+                return Some(live.clone());
+            }
+        }
+        if let Some(initial) = initial.filter(|_| Bits::full(&self.bits, 0, rows)) {
+            return Some(initial.clone());
+        }
+        if Bits::none(&self.bits) {
+            return None;
+        }
+        let live = OrderedRows::selected(&self.bits, rows, |i| count == 0 || failures[i].is_none());
+        Census::domain(
+            "branch selection built",
+            live.indices().len(),
+            size_of::<usize>(),
+        );
+        self.live = Some((count, live.clone()));
+        Some(live)
+    }
+}
 
 #[derive(Default)]
 struct Exports {
@@ -614,9 +659,9 @@ pub(in crate::compiled::runtime) struct Masked<'p, 'a> {
     normalized: bool,
     file: File<'a>,
     carry: Data<'a>,
-    masks: Vec<BitsRef>,
+    masks: Vec<Reach>,
     inactive: BitsRef,
-    initial: Rc<[usize]>,
+    initial: OrderedRows,
     failed: bool,
     positions: Vec<Positions>,
     next: usize,
@@ -646,6 +691,7 @@ impl Branch {
     ) -> Option<Masked<'p, 'a>> {
         let trace = trace.filter(|_| self.observed || view.present());
         let plan = self.admit(input, trace.is_some())?;
+        let active = OrderedRows::checked(active(), input.rows)?;
         let (src, access) = code[0].step.plan.input.direct();
         let data = if access.transfers() {
             std::mem::replace(input, Data::empty(0))
@@ -658,7 +704,7 @@ impl Branch {
             normalized,
             data,
             plan,
-            active(),
+            active,
             trace.map(|host| (src, host)),
             view,
             runner,
@@ -673,7 +719,7 @@ impl Branch {
         normalized: bool,
         mut data: Data<'a>,
         plan: layout::Bound<Admission>,
-        active: Rc<[usize]>,
+        active: OrderedRows,
         trace: Option<(Slot, &dyn Host)>,
         view: observation::View<'a>,
         runner: &zen_expression::lane::LaneRunner,
@@ -732,12 +778,12 @@ impl Branch {
             data.fields.len()
         };
         let inactive: BitsRef = std::iter::repeat_n(0, rows.div_ceil(64)).collect();
-        let mut masks = vec![inactive.clone(); self.masks];
-        if active.len() == rows {
-            masks[0] = Bits::ones(rows).into();
+        let mut masks = vec![Reach::new(inactive.clone()); self.masks];
+        if active.indices().len() == rows {
+            masks[0].bits = Bits::ones(rows).into();
         } else {
-            let bits = Rc::make_mut(&mut masks[0]);
-            for &row in active.iter() {
+            let bits = Rc::make_mut(&mut masks[0].bits);
+            for &row in active.indices().iter() {
                 Bits::on(bits, row);
             }
         }
@@ -786,13 +832,15 @@ impl<'a> Masked<'_, 'a> {
     fn join(&mut self, issue: &Dispatch) {
         type Words = smallvec::SmallVec<[u64; 1]>;
         let mut reached = Words::from_elem(0, self.file.rows.div_ceil(64));
+        let mut disjoint = !self.failed;
         let first: smallvec::SmallVec<[_; 2]> = issue
             .incoming
             .iter()
             .map(|&id| {
-                let mut new = Words::from_slice(&self.masks[id]);
+                let mut new = Words::from_slice(&self.masks[id].bits);
                 for (seen, mask) in reached.iter_mut().zip(&mut new) {
                     let hit = *mask;
+                    disjoint &= hit & *seen == 0;
                     *mask &= !*seen;
                     *seen |= hit;
                 }
@@ -802,8 +850,16 @@ impl<'a> Masked<'_, 'a> {
         if Bits::none(&reached) {
             return;
         }
+        let complete = disjoint && Bits::full(&reached, 0, self.file.rows);
         let mut append = Vec::new();
         for merge in &issue.merges {
+            if complete && merge.sources.len() > 1 {
+                if let Some((value, ranks)) = self.partition(issue, merge) {
+                    self.positions[merge.dst.0] = ranks;
+                    self.file.values[merge.dst.0] = Some(value);
+                    continue;
+                }
+            }
             let mut value = None;
             let mut positions = Vec::new();
             for (range, reg) in &merge.sources {
@@ -812,7 +868,7 @@ impl<'a> Masked<'_, 'a> {
                 };
                 let repeated = issue.same_rows && !self.plan.exports.replaced;
                 for i in Merge::visits(range, repeated, src) {
-                    let edge = &self.masks[issue.incoming[i]];
+                    let edge = &self.masks[issue.incoming[i]].bits;
                     if Bits::none(edge) {
                         continue;
                     }
@@ -883,7 +939,7 @@ impl<'a> Masked<'_, 'a> {
             }
         }
         let rows = reached.iter().map(|b| b.count_ones() as usize).sum();
-        self.masks[issue.mask] = Rc::from(reached.as_slice());
+        self.masks[issue.mask] = Reach::new(Rc::from(reached.as_slice()));
         Census::movement("branch join", rows, 0);
         Census::movement("branch merged fields", issue.merges.len(), 0);
         #[cfg(test)]
@@ -893,15 +949,45 @@ impl<'a> Masked<'_, 'a> {
         });
     }
 
+    // On a full disjoint join each row inherits the sole live edge's
+    // original rank, including a present null. Reuse the very selection
+    // that scattered the register. A missing field, inherited whole column
+    // or multi-rank source leaves the partition incomplete and uses merge.
+    fn partition(&self, issue: &Dispatch, merge: &Merge) -> Option<(Leaf<'a>, Positions)> {
+        let mut ranks = Vec::new();
+        let pieces = merge
+            .sources
+            .iter()
+            .flat_map(|(range, reg)| range.clone().map(move |i| (i, *reg)))
+            .filter_map(|(i, reg)| {
+                let reach = &self.masks[issue.incoming[i]];
+                let (_, live) = reach.live.as_ref()?;
+                let [(rank, bits)] = &self.positions[reg.0][..] else {
+                    return None;
+                };
+                if !Rc::ptr_eq(bits, &reach.bits) && bits != &reach.bits {
+                    return None;
+                }
+                let source = self.file.optional(reg)?;
+                let (positions, inner) = source.compact_operand(live.indices())?;
+                ranks.push((*rank, bits.clone()));
+                Some((positions.clone(), inner.clone()))
+            });
+        let value = Leaf::partition(self.file.rows, pieces)?;
+        Census::domain("branch partition rows", self.file.rows, 0);
+        Some((value, ranks))
+    }
+
     fn store(
         &mut self,
         output: &Definition,
         values: &[Leaf<'a>],
         step: &LinkedStep,
-        rows: &Rc<[usize]>,
+        selected: &OrderedRows,
         ending: bool,
         owner: Option<&Rc<()>>,
     ) {
+        let rows = selected.indices();
         let [(tail, index), ..] = &output.parts[..] else {
             unreachable!()
         };
@@ -922,8 +1008,21 @@ impl<'a> Masked<'_, 'a> {
             value = Data::field(None, &value);
         }
         value = output.record.bind(value, owner);
-        if rows.len() != self.file.rows {
-            value = Leaf::scattered(value, rows.clone(), self.file.rows);
+        // A replacement publishes explicit nulls too. Its typed or dynamic
+        // buffer occupies the entire reach mask until a prior fault has
+        // narrowed it. Share that bitmap with the insertion rank.
+        let fresh = !self.failed
+            && step.action.publish.mode == Write::Replace
+            && matches!(value, Leaf::Typed(_) | Leaf::Joined(_) | Leaf::Any(_));
+        value = selected.scatter(value);
+        Census::movement("branch store", rows.len(), 0);
+        if fresh {
+            let mask = &self.masks[self.plan.issues[self.pc].mask].bits;
+            self.positions[output.dst.0].push((self.next, mask.clone()));
+            self.next += 1;
+            self.file.values[output.dst.0] = Some(value);
+            Census::domain("branch rank mask reused", rows.len(), 0);
+            return;
         }
         let mut positions = Vec::new();
         let merged = if step.action.publish.mode == Write::Patch {
@@ -942,7 +1041,6 @@ impl<'a> Masked<'_, 'a> {
         }
         self.positions[output.dst.0] = positions;
         self.file.values[output.dst.0] = Some(value);
-        Census::movement("branch store", rows.len(), 0);
     }
 
     // All incoming scopes agree on every register outside the merge list.
@@ -970,7 +1068,10 @@ impl<'a> Masked<'_, 'a> {
             .iter()
             .zip(&issue.incoming)
             .filter_map(|(edge, &mask)| {
-                Some((views.get(&edge.slot)?.clone(), self.masks[mask].clone()))
+                Some((
+                    views.get(&edge.slot)?.clone(),
+                    self.masks[mask].bits.clone(),
+                ))
             });
         if self.projected {
             // The physical insertion ranks of a projected argument omit
@@ -1044,8 +1145,8 @@ impl<'a> Masked<'_, 'a> {
         raw: &[Leaf<'a>],
         mut hits: Vec<Vec<usize>>,
         mut passes: Vec<Vec<u8>>,
-        failures: &[Option<Failure>],
-        events: &mut [Vec<Event<'a>>],
+        failures: &Faults,
+        events: &mut Events<'a>,
         elapsed: u64,
     ) {
         let mut input = self.observed_input(step, appended);
@@ -1077,40 +1178,61 @@ impl<'a> Masked<'_, 'a> {
             if let Some(site) = source.observation.site() {
                 let columns =
                     observation::Results::columns(if fused { &raw[stage..=stage] } else { raw });
-                for (local, &row) in rows.iter().enumerate() {
+                let locate = |local: usize| {
+                    let row = rows[local];
                     let fault = failures[row].as_ref();
                     if fused && fault.is_some_and(|e| e.stage < stage) {
-                        continue;
+                        return None;
                     }
-                    let failed = fault.is_some_and(|e| !fused || e.stage == stage);
-                    let mut fact = Facts {
-                        skipped: failed,
-                        values: observation::Results::at(&columns, local),
-                        hits: hits.get_mut(row).map(std::mem::take).unwrap_or_default(),
-                        passes: passes.get_mut(row).map(std::mem::take).unwrap_or_default(),
-                        ..Default::default()
-                    };
-                    if !failed && source.observation.operands().is_some() {
-                        if let Op::Compute(c) = &source.action.op {
-                            fact.writes = c
-                                .outputs
-                                .iter()
-                                .cloned()
-                                .zip(fact.values.writes())
-                                .collect();
+                    Some((row, fault.is_some_and(|e| !fused || e.stage == stage)))
+                };
+                let simple = source.observation.full() && hits.is_empty() && passes.is_empty();
+                let payload = if simple {
+                    events::Payload::Results(columns)
+                } else {
+                    let mut facts = events::facts(rows.len());
+                    for local in 0..rows.len() {
+                        let Some((row, failed)) = locate(local) else {
+                            continue;
+                        };
+                        let mut fact = Facts {
+                            skipped: failed,
+                            values: observation::Results::at(&columns, local),
+                            hits: hits.get_mut(row).map(std::mem::take).unwrap_or_default(),
+                            passes: passes.get_mut(row).map(std::mem::take).unwrap_or_default(),
+                            ..Default::default()
+                        };
+                        if !failed && source.observation.operands().is_some() {
+                            if let Op::Compute(c) = &source.action.op {
+                                fact.writes = c
+                                    .outputs
+                                    .iter()
+                                    .cloned()
+                                    .zip(fact.values.writes())
+                                    .collect();
+                            }
                         }
+                        events::push_fact(&mut facts, fact);
                     }
-                    observation::push(
-                        &mut events[row],
-                        site,
-                        &input,
-                        &output,
-                        row,
-                        vec![fact],
-                        if stage == 0 { elapsed } else { 0 },
-                        failed,
-                    );
-                }
+                    events::Payload::full(facts)
+                };
+                let mut next = 0;
+                events.push(
+                    site,
+                    &input,
+                    &output,
+                    if stage == 0 { elapsed } else { 0 },
+                    payload,
+                    None,
+                    rows.len(),
+                    rows.len() == events.len() && !failures.any(),
+                    |local| {
+                        let (row, failed) = locate(local)?;
+                        let fact = if simple { local } else { next };
+                        next += 1;
+                        Some((row, row, fact, failed))
+                    },
+                );
             }
             input = output;
         }
@@ -1123,14 +1245,12 @@ impl<'a> Masked<'_, 'a> {
         &mut self,
         kernel: &mut Kernel<'_, 'a>,
         laned: &mut usize,
-        events: &mut [Vec<Event<'a>>],
-        traces: &mut scratch::Rows<Vec<Event<'a>>>,
+        events: &mut Events<'a>,
         mut locate: impl FnMut(&mut Failure, &LinkedStep, &[LinkedStep]),
     ) -> bool {
         let (op, remaining) = self.code.split_first().expect("linked masked interval");
         self.code = remaining;
         let mut child = None;
-        let mut live = None;
         loop {
             let plan = self.plan;
             let issue = &plan.issues[self.pc];
@@ -1153,21 +1273,18 @@ impl<'a> Masked<'_, 'a> {
             if issue.incoming.len() > 1 {
                 self.join(issue);
             }
-            let mask = &self.masks[issue.mask];
-            let rows: Option<Rc<[usize]>> = if let Some(live) = live.take() {
-                Some(live)
-            } else if !self.failed
-                && (issue.mask == 0
-                    || self.initial.len() == self.file.rows && Bits::full(mask, 0, self.file.rows))
-            {
+            let initial = (!self.failed).then_some(&self.initial);
+            let selected = if issue.mask == 0 && !self.failed {
                 Some(self.initial.clone())
             } else {
-                let mut reached = Bits::rows(mask)
-                    .filter(|&i| kernel.failures[i].is_none())
-                    .peekable();
-                reached.peek().is_some().then(|| reached.collect())
+                self.masks[issue.mask].selection(
+                    self.file.rows,
+                    initial.filter(|s| s.indices().len() == self.file.rows),
+                    kernel.failures,
+                )
             };
-            if let Some(rows) = rows.filter(|r| !r.is_empty()) {
+            if let Some(selected) = selected.filter(|s| !s.indices().is_empty()) {
+                let rows = selected.indices();
                 for &(src, ref key, dst) in &issue.project {
                     self.file
                         .member(dst, self.file.get(src).clone(), key.clone(), 0);
@@ -1192,27 +1309,28 @@ impl<'a> Masked<'_, 'a> {
                             );
                             hits.resize_with(self.file.rows, Vec::new);
                         }
-                        passes = kernel.route(
+                        (_, passes) = kernel.route(
                             c,
                             self.file.rows,
-                            kernel::Active::from_slice(&rows),
+                            kernel::Candidates::ordered(self.file.rows, Some(rows)),
                             observe && kernel.enhanced,
-                            |k, p, selected, arm, suppress| {
+                            |k, p, selected, arm, capture| {
                                 let args = issue.inputs[arm].as_ref().unwrap();
-                                Census::movement("branch predicate", selected.len(), 0);
+                                let count = selected.map_or(self.file.rows, <[usize]>::len);
+                                Census::movement("branch predicate", count, 0);
                                 #[cfg(test)]
                                 inspect::column(inspect::ColumnEvent::Operand {
                                     reads: args.columns.to_vec(),
-                                    rows: selected.len(),
+                                    rows: count,
                                 });
-                                args.evaluate(k, p, &self.file, Some(selected), arm, suppress)
+                                args.evaluate(k, p, &self.file, selected, arm, capture)
                             },
-                            |row, arm| {
-                                Bits::on(Rc::make_mut(&mut masks[arm]), row);
+                            Some(|row: usize, arm: usize| {
+                                Bits::on(Rc::make_mut(&mut masks[arm].bits), row);
                                 if let Some(taken) = hits.get_mut(row) {
                                     taken.push(arm);
                                 }
-                            },
+                            }),
                         );
                         "vm Choose"
                     }
@@ -1229,7 +1347,7 @@ impl<'a> Masked<'_, 'a> {
                             }
                             self.file.enter(
                                 args,
-                                step,
+                                c,
                                 op.step.dates.bind(self.normalized),
                                 rows.len(),
                                 "masked child",
@@ -1237,7 +1355,7 @@ impl<'a> Masked<'_, 'a> {
                         }
                         let at = (rows.len() != self.file.rows).then_some(rows.as_ref());
                         let values = args
-                            .evaluate(kernel, &c.program, &self.file, at, 0, false)
+                            .evaluate(kernel, &c.program, &self.file, at, 0, &Capture::Commit)
                             .columns();
                         Census::movement("register issue", rows.len(), 0);
                         #[cfg(test)]
@@ -1251,7 +1369,7 @@ impl<'a> Masked<'_, 'a> {
                                 output,
                                 &values,
                                 step,
-                                &rows,
+                                &selected,
                                 ending,
                                 kernel.runner.active_packed_owner(),
                             );
@@ -1278,7 +1396,7 @@ impl<'a> Masked<'_, 'a> {
                 if let Some(start) = start {
                     let elapsed = start.elapsed().as_nanos() as u64;
                     if let Origin::Child { stage, .. } = &issue.origin {
-                        let selected = (rows.len() != self.file.rows).then_some(&rows);
+                        let selected = (rows.len() != self.file.rows).then_some(rows);
                         let output = observation::ChildTrace::issue(
                             &mut child,
                             self.functions,
@@ -1299,7 +1417,6 @@ impl<'a> Masked<'_, 'a> {
                                 ..Default::default()
                             },
                             events,
-                            traces,
                             elapsed,
                         );
                         if let Some(output) = output {
@@ -1321,7 +1438,7 @@ impl<'a> Masked<'_, 'a> {
                             step,
                             stages,
                             appended,
-                            &rows,
+                            rows,
                             &raw,
                             hits,
                             passes,
@@ -1331,13 +1448,7 @@ impl<'a> Masked<'_, 'a> {
                         );
                     }
                 }
-                if kernel.failures.count() == prior {
-                    // Adjacent stages consume the exact same mask until
-                    // a fault removes a row. Keep its selection in order.
-                    if !last {
-                        live = Some(rows);
-                    }
-                } else {
+                if kernel.failures.count() != prior {
                     self.failed = true;
                     Census::domain("branch failure rows", rows.len(), 0);
                     for &row in rows.iter() {
@@ -1362,7 +1473,7 @@ impl<'a> Masked<'_, 'a> {
                 }
             }
             for &id in &issue.release {
-                self.masks[id] = self.inactive.clone();
+                self.masks[id] = Reach::new(self.inactive.clone());
             }
             self.pc += 1;
             if last {
@@ -1386,7 +1497,7 @@ impl<'a> Masked<'_, 'a> {
 
     pub fn publish(mut self, scratch: &mut Scratch<'a>) -> (Data<'a>, Rc<[usize]>) {
         let last = self.plan.issues.last().unwrap();
-        let at = Bits::rows(&self.masks[last.mask]).collect();
+        let at = Bits::rows(&self.masks[last.mask].bits).collect();
         let exports = &self.plan.exports.fields;
         let mut output = self.carry;
         let ordered =
@@ -1447,6 +1558,24 @@ impl<'a> Masked<'_, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_narrows_cached_live_ordinals_but_not_observed_reach() {
+        let mut faults = Faults::empty(69);
+        let mut mask = Reach::new(Rc::from([0b1010, 0b10100]));
+        let first = mask.selection(69, None, &faults).unwrap();
+        assert_eq!(first.indices().as_ref(), &[1, 3, 66, 68]);
+        let next = mask.selection(69, None, &faults).unwrap();
+        assert!(Rc::ptr_eq(first.indices(), next.indices()));
+        faults.record(3, || Failure::new(7, Reason::Message("fault".into())));
+        let narrowed = mask.selection(69, None, &faults).unwrap();
+        assert_eq!(narrowed.indices().as_ref(), &[1, 66, 68]);
+        assert_eq!(mask.bits.as_ref(), &[0b1010, 0b10100]);
+        let saved = first.scatter(Leaf::nulls(4));
+        assert!(saved.compact_operand(narrowed.indices()).is_none());
+        let later = mask.selection(69, None, &faults).unwrap();
+        assert!(Rc::ptr_eq(narrowed.indices(), later.indices()));
+    }
 
     #[test]
     fn growing_joins_compare_only_the_changed_paths() {

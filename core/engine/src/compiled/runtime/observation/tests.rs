@@ -5,6 +5,7 @@ use serde_json::json;
 use std::cell::Cell;
 use zen_expression::lane::{Column, Values};
 use zen_types::symbol::Symbol;
+use zen_types::variable::Shape;
 
 #[derive(Default)]
 struct History {
@@ -40,6 +41,77 @@ impl Host for History {
         }
         value
     }
+}
+
+#[test]
+fn shared_results_require_fresh_roots_in_the_complete_trace() {
+    let host = History::default();
+    let mut step = Step::compute(
+        Slot(0),
+        Slot(1),
+        LaneProgram::standard("payload").unwrap(),
+        vec!["a".into()],
+    );
+    step.action.publish.mode = Write::Patch;
+    step.observation = Observation::Transition(Site(1));
+    let program = Program::link(vec![Body {
+        result: Slot(1),
+        steps: vec![step],
+    }]);
+    let step = &program.functions[0].code[0].step;
+    assert!(matches!(step.plan.view, plan::ResultView::Results));
+
+    let value = Variable::from(json!({"b":[[]],"long_deleted_one":null,"long_deleted_two":null}));
+    let leaf = Leaf::Any(Rc::from([value.clone()]));
+    let raw = Data::one("a".into(), leaf.clone());
+    let columns = Results::columns(&[leaf]);
+    let prior = View::capture(&Data::one("x".into(), Leaf::nulls(1)), &host);
+    fn prefix<'a>(base: &View<'a>, key: &str) -> View<'a> {
+        View::new(Source::Columns(Data::empty(1))).publish(
+            base,
+            &Publish {
+                mode: Write::Patch,
+                path: Some(key.into()),
+            },
+        )
+    }
+    let first = prefix(&prior, "earlier").child(true);
+    let second = prefix(&first, "sibling").child(true);
+    let shared = second.results(step, &raw, &columns);
+    assert!(shared.present());
+    assert!(!prefix(&second, "next")
+        .results(step, &raw, &columns)
+        .present());
+    for name in ["a", "a.other", "z.other", "$nodes"] {
+        assert!(!prefix(&prior, name).results(step, &raw, &columns).present());
+    }
+    for wide in [
+        Data::one("a".into(), Leaf::nulls(1)),
+        Data::one("a.old".into(), Leaf::nulls(1)),
+        Data::whole(vec![json!({"x":1}).into()]),
+        Data::from_fields(
+            1,
+            vec![("x".into(), Leaf::nulls(1)), ("x".into(), Leaf::nulls(1))],
+        ),
+    ] {
+        // The execution argument could omit the colliding key. Only
+        // the full observation establishes that it is absent.
+        let base = View::capture(&wide, &host);
+        assert!(!base.results(step, &raw, &columns).present());
+    }
+    let wrong_rows = Results::columns(&[Leaf::nulls(2)]);
+    assert!(!prior.results(step, &raw, &wrong_rows).present());
+    assert!(!prior.results(step, &raw, &[]).present());
+
+    let published = shared.publish(&second, &step.action.publish);
+    value.dot_insert("b", json!([3]).into());
+    let mut reader = Reader::default();
+    let fact = Results::at(&columns, 0);
+    let observed = fact.observed(&mut reader).next().unwrap();
+    let output = reader.get(&published.at(0));
+    assert_eq!(observed.to_value()["b"], json!([[]]));
+    assert_eq!(observed.to_value(), output.to_value()["a"]);
+    assert_eq!(raw.materialize_row(0).to_value()["a"]["b"], json!([3]));
 }
 
 #[test]
@@ -114,6 +186,150 @@ fn separate_list_snapshots_share_only_unedited_occurrences() {
 }
 
 #[test]
+fn indexed_list_observations_check_source_parent_and_captured_slot() {
+    let offsets: Rc<[i32]> = Rc::from([0, 2, 4]);
+    let held = Variable::from(json!([{"n":1}]));
+    let segment = |numbers: &'static [i64]| {
+        let records = Records::new(
+            4,
+            vec![0, 1, 2, 3, 4],
+            vec![15],
+            vec![(
+                Symbol::from("n"),
+                Leaf::input(Column::new(Values::I64(numbers)), 4),
+                Rc::from([15]),
+            )],
+            None,
+        );
+        let items = Leaf::Records(Rc::new(records))
+            .captured_items(vec![0, 2], vec![held.clone(), json!([{"n":1}]).into()]);
+        List::leaf(items, offsets.clone(), Rc::from([3]))
+    };
+    // The two pieces have the very same offsets and captured prefixes.
+    let joined = Leaf::borrowed_route(
+        vec![segment(&[1, 2, 1, 4]), segment(&[1, 6, 1, 8])],
+        Rc::from([(0, 0), (1, 0), (0, 1), (1, 1)]),
+    );
+    let data = Data::one("".into(), joined.clone());
+    let before = View::capture(&data, &History::default());
+    let raw = Results::columns(&[joined]);
+    held.as_array().unwrap().borrow()[0].dot_insert("n", json!(99).into());
+    let after = View::capture(&data, &History::default());
+    let mut reader = Reader::for_calls(true);
+    inspect::record_columns();
+    let first = reader.get(&before.at(0));
+    let repeat = Results::at(&raw, 0).observed(&mut reader).next().unwrap();
+    let changed = reader.get(&after.at(0));
+    let log = inspect::columns();
+    assert_eq!(
+        log.iter()
+            .filter(|e| **e == Domain("list items materialized", 2))
+            .count(),
+        2,
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&Trace("trace list items reused", 2)),
+        "{log:?}"
+    );
+    assert_eq!(first.to_value(), json!([[{"n":1}], [{"n":2}]]));
+    assert_eq!(repeat.to_value(), first.to_value());
+    assert_eq!(changed.to_value(), json!([[{"n":99}], [{"n":2}]]));
+    for (row, n) in [(1, 6), (2, 4), (3, 8)] {
+        assert_eq!(
+            reader.get(&before.at(row)).to_value(),
+            json!([[{"n":1}], [{"n":n}]])
+        );
+    }
+    let separate = Reader::for_calls(true).get(&before.at(0));
+    assert!(!Rc::ptr_eq(
+        &first.as_array().unwrap(),
+        &separate.as_array().unwrap()
+    ));
+}
+
+#[test]
+fn indexed_list_reuse_checks_the_base_span_and_both_patch_positions() {
+    let source = Leaf::Records(Rc::new(Records::new(
+        3,
+        vec![0, 1, 2, 3],
+        vec![7],
+        vec![(
+            Symbol::from("n"),
+            Leaf::input(Column::new(Values::I64(&[1, 2, 3])), 3),
+            Rc::from([7]),
+        )],
+        None,
+    )));
+    let list = |items, end| List::leaf(items, Rc::from([0, end, 3]), Rc::from([3]));
+    let base = list(source.clone(), 2);
+    let short = list(source.clone(), 1);
+    let patch = |position, value: Variable| {
+        let items = source.captured_items(vec![position], vec![value]);
+        let routed = Leaf::borrowed_route(
+            vec![list(items, 2), short.clone()],
+            Rc::from([(0, 0), (1, 1)]),
+        );
+        freeze(&routed)
+    };
+    let same = patch(0, source.materialize(0));
+    let changed = patch(0, json!([{"n":7}]).into());
+    let other = patch(1, json!([{"n":8}]).into());
+    let mut reader = Reader::for_calls(true);
+    let original = reader.cell(&base, 0);
+    let next = reader.cell(&same, 0);
+    assert!(Rc::ptr_eq(
+        &original.as_array().unwrap(),
+        &next.as_array().unwrap()
+    ));
+    let first = reader.cell(&changed, 0);
+    let second = reader.cell(&other, 0);
+    assert_eq!(first.to_value(), json!([[{"n":7}], [{"n":2}]]));
+    assert_eq!(second.to_value(), json!([[{"n":1}], [{"n":8}]]));
+    assert_eq!(reader.cell(&base, 0).to_value(), original.to_value());
+    assert_eq!(reader.cell(&short, 0).to_value(), json!([[{"n":1}]]));
+    assert_eq!(original.to_value(), json!([[{"n":1}], [{"n":2}]]));
+}
+
+#[test]
+fn list_reuse_preserves_wire_identity_for_empty_and_ambiguous_subtrees() {
+    let key = Symbol::from("duplicate");
+    let ambiguous = Variable::from_object(VariableMap::from_shape(
+        Shape::of([&key, &key]),
+        [Variable::Null, Variable::Bool(true)],
+    ));
+    let short = Variable::from_object(VariableMap::from_shape(Shape::of([&key]), []));
+    let inner = List::leaf(
+        Leaf::Any(vec![ambiguous, short, Variable::Null].into()),
+        Rc::from([0, 0, 1, 2, 3]),
+        Rc::from([15]),
+    );
+    let outer = List::leaf(inner, Rc::from([0, 0, 1, 2, 3, 4]), Rc::from([31]));
+    let mut reader = Reader::for_calls(true);
+    for row in 0..5 {
+        let first = reader.cell(&outer, row);
+        let repeat = reader.cell(&outer, row);
+        // Only [[null]] keeps a definite scalar. Empty and nested empty
+        // lists, duplicate keys and short maps must remain distinct.
+        assert_eq!(
+            crate::compiled::trace::native::same_prim(&first, &repeat),
+            row == 4
+        );
+    }
+}
+
+#[test]
+fn snapshot_comparison_limits_total_work_on_shared_subtrees() {
+    let mut tree = Variable::Null;
+    for _ in 0..20 {
+        tree = Variable::from_array(vec![tree.clone(), tree]);
+    }
+    let mut remaining = 64;
+    assert!(!same_snapshot(&tree, &tree, &mut remaining));
+    assert_eq!(remaining, 0);
+}
+
+#[test]
 fn observations_keep_list_offsets_and_scalar_fields_until_read() {
     let host = History {
         context: json!({"v":1}).into(),
@@ -183,7 +399,11 @@ fn observations_keep_list_offsets_and_scalar_fields_until_read() {
     host.context.dot_insert("v", json!(42).into());
     let expected = json!([[{"n":3,"$nodes":{"v":1}},{"n":5,"$nodes":{"v":1}}],null]);
     assert_eq!(
-        Results::at(&raw, 0).iter().next().unwrap().to_value(),
+        Results::at(&raw, 0)
+            .observed(&mut Reader::default())
+            .next()
+            .unwrap()
+            .to_value(),
         expected
     );
     assert_eq!(whole.at(0).to_value(), expected);
@@ -367,6 +587,221 @@ fn projection_removes_only_identical_top_level_history_before_freezing() {
     assert_eq!(projected.at(1).to_value(), json!({"$nodes":{"v":1}}));
     assert_eq!(projected.at(2).to_value(), json!({"$nodes":null}));
     assert_eq!(projected.at(3).to_value(), json!({}));
+}
+
+#[test]
+fn a_structural_root_projects_only_the_injected_top_level_history_before_freezing() {
+    for exposed in [false, true] {
+        let host = History {
+            context: json!({"id":7}).into(),
+            ..Default::default()
+        };
+        let user = host.context.deep_clone();
+        let values = Leaf::input(Column::new(Values::I64(&[1, 2, 3])), 3);
+        let items = List::leaf(values, Rc::from([0, 2, 3]), Rc::from([3]));
+        let loan = exposed.then(|| items.lane_value(&Rc::new(()), 0, None).as_array().unwrap());
+        if let Some(array) = &loan {
+            array.borrow_mut().reverse();
+        }
+        let root = Data::from_fields(
+            2,
+            vec![
+                (
+                    "$nodes".into(),
+                    Leaf::Any(Rc::from([host.context.clone(), user.clone()])),
+                ),
+                (
+                    "child.$nodes".into(),
+                    Leaf::Any(vec![host.context.clone(); 2].into()),
+                ),
+                ("items".into(), items),
+            ],
+        )
+        .history_object();
+        let source = Data::one("".into(), root);
+        let captured = View::capture(&source, &host);
+        assert_eq!(host.projections.get(), 2);
+        assert_eq!(host.checks.get(), 2);
+        assert_eq!(
+            source.materialize_row(0).to_value()["$nodes"],
+            json!({"id":7})
+        );
+        if let Some(array) = loan {
+            array.borrow_mut().clear();
+        }
+        host.context.dot_insert("id", json!(8).into());
+        user.dot_insert("id", json!(9).into());
+        let expected = if exposed {
+            json!([2, 1])
+        } else {
+            json!([1, 2])
+        };
+        assert_eq!(
+            captured.at(0).to_value(),
+            json!({
+                "child":{"$nodes":{"id":7}}, "items":expected
+            })
+        );
+        assert_eq!(
+            captured.at(1).to_value(),
+            json!({
+                "$nodes":{"id":7}, "child":{"$nodes":{"id":7}}, "items":[3]
+            })
+        );
+    }
+}
+
+#[test]
+fn cached_ranked_deletions_restore_wire_order_before_a_single_edge_join() {
+    let numbers = Leaf::input(Column::new(Values::I64(&[42])), 1);
+    let fields = (0..33)
+        .rev()
+        .map(|i| (Key::from(format!("k{i:02}")), numbers.clone()))
+        .collect();
+    let wide = View::capture(&Data::from_fields(1, fields), &History::default());
+    let narrow = wide.stored(vec![("k00".into(), Leaf::nulls(1), vec![])]);
+    let joined = View::ranked_join(
+        [(narrow.clone(), Rc::<[u64]>::from([1]))].into_iter(),
+        vec![],
+        33,
+    );
+    // A single store can temporarily grow past the limit before deleting.
+    let swapped = joined.stored(vec![
+        ("new".into(), numbers.clone(), vec![(33, Rc::from([1]))]),
+        ("k01".into(), Leaf::nulls(1), vec![]),
+    ]);
+    for mut reader in [Reader::default(), Reader::for_calls(true)] {
+        inspect::record_columns();
+        let root = reader.get(&wide.at(0)).as_object().unwrap();
+        assert!(root.borrow().shape().is_none());
+        for view in [&narrow, &joined, &swapped] {
+            let cached = reader.get(&view.at(0)).as_object().unwrap();
+            let cold = Reader::default().get(&view.at(0)).as_object().unwrap();
+            let cached = cached.borrow();
+            assert_eq!(cached.len(), 32);
+            assert_eq!(cached.keys().next().unwrap().as_str(), "k32");
+            assert!(cached.shape().is_some());
+            assert_eq!(cached.shape_id(), cold.borrow().shape_id());
+        }
+        let events = inspect::columns();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == Trace("trace ranked dictionary entries visited", 32))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == Trace("trace ranked dictionary rebuilds", 1))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(events.contains(&Trace("trace selected versions reused", 1)));
+    }
+}
+
+#[test]
+fn the_first_wide_ranked_deletion_stops_at_the_actual_spill() {
+    // Isolate a cold binding even if another test already shrank a
+    // dictionary in the shared reader. Exercise it again after warming.
+    let spill = OnceLock::new();
+    let mut result = VariableMap::new();
+    for i in (0..1024).rev() {
+        result.insert_new(Symbol::from(format!("k{i:04}")), Variable::Bool(true));
+    }
+    for i in 0usize..4 {
+        assert!(result.remove_str(&format!("k{i:04}")).is_some());
+        inspect::record_columns();
+        restore_ranked_shape(&mut result, &spill);
+        let events = inspect::columns();
+        if i == 0 {
+            assert_eq!(
+                events,
+                vec![Trace("trace ranked dictionary entries visited", 33)]
+            );
+            assert_eq!(spill.get(), Some(&33));
+        } else {
+            assert!(events.is_empty(), "{events:?}");
+        }
+        assert!(result.shape().is_none());
+        assert_eq!(result.len(), 1023 - i);
+        assert_eq!(result.keys().next().unwrap().as_str(), "k1023");
+    }
+    // The wide binding must still admit a later conversion to a shape.
+    let mut narrow = VariableMap::new();
+    for i in (0..33).rev() {
+        narrow.insert_new(Symbol::from(format!("k{i:02}")), Variable::Bool(true));
+    }
+    assert!(narrow.remove_str("k00").is_some());
+    inspect::record_columns();
+    restore_ranked_shape(&mut narrow, &spill);
+    assert!(narrow.shape().is_some());
+    assert_eq!(narrow.keys().next().unwrap().as_str(), "k32");
+    assert_eq!(
+        inspect::columns(),
+        vec![
+            Trace("trace ranked dictionary entries visited", 32),
+            Trace("trace ranked dictionary rebuilds", 1),
+        ]
+    );
+}
+
+#[test]
+fn cached_wide_deletions_keep_the_dictionary_without_revisiting_survivors() {
+    let mut first = true;
+    for (width, removals) in [(1024usize, 8), (34, 1)] {
+        let fields = (0..width)
+            .rev()
+            .map(|i| {
+                let value = Variable::Number((i as i64).into());
+                (Key::from(format!("k{i:04}")), Leaf::Any(vec![value].into()))
+            })
+            .collect();
+        let base = View::capture(&Data::from_fields(1, fields), &History::default());
+        for mut reader in [Reader::default(), Reader::for_calls(true)] {
+            let mut current = base.clone();
+            reader.get(&current.at(0));
+            for i in 0..removals {
+                current = current.stored(vec![(
+                    Key::from(format!("k{i:04}")),
+                    Leaf::nulls(1),
+                    vec![],
+                )]);
+                inspect::record_columns();
+                let cached = reader.get(&current.at(0)).as_object().unwrap();
+                let events = inspect::columns();
+                let cold = Reader::default().get(&current.at(0)).as_object().unwrap();
+                let (cached, cold) = (cached.borrow(), cold.borrow());
+                assert_eq!(cached.len(), width - i - 1);
+                assert!(cached.shape().is_none() && cold.shape().is_none());
+                assert!(cached.iter().eq(cold.iter()));
+                assert!(events.contains(&Trace("trace ranked slots copied", width - i)));
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, Trace("trace ranked dictionary rebuilds", _))),
+                    "{events:?}"
+                );
+                let visited: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Trace("trace ranked dictionary entries visited", n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                // The shared binding may already be warm in this process.
+                assert!(
+                    visited.is_empty() || (first && visited == [33]),
+                    "{events:?}"
+                );
+                first = false;
+            }
+        }
+    }
 }
 
 #[test]
@@ -568,4 +1003,552 @@ fn shadowed_rank_versions_keep_prior_masks_and_literal_key_order() {
     };
     assert_eq!(keys(&prior), ["x", "keep", "a.b", "", "last"]);
     assert_eq!(keys(&later), ["keep", "a.b", "", "last", "x"]);
+}
+
+#[test]
+fn projected_joins_require_the_same_cell_and_every_committed_root() {
+    let leaf =
+        |cells: &[i64; 4]| Leaf::Any(cells.iter().map(|&n| Variable::Number(n.into())).collect());
+    let base = View::default().committed(vec![("n".into(), leaf(&[1, 2, 3, 4]))]);
+    let other = View::default().committed(vec![("n".into(), leaf(&[11, 12, 13, 14]))]);
+    let join = View::join(
+        vec![
+            (base.clone(), Some(Rc::from([5]))),
+            (other.clone(), Some(Rc::from([6]))),
+        ],
+        false,
+    );
+    let projected = join.committed(vec![("n".into(), leaf(&[1, 12, 13, 4]))]);
+    let picked = projected.pick(Some(&Rc::from([1, 0, 2, 3])));
+    let mut reader = Reader::for_calls(true);
+    assert!(reader.selected_input(&picked.at(0), &other.at(1)));
+    assert!(reader.selected_input(&picked.at(1), &base.at(0)));
+    assert!(!reader.selected_input(&picked.at(0), &other.at(0)));
+    assert!(!reader.selected_input(&picked.at(1), &other.at(0)));
+    // Both sources, or no source, are distinct from the one live case.
+    assert!(!reader.selected_input(&picked.at(2), &other.at(2)));
+    assert!(!reader.selected_input(&picked.at(3), &base.at(3)));
+    let duplicate = View::join(vec![(base.clone(), None), (base.clone(), None)], false);
+    assert!(!reader.selected_input(&duplicate.at(0), &base.at(0)));
+
+    let changed = join.committed(vec![("n".into(), leaf(&[7, 12, 13, 4]))]);
+    let null = join.committed(vec![("n".into(), Leaf::nulls(4))]);
+    let scaled = join.committed(vec![(
+        "n".into(),
+        Leaf::Any(vec![Variable::Number("1.00".parse().unwrap()); 4].into()),
+    )]);
+    for value in [&changed, &null, &scaled] {
+        assert!(!reader.selected_input(&value.at(0), &base.at(0)));
+        assert_eq!(
+            reader.get(&value.at(0)).to_string(),
+            Reader::default().get(&value.at(0)).to_string()
+        );
+    }
+    assert_eq!(reader.get(&changed.at(0)).to_value(), json!({"n":7}));
+    assert_eq!(reader.get(&base.at(0)).to_value(), json!({"n":1}));
+    for row in 0..4 {
+        assert_eq!(
+            reader.get(&picked.at(row)).to_value(),
+            picked.at(row).to_value()
+        );
+    }
+}
+
+#[test]
+fn projecting_a_silent_ending_reuses_only_an_intact_record() {
+    let host = History::default();
+    let input = Data::whole(vec![
+        json!({"a":2,"cold":{"nullable":null}}).into(),
+        json!({"a":null,"b":3}).into(),
+        json!(9).into(),
+    ]);
+    let source = View::capture(&input, &host);
+    let end = source.joined(true);
+    let mut reader = Reader::for_calls(true);
+    inspect::record_columns();
+    for row in 0..3 {
+        assert_eq!(reader.get(&end.at(row)).to_value(), end.at(row).to_value());
+    }
+    let events = inspect::columns();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == Trace("trace ending records reused", 1))
+            .count(),
+        1
+    );
+    assert_eq!(reader.get(&end.at(1)).to_value(), json!({"b":3}));
+    assert_eq!(reader.get(&end.at(2)).to_value(), json!({}));
+    assert_eq!(
+        reader.get(&source.at(1)).to_value(),
+        json!({"a":null,"b":3})
+    );
+}
+
+#[test]
+fn silent_ending_proves_the_actual_merge_layout_once_for_each_public_shape() {
+    for (width, shaped, reused) in [(32usize, true, 3), (33, false, 0)] {
+        // All these long keys collide in the shape's short fingerprint.
+        let keys: Vec<_> = (0..width)
+            .rev()
+            .map(|i| Symbol::from(format!("ending-key-{i:02}")))
+            .collect();
+        let shape = Shape::of(&keys);
+        let records = (0..3)
+            .map(|row| {
+                Variable::from_object(VariableMap::from_shape(
+                    shape.clone(),
+                    (0..width).map(|i| Variable::Number(((row + i) as i64).into())),
+                ))
+            })
+            .collect();
+        let source = View::new(Source::Columns(Data::whole(records)));
+        let end = source.joined(true);
+        let mut reader = Reader::for_calls(true);
+        inspect::record_columns();
+        for row in 0..3 {
+            let original = reader.get(&source.at(row)).as_object().unwrap();
+            assert_eq!(original.borrow().shape_id(), Some(shape.id()));
+            let explicit = Reader::default().get(&end.at(row));
+            let projected = reader.get(&end.at(row));
+            assert_eq!(
+                explicit.as_object().unwrap().borrow().shape().is_some(),
+                shaped
+            );
+            let result = projected.as_object().unwrap();
+            assert_eq!(result.borrow().shape().is_some(), shaped);
+            assert_eq!(Rc::ptr_eq(&original, &result), shaped);
+            assert_eq!(explicit.to_value(), projected.to_value());
+        }
+        let events = inspect::columns();
+        let count = |name| events.iter().filter(|e| **e == Trace(name, 1)).count();
+        assert_eq!(count("trace ending layouts bound"), 1, "{events:?}");
+        assert_eq!(count("trace ending records reused"), reused, "{events:?}");
+    }
+}
+
+#[test]
+fn silent_ending_rechecks_mutable_values_and_arity_even_on_the_same_shape() {
+    let key = Symbol::from("ending-guard");
+    let shape = Shape::of([&key]);
+    let mut map = VariableMap::from_shape(shape.clone(), [Variable::Bool(true)]);
+    assert!(preserves_ending(&map));
+    *map.get_mut(&key).unwrap() = Variable::Null;
+    assert!(!preserves_ending(&map));
+    *map.get_mut(&key).unwrap() =
+        zen_expression::DateValue::read_in("2024-06-01", zen_expression::context::Timezone::UTC)
+            .unwrap();
+    assert!(!preserves_ending(&map));
+    *map.get_mut(&key).unwrap() = Variable::Bool(false);
+    assert!(preserves_ending(&map));
+    for values in [vec![], vec![Variable::Bool(true); 2]] {
+        let malformed = VariableMap::from_shape(shape.clone(), values);
+        assert!(!preserves_ending(&malformed));
+        assert!(!ordinary_commit(&malformed));
+    }
+    assert!(preserves_ending(&map));
+}
+
+#[test]
+fn observed_merges_and_commits_read_the_same_visible_prefix() {
+    let shape = Shape::of(&[Symbol::from("hole"), Symbol::from("x")]);
+    let source = View::new(Source::Columns(Data::whole(vec![Variable::from_object(
+        VariableMap::from_shape(shape, []),
+    )])));
+    let patch = View::new(Source::Columns(Data::whole(vec![json!({"x":2}).into()])));
+    let joined = View::join(vec![(source.clone(), None), (patch, None)], false);
+    let commit = source
+        .joined(false)
+        .committed(vec![("x".into(), Leaf::Any(vec![json!(2).into()].into()))]);
+    for project in [false, true] {
+        let mut reader = Reader::for_calls(project);
+        assert_eq!(reader.get(&source.path("x").at(0)), Variable::Null);
+        assert_eq!(reader.get(&joined.at(0)).to_value(), json!({"x":2}));
+        assert_eq!(reader.get(&commit.at(0)).to_value(), json!({"x":2}));
+        let original = reader.get(&source.at(0)).as_object().unwrap();
+        assert_eq!(original.borrow().shape().unwrap().len(), 2);
+        assert!(original.borrow().is_empty());
+    }
+}
+
+#[test]
+fn commits_replace_the_visible_slot_with_a_live_duplicate_child() {
+    let x = Symbol::from("x");
+    let duplicate = Shape::of([&x, &x]);
+    let short = Variable::from_object(VariableMap::from_shape(
+        duplicate.clone(),
+        [json!(1).into()],
+    ));
+    let regular =
+        Variable::from_object(VariableMap::from_shape(Shape::of([&x]), [json!(1).into()]));
+    let both = Variable::from_object(VariableMap::from_shape(
+        duplicate.clone(),
+        [json!(1).into(), json!(9).into()],
+    ));
+    let triple = Shape::of([&x, &x, &x]);
+    let source = View::new(Source::Columns(Data::whole(vec![
+        short.clone(),
+        regular,
+        both,
+    ])));
+    let commit = source.joined(false).committed(vec![
+        ("x".into(), Leaf::Any(vec![json!(2).into(); 3].into())),
+        ("x".into(), Leaf::Any(vec![json!(3).into(); 3].into())),
+    ]);
+    for project in [false, true] {
+        let mut reader = Reader::for_calls(project);
+        for row in 0..3 {
+            let result = reader.get(&commit.at(row));
+            let fields = result.as_object().unwrap();
+            assert_eq!(result.dot("x").unwrap().to_value(), json!(3));
+            if row == 2 {
+                assert!(fields.borrow().keys().eq([&x, &x]));
+                assert_eq!(result.to_value(), json!({"x":9}));
+            } else {
+                assert!(fields.borrow().keys().eq([&x]));
+                assert_eq!(result.to_value(), json!({"x":3}));
+            }
+        }
+    }
+    assert_eq!(triple.parent().unwrap().id(), duplicate.id());
+    assert_eq!(
+        short.as_object().unwrap().borrow().shape_id(),
+        Some(duplicate.id())
+    );
+    assert_eq!(short.dot("x").unwrap().to_value(), json!(1));
+}
+
+#[test]
+fn duplicate_shape_rejects_ending_reuse_but_its_parent_stays_eligible() {
+    let key = Symbol::from("ending-duplicate");
+    let map = VariableMap::from_shape(Shape::of([&key]), [Variable::Bool(true)]);
+    let input = View::new(Source::Columns(Data::whole(vec![Variable::from_object(
+        map,
+    )])));
+    let commit = input.joined(false).committed(vec![(
+        key.as_str().into(),
+        Leaf::Any(vec![Variable::Bool(true)].into()),
+    )]);
+    let selected = || Reader::for_calls(true).selected_input(&commit.at(0), &input.at(0));
+    assert!(selected());
+    {
+        let duplicate = VariableMap::from_shape(
+            Shape::of([&key, &key]),
+            [Variable::Bool(true), Variable::Bool(false)],
+        );
+        assert!(!preserves_ending(&duplicate));
+        assert!(selected());
+        let result = Reader::for_calls(true).get(&commit.at(0));
+        let expected = Reader::default().get(&commit.at(0));
+        for value in [result, expected] {
+            let fields = value.as_object().unwrap();
+            assert!(fields.borrow().keys().eq([&key]));
+            assert_eq!(value.dot(key.as_str()), Some(Variable::Bool(true)));
+        }
+        // A ranked field is a slot replacement. Its cold reader writes
+        // only the final value into a fresh record with one key.
+        let flag = |value| Leaf::Any(vec![Variable::Bool(value)].into());
+        let before = View::capture(
+            &Data::one(key.as_str().into(), flag(false)),
+            &History::default(),
+        );
+        let after = before.stored(vec![(
+            key.as_str().into(),
+            flag(true),
+            vec![(0, Rc::from([1]))],
+        )]);
+        let mut reader = Reader::for_calls(true);
+        reader.get(&before.at(0));
+        let updated = reader.get(&after.at(0));
+        assert_eq!(updated.as_object().unwrap().borrow().len(), 1);
+        assert_eq!(updated.dot(key.as_str()), Some(Variable::Bool(true)));
+        assert_eq!(updated, Reader::default().get(&after.at(0)));
+    }
+    assert!(selected());
+}
+
+#[test]
+fn only_a_valid_same_root_list_can_skip_a_superseded_overlay() {
+    let host = History::default();
+    let parent = View::capture(
+        &Data::whole(vec![
+            json!({"a":1,"items":[0],"b":2}).into(),
+            json!({"a":1,"items":[0],"b":2}).into(),
+        ]),
+        &host,
+    );
+    let items = View::capture(&Data::whole(vec![json!(3).into()]), &host);
+    let list = View::new(Source::Collected(
+        items,
+        Rc::new(Offsets::new(Rc::from([0, 1, 1]))),
+        Rc::from([1]),
+    ));
+    let overlay = |name: &str| {
+        let value = View::new(Source::Prefix(list.clone(), name.into()));
+        View::new(Source::Overlay(parent.clone(), value))
+    };
+    let writes = vec![(
+        "items".into(),
+        Leaf::Any(vec![json!([8]).into(), json!([9]).into()].into()),
+    )];
+    let same = overlay("items").committed(writes.clone());
+    let added = overlay("fresh").committed(writes.clone());
+    let dotted = overlay("outer.items").committed(writes);
+    let mut reader = Reader::for_calls(true);
+    inspect::record_columns();
+    for view in [&same, &added, &dotted] {
+        for row in 0..2 {
+            let compact = reader.get(&view.at(row));
+            let full = Reader::default().get(&view.at(row));
+            assert_eq!(compact.to_string(), full.to_string());
+            let keys = |value: &Variable| {
+                let fields = value.as_object().unwrap();
+                let fields = fields.borrow();
+                fields
+                    .iter()
+                    .map(|(key, _)| key.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(keys(&compact), keys(&full));
+        }
+    }
+    let events = inspect::columns();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == Trace("trace superseded list overlays", 1))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| **e == Trace("trace fresh observation roots", 1))
+            .count(),
+        1
+    );
+    assert_eq!(reader.get(&added.at(0)).to_value()["fresh"], json!([3]));
+    assert_eq!(reader.get(&parent.at(0)).to_value()["items"], json!([0]));
+
+    // Both the overlay and its projected replacement must produce just
+    // one fresh field, even with a duplicate-key transition alive.
+    let key = Symbol::from("fresh");
+    let base = reader.get(&parent.at(0)).as_object().unwrap();
+    let mut names: Vec<_> = base.borrow().keys().cloned().collect();
+    names.extend([key.clone(), key]);
+    let duplicate = Shape::of(&names);
+    let repeated = overlay("fresh").committed(vec![(
+        "fresh".into(),
+        Leaf::Any(vec![json!([8]).into(), json!([9]).into()].into()),
+    )]);
+    let projected = Reader::for_calls(true).get(&repeated.at(0));
+    let explicit = Reader::default().get(&repeated.at(0));
+    for value in [projected, explicit] {
+        let map = value.as_object().unwrap();
+        assert_eq!(
+            map.borrow().shape_id(),
+            Some(duplicate.parent().unwrap().id())
+        );
+        assert_eq!(value.dot("fresh").unwrap().to_value(), json!([8]));
+        assert_eq!(value.to_value()["fresh"], json!([8]));
+    }
+}
+
+#[test]
+fn a_mapped_column_collision_reads_only_the_input_and_committed_snapshot() {
+    let host = History::default();
+    let prior = Data::one(
+        "items".into(),
+        Leaf::Any(vec![json!([0]).into(), json!([1]).into()].into()),
+    );
+    let shared = Variable::from(json!({"n":3}));
+    let result = Data::whole(vec![
+        Variable::from_array(vec![shared.clone(), shared.clone()]),
+        json!([]).into(),
+    ]);
+    let before = View::capture(&prior, &host);
+    let raw = View::capture(&result, &host);
+    let mut after = raw.clone().publish(
+        &before,
+        &Publish {
+            mode: Write::Patch,
+            path: Some("items".into()),
+        },
+    );
+    after.patch(prior, &result.prefix("items"), None, &[]);
+    shared.dot_insert("n", json!(7).into());
+
+    for (project, rows, skipped) in [(true, 4, 2), (false, 10, 0)] {
+        let mut reader = Reader::for_calls(project);
+        inspect::record_columns();
+        let first = reader.get(&after.at(0));
+        let empty = reader.get(&after.at(1));
+        let log = inspect::columns();
+        let count = |name| log.iter().filter(|e| **e == Trace(name, 1)).count();
+        assert_eq!(count("trace materialized row"), rows, "{log:?}");
+        assert_eq!(count("trace superseded list overlays"), skipped);
+        assert_eq!(first.to_value(), json!({"items":[{"n":3},{"n":3}]}));
+        assert_eq!(empty.to_value(), json!({"items":[]}));
+        let items = first.dot("items").unwrap().as_array().unwrap();
+        let items = items.borrow();
+        assert!(Rc::ptr_eq(
+            &items[0].as_object().unwrap(),
+            &items[1].as_object().unwrap()
+        ));
+        assert_eq!(reader.get(&before.at(0)).to_value(), json!({"items":[0]}));
+        assert_eq!(reader.get(&raw.at(0)).to_value(), json!([{"n":3},{"n":3}]));
+    }
+}
+
+#[test]
+fn a_column_overlay_proves_a_live_array_at_the_selected_row_only() {
+    let prior = Variable::empty_object();
+    for key in ["a", "items", "b"] {
+        prior.escaped_insert(key, json!([0]).into());
+    }
+    let parent = View::new(Source::Columns(Data::whole(vec![prior; 4])));
+    let writes = vec![("items".into(), Leaf::Any(vec![json!([9]).into(); 4].into()))];
+    let overlay = |data, key: &str| {
+        let raw = View::new(Source::Columns(data));
+        let patch = View::new(Source::Prefix(raw, key.into()));
+        View::new(Source::Overlay(parent.clone(), patch))
+    };
+    let raw = Data::whole(vec![
+        json!([3]).into(),
+        Variable::Null,
+        json!({"x":1}).into(),
+        json!(2).into(),
+    ]);
+    let same = overlay(raw.clone(), "items").committed(writes.clone());
+    let other = overlay(raw.clone(), "other").committed(writes.clone());
+    for (view, same_root) in [(&same, true), (&other, false)] {
+        for row in 0..4 {
+            let expected = Reader::default().get(&view.at(row));
+            inspect::record_columns();
+            let actual = Reader::for_calls(true).get(&view.at(row));
+            let log = inspect::columns();
+            assert_eq!(
+                log.contains(&Trace("trace superseded list overlays", 1)),
+                same_root && row == 0
+            );
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
+    }
+    // Null deletes before the commit restores the field at its new rank.
+    let restored = Reader::for_calls(true)
+        .get(&same.at(1))
+        .as_object()
+        .unwrap();
+    assert_eq!(restored.borrow().keys().last().unwrap().as_str(), "items");
+
+    let array = raw.root().unwrap().clone();
+    let mut missing = raw.clone();
+    missing.nulls = Some(Rc::from([1]));
+    let mut ranked = raw.clone();
+    ranked.order = Some(vec![("".into(), Rc::from([15]))]);
+    // No metadata probe may open a hidden array, even to read its length.
+    let hidden = array.materialize(0).as_array().unwrap();
+    let held = hidden.borrow_mut();
+    for data in [
+        missing,
+        ranked,
+        Data::one("member".into(), array.clone()),
+        Data::one("".into(), Leaf::masked(array.clone(), &Rc::from([14]))),
+        Data::from_fields(4, vec![("".into(), array.clone()), ("x".into(), array)]),
+        Data::from_fields(4, vec![("".into(), Leaf::Any(Rc::from([])))]),
+    ] {
+        assert!(Reader::replaced_list(&overlay(data, "items"), &writes, 0).is_none());
+    }
+    for key in ["$nodes", "x.items", "\\items"] {
+        let same_key = [(key.into(), writes[0].1.clone())];
+        assert!(Reader::replaced_list(&overlay(raw.clone(), key), &same_key, 0).is_none());
+    }
+    drop(held);
+    let list = List::leaf(
+        Leaf::input(Column::new(Values::I64(&[1])), 1),
+        Rc::from([0, 1]),
+        Rc::from([1]),
+    );
+    let live_list = overlay(Data::one("".into(), list.clone()), "items");
+    assert!(Reader::replaced_list(&live_list, &writes, 0).is_some());
+    let _loan = list.lane_value(&Rc::new(()), 0, None);
+    assert!(Reader::replaced_list(&live_list, &writes, 0).is_none());
+    let live = overlay(raw, "items");
+    let absent = [(
+        "items".into(),
+        Leaf::masked(writes[0].1.clone(), &Rc::from([14])),
+    )];
+    assert!(Reader::replaced_list(&live, &absent, 0).is_none());
+    assert!(Reader::replaced_list(&live, &writes, 4).is_none());
+}
+
+#[test]
+fn a_packed_column_skips_item_construction_only_with_an_ordinary_parent() {
+    let shape = Shape::of(&[Symbol::from("a"), Symbol::from("items")]);
+    let parent = View::new(Source::Columns(Data::whole(vec![
+        json!({"a":1,"items":[0]}).into(),
+        json!({"a":1,"items":[0]}).into(),
+        Variable::from_object(VariableMap::from_shape(shape, [json!(1).into()])),
+    ])));
+    let records = Records::new(
+        3,
+        vec![0, 1, 1, 2],
+        vec![5],
+        vec![(
+            Symbol::from("x"),
+            Leaf::input(Column::new(Values::I64(&[2, 3])), 2),
+            Rc::from([3]),
+        )],
+        None,
+    );
+    let raw = Data::one("".into(), Leaf::Records(Rc::new(records)));
+    let value = View::capture(&raw, &History::default());
+    let patch = View::new(Source::Prefix(value, "items".into()));
+    let after = View::new(Source::Overlay(parent, patch)).committed(vec![(
+        "items".into(),
+        Leaf::Any(vec![json!([9]).into(); 3].into()),
+    )]);
+    for row in 0..3 {
+        let expected = Reader::default().get(&after.at(row));
+        inspect::record_columns();
+        let actual = Reader::for_calls(true).get(&after.at(row));
+        let log = inspect::columns();
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(
+            log.contains(&Trace("trace superseded list overlays", 1)),
+            row == 0
+        );
+        assert_eq!(log.contains(&Domain("record item objects", 1)), row == 2);
+    }
+}
+
+#[test]
+fn routed_record_checks_count_the_reached_item_masks_and_stop_at_the_first_difference() {
+    let make = |value| {
+        let column = Leaf::Any(Rc::from([
+            json!(1).into(),
+            json!(value).into(),
+            json!(3).into(),
+        ]));
+        Records::new(
+            1,
+            vec![0, 3],
+            vec![1],
+            vec![("n".into(), column, Rc::from([7]))],
+            None,
+        )
+    };
+    let baseline = make(2);
+    for (value, equal, visited) in [(2, true, 3), (9, false, 2)] {
+        let incoming = make(value);
+        inspect::record_columns();
+        assert_eq!(same_records(&baseline, 0, &incoming, 0), equal);
+        let work = inspect::columns();
+        assert!(work.contains(&Domain("trace routed records compared", 1)));
+        assert!(work.contains(&Domain("trace routed record items inspected", 3)));
+        assert!(work.contains(&Domain("trace routed record cells inspected", visited)));
+        assert!(!work
+            .iter()
+            .any(|e| matches!(e, Domain("record item objects", _))));
+    }
 }

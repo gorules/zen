@@ -216,11 +216,38 @@ pub trait LaneSet:
         !self.is_empty()
     }
 
+    /// Copy all words at a destination word index. Use `store_bits` for a
+    /// block whose start or end can lie inside a destination word.
     #[inline]
     fn store(&self, target: &mut [u64], at: usize) {
         for i in 0..self.words() {
             if let Some(slot) = target.get_mut(at + i) {
                 *slot = self.word(i);
+            }
+        }
+    }
+
+    /// Replace just this block's rows. Grouping by draw stream can end a
+    /// block inside a word, including in the middle of a long output.
+    #[inline]
+    fn store_bits(&self, target: &mut [u64], start: usize, width: usize) {
+        debug_assert!(width <= self.words() * 64);
+        let (at, shift) = (start >> 6, start & 63);
+        if shift == 0 && width == self.words() * 64 {
+            return self.store(target, at);
+        }
+        for i in 0..width.div_ceil(64) {
+            let take = (width - i * 64).min(64);
+            let mask = u64::MAX >> (64 - take);
+            let bits = self.word(i) & mask;
+            if let Some(low) = target.get_mut(at + i) {
+                *low = (*low & !(mask << shift)) | (bits << shift);
+            }
+            if shift + take > 64 {
+                let spill = 64 - shift;
+                if let Some(high) = target.get_mut(at + i + 1) {
+                    *high = (*high & !(mask >> spill)) | (bits >> spill);
+                }
             }
         }
     }
@@ -448,6 +475,35 @@ impl<M: LaneSet> Iterator for Lanes<M> {
 #[cfg(test)]
 mod tests {
     use super::{LaneSet, Mask, Word};
+
+    #[test]
+    fn writing_a_lane_span_replaces_only_its_bits_even_across_words() {
+        use crate::lane::Bits;
+
+        fn spans<M: LaneSet>() {
+            for width in [0, 1, 2, 31, 63, 64, 65, 127, 128, 129, 1023, 1024] {
+                if width > M::LANES {
+                    continue;
+                }
+                // Dirty the unused part of the last source word too.
+                let mut value = !M::none(width);
+                for lane in 0..width {
+                    value.put(lane, lane % 3 == 2);
+                }
+                for start in [0, 1, 31, 63, 64, 65, 127] {
+                    let mut actual = vec![0x55aa_55aa_55aa_55aa; (start + width + 64).div_ceil(64)];
+                    let mut expected = actual.clone();
+                    for lane in 0..width {
+                        Bits::set(&mut expected, start + lane, value.get(lane));
+                    }
+                    value.store_bits(&mut actual, start, width);
+                    assert_eq!(actual, expected, "start={start}, width={width}");
+                }
+            }
+        }
+        spans::<Word>();
+        spans::<Mask>();
+    }
 
     #[test]
     fn lanes_and_ops() {

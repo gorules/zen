@@ -5,7 +5,7 @@ use super::artifact::{Artifact, StoreOps};
 use super::validator::DateTexts;
 use super::Key;
 use crate::compiled::census::Census;
-use crate::compiled::runtime::{ColumnSlot, Prefix, RawLayout};
+use crate::compiled::runtime::{ColumnSlot, InputEdits, Prefix, RawLayout};
 use crate::policy::queries::dependency::DataModelPaths;
 use crate::policy::queries::scope::EntityForm;
 use crate::policy::refs::RefPoolIndex;
@@ -67,8 +67,32 @@ impl Requirements {
             goals,
             unknown,
             checks: checks.into_boxed_slice(),
-            nested: nested && artifact.targets.is_empty(),
+            nested: nested || !artifact.targets.is_empty(),
         }
+    }
+
+    // Only a singleton can expose more required segments after
+    // hydration. A list stops the row validator's object walk. Failed
+    // checks (including optional alternates) defer to row diagnostics.
+    pub(super) fn suffixes(&self, path: &Key) -> Vec<Suffix> {
+        let mut found = Vec::new();
+        for check in &self.checks {
+            for probe in std::iter::once(&check.primary).chain(check.alternate.as_ref()) {
+                if let Some(index) = probe
+                    .prefixes
+                    .iter()
+                    .position(|p| p.as_ref() == path.as_ref())
+                {
+                    if index + 1 < probe.segments.len() {
+                        found.push(Suffix {
+                            probe: probe.clone(),
+                            depth: index,
+                        });
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub(super) fn roots(&self) -> &[Key] {
@@ -84,15 +108,11 @@ impl Requirements {
         artifact: &Artifact,
         input: &Variable,
         texts: &DateTexts,
-    ) -> Result<Variable, EvaluationError> {
+    ) -> Result<(Variable, InputEdits), EvaluationError> {
         let schema = &artifact.input_schema;
         let converted = schema.convert_input(input, texts);
         let input = converted.as_ref().unwrap_or(input);
-        let store = if artifact.reference_fields.is_empty() {
-            input.shallow_clone()
-        } else {
-            input.depth_clone(1)
-        };
+        let mut store = input.shallow_clone();
         // Validate IDs and hydrate using the same pool of live handles.
         let pools = (!artifact.targets.is_empty()).then(|| {
             Census::domain("policy reference pools", artifact.targets.len(), 0);
@@ -102,9 +122,9 @@ impl Requirements {
         if !errors.is_empty() {
             return Err(EvaluationError::InputValidationFailed { errors });
         }
-        if let Some(pools) = pools {
-            store.hydrate_references(&artifact.reference_fields, &pools);
-        }
+        let edits = pools.map_or_else(InputEdits::default, |pools| {
+            store.hydrate_references(&artifact.reference_fields, &pools)
+        });
         let missing: Vec<_> = self
             .checks
             .iter()
@@ -123,7 +143,7 @@ impl Requirements {
                 missing,
             });
         }
-        Ok(store)
+        Ok((store, edits))
     }
 
     pub(super) fn bind(
@@ -177,6 +197,26 @@ impl Requirements {
     }
 }
 
+pub(super) struct Suffix {
+    probe: Probe,
+    depth: usize,
+}
+
+impl Suffix {
+    pub(super) fn missing(&self, item: &Variable) -> bool {
+        self.probe.missing(item, self.depth + 1)
+    }
+
+    pub(super) fn bind(&self, items: Column<'_>) -> Option<Box<[usize]>> {
+        self.probe.members(items, self.depth)
+    }
+
+    pub(super) fn native(&self, items: Column<'_>, at: usize, members: &[usize]) -> bool {
+        self.probe.missing_column(items, at, self.depth, members)
+    }
+}
+
+#[derive(Clone)]
 struct Probe {
     segments: Box<[Key]>,
     prefixes: Box<[Prefix]>,
@@ -345,7 +385,7 @@ impl Route {
                 .as_ref()
                 .is_none_or(|slots| slots.iter().any(|slot| slot.read(columns).valid(row)))
         };
-        let (mut column, mut depth, members) = match &self.read {
+        let (column, depth, members) = match &self.read {
             Read::Row => return true,
             Read::Repeated { depth, choices } => {
                 let Some((slot, members)) = choices
@@ -372,35 +412,46 @@ impl Route {
         if !column.valid(row) {
             return absent();
         }
-        let mut at = row;
+        probe.missing_column(column, row, depth, members)
+    }
+}
+
+impl Probe {
+    fn missing_column(
+        &self,
+        mut column: Column<'_>,
+        mut at: usize,
+        mut depth: usize,
+        members: &[usize],
+    ) -> bool {
         let mut next = members.iter();
         loop {
             if !column.valid(at) {
-                return probe.required(depth);
+                return self.required(depth);
             }
             if let Values::Dict { values, .. } = column.values {
                 let Some(code) = column.code(at) else {
-                    return probe.required(depth);
+                    return self.required(depth);
                 };
                 column = values.column();
                 at = code;
                 continue;
             }
             if column.null(at) {
-                return probe.required(depth);
+                return self.required(depth);
             }
             depth += 1;
-            if depth == probe.segments.len() {
+            if depth == self.segments.len() {
                 return false;
             }
             match column.values {
                 Values::Struct { fields, .. } => {
                     let Some(&slot) = next.next() else {
-                        return probe.required(depth);
+                        return self.required(depth);
                     };
                     column = fields[slot].1;
                 }
-                Values::Any(values) => return probe.missing(&values[at], depth),
+                Values::Any(values) => return self.missing(&values[at], depth),
                 _ => return false,
             }
         }

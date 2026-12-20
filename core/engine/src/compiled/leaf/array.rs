@@ -1,7 +1,7 @@
 use super::{Bits, Dict};
 use rust_decimal::Decimal;
 use std::rc::Rc;
-use zen_expression::lane::{Column, Dictionary, Kind, Output, Shape, Values};
+use zen_expression::lane::{Column, Dictionary, Kind, Output, Scaled, Shape, Values};
 use zen_expression::Variable;
 
 #[derive(Debug)]
@@ -45,7 +45,7 @@ impl Store {
         let mut values: Vec<Decimal> = mant
             .iter()
             .zip(&scale)
-            .map(|(m, s)| Decimal::new(*m, u32::from(*s)))
+            .map(|(m, s)| Scaled::decimal(*m, *s))
             .collect();
         for (row, value) in wide {
             values[*row as usize] = *value;
@@ -134,7 +134,9 @@ impl Array {
     }
 
     pub fn single(out: &Output) -> Option<Variable> {
-        if out.len() != 1 {
+        // A native date cell would become a dynamic handle. Keep the
+        // typed buffer even for a single winner of a larger choice.
+        if out.len() != 1 || out.kind() == Kind::Date {
             return None;
         }
         let typed = matches!(out.kind(), Kind::Num | Kind::Bool | Kind::Str)

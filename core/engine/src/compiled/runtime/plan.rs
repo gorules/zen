@@ -50,7 +50,7 @@ pub(super) enum Input {
     Join(Slot, Ownership),
     Arm(Slot, usize, Ownership),
     Merge,
-    Sink(Slot, Ownership),
+    Sink(Slot, Ownership, proof::Ending),
     Endings,
 }
 
@@ -72,7 +72,7 @@ impl Input {
                 None => Self::Join(e[0].slot, usage(e[0].slot)),
             },
             Source::Ending(e) if e.len() == 1 && e[0].arm.is_none() => {
-                Self::Sink(e[0].slot, Ownership::Share)
+                Self::Sink(e[0].slot, Ownership::Share, proof::Ending::Merge)
             }
             Source::Ending(_) => Self::Endings,
             Source::Join(_) => Self::Merge,
@@ -86,7 +86,7 @@ impl Input {
             Self::Slot(id, access)
             | Self::Join(id, access)
             | Self::Arm(id, _, access)
-            | Self::Sink(id, access)
+            | Self::Sink(id, access, _)
                 if *access == Ownership::Share && release.contains(id) =>
             {
                 *access = Ownership::Take;
@@ -317,15 +317,25 @@ pub(super) enum HistoryAccess {
     Live,
     Detached,
     Private,
+    Projected,
     Inspect,
 }
 
 impl HistoryAccess {
-    pub fn bind<'a>(self, data: Data<'a>) -> crate::compiled::leaf::Leaf<'a> {
+    pub fn bind<'a>(
+        self,
+        data: Data<'a>,
+        projected_for: Option<&Data<'_>>,
+    ) -> crate::compiled::leaf::Leaf<'a> {
         match self {
             Self::Live => data.materialize_field(""),
             Self::Detached => data.private().materialize_field(""),
-            Self::Private => data.private().history_object(),
+            // A guarded row binding can still write through a supplied dollar.
+            Self::Projected if projected_for.is_some_and(|scope| !scope.has_dollar_local()) => {
+                Census::domain("history projected loans", data.rows, 0);
+                data.history_object()
+            }
+            Self::Private | Self::Projected => data.private().history_object(),
             Self::Inspect => data.history_object(),
         }
     }
@@ -345,7 +355,7 @@ impl History {
     // Frozen paths and Lane writes with their own output snapshots can
     // inspect the original version. A mutable activation still needs the
     // live selector or the detached expression operand.
-    pub fn specialize(&mut self, effects: &effects::Effects, inspect_whole: bool) {
+    pub fn specialize(&mut self, effects: &effects::Effects, inspect: bool) {
         if !effects.frozen || effects.host {
             if let Self::Whole(HistoryAccess::Private) = self {
                 *self = Self::Whole(HistoryAccess::Detached);
@@ -353,7 +363,10 @@ impl History {
             return;
         }
         match self {
-            Self::Whole(access) if inspect_whole => *access = HistoryAccess::Inspect,
+            Self::Whole(access) if inspect => *access = HistoryAccess::Inspect,
+            Self::Fields(_, access @ HistoryAccess::Private) if inspect => {
+                *access = HistoryAccess::Projected;
+            }
             // A finite selector can only expose projected members. The
             // read-only activation can lend those handles straight to Lane.
             Self::Fields(_, access @ HistoryAccess::Live) => *access = HistoryAccess::Inspect,
@@ -700,6 +713,30 @@ impl HistoryFields {
 }
 
 #[test]
+fn a_supplied_dollar_or_failed_projection_keeps_the_private_history_copy() {
+    use crate::compiled::leaf::Leaf;
+    use serde_json::json;
+
+    let receiver = Variable::from(json!({"v":5}));
+    let column = Leaf::Any(Rc::from([receiver.clone()]));
+    let data = Data::one("prior".into(), column.clone());
+    let base = Data::one("".into(), Leaf::Any(Rc::from([Variable::empty_object()])));
+    let local = base.local("$".into(), column.clone());
+    let field = Data::one("$".into(), column);
+    for (scope, private) in [(Some(&local), true), (None, true), (Some(&field), false)] {
+        let version = HistoryAccess::Projected
+            .bind(data.clone(), scope)
+            .materialize(0);
+        let prior = version.dot("prior").unwrap();
+        assert_eq!(prior.to_value(), receiver.to_value());
+        assert_eq!(
+            Rc::ptr_eq(&prior.as_object().unwrap(), &receiver.as_object().unwrap()),
+            !private
+        );
+    }
+}
+
+#[test]
 fn projected_history_preserves_site_presence_independently_of_members() {
     use crate::compiled::leaf::Leaf;
     use serde_json::json;
@@ -908,6 +945,7 @@ pub(super) enum ResultView {
     Parent,
     Capture,
     Return,
+    Results,
 }
 
 // The proof describes paths, not ordinal positions or cell ownership.
@@ -935,7 +973,7 @@ impl ItemReturn {
             }
             if step.plan.publication == Publication::Pass {
                 result = match step.plan.input {
-                    Input::Slot(id, _) | Input::Join(id, _) | Input::Sink(id, _) => id,
+                    Input::Slot(id, _) | Input::Join(id, _) | Input::Sink(id, ..) => id,
                     _ => break,
                 };
                 continue;
@@ -982,6 +1020,14 @@ impl Operands {
     }
 }
 
+// First-hit outputs are disjoint. Traces and deferred writers request
+// row hits even if an immediate value could consume the groups directly.
+#[derive(Clone, Copy)]
+pub(super) enum ChoiceDelivery {
+    Rows,
+    Groups,
+}
+
 pub(super) struct Execution {
     pub input: Input,
     pub operands: Operands,
@@ -991,6 +1037,7 @@ pub(super) struct Execution {
     pub waves: Waves,
     pub partition: Partition,
     pub predicates: Predicates,
+    pub choice: ChoiceDelivery,
     pub lookup: lookup::Demand,
     pub history: History,
     pub selector_history: History,
@@ -1110,6 +1157,21 @@ impl Execution {
             Op::Call(_) => ResultView::Return,
             Op::Copy if a.select.is_none() => ResultView::Parent,
             Op::Choose(c) if c.output.is_none() && a.select.is_none() => ResultView::Parent,
+            // The raw fact has one frozen column per declared destination.
+            // Exclude host projection sites and ambiguous or nested writes.
+            Op::Compute(c)
+                if step.observation.full()
+                    && !c.program.shared()
+                    && a.publish.mode != Write::Assign
+                    && a.publish.path.is_none()
+                    && !c.outputs.is_empty()
+                    && c.outputs.iter().all(|key| {
+                        key.as_ref() != "$nodes" && zen_types::path::DotPath::plain(key)
+                    })
+                    && data::overlaps(c.outputs.iter().map(Key::as_ref), true).is_empty() =>
+            {
+                ResultView::Results
+            }
             _ => ResultView::Capture,
         };
         let publication = match a.publish.mode {
@@ -1162,6 +1224,12 @@ impl Execution {
             waves,
             partition,
             predicates,
+            choice: match &a.op {
+                Op::Choose(c) if c.first && c.output.is_some() && c.invalid_values.is_empty() => {
+                    ChoiceDelivery::Groups
+                }
+                _ => ChoiceDelivery::Rows,
+            },
             lookup: lookup::Demand::link(&a.needs),
             history,
             selector_history: History::local(&a.history.selector, HistoryAccess::Live),

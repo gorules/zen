@@ -27,7 +27,7 @@ impl Scaled {
     ];
 
     #[inline]
-    pub(crate) fn decimal(m: i64, s: u8) -> Decimal {
+    pub fn decimal(m: i64, s: u8) -> Decimal {
         Decimal::try_new(m, s as u32).unwrap_or_else(|_| {
             let shift = u32::from(s).saturating_sub(Decimal::MAX_SCALE);
             Decimal::new(
@@ -35,6 +35,32 @@ impl Scaled {
                 Decimal::MAX_SCALE,
             )
         })
+    }
+
+    // Raw columns carry byte scales. Arithmetic and comparisons on the
+    // unboxed pair must see exactly what a decimal read would return.
+    #[inline]
+    pub fn normalize(m: i64, s: u8) -> (i64, u8) {
+        if u32::from(s) <= Decimal::MAX_SCALE {
+            return (m, s);
+        }
+        let value = Self::decimal(m, s);
+        // Reducing the scale can only shrink the input mantissa.
+        (value.mantissa() as i64, value.scale() as u8)
+    }
+
+    #[inline]
+    pub(crate) fn at(mant: &[i64], scale: &[u8], row: usize) -> Option<(i64, u8)> {
+        Some(Self::normalize(*mant.get(row)?, *scale.get(row)?))
+    }
+
+    #[inline]
+    pub(crate) fn valid_scales(scales: &[u8]) -> bool {
+        scales
+            .iter()
+            .copied()
+            .max()
+            .is_none_or(|s| u32::from(s) <= Decimal::MAX_SCALE)
     }
 
     #[inline]

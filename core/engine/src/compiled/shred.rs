@@ -769,6 +769,36 @@ mod tests {
     }
 
     #[test]
+    fn date_walk_observes_shared_mutations_and_never_opens_a_masked_cell() {
+        use zen_expression::DateValue;
+        let text = "2025-03-22T13:15:00+02:00";
+        let item = Variable::from(json!({"on":text}));
+        let shared = Variable::from_array(vec![item.clone(), item.clone()]);
+        let date = DateValue::from_text(text).unwrap();
+        let hidden = Variable::from_array(vec![date.clone()]);
+        let values = [shared.clone(), hidden.clone()];
+        let source = Leaf::input(Column::with_validity(Values::Any(&values), &[1], 0), 2);
+        let held = hidden.as_array().unwrap();
+        let _guard = held.borrow_mut();
+        assert!(!DeclaredDates::dated(&shared));
+        assert!(Normalizer::child(source.clone()).same(&source));
+        item.dot_insert("on", date);
+        assert!(DeclaredDates::dated(&shared));
+        let mut converted = source.clone();
+        Normalizer::input(&mut converted);
+        assert!(!converted.same(&source));
+        assert!(!converted.present_at(1));
+        let result = converted.materialize(0).as_array().unwrap();
+        for entry in result.borrow().iter() {
+            assert!(matches!(entry.dot("on"), Some(Variable::String(_))));
+            assert_eq!(entry.to_value()["on"], text);
+        }
+        assert!(DateValue::is(&item.dot("on").unwrap()));
+        item.dot_insert("on", Variable::Null);
+        assert!(Normalizer::child(source.clone()).same(&source));
+    }
+
+    #[test]
     fn child_views_restore_date_text_and_keep_missing_distinct_from_null() {
         let original = "2025-03-22";
         let date = zen_expression::DateValue::from_text(original).unwrap();

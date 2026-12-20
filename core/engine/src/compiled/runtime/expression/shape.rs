@@ -4,7 +4,7 @@
 use super::{layout, HashMap, ItemLayout, Key};
 use crate::compiled::census::Census;
 use smallvec::SmallVec;
-use zen_expression::lane::{Column, Columns, Kind, Values};
+use zen_expression::lane::{Column, Columns, HintSegment, Kind, Values};
 
 pub(in crate::compiled::runtime) type Signature = SmallVec<[Kind; 16]>;
 
@@ -40,30 +40,30 @@ impl Plan {
         let mut direct = Vec::new();
         let mut lists = HashMap::<usize, Item>::default();
         for (hint, key) in keys.iter().enumerate() {
-            if let Some(&input) = columns.get(key.as_str()) {
-                direct.push((hint, input));
-                continue;
-            }
-            let Some((root, path)) = key.split_once("[]") else {
+            // A real element hint can have the same spelling as a
+            // different, literal input. Only its list owns the hint.
+            let Some((root, path)) = HintSegment::first_item(key) else {
+                if let Some(&input) = columns.get(key.as_str()) {
+                    direct.push((hint, input));
+                }
                 continue;
             };
-            let Some(&input) = columns.get(root) else {
+            let Some(&input) = columns.get(root.name) else {
                 continue;
             };
             let mut item = lists.entry(input).or_default();
+            for _ in 1..root.items {
+                item = item.child.get_or_insert_with(Default::default);
+            }
             if !path.is_empty() {
-                let Some(path) = path.strip_prefix('.') else {
-                    continue;
-                };
-                for field in path.split('.') {
-                    let name = field.strip_suffix("[]").unwrap_or(field);
+                for field in path.split('.').map(HintSegment::parse) {
                     let ordinal = item.fields.len();
                     let (_, member) = item
                         .fields
-                        .entry(Key::from(name))
+                        .entry(Key::from(field.name))
                         .or_insert_with(|| (ordinal, Item::default()));
                     item = member;
-                    if name != field {
+                    for _ in 0..field.items {
                         item = item.child.get_or_insert_with(Default::default);
                     }
                 }
@@ -210,6 +210,52 @@ mod tests {
     use super::*;
     use crate::compiled::runtime::Descriptor;
     use zen_expression::lane::Dictionary;
+
+    #[test]
+    fn element_hints_belong_to_lists_even_with_identically_spelled_columns() {
+        let keys = ["cart.n[]usd", "cart.n[]", "box[]id[].v[]name", "grid[][]"].map(String::from);
+        let inputs = [
+            ("cart.n[]usd", 0),
+            ("cart.n[]", 1),
+            ("cart.n", 2),
+            ("box[]id", 3),
+            ("grid", 4),
+            ("grid[][]", 5),
+        ];
+        let plan = Plan::link(&keys, &inputs.into_iter().collect());
+        let text = Column::new(Values::Strs(&["literal"]));
+        let num = Column::new(Values::I64(&[1]));
+        let list = Column::new(Values::List {
+            offsets: &[0, 1],
+            child: Dictionary::Column(&num),
+        });
+        let grid = Column::new(Values::List {
+            offsets: &[0, 1],
+            child: Dictionary::Column(&list),
+        });
+        let fields = [("v", num), ("v[]name", text)];
+        let item = Column::new(Values::Struct {
+            fields: &fields,
+            len: 1,
+        });
+        let boxes = Column::new(Values::List {
+            offsets: &[0, 1],
+            child: Dictionary::Column(&item),
+        });
+        let columns = Columns::new(1)
+            .column("cart.n[]usd", text)
+            .column("cart.n[]", text)
+            .column("cart.n", list)
+            .column("box[]id", boxes)
+            .column("grid", grid)
+            .column("grid[][]", text);
+        let mut kinds = Signature::new();
+        plan.signature(&columns, &mut kinds, |_| None);
+        assert_eq!(
+            kinds.as_slice(),
+            &[Kind::Str, Kind::Num, Kind::Str, Kind::Num]
+        );
+    }
 
     #[test]
     fn repeated_item_hints_belong_to_the_current_immutable_list() {

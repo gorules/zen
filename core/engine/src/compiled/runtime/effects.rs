@@ -4,6 +4,7 @@
 //! the remaining path. No expression is evaluated to discover an effect.
 use super::*;
 use ahash::{HashMap, HashSet};
+use std::borrow::Cow;
 use zen_expression::lane::{Const, Op as Lane};
 use zen_types::path::DotPath;
 
@@ -72,6 +73,23 @@ fn tail<'a>(path: &'a str, base: &str) -> Option<&'a str> {
         Some("")
     } else {
         DotPath::tail(path, base)
+    }
+}
+
+impl Map {
+    // Reads and writes through a named member share the parent's
+    // coordinates. Most owners already have their canonical field name.
+    pub(super) fn owner_path<'a>(&'a self, key: &'a str) -> Option<Cow<'a, str>> {
+        let (alias, parent) = self.owner.as_ref()?;
+        let field = DotPath::tail(key, self.name.as_deref()?)?;
+        let suffix = tail(field, alias)?;
+        Some(if alias == parent {
+            Cow::Borrowed(field)
+        } else if suffix.is_empty() {
+            Cow::Borrowed(parent.as_ref())
+        } else {
+            Cow::Owned(format!("{parent}.{suffix}"))
+        })
     }
 }
 
@@ -852,6 +870,9 @@ pub(super) enum ItemShells {
 #[derive(Clone, Default)]
 pub(super) struct Access {
     pub shells: ItemShells,
+    // Only an exact assignment can replace an injected owner. A write
+    // below the same path still goes through the parent receiver.
+    pub owner_store: bool,
     // Parent coordinates, then coordinates inside a mapped invocation.
     pub writes: Vec<Target>,
     // A returned item can alias another return from a locally produced
@@ -968,7 +989,7 @@ impl Default for Activation {
 }
 
 impl Activation {
-    fn include(self, child: Self) -> Self {
+    pub(super) fn include(self, child: Self) -> Self {
         match (self, child) {
             (Self::Recursive, _) | (_, Self::Recursive) => Self::Recursive,
             (Self::External, _) | (_, Self::External) => Self::External,
@@ -1362,12 +1383,14 @@ impl Effects {
                             access.items.push(Target::store(field));
                             path = prefix(&map.path, field);
                         }
-                        if let Some((owner, parent)) = &map.owner {
-                            if let Some(field) = tail(key, &prefix(name, owner)) {
-                                let write = Target::store(&prefix(parent, field));
-                                result.follow(&write, graph, source, true);
-                                access.writes.push(write);
-                            }
+                        if let Some(parent) = map.owner_path(key) {
+                            access.owner_store |= map
+                                .owner
+                                .as_ref()
+                                .is_some_and(|(_, path)| path.as_ref() == parent.as_ref());
+                            let write = Target::store(&parent);
+                            result.follow(&write, graph, source, true);
+                            access.writes.push(write);
                         }
                     }
                     let write = Target::store(&path);
@@ -1730,6 +1753,27 @@ impl Effects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_owner_paths_follow_component_boundaries() {
+        let map = Map {
+            name: Some("item".into()),
+            path: "order.customer.items".into(),
+            owner: Some(("customer".into(), "order.customer".into())),
+            singleton: true,
+        };
+        assert_eq!(
+            map.owner_path("item.customer").as_deref(),
+            Some("order.customer")
+        );
+        assert_eq!(
+            map.owner_path("item.customer.fav.id").as_deref(),
+            Some("order.customer.fav.id")
+        );
+        for key in ["item", "item.customers", "items.customer", "customer.fav"] {
+            assert_eq!(map.owner_path(key), None);
+        }
+    }
 
     fn assign(output: &str, expr: &str) -> Step {
         let mut step = Step::compute(

@@ -191,7 +191,7 @@ impl ColumnBuilder {
             self.start(Self::NUM);
         }
         if self.kind != Some(Self::NUM) {
-            return self.push_any(Variable::Number(Decimal::new(mant, u32::from(scale))));
+            return self.push_any(Variable::Number(Scaled::decimal(mant, scale)));
         }
         let row = self.open();
         self.mark(row);

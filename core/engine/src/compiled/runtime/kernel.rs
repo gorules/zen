@@ -1,10 +1,12 @@
 //! The only expression call convention in the runtime. The columns own
 //! their buffers through the end of the Lane call, including list children.
+use super::faults::Capture;
 use super::scratch::{Bound, Outs, Scopes};
 use super::*;
 use crate::compiled::census::Census;
 use crate::compiled::leaf::{
-    Array, Bits, Leaf, LengthBinding, ListParents, NativePlan, NativeView, PackedList,
+    ArmRows, Arms, Array, Bits, Destinations, Leaf, LengthBinding, NativePlan, NativeView,
+    PackedList,
 };
 use smallvec::SmallVec;
 use zen_expression::context::EvaluationContext;
@@ -12,8 +14,118 @@ use zen_expression::lane::RecordBinding;
 use zen_expression::lane::{Binding, Column, Columns, Dictionary, LaneRunner, PackedView, Values};
 use zen_expression::Scope;
 
-pub(super) type Active = SmallVec<[usize; 2]>;
+pub(super) type Active = ArmRows;
 pub(super) type Outputs<'a> = SmallVec<[Leaf<'a>; 1]>;
+
+// Lane numbers results from zero even when it borrows a selection.
+// Destinations stay in the surrounding file/domain's coordinates.
+pub(super) enum Candidates {
+    Dense(usize),
+    Rows(Destinations),
+}
+
+impl Candidates {
+    // The branch schedule supplies OrderedRows and register selections
+    // only filter file order. Thus a full-length selection is identity.
+    pub(super) fn ordered(rows: usize, selected: Option<&Rc<[usize]>>) -> Self {
+        debug_assert!(selected.is_none_or(|at| {
+            at.is_sorted_by(|a, b| a < b) && at.last().is_none_or(|&i| i < rows)
+        }));
+        match selected {
+            Some(at) if at.len() != rows => Self::Rows(Destinations::Shared(at.clone())),
+            _ => Self::Dense(rows),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(n) => *n,
+            Self::Rows(at) => at.len(),
+        }
+    }
+
+    fn selection(&self) -> Option<&[usize]> {
+        match self {
+            Self::Dense(_) => None,
+            Self::Rows(at) => Some(at),
+        }
+    }
+
+    // A prior split already owns the survivor list. Compact it in place.
+    // On the first split keep the original selection until a row drops.
+    fn retain(&mut self, remaining: Option<usize>, mut keep: impl FnMut(usize, usize) -> bool) {
+        if let Self::Rows(Destinations::Selected(rows)) = self {
+            let mut local = 0;
+            rows.retain(|&mut row| {
+                let retain = keep(local, row);
+                local += 1;
+                retain
+            });
+            return;
+        }
+        let n = self.len();
+        let at = self.selection();
+        let row = |i| at.map_or(i, |a| a[i]);
+        let Some(first) = (0..n).find(|&i| !keep(i, row(i))) else {
+            return;
+        };
+        let mut live = Active::with_capacity(remaining.unwrap_or(first));
+        live.extend((0..first).map(row));
+        for i in first + 1..n {
+            let dest = row(i);
+            if keep(i, dest) {
+                live.push(dest);
+            }
+        }
+        if !live.is_empty() {
+            Census::domain("choice survivor rows", live.len(), size_of::<usize>());
+        }
+        *self = Self::Rows(live.into());
+    }
+}
+
+pub(super) type Groups = SmallVec<[(usize, Candidates); 2]>;
+
+pub(super) enum Decisions {
+    Rows(Hits),
+    Groups(Groups),
+}
+
+impl Decisions {
+    // A member predicate failure can revoke winners from an earlier
+    // arm. Recover row coordinates only on that exceptional path.
+    pub(super) fn into_hits(self, count: usize) -> Hits {
+        match self {
+            Self::Rows(hits) => hits,
+            Self::Groups(groups) => {
+                let mut hits = Hits::empty(true, count);
+                for (arm, rows) in groups {
+                    let at = rows.selection();
+                    for i in 0..rows.len() {
+                        hits.push(at.map_or(i, |a| a[i]), arm);
+                    }
+                }
+                hits
+            }
+        }
+    }
+}
+
+impl Compute {
+    fn result<'a>(&self, rows: usize, leaves: Outputs<'a>) -> Data<'a> {
+        if self.outputs.is_empty() {
+            Data::one(
+                Arc::from(""),
+                leaves
+                    .into_iter()
+                    .last()
+                    .unwrap_or_else(|| Leaf::nulls(rows)),
+            )
+        } else {
+            Data::from_fields(rows, self.outputs.iter().cloned().zip(leaves).collect())
+        }
+    }
+}
 
 // A direct table path has no local scope or root reads. The header may
 // borrow a typed field, but a member, missing path or unsupported storage
@@ -50,6 +162,7 @@ impl<'d, 'a> PathProbe<'d, 'a> {
         kernel: &mut Kernel<'_, 'a>,
         rows: &[usize],
         stage: usize,
+        capture: &Capture<'_>,
     ) -> Leaf<'a> {
         debug_assert!(!rows.is_empty());
         let selection = (rows.len() != self.input.rows).then_some(rows);
@@ -59,7 +172,7 @@ impl<'d, 'a> PathProbe<'d, 'a> {
                 self.input,
                 selection,
                 stage,
-                false,
+                capture,
                 None,
                 Some(&self.positions),
             )
@@ -99,24 +212,335 @@ impl<'a> Evaluation<'a> {
         }
     }
 
-    pub(super) fn boolean(&self, row: usize) -> bool {
+    // Lane can change the physical result between issues (including a
+    // mixed or singleton selection). Bind only this completed result.
+    pub(super) fn predicate(&self) -> Predicate<'_, 'a> {
+        let leaf = match self {
+            Self::Cell(Variable::Bool(value)) => return Predicate::Cell(Some(*value)),
+            Self::Cell(_) => return Predicate::Cell(None),
+            Self::Columns(values) => &values[0],
+        };
+        let column = match leaf {
+            Leaf::Typed(array) => array.column(),
+            Leaf::Input(input) => input.column,
+            _ => return Predicate::Indirect(leaf),
+        };
+        let Values::Bool { bits, offset } = column.values else {
+            return Predicate::Indirect(leaf);
+        };
+        // Discard complete leading words once. Even an offset beyond
+        // the buffer then reads as zero, including in Bits::word.
+        fn window(bits: &[u64], offset: usize) -> (&[u64], usize) {
+            (bits.get(offset / 64..).unwrap_or_default(), offset % 64)
+        }
+        let (bits, offset) = window(bits, offset);
+        Census::domain("predicate boolean bits", leaf.len(), 0);
+        Predicate::Bits {
+            bits,
+            offset,
+            valid: column.validity.map(|(bits, offset)| window(bits, offset)),
+        }
+    }
+}
+
+pub(super) enum Predicate<'s, 'a> {
+    Bits {
+        bits: &'s [u64],
+        offset: usize,
+        valid: Option<(&'s [u64], usize)>,
+    },
+    Cell(Option<bool>),
+    Indirect(&'s Leaf<'a>),
+}
+
+impl Predicate<'_, '_> {
+    // Row is the compact result ordinal, never the caller's destination.
+    // Only a required boolean distinguishes a cast failure from a miss.
+    #[inline]
+    pub(super) fn get(&self, row: usize, required: bool) -> Option<bool> {
         match self {
-            Self::Cell(value) => matches!(value, Variable::Bool(_)),
-            Self::Columns(values) => {
-                values[0].read().shape(row) == crate::compiled::leaf::Shape::Boolean
+            Self::Bits {
+                bits,
+                offset,
+                valid,
+            } => valid
+                .is_none_or(|(mask, at)| Bits::get(mask, at + row))
+                .then(|| Bits::get(bits, offset + row)),
+            Self::Cell(value) => {
+                debug_assert_eq!(row, 0);
+                // A failed unary cast never consumed a truth value.
+                if !required || value.is_some() {
+                    Census::domain("Lane predicate cell", 1, 0);
+                }
+                *value
+            }
+            Self::Indirect(leaf) => leaf.boolean(row),
+        }
+    }
+
+    #[inline]
+    fn passes(&self, row: usize) -> bool {
+        self.get(row, false) == Some(true)
+    }
+
+    // Size both sides of a split without scanning dynamic cells twice.
+    fn count(&self, rows: usize) -> Option<usize> {
+        let Self::Bits {
+            bits,
+            offset,
+            valid,
+        } = self
+        else {
+            return None;
+        };
+        Some(
+            (0..rows)
+                .step_by(64)
+                .map(|i| {
+                    let mut word = Bits::word(bits, offset + i, rows - i);
+                    if let Some((mask, at)) = valid {
+                        word &= Bits::word(mask, at + i, 64);
+                    }
+                    word.count_ones() as usize
+                })
+                .sum(),
+        )
+    }
+
+    // Assertions already own an output mask. Copy whole words directly
+    // into that mask, with independent value and validity bit offsets.
+    fn mask(&self, rows: usize) -> Vec<u64> {
+        let Self::Bits {
+            bits,
+            offset,
+            valid,
+        } = self
+        else {
+            return Bits::of(rows, |row| self.passes(row));
+        };
+        let mut out = Bits::window(bits, *offset, rows);
+        if let Some((mask, at)) = valid {
+            for (i, word) in out.iter_mut().enumerate() {
+                *word &= Bits::word(mask, at + i * 64, 64);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod predicate_tests {
+    use super::*;
+    use crate::compiled::leaf::Store;
+    use inspect::ColumnEvent::Domain;
+
+    #[test]
+    fn singleton_handoff_preserves_typed_nulls_and_selected_failure_coordinates() {
+        let columns = Columns::new(3).column(
+            "x",
+            Column::with_validity(Values::I64(&[17, 0, 4]), &[0b110], 0),
+        );
+        let data = Data::input(&columns);
+        let read = Expression::from(
+            LaneProgram::standard("x")
+                .unwrap()
+                .specialize_columns(&columns)
+                .unwrap(),
+        );
+        let divide = Expression::from(LaneProgram::standard("12 / (x == 0 ? 1 + {} : x)").unwrap());
+        for trace in [false, true] {
+            let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+            let context = EvaluationContext::default();
+            let mut faults = Faults::empty(3);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, false);
+            for (code, row, expected) in [
+                (&divide, 2, Some(3)),
+                (&read, 0, None),
+                (&divide, 1, None),
+                (&divide, 2, Some(3)),
+            ] {
+                inspect::take_vectors();
+                inspect::record_columns();
+                let result =
+                    kernel.eval_bound(code, &data, Some(&[row]), 7, &Capture::Commit, None);
+                let work = inspect::columns();
+                assert_eq!(inspect::take_vectors(), (1, 1));
+                assert_eq!(
+                    work.contains(&Domain("Lane direct scalar", 1)),
+                    expected.is_some(),
+                    "{work:?}"
+                );
+                match (expected, result) {
+                    (Some(n), Evaluation::Cell(value)) => assert_eq!(value.to_value(), n),
+                    (None, Evaluation::Columns(leaves)) => {
+                        let column = leaves[0].materialize_lane_column();
+                        assert!(!column.valid(0));
+                        assert!(matches!(column.variable(0), Variable::Null));
+                    }
+                    _ => panic!("unexpected scalar delivery at row {row}"),
+                }
+            }
+            assert_eq!(faults.count(), 1);
+            assert_eq!(faults[1].as_ref().unwrap().stage, 7);
+        }
+    }
+
+    #[test]
+    fn predicates_borrow_independent_windows_and_trim_the_assertion_tail() {
+        let rows = 131;
+        let values = Bits::of(69 + rows + 64, |i| i % 3 != 1);
+        let valid = Bits::of(127 + rows + 64, |i| i % 5 != 2);
+        let input = Leaf::input(
+            Column::with_validity(
+                Values::Bool {
+                    bits: &values,
+                    offset: 69,
+                },
+                &valid,
+                127,
+            ),
+            rows,
+        );
+        let typed = Leaf::typed(Array::parts(
+            Store::Bool(Bits::window(&values, 69, rows)),
+            Some(Bits::window(&valid, 127, rows)),
+            rows,
+        ));
+        for leaf in [input, typed] {
+            let result = Evaluation::Columns(Outputs::from_buf([leaf]));
+            inspect::record_columns();
+            let test = result.predicate();
+            let expected = |i: usize| ((127 + i) % 5 != 2).then_some((69 + i) % 3 != 1);
+            for i in (0..rows).chain([130, 63, 0, 63]) {
+                assert_eq!(test.get(i, true), expected(i));
+            }
+            assert_eq!(
+                test.mask(rows),
+                Bits::of(rows, |i| expected(i) == Some(true))
+            );
+            assert_eq!(
+                test.count(rows),
+                Some((0..rows).filter(|&i| expected(i) == Some(true)).count())
+            );
+            assert_eq!(
+                inspect::columns(),
+                vec![Domain("predicate boolean bits", rows)]
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_first_hits_materialize_only_after_the_first_dense_miss() {
+        let expr = || Expression::from(LaneProgram::standard("flag").unwrap());
+        let choice = Choice {
+            tests: vec![Test::Expr(expr()), Test::Always],
+            values: vec![Some(expr()), Some(expr())],
+            invalid_values: Vec::new(),
+            output: Some("v".into()),
+            first: true,
+            suppress: false,
+        };
+        for mixed in [false, true] {
+            let input = Leaf::Any(Rc::from([
+                Variable::Bool(true),
+                Variable::Bool(true),
+                if mixed {
+                    Variable::Null
+                } else {
+                    Variable::Bool(true)
+                },
+                Variable::Bool(true),
+            ]));
+            let mut runner = LaneRunner::new();
+            let context = EvaluationContext::default();
+            let mut failures = Faults::empty(4);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut failures, false, false);
+            inspect::record_columns();
+            let (decisions, _) = kernel.decide(
+                &choice,
+                4,
+                Candidates::Dense(4),
+                plan::ChoiceDelivery::Groups,
+                |_, _, selection, arm, _| {
+                    assert!(selection.is_none());
+                    assert_eq!(arm, 0);
+                    Evaluation::Columns(Outputs::from_buf([input.clone()]))
+                },
+            );
+            let Decisions::Groups(groups) = decisions else {
+                panic!("unexpected row hits");
+            };
+            let log = inspect::columns();
+            if mixed {
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0].1.selection().unwrap(), [0, 1, 3]);
+                assert_eq!(groups[1].1.selection().unwrap(), [2]);
+                assert!(log.contains(&Domain("choice selected rows", 3)));
+            } else {
+                assert!(matches!(groups.as_slice(), [(0, Candidates::Dense(4))]));
+                assert!(!log.iter().any(|e| matches!(
+                    e,
+                    Domain("choice selected rows" | "choice survivor rows", _)
+                )));
             }
         }
     }
 
-    pub(super) fn truthy(&self, row: usize) -> bool {
-        match self {
-            Self::Cell(value) => {
-                debug_assert_eq!(row, 0);
-                Census::domain("Lane predicate cell", 1, 0);
-                matches!(value, Variable::Bool(true))
-            }
-            Self::Columns(values) => values[0].truthy(row),
+    #[test]
+    fn sparse_predicates_keep_false_distinct_from_hidden_and_mixed_cells() {
+        let dict = Column::with_validity(
+            Values::Bool {
+                bits: &[0b1010],
+                offset: 1,
+            },
+            &[3],
+            0,
+        );
+        let values = Leaf::input(
+            Column::new(Values::Dict {
+                keys: &[0, 1, 2, -1, 0],
+                values: Dictionary::Column(&dict),
+            }),
+            5,
+        );
+        let sparse = Leaf::scattered(
+            Leaf::masked(values, &Rc::from([0b01111])),
+            Rc::from([3, 65, 127, 129, 255]),
+            256,
+        );
+        let picked = sparse.borrow_rows(&Rc::from([65, 3, 65, 3, 0, 127, 129, 255]));
+        let mixed = Leaf::Any(Rc::from([Variable::Number(1.into()), Variable::Null]));
+        let selected = Leaf::stitched(
+            vec![picked, mixed],
+            Rc::from([
+                (0, 0),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (0, 4),
+                (0, 5),
+                (0, 6),
+                (0, 7),
+                (1, 0),
+                (1, 1),
+            ]),
+        );
+        let result = Evaluation::Columns(Outputs::from_buf([selected]));
+        inspect::record_columns();
+        let test = result.predicate();
+        for i in 0..10 {
+            assert_eq!(test.get(i, true), (i < 4).then_some(i % 2 == 1));
         }
+        assert_eq!(test.mask(10), [0b1010]);
+        assert!(!inspect::columns().iter().any(|event| {
+            matches!(
+                event,
+                Domain(
+                    "predicate boolean bits" | "full scatter" | "dense gather",
+                    _
+                )
+            )
+        }));
     }
 }
 
@@ -150,12 +574,20 @@ pub(super) enum Inputs<'k, 'a> {
     Rows,
 }
 
+// Only a matching scatter proves that the ordinal slice is already a
+// compact operand domain. Other fields can then borrow those same indices.
+enum Projection<'k, 'a> {
+    Column(&'k Leaf<'a>),
+    Gather(Rc<[usize]>),
+}
+
 impl<'k, 'a> Inputs<'k, 'a> {
     // A direct column never requires an offset directory, a structural
     // receiver or a return adapter. Native dictionaries can hide lists.
     fn direct(self, index: usize, program: &Expression) -> bool {
         match self.get(index) {
-            Leaf::Any(_) => true,
+            Leaf::Any(_) | Leaf::Joined(_) => true,
+            Leaf::Masked(mask) => matches!(mask.parts().0, Leaf::Joined(_)),
             leaf @ Leaf::Typed(_) => {
                 !leaf.immutable_scalar_list()
                     || !matches!(program.record_use(index), expression::RecordUse::Return(_))
@@ -169,6 +601,10 @@ impl<'k, 'a> Inputs<'k, 'a> {
                         ..
                     }
             ),
+            Leaf::Picked(pick) => {
+                let source = pick.parts().0;
+                !program.length_only(index) && source.flat_operand(source.len())
+            }
             _ => false,
         }
     }
@@ -190,23 +626,59 @@ impl<'k, 'a> Inputs<'k, 'a> {
         }
     }
 
-    fn gather(self, index: usize, program: &Expression) -> bool {
-        if self
-            .register(index)
-            .is_some_and(|(file, reg)| file.deferred(reg))
-        {
-            return true;
-        }
-        let field = self.get(index);
-        match program.record_use(index) {
-            expression::RecordUse::Return(_) => false,
-            expression::RecordUse::View | expression::RecordUse::Lookup
-                if matches!(field, Leaf::Object(_)) =>
+    fn projection(
+        self,
+        program: &Expression,
+        width: usize,
+        rows: usize,
+        at: &[usize],
+        lengths: bool,
+    ) -> Option<Projection<'k, 'a>> {
+        use expression::RecordUse;
+        let mut gather = false;
+        let mut flat = true;
+        let mut shared = None;
+        for index in 0..width {
+            if self
+                .register(index)
+                .is_some_and(|(file, reg)| file.deferred(reg))
             {
-                false
+                gather = true;
+                continue;
             }
-            _ => field.structural() && !program.length_only(index),
+            let field = self.get(index);
+            if matches!(field, Leaf::Scattered(_)) && field.len() == rows {
+                if let Some((positions, inner)) = field.compact_operand(at) {
+                    if width == 1 {
+                        return Some(Projection::Column(inner));
+                    }
+                    shared = Some(positions);
+                    continue;
+                }
+            }
+            if width > 1 && flat {
+                flat = field.flat_operand(rows);
+            }
+            gather |= match program.record_use(index) {
+                RecordUse::Return(_) => false,
+                RecordUse::View | RecordUse::Lookup if matches!(field, Leaf::Object(_)) => false,
+                _ => field.structural() && !program.length_only(index),
+            };
         }
+        // Keep the normal adapters for mixed receivers unless they were
+        // already going to project the issue. Their identity and length
+        // guards must never be decided by a neighbouring scalar.
+        if let Some(positions) = shared.filter(|_| gather || flat) {
+            return Some(Projection::Gather(positions.clone()));
+        }
+        if gather
+            && (at.is_sorted_by(|a, b| a < b)
+                || lengths && program.gather_lengths(|i| self.primitive(i)))
+        {
+            Census::domain("record selected rows", at.len(), 0);
+            return Some(Projection::Gather(Rc::from(at)));
+        }
+        None
     }
 
     fn pending_lengths(self, program: &Expression, width: usize) -> bool {
@@ -267,7 +739,7 @@ struct Invocation<'s, 'a> {
     inputs: Inputs<'s, 'a>,
     scopes: &'s Scopes<'s>,
     stage: usize,
-    suppress: bool,
+    capture: &'s Capture<'s>,
     width: usize,
     count: usize,
     sites: &'s [Binding],
@@ -404,6 +876,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         self.bound = step
             .inputs
             .as_deref()
+            .filter(|layout| layout.registers())
             .map(|layout| (layout, layout.bind(data, scratch)));
     }
 
@@ -464,8 +937,14 @@ impl<'k, 'a> Kernel<'k, 'a> {
         }
     }
 
-    pub fn fail(&mut self, row: usize, stage: usize, err: IsolateError) {
-        self.failures.record(row, || {
+    pub(super) fn fail(
+        &mut self,
+        row: usize,
+        stage: usize,
+        err: IsolateError,
+        capture: &Capture<'_>,
+    ) {
+        capture.record(self.failures, row, || {
             Failure::new(stage, Reason::Evaluation(Rc::new(err)))
         });
     }
@@ -478,7 +957,8 @@ impl<'k, 'a> Kernel<'k, 'a> {
         stage: usize,
         suppress: bool,
     ) -> Outputs<'a> {
-        self.eval_bound(program, input, selection, stage, suppress, None)
+        let capture = Capture::suppression(suppress);
+        self.eval_bound(program, input, selection, stage, capture, None)
             .columns()
     }
 
@@ -489,18 +969,19 @@ impl<'k, 'a> Kernel<'k, 'a> {
         selection: Option<&[usize]>,
         stage: usize,
         value: Option<&Leaf<'a>>,
+        capture: &Capture<'_>,
     ) -> Evaluation<'a> {
         use expression::ReferenceRead;
         let Some(value) = value else {
-            return self.eval_bound(program, input, selection, stage, false, None);
+            return self.eval_bound(program, input, selection, stage, capture, None);
         };
         match program.reference() {
             ReferenceRead::Independent => {
-                self.eval_bound(program, input, selection, stage, false, None)
+                self.eval_bound(program, input, selection, stage, capture, None)
             }
             ReferenceRead::Column(slot) => {
                 let header = HeaderArgument { slot, value };
-                self.eval_bound(program, input, selection, stage, false, Some(header))
+                self.eval_bound(program, input, selection, stage, capture, Some(header))
             }
             ReferenceRead::Scope => {
                 Census::domain(
@@ -510,7 +991,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 );
                 let scope = input.local("$".into(), value.clone());
                 self.reference(value);
-                let result = self.eval_bound(program, &scope, selection, stage, false, None);
+                let result = self.eval_bound(program, &scope, selection, stage, capture, None);
                 // A member read or shared write may have populated slots
                 // tied to this temporary environment.
                 self.refresh(input);
@@ -525,7 +1006,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         input: &Data<'a>,
         selection: Option<&[usize]>,
         stage: usize,
-        suppress: bool,
+        capture: &Capture<'_>,
         header: Option<HeaderArgument<'_, 'a>>,
     ) -> Evaluation<'a> {
         // A bare name on a non-object can fault, while a path on the
@@ -560,7 +1041,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 let scope = header.map(|h| input.local("$".into(), h.value.clone()));
                 let input = scope.as_ref().unwrap_or(input);
                 if rows == 1 {
-                    return self.bind_eval(program, input, selection, stage, suppress, true);
+                    return self.bind_eval(program, input, selection, stage, capture, true);
                 }
                 let mut scoped = Vec::new();
                 let mut bound = Vec::new();
@@ -576,14 +1057,14 @@ impl<'k, 'a> Kernel<'k, 'a> {
                     })
                     .collect();
                 if bound.is_empty() {
-                    return self.bind_eval(program, input, selection, stage, suppress, true);
+                    return self.bind_eval(program, input, selection, stage, capture, true);
                 }
                 let typed = if program.record_roots() {
-                    self.regular(program, input, Some(&bound), stage, suppress, header)
+                    self.regular(program, input, Some(&bound), stage, capture, header)
                 } else {
-                    self.bind_eval(program, input, Some(&bound), stage, suppress, false)
+                    self.bind_eval(program, input, Some(&bound), stage, capture, false)
                 };
-                let other = self.bind_eval(program, input, Some(&scoped), stage, suppress, true);
+                let other = self.bind_eval(program, input, Some(&scoped), stage, capture, true);
                 return Evaluation::Columns(
                     typed
                         .columns()
@@ -594,7 +1075,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 );
             }
         }
-        self.regular(program, input, selection, stage, suppress, header)
+        self.regular(program, input, selection, stage, capture, header)
     }
 
     fn regular(
@@ -603,7 +1084,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         input: &Data<'a>,
         selection: Option<&[usize]>,
         stage: usize,
-        suppress: bool,
+        capture: &Capture<'_>,
         header: Option<HeaderArgument<'_, 'a>>,
     ) -> Evaluation<'a> {
         use expression::RecordAccess;
@@ -618,7 +1099,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                     scope.as_ref().unwrap_or(input),
                     selection,
                     stage,
-                    suppress,
+                    capture,
                     true,
                 );
             }
@@ -631,7 +1112,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                         positions,
                         Bound::gathered(at),
                         stage,
-                        suppress,
+                        capture,
                         header,
                     );
                 }
@@ -642,7 +1123,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
             input,
             selection,
             stage,
-            suppress,
+            capture,
             header,
             positions.as_deref(),
         )
@@ -655,7 +1136,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         input: &Data<'a>,
         selection: Option<&[usize]>,
         stage: usize,
-        suppress: bool,
+        capture: &Capture<'_>,
         header: Option<HeaderArgument<'_, 'a>>,
         positions: Option<&expression::Positions>,
     ) -> Evaluation<'a> {
@@ -680,10 +1161,10 @@ impl<'k, 'a> Kernel<'k, 'a> {
                         Inputs::Predicate(&file, args, header),
                         &Bound::blank(input.rows, selection),
                         stage,
-                        suppress,
+                        capture,
                     )
                 } else {
-                    args.evaluate(self, program, &file, selection, stage, suppress)
+                    args.evaluate(self, program, &file, selection, stage, capture)
                 };
                 Census::movement(
                     "register operand",
@@ -723,11 +1204,11 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 positions,
                 Bound::blank(input.rows, selection),
                 stage,
-                suppress,
+                capture,
                 header,
             );
         }
-        let result = self.bind_eval(program, input, selection, stage, suppress, false);
+        let result = self.bind_eval(program, input, selection, stage, capture, false);
         if program.shared() {
             self.refresh(input);
         }
@@ -742,7 +1223,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         positions: &expression::Positions,
         scopes: Scopes<'_>,
         stage: usize,
-        suppress: bool,
+        capture: &Capture<'_>,
         header: Option<HeaderArgument<'_, 'a>>,
     ) -> Evaluation<'a> {
         // Project both mixed scope reads and sparse record fields before
@@ -769,7 +1250,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                     positions,
                     Bound::gathered(rows),
                     stage,
-                    suppress,
+                    capture,
                     header,
                 );
             }
@@ -778,7 +1259,23 @@ impl<'k, 'a> Kernel<'k, 'a> {
             .source()
             .filter(|_| !positions.is_empty())
             .map(Rc::<[usize]>::from);
-        let leaves: SmallVec<[Leaf<'a>; 4]> = program
+        let leaves = self.operands(program, input, positions, picked, header);
+        if header.is_some() {
+            let rows = scopes.subset().map_or(scopes.len(), <[usize]>::len);
+            Census::domain("table predicate fields", rows, 0);
+        }
+        self.evaluate(program, Inputs::Fields(&leaves), &scopes, stage, capture)
+    }
+
+    fn operands(
+        &self,
+        program: &Expression,
+        input: &Data<'a>,
+        positions: &expression::Positions,
+        picked: Option<Rc<[usize]>>,
+        header: Option<HeaderArgument<'_, 'a>>,
+    ) -> SmallVec<[Leaf<'a>; 4]> {
+        program
             .reads()
             .zip(positions.iter())
             .enumerate()
@@ -813,12 +1310,54 @@ impl<'k, 'a> Kernel<'k, 'a> {
                     )
                 }
             })
-            .collect();
-        if header.is_some() {
-            let rows = scopes.subset().map_or(scopes.slice().len(), <[usize]>::len);
-            Census::domain("table predicate fields", rows, 0);
+            .collect()
+    }
+
+    // Admission has already checked the actual argument and selected
+    // rows. A sole compute consumes that entire domain in operand order.
+    pub(super) fn field_call(
+        &mut self,
+        op: &Compute,
+        data: &mut Data<'a>,
+        dates: Option<dates::Bound<'_>>,
+    ) -> observation::Writes<'a> {
+        let program = &op.program;
+        let rows = data.rows;
+        let mut leaves = self.operands(program, data, &program.positions(data), None, None);
+        if let Some(dates) = dates {
+            registers::argument(op, rows, leaves.len(), "inline child");
+            dates.visit(leaves.len(), |i| {
+                use crate::compiled::shred::Normalizer;
+                if !Normalizer::may_convert(&leaves[i]) {
+                    return false;
+                }
+                Census::domain("child argument rows normalized", rows, 0);
+                Normalizer::normalize(&mut leaves[i]);
+                true
+            });
         }
-        self.evaluate(program, Inputs::Fields(&leaves), &scopes, stage, suppress)
+        Census::domain("call field issue", rows, 0);
+        let values = self
+            .evaluate(
+                program,
+                Inputs::Fields(&leaves),
+                &Bound::blank(rows, None),
+                0,
+                &Capture::Commit,
+            )
+            .columns();
+        #[cfg(test)]
+        inspect::column(inspect::ColumnEvent::FieldIssue {
+            reads: leaves.len(),
+            writes: values.len(),
+            rows,
+        });
+        let mut writes = observation::Writes::default();
+        if self.trace {
+            writes.raw = values.clone();
+        }
+        *data = op.result(rows, values);
+        writes
     }
 
     pub(super) fn bind_eval(
@@ -827,7 +1366,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         input: &Data<'a>,
         selection: Option<&[usize]>,
         stage: usize,
-        suppress: bool,
+        capture: &Capture<'_>,
         dynamic: bool,
     ) -> Evaluation<'a> {
         debug_assert!(dynamic || !program.record_roots());
@@ -854,7 +1393,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 &program.positions(input),
                 scopes,
                 stage,
-                suppress,
+                capture,
                 None,
             );
         }
@@ -883,7 +1422,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
             Bound::blank(input.rows, selection)
         };
         if dynamic || program.mutable() {
-            self.evaluate(program, Inputs::Rows, &scopes, stage, suppress)
+            self.evaluate(program, Inputs::Rows, &scopes, stage, capture)
         } else {
             self.fields(
                 program,
@@ -891,7 +1430,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 &program.positions(input),
                 scopes,
                 stage,
-                suppress,
+                capture,
                 None,
             )
         }
@@ -905,9 +1444,9 @@ impl<'k, 'a> Kernel<'k, 'a> {
         inputs: Inputs<'_, 'a>,
         scopes: &Scopes<'_>,
         stage: usize,
-        suppress: bool,
+        capture: &Capture<'_>,
     ) -> Evaluation<'a> {
-        let rows = scopes.slice().len();
+        let rows = scopes.len();
         let selection = scopes.subset();
         let count = selection.map_or(rows, <[usize]>::len);
         // An empty site slice is Lane's row convention. Unnamed operations
@@ -920,30 +1459,37 @@ impl<'k, 'a> Kernel<'k, 'a> {
             }
         };
         let lengths = inputs.pending_lengths(program, width);
-        if let Some(at) =
-            selection.filter(|at| scopes.source().is_none() && (at.len() < rows || lengths))
-        {
-            // Decide before resolving any indirect register. A later arm
-            // may reference the same version on a different subset, so
-            // never install a compact decode in its dense register.
-            if (at.is_sorted_by(|a, b| a < b)
-                || lengths && program.gather_lengths(|i| inputs.primitive(i)))
-                && (0..width).any(|i| inputs.gather(i, program))
-            {
-                let picks = Rc::<[usize]>::from(at);
-                let fields: SmallVec<[Leaf<'a>; 4]> = (0..width)
-                    .map(|i| inputs.projected(i, Some(&picks), program))
-                    .collect();
-                Census::domain("record selected rows", count, 0);
-                return self.evaluate(
-                    program,
-                    Inputs::Fields(&fields),
-                    &Bound::gathered(at),
-                    stage,
-                    suppress,
-                );
-            }
-        }
+        // Decide before resolving indirect registers. Only this issue sees
+        // compact operands. Dense versions, return ranks and observation
+        // keep caller coordinates even if a later arm narrows the mask.
+        let projection = selection
+            .filter(|at| scopes.source().is_none() && (at.len() < rows || lengths))
+            .and_then(|at| {
+                inputs
+                    .projection(program, width, rows, at, lengths)
+                    .map(|projection| (at, projection))
+            });
+        let projected: SmallVec<[Leaf<'a>; 4]>;
+        let gathered;
+        let (inputs, scopes, lengths) = if let Some((at, projection)) = projection {
+            let fields = match projection {
+                Projection::Column(inner) => {
+                    Census::domain("compact operand rows", count, 0);
+                    std::slice::from_ref(inner)
+                }
+                Projection::Gather(picks) => {
+                    projected = (0..width)
+                        .map(|i| inputs.projected(i, Some(&picks), program))
+                        .collect();
+                    projected.as_slice()
+                }
+            };
+            gathered = Bound::gathered(at);
+            (Inputs::Fields(fields), &gathered, false)
+        } else {
+            (inputs, scopes, lengths)
+        };
+        let rows = scopes.len();
         if program.record_roots() {
             if width == 0 {
                 Census::domain("root scope rows", count, 0);
@@ -977,7 +1523,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
             inputs,
             scopes,
             stage,
-            suppress,
+            capture,
             width,
             count,
             sites,
@@ -1011,7 +1557,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
             count,
             ..
         } = call;
-        let rows = scopes.slice().len();
+        let rows = scopes.len();
         let selection = scopes.subset();
         // Proven lengths need only parent offsets and validity. Bind those
         // before discovering record layouts or assembling item columns.
@@ -1083,22 +1629,41 @@ impl<'k, 'a> Kernel<'k, 'a> {
                     Census::domain("scalar list results forwarded", count, 0);
                     Some(RecordBinding::Return)
                 }
+                (RecordUse::Return(_), Leaf::Stitched(_))
+                    if width == 1
+                        && selection.is_none()
+                        && domain::IndexedReturn::cold_join(
+                            leaf,
+                            self.runner.active_packed_owner(),
+                        )
+                        .is_some() =>
+                {
+                    Census::domain("joined list results forwarded", count, 0);
+                    Some(RecordBinding::Return)
+                }
                 _ => None,
             };
             if let Some(binding) = borrowed {
                 objects.push((i, binding));
                 continue;
             }
-            let point = if program.indexed_return() == Some(i) && selection.is_none() {
-                domain::IndexedReturn::bind(leaf, self.runner.active_packed_owner())
-            } else {
-                None
-            };
-            if let Some(view) = point {
-                if let Some(parents) = ListParents::bind(leaf) {
+            if program.indexed_return() == Some(i) {
+                let point = if selection.is_none() {
+                    domain::IndexedReturn::bind(leaf, self.runner.active_packed_owner())
+                } else {
+                    None
+                };
+                if let Some((view, parents)) = point {
                     indexed = Some((i, view));
                     let child = parents.empty_items();
                     offsets.push((i, parents, child));
+                    continue;
+                }
+                if leaf.joined_lists().is_some() {
+                    // Retention deliberately left this operand structural.
+                    // A late loan, repeated directory, sparse issue or
+                    // overflow needs one shared cell for both sites.
+                    parents.push(i);
                     continue;
                 }
             }
@@ -1423,7 +1988,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
             inputs,
             scopes,
             stage,
-            suppress,
+            capture,
             count,
             sites,
             ..
@@ -1445,7 +2010,6 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 }
             }
         }
-        let mut outs = Outs::take();
         let failures = &mut *self.failures;
         let projected = scopes
             .source()
@@ -1456,27 +2020,38 @@ impl<'k, 'a> Kernel<'k, 'a> {
             });
         let returning = !objects.is_empty() && !program.record_returns().is_empty();
         let mut valid = None;
-        self.runner.evaluate_records(
+        let mut scratch: Option<Outs> = None;
+        let slot = &mut scratch;
+        #[cfg(test)]
+        super::inspect::vector(count);
+        let cell = self.runner.evaluate_record_result(
             code,
             projected.as_ref().unwrap_or(self.context),
-            scopes.slice(),
+            scopes.records(),
             columns,
             sites,
             objects,
             selection,
-            &mut outs,
+            !returning,
+            move || {
+                let destination = slot;
+                &mut **destination.insert(Outs::take())
+            },
             |local, at, error| {
                 if returning {
                     Bits::set(valid.get_or_insert_with(|| Bits::ones(count)), local, false);
                 }
-                if !suppress {
-                    failures.record(scopes.caller(local), || {
-                        let err = IsolateError::VMError { source: error.vm() };
-                        Failure::new(stage.saturating_add(at), Reason::Evaluation(Rc::new(err)))
-                    });
-                }
+                capture.record(failures, scopes.caller(local), || {
+                    let err = IsolateError::VMError { source: error.vm() };
+                    Failure::new(stage.saturating_add(at), Reason::Evaluation(Rc::new(err)))
+                });
             },
         );
+        if let Some(value) = cell {
+            Census::domain("Lane direct scalar", 1, 0);
+            return Evaluation::Cell(value);
+        }
+        let mut outs = scratch.expect("Lane column output");
         if !returning {
             return Evaluation::extract(&mut outs);
         }
@@ -1532,33 +2107,86 @@ impl<'k, 'a> Kernel<'k, 'a> {
         }
     }
 
-    fn choose(&mut self, choice: &Choice, input: &Data<'a>) -> (Hits, Vec<Vec<u8>>) {
-        let mut hits = Hits::empty(choice.first, input.rows);
-        let active = self.active(input.rows);
-        let passes = self.route(
+    fn choose(
+        &mut self,
+        choice: &Choice,
+        input: &Data<'a>,
+        delivery: plan::ChoiceDelivery,
+    ) -> (Decisions, Vec<Vec<u8>>) {
+        let active = if self.failures.any() {
+            Candidates::Rows(self.active(input.rows).into())
+        } else {
+            Candidates::Dense(input.rows)
+        };
+        self.decide(
             choice,
             input.rows,
             active,
-            self.enhanced,
-            |kernel, program, rows, arm, suppress| {
-                kernel.eval_bound(program, input, Some(rows), arm, suppress, None)
+            delivery,
+            |kernel, program, rows, arm, capture| {
+                kernel.eval_bound(program, input, rows, arm, capture, None)
             },
-            |row, arm| hits.push(row, arm),
-        );
-        (hits, passes)
+        )
     }
 
-    // The register schedule writes directly to edge masks. Observed and
-    // value-producing choices record the same decisions in row coordinates.
+    pub(super) fn decide(
+        &mut self,
+        choice: &Choice,
+        rows: usize,
+        active: Candidates,
+        delivery: plan::ChoiceDelivery,
+        evaluate: impl FnMut(
+            &mut Self,
+            &Expression,
+            Option<&[usize]>,
+            usize,
+            &Capture<'_>,
+        ) -> Evaluation<'a>,
+    ) -> (Decisions, Vec<Vec<u8>>) {
+        let group = matches!(delivery, plan::ChoiceDelivery::Groups) && !self.trace;
+        let mut hits = (!group).then(|| Hits::empty(choice.first, rows));
+        let (groups, passes) = self.route(
+            choice,
+            rows,
+            active,
+            self.enhanced,
+            evaluate,
+            hits.as_mut().map(|h| move |row, arm| h.push(row, arm)),
+        );
+        let decisions = match hits {
+            Some(hits) => Decisions::Rows(hits),
+            None => Decisions::Groups(groups),
+        };
+        (decisions, passes)
+    }
+
+    // Route directly into edge masks or row hits when requested. Otherwise
+    // keep winners in declaration order, ready for the value issues.
     pub(super) fn route(
         &mut self,
         choice: &Choice,
         rows: usize,
-        mut active: Active,
+        mut active: Candidates,
         diagnostics: bool,
-        mut evaluate: impl FnMut(&mut Self, &Expression, &[usize], usize, bool) -> Evaluation<'a>,
-        mut hit: impl FnMut(usize, usize),
-    ) -> Vec<Vec<u8>> {
+        mut evaluate: impl FnMut(
+            &mut Self,
+            &Expression,
+            Option<&[usize]>,
+            usize,
+            &Capture<'_>,
+        ) -> Evaluation<'a>,
+        mut hit: Option<impl FnMut(usize, usize)>,
+    ) -> (Groups, Vec<Vec<u8>>) {
+        let mut groups = Groups::new();
+        let initial = match &active {
+            Candidates::Dense(_) => "choice dense rows",
+            Candidates::Rows(Destinations::Shared(_)) => "choice borrowed rows",
+            Candidates::Rows(Destinations::Selected(_)) => "choice filtered rows",
+        };
+        Census::domain(initial, active.len(), 0);
+        if hit.is_none() {
+            Census::domain("choice grouped rows", active.len(), 0);
+        }
         let mut passes = if diagnostics {
             observation::movement(
                 "trace choice passes",
@@ -1573,6 +2201,7 @@ impl<'k, 'a> Kernel<'k, 'a> {
         // diagnose. The extra probes cannot draw or write, so an ordinal
         // list suffices and needs no full-mask scan on each arm.
         let mut skipped = Active::new();
+        let capture = Capture::suppression(choice.suppress);
 
         for (arm, test) in choice.tests.iter().enumerate() {
             // Extra diagnostics can read only untouched rows of a pure
@@ -1585,15 +2214,17 @@ impl<'k, 'a> Kernel<'k, 'a> {
                         }
                     }
                     Test::Expr(program) if program.diagnostic() => {
-                        let vals = evaluate(self, program, &skipped, arm, true);
+                        let vals = evaluate(self, program, Some(&skipped), arm, &Capture::Ignore);
+                        let predicate = vals.predicate();
                         for (j, &r) in skipped.iter().enumerate() {
-                            passes[r][arm] = vals.truthy(j) as u8;
+                            passes[r][arm] = predicate.passes(j) as u8;
                         }
                     }
                     _ => {}
                 }
             }
-            if active.is_empty() {
+            let n = active.len();
+            if n == 0 {
                 if skipped.is_empty() {
                     break;
                 }
@@ -1604,7 +2235,9 @@ impl<'k, 'a> Kernel<'k, 'a> {
                 Test::Always => None,
                 Test::Invalid(message) => {
                     if !choice.suppress {
-                        for &row in &active {
+                        let at = active.selection();
+                        for i in 0..n {
+                            let row = at.map_or(i, |a| a[i]);
                             self.failures.record(row, || {
                                 Failure::new(arm, Reason::Message(message.clone()))
                             });
@@ -1613,36 +2246,72 @@ impl<'k, 'a> Kernel<'k, 'a> {
                     }
                     continue;
                 }
-                Test::Expr(p) => Some(evaluate(self, p, &active, arm, choice.suppress)),
+                Test::Expr(p) => Some(evaluate(self, p, active.selection(), arm, capture)),
             };
             let failed = self.failures.count() != prior;
-            let mut local = 0;
-            active.retain(|&mut row| {
+            let predicate = result.as_ref().map(Evaluation::predicate);
+            let winners = match &predicate {
+                _ if failed => None,
+                None => Some(n),
+                Some(p @ Predicate::Cell(_)) => Some(usize::from(p.passes(0))),
+                Some(p) if choice.first => p.count(n),
+                Some(_) => None,
+            };
+            if winners == Some(0) {
+                continue;
+            }
+            let value = hit.is_none() && choice.values.get(arm).is_some_and(Option::is_some);
+            if winners == Some(n) && choice.first && hit.is_none() {
+                if value {
+                    groups.push((arm, active));
+                }
+                break;
+            }
+            let mut selected = if value {
+                Active::with_capacity(winners.unwrap_or(0))
+            } else {
+                Active::new()
+            };
+            let all = winners == Some(n);
+            let narrow = (choice.first || failed) && arm + 1 < choice.tests.len();
+            // An indirect result has no cheap count. Leave an all-true
+            // dense prefix implicit until the first miss, reading each
+            // dynamic cell once. A full winner needs no gather or join.
+            let mut prefix = value && winners.is_none() && active.selection().is_none();
+            active.retain(winners.map(|yes| n - yes), |local, row| {
                 let success = !failed || self.failures[row].is_none();
-                let yes = success && result.as_ref().is_none_or(|leaf| leaf.truthy(local));
+                let yes = success && (all || predicate.as_ref().is_none_or(|p| p.passes(local)));
                 if yes {
-                    hit(row, arm);
+                    if let Some(hit) = &mut hit {
+                        hit(row, arm);
+                    } else if value && !prefix {
+                        selected.push(row);
+                    }
                     if diagnostics {
                         if choice.first {
                             skipped.push(row);
                         }
                         passes[row][arm] = 1;
                     }
+                } else if prefix {
+                    selected.extend(0..local);
+                    prefix = false;
                 }
-                local += 1;
-                success && !(yes && choice.first)
+                !narrow || success && !(yes && choice.first)
             });
+            if prefix {
+                groups.push((arm, Candidates::Dense(n)));
+                break;
+            }
+            if !selected.is_empty() {
+                Census::domain("choice selected rows", selected.len(), size_of::<usize>());
+                groups.push((arm, Candidates::Rows(selected.into())));
+            }
         }
-        passes
+        (groups, passes)
     }
 
-    pub(super) fn values(
-        &mut self,
-        choice: &Choice,
-        count: usize,
-        hits: &Hits,
-        mut evaluate: impl FnMut(&mut Self, &Expression, Option<&[usize]>, usize) -> Evaluation<'a>,
-    ) -> Leaf<'a> {
+    pub(super) fn groups(&mut self, choice: &Choice, count: usize, hits: &Hits) -> Groups {
         for (arm, message) in &choice.invalid_values {
             for i in 0..count {
                 if hits.row(i).first() == Some(arm) {
@@ -1654,62 +2323,66 @@ impl<'k, 'a> Kernel<'k, 'a> {
         }
         // A uniform choice already has its output coordinates. Allocate
         // per-arm selections only after the first different destination.
-        let mut choices = (0..count).map(|row| {
-            let arm = hits.row(row).first().copied().filter(|&arm| {
+        let selected = |row| {
+            hits.row(row).first().copied().filter(|&arm| {
                 choice.values.get(arm).is_some_and(Option::is_some) && self.failures[row].is_none()
-            });
-            (row, arm)
-        });
-        let first = choices.next().and_then(|(_, arm)| arm);
-        let Some(split) = choices.find(|&(_, arm)| arm != first) else {
-            let Some(arm) = first else {
-                return Leaf::nulls(count);
-            };
-            let program = choice.values[arm].as_ref().expect("selected value");
-            Census::domain("choice uniform rows", count, 0);
-            return evaluate(self, program, None, choice.tests.len() + arm)
-                .columns()
-                .remove(0);
+            })
         };
-        let mut selected: SmallVec<[Active; 4]> = SmallVec::new();
-        selected.resize_with(choice.values.len(), Active::new);
+        let first = (0..count).next().and_then(&selected);
+        let Some(split) = (1..count).find(|&i| selected(i) != first) else {
+            return first
+                .into_iter()
+                .map(|arm| (arm, Candidates::Dense(count)))
+                .collect();
+        };
+        let mut counts: SmallVec<[usize; 4]> = smallvec::smallvec![0; choice.values.len()];
         if let Some(arm) = first {
-            selected[arm].extend(0..split.0);
+            counts[arm] = split;
         }
-        for (row, arm) in std::iter::once(split).chain(choices) {
-            if let Some(arm) = arm {
-                selected[arm].push(row);
+        for arm in (split..count).filter_map(&selected) {
+            counts[arm] += 1;
+        }
+        let mut grouped: SmallVec<[Active; 4]> =
+            counts.into_iter().map(Active::with_capacity).collect();
+        if let Some(arm) = first {
+            grouped[arm].extend(0..split);
+        }
+        for row in split..count {
+            if let Some(arm) = selected(row) {
+                grouped[arm].push(row);
             }
         }
+        grouped
+            .into_iter()
+            .enumerate()
+            .filter_map(|(arm, rows)| {
+                (!rows.is_empty()).then(|| (arm, Candidates::Rows(rows.into())))
+            })
+            .collect()
+    }
+
+    pub(super) fn values(
+        &mut self,
+        choice: &Choice,
+        count: usize,
+        groups: Groups,
+        mut evaluate: impl FnMut(&mut Self, &Expression, Option<&[usize]>, usize) -> Evaluation<'a>,
+    ) -> Leaf<'a> {
         // Commit in declaration order, preserving the order of rows
         // inside each arm, even after a conditional writer narrowed it.
-        let mut parts = Vec::new();
-        let mut locations = Vec::new();
-        for (arm, rows) in selected.into_iter().enumerate() {
-            if rows.is_empty() {
-                continue;
-            }
+        let mut arms = Arms::with_capacity(groups.len());
+        for (arm, rows) in groups {
             let program = choice.values[arm].as_ref().expect("selected value");
-            let out = evaluate(self, program, Some(&rows), choice.tests.len() + arm)
+            let out = evaluate(self, program, rows.selection(), choice.tests.len() + arm)
                 .columns()
                 .remove(0);
-            // One shared mapping for disjoint arms. The default is a
-            // present null, including a matched arm with no value cell.
-            if parts.is_empty() {
-                parts.push(Leaf::nulls(1));
-                locations.resize(count, (0, 0));
-            }
-            for (i, row) in rows.into_iter().enumerate() {
-                locations[row] = (parts.len(), i);
-            }
-            parts.push(out);
+            let Candidates::Rows(destinations) = rows else {
+                Census::domain("choice uniform rows", count, 0);
+                return out;
+            };
+            arms.push((destinations, out));
         }
-        if parts.is_empty() {
-            Leaf::nulls(count)
-        } else {
-            Census::domain("choice output mapping", count, size_of::<(usize, usize)>());
-            Leaf::stitched(parts, locations.into())
-        }
+        Leaf::outcomes(count, arms)
     }
 
     pub(super) fn assertion(
@@ -1731,15 +2404,23 @@ impl<'k, 'a> Kernel<'k, 'a> {
             let prior = self.failures.count();
             let bits = match program {
                 Ok(program) => {
-                    let out = self.eval_bound(program, input, active.as_deref(), i, false, None);
+                    let out = self.eval_bound(
+                        program,
+                        input,
+                        active.as_deref(),
+                        i,
+                        &Capture::Commit,
+                        None,
+                    );
+                    let predicate = out.predicate();
                     if let Some(rows) = &active {
                         let mut bits = vec![0u64; n.div_ceil(64)];
                         for (at, &r) in rows.iter().enumerate() {
-                            Bits::set(&mut bits, r, out.truthy(at));
+                            Bits::set(&mut bits, r, predicate.passes(at));
                         }
                         bits
                     } else {
-                        Bits::of(n, |r| out.truthy(r))
+                        predicate.mask(n)
                     }
                 }
                 Err(message) => {
@@ -1872,8 +2553,8 @@ impl<'a> Picks<'a> {
         match &step.action.op {
             Op::Lookup(t) => Self::Table(t.select(kernel, data, step.plan.lookup)),
             Op::Choose(c) => {
-                let (hits, passes) = kernel.choose(c, data);
-                Self::Choice(hits, passes)
+                let (decisions, passes) = kernel.choose(c, data, plan::ChoiceDelivery::Rows);
+                Self::Choice(decisions.into_hits(data.rows), passes)
             }
             _ => Self::None,
         }
@@ -1906,6 +2587,15 @@ impl<'a> Picks<'a> {
 }
 
 impl<'a> Kernel<'_, 'a> {
+    fn choice_value(&mut self, choice: &Choice, data: &Data<'a>, groups: Groups) -> Leaf<'a> {
+        let value = self.values(choice, data.rows, groups, |k, p, rows, stage| {
+            k.eval_bound(p, data, rows, stage, &Capture::Commit, None)
+        });
+        #[cfg(test)]
+        super::inspect::committed();
+        value
+    }
+
     // Both a projected wave and an indexed continuation consume the
     // already tested arms. Keep the result as a column until the caller
     // chooses a physical destination. A routing choice has no result.
@@ -1919,11 +2609,8 @@ impl<'a> Kernel<'_, 'a> {
         live: Option<&Rc<[u64]>>,
     ) -> Option<(Key, Leaf<'a>)> {
         let output = choice.output.as_ref().map(|key| {
-            let value = self.values(choice, data.rows, hits, |k, p, rows, stage| {
-                k.eval_bound(p, data, rows, stage, false, None)
-            });
-            #[cfg(test)]
-            super::inspect::committed();
+            let groups = self.groups(choice, data.rows, hits);
+            let value = self.choice_value(choice, data, groups);
             let value = match live {
                 Some(mask) => Leaf::masked(value, mask),
                 None => value,
@@ -1954,6 +2641,7 @@ impl<'a> Kernel<'_, 'a> {
         data: &Data<'a>,
         observations: &mut [Facts<'a>],
         picks: Picks<'a>,
+        compact: &mut events::Payload<'a>,
     ) -> (Data<'a>, Option<Hits>) {
         let observe = self.trace;
         let n = data.rows;
@@ -1964,22 +2652,21 @@ impl<'a> Kernel<'_, 'a> {
                 let leaves = self.eval(&op.program, data, None, 0, false);
                 if observe {
                     let columns = observation::Results::columns(&leaves);
-                    let policy = step.observation.operands().is_some();
-                    for (i, f) in observations.iter_mut().enumerate() {
-                        f.values = observation::Results::at(&columns, i);
-                        if policy {
-                            f.writes = op.outputs.iter().cloned().zip(f.values.writes()).collect();
+                    if observations.is_empty() {
+                        debug_assert!(step.observation.full());
+                        *compact = events::Payload::Results(columns);
+                    } else {
+                        let policy = step.observation.operands().is_some();
+                        for (i, f) in observations.iter_mut().enumerate() {
+                            f.values = observation::Results::at(&columns, i);
+                            if policy {
+                                f.writes =
+                                    op.outputs.iter().cloned().zip(f.values.writes()).collect();
+                            }
                         }
                     }
                 }
-                if op.outputs.is_empty() {
-                    result = Data::one(
-                        Arc::from(""),
-                        leaves.into_iter().last().unwrap_or_else(|| Leaf::nulls(n)),
-                    );
-                } else {
-                    result = Data::from_fields(n, op.outputs.iter().cloned().zip(leaves).collect());
-                }
+                result = op.result(n, leaves);
             }
             Op::Lookup(lookup) => {
                 let mut picks = match picks {
@@ -2002,17 +2689,25 @@ impl<'a> Kernel<'_, 'a> {
                 }
             }
             Op::Choose(choice) => {
-                let (hits, flags) = match picks {
-                    Picks::None => self.choose(choice, data),
-                    Picks::Choice(hits, passes) => (hits, passes),
+                let (decisions, flags) = match picks {
+                    Picks::None => self.choose(choice, data, step.plan.choice),
+                    Picks::Choice(hits, passes) => (Decisions::Rows(hits), passes),
                     _ => unreachable!("linked choice"),
                 };
-                result = match self.finish_choice(choice, data, &hits, flags, observations, None) {
-                    Some((key, value)) => Data::one(key, value),
-                    None => {
-                        // The caller forwards the original scope for a switch.
-                        routes = Some(hits);
-                        Data::empty(n)
+                result = match decisions {
+                    Decisions::Groups(groups) => Data::one(
+                        choice.output.clone().expect("linked value"),
+                        self.choice_value(choice, data, groups),
+                    ),
+                    Decisions::Rows(hits) => {
+                        match self.finish_choice(choice, data, &hits, flags, observations, None) {
+                            Some((key, value)) => Data::one(key, value),
+                            None => {
+                                // The caller forwards the original scope for a switch.
+                                routes = Some(hits);
+                                Data::empty(n)
+                            }
+                        }
                     }
                 };
             }

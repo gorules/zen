@@ -8,7 +8,9 @@ pub(crate) enum Json<'c, 'a> {
     Text(Column<'c>),
     Number(Column<'c>),
     List(&'c Records<'a>, Fields<'c, 'a>),
-    Items(&'c List<'a>, &'c super::views::Locations, Vec<Self>),
+    Items(&'c List<'a>, Box<Self>),
+    Route(&'c super::views::Locations, Vec<Self>),
+    Masked(&'c [u64], Box<Self>),
     Object(Fields<'c, 'a>),
     Other(&'c Leaf<'a>),
 }
@@ -75,22 +77,33 @@ impl<'c, 'a> Json<'c, 'a> {
         if let Leaf::Object(object) = leaf {
             return Json::Object(Fields::nested(object.group()));
         }
-        // The structural items still have their ordered member masks.
-        // Stored receivers must be read live, including edits through a
-        // different output field after publication.
-        if let Leaf::List(list) = leaf {
-            if list.has_lent_cells() {
+        // Publication routes retain original masks and store every live
+        // receiver as a cell. Stream their columnar siblings directly.
+        // A weave that owns an occurrence must still read that occurrence.
+        match leaf {
+            Leaf::List(list)
+                if list.has_lent_cells()
+                    || list
+                        .offsets
+                        .last()
+                        .is_some_and(|&end| end as usize > list.child.len()) =>
+            {
                 return Json::Other(leaf);
             }
-            if let Leaf::Stitched(items) = &list.child {
-                let (sources, rows) = items.parts();
-                if sources
-                    .iter()
-                    .any(|source| matches!(source, Leaf::Object(_)))
-                {
-                    return Json::Items(list, rows, sources.iter().map(Json::of).collect());
-                }
+            Leaf::List(list) => {
+                return Json::Items(list, Box::new(Json::of(&list.child)));
             }
+            Leaf::Masked(mask) if mask.inner.routed_container() => {
+                return Json::Masked(&mask.mask, Box::new(Json::of(&mask.inner)));
+            }
+            Leaf::Stitched(items)
+                if matches!(items.occurrences, super::Occurrences::Borrowed)
+                    && leaf.routed_container() =>
+            {
+                let (sources, rows) = items.parts();
+                return Json::Route(rows, sources.iter().map(Json::of).collect());
+            }
+            _ => {}
         }
         if let Some(records) = leaf.record_view() {
             let fields = if let Some(group) = records.nested() {
@@ -149,18 +162,33 @@ impl<'c, 'a> Json<'c, 'a> {
                 out.push(b']');
                 true
             }),
-            Json::Items(list, rows, sources) => list.range(row).map(|(start, end)| {
+            Json::Items(list, child) => list.range(row).map(|(start, end)| {
                 out.push(b'[');
-                let span = rows.span(start..end).expect("packed item span");
-                for (index, (piece, at)) in span.enumerate() {
-                    if index != 0 {
-                        out.push(b',');
+                if let Json::Route(rows, sources) = &**child {
+                    let span = rows.span(start..end).expect("packed item span");
+                    for (index, (piece, at)) in span.enumerate() {
+                        if index != 0 {
+                            out.push(b',');
+                        }
+                        sources[piece].write(at, out);
                     }
-                    sources[piece].write(at, out);
+                } else {
+                    for at in start..end {
+                        if at != start {
+                            out.push(b',');
+                        }
+                        child.write(at, out);
+                    }
                 }
                 out.push(b']');
                 true
             }),
+            Json::Route(rows, sources) => {
+                let (piece, at) = rows.at(row);
+                return sources[piece].write(at, out);
+            }
+            Json::Masked(mask, child) if Bits::get(mask, row) => return child.write(row, out),
+            Json::Masked(_, _) => None,
             Json::Object(fields) => {
                 fields.write(row, out);
                 Some(true)

@@ -18,6 +18,9 @@ use zen_types::variable::ShapeHint;
 #[derive(Clone, Copy)]
 enum Feed<'c> {
     Column(Column<'c>),
+    // A struct or a dictionary whose sealed field projections carry
+    // the item codes. A selected filter retains these logical indices.
+    Records(Column<'c>),
     Items,
 }
 
@@ -73,7 +76,7 @@ impl Executor {
         scratch.parents.clear();
         // A field that exposes an object needs its original logical
         // parent even if the closure reads nothing from that parent.
-        if ctx.element_receivers || !Self::pure(c) {
+        if ctx.element_receivers || !Self::pure(c) || Self::source_origin(c, f, ctx).is_some() {
             for lane in Lanes::of(g.live) {
                 let (a, b) = ranges[lane];
                 scratch
@@ -95,11 +98,16 @@ impl Executor {
         match decisive && (c.body.draws || c.sequential) {
             true => Self::stepwise(c, &g, &ranges, &mut scratch, f, rest, ctx),
             false => {
-                if !Self::projection(c, &g, &mut scratch, f) {
+                if !Self::projection(c, &g, &mut scratch, f, ctx) {
                     Self::sweep(c, &g, (0, g.total), &mut scratch, f, rest, ctx);
                 }
                 if let Some(tally) = &c.tally {
-                    let done = Self::tally(tally, &g, &ranges, &scratch, f);
+                    let done = match &c.source {
+                        Some((_, site)) if !ctx.layered(*site) => {
+                            Self::tally(tally, &g, &ranges, &scratch, f, ctx)
+                        }
+                        _ => f.none(),
+                    };
                     f.masks[tally.rest as usize] = active & !done;
                     g.live &= !done;
                 }
@@ -110,20 +118,27 @@ impl Executor {
         f.ranges = ranges;
     }
 
-    fn tally<M: LaneSet>(
+    fn tally<'c, M: LaneSet>(
         tally: &Tally,
-        g: &Gather<'_, M>,
+        g: &Gather<'c, M>,
         ranges: &[(usize, usize)],
         scratch: &Scratch,
         f: &mut Frame<M>,
+        ctx: &Context<'c>,
     ) -> M {
         let mut done = f.none();
-        let Feed::Column(child) = g.feed else {
+        let Feed::Records(child) = g.feed else {
             return done;
         };
         let clean = scratch.pending.is_empty() && child.validity.is_none();
         let input = match (clean, f.kind(tally.dst)) {
-            (true, Kind::Num) => FoldInput::of(&child, &tally.field, None, tally.default),
+            (true, Kind::Num) => FoldInput::of(
+                ctx,
+                &child,
+                (tally.field_site, &tally.field),
+                None,
+                tally.default,
+            ),
             _ => None,
         };
         let Some(input) = input else {
@@ -165,6 +180,17 @@ impl Executor {
         c.imports.is_empty() && c.body.pure()
     }
 
+    fn source_origin<M: LaneSet>(
+        c: &ClosureOp,
+        f: &Frame<M>,
+        ctx: &Context,
+    ) -> Option<super::context::Origin> {
+        match &c.source {
+            Some((_, site)) => ctx.items(*site),
+            None => ctx.origin(f.program, c.list),
+        }
+    }
+
     fn gather<'c, M: LaneSet>(
         c: &ClosureOp,
         active: M,
@@ -187,7 +213,7 @@ impl Executor {
 
     fn listed<'c, M: LaneSet>(
         c: &ClosureOp,
-        (child, column): (Column<'c>, Column<'c>),
+        (feed, column): (Feed<'c>, Column<'c>),
         active: M,
         f: &mut Frame<M>,
         ctx: &Context<'c>,
@@ -200,7 +226,7 @@ impl Executor {
             .flatten()
         {
             return Gather {
-                feed: Feed::Column(child),
+                feed,
                 picked: false,
                 owned: false,
                 lo,
@@ -242,7 +268,7 @@ impl Executor {
             at += b - a;
         }
         Gather {
-            feed: Feed::Column(child),
+            feed,
             picked: !contiguous,
             owned: false,
             lo: first.filter(|_| contiguous).unwrap_or_default(),
@@ -275,31 +301,50 @@ impl Executor {
         c: &ClosureOp,
         view: Column<'c>,
         active: M,
-        f: &Frame<M>,
+        f: &mut Frame<M>,
         picks: &mut Vec<u32>,
         ranges: &mut [(usize, usize)],
     ) -> Option<Gather<'c, M>> {
+        let mut nulls = false;
         for lane in Lanes::of(active) {
-            let (x, y) = f.lists[f.at(c.list, lane)];
-            let rows = match f.generic(c.list, lane) {
-                true => None,
-                false => f.items.rows(x as usize, y as usize),
-            };
-            let Some(rows) = rows else {
+            let at = f.at(c.list, lane);
+            let a = picks.len();
+            if f.generic(c.list, lane) {
+                // An isolated producer can revive a failed parent with
+                // null. Its old list span no longer belongs to this row.
+                if !matches!(f.regs[at], Variable::Null) {
+                    picks.clear();
+                    return None;
+                }
+                ranges[lane] = (a, a);
+                nulls = true;
+                continue;
+            }
+            let (x, y) = f.lists[at];
+            let Some(rows) = f.items.rows(x as usize, y as usize) else {
                 picks.clear();
                 return None;
             };
-            let a = picks.len();
             picks.extend(rows.iter().map(|r| *r as u32));
             ranges[lane] = (a, picks.len());
         }
+        // A reused register can still have an earlier view. Commit no
+        // faults until all live spans prove this is a selection.
+        let mut live = active;
+        if nulls && !c.guarded {
+            let missing = active & f.boxed[c.list as usize];
+            for lane in Lanes::of(missing) {
+                f.fail(lane, Ops::unsupported("Begin"));
+            }
+            live &= !missing;
+        }
         Some(Gather {
-            feed: Feed::Column(view),
+            feed: Feed::Records(view),
             picked: true,
             owned: false,
             lo: 0,
             total: picks.len(),
-            live: active,
+            live,
         })
     }
 
@@ -361,6 +406,7 @@ impl Executor {
             return g;
         }
         let view = typed.then(|| ctx.view(f.program, c.list)).flatten();
+        let origin = view.and_then(|_| ctx.origin(f.program, c.list));
         let lo = f.items.len();
         let mut live = f.none();
         for lane in Lanes::of(active) {
@@ -369,9 +415,14 @@ impl Executor {
                 Some((load, site)) => match ctx.column(*site) {
                     Some(Some(column)) => {
                         let row = ctx.base + f.rows[lane] as usize;
-                        match column.borrowed(row) {
-                            Some(value) => Self::unpack(c, f, value),
-                            None => Self::unpack(c, f, &column.variable(row)),
+                        if ctx.sharing(*site) {
+                            let value = ctx.shared_value(*site, f.request(lane), column, row);
+                            Self::unpack(c, f, &value)
+                        } else {
+                            match column.borrowed(row) {
+                                Some(value) => Self::unpack(c, f, value),
+                                None => Self::unpack(c, f, &column.variable(row)),
+                            }
                         }
                     }
                     Some(None) => Self::unpack(c, f, &Variable::Null),
@@ -382,7 +433,16 @@ impl Executor {
                     let (x, y) = f.lists[f.at(c.list, lane)];
                     for i in x as usize..y as usize {
                         let item = match (f.items.row(i), view) {
-                            (Some(row), Some(view)) => Item::Value(view.variable(row as usize)),
+                            (Some(row), Some(view)) => Item::Value(match &origin {
+                                Some(source) => source.item(
+                                    ctx,
+                                    f.request(lane),
+                                    f.rows[lane],
+                                    &view,
+                                    row as usize,
+                                ),
+                                None => view.variable(row as usize),
+                            }),
                             _ => f.items.get(i),
                         };
                         f.items.push(item);
@@ -462,10 +522,26 @@ impl Executor {
         g: &Gather<'c, M>,
         scratch: &mut Scratch,
         f: &mut Frame<M>,
+        ctx: &Context<'c>,
     ) -> bool {
         let child = match g.feed {
-            Feed::Column(child) => child,
+            Feed::Records(child) => child,
+            Feed::Column(_) => return false,
             Feed::Items => return c.kind == ClosureFunction::Map && Self::project_items(c, g, f),
+        };
+        let Some((site, key, kind)) = Self::plain_field(c) else {
+            return false;
+        };
+        let expected = match c.kind {
+            ClosureFunction::Map => Kind::Num,
+            ClosureFunction::FlatMap => return false,
+            _ => Kind::Bool,
+        };
+        if kind != expected || child.validity.is_some() {
+            return false;
+        }
+        let Some(field) = ctx.field(site, &child, key) else {
+            return false;
         };
         let Scratch {
             picks,
@@ -478,19 +554,15 @@ impl Executor {
             true => 0..g.total,
             false => g.lo..g.lo + g.total,
         };
-        match c.kind {
-            ClosureFunction::Map => Self::project(c, &child, f, span, picks),
-            ClosureFunction::FlatMap => false,
-            _ => match Self::project_truths(c, &child, truths, span, picks) {
-                true => {
-                    settled.fill(u64::MAX);
-                    true
-                }
-                false => {
-                    truths.fill(0);
-                    false
-                }
-            },
+        if c.kind == ClosureFunction::Map {
+            return Self::project(&field, f, span, picks);
+        }
+        if Self::project_truths(&field, truths, span, picks) {
+            settled.fill(u64::MAX);
+            true
+        } else {
+            truths.fill(0);
+            false
         }
     }
 
@@ -537,6 +609,11 @@ impl Executor {
                     let parents = &parents[start..end];
                     rows.extend(parents.iter().map(|p| f.rows[*p as usize]));
                     Self::enter(&c.body, child, rows, Some((f, parents, &c.imports)));
+                    if ctx.selected_scopes || !ctx.shared.is_empty() {
+                        child
+                            .requests
+                            .extend(parents.iter().map(|&p| f.request(p as usize)));
+                    }
                 }
             }
             Self::feed(c, g, picks, (start, width), child, f, ctx);
@@ -558,17 +635,46 @@ impl Executor {
             return;
         };
         match g.feed {
-            Feed::Column(column) => {
+            Feed::Column(column) | Feed::Records(column) => {
                 let index = |lane: usize| g.index(picks, start + lane);
                 let origin = (!g.picked).then_some(g.lo + start);
                 child.origin = origin;
-                let viewed = Self::elements(c, child, &column, ctx, width, index);
-                let dense = |at| Self::fill_dense(child, element, &column, at);
-                if !viewed && !origin.is_some_and(dense) {
-                    Self::fill_with(child, element, &column, M::all(width), |_, lane| {
-                        index(lane)
-                    });
+                let source = Self::source_origin(c, f, ctx);
+                if column.native_receiver()
+                    && (c.body.whole_element || !matches!(g.feed, Feed::Records(_)))
+                {
+                    if let Some(source) = &source {
+                        for lane in 0..width {
+                            let value = source.item(
+                                ctx,
+                                child.request(lane),
+                                child.rows[lane],
+                                &column,
+                                index(lane),
+                            );
+                            child.set(element, lane, value);
+                        }
+                        return;
+                    }
                 }
+                if matches!(g.feed, Feed::Records(_)) {
+                    ctx.register(c.body.id, element, column, source);
+                    if !child.views.contains(&element) {
+                        child.views.push(element);
+                    }
+                    child.elements.clear();
+                    child
+                        .elements
+                        .extend((0..width).map(|lane| index(lane) as u32));
+                    if !c.body.whole_element {
+                        return;
+                    }
+                } else if origin.is_some_and(|at| Self::fill_dense(child, element, &column, at)) {
+                    return;
+                }
+                Self::fill_with(child, element, &column, M::all(width), |_, lane| {
+                    index(lane)
+                });
             }
             Feed::Items => {
                 Self::fill_items(child, element, &f.items, &f.arena, g.lo + start, width)
@@ -669,8 +775,8 @@ impl Executor {
             Kind::Bool => child.alive & !boxed & all,
             _ => M::none(width),
         };
-        Self::put_bits(&mut scratch.settled, start, width, ok);
-        Self::put_bits(&mut scratch.truths, start, width, child.bits[o] & ok);
+        ok.store_bits(&mut scratch.settled, start, width);
+        (child.bits[o] & ok).store_bits(&mut scratch.truths, start, width);
         for lane in Lanes::of(all & !ok) {
             let r = match child.alive.get(lane) {
                 true => Ok(match (kind, boxed.get(lane)) {
@@ -680,24 +786,6 @@ impl Executor {
                 false => Err(Self::failure(child, lane)),
             };
             scratch.pending.push(((start + lane) as u32, r));
-        }
-    }
-
-    #[inline]
-    pub(super) fn put_bits<M: LaneSet>(words: &mut [u64], start: usize, width: usize, value: M) {
-        for i in 0..width.div_ceil(64) {
-            let chunk = (width - i * 64).min(64);
-            let bits = value.word(i);
-            let at = start + i * 64;
-            let (word, shift) = (at / 64, at % 64);
-            if let Some(w) = words.get_mut(word) {
-                *w |= bits << shift;
-            }
-            if shift > 0 && shift + chunk > 64 {
-                if let Some(w) = words.get_mut(word + 1) {
-                    *w |= bits >> (64 - shift);
-                }
-            }
         }
     }
 
@@ -784,6 +872,7 @@ impl Executor {
         let list = f.kind(d) == Kind::List;
         let mut cursor = 0usize;
         let counted = scratch.pending.is_empty() && matches!(f.kind(d), Kind::Num | Kind::Bool);
+        let source = Self::source_origin(c, f, ctx);
         let lanes = match counted {
             true => Self::counted(c, g.live, ranges, &scratch.truths, f),
             false => g.live,
@@ -856,7 +945,9 @@ impl Executor {
                     }
                     let n = Self::ones(truths, a, b);
                     match (kind, f.kind(d)) {
-                        (ClosureFunction::Filter, _) => Self::kept(c, g, lane, (a, b), scratch, f),
+                        (ClosureFunction::Filter, _) => {
+                            Self::kept(c, g, lane, (a, b), scratch, f, ctx, source.as_ref())
+                        }
                         (ClosureFunction::Count, Kind::Num) => f.put_scaled(d, lane, n as i64, 0),
                         (ClosureFunction::Count, _) => f.set(d, lane, Variable::Number(n.into())),
                         (kind, _) => Self::decided(c, lane, Ok(kind.holds(n, b - a)), f),
@@ -867,12 +958,10 @@ impl Executor {
         if !list || !matches!(c.kind, ClosureFunction::Map | ClosureFunction::Filter) {
             f.items.truncate(if g.owned { g.lo } else { out });
         }
-        if let (ClosureFunction::Filter, true, true, Feed::Column(child)) =
+        if let (ClosureFunction::Filter, true, true, Feed::Records(child)) =
             (c.kind, list, c.select, g.feed)
         {
-            if matches!(child.values, Values::Struct { .. }) {
-                ctx.register(f.program, d, child);
-            }
+            ctx.register(f.program, d, child, source);
         }
     }
 
@@ -906,6 +995,7 @@ impl Executor {
         f.none()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn kept<'c, M: LaneSet>(
         c: &ClosureOp,
         g: &Gather<'c, M>,
@@ -913,16 +1003,25 @@ impl Executor {
         (a, b): (usize, usize),
         scratch: &Scratch,
         f: &mut Frame<M>,
+        ctx: &Context,
+        source: Option<&super::context::Origin>,
     ) {
         let list = f.kind(c.dst) == Kind::List;
         let start = f.items.len();
         let mut values = Vec::new();
         for i in (a..b).filter(|i| Bits::get(&scratch.truths, *i)) {
             let item = match g.feed {
-                Feed::Column(child) => {
+                Feed::Records(_) if c.select && list => {
+                    Item::Row(g.index(&scratch.picks, i) as u32)
+                }
+                Feed::Column(child) | Feed::Records(child) => {
                     let index = g.index(&scratch.picks, i);
-                    match (child.values, c.select && list) {
-                        (Values::Struct { .. }, true) => Item::Row(index as u32),
+                    match source {
+                        Some(source) if child.native_receiver() => {
+                            let value =
+                                source.item(ctx, f.request(lane), f.rows[lane], &child, index);
+                            f.item(value)
+                        }
                         _ => Self::child_item(&child, index, f),
                     }
                 }
@@ -943,11 +1042,18 @@ impl Executor {
         }
     }
 
-    fn plain_field(c: &ClosureOp) -> Option<(&str, Kind)> {
+    fn plain_field(c: &ClosureOp) -> Option<(u32, &str, Kind)> {
         let (
             Some(element),
             [Step {
-                op: Op::Field { dst, src, key, .. },
+                op:
+                    Op::Field {
+                        dst,
+                        src,
+                        key,
+                        site,
+                        ..
+                    },
                 ..
             }],
         ) = (c.body.element, c.body.steps.as_slice())
@@ -956,17 +1062,11 @@ impl Executor {
         };
         let kind = *c.body.kinds.get(*dst as usize)?;
         let plain = *src == element && *dst == c.body.out && c.imports.is_empty();
-        plain.then_some((key, kind))
-    }
-
-    fn projected<'c>(c: &ClosureOp, child: &Column<'c>, kind: Kind) -> Option<Column<'c>> {
-        let (key, found) = Self::plain_field(c)?;
-        let plain = found == kind && child.validity.is_none();
-        child.field(key).filter(|_| plain).copied()
+        plain.then_some((*site, key, kind))
     }
 
     fn project_items<M: LaneSet>(c: &ClosureOp, g: &Gather<'_, M>, f: &mut Frame<M>) -> bool {
-        let Some((key, Kind::Dyn | Kind::Num | Kind::Str | Kind::Bool)) = Self::plain_field(c)
+        let Some((_, key, Kind::Dyn | Kind::Num | Kind::Str | Kind::Bool)) = Self::plain_field(c)
         else {
             return false;
         };
@@ -983,15 +1083,11 @@ impl Executor {
     }
 
     fn project_truths(
-        c: &ClosureOp,
-        child: &Column,
+        field: &Column,
         truths: &mut [u64],
         span: std::ops::Range<usize>,
         picks: Option<&[u32]>,
     ) -> bool {
-        let Some(field) = Self::projected(c, child, Kind::Bool) else {
-            return false;
-        };
         let Values::Bool { bits, offset } = field.values else {
             return false;
         };
@@ -1016,15 +1112,11 @@ impl Executor {
     }
 
     fn project<M: LaneSet>(
-        c: &ClosureOp,
-        child: &Column,
+        field: &Column,
         f: &mut Frame<M>,
         span: std::ops::Range<usize>,
         picks: Option<&[u32]>,
     ) -> bool {
-        let Some(field) = Self::projected(c, child, Kind::Num) else {
-            return false;
-        };
         let valid = match (field.validity, picks) {
             (None, _) => true,
             (Some(_), None) => span.clone().all(|i| field.valid(i)),
@@ -1040,13 +1132,11 @@ impl Executor {
             (Values::Scaled { mant, scale }, None) => mant
                 .get(span.clone())
                 .zip(scale.get(span))
-                .map(|(m, s)| f.items.extend_nums(m, s))
+                .map(|(m, s)| f.items.extend_scaled_column(m, s))
                 .is_some(),
             (Values::Scaled { mant, scale }, Some(picks)) => picks.get(span).is_some_and(|picks| {
-                f.items.extend_parts(picks.iter().map(|p| {
-                    let p = *p as usize;
-                    mant.get(p).zip(scale.get(p)).map(|(m, s)| (*m, *s))
-                }))
+                f.items
+                    .extend_parts(picks.iter().map(|p| Scaled::at(mant, scale, *p as usize)))
             }),
             (Values::I64(values), None) => values
                 .get(span)
@@ -1089,31 +1179,6 @@ impl Executor {
         f.item(child.variable(index))
     }
 
-    pub(super) fn elements<'c, M: LaneSet>(
-        c: &ClosureOp,
-        frame: &mut Frame<M>,
-        child: &Column<'c>,
-        ctx: &mut Context<'c>,
-        width: usize,
-        index: impl Fn(usize) -> usize,
-    ) -> bool {
-        let (Values::Struct { .. }, Some(element)) = (child.values, c.body.element) else {
-            return false;
-        };
-        ctx.register(c.body.id, element, *child);
-        if !frame.views.contains(&element) {
-            frame.views.push(element);
-        }
-        frame.elements.clear();
-        frame
-            .elements
-            .extend((0..width).map(|lane| index(lane) as u32));
-        if c.body.whole_element {
-            Self::fill_with(frame, element, child, M::all(width), |_, lane| index(lane));
-        }
-        true
-    }
-
     fn selection<'c, M: LaneSet>(
         c: &ClosureOp,
         f: &Frame<M>,
@@ -1143,31 +1208,44 @@ impl Executor {
             (None, Values::Any(_)) => return Self::fold_values(op, column, active, f, ctx),
             _ => return none,
         };
-        if !matches!(child.values, Values::Struct { .. }) || child.validity.is_some() {
+        if !matches!(child.values, Values::Struct { .. })
+            || child.validity.is_some()
+            || ctx.layered(op.site)
+        {
             return none;
         }
-        let Some(input) = FoldInput::of(&child, &op.field, op.filter.as_deref(), op.default) else {
+        let filter = op.filter_site.zip(op.filter.as_deref());
+        let Some(input) =
+            FoldInput::of(ctx, &child, (op.field_site, &op.field), filter, op.default)
+        else {
             return none;
         };
         let function = op.function;
         match (function, input.valid, input.filter, input.numbers) {
-            (crate::functions::InternalFunction::Sum, None, None, Numbers::Scaled(mant, scale)) => {
+            (InternalFunction::Sum, None, None, Numbers::Scaled(mant, scale)) => {
                 Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     FoldInput::sum_scaled(mant.get(a..b)?, scale.get(a..b)?)
                 })
             }
-            (crate::functions::InternalFunction::Sum, _, _, Numbers::Decs(values)) => {
+            (InternalFunction::Sum, _, _, Numbers::Decs(values)) => {
                 Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                     input.walk(a, b, |i| Scaled::parts(values.get(i)?))
                 })
             }
-            (crate::functions::InternalFunction::Sum, _, _, Numbers::Scaled(mant, scale)) => {
+            (InternalFunction::Sum, _, _, Numbers::Scaled(mant, scale)) => {
                 Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
-                    input.walk(a, b, |i| Some((*mant.get(i)?, *scale.get(i)?)))
+                    input.walk(a, b, |i| Scaled::at(mant, scale, i))
                 })
             }
-            (crate::functions::InternalFunction::Sum, _, _, _) => {
-                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| input.sum(a, b))
+            (InternalFunction::Sum, _, _, Numbers::Ints(values)) => {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
+                    input.walk(a, b, |i| Some((*values.get(i)?, 0)))
+                })
+            }
+            (InternalFunction::Sum, _, _, Numbers::Other(values)) => {
+                Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
+                    input.walk(a, b, |i| Self::child_number(&values, i))
+                })
             }
             _ => Self::fold_rows(op, column, active, f, ctx, &input, |a, b| {
                 if !(a..b).all(|i| input.kept(i).is_some()) {
@@ -1304,32 +1382,24 @@ impl Executor {
         }
     }
 
-    pub(super) fn list_children<'c>(
-        c: &ClosureOp,
-        ctx: &Context<'c>,
-    ) -> Option<(Column<'c>, Column<'c>)> {
+    fn list_children<'c>(c: &ClosureOp, ctx: &Context<'c>) -> Option<(Feed<'c>, Column<'c>)> {
         let (_, site) = c.source.as_ref()?;
-        match ctx.column(*site) {
-            Some(Some(column)) => {
-                let mut child = column.items()?;
-                if matches!(child.values, Values::Dict { .. })
-                    && matches!(
+        let column = ctx.column(*site)??;
+        let child = column.items()?;
+        let feed = match child.values {
+            Values::Struct { .. } => Feed::Records(child),
+            Values::Dict { .. }
+                if child.record_fields().is_some()
+                    || matches!(
                         ctx.record(*site),
                         Some(crate::lane::RecordBinding::Packed(_))
-                    )
-                {
-                    // Every element load on this dictionary has a sealed
-                    // projection carrying its codes. Feed logical item
-                    // positions through the ordinary field-view path.
-                    child.values = Values::Struct {
-                        fields: &[],
-                        len: child.len(),
-                    };
-                }
-                Some((child, *column))
+                    ) =>
+            {
+                Feed::Records(child)
             }
-            _ => None,
-        }
+            _ => Feed::Column(child),
+        };
+        Some((feed, *column))
     }
 
     pub(super) fn verdict(
@@ -1376,12 +1446,13 @@ struct FoldInput<'c> {
 
 impl<'c> FoldInput<'c> {
     fn of(
+        ctx: &Context<'c>,
         child: &Column<'c>,
-        field: &str,
-        filter: Option<&str>,
+        field: (u32, &str),
+        filter: Option<(u32, &str)>,
         default: Option<(i64, u8)>,
     ) -> Option<Self> {
-        let column = *child.field(field)?;
+        let column = ctx.field(field.0, child, field.1)?;
         let numbers = match column.values {
             Values::Scaled { mant, scale } => Numbers::Scaled(mant, scale),
             Values::I64(values) => Numbers::Ints(values),
@@ -1390,7 +1461,7 @@ impl<'c> FoldInput<'c> {
         };
         let filter = match filter {
             None => None,
-            Some(key) => match child.field(key).copied() {
+            Some((site, key)) => match ctx.field(site, child, key) {
                 Some(Column {
                     values: Values::Bool { bits, offset },
                     validity,
@@ -1414,7 +1485,7 @@ impl<'c> FoldInput<'c> {
             }
         }
         match self.numbers {
-            Numbers::Scaled(mant, scale) => Some((*mant.get(i)?, *scale.get(i)?)),
+            Numbers::Scaled(mant, scale) => Scaled::at(mant, scale, i),
             Numbers::Ints(values) => Some((*values.get(i)?, 0)),
             Numbers::Decs(values) => Scaled::parts(values.get(i)?),
             Numbers::Other(column) => Executor::child_number(&column, i),
@@ -1461,30 +1532,15 @@ impl<'c> FoldInput<'c> {
         }
     }
 
-    #[inline]
-    fn sum(&self, a: usize, b: usize) -> Option<(i64, u8)> {
-        match (self.valid, self.filter, self.numbers) {
-            (None, None, Numbers::Scaled(mant, scale)) => {
-                Self::sum_scaled(mant.get(a..b)?, scale.get(a..b)?)
-            }
-            (_, _, Numbers::Scaled(mant, scale)) => {
-                self.walk(a, b, |i| Some((*mant.get(i)?, *scale.get(i)?)))
-            }
-            (_, _, Numbers::Ints(values)) => self.walk(a, b, |i| Some((*values.get(i)?, 0))),
-            (_, _, Numbers::Decs(values)) => self.walk(a, b, |i| Scaled::parts(values.get(i)?)),
-            (_, _, Numbers::Other(column)) => {
-                self.walk(a, b, |i| Executor::child_number(&column, i))
-            }
-        }
-    }
-
     #[inline(always)]
     fn sum_scaled(mant: &[i64], scale: &[u8]) -> Option<(i64, u8)> {
         let mut acc = (0i64, 0u8);
         for (m, s) in mant.iter().zip(scale) {
+            // The accumulator always has a representable scale. Keep
+            // equal-scale addition free of per-element conversion.
             acc = match *s == acc.1 {
                 true => (acc.0.checked_add(*m)?, acc.1),
-                false => Self::accumulate(acc, (*m, *s))?,
+                false => Self::accumulate(acc, Scaled::normalize(*m, *s))?,
             };
         }
         Some(acc)
@@ -1499,15 +1555,15 @@ impl<'c> FoldInput<'c> {
     ) -> Option<(i64, u8)> {
         let mut acc = (0i64, 0u8);
         for i in a..b {
-            let kept = self.kept(i)?;
+            if !self.kept(i)? {
+                continue;
+            }
             let valid = self
                 .valid
                 .is_none_or(|(bits, offset)| Bits::get(bits, offset + i));
-            let x = match (kept, valid, number(i)) {
-                (false, _, _) => (0, acc.1),
-                (true, true, Some(x)) => x,
-                (true, false, _) => self.default?,
-                (true, true, None) => return None,
+            let x = match valid {
+                true => number(i)?,
+                false => self.default?,
             };
             acc = match x.1 == acc.1 {
                 true => (acc.0.checked_add(x.0)?, acc.1),
@@ -1515,5 +1571,379 @@ impl<'c> FoldInput<'c> {
             };
         }
         Some(acc)
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::context::EvaluationContext;
+    use crate::lane::{
+        Binding, Columns, LaneProgram, LaneRunner, Output, PackedAccess, PackedRead, PackedView,
+        Projected, Projection, RecordBinding, Region, Term, Word,
+    };
+    use crate::Scope;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    struct Fields<'a> {
+        plan: &'a PackedRead,
+        column: Column<'a>,
+        used: RefCell<Vec<u32>>,
+    }
+
+    impl PackedView for Fields<'_> {
+        fn forwarded(&self) -> bool {
+            false
+        }
+        fn element_receivers(&self) -> bool {
+            false
+        }
+
+        fn projection(&self, site: u32) -> Option<Projection<'_>> {
+            let path = self.plan.paths().iter().find(|p| p.site == site)?;
+            self.used.borrow_mut().push(site);
+            Some(Projection {
+                fields: path.keys.len(),
+                read: Projected::Column(self.column),
+            })
+        }
+
+        fn receiver(&self, _: usize, _: usize, _: usize) -> Variable {
+            panic!("scalar field")
+        }
+        fn item(&self, _: usize, _: usize, _: usize) -> Variable {
+            panic!("whole item")
+        }
+        fn list(&self, _: usize, _: usize, _: usize) -> Variable {
+            panic!("whole list")
+        }
+    }
+
+    // Match the binding owner. Ask Lane for the sealed access proof
+    // first, then install only its element projections on the list slot.
+    fn selected(
+        runner: &mut LaneRunner,
+        code: &LaneProgram,
+        columns: &Columns,
+        packed: Option<Column<'_>>,
+        rows: &[usize],
+        outputs: &mut Vec<Output>,
+    ) -> Vec<(usize, usize)> {
+        let p = code.program();
+        let mut sites = LaneRunner::bindings(p, &|key| columns.bind(key));
+        let proof = p.packed_reads(&sites, columns.len(), |_| None);
+        let plan = proof[0].as_ref().expect("projected filter and consumers");
+        assert_eq!(plan.access(), PackedAccess::Fields);
+        assert!(plan.paths().len() >= 2);
+        for path in plan.paths() {
+            assert!(path.element);
+            assert_eq!(path.keys.len(), 1);
+            assert_eq!(path.keys[0].as_ref(), "v");
+        }
+        let view = packed.map(|column| Fields {
+            plan,
+            column,
+            used: RefCell::default(),
+        });
+        let mut records = Vec::new();
+        if let Some(view) = &view {
+            records.push((0, RecordBinding::Packed(view)));
+            for path in plan.paths() {
+                sites[path.site as usize] = Binding::Column(0);
+            }
+        }
+        let mut faults = Vec::new();
+        runner.evaluate_records(
+            code,
+            &EvaluationContext::default(),
+            &vec![Scope::default(); columns.rows],
+            columns,
+            &sites,
+            &records,
+            Some(rows),
+            outputs,
+            |at, site, _| faults.push((at, site)),
+        );
+        if let Some(view) = &view {
+            let used = view.used.borrow();
+            assert!(
+                plan.paths().iter().all(|p| used.contains(&p.site)),
+                "{used:?}"
+            );
+        }
+        let items = if rows.len() <= Word::LANES {
+            &runner.frames[0].items
+        } else {
+            &runner.wide[0].items
+        };
+        assert!(
+            items.has_rows(0, items.len()),
+            "a filter retained item positions"
+        );
+        assert!(!(0..items.len()).any(|i| matches!(items.value(i), Some(Variable::Object(_)))));
+        faults.sort_unstable();
+        faults
+    }
+
+    #[test]
+    fn revived_null_does_not_decode_surviving_dictionary_or_struct_selections() {
+        let plan = Region::named(
+            &[
+                ("kept".into(), Term::text("filter(xs, #.v > 0)")),
+                ("values".into(), Term::text("map(kept, #.v)")),
+                ("size".into(), Term::text("len(kept)")),
+                ("other".into(), Term::text("map([1], # + 2)")),
+            ],
+            &[false, true, true, true],
+        )
+        .unwrap();
+        let physical = Column::new(Values::I64(&[-1, 33, 11]));
+        let fields = [("v", physical)];
+        let records = Column::new(Values::Struct {
+            fields: &fields,
+            len: 3,
+        });
+        let keys = &[2, 0, 1];
+        let dictionary = Column::new(Values::Dict {
+            keys,
+            values: (&records).into(),
+        });
+        let projected = Column::new(Values::Dict {
+            keys,
+            values: (&physical).into(),
+        });
+        let fields = [("v", Column::new(Values::I64(&[11, -1, 33])))];
+        let plain = Column::new(Values::Struct {
+            fields: &fields,
+            len: 3,
+        });
+        let columns = |child| {
+            Columns::new(3).column(
+                "xs",
+                Column::with_validity(
+                    Values::List {
+                        offsets: &[0, 2, 2, 3],
+                        child,
+                    },
+                    &[0b101],
+                    0,
+                ),
+            )
+        };
+        let coded = columns((&dictionary).into());
+        let raw = columns((&plain).into());
+        let long: Vec<_> = [2, 1, 0].into_iter().cycle().take(1031).collect();
+        let mut runner = LaneRunner::new();
+        let mut outputs = Vec::new();
+        for code in [&plan, &plan.specialize_columns(&coded).unwrap()] {
+            let p = code.program();
+            assert!(p
+                .steps
+                .iter()
+                .any(|s| matches!(&s.op, Op::Closure(c) if c.select)));
+            assert_eq!(p.projected[0].reg, p.outputs[2]);
+            for (columns, field) in [
+                (&coded, Some(projected)),
+                (&raw, None),
+                (&coded, Some(projected)),
+            ] {
+                for rows in [&[0, 2][..], &[1, 2, 0], &[2, 1, 0], &long, &[2, 0]] {
+                    let faults = selected(&mut runner, code, columns, field, rows, &mut outputs);
+                    let mut expected = Vec::new();
+                    for (at, &row) in rows.iter().enumerate() {
+                        if row == 1 {
+                            expected.extend([(at, 0), (at, 1), (at, 2)]);
+                            assert!(outputs[0].variable(at).is_none());
+                            assert!(outputs[1].variable(at).is_none());
+                        } else {
+                            let n = if row == 0 { 11 } else { 33 };
+                            assert_eq!(
+                                outputs[0].variable(at).unwrap().unwrap().to_value(),
+                                json!([n])
+                            );
+                            assert_eq!(outputs[1].variable(at).unwrap().unwrap().to_value(), 1);
+                        }
+                        assert_eq!(
+                            outputs[2].variable(at).unwrap().unwrap().to_value(),
+                            json!([3])
+                        );
+                    }
+                    assert_eq!(faults, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_selections_preserve_item_codes_masks_and_conditional_consumers() {
+        let code = Region::named(
+            &[
+                (
+                    "live".into(),
+                    Term::text("filter(xs ?? [], (#.v ?? 0) > 0)"),
+                ),
+                (
+                    "kept".into(),
+                    Term::text("filter(live, #.v == 20 ? 1 + {} : #.v > 1)"),
+                ),
+                ("values".into(), Term::text("gate ? map(kept, #.v) : [99]")),
+                ("size".into(), Term::text("len(kept)")),
+                ("prior".into(), Term::text("len(live)")),
+            ],
+            &[false, false, true, true, true],
+        )
+        .unwrap();
+        let physical = Column::new(Values::I64(&[-1, 33, 11, 20]));
+        let fields = [("v", physical)];
+        let records = Column::new(Values::Struct {
+            fields: &fields,
+            len: 4,
+        });
+        let keys = &[2, 0, 1, 3, 2, 2, -1, 1, 3];
+        let child = Column::with_validity(
+            Values::Dict {
+                keys,
+                values: (&records).into(),
+            },
+            &[0b1_1101_1111],
+            0,
+        );
+        let projected = Column::new(Values::Dict {
+            keys,
+            values: (&physical).into(),
+        });
+        let xs = Column::with_validity(
+            Values::List {
+                offsets: &[0, 2, 2, 3, 5, 8, 9],
+                child: (&child).into(),
+            },
+            &[0b11_1101],
+            0,
+        );
+        let columns = Columns::new(6).column("xs", xs).column(
+            "gate",
+            Column::new(Values::Bool {
+                bits: &[0b01_1111],
+                offset: 0,
+            }),
+        );
+        let mut runner = LaneRunner::new();
+        let mut outputs = Vec::new();
+        let rows = [4, 5, 3, 1, 2, 3, 0, 5];
+        for plan in [&code, &code.specialize_columns(&columns).unwrap()] {
+            let n = plan
+                .program()
+                .steps
+                .iter()
+                .filter(|s| matches!(&s.op, Op::Closure(c) if c.select))
+                .count();
+            assert_eq!(n, 2);
+            let faults = selected(
+                &mut runner,
+                plan,
+                &columns,
+                Some(projected),
+                &rows,
+                &mut outputs,
+            );
+            let mut expected = Vec::new();
+            for (at, row) in rows.into_iter().enumerate() {
+                let prior = [1, 0, 1, 2, 1, 1][row];
+                assert_eq!(outputs[2].variable(at).unwrap().unwrap().to_value(), prior);
+                if row == 3 || row == 5 {
+                    expected.push((at, 1));
+                    if row == 3 {
+                        expected.push((at, 2));
+                        assert!(outputs[0].variable(at).is_none());
+                    } else {
+                        assert_eq!(
+                            outputs[0].variable(at).unwrap().unwrap().to_value(),
+                            json!([99])
+                        );
+                    }
+                    expected.push((at, 3));
+                    assert!(outputs[1].variable(at).is_none());
+                } else {
+                    let want = match row {
+                        0 => json!([11]),
+                        1 => json!([]),
+                        _ => json!([33]),
+                    };
+                    assert_eq!(outputs[0].variable(at).unwrap().unwrap().to_value(), want);
+                    assert_eq!(
+                        outputs[1].variable(at).unwrap().unwrap().to_value(),
+                        usize::from(row != 1)
+                    );
+                }
+            }
+            assert_eq!(faults, expected);
+        }
+    }
+
+    #[test]
+    fn escaping_filter_keeps_records_and_ordinary_guarded_consumption() {
+        let code = Region::named(
+            &[
+                ("kept".into(), Term::text("filter(xs, #.v > 0)")),
+                ("values".into(), Term::text("map(kept ?? [], #.v)")),
+            ],
+            &[true, true],
+        )
+        .unwrap();
+        let fields = [("v", Column::new(Values::I64(&[11, 33])))];
+        let records = Column::new(Values::Struct {
+            fields: &fields,
+            len: 2,
+        });
+        let child = Column::new(Values::Dict {
+            keys: &[1, 0],
+            values: (&records).into(),
+        });
+        let xs = Column::with_validity(
+            Values::List {
+                offsets: &[0, 1, 1, 2],
+                child: (&child).into(),
+            },
+            &[0b101],
+            0,
+        );
+        let columns = Columns::new(3).column("xs", xs);
+        let mut runner = LaneRunner::new();
+        let mut outputs = Vec::new();
+        for plan in [&code, &code.specialize_columns(&columns).unwrap()] {
+            let p = plan.program();
+            assert!(p.steps.iter().any(|s| matches!(
+                &s.op, Op::Closure(c) if c.kind == ClosureFunction::Filter && !c.select
+            )));
+            let sites = LaneRunner::bindings(p, &|key| columns.bind(key));
+            assert!(p.packed_reads(&sites, 1, |_| None)[0].is_none());
+            let mut faults = Vec::new();
+            runner.evaluate_columns_many(
+                plan,
+                &EvaluationContext::default(),
+                &columns,
+                &mut outputs,
+                |at, site, _| faults.push((at, site)),
+            );
+            assert_eq!(faults, [(1, 0)]);
+            let items = &runner.wide[0].items;
+            assert!(!items.has_rows(0, items.len()));
+            for (at, n) in [(0, 33), (2, 11)] {
+                assert_eq!(
+                    outputs[0].variable(at).unwrap().unwrap().to_value(),
+                    json!([{"v": n}])
+                );
+                assert_eq!(
+                    outputs[1].variable(at).unwrap().unwrap().to_value(),
+                    json!([n])
+                );
+            }
+            assert!(outputs[0].variable(1).is_none());
+            assert_eq!(
+                outputs[1].variable(1).unwrap().unwrap().to_value(),
+                json!([])
+            );
+        }
     }
 }

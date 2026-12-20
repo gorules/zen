@@ -476,11 +476,25 @@ impl ColumnSlot {
     }
 }
 
-pub(crate) struct RawLayout<'s>(&'s Shape, OnceCell<HashMap<Key, Vec<ColumnSlot>>>);
+pub(crate) struct RawLayout<'s> {
+    raw: &'s Shape,
+    repeated: OnceCell<HashMap<Key, Vec<ColumnSlot>>>,
+    // Expanded names before repeated positions and receiver edits
+    // collapse. The current winning leaf is not a layout guarantee.
+    expanded: &'s Shape,
+}
 
-impl RawLayout<'_> {
+impl<'s> RawLayout<'s> {
+    fn new(raw: &'s Shape, expanded: &'s Shape) -> Self {
+        Self {
+            raw,
+            repeated: OnceCell::new(),
+            expanded,
+        }
+    }
+
     pub(crate) fn columns(&self) -> impl Iterator<Item = (ColumnSlot, &str)> {
-        self.0
+        self.raw
             .names
             .iter()
             .enumerate()
@@ -488,28 +502,44 @@ impl RawLayout<'_> {
     }
 
     pub(crate) fn first(&self, name: &str) -> Option<ColumnSlot> {
-        self.0
+        self.raw
             .positions()
             .get(name)
             .map(|&(first, _)| ColumnSlot(first))
     }
 
     pub(crate) fn below(&self, name: &str) -> impl Iterator<Item = ColumnSlot> + '_ {
-        self.0.below(name).iter().copied().map(ColumnSlot)
+        self.raw.below(name).iter().copied().map(ColumnSlot)
+    }
+
+    // A direct executable binding must have one possible source for
+    // every mask. Include collisions between an expanded member and a
+    // dotted input, competing ancestors, and duplicate native labels.
+    pub(crate) fn direct(&self, name: &str, present: bool) -> bool {
+        let positions = self.expanded.positions();
+        let source = positions.get(name);
+        source.is_some() == present
+            && source.is_none_or(|(first, last)| first == last)
+            && self.expanded.below(name).is_empty()
+            && self.repeated(name).is_none()
+            && !name.match_indices('.').any(|(end, _)| {
+                let parent = &name[..end];
+                positions.contains_key(parent) || self.repeated(parent).is_some()
+            })
     }
 
     // Last declaration first. Probes inspect only the validity of these
     // positions to find the same winner as the executable field.
     pub(crate) fn repeated(&self, name: &str) -> Option<&[ColumnSlot]> {
-        let &(first, last) = self.0.positions().get(name)?;
+        let &(first, last) = self.raw.positions().get(name)?;
         if first == last {
             return None;
         }
-        let repeated = self.1.get_or_init(|| {
-            count("repeated input positions indexed", self.0.names.len());
-            let positions = self.0.positions();
+        let repeated = self.repeated.get_or_init(|| {
+            count("repeated input positions indexed", self.raw.names.len());
+            let positions = self.raw.positions();
             let mut repeated = HashMap::<Key, Vec<ColumnSlot>>::default();
-            for (slot, key) in self.0.names.iter().enumerate().rev() {
+            for (slot, key) in self.raw.names.iter().enumerate().rev() {
                 let (first, last) = positions[key];
                 if first != last {
                     repeated
@@ -539,7 +569,7 @@ impl RawLayout<'_> {
         let parents = layers.len();
         for i in 0..parents {
             let first = layers[i];
-            if let Some(slots) = self.repeated(&self.0.names[first.0]) {
+            if let Some(slots) = self.repeated(&self.raw.names[first.0]) {
                 layers.extend(slots.iter().copied().filter(|&slot| slot != first));
             }
         }
@@ -583,7 +613,7 @@ impl<T: 'static> InputSite<T> {
             )
         });
         let bound = self.0.resolve(&raw.plans, || {
-            build(&RawLayout(raw, OnceCell::new()), &data)
+            build(&RawLayout::new(raw, &input.shape), &data)
         });
         (data, bound)
     }
@@ -920,7 +950,7 @@ fn interleaved_raw_repetitions_share_one_reverse_directory() {
     use crate::compiled::runtime::layout;
     let names: Vec<_> = (0..1024).map(|i| Key::from(format!("p.k{i}"))).collect();
     let shape = Shape::new(names.iter().chain(&names).cloned().collect());
-    let raw = RawLayout(&shape, OnceCell::new());
+    let raw = RawLayout::new(&shape, &shape);
     layout::record();
     assert!(raw.layers().is_empty());
     for _ in 0..2 {

@@ -166,6 +166,7 @@ impl<'a> Leaf<'a> {
             },
             Self::Any(_) | Self::Dated(_) => true,
             Self::Typed(array) => Sources::bind(array.column()).dynamic(),
+            Self::Joined(_) => false,
             Self::Masked(m) => m.inner.storage::<FUTURE>(),
             Self::Picked(p) => {
                 p.source.storage::<FUTURE>() || !FUTURE && p.occurrences.active() == Some(true)
@@ -628,6 +629,7 @@ impl Scan {
         };
         match base {
             Leaf::Any(values) => self.dated(values.get(at)?).then_some(Hit::Cell),
+            Leaf::Joined(_) => None,
             Leaf::Input(input) => self.native(input.column, at, input.sources()),
             Leaf::Typed(array) => {
                 let column = array.column();
@@ -749,6 +751,7 @@ impl Scan {
                 ));
             }
             Leaf::Records(records) => return self.records(records, rows),
+            Leaf::Joined(_) => return None,
             Leaf::Object(object) => {
                 return object.map_fields(|field| self.map(&field, rows).unwrap_or(field));
             }

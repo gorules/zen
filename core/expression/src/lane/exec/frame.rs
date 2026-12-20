@@ -13,6 +13,20 @@ use std::rc::Rc;
 use zen_types::symbol::Symbol;
 use zen_types::variable::{Shape as MapShape, ShapeHint};
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Position {
+    pub stage: u32,
+    pub site: u32,
+}
+
+#[derive(Debug)]
+pub(super) struct StageFault {
+    pub lane: usize,
+    pub position: Position,
+    pub export: Option<usize>,
+    pub fault: Option<Fault>,
+}
+
 #[derive(Debug, Default)]
 pub struct Frame<M: LaneSet = Mask> {
     pub(super) program: u64,
@@ -42,19 +56,19 @@ pub struct Frame<M: LaneSet = Mask> {
     pub(super) dense: bool,
     pub(super) errors: Vec<Option<Fault>>,
     pub(super) rows: Vec<u32>,
-    pub(super) parents: Vec<u32>,
+    pub(super) requests: Vec<u32>,
     pub(super) scratch: Scratch,
     pub(super) hints: Vec<ShapeHint>,
     pub(super) consts: Vec<Variable>,
     pub(super) text: String,
     pub(super) buffers: Buffers,
-    pub(super) memo: Vec<Vec<Option<Result<Out, Fault>>>>,
+    pub(super) memo: Vec<Vec<CachedCall>>,
     pub(super) owner: u64,
     pub(super) parked: Vec<(u64, Caches)>,
     pub(super) shapes: Vec<Option<Rc<MapShape>>>,
-    pub(super) stage: u32,
-    pub(super) stages: Vec<u32>,
-    pub(super) soft: Vec<(usize, u32, Fault)>,
+    pub(super) position: Position,
+    pub(super) stages: Vec<Position>,
+    pub(super) soft: Vec<StageFault>,
     pub(super) views: Vec<Reg>,
     pub(super) elements: Vec<u32>,
     pub(super) origin: Option<usize>,
@@ -126,7 +140,7 @@ impl Prefixes {
 
 #[derive(Debug, Default)]
 pub(super) struct Caches {
-    pub(super) memo: Vec<Vec<Option<Result<Out, Fault>>>>,
+    pub(super) memo: Vec<Vec<CachedCall>>,
     pub(super) dicts: Vec<Vec<(u32, u32)>>,
     pub(super) shared: Vec<Vec<(u32, u32)>>,
 }
@@ -177,6 +191,45 @@ pub struct CallFault {
 enum CallDetail {
     Message(String),
     Fail(&'static crate::lane::builtins::Builtin, Box<[Variable]>),
+}
+
+// Equal dictionary keys permit reuse of the value, never of a result's
+// receiver. A pure call can still create a fresh array, object or dynamic
+// handle. Even a delayed diagnostic can carry one in its arguments.
+#[derive(Debug, Default)]
+pub(super) struct CachedCall(Option<Result<Out, Fault>>);
+
+impl CachedCall {
+    #[inline]
+    pub(super) fn evaluate(
+        &mut self,
+        call: impl FnOnce() -> Result<Out, Fault>,
+    ) -> Result<Out, Fault> {
+        if let Some(result) = &self.0 {
+            return result.clone();
+        }
+        let result = call();
+        let scalar = |value: &Variable| {
+            matches!(
+                value,
+                Variable::Null | Variable::Bool(_) | Variable::Number(_) | Variable::String(_)
+            )
+        };
+        let reusable = match &result {
+            Ok(Out::Var(value)) => scalar(value),
+            Ok(Out::Num(_) | Out::Bool(_) | Out::Str(_) | Out::Date(_)) => true,
+            Err(Fault::Call(failure)) => match &failure.detail {
+                CallDetail::Message(_) => true,
+                CallDetail::Fail(_, args) => args.iter().all(scalar),
+            },
+            Err(Fault::Unsupported(_)) => true,
+            Err(Fault::Vm(_)) => false,
+        };
+        if reusable {
+            self.0 = Some(result.clone());
+        }
+        result
+    }
 }
 
 impl std::fmt::Debug for CallDetail {
@@ -410,12 +463,17 @@ impl<M: LaneSet> Frame<M> {
             if self.kinds[r as usize] != Kind::List {
                 continue;
             }
-            for lane in Lanes::of(lanes & !self.boxed[r as usize]) {
-                let value = self.list_value(r, lane);
-                let at = self.at(r, lane);
-                self.regs[at] = value;
-                self.boxed[r as usize].set(lane);
-            }
+            self.box_list(r, lanes);
+        }
+    }
+
+    pub(super) fn box_list(&mut self, r: Reg, lanes: M) {
+        debug_assert_eq!(self.kind(r), Kind::List);
+        for lane in Lanes::of(lanes & !self.boxed[r as usize]) {
+            let value = self.list_value(r, lane);
+            let at = self.at(r, lane);
+            self.regs[at] = value;
+            self.boxed[r as usize].set(lane);
         }
     }
 
@@ -465,10 +523,16 @@ impl<M: LaneSet> Frame<M> {
         self.owner = id;
     }
 
+    #[inline]
+    pub(super) fn request(&self, lane: usize) -> u32 {
+        self.requests.get(lane).copied().unwrap_or(lane as u32)
+    }
+
     pub(super) fn prepare(&mut self, program: &Program, width: usize) {
         self.park(program.id);
         self.views.clear();
         self.rows.clear();
+        self.requests.clear();
         self.unpacks.keys.clear();
         self.unpacks.ranges.clear();
         if self.program != program.id || self.capacity < width {
@@ -511,7 +575,7 @@ impl<M: LaneSet> Frame<M> {
                 self.errors.resize(self.capacity, None);
             }
             if self.stages.len() < self.capacity {
-                self.stages.resize(self.capacity, 0);
+                self.stages.resize(self.capacity, Position::default());
             }
             self.width = usize::MAX;
             self.program = program.id;
@@ -543,7 +607,7 @@ impl<M: LaneSet> Frame<M> {
             }
         }
         self.width = width;
-        self.stage = 0;
+        self.position = Position::default();
         self.soft.clear();
         self.prefixes.iter_mut().for_each(|p| p.id = None);
         self.masks.iter_mut().for_each(|m| *m = M::none(width));
@@ -583,7 +647,7 @@ impl<M: LaneSet> Frame<M> {
     }
 
     pub fn stage_of(&self, lane: usize) -> u32 {
-        self.stages[lane]
+        self.stages[lane].site
     }
 
     pub fn active(&self, lane: usize) -> bool {
@@ -1062,21 +1126,47 @@ impl<M: LaneSet> Frame<M> {
         self.fault(lane, Fault::Vm(error));
     }
 
-    pub(super) fn revive(&mut self) {
+    pub(super) fn revive(&mut self, program: &Program) {
         let dead = self.masks[0] & !self.alive;
+        if dead.is_empty() {
+            return;
+        }
+        // This is the stage's own result, before any reuse at its last
+        // consumer. Retained inputs and constants have separate registers.
+        // Boxing null invalidates even a list span backed by selected rows.
+        let result = program.stage_result(self.position.stage as usize);
         for lane in Lanes::of(dead) {
-            if let Some(fault) = self.errors[lane].take() {
-                self.soft.push((lane, self.stages[lane], fault));
-            }
+            self.null(result.reg, lane);
+            self.soft.push(StageFault {
+                lane,
+                position: self.stages[lane],
+                export: result.export,
+                fault: self.errors[lane].take(),
+            });
         }
         self.alive |= dead;
+    }
+
+    pub(super) fn finish_isolated(&mut self, program: &Program) {
+        self.revive(program);
+        // Single-result sinks need the first fault per lane. Multi-output
+        // sinks can still consume every fault in stage order, without
+        // cloning a diagnostic or the values it may hold.
+        for entry in &mut self.soft {
+            let lane = entry.lane;
+            if self.alive.get(lane) {
+                self.alive.unset(lane);
+                self.stages[lane] = entry.position;
+                self.errors[lane] = entry.fault.take();
+            }
+        }
     }
 
     pub(super) fn fault(&mut self, lane: usize, fault: Fault) {
         if self.alive.get(lane) {
             self.alive.unset(lane);
             self.errors[lane] = Some(fault);
-            self.stages[lane] = self.stage;
+            self.stages[lane] = self.position;
         }
     }
 
@@ -1143,6 +1233,46 @@ impl<M: LaneSet> Frame<M> {
 mod tests {
     use super::*;
     use crate::lane::LaneProgram;
+
+    #[test]
+    fn dictionary_cache_never_copies_or_retains_a_receiver() {
+        use crate::functions::{FunctionKind, InternalFunction};
+        use crate::lane::builtins::Builtins;
+
+        let shared = Variable::empty_object();
+        let mut entry = CachedCall::default();
+        for _ in 0..2 {
+            let value = entry
+                .evaluate(|| Ok(Out::Var(shared.clone())))
+                .unwrap()
+                .variable();
+            assert!(Rc::ptr_eq(
+                &value.as_object().unwrap(),
+                &shared.as_object().unwrap()
+            ));
+            assert!(entry.0.is_none());
+        }
+        let dynamic = Date(None).variable();
+        let result = entry.evaluate(|| Ok(Out::Var(dynamic.clone()))).unwrap();
+        assert!(matches!(result, Out::Var(Variable::Dynamic(_))));
+        assert!(entry.0.is_none());
+
+        let split = FunctionKind::Internal(InternalFunction::Split);
+        let builtin = Builtins::of(&split).unwrap();
+        let failure = entry.evaluate(|| {
+            Err(CallFault::fail(
+                &split,
+                builtin,
+                &[Arg::Var(&dynamic), Arg::Str(",")],
+            ))
+        });
+        assert!(failure.is_err() && entry.0.is_none());
+        entry
+            .evaluate(|| Ok(Out::Var(Variable::Bool(true))))
+            .unwrap();
+        let hit = entry.evaluate(|| panic!("missing immutable result"));
+        assert!(matches!(hit, Ok(Out::Var(Variable::Bool(true)))));
+    }
 
     #[test]
     fn switching_programs_parks_only_live_caches() {

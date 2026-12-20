@@ -359,6 +359,7 @@ impl Inheritance {
 struct Signature {
     transitions: bool,
     registers: Option<proof::RegisterCall>,
+    mapped: Option<proof::MappedCall>,
     exit: Option<Exit>,
     reads: Option<Projection>,
     inherited: Inheritance,
@@ -478,6 +479,7 @@ impl Signature {
         Self {
             transitions: function.effects.transitions,
             registers,
+            mapped: proof::MappedCall::derive(function),
             exit,
             reads,
             inherited: relay.unwrap_or(if carries[function.result.0] {
@@ -726,7 +728,7 @@ impl Exit {
                 break;
             }
             source = match step.plan.input {
-                plan::Input::Sink(slot, plan::Ownership::Take) if pc + 1 == fun.code.len() => {
+                plan::Input::Sink(slot, plan::Ownership::Take, _) if pc + 1 == fun.code.len() => {
                     exit.ending = Some(pc);
                     slot
                 }
@@ -1090,6 +1092,7 @@ pub(super) struct Call {
     // already has its own logical view and never requests this variant.
     enhanced: Option<Box<Call>>,
     pub registers: Option<proof::RegisterCall>,
+    pub mapped: Option<proof::MappedCall>,
     pub inline: Option<Box<registers::Inline>>,
     pub selected: Option<proof::Embedded>,
     pub arguments: Option<Projection>,
@@ -1317,6 +1320,7 @@ impl Call {
             mutable: None,
             enhanced: None,
             registers: child.and_then(|c| c.registers),
+            mapped: child.and_then(|c| c.mapped),
             inline: None,
             selected: None,
             arguments,
@@ -1511,6 +1515,7 @@ impl Function {
                     // A wider observation of a mutable caller does not alter
                     // the child's proof. Guard its actual full argument.
                     mutable.registers = call.registers;
+                    mutable.mapped = call.mapped;
                     call.mutable = Some(Box::new(mutable));
                 }
                 let reads = call.arguments.clone();
@@ -2300,9 +2305,10 @@ pub(super) fn link(functions: &mut [Function], dependencies: effects::Dependenci
     // Reuse ordinary signatures on unaffected edges, including all graph
     // transitions. Overwrite an affected signature only after every plain
     // caller has consumed it. Cyclic targets never acquire a signature.
+    let mut signatures: Vec<Option<Signature>> = Vec::new();
     if calls || functions.iter().any(|fun| fun.effects.project_inputs) {
         let targets: Vec<_> = functions.iter().map(|f| f.demand_targets).collect();
-        let mut signatures: Vec<Option<Signature>> = (0..functions.len()).map(|_| None).collect();
+        signatures.resize_with(functions.len(), || None);
         for enhanced in [false, true] {
             for &id in &order {
                 let fun = &mut functions[id.0];
@@ -2323,6 +2329,22 @@ pub(super) fn link(functions: &mut [Function], dependencies: effects::Dependenci
             }
         }
     }
+    // Any function can be the public entry. Reuse the bound child proof
+    // where available, including its physical activation height. A root
+    // with a writer, protected input or special history return keeps its
+    // ordinary frame and cannot borrow this calling convention.
+    for (id, fun) in functions.iter_mut().enumerate() {
+        if !demanded[id]
+            && matches!(fun.intake, plan::Intake::Read)
+            && fun.effects.root_return.is_none()
+        {
+            fun.mapped_root = match signatures.get(id).and_then(Option::as_ref) {
+                Some(signature) => signature.mapped,
+                None => proof::MappedCall::derive(fun),
+            };
+        }
+    }
+    drop(signatures);
     if !calls && !demanded.contains(&true) {
         return;
     }

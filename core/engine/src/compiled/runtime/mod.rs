@@ -5,6 +5,8 @@ mod data;
 mod dates;
 mod domain;
 mod effects;
+mod events;
+pub(crate) use events::{Children, Event, EventRow, Events, FactView};
 mod execute;
 mod expression;
 mod faults;
@@ -19,7 +21,8 @@ mod link;
 mod observation;
 mod plan;
 mod proof;
-pub(crate) use observation::{Reader, Written};
+pub(crate) use observation::{Reader, Sample, Written};
+pub(crate) mod references;
 mod registers;
 mod scratch;
 pub(crate) use flow::sequence;
@@ -31,6 +34,7 @@ pub(crate) use data::{Data, MemberUse, Object, ObjectSlot};
 pub(crate) use domain::Domain;
 pub(crate) use execute::*;
 pub(crate) use expression::Expression;
+pub(crate) use identity::{shared_receivers, InputEdits};
 pub(crate) use kernel::Kernel;
 pub(crate) use layout::{
     Bound as BoundLayout, ColumnSlot, Descriptor, InputSite, ItemCache, ItemLayout, NativeRecord,
@@ -494,6 +498,7 @@ pub(crate) struct Program {
 }
 struct Function {
     carry_trace: bool,
+    mapped_root: Option<proof::MappedCall>,
     demand_targets: plan::Targets,
     intake: plan::Intake,
     effects: effects::Effects,
@@ -553,31 +558,6 @@ pub(crate) struct Failure {
     pub child: Option<Rc<Failure>>,
 }
 
-// Ordinary calls transfer their event vector. Only a memoized result
-// is shared between logical invocations. Empty facts own no allocation.
-#[derive(Clone, Debug)]
-pub(crate) enum Children<'a> {
-    Owned(Vec<Event<'a>>),
-    Shared(Rc<[Event<'a>]>),
-}
-
-impl Default for Children<'_> {
-    fn default() -> Self {
-        Self::Owned(Vec::new())
-    }
-}
-
-impl<'a> std::ops::Deref for Children<'a> {
-    type Target = [Event<'a>];
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(events) => events,
-            Self::Shared(events) => events,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Facts<'a> {
     pub ordinal: Option<usize>,
@@ -593,16 +573,6 @@ pub(crate) struct Facts<'a> {
     pub singleton: bool,
     pub record_item: bool,
     pub operands: Vec<(Key, Variable)>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Event<'a> {
-    pub site: Site,
-    pub input: observation::Sample<'a>,
-    pub output: observation::Sample<'a>,
-    pub facts: Vec<Facts<'a>>,
-    pub ns: u64,
-    pub failed: bool,
 }
 
 use crate::compiled::census::Census;

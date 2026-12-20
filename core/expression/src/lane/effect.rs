@@ -1,5 +1,5 @@
 use crate::functions::{
-    DateMethod, DeprecatedFunction, FunctionKind, InternalFunction, MethodKind,
+    ClosureFunction, DateMethod, DeprecatedFunction, FunctionKind, InternalFunction, MethodKind,
 };
 use crate::lane::date::Date;
 use chrono_tz::Tz;
@@ -12,6 +12,16 @@ pub(crate) enum Effect {
     Random,
 }
 
+// Purity alone does not allow two evaluations to return the same
+// receiver. A fresh outer array or object may still borrow its children.
+#[derive(Clone, Copy)]
+pub(super) enum CallResult {
+    Scalar,
+    Fresh,
+    FreshWithChildren,
+    ArrayIfArrayInput,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Literal<'a> {
     Text(&'a str),
@@ -21,29 +31,49 @@ pub(crate) enum Literal<'a> {
 
 impl Effect {
     pub(crate) fn function(kind: &FunctionKind) -> Self {
+        Self::classify(kind).0
+    }
+
+    pub(super) fn result(kind: &FunctionKind) -> CallResult {
+        Self::classify(kind).1
+    }
+
+    fn classify(kind: &FunctionKind) -> (Self, CallResult) {
+        use CallResult::{ArrayIfArrayInput, Fresh, FreshWithChildren, Scalar};
         match kind {
             FunctionKind::Internal(function) => {
                 use InternalFunction::*;
                 match function {
-                    Rand => Self::Random,
-                    Date => Self::Clock,
-                    Len | Contains | Flatten | Merge | MergeDeep | Upper | Lower | Trim
-                    | StartsWith | EndsWith | Matches | Extract | FuzzyMatch | Split | Abs
-                    | Sum | Avg | Min | Max | Median | Mode | Floor | Ceil | Round | Trunc
-                    | IsNumeric | String | Number | Bool | Type | Keys | Values => Self::Pure,
+                    Rand => (Self::Random, Scalar),
+                    Date => (Self::Clock, Scalar),
+                    Flatten | Merge | MergeDeep | Values => (Self::Pure, FreshWithChildren),
+                    Extract | Split | Keys => (Self::Pure, Fresh),
+                    FuzzyMatch => (Self::Pure, ArrayIfArrayInput),
+                    Len | Contains | Upper | Lower | Trim | StartsWith | EndsWith | Matches
+                    | Abs | Sum | Avg | Min | Max | Median | Mode | Floor | Ceil | Round
+                    | Trunc | IsNumeric | String | Number | Bool | Type => (Self::Pure, Scalar),
                 }
             }
             FunctionKind::Deprecated(function) => {
                 use DeprecatedFunction::*;
                 match function {
-                    Duration => Self::Pure,
+                    Duration => (Self::Pure, Scalar),
                     Date | Time | Year | DayOfWeek | DayOfMonth | DayOfYear | WeekOfYear
                     | MonthOfYear | MonthString | DateString | WeekdayString | StartOf | EndOf => {
-                        Self::Clock
+                        (Self::Clock, Scalar)
                     }
                 }
             }
-            FunctionKind::Closure(_) => Self::Pure,
+            FunctionKind::Closure(function) => match function {
+                ClosureFunction::Map | ClosureFunction::Filter | ClosureFunction::FlatMap => {
+                    (Self::Pure, FreshWithChildren)
+                }
+                ClosureFunction::All
+                | ClosureFunction::None
+                | ClosureFunction::Some
+                | ClosureFunction::One
+                | ClosureFunction::Count => (Self::Pure, Scalar),
+            },
         }
     }
 

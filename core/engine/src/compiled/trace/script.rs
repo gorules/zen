@@ -50,6 +50,18 @@ impl Level {
     }
 }
 
+// Match Variable::dot's object-only path and first matching key. Public
+// shaped objects may have fewer values than names, even after deep_clone.
+fn reference(input: &Variable, path: &str) -> Option<Variable> {
+    path.split('.').try_fold(input.clone(), |value, key| {
+        let Variable::Object(fields) = value else {
+            return None;
+        };
+        let fields = fields.borrow();
+        super::native::Members::first(&fields, key).cloned()
+    })
+}
+
 fn data(fact: &Fact, node: &NodeT, input: &Variable, reused: bool) -> Option<Variable> {
     let hit = |index: u32| -> Option<Value> {
         let DecisionNodeKind::DecisionTableNode { content } = &node.node.kind else {
@@ -66,7 +78,7 @@ fn data(fact: &Fact, node: &NodeT, input: &Variable, reused: bool) -> Option<Var
                 continue;
             };
             rule[format!("{key}[{}]", col.id)] = json!(cell);
-            references[key.as_ref()] = json!(input.dot(key));
+            references[key.as_ref()] = json!(reference(input, key));
         }
         Some(json!({"index":index,"reference_map":references,"rule":rule}))
     };
@@ -121,4 +133,30 @@ fn a_script_reads_results_by_output_key_even_when_it_matches_an_expression_id() 
         payload.to_value(),
         json!({"first":{"result":true},"second":{"result":false}})
     );
+}
+
+#[test]
+fn script_reference_maps_preserve_first_reads_and_check_missing_slots() {
+    use zen_types::symbol::Symbol;
+    use zen_types::variable::{Shape, VariableMap};
+
+    let mut names: Vec<_> = (0..64)
+        .map(|i| Symbol::from(format!("script_{i:02}")))
+        .collect();
+    names[62] = names[0].clone();
+    let mut values = vec![Variable::Bool(false); 63];
+    values[0] = Variable::Bool(true);
+    let inner = Variable::from_object(VariableMap::from_shape(Shape::of(&names), values));
+    let input = super::native::place_at(&["item"], inner).deep_clone();
+    assert_eq!(
+        reference(&input, "item.script_00"),
+        Some(Variable::Bool(true))
+    );
+    assert_eq!(
+        reference(&input, "item.script_61"),
+        Some(Variable::Bool(false))
+    );
+    assert_eq!(reference(&input, "item.script_63"), None);
+    assert_eq!(reference(&input, "item.script_64"), None);
+    assert_eq!(reference(&Variable::from_array(vec![input]), "0"), None);
 }

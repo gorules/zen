@@ -1,4 +1,5 @@
 use super::bindings::{Argument, ArgumentView, Binding, FrameInput, WriterEntry, WriterSelection};
+use super::events::Payload;
 use super::identity::Observer;
 use super::kernel::{Hits, Picks};
 use super::observation::{Probes, View};
@@ -83,7 +84,7 @@ pub(crate) struct Run<'a> {
     writer_scope: Option<bindings::Scope>,
     pub data: Data<'a>,
     pub failures: Faults,
-    pub events: Vec<Vec<Event<'a>>>,
+    pub events: Events<'a>,
     pub laned: usize,
     pub hosted: usize,
 }
@@ -96,8 +97,7 @@ struct VM<'p, 'a> {
     separate: bool,
     registers: registers::Scratch<'a>,
     frames: smallvec::SmallVec<[Storage<'a>; 1]>,
-    errors: scratch::Rows<Option<Failure>>,
-    traces: scratch::Rows<Vec<Event<'a>>>,
+    errors: faults::Pool,
     // Writer visitation is scoped to a single request, including siblings.
     seen: ahash::HashMap<Id, Visits>,
     roots: usize,
@@ -131,6 +131,7 @@ struct Suspended<'p> {
 enum Entry<'s> {
     Root {
         normalized: bool,
+        bindings: Option<&'s references::Bindings>,
     },
     // The caller has already guarded this complete interval, if present.
     // Entry and exit copies cannot change the input layout before it runs.
@@ -147,6 +148,11 @@ enum Entry<'s> {
 enum Started<'s, 'a> {
     Ready(Run<'a>),
     Pending(Pin<Box<dyn Future<Output = Run<'a>> + 's>>),
+}
+
+enum MappedEntry<'s> {
+    Root { normalized: bool },
+    Child { returns: &'s [bindings::Return] },
 }
 
 impl Program {
@@ -178,6 +184,23 @@ impl Program {
         history: Option<Data<'a>>,
         normalized: bool,
     ) -> Run<'a> {
+        self.run_bound(
+            entry, input, context, options, host, history, normalized, None,
+        )
+        .await
+    }
+
+    async fn run_bound<'a>(
+        &self,
+        entry: Id,
+        input: Data<'a>,
+        context: &EvaluationContext,
+        options: Options,
+        host: &mut dyn Host,
+        history: Option<Data<'a>>,
+        normalized: bool,
+        bindings: Option<&references::Bindings>,
+    ) -> Run<'a> {
         #[cfg(test)]
         super::inspect::enter(self, entry);
         // Diagnostic probes are a subset of tracing, including in nested
@@ -186,41 +209,64 @@ impl Program {
             enhanced: options.trace && options.enhanced,
             ..options
         };
-        let isolate = match self.functions[entry.0].intake {
-            Intake::Read => false,
-            Intake::Root => input.root().is_some(),
-            Intake::Isolate => true,
-        };
+        let fun = &self.functions[entry.0];
         let mut vm = VM {
             registers: Default::default(),
             frames: Default::default(),
-            errors: scratch::Rows::new("failure storage allocated", "failure storage reused"),
-            traces: scratch::Rows::new("event storage allocated", "event storage reused"),
+            errors: Default::default(),
             #[cfg(test)]
             separate: crate::compiled::controls::Controls::get().separate_blocks,
             #[cfg(not(test))]
             separate: false,
             program: self,
             host,
-            runner: LaneRunner::new().with_graph_inputs(true, options.trace),
+            runner: LaneRunner::new()
+                .with_graph_inputs(true, options.trace)
+                .with_workspace(),
             options,
             seen: ahash::HashMap::default(),
             roots: input.rows,
             laned: 0,
             hosted: 0,
         };
-        let input = if isolate {
-            let boundary = identity::Boundary::new(&input, history.as_ref());
-            FrameInput::writable(input, boundary)
+        // The root is already in the caller's future. Only nested issues
+        // need a separate activation and its synchronous stack budget.
+        let mut run = if let Some(body) = fun
+            .mapped_root
+            .filter(|_| !vm.separate && history.is_none() && bindings.is_none() && input.rows != 0)
+        {
+            let failures = vm.errors.acquire(input.rows);
+            vm.mapped(
+                body,
+                fun,
+                input,
+                View::default(),
+                context,
+                options.depth,
+                MappedEntry::Root { normalized },
+                failures,
+            )
+            .await
         } else {
-            FrameInput::Borrowed(input)
-        };
-        let mut run = vm
-            .enter(
+            let isolate = match fun.intake {
+                Intake::Read => false,
+                Intake::Root => input.root().is_some(),
+                Intake::Isolate => true,
+            };
+            let input = if isolate {
+                let boundary = identity::Boundary::new(&input, history.as_ref());
+                FrameInput::writable(input, boundary)
+            } else {
+                FrameInput::Borrowed(input)
+            };
+            vm.enter(
                 entry,
                 input,
                 context,
-                Entry::Root { normalized },
+                Entry::Root {
+                    normalized,
+                    bindings,
+                },
                 options.depth,
                 None,
                 history,
@@ -229,11 +275,23 @@ impl Program {
                 View::default(),
                 &|_, _, _| false,
             )
-            .await;
+            .await
+        };
         run.laned = vm.laned;
         run.hosted = vm.hosted;
         if let Some(owner) = vm.runner.active_packed_owner() {
             run.data.bind_escaped_lists(owner);
+        }
+        if !run.failures.any() {
+            let (retained, discarded) = vm.runner.recycle_workspace();
+            if retained != 0 {
+                Census::movement("Lane workspace retained bytes", retained, retained);
+                #[cfg(test)]
+                inspect::RETAINED_BYTES.set(retained);
+            }
+            if discarded != 0 {
+                Census::movement("Lane workspace discarded bytes", discarded, discarded);
+            }
         }
         run
     }
@@ -245,8 +303,21 @@ impl Program {
         context: &EvaluationContext,
         options: Options,
     ) -> Run<'a> {
+        self.run_with_references(entry, input, context, options, None)
+    }
+
+    pub fn run_with_references<'a>(
+        &self,
+        entry: Id,
+        input: Data<'a>,
+        context: &EvaluationContext,
+        options: Options,
+        bindings: Option<&references::Bindings>,
+    ) -> Run<'a> {
         let mut host = Closed;
-        let mut task = std::pin::pin!(self.run(entry, input, context, options, &mut host));
+        let mut task = std::pin::pin!(
+            self.run_bound(entry, input, context, options, &mut host, None, false, bindings,)
+        );
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         match task.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(output) => output,
@@ -330,6 +401,16 @@ impl Rows {
         }
     }
 
+    fn positions(&self, count: usize) -> Rows {
+        // A wave indexes its own local item domain. A picked parent group
+        // can have exactly as many rows while referring to different indices.
+        if matches!(self, Self::All(n, _) if *n == count) {
+            self.clone()
+        } else {
+            Rows::all(count)
+        }
+    }
+
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::All(n, _), Self::All(m, _)) => n == m,
@@ -368,11 +449,94 @@ pub(super) fn joined<'a>(input: Data<'a>, view: &mut View<'a>) -> Data<'a> {
     input.into_join()
 }
 
+impl proof::Ending {
+    fn apply<'a>(self, data: Data<'a>) -> Data<'a> {
+        if self == Self::Forward
+            && data.root().is_none()
+            && data.nulls.is_none()
+            && data.tracking.is_none()
+        {
+            Census::domain("ended record forwarded", data.rows, 0);
+            data
+        } else {
+            data.into_ending()
+        }
+    }
+}
+
+// Both a retiring slot and a slot-free argument transfer their fields
+// before the graph-edge join. A root value still needs the selector guard.
+fn transfer_fields(taken: &mut Data<'_>, fields: Option<&bindings::Projection>, selector: bool) {
+    if let Some(fields) = fields {
+        if selector
+            && taken.rows != 0
+            && taken.root().is_none()
+            && taken.nulls.is_none()
+            && taken.tracking.is_none()
+        {
+            // The linked selector already resolves all ancestors
+            // and descendants. A transferred record needs no
+            // intermediate projection before that same read.
+            Census::domain("transferred list selector", taken.rows, 0);
+        } else {
+            taken.retain_fields(fields);
+            Census::domain("call transferred fields", taken.fields.len(), 0);
+        }
+    }
+}
+
+// Only general operations can inspect slots, writers, caches or history.
+// A linked mapped child borrows its own coordinates and return projection
+// without allocating or borrowing the caller's function storage.
+struct Invocation<'s, 'a, 'f> {
+    scheduled: Option<&'s mut Frame<'a, 'f>>,
+    pc: usize,
+    returns: &'f [bindings::Return],
+    depth: usize,
+    normalized: bool,
+}
+
+impl<'a, 'f> Invocation<'_, 'a, 'f> {
+    fn frame(&mut self) -> &mut Frame<'a, 'f> {
+        self.scheduled.as_deref_mut().expect("scheduled operation")
+    }
+
+    fn scope(&mut self) -> Option<&mut bindings::Scope> {
+        self.scheduled.as_deref_mut()?.writer_scope.as_mut()
+    }
+}
+
+// A suspended direct relay needs its logical event and return, never
+// a second argument, selection, row map or operation future.
+struct MappedSite<'p, 'a> {
+    step: &'p LinkedStep,
+    ending: Option<(&'p LinkedStep, &'p LinkedStep)>,
+    demand: Option<&'p bindings::Return>,
+    start: Option<Instant>,
+    before: View<'a>,
+    events: Events<'a>,
+}
+
+struct Relay<'p, 'a> {
+    site: MappedSite<'p, 'a>,
+    call: &'p bindings::Call,
+    carry: bool,
+    projected: bool,
+}
+
+struct Applied<'a> {
+    output: Data<'a>,
+    view: View<'a>,
+    branches: Option<Hits>,
+    wave: events::Wave<'a>,
+    partitions: Vec<(Rc<[usize]>, events::Wave<'a>)>,
+}
+
 struct Cached<'a> {
     view: View<'a>,
     rows: Rows,
     value: identity::Reusable<'a>,
-    events: Vec<Rc<[Event<'a>]>>,
+    events: Option<Rc<Events<'a>>>,
 }
 
 impl<'a> Cached<'a> {
@@ -394,6 +558,7 @@ impl<'a> Cached<'a> {
         demand: Option<&bindings::Return>,
         returned: &mut View<'a>,
         observations: &mut Vec<Facts<'a>>,
+        compact: Option<&mut Payload<'a>>,
         base: &mut Option<Data<'a>>,
     ) -> Option<Rc<data::Scatter>> {
         let (data, residual) = self.value.replay();
@@ -407,20 +572,19 @@ impl<'a> Cached<'a> {
         });
         *returned = self.view.clone();
         if observe {
-            observation::movement("trace wave facts", data.rows, size_of::<Facts>());
-            *observations = self
-                .events
-                .iter()
-                .enumerate()
-                .map(|(row, events)| {
-                    let mut fact = Facts::default();
+            observation::movement("trace wave facts", data.rows, 0);
+            let source = self.events.as_ref().expect("traced producer");
+            if let Some(payload) = compact.filter(|_| residual.is_none()) {
+                *payload = Payload::Reused(source.clone());
+            } else {
+                *observations = events::blanks(data.rows);
+                for (row, fact) in observations.iter_mut().enumerate() {
                     if !self.value.excluded(row) {
-                        fact.children = Children::Shared(events.clone());
+                        fact.children = Children::new(source, row);
                         fact.reused = true;
                     }
-                    fact
-                })
-                .collect();
+                }
+            }
         }
         Census::movement("reused child", reused, 0);
         #[cfg(test)]
@@ -466,7 +630,7 @@ struct Frame<'a, 's> {
     cached: Vec<Option<Cached<'a>>>,
     memo_width: usize,
     failures: Faults,
-    events: Vec<Vec<Event<'a>>>,
+    events: Events<'a>,
     history: Data<'a>,
     inherited: Option<Data<'a>>,
     roots: Option<Rc<[usize]>>,
@@ -817,21 +981,13 @@ impl<'a> Frame<'a, '_> {
         }
     }
 
-    fn positions(&self, count: usize) -> Rows {
-        if self.all.len() == count {
-            self.all.clone()
-        } else {
-            Rows::all(count)
-        }
-    }
-
     fn get(&self, id: Slot) -> &Value<'a> {
         self.slots[id.0].as_ref().expect("unbound operand")
     }
 
-    // Dense operations can lend their failure slots straight to Lane.
+    // Dense operations can lend their failure domain straight to Lane.
     // Only sparse or mapped work needs a separate coordinate space.
-    fn take_failures(&mut self, count: usize, pool: &mut scratch::Rows<Option<Failure>>) -> Faults {
+    fn take_failures(&mut self, count: usize, pool: &mut faults::Pool) -> Faults {
         if count == self.all.len() {
             debug_assert!(!self.failures.any());
             std::mem::take(&mut self.failures)
@@ -846,7 +1002,7 @@ impl<'a> Frame<'a, '_> {
         mut errors: Faults,
         step: &LinkedStep,
         stages: &[LinkedStep],
-        pool: &mut scratch::Rows<Option<Failure>>,
+        pool: &mut faults::Pool,
     ) {
         if !matches!(step.action.op, Op::Demand(_)) {
             errors.visit(|error| Self::locate(error, step, stages));
@@ -862,12 +1018,7 @@ impl<'a> Frame<'a, '_> {
         }
     }
 
-    fn restore_failures(
-        &mut self,
-        at: &Rows,
-        mut errors: Faults,
-        pool: &mut scratch::Rows<Option<Failure>>,
-    ) {
+    fn restore_failures(&mut self, at: &Rows, mut errors: Faults, pool: &mut faults::Pool) {
         if self.failures.is_empty() {
             self.failures = errors;
         } else {
@@ -963,22 +1114,7 @@ impl<'a> Frame<'a, '_> {
                 if arm.is_some() {
                     Census::domain("branch input transferred", n, 0);
                 }
-                if let Some(fields) = fields {
-                    if selector
-                        && n != 0
-                        && taken.root().is_none()
-                        && taken.nulls.is_none()
-                        && taken.tracking.is_none()
-                    {
-                        // The linked selector already resolves all ancestors
-                        // and descendants. A transferred record needs no
-                        // intermediate projection before that same read.
-                        Census::domain("transferred list selector", n, 0);
-                    } else {
-                        taken.retain_fields(fields);
-                        Census::domain("call transferred fields", taken.fields.len(), 0);
-                    }
-                }
+                transfer_fields(&mut taken, fields, selector);
                 taken
             } else if let Some(fields) = fields {
                 fields.bind(&value.data, at.selected())
@@ -999,7 +1135,7 @@ impl<'a> Frame<'a, '_> {
             _ => unreachable!(),
         };
         let ending = matches!(input, Input::Sink(..) | Input::Endings);
-        if let Input::Sink(slot, ownership) = input {
+        if let Input::Sink(slot, ownership, action) = input {
             if let Some(value) = self.slots[slot.0]
                 .as_ref()
                 .filter(|_| !self.failures.any() && self.hidden.is_empty())
@@ -1020,7 +1156,7 @@ impl<'a> Frame<'a, '_> {
                             data.retain_fields(fields);
                             Census::domain("ending fields omitted", width - data.fields.len(), 0);
                         }
-                        data.into_ending()
+                        action.apply(data)
                     } else {
                         Data::join(std::slice::from_ref(&value.data), true)
                     };
@@ -1204,7 +1340,7 @@ impl<'a> Selection<'a> {
     fn select(
         step: &LinkedStep,
         parent: &mut Data<'a>,
-        frame: &Frame<'a, '_>,
+        history: Option<&Data<'a>>,
         at: &Rows,
         ctx: &EvaluationContext,
         runner: &mut LaneRunner,
@@ -1216,9 +1352,9 @@ impl<'a> Selection<'a> {
         let trace = options.trace;
         let rows = parent.rows;
         let argument = linked.map_or(Argument::Keep, |c| c.argument);
-        let source = if let Some(history) =
-            Self::history_operand(&step.plan.selector_history, &frame.history, at, None, rows)
-        {
+        let source = if let Some(history) = history.and_then(|history| {
+            Self::history_operand(&step.plan.selector_history, history, at, None, parent)
+        }) {
             Some(parent.local(Arc::from("$nodes"), history))
         } else if matches!(argument, Argument::Bind | Argument::Fork) {
             linked
@@ -1263,7 +1399,7 @@ impl<'a> Selection<'a> {
                             source,
                             Some(&exceptional),
                             usize::MAX,
-                            false,
+                            &faults::Capture::Commit,
                             true,
                         );
                     }
@@ -1345,6 +1481,7 @@ impl<'a> Selection<'a> {
                     .and(step.proof.member.as_ref())
                     .and_then(|proof| proof.bind(parent)),
             );
+            d.owner_store = step.access.owner_store;
             // A staged store must update the same receiver on every
             // wave. A mixed list can supply both stored and synthesized
             // objects in the selected child domain.
@@ -1486,9 +1623,10 @@ impl<'a> Selection<'a> {
         history: &Data<'a>,
         at: &Rows,
         domain: Option<&Domain<'a>>,
-        rows: usize,
+        input: &Data<'a>,
     ) -> Option<crate::compiled::leaf::Leaf<'a>> {
         use crate::compiled::leaf::Leaf;
+        let rows = input.rows;
         let expand = |data: Data<'a>| match domain {
             Some(domain) => domain.parents(&data),
             None => data,
@@ -1516,10 +1654,10 @@ impl<'a> Selection<'a> {
         };
         if let Some(projected) = projection {
             Census::domain("history projected parents", projected.rows, 0);
-            return Some(access.bind(expand(projected)));
+            return Some(access.bind(expand(projected), Some(input)));
         }
         Census::domain("history full rows", rows, 0);
-        Some(access.bind(expand(at.pick(history))))
+        Some(access.bind(expand(at.pick(history)), None))
     }
 
     fn local_history(
@@ -1528,18 +1666,19 @@ impl<'a> Selection<'a> {
         history: &Data<'a>,
         at: &Rows,
         wave: &Rows,
+        input: &Data<'a>,
     ) -> Option<crate::compiled::leaf::Leaf<'a>> {
         if wave.len() == self.data.rows {
-            return Self::history_operand(plan, history, at, self.domain.as_ref(), wave.len());
+            return Self::history_operand(plan, history, at, self.domain.as_ref(), input);
         }
         if matches!(
             plan,
             History::None | History::Inherit | History::KeyOnly | History::Kind
         ) {
-            return Self::history_operand(plan, history, at, None, wave.len());
+            return Self::history_operand(plan, history, at, None, input);
         }
         let parents = wave.iter().map(|i| at.row(self.owner(i))).collect();
-        Self::history_operand(plan, history, &parents, None, wave.len())
+        Self::history_operand(plan, history, &parents, None, input)
     }
 
     // A sparse wave can be much smaller than the parent selection. A
@@ -1592,7 +1731,7 @@ impl<'a> Selection<'a> {
         }
     }
 
-    fn batches(&self, frame: &Frame<'_, '_>, step: &LinkedStep) -> smallvec::SmallVec<[Rows; 1]> {
+    fn batches(&self, all: &Rows, step: &LinkedStep) -> smallvec::SmallVec<[Rows; 1]> {
         let n = self.data.rows;
         let waves = match (&self.domain, self.mapping.items) {
             (Some(d), Items::Named(Receiver::Candidate, _)) if d.independent() => Waves::Together,
@@ -1615,12 +1754,12 @@ impl<'a> Selection<'a> {
             (Some(d), Waves::Conflicts) => {
                 let batches = d.conflicts(&step.access.items);
                 if batches.is_empty() {
-                    smallvec::SmallVec::from_buf([frame.positions(n)])
+                    smallvec::SmallVec::from_buf([all.positions(n)])
                 } else {
                     batches.into_iter().map(Rows::Picked).collect()
                 }
             }
-            _ => smallvec::SmallVec::from_buf([frame.positions(n)]),
+            _ => smallvec::SmallVec::from_buf([all.positions(n)]),
         };
         #[cfg(test)]
         let batches = {
@@ -1640,74 +1779,13 @@ impl<'a> Selection<'a> {
         batches
     }
 
-    fn publish(
-        &mut self,
+    fn project_return(
         step: &LinkedStep,
-        mut parent: Data<'a>,
-        values: Data<'a>,
-        by_row: &mut [Vec<Facts<'a>>],
-        enhanced: bool,
+        mut output: Data<'a>,
         linked: Option<&bindings::Call>,
-        projection: Option<&bindings::Return>,
-        caller: Option<Observer<'_>>,
-        scope: Option<&mut bindings::Scope>,
-        view: &mut View<'a>,
-        returned: View<'a>,
-        host: &dyn Host,
-        packed_owner: Option<&Rc<()>>,
+        projected: bool,
     ) -> Data<'a> {
-        // Preserve a list and any captured item in the same coordinates
-        // before a map seals its item fields behind new parent offsets.
-        // Direct returns keep borrowing unmodified physical versions.
-        let seal = |mut items: Data<'a>| {
-            if let Some(owner) = packed_owner {
-                items.bind_escaped_lists(owner);
-            }
-            items
-        };
-        let mut output = match self.mapping.items {
-            Items::Rows => values,
-            Items::Named(receiver, commit) => {
-                let d = self.domain.as_mut().unwrap();
-                let map = step.action.map.as_ref().unwrap();
-                let mut item = self.data.clone();
-                if receiver != Receiver::Ordered && !d.staged() {
-                    let mut values = values;
-                    if commit == Commit::Assign {
-                        d.prepare_stores(&mut item, &mut values);
-                    }
-                    item = commit.apply(item, values);
-                    if enhanced {
-                        capture(step, &item, None, by_row.iter_mut().flatten().enumerate());
-                    }
-                }
-                d.publish(&mut parent, map, seal(item));
-                return parent;
-            }
-            Items::Patch { .. } => {
-                let d = self.domain.as_ref().unwrap();
-                Data::one(Arc::from(""), d.collect(seal(d.items.patch(&values))))
-            }
-            Items::Collect(_) => Data::one(
-                Arc::from(""),
-                self.domain.as_ref().unwrap().collect(seal(values)),
-            ),
-        };
-        if view.present() {
-            // A mapped return is the collected list. A scalar call retains
-            // its whole logical return before projection and any wrapper.
-            let raw = match step.plan.view {
-                ResultView::Return if returned.present() => returned,
-                ResultView::Capture if returned.present() => {
-                    returned.collected(self.domain.take().expect("frozen mapped return"))
-                }
-                ResultView::Parent => view.clone(),
-                _ => View::capture(&output, host),
-            };
-            *view = raw.publish(view, &step.action.publish);
-        }
-        let named = projection.is_some()
-            && self.mapping.items == Items::Rows
+        let named = projected
             && !output.fields.is_empty()
             && output.root().is_none()
             && output.nulls.is_none();
@@ -1733,6 +1811,89 @@ impl<'a> Selection<'a> {
                 rows: output.rows,
             });
         }
+        output
+    }
+
+    fn publish(
+        &mut self,
+        step: &LinkedStep,
+        mut parent: Data<'a>,
+        values: Data<'a>,
+        observations: &mut [Facts<'a>],
+        enhanced: bool,
+        linked: Option<&bindings::Call>,
+        projection: Option<&bindings::Return>,
+        caller: Option<Observer<'_>>,
+        scope: Option<&mut bindings::Scope>,
+        view: &mut View<'a>,
+        returned: View<'a>,
+        host: &dyn Host,
+        packed_owner: Option<&Rc<()>>,
+        opened: &[data::Opened<'a>],
+    ) -> Data<'a> {
+        // Preserve a list and any captured item in the same coordinates
+        // before a map seals its item fields behind new parent offsets.
+        // Direct returns keep borrowing unmodified physical versions.
+        let seal = |mut items: Data<'a>| {
+            if let Some(owner) = packed_owner {
+                items.bind_escaped_lists(owner);
+            }
+            items
+        };
+        let mut output = match self.mapping.items {
+            Items::Rows => values,
+            Items::Named(receiver, commit) => {
+                let d = self.domain.as_mut().unwrap();
+                let map = step.action.map.as_ref().unwrap();
+                let mut item = self.data.clone();
+                if receiver != Receiver::Ordered && !d.staged() {
+                    let mut values = values;
+                    if commit == Commit::Assign {
+                        d.prepare_stores(&mut item, &mut values);
+                    }
+                    item = commit.apply(item, values);
+                    if d.owner_store && item.tracking.is_none() {
+                        // A sparse written table rejoins through Data::weave.
+                        // Its wrappers still belong to the original domain.
+                        item.tracking = self.data.tracking.clone();
+                    }
+                    if enhanced {
+                        capture(step, &item, None, observations.iter_mut().enumerate());
+                    }
+                }
+                d.publish(&mut parent, map, seal(item));
+                return parent;
+            }
+            Items::Patch { .. } => {
+                let d = self.domain.as_ref().unwrap();
+                let items = d.items.clone().patch_opened(&values, opened);
+                Data::one(Arc::from(""), d.collect(seal(items)))
+            }
+            Items::Collect(_) => Data::one(
+                Arc::from(""),
+                self.domain.as_ref().unwrap().collect(seal(values)),
+            ),
+        };
+        if view.present() {
+            // A mapped return is the collected list. A scalar call retains
+            // its whole logical return before projection and any wrapper.
+            let raw = match step.plan.view {
+                ResultView::Return | ResultView::Results if returned.present() => returned,
+                ResultView::Capture if returned.present() => {
+                    returned.collected(self.domain.take().expect("frozen mapped return"))
+                }
+                ResultView::Parent => view.clone(),
+                _ => View::capture(&output, host),
+            };
+            *view = raw.publish(view, &step.action.publish);
+        }
+        let visible = linked.and_then(|c| c.visible.as_ref());
+        output = Self::project_return(
+            step,
+            output,
+            linked,
+            projection.is_some() && self.mapping.items == Items::Rows,
+        );
         // Capture the same logical transition above on both paths. Only
         // complete mapped returns can install the already-merged list.
         if let Some(plan) = &step.plan.item_return {
@@ -1750,8 +1911,8 @@ impl<'a> Selection<'a> {
             Domain::restore_shells(&parent, source, &step.access.shells, caller, &mut output);
         }
         match step.plan.publication {
-            Publication::Patch if view.present() => view.patch(parent, &output, visible),
-            Publication::Patch => parent.into_patch(&output),
+            Publication::Patch if view.present() => view.patch(parent, &output, visible, opened),
+            Publication::Patch => parent.patch_opened(&output, opened),
             Publication::Assign => {
                 assign(&mut parent, &output, scope);
                 parent
@@ -1868,7 +2029,6 @@ impl<'a> VM<'_, 'a> {
         view: View<'a>,
         observer: Observer<'s>,
     ) -> Started<'s, 'a> {
-        use super::effects::Activation;
         let activation = self.program.functions[id.0].effects.activation;
         let task = self.enter(
             id,
@@ -1883,11 +2043,21 @@ impl<'a> VM<'_, 'a> {
             view,
             observer,
         );
+        Self::schedule(task, activation, matches!(entry, Entry::Writer))
+    }
+
+    #[inline(always)]
+    fn schedule<'s>(
+        task: impl Future<Output = Run<'a>> + 's,
+        activation: effects::Activation,
+        writer: bool,
+    ) -> Started<'s, 'a> {
+        use super::effects::Activation;
         let bytes = std::mem::size_of_val(&task);
         Census::movement("activation future", 1, bytes);
         let reason = match activation {
             Activation::Ready(levels) if bytes.saturating_mul(levels as usize) <= 64 * 1024 => {
-                let label = if matches!(entry, Entry::Writer) {
+                let label = if writer {
                     "synchronous writer"
                 } else {
                     "synchronous child"
@@ -1902,7 +2072,7 @@ impl<'a> VM<'_, 'a> {
                     }
                 };
             }
-            Activation::Ready(_) if matches!(entry, Entry::Writer) => "boxed large writer",
+            Activation::Ready(_) if writer => "boxed large writer",
             Activation::Ready(_) => "boxed large child",
             Activation::Deep => "boxed deep activation",
             Activation::External => "boxed external activation",
@@ -1971,7 +2141,7 @@ impl<'a> VM<'_, 'a> {
                 _ => &[],
             },
             normalized: match entry {
-                Entry::Root { normalized } => normalized,
+                Entry::Root { normalized, .. } => normalized,
                 Entry::Child { .. } => true,
                 // A writer can receive fields produced after normalization.
                 Entry::Writer => false,
@@ -1989,9 +2159,9 @@ impl<'a> VM<'_, 'a> {
             memo_width: fun.scratch.cached,
             failures: failures.unwrap_or_else(|| self.errors.acquire(n)),
             events: if trace {
-                self.traces.take(n)
+                Events::new(n, fun.scratch.events)
             } else {
-                Vec::new()
+                Events::default()
             },
             history: Data::empty(n),
             inherited: history,
@@ -2028,9 +2198,17 @@ impl<'a> VM<'_, 'a> {
             frame.mask.resize(n, false);
             super::flow::Routes::new(flow, n)
         });
+        let bindings = match entry {
+            Entry::Root { bindings, .. } => bindings,
+            _ => None,
+        };
+        let mut intervals = references::Intervals::new(bindings, fun.code.len());
         let mut next = 0;
         let mut residual: Option<(usize, &bindings::Writer)> = None;
-        while next < fun.code.len() {
+        while intervals.advance(next, |binding| {
+            Census::domain("reference version bound", n, 0);
+            binding.project(&mut frame.slots[Slot::INPUT.0].as_mut().unwrap().data);
+        }) {
             let pc = match &mut routes {
                 Some(routes) => routes.take(&mut frame.mask).unwrap_or_else(|| {
                     frame.mask.clear();
@@ -2132,7 +2310,6 @@ impl<'a> VM<'_, 'a> {
                     &mut kernel,
                     &mut self.laned,
                     &mut frame.events,
-                    &mut self.traces,
                     Frame::locate,
                 );
                 if done {
@@ -2456,7 +2633,7 @@ impl<'a> VM<'_, 'a> {
         context: &EvaluationContext,
         outer: Option<&[usize]>,
         errors: &mut Faults,
-        events: &mut [Vec<Event<'a>>],
+        events: &mut Events<'a>,
         demand: Option<&bindings::Return>,
         mut members: Option<MemberRows<'_, 'a>>,
     ) -> Issued<'a> {
@@ -2490,19 +2667,20 @@ impl<'a> VM<'_, 'a> {
                             else {
                                 continue;
                             };
-                            for j in 0..owners {
-                                let row = m.live.as_ref().map_or(j, |live| live[j]);
-                                observation::push(
-                                    &mut events[outer.map_or(row, |rows| rows[row])],
-                                    site,
-                                    &view,
-                                    &view,
-                                    row,
-                                    Vec::new(),
-                                    0,
-                                    false,
-                                );
-                            }
+                            events.push(
+                                site,
+                                &view,
+                                &view,
+                                0,
+                                Payload::None,
+                                None,
+                                owners,
+                                outer.is_none() && m.live.is_none(),
+                                |j| {
+                                    let row = m.live.as_ref().map_or(j, |live| live[j]);
+                                    Some((outer.map_or(row, |rows| rows[row]), row, j, false))
+                                },
+                            );
                         }
                     }
                 }
@@ -2559,8 +2737,8 @@ impl<'a> VM<'_, 'a> {
                 }
                 if let Some(probes) = &mut probes {
                     let (rows, faults) = match &members {
-                        Some(m) => (m.live.as_deref(), &m.errors[..]),
-                        None => (active.as_deref(), &errors[..]),
+                        Some(m) => (m.live.as_deref(), &*m.errors),
+                        None => (active.as_deref(), &*errors),
                     };
                     let elapsed = start.unwrap().elapsed().as_nanos() as u64;
                     if let Some((stage, caller)) = code.child(i) {
@@ -2581,7 +2759,6 @@ impl<'a> VM<'_, 'a> {
                             },
                             &writes,
                             events,
-                            &mut self.traces,
                             elapsed,
                         );
                         if let Some(output) = output {
@@ -2666,6 +2843,270 @@ impl<'a> VM<'_, 'a> {
         }
     }
 
+    fn call_returns<'p>(
+        linked: Option<&'p bindings::Call>,
+        inherited: &'p [bindings::Return],
+        pc: usize,
+        trace: bool,
+        observed: bool,
+        n: usize,
+    ) -> &'p [bindings::Return] {
+        match linked {
+            Some(_) if inherited.len() > 1 && inherited[0].relay == Some(pc) => {
+                Census::domain("relayed return", n, 0);
+                &inherited[1..]
+            }
+            Some(call) if trace && (call.observed || observed) => {
+                if !call.demand.is_empty() {
+                    Census::domain("observed full return", n, 0);
+                }
+                &[][..]
+            }
+            Some(call) => call.demand.as_ref(),
+            None => &[],
+        }
+    }
+
+    fn fold_relays() -> bool {
+        #[cfg(test)]
+        if crate::compiled::controls::Controls::get().row_children {
+            return false;
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn mapped_call<'s>(
+        &'s mut self,
+        body: proof::MappedCall,
+        fun: &'s Function,
+        input: Data<'a>,
+        view: View<'a>,
+        context: &'s EvaluationContext,
+        depth: usize,
+        returns: &'s [bindings::Return],
+        failures: Faults,
+    ) -> Started<'s, 'a> {
+        let activation = if Self::fold_relays() {
+            body.activation()
+        } else {
+            fun.effects.activation
+        };
+        let task = self.mapped(
+            body,
+            fun,
+            input,
+            view,
+            context,
+            depth,
+            MappedEntry::Child { returns },
+            failures,
+        );
+        Self::schedule(task, activation, false)
+    }
+
+    // Direct relays share one activation with the first actual operation.
+    // Entry provenance is independent of graph depth. Only a real child
+    // crossing establishes that the argument has been normalized.
+    async fn mapped<'s>(
+        &'s mut self,
+        mut body: proof::MappedCall,
+        mut fun: &'s Function,
+        mut input: Data<'a>,
+        mut view: View<'a>,
+        context: &'s EvaluationContext,
+        mut depth: usize,
+        entry: MappedEntry<'s>,
+        mut failures: Faults,
+    ) -> Run<'a> {
+        let (mut kind, mut normalized, mut returns) = match entry {
+            MappedEntry::Root { normalized } => ("mapped root", normalized, &[][..]),
+            MappedEntry::Child { returns } => ("mapped child", true, returns),
+        };
+        let program = self.program;
+        let rows = input.rows;
+        let at = Rows::all(rows);
+        let trace = self.options.trace;
+        Census::domain("mapped activation", rows, 0);
+        let mut relays = smallvec::SmallVec::<[Relay<'_, 'a>; 1]>::new();
+        let mut location: Option<EvaluationContext> = None;
+        let (mut site, mut applied) = loop {
+            Census::domain(kind, rows, 0);
+            kind = "mapped child";
+            self.registers.plan(fun.scratch.registers);
+            let mut events = if trace {
+                Events::new(rows, fun.scratch.events)
+            } else {
+                Events::default()
+            };
+            if trace && fun.carry_trace && !view.present() {
+                if fun.effects.calls {
+                    Census::domain("trace graph argument rows", rows, 0);
+                }
+                view = View::capture(&input, self.host);
+            }
+            let pc = body.pc();
+            if trace && pc != 0 {
+                self.pass(&fun.code[0].step, &input, &view, None, &mut events, None);
+            }
+            let step = &fun.code[pc].step;
+            let linked = match &step.binding {
+                Binding::Call(call) => Some(call.binding(trace, self.options.enhanced)),
+                _ => None,
+            };
+            transfer_fields(
+                &mut input,
+                linked.and_then(bindings::Call::gather),
+                linked.is_some_and(|call| call.argument == Argument::Select),
+            );
+            if body.joins() {
+                input = joined(input, &mut view);
+            }
+            let observed = step.observation.site().filter(|_| trace);
+            let site = MappedSite {
+                step,
+                ending: body.ending(fun),
+                demand: returns.first(),
+                start: observed.map(|_| Instant::now()),
+                before: if observed.is_none() || !step.observation.full() {
+                    View::default()
+                } else if view.present() {
+                    view.clone()
+                } else {
+                    View::capture(&input, self.host)
+                },
+                events,
+            };
+            let ctx = location.as_ref().unwrap_or(context);
+            // A depth fault is issued at the original site. In particular
+            // it has skipped facts and no child, even inside a relay chain.
+            if Self::fold_relays()
+                && body.relay()
+                && rows != 0
+                && depth.saturating_add(1) < self.options.max_depth
+            {
+                let Op::Call(target) = &step.action.op else {
+                    unreachable!()
+                };
+                let call = linked.expect("linked relay");
+                let carry = view.present();
+                returns = Self::call_returns(linked, returns, pc, trace, carry, rows);
+                let dates = step.dates.bind(normalized);
+                call.prepare(&mut input, false, dates);
+                view = view.child(!dates.ready());
+                if let Some(label) = step.action.context {
+                    location = Some(ctx.nested(label));
+                }
+                if !returns.is_empty() {
+                    Census::domain("projected child return", rows, 0);
+                }
+                Census::domain("folded mapped relay", rows, 0);
+                relays.push(Relay {
+                    site,
+                    call,
+                    carry,
+                    projected: !returns.is_empty(),
+                });
+                depth += 1;
+                normalized = true;
+                body = call.mapped.expect("mapped relay target");
+                fun = &program.functions[target.0];
+                continue;
+            }
+            Self::mark(step, rows, false);
+            let applied = self
+                .operate(
+                    &mut Invocation {
+                        scheduled: None,
+                        pc,
+                        depth,
+                        returns,
+                        normalized,
+                    },
+                    step,
+                    &at,
+                    ctx,
+                    input,
+                    view,
+                    linked,
+                    None,
+                    step.plan.mapping(),
+                    &mut failures,
+                    observed.map_or(Trace::Off, Trace::Site),
+                    &[],
+                )
+                .await;
+            break (site, applied);
+        };
+        loop {
+            let Applied {
+                output,
+                view,
+                branches,
+                wave,
+                partitions,
+            } = applied;
+            debug_assert!(branches.is_none());
+            let elapsed = site.start.map_or(0, |s| s.elapsed().as_nanos() as u64);
+            failures.visit(|error| Frame::locate(error, site.step, &[]));
+            if let Some(id) = site.step.observation.site().filter(|_| trace) {
+                self.observe(
+                    Trace::Site(id),
+                    &site.before,
+                    &output,
+                    &view,
+                    elapsed,
+                    wave,
+                    partitions,
+                    &at,
+                    &failures,
+                    &mut site.events,
+                );
+            }
+            let survivors = (site.ending.is_some() && failures.any())
+                .then(|| (0..rows).filter(|&r| failures[r].is_none()).collect());
+            let done = self.finish_call(
+                Issued {
+                    output,
+                    view,
+                    survivors,
+                },
+                site.ending,
+                site.demand,
+                failures,
+                site.events,
+            );
+            let Some(relay) = relays.pop() else {
+                return done;
+            };
+            site = relay.site;
+            failures = done.failures;
+            failures.wrap(site.step.observation.site());
+            let payload = if site.start.is_some() {
+                Payload::Call(done.events.freeze())
+            } else {
+                Payload::None
+            };
+            let output = done.data;
+            let view = if !relay.carry {
+                View::default()
+            } else if done.view.present() {
+                done.view
+            } else {
+                View::capture(&output, self.host)
+            };
+            let output =
+                Selection::project_return(site.step, output, Some(relay.call), relay.projected);
+            applied = Applied {
+                output,
+                view,
+                branches: None,
+                wave: (payload, None),
+                partitions: Vec::new(),
+            };
+        }
+    }
+
     // A linked child has one live input and no routing or writer state.
     // Use its caller's failure buffer and the ordinary column issuer. The
     // two graph copies are still distinct observations. Null deletion is
@@ -2682,9 +3123,9 @@ impl<'a> VM<'_, 'a> {
         let rows = input.rows;
         Census::domain("register child", rows, 0);
         let mut events = if self.options.trace {
-            self.traces.take(rows)
+            Events::new(rows, issue.events)
         } else {
-            Vec::new()
+            Events::default()
         };
         if let Some(entry) = issue.entry.filter(|_| self.options.trace) {
             Self::mark(entry, rows, false);
@@ -2693,13 +3134,9 @@ impl<'a> VM<'_, 'a> {
             if entry.observation.full() && !view.present() {
                 view = View::capture(input, self.host);
             }
-            self.pass(entry, input, &view, 0..rows, &mut events, None);
+            self.pass(entry, input, &view, None, &mut events, None);
         }
-        let Issued {
-            mut output,
-            mut view,
-            survivors,
-        } = self.issue_columns(
+        let issued = self.issue_columns(
             issue.block,
             view,
             context,
@@ -2709,7 +3146,31 @@ impl<'a> VM<'_, 'a> {
             demand,
             None,
         );
-        if let Some((terminal, ending)) = issue.ending {
+        if let Some((terminal, sink)) = issue.ending.filter(|_| self.options.trace) {
+            let live = issued.survivors.as_ref().map_or(rows, |at| at.len());
+            if live != 0 {
+                Self::mark(terminal, live, false);
+                Self::mark(sink, live, false);
+            }
+        }
+        self.finish_call(issued, issue.ending, None, failures, events)
+    }
+
+    fn finish_call(
+        &self,
+        issued: Issued<'a>,
+        ending: Option<(&LinkedStep, &LinkedStep)>,
+        demand: Option<&bindings::Return>,
+        failures: Faults,
+        mut events: Events<'a>,
+    ) -> Run<'a> {
+        let Issued {
+            mut output,
+            mut view,
+            survivors,
+        } = issued;
+        let rows = failures.len();
+        if let Some((terminal, sink)) = ending {
             let count = survivors.as_ref().map_or(rows, |at| at.len());
             if count != 0 {
                 if let Some(at) = &survivors {
@@ -2718,20 +3179,28 @@ impl<'a> VM<'_, 'a> {
                 }
                 if self.options.trace {
                     output = joined(output, &mut view);
-                    Self::mark(terminal, count, false);
                     self.pass(
                         terminal,
                         &output,
                         &view,
-                        (0..count).map(|i| survivors.as_ref().map_or(i, |at| at[i])),
+                        survivors.as_deref(),
                         &mut events,
                         None,
                     );
-                    Self::mark(ending, count, false);
                 } else {
                     output = output.into_join();
                 }
-                output = output.into_ending();
+                let early = demand.is_some() && output.root().is_none() && output.nulls.is_none();
+                if let Some(fields) = demand.filter(|_| early) {
+                    fields.retain(&mut output);
+                }
+                let Input::Sink(_, _, action) = sink.plan.input else {
+                    unreachable!("linear child ending")
+                };
+                output = action.apply(output);
+                if let Some(fields) = demand.filter(|_| !early) {
+                    fields.retain(&mut output);
+                }
                 view = view.joined(true);
                 if let Some(at) = &survivors {
                     let mut all = Data::empty(rows);
@@ -2741,7 +3210,12 @@ impl<'a> VM<'_, 'a> {
                     full.scatter(at, view);
                     view = full;
                 }
+            } else {
+                output = Data::empty(rows);
+                view = View::default();
             }
+        } else if let Some(fields) = demand {
+            fields.retain(&mut output);
         }
         Run {
             data: output,
@@ -2781,8 +3255,8 @@ impl<'a> VM<'_, 'a> {
         step: &LinkedStep,
         input: &Data<'a>,
         view: &View<'a>,
-        rows: impl Iterator<Item = usize>,
-        events: &mut [Vec<Event<'a>>],
+        rows: Option<&[usize]>,
+        events: &mut Events<'a>,
         start: Option<Instant>,
     ) {
         if !self.options.trace {
@@ -2800,9 +3274,10 @@ impl<'a> VM<'_, 'a> {
             View::capture(input, self.host)
         };
         let ns = start.elapsed().as_nanos() as u64;
-        for (i, row) in rows.enumerate() {
-            observation::pass(step, &mut events[row], &before, i, ns);
-        }
+        let dense = input.rows == events.len();
+        observation::pass(step, events, &before, ns, input.rows, dense, |i| {
+            Some(rows.map_or(i, |rows| rows[i]))
+        });
     }
 
     fn register_writer(
@@ -2823,9 +3298,9 @@ impl<'a> VM<'_, 'a> {
         Census::domain("writer register entry", n, 0);
         let mut failures = self.errors.acquire(n);
         let mut events = if self.options.trace {
-            self.traces.take(n)
+            Events::new(n, function.scratch.events)
         } else {
-            Vec::new()
+            Events::default()
         };
         let issued = self.issue_columns(
             block,
@@ -3047,15 +3522,11 @@ impl<'a> VM<'_, 'a> {
             .failures
             .transfer(|i, err| failures.record(positions[i], || err));
         self.errors.release(result.failures);
-        for (i, events) in result.events.drain(..).enumerate() {
-            let target = &mut frame.events[at.row(positions[i])];
-            if target.is_empty() {
-                *target = events;
-            } else {
-                target.extend(events);
-            }
+        if self.options.trace {
+            frame
+                .events
+                .extend(result.events, dense, |i| at.row(positions[i]));
         }
-        self.traces.recycle(result.events);
     }
 
     // A resumed choice still uses Kernel's selection and value issues.
@@ -3212,7 +3683,7 @@ impl<'a> VM<'_, 'a> {
         let mut facts = Vec::new();
         let issued = n - failures.count();
         if issued != 0 {
-            // Kernel::values already excludes failed rows from each arm.
+            // Kernel::groups already excludes failed rows from each arm.
             // Match sparse publication by masking those positions, while
             // retaining the ordinary result and diagnostics of value faults.
             let live = failures.any().then(|| {
@@ -3225,8 +3696,8 @@ impl<'a> VM<'_, 'a> {
                 Rc::<[u64]>::from(bits)
             });
             if start.is_some() {
-                observation::movement("trace wave facts", n, size_of::<Facts>());
-                facts.resize_with(n, Facts::default);
+                observation::movement("trace wave facts", n, 0);
+                facts = events::blanks(n);
             }
             // A rejected register leaf can enter the general writer and
             // return a different layout. Only the *value* needs rebinding.
@@ -3292,20 +3763,17 @@ impl<'a> VM<'_, 'a> {
             let site = step.observation.site().unwrap();
             let ns = start.elapsed().as_nanos() as u64;
             let view = View::default();
-            let mut facts = facts.into_iter();
-            for i in 0..n {
-                let current = facts.next().map_or_else(Vec::new, |fact| vec![fact]);
-                observation::push(
-                    &mut frame.events[i],
-                    site,
-                    &view,
-                    &view,
-                    i,
-                    current,
-                    ns,
-                    failures[i].is_some(),
-                );
-            }
+            frame.events.push(
+                site,
+                &view,
+                &view,
+                ns,
+                Payload::full(facts),
+                None,
+                n,
+                !failures.any(),
+                |i| Some((i, i, i, failures[i].is_some())),
+            );
         }
     }
 
@@ -3470,7 +3938,14 @@ impl<'a> VM<'_, 'a> {
             || step.plan.publication == Publication::PassUnlessEnhanced
                 && !(observe && self.options.enhanced)
         {
-            self.pass(step, &parent, &view, at.iter(), &mut frame.events, start);
+            self.pass(
+                step,
+                &parent,
+                &view,
+                at.selected().map(AsRef::as_ref),
+                &mut frame.events,
+                start,
+            );
             if step.action.terminal {
                 frame.terminate(&at);
             }
@@ -3545,19 +4020,175 @@ impl<'a> VM<'_, 'a> {
                     frame.writer_scope.as_mut(),
                 )
             });
-        let selected = match local.map(|w| w.local(&parent, frame.writer_scope.as_mut())) {
+        let Applied {
+            mut output,
+            view,
+            branches,
+            wave,
+            partitions,
+        } = self
+            .operate(
+                &mut Invocation {
+                    pc: frame.pc,
+                    depth: frame.depth,
+                    normalized: frame.normalized,
+                    returns: frame.returns,
+                    scheduled: Some(frame),
+                },
+                step,
+                &at,
+                &ctx,
+                parent,
+                view,
+                linked,
+                local,
+                mapping,
+                &mut failures,
+                capture,
+                stages,
+            )
+            .await;
+        if let Some(save) = step
+            .plan
+            .save
+            .as_ref()
+            .filter(|_| frame.root_return.is_none_or(proof::RootReturn::retain))
+        {
+            frame.remember(
+                save,
+                &step.remember_arms,
+                branches.as_ref(),
+                &at,
+                &mut output,
+            );
+        }
+        let elapsed = start.map_or(0, |s| s.elapsed().as_nanos() as u64);
+        frame.finish_failures(&at, failures, step, stages, &mut self.errors);
+        if step.action.terminal {
+            frame.terminate(&at);
+        }
+        self.observe(
+            capture,
+            &before,
+            &output,
+            &view,
+            elapsed,
+            wave,
+            partitions,
+            &at,
+            &frame.failures,
+            &mut frame.events,
+        );
+        if let Some(fork) = &step.fork {
+            output.fork(fork, self.runner.active_packed_owner());
+        }
+        if let Some(writer) = writer {
+            frame.writer_scope = owner;
+            writer.publish(
+                &mut frame.slots[step.action.dst.0].as_mut().unwrap().data,
+                at.indices(),
+                output,
+                frame.writer_scope.as_mut(),
+            );
+        } else {
+            frame.put(
+                step.action.dst,
+                step.plan.input.inplace(),
+                &at,
+                output,
+                view,
+                branches,
+            );
+        }
+    }
+
+    fn observe(
+        &self,
+        capture: Trace<'_>,
+        before: &View<'a>,
+        output: &Data<'a>,
+        view: &View<'a>,
+        elapsed: u64,
+        wave: events::Wave<'a>,
+        partitions: Vec<(Rc<[usize]>, events::Wave<'a>)>,
+        at: &Rows,
+        failures: &Faults,
+        events: &mut Events<'a>,
+    ) {
+        if let Trace::Site(site) = capture {
+            let after = if !before.present() {
+                View::default()
+            } else if view.present() {
+                view.clone()
+            } else {
+                View::capture(output, self.host)
+            };
+            if partitions.is_empty() {
+                events.push(
+                    site,
+                    before,
+                    &after,
+                    elapsed,
+                    wave.0,
+                    wave.1,
+                    at.len(),
+                    at.len() == events.len() && !failures.any(),
+                    |i| {
+                        let row = at.row(i);
+                        Some((row, i, i, failures[row].is_some()))
+                    },
+                );
+            } else {
+                for (group, wave) in partitions {
+                    events.push(
+                        site,
+                        before,
+                        &after,
+                        elapsed,
+                        wave.0,
+                        wave.1,
+                        group.len(),
+                        false,
+                        |i| {
+                            let row = at.row(group[i]);
+                            Some((row, group[i], i, failures[row].is_some()))
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    async fn operate(
+        &mut self,
+        frame: &mut Invocation<'_, 'a, '_>,
+        step: &LinkedStep,
+        at: &Rows,
+        ctx: &EvaluationContext,
+        mut parent: Data<'a>,
+        mut view: View<'a>,
+        linked: Option<&bindings::Call>,
+        local: Option<bindings::Admitted<'_>>,
+        mapping: plan::Mapping,
+        failures: &mut Faults,
+        capture: Trace<'_>,
+        stages: &[LinkedStep],
+    ) -> Applied<'a> {
+        let observe = matches!(capture, Trace::Site(_));
+        let enhanced = self.options.enhanced;
+        let selected = match local.map(|w| w.local(&parent, frame.scope())) {
             Some(fields) => fields,
             None => Selection::select(
                 step,
                 &mut parent,
-                frame,
-                &at,
-                &ctx,
+                frame.scheduled.as_deref().map(|f| &f.history),
+                at,
+                ctx,
                 &mut self.runner,
                 &mut self.registers,
                 self.options,
                 linked,
-                &mut failures,
+                failures,
             ),
         };
         let argument = match linked.map(|call| call.view).filter(|_| view.present()) {
@@ -3591,7 +4222,8 @@ impl<'a> VM<'_, 'a> {
             ),
         };
         let mut issued = false;
-        let (output, mut by_row, branches) = if groups.is_empty() {
+        let mut partitions = Vec::new();
+        let (output, wave, branches) = if groups.is_empty() {
             let selection = Selection::open(
                 step,
                 mapping,
@@ -3599,34 +4231,18 @@ impl<'a> VM<'_, 'a> {
                 &mut parent,
                 selected,
                 linked,
-                &mut failures,
+                failures,
                 inspection,
                 self.runner.active_packed_owner(),
             );
             issued = selection.data.rows != 0;
             self.execute(
-                frame,
-                step,
-                &at,
-                &ctx,
-                parent,
-                selection,
-                linked,
-                &mut view,
-                argument,
-                local,
-                &mut failures,
-                capture,
-                stages,
+                frame, step, at, ctx, parent, selection, linked, &mut view, argument, local,
+                failures, capture, stages,
             )
             .await
         } else {
             let mut fragments = Vec::with_capacity(groups.len());
-            let mut by_row = if observe {
-                vec![Vec::new(); at.len()]
-            } else {
-                Vec::new()
-            };
             let mut branches = None;
             let mut joined = View::default();
             for group in groups {
@@ -3674,9 +4290,7 @@ impl<'a> VM<'_, 'a> {
                 errors.transfer(|i, error| failures.record(group[i], || error));
                 self.errors.release(errors);
                 if observe {
-                    for (&row, facts) in group.iter().zip(facts) {
-                        by_row[row] = facts;
-                    }
+                    partitions.push((group.clone(), facts));
                 }
                 if let Some(hits) = hits {
                     hits.scatter(&mut branches, at.len(), group.iter().copied());
@@ -3694,7 +4308,7 @@ impl<'a> VM<'_, 'a> {
                 }
                 _ => Data::weave(at.len(), fragments),
             };
-            (output, by_row, branches)
+            (output, Default::default(), branches)
         };
         // Physical partitions issue the same logical instructions.
         if issued
@@ -3705,73 +4319,18 @@ impl<'a> VM<'_, 'a> {
         {
             self.laned += stages.len().max(1);
         }
-        let mut output = output;
-        if let Some(save) = step
-            .plan
-            .save
-            .as_ref()
-            .filter(|_| frame.root_return.is_none_or(proof::RootReturn::retain))
-        {
-            frame.remember(
-                save,
-                &step.remember_arms,
-                branches.as_ref(),
-                &at,
-                &mut output,
-            );
-        }
-        let elapsed = start.map_or(0, |s| s.elapsed().as_nanos() as u64);
-        frame.finish_failures(&at, failures, step, stages, &mut self.errors);
-        if step.action.terminal {
-            frame.terminate(&at);
-        }
-        if let Trace::Site(site) = capture {
-            let after = if !before.present() {
-                View::default()
-            } else if view.present() {
-                view.clone()
-            } else {
-                View::capture(&output, self.host)
-            };
-            for (i, row) in at.iter().enumerate() {
-                observation::push(
-                    &mut frame.events[row],
-                    site,
-                    &before,
-                    &after,
-                    i,
-                    std::mem::take(&mut by_row[i]),
-                    elapsed,
-                    frame.failures[row].is_some(),
-                );
-            }
-        }
-        if let Some(fork) = &step.fork {
-            output.fork(fork, self.runner.active_packed_owner());
-        }
-        if let Some(writer) = writer {
-            frame.writer_scope = owner;
-            writer.publish(
-                &mut frame.slots[step.action.dst.0].as_mut().unwrap().data,
-                at.indices(),
-                output,
-                frame.writer_scope.as_mut(),
-            );
-        } else {
-            frame.put(
-                step.action.dst,
-                step.plan.input.inplace(),
-                &at,
-                output,
-                view,
-                branches,
-            );
+        Applied {
+            output,
+            view,
+            branches,
+            wave,
+            partitions,
         }
     }
 
     async fn execute(
         &mut self,
-        frame: &mut Frame<'a, '_>,
+        frame: &mut Invocation<'_, 'a, '_>,
         step: &LinkedStep,
         at: &Rows,
         ctx: &EvaluationContext,
@@ -3784,12 +4343,14 @@ impl<'a> VM<'_, 'a> {
         failures: &mut Faults,
         tracing: Trace<'_>,
         stages: &[LinkedStep],
-    ) -> (Data<'a>, Vec<Vec<Facts<'a>>>, Option<Hits>) {
+    ) -> (Data<'a>, events::Wave<'a>, Option<Hits>) {
         let trace = self.options.trace;
         let observe = matches!(tracing, Trace::Site(_));
         let n = selection.data.rows;
         let public = frame
-            .root_return
+            .scheduled
+            .as_deref()
+            .and_then(|f| f.root_return)
             .and_then(|plan| plan.bind(step.action.dst, &parent, selection.domain.as_ref()));
         if public.is_some() {
             Census::domain("history public return", n, 0);
@@ -3814,11 +4375,7 @@ impl<'a> VM<'_, 'a> {
                     &parent,
                     scope,
                     view,
-                    frame
-                        .writer_scope
-                        .as_mut()
-                        .and_then(|s| s.refresh(scope))
-                        .as_deref(),
+                    frame.scope().and_then(|s| s.refresh(scope)).as_deref(),
                     self.host,
                     self.options.enhanced,
                 ),
@@ -3830,27 +4387,38 @@ impl<'a> VM<'_, 'a> {
             Some(d) if argument.present() => argument.items(d, step.action.select.as_ref()),
             _ => argument,
         };
-        let inherited = frame.returns;
-        let returns = match linked {
-            Some(_) if inherited.len() > 1 && inherited[0].relay == Some(frame.pc) => {
-                Census::domain("relayed return", n, 0);
-                &inherited[1..]
-            }
-            Some(call) if trace && (call.observed || argument_view.present()) => {
-                if !call.demand.is_empty() {
-                    Census::domain("observed full return", n, 0);
-                }
-                &[][..]
-            }
-            Some(call) => call.demand.as_ref(),
-            None => &[],
-        };
+        let returns = Self::call_returns(
+            linked,
+            frame.returns,
+            frame.pc,
+            trace,
+            argument_view.present(),
+            n,
+        );
         let mut returned = View::default();
         let mut item_faults = Vec::new();
         let mut observations = Vec::new();
+        let mut compact_payload = Payload::None;
+        let transition = observe && step.observation.full();
+        let simple_call =
+            transition && selection.domain.is_none() && matches!(step.action.op, Op::Call(_));
+        // An intact anonymous list already supplies all item ordinals.
+        // Preserve the general payload for singleton, mixed patch and
+        // member observations and for any fault inside the item wave.
+        let simple_items = transition
+            && matches!(
+                selection.mapping.items,
+                Items::Collect(_)
+                    | Items::Patch {
+                        classify: false,
+                        ..
+                    }
+            )
+            && step.action.map.as_ref().is_some_and(|map| !map.singleton);
         let mut branches = None;
         let mut fragments = Vec::new();
         let mut complete = None;
+        let mut opened = Vec::new();
         // This selection already owns the entire live domain. Preserve its
         // item offsets and let the ordinary publication perform collection,
         // naming and projection once. A selector fault can change which
@@ -3893,8 +4461,8 @@ impl<'a> VM<'_, 'a> {
             // Frozen, repeatable expressions use neither stream coordinates
             // nor the caller's mutable history. Tracing still enters and
             // exits the original linked child with its own logical view.
-            // Admission proved the parent error buffer is clean. Equal
-            // cardinality lets the child borrow that storage, even when
+            // Admission proved the parent fault domain is clean. Equal
+            // cardinality lets the child borrow that domain, even when
             // empty and multi-item spans give it different coordinates.
             let lend = !mapped || n == failures.len();
             let errors = if lend {
@@ -3914,19 +4482,18 @@ impl<'a> VM<'_, 'a> {
             );
             run.failures.wrap(step.observation.site());
             if observe {
-                observation::movement("trace wave facts", n, size_of::<Facts>());
-                observations = run
-                    .events
-                    .drain(..)
-                    .enumerate()
-                    .map(|(row, events)| Facts {
-                        children: Children::Owned(events),
-                        skipped: run.failures[row].is_some(),
-                        ..Default::default()
-                    })
-                    .collect();
+                observation::movement("trace wave facts", n, 0);
+                let source = run.events.freeze();
+                if simple_call || simple_items && !run.failures.any() {
+                    compact_payload = Payload::Call(source);
+                } else {
+                    observations = events::blanks(n);
+                    for (row, fact) in observations.iter_mut().enumerate() {
+                        fact.children = Children::new(&source, row);
+                        fact.skipped = run.failures[row].is_some();
+                    }
+                }
             }
-            self.traces.recycle(run.events);
             if mapped && (!lend || run.failures.any()) {
                 if lend {
                     // Equal widths do not imply identical row ownership.
@@ -3946,7 +4513,8 @@ impl<'a> VM<'_, 'a> {
         } else if n != 0 {
             // Dynamic named receivers may also be read through a sibling
             // of the list. Rebind those aliases after every commit.
-            let mut batches = selection.batches(frame, step);
+            let all = frame.scheduled.as_deref().map_or(at, |f| &f.all);
+            let mut batches = selection.batches(all, step);
             // Linked sibling calls are unmapped, with no demands or writes.
             // Check depth and live coordinates once before a child issue.
             let mut residual = None;
@@ -3958,7 +4526,7 @@ impl<'a> VM<'_, 'a> {
                         && !failures.any()
                         && frame.depth.saturating_add(1) < self.options.max_depth
                 })
-                .and_then(|slot| frame.cached.get(slot.0)?.as_ref())
+                .and_then(|slot| frame.scheduled.as_deref()?.cached.get(slot.0)?.as_ref())
                 .filter(|c| c.value.rows() == n && c.rows.same(at))
             {
                 debug_assert!(selection.domain.is_none() && batches[0].len() == n);
@@ -3967,6 +4535,7 @@ impl<'a> VM<'_, 'a> {
                     returns.first(),
                     &mut returned,
                     &mut observations,
+                    simple_call.then_some(&mut compact_payload),
                     &mut complete,
                 );
                 match &residual {
@@ -4037,7 +4606,7 @@ impl<'a> VM<'_, 'a> {
                             id,
                             &mut parent,
                             ctx,
-                            frame,
+                            frame.frame(),
                             at,
                             Demand::Selected(&targets),
                             selection.domain.as_mut(),
@@ -4048,7 +4617,7 @@ impl<'a> VM<'_, 'a> {
                 }
                 if step.plan.predicates == Predicates::Demand {
                     if let Some(writer) = local {
-                        selection.data = writer.local(&parent, frame.writer_scope.as_mut());
+                        selection.data = writer.local(&parent, frame.scope());
                     } else {
                         selection.update(step.action.map.as_ref(), &parent);
                     }
@@ -4098,26 +4667,44 @@ impl<'a> VM<'_, 'a> {
                     }
                     None => wave.pick(&selection.data),
                 };
-                if let Some(history) =
-                    selection.local_history(history_plan, &frame.history, at, &wave)
-                {
+                if let Some(history) = frame.scheduled.as_deref().and_then(|f| {
+                    selection.local_history(history_plan, &f.history, at, &wave, &compact)
+                }) {
                     compact = compact.local("$nodes".into(), history);
                 }
                 selection.mark(step, &compact);
                 let loc = selection.location(ctx, &wave);
+                let direct = selection.domain.is_none() && wave.len() == n;
+                let intact =
+                    transition && (direct || simple_items && wave.len() == n && !failures.any());
+                let compact_trace = intact
+                    && matches!(step.action.op, Op::Call(_))
+                    && frame.depth.saturating_add(1) < self.options.max_depth;
+                let compact_results = intact && matches!(step.action.op, Op::Compute(_));
                 let mut facts = if observe {
-                    observation::movement("trace wave facts", wave.len(), size_of::<Facts>());
-                    vec![Facts::default(); wave.len()]
+                    observation::movement("trace wave facts", wave.len(), 0);
+                    if compact_trace || compact_results {
+                        Vec::new()
+                    } else {
+                        events::blanks(wave.len())
+                    }
                 } else {
                     Vec::new()
                 };
-                let direct = selection.domain.is_none() && wave.len() == n;
                 let mut errors = if direct {
                     std::mem::take(failures)
                 } else {
                     self.errors.acquire(wave.len())
                 };
                 let mut result = Data::empty(wave.len());
+                // The compact input is private to this issue. Only an
+                // intact, non-staged wave can share its member columns
+                // with publication in these same coordinates.
+                if wave.len() == n && stage.is_none() {
+                    if let (Op::Compute(op), Some(layout)) = (&step.action.op, &step.inputs) {
+                        layout.prepare(&op.program, &mut compact, &mut opened);
+                    }
+                }
                 {
                     let data = &compact;
                     let observations = &mut facts;
@@ -4134,8 +4721,27 @@ impl<'a> VM<'_, 'a> {
                                 self.options.enhanced,
                             );
                             kernel.bind(step, data, &mut self.registers);
-                            let (answer, routes) = kernel.apply(step, data, observations, selected);
+                            let (answer, routes) = kernel.apply(
+                                step,
+                                data,
+                                observations,
+                                selected,
+                                &mut compact_payload,
+                            );
                             kernel.release(&mut self.registers);
+                            if compact_results && !direct && item_errors.any() {
+                                // Preserve the skipped flag of the actual item.
+                                // A parent failure alone cannot identify it.
+                                let Payload::Results(columns) =
+                                    std::mem::take(&mut compact_payload)
+                                else {
+                                    unreachable!("observed item results")
+                                };
+                                *observations = events::blanks(n);
+                                for (row, fact) in observations.iter_mut().enumerate() {
+                                    fact.values = observation::Results::at(&columns, row);
+                                }
+                            }
                             if let Some(hits) = routes {
                                 if direct {
                                     branches = Some(hits);
@@ -4167,7 +4773,7 @@ impl<'a> VM<'_, 'a> {
                                     let idx = selection.owner(wave.row(i));
                                     External {
                                         input: data.materialize_row(i),
-                                        history: frame.history.materialize_row(at.row(idx)),
+                                        history: frame.frame().history.materialize_row(at.row(idx)),
                                         context: loc.at(i),
                                         batch: loc.clone(),
                                         depth: frame.depth,
@@ -4233,7 +4839,7 @@ impl<'a> VM<'_, 'a> {
                                     .and_then(|plan| {
                                         plan.bind(&program.functions[target.0], &mut argument)
                                     });
-                                let mut nested = if let Some(issue) = issue {
+                                let nested = if let Some(issue) = issue {
                                     self.register_call(
                                         issue,
                                         returns.first(),
@@ -4241,6 +4847,20 @@ impl<'a> VM<'_, 'a> {
                                         nested_loc,
                                         std::mem::take(item_errors),
                                     )
+                                } else if let Some(body) = call.mapped.filter(|_| !self.separate) {
+                                    match self.mapped_call(
+                                        body,
+                                        &program.functions[target.0],
+                                        argument,
+                                        child_view,
+                                        nested_loc,
+                                        depth,
+                                        returns,
+                                        std::mem::take(item_errors),
+                                    ) {
+                                        Started::Ready(run) => run,
+                                        Started::Pending(task) => task.await,
+                                    }
                                 } else {
                                     let reason = match call.registers {
                                         None => "general child",
@@ -4251,16 +4871,20 @@ impl<'a> VM<'_, 'a> {
                                     let hist =
                                         matches!(history_plan, History::Inherit).then(|| {
                                             Census::domain("history inherited rows", wave.len(), 0);
-                                            selection.history(&frame.history, at, &wave)
+                                            selection.history(&frame.frame().history, at, &wave)
                                         });
                                     // Calls start a fresh writer environment in local
                                     // coordinates. Only demands inherit root positions.
                                     let outer_seen = std::mem::take(&mut self.seen);
                                     let outer_roots = std::mem::replace(&mut self.roots, n);
-                                    let (argument, redirects) =
-                                        call.frame(argument, frame.boundary.as_ref(), |b| {
-                                            b.child(at.indices(), wave.indices())
-                                        });
+                                    let (argument, redirects) = call.frame(
+                                        argument,
+                                        frame
+                                            .scheduled
+                                            .as_deref()
+                                            .and_then(|f| f.boundary.as_ref()),
+                                        |b| b.child(at.indices(), wave.indices()),
+                                    );
                                     let run = match self.activate(
                                         *target,
                                         argument,
@@ -4281,20 +4905,26 @@ impl<'a> VM<'_, 'a> {
                                         &|row, path, ids| {
                                             !direct
                                                 || call.retained
-                                                || frame.observed(
-                                                    &parent,
-                                                    row,
-                                                    at.row(row),
-                                                    None,
-                                                    path,
-                                                    ids,
-                                                )
+                                                || frame.scheduled.as_deref().is_none_or(|f| {
+                                                    f.observed(
+                                                        &parent,
+                                                        row,
+                                                        at.row(row),
+                                                        None,
+                                                        path,
+                                                        ids,
+                                                    )
+                                                })
                                         },
                                     ) {
                                         Started::Ready(result) => result,
                                         Started::Pending(task) => task.await,
                                     };
-                                    frame.returned(&mut parent, None, at, &wave, redirects);
+                                    if let Some(caller) = frame.scheduled.as_deref_mut() {
+                                        caller.returned(&mut parent, None, at, &wave, redirects);
+                                    } else {
+                                        debug_assert!(redirects.is_none());
+                                    }
                                     self.seen = outer_seen;
                                     self.roots = outer_roots;
                                     run
@@ -4318,15 +4948,25 @@ impl<'a> VM<'_, 'a> {
                                 item_errors.wrap(step.observation.site());
                                 // Child observations belong to the call result. The
                                 // producer itself can be anonymous while a user has a site.
-                                if let Some(value) = candidate
+                                let memo = candidate
                                     .filter(|_| !item_errors.any())
-                                    .and_then(|input| input.admit(&result))
-                                {
-                                    let children: Vec<Rc<[Event<'a>]>> =
-                                        nested.events.drain(..).map(Rc::from).collect();
-                                    for (f, events) in observations.iter_mut().zip(&children) {
-                                        f.children = Children::Shared(events.clone());
+                                    .and_then(|input| input.admit(&result));
+                                let children = (trace && (observe || memo.is_some()))
+                                    .then(|| nested.events.freeze());
+                                if let Some(source) = &children {
+                                    if compact_trace && (direct || !item_errors.any()) {
+                                        compact_payload = Payload::Call(source.clone());
+                                    } else {
+                                        if compact_trace {
+                                            *observations = events::blanks(n);
+                                        }
+                                        for (row, fact) in observations.iter_mut().enumerate() {
+                                            fact.children = Children::new(source, row);
+                                        }
                                     }
+                                }
+                                if let Some(value) = memo {
+                                    let frame = frame.frame();
                                     if frame.cached.is_empty() {
                                         scratch::reserve(
                                             &mut frame.cached,
@@ -4342,14 +4982,7 @@ impl<'a> VM<'_, 'a> {
                                         value,
                                         events: children,
                                     });
-                                } else {
-                                    for (f, events) in
-                                        observations.iter_mut().zip(nested.events.drain(..))
-                                    {
-                                        f.children = Children::Owned(events);
-                                    }
                                 }
-                                self.traces.recycle(nested.events);
                             }
                         }
                         Op::Demand(_) => unreachable!(),
@@ -4369,6 +5002,15 @@ impl<'a> VM<'_, 'a> {
                 } else if let Some(plan) = &residual {
                     plan.apply(complete.as_mut().expect("memo base"), result);
                 } else if wave.len() == n {
+                    // Only this intact issue can supply the raw view. A
+                    // mapped, residual or failed wave keeps its own capture.
+                    if direct && view.present() && !errors.any() {
+                        if let (ResultView::Results, Payload::Results(columns)) =
+                            (step.plan.view, &compact_payload)
+                        {
+                            returned = view.results(step, &result, columns);
+                        }
+                    }
                     complete = Some(result);
                 } else {
                     fragments.push((wave.indices().clone(), result));
@@ -4401,6 +5043,7 @@ impl<'a> VM<'_, 'a> {
                         observations = facts;
                     } else {
                         if observations.is_empty() {
+                            observations = events::facts(n);
                             observations.resize_with(n, || Facts {
                                 skipped: true,
                                 ..Default::default()
@@ -4430,7 +5073,7 @@ impl<'a> VM<'_, 'a> {
                 ..Default::default()
             };
             probes.compute(
-                &mut frame.events,
+                &mut frame.frame().events,
                 step,
                 stages,
                 at.selected().map(AsRef::as_ref),
@@ -4445,17 +5088,10 @@ impl<'a> VM<'_, 'a> {
                 *view = probes.current();
             }
         }
-        let mut by_row = if !observe {
-            Vec::new()
-        } else if observations.is_empty() {
-            vec![Vec::new(); parent.rows]
-        } else if let Some(domain) = &selection.domain {
-            (0..parent.rows)
-                .map(|row| Vec::with_capacity(domain.range(row).len()))
-                .collect()
+        let offsets = if observe {
+            selection.domain.as_ref().map(|d| d.offsets.clone())
         } else {
-            // A single step contributes at most one fact per request.
-            (0..parent.rows).map(|_| Vec::with_capacity(1)).collect()
+            None
         };
 
         // V1 needs to distinguish object-only loops from mixed loops.
@@ -4468,10 +5104,17 @@ impl<'a> VM<'_, 'a> {
             .as_ref()
             .filter(|_| classify)
             .and_then(|d| d.items.root());
-        for (i, mut f) in observations.into_iter().enumerate() {
-            let owner = selection.owner(i);
-            if let Some(domain) = &selection.domain {
-                f.ordinal = Some(i - domain.range(owner).start);
+        if let Some(domain) = selection
+            .domain
+            .as_ref()
+            .filter(|_| !observations.is_empty())
+        {
+            let named = matches!(selection.mapping.items, Items::Named(..));
+            let mut blocked = false;
+            for (i, ((owner, ordinal), f)) in
+                domain.offsets.pairs().zip(&mut observations).enumerate()
+            {
+                f.ordinal = Some(ordinal);
                 f.singleton = domain.singleton(owner);
                 if classify {
                     f.record_item = !domain
@@ -4483,14 +5126,8 @@ impl<'a> VM<'_, 'a> {
                             root.read().shape(i) == crate::compiled::leaf::Shape::Object
                         });
                 }
-            }
-            by_row[owner].push(f);
-        }
-        if observe && matches!(selection.mapping.items, Items::Named(..)) {
-            for group in &mut by_row {
-                let mut blocked = false;
-                for f in group {
-                    blocked |= f.skipped;
+                if named {
+                    blocked = f.skipped || ordinal != 0 && blocked;
                     f.skipped = blocked;
                 }
             }
@@ -4506,13 +5143,13 @@ impl<'a> VM<'_, 'a> {
             // view. Commit only those fields, once, to the owning scope.
             writer.publish(
                 &mut parent,
-                frame.positions(n).indices(),
+                frame.frame().all.positions(n).indices(),
                 values,
-                frame.writer_scope.as_mut(),
+                frame.scope(),
             );
             parent
         } else {
-            let caller = frame.observer;
+            let caller = frame.scheduled.as_deref().and_then(|f| f.observer);
             let outside = |row, path: &str, ids: &identity::Handles| {
                 caller.is_some_and(|observe| observe(at.row(row), path, ids))
             };
@@ -4520,30 +5157,33 @@ impl<'a> VM<'_, 'a> {
                 step,
                 parent,
                 values,
-                &mut by_row,
+                &mut observations,
                 self.options.enhanced && observe,
                 linked,
                 returns.first(),
                 caller.map(|_| &outside as Observer<'_>),
-                frame.writer_scope.as_mut(),
+                frame.scope(),
                 view,
                 returned,
                 self.host,
                 self.runner.active_packed_owner(),
+                &opened,
             )
         };
         if observe && self.options.enhanced && selection.mapping.items == Items::Rows {
             capture(
                 step,
                 &output,
-                frame.writer_scope.as_mut(),
-                by_row
-                    .iter_mut()
-                    .enumerate()
-                    .flat_map(|(row, facts)| facts.iter_mut().map(move |fact| (row, fact))),
+                frame.scope(),
+                observations.iter_mut().enumerate(),
             );
         }
-        (output, by_row, branches)
+        let payload = if observations.is_empty() {
+            compact_payload
+        } else {
+            Payload::Full(observations)
+        };
+        (output, (payload, offsets), branches)
     }
 }
 

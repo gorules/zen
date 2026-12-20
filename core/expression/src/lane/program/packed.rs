@@ -3,11 +3,7 @@
 //! decoded as an object. Prove that property on sealed physical operations,
 //! over *all* sites of a bound operand, including closure bodies and the
 //! masked instructions that remain behind a fold.
-use super::{
-    Binding, ClosureFunction, FetchFastTarget, FetchProjection, FunctionKind, Kind, Op, Program,
-    Reg,
-};
-use crate::functions::InternalFunction;
+use super::{Binding, ClosureFunction, FetchFastTarget, FetchProjection, Kind, Op, Program, Reg};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -92,7 +88,12 @@ impl Program {
     // Retire adjacent field instructions only when their predecessor
     // has no other use, on the exact same mask. A later read of a live
     // intermediate still receives its complete object.
-    fn packed_chain(&self, mut at: usize, mut dst: Reg, first: &Arc<str>) -> Box<[Arc<str>]> {
+    pub(super) fn packed_chain(
+        &self,
+        mut at: usize,
+        mut dst: Reg,
+        first: &Arc<str>,
+    ) -> Box<[Arc<str>]> {
         let mut keys = vec![first.clone()];
         while let Some(FetchProjection::Field(key)) = self.fetch_projection(at, dst) {
             keys.push(key);
@@ -149,6 +150,13 @@ impl Program {
                 };
                 let Some(read) = entry else { continue };
                 match op {
+                    // A string suffix projects a literal receiver. It
+                    // supplies no proof about packed list elements.
+                    Op::Indexed { path, at, .. }
+                        if !matches!(path.get(*at), Some(FetchFastTarget::Number(_))) =>
+                    {
+                        *entry = None;
+                    }
                     Op::Indexed { path, at, site, .. } => match path.get(at + 1) {
                         Some(FetchFastTarget::String(_)) => {
                             let keys = path[at + 1..]
@@ -164,6 +172,10 @@ impl Program {
                     },
                     // IndexSource is private to Fetch and cannot be
                     // consumed by another instruction before the key.
+                    Op::IndexSource {
+                        load: super::Load::Path(path),
+                        ..
+                    } if super::literal_members(path).is_some() => *entry = None,
                     Op::IndexSource { .. } => {}
                     Op::Fetch {
                         projection: Some(FetchProjection::Field(key)),
@@ -185,9 +197,7 @@ impl Program {
                             _ => PackedAccess::Shared,
                         };
                     }
-                    Op::LoadCall(c)
-                        if c.args.is_empty()
-                            && matches!(c.kind, FunctionKind::Internal(InternalFunction::Len)) => {}
+                    Op::LoadCall(c) if c.direct_length() => {}
                     Op::Fold(fold) => {
                         read.field(&fold.field);
                         if let Some(key) = &fold.filter {

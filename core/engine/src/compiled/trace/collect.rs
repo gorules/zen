@@ -31,6 +31,7 @@ pub(crate) struct NodeT {
     pub(super) multiple: bool,
     pub(super) order: Vec<ResultKey>,
     pub(super) flat: bool,
+    pub(super) results_tag: bool,
     pub(super) independent: bool,
     pub(super) plain_results: bool,
     pub(super) table: Option<Box<TablePlan>>,
@@ -53,6 +54,19 @@ pub(crate) struct NodeT {
 }
 
 impl NodeT {
+    // Non-flat expressions use the column publication proof. Only a
+    // top-level mapped publication has the request needed for inheritance.
+    pub(super) fn column_expression(&self, top: bool) -> bool {
+        self.independent && (!self.pass || self.looped && top)
+    }
+
+    pub(super) fn result_slot(&self, name: &str) -> Option<usize> {
+        self.order
+            .binary_search_by(|key| self.exprs[key.ordinal].1.as_ref().cmp(name))
+            .ok()
+            .map(|i| self.order[i].ordinal)
+    }
+
     fn new(node: Arc<DecisionNode>) -> Self {
         let mut rows = Vec::new();
         let mut statements = Vec::new();
@@ -121,6 +135,7 @@ impl NodeT {
                 .iter()
                 .all(|(_, key)| zen_types::path::DotPath::plain(key));
         let flat = plain_results && !looped && attrs.and_then(|a| a.output_path.as_ref()).is_none();
+        let results_tag = flat && pass && super::rows::results_tag_fits(&exprs);
         let mut order = Vec::new();
         if independent {
             let mut sorted: Vec<_> = (0..exprs.len()).collect();
@@ -194,6 +209,7 @@ impl NodeT {
             multiple,
             order,
             flat,
+            results_tag,
             independent,
             plain_results,
             table,
@@ -298,4 +314,8 @@ pub struct Level {
     // Only the compact writer requests an inherited suffix. Script traces
     // always request full snapshots of every input and output.
     pub(super) inherited: Option<Arc<[super::chain::Step]>>,
+    // A successful root prefix may have an explicit continuation. Keep
+    // only the preceding outputs actually used by the continuation.
+    pub(super) prefix: Option<Arc<super::chain::Series>>,
+    pub(super) sources: Vec<(Slot, Variable)>,
 }

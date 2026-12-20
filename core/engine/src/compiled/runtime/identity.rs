@@ -96,7 +96,9 @@ pub(super) fn independent<'a>(
     items: impl ExactSizeIterator<Item = &'a Variable> + Clone,
     observed: impl FnOnce(&Handles) -> bool,
 ) -> bool {
-    if items.len() == 0 {
+    // An empty list can still be observed through another path. Only a
+    // span without a stored outer receiver is independent by construction.
+    if items.len() == 0 && list.is_none() {
         return true;
     }
     let mut targets = Handles::default();
@@ -152,6 +154,7 @@ pub(super) fn independent<'a>(
 // protection wants every descendant. Both traverse the same storage.
 enum Search<'s> {
     First,
+    Receivers(&'s [Handle], bool, &'s mut usize),
     Collect(&'s mut Handles),
     // An identical stored root already proves identity of its descendants.
     // Ask for the source index only after encountering an actual handle.
@@ -187,6 +190,7 @@ impl Probe<'_> {
             return false;
         }
         match &mut self.search {
+            Search::Receivers(ids, nested, work) => reaches(&value, ids, *nested, 0, work),
             Search::Collect(ids) => {
                 ids.extend(all(&value));
                 false
@@ -204,6 +208,7 @@ impl Probe<'_> {
         };
         match &mut self.search {
             Search::First => true,
+            Search::Receivers(ids, nested, work) => reaches(value, ids, *nested, 0, work),
             Search::Outside(missing) => missing(id),
             Search::Collect(ids) => {
                 descendants(value, ids);
@@ -211,6 +216,76 @@ impl Probe<'_> {
             }
         }
     }
+}
+
+// ID lists are mutated by hydration. Search only for their stored outer
+// shell. Ordinary shallow records need no directory of unrelated handles.
+// Bound recursion and use the iterative cycle-safe walker on deeper input.
+fn reaches(
+    value: &Variable,
+    targets: &[Handle],
+    nested: bool,
+    depth: u8,
+    work: &mut usize,
+) -> bool {
+    let Some(id) = handle(value) else {
+        return false;
+    };
+    *work += 1;
+    if targets.contains(&id) {
+        return true;
+    }
+    if !nested {
+        return false;
+    }
+    if depth == 4 {
+        let descendants = all(value);
+        *work += descendants.len().saturating_sub(1);
+        return targets.iter().any(|id| descendants.contains(id));
+    }
+    let found = |child: &Variable| reaches(child, targets, nested, depth + 1, work);
+    match value {
+        Variable::Object(object) => object.borrow().values().any(found),
+        Variable::Array(items) => items.borrow().iter().any(found),
+        _ => false,
+    }
+}
+
+pub(crate) fn shared_receivers<'a>(
+    data: &Data<'_>,
+    row: usize,
+    receivers: impl Iterator<Item = (usize, &'a Variable)>,
+) -> bool {
+    let mut ids = smallvec::SmallVec::<[Handle; 2]>::new();
+    let mut slots = smallvec::SmallVec::<[usize; 2]>::new();
+    let mut nested = false;
+    for (slot, value) in receivers {
+        let Variable::Array(array) = value else {
+            continue;
+        };
+        let id = Rc::as_ptr(array).cast();
+        if ids.contains(&id) {
+            return true;
+        }
+        ids.push(id);
+        slots.push(slot);
+        // A sole Rc can still be exposed twice via the very same Any
+        // slice. Only a second stored handle can appear inside an object.
+        nested |= Rc::strong_count(array) > 1;
+    }
+    if ids.is_empty() {
+        return false;
+    }
+    let mut work = 0;
+    let shared = Search::Receivers(&ids, nested, &mut work).visit(|probe| {
+        data.fields
+            .iter()
+            .enumerate()
+            .any(|(other, (_, leaf))| !slots.contains(&other) && observed_handles(leaf, row, probe))
+    });
+    Census::domain("reference ID sibling probes", 1, 0);
+    Census::domain("reference ID handles visited", work, 0);
+    shared
 }
 
 pub(super) fn selected_handles(leaf: &Leaf<'_>) -> bool {
@@ -233,6 +308,7 @@ fn primitive(leaf: &Leaf<'_>) -> bool {
     match leaf {
         Leaf::Input(input) => primitive_column(input.column),
         Leaf::Typed(array) => primitive_column(array.column()),
+        Leaf::Joined(_) => true,
         _ => false,
     }
 }
@@ -337,6 +413,7 @@ fn observed_at(
             .any(|field| observed_at(field, at, seen, path.as_ref())),
         Leaf::Input(input) => native_handles(input.column, at, seen),
         Leaf::Typed(typed) => native_handles(typed.column(), at, seen),
+        Leaf::Joined(_) => false,
         Leaf::Any(values) => native_handles(Column::new(Values::Any(values)), at, seen),
         _ => unreachable!("origin peels selections"),
     }
@@ -730,10 +807,15 @@ pub(super) struct Changes {
     rows: Vec<Row>,
 }
 
+enum Receivers {
+    Write(Handles),
+    Hydrate(Handle),
+}
+
 struct Row {
     local: usize,
     original: usize,
-    wanted: Handles,
+    wanted: Receivers,
     // The same memo serves the working selection, sibling slots and
     // metadata. None means no change. A null sentinel breaks cycles.
     known: HashMap<Handle, (Variable, Option<Variable>)>,
@@ -747,7 +829,10 @@ impl Row {
             return result.clone();
         }
         self.known.insert(id, (value.clone(), Some(Variable::Null)));
-        let direct = self.wanted.contains(&id);
+        let direct = match &self.wanted {
+            Receivers::Write(ids) => ids.contains(&id),
+            Receivers::Hydrate(target) => id == *target,
+        };
         // Copy the shell only if it is written or a child was redirected.
         // Siblings retain the original handle, including nested lists.
         let result = match value {
@@ -775,18 +860,121 @@ impl Row {
             _ => unreachable!(),
         };
         if result.is_some() {
-            Census::domain(
-                if direct {
-                    "private receiver"
-                } else {
-                    "alias ancestor"
-                },
-                1,
-                0,
-            );
+            let counter = match (&self.wanted, direct) {
+                (_, false) => "alias ancestor",
+                (Receivers::Write(_), true) => "private receiver",
+                (Receivers::Hydrate(_), true) if value.is_array() => {
+                    "reference list receivers isolated"
+                }
+                (Receivers::Hydrate(_), true) => "reference object receivers isolated",
+            };
+            Census::domain(counter, 1, 0);
         }
         self.known.get_mut(&id).unwrap().1 = result.clone();
         result
+    }
+}
+
+// Ordered input edits use the same receiver memo as VM writes. Each
+// following edit sees earlier replacements, including at an unrelated
+// alias. This log belongs to one request and is dropped before execution.
+#[derive(Default)]
+pub(crate) struct InputEdits(Vec<Row>);
+
+// The directory indexes the original pool. During a fill, only preceding
+// edits can be followed safely. A change in the newest memo means the
+// pool object is the receiver itself or an ancestor reaching it. Inserting
+// that replacement would close a cycle. Keep its previous shell instead.
+// The complete redirect chain remains authoritative for every other alias.
+pub(crate) struct Hydration<'a> {
+    pub(crate) receiver: Variable,
+    previous: &'a [Row],
+    latest: &'a Row,
+}
+
+impl Hydration<'_> {
+    pub(crate) fn item<'a>(&'a self, source: &'a Variable) -> Variable {
+        // Isolation already visited the input graph once per receiver.
+        // Probe those memo entries only. Repeated IDs share the same
+        // predecessor, even when it contains the original ID list.
+        let mut item = source;
+        for edit in self.previous {
+            if let Some((_, Some(next))) = handle(item).and_then(|id| edit.known.get(&id)) {
+                item = next;
+            }
+        }
+        if cfg!(test) || Census::on() {
+            if handle(item).is_some_and(|id| {
+                self.latest
+                    .known
+                    .get(&id)
+                    .is_some_and(|(_, next)| next.is_some())
+            }) {
+                Census::domain("reference cycle edges frozen", 1, 0);
+            }
+            Census::domain("reference item versions bound", 1, 0);
+            Census::domain("reference prior edits probed", self.previous.len(), 0);
+        }
+        item.clone()
+    }
+}
+
+impl InputEdits {
+    fn redirect(&mut self, source: &Variable) -> Option<Variable> {
+        let mut current = None;
+        for edit in &mut self.0 {
+            if let Some(updated) = edit.redirect(current.as_ref().unwrap_or(source)) {
+                current = Some(updated);
+            }
+        }
+        current
+    }
+
+    // A fresh shell is isolated before insertion, never after modifying
+    // the source. Resolve ancestors with the same memo as sibling paths.
+    pub(crate) fn isolate(&mut self, root: &mut Variable, receiver: &Variable) -> Hydration<'_> {
+        let id = handle(receiver).expect("mutable input receiver");
+        let mut edit = Row {
+            local: 0,
+            original: 0,
+            wanted: Receivers::Hydrate(id),
+            known: HashMap::default(),
+        };
+        let private = edit.redirect(receiver).expect("detached input receiver");
+        *root = edit.redirect(root).expect("reachable input receiver");
+        Census::domain("reference hydration handles visited", edit.known.len(), 0);
+        self.0.push(edit);
+        let (latest, previous) = self.0.split_last().unwrap();
+        Hydration {
+            receiver: private,
+            previous,
+            latest,
+        }
+    }
+
+    pub(crate) fn install(data: &mut Data<'_>, mut rows: Vec<(usize, Self)>) {
+        rows.retain(|(_, edits)| !edits.0.is_empty());
+        if rows.is_empty() {
+            return;
+        }
+        for (_, field) in data.fields.values_mut() {
+            if !contains_handles(field) {
+                continue;
+            }
+            let mut cells = Vec::new();
+            for (at, edits) in &mut rows {
+                if !field.present_at(*at) {
+                    continue;
+                }
+                if let Some(value) = edits.redirect(&field.materialize(*at)) {
+                    cells.push((*at, value));
+                }
+            }
+            if !cells.is_empty() {
+                Census::domain("input alias cells", cells.len(), size_of::<Variable>());
+                *field = field.replace_present(data.rows, cells);
+            }
+        }
     }
 }
 
@@ -798,7 +986,7 @@ impl Changes {
         self.rows.push(Row {
             local,
             original,
-            wanted,
+            wanted: Receivers::Write(wanted),
             known: HashMap::default(),
         });
     }

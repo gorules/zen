@@ -3,8 +3,10 @@
 use super::artifact::Artifact;
 use super::{Key, PolicyPlan};
 use crate::compiled::pinning;
-use crate::compiled::runtime::{Event, Failure, Reason};
-use crate::compiled::trace::{Execution, Outcome, PolicyDocument, PolicyTrace, TraceDocument};
+use crate::compiled::runtime::{EventRow, Facts, Failure, Reason};
+use crate::compiled::trace::{
+    Execution, Outcome, PolicyDocument, PolicySite, PolicyTrace, TraceDocument,
+};
 use crate::policy::blocks::{BlockKind, BlockReadPlan, ConditionalReads, ROW_ID_KEY};
 use crate::workspace::EvaluationError;
 use ahash::HashMap;
@@ -19,6 +21,7 @@ use zen_expression::IsolateError;
 // belong to the same immutable artifact as the linked writer. Successful
 // events already identify the selected arm and cell ordinals.
 pub(super) struct Projection {
+    site: PolicySite,
     reads: Arc<[Key]>,
     form: Form,
 }
@@ -38,9 +41,9 @@ impl Projection {
         let owner = &site.owner;
         let plan = artifact.read_plans.get(owner);
         let reads = plan.map(|p| p.unconditional.clone()).unwrap_or_default();
-        let form = match &artifact.rule_by_ref[owner].kind {
-            BlockKind::Expression(_) => Form::Expression,
-            BlockKind::Assertion(_) => Form::Assertion,
+        let (form, kind, write) = match &artifact.rule_by_ref[owner].kind {
+            BlockKind::Expression(ir) => (Form::Expression, "expression", Some(&ir.key)),
+            BlockKind::Assertion(ir) => (Form::Assertion, "assertion", Some(&ir.output)),
             BlockKind::Match(ir) => {
                 let mut selected = HashMap::<&str, &[Key]>::default();
                 if let Some(ConditionalReads::Match(source)) = plan.map(|p| &p.conditional) {
@@ -63,7 +66,7 @@ impl Projection {
                         BlockReadPlan::dedup(paths)
                     })
                     .collect();
-                Form::Match(arms)
+                (Form::Match(arms), "match", Some(&ir.key))
             }
             BlockKind::DecisionTable(ir) => {
                 let ids = ir
@@ -89,11 +92,15 @@ impl Projection {
                         }
                     }
                 }
-                Form::Table { ids, cells }
+                let write = match ir.outputs.as_slice() {
+                    [only] => Some(&only.field),
+                    _ => None,
+                };
+                (Form::Table { ids, cells }, "decisionTable", write)
             }
         };
-        crate::compiled::census::Census::domain("trace policy sites bound", 1, 0);
-        Self { reads, form }
+        let site = PolicySite::bind(&owner.block_id, &owner.policy_path, kind, write);
+        Self { site, reads, form }
     }
 }
 
@@ -102,22 +109,25 @@ impl PolicyPlan {
         &self,
         artifact: &Artifact,
         entry: &Key,
-        events: &[Event<'_>],
+        events: EventRow<'_, '_>,
         context: &EvaluationContext,
         enhanced: bool,
     ) -> PolicyTrace {
+        let empty = Facts::default();
         let mut executions = Vec::new();
-        for event in events {
+        for event in events.iter() {
             let site = &self.sites[event.site.0];
             let owner = &site.owner;
             let plan = site
                 .projection
-                .get_or_init(|| Projection::bind(site, artifact));
-            for (index, facts) in event.facts.iter().enumerate() {
-                if facts.skipped {
+                .get_or_init(|| Box::new(Projection::bind(site, artifact)));
+            let policy = (&owner.policy_path != entry).then_some(owner.policy_path.as_ref());
+            for (index, shown) in event.facts.iter().enumerate() {
+                if shown.skipped {
                     continue;
                 }
-                let index = facts.ordinal.unwrap_or(index);
+                let facts = shown.detail.unwrap_or(&empty);
+                let index = shown.ordinal.unwrap_or(index);
                 let member = site
                     .iteration
                     .as_ref()
@@ -164,8 +174,8 @@ impl PolicyPlan {
                     }
                 };
                 executions.push(Execution {
-                    block: &owner.block_id,
-                    policy: (&owner.policy_path != entry).then_some(owner.policy_path.as_ref()),
+                    site: &plan.site,
+                    policy,
                     member,
                     outcome,
                     writes: &facts.writes,

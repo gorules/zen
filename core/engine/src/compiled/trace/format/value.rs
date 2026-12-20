@@ -117,6 +117,31 @@ impl Obj {
         self.find(k).is_some()
     }
 
+    // Called only for disjoint, non-index paths in a linked wire pattern.
+    // Consecutive leaves with a common prefix share their containing object.
+    pub(in crate::compiled::trace) fn push_path(
+        &mut self,
+        path: &[std::sync::Arc<str>],
+        value: Val,
+    ) {
+        let mut root = self;
+        let (last, parents) = path.split_last().expect("nonempty record path");
+        for key in parents {
+            if root
+                .entries
+                .last()
+                .is_none_or(|(k, _)| k.as_ref() != key.as_ref())
+            {
+                root.push_unique(Rc::from(key.as_ref()), Val::obj(Obj::default()));
+            }
+            let Val::Obj(obj) = &mut root.entries.last_mut().unwrap().1 else {
+                unreachable!("disjoint record path")
+            };
+            root = Rc::make_mut(obj);
+        }
+        root.push_unique(Rc::from(last.as_ref()), value);
+    }
+
     pub fn insert(&mut self, k: Key, v: Val) {
         if let Some(i) = self.find(&k) {
             self.entries[i].1 = v;

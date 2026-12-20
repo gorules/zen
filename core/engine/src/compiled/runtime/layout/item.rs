@@ -23,6 +23,7 @@ struct Bindings {
 
 pub(in crate::compiled::runtime) struct Item {
     id: u64,
+    unique: OnceCell<bool>,
     slots: Slots,
     names: SmallVec<[Key; INLINE]>,
     output: Option<Rc<Shape>>,
@@ -71,6 +72,7 @@ impl Item {
             });
             Some(Rc::new(Self {
                 id: shape.id(),
+                unique: OnceCell::new(),
                 slots,
                 names,
                 output,
@@ -106,6 +108,17 @@ impl Item {
 
     pub fn matches(&self, shape: &ObjectShape) -> bool {
         self.id == shape.id()
+    }
+
+    // A shape pins the full key sequence, including any duplicate in a
+    // public hand-built map. Arity still belongs to each individual row.
+    pub fn unique(&self, shape: &ObjectShape) -> bool {
+        debug_assert!(self.matches(shape));
+        *self.unique.get_or_init(|| {
+            count("member keys checked", shape.len());
+            let mut seen = ahash::HashSet::default();
+            shape.keys().iter().all(|key| seen.insert(key))
+        })
     }
 
     pub fn compatible(&self, other: &Self) -> bool {

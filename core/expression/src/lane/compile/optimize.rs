@@ -6,7 +6,7 @@ use super::{
 };
 use crate::lane::{
     date::Date,
-    effect::Effect,
+    effect::{CallResult, Effect},
     program::{FoldOp, Tally},
     scaled::Scaled,
 };
@@ -14,21 +14,37 @@ use crate::variable::Variable;
 use rust_decimal::prelude::ToPrimitive;
 
 impl Builder {
-    fn element_field(body: &Program) -> Option<(Arc<str>, Option<(i64, u8)>)> {
+    fn element_field(body: &Program) -> Option<(u32, Arc<str>, Option<(i64, u8)>)> {
         match body.steps.as_slice() {
             [Step {
-                op: Op::Field { dst, src, key, .. },
+                op:
+                    Op::Field {
+                        dst,
+                        src,
+                        site,
+                        key,
+                        ..
+                    },
                 ..
-            }] if Some(*src) == body.element && *dst == body.out => Some((key.clone(), None)),
+            }] if Some(*src) == body.element && *dst == body.out => {
+                Some((*site, key.clone(), None))
+            }
             [Step {
-                op: Op::Field { dst, src, key, .. },
+                op:
+                    Op::Field {
+                        dst,
+                        src,
+                        site,
+                        key,
+                        ..
+                    },
                 ..
             }, Step {
                 op: Op::Coalesce { dst: out, a, id },
                 ..
             }] if Some(*src) == body.element && a == dst && *out == body.out => {
                 match body.consts.get(*id as usize)? {
-                    Const::Number(n) => Some((key.clone(), Some(Scaled::parts(n)?))),
+                    Const::Number(n) => Some((*site, key.clone(), Some(Scaled::parts(n)?))),
                     _ => None,
                 }
             }
@@ -128,12 +144,12 @@ impl Builder {
                 && matches!(args.as_ref(), [Input::Reg(r)] if *r == map.dst) =>
             {
                 let flag = Self::element_field(&filter.body)
-                    .filter(|(_, default)| default.is_none() && plain(filter));
+                    .filter(|(_, _, default)| default.is_none() && plain(filter));
                 let source = filter
                     .source
                     .as_ref()
                     .zip(flag)
-                    .map(|((_, site), (key, _))| (*site, Some(key), filter.guarded));
+                    .map(|((_, site), (flag, key, _))| (*site, Some((flag, key)), filter.guarded));
                 Self::element_field(&map.body).map(|number| (source, number))
             }
             [Step {
@@ -154,7 +170,7 @@ impl Builder {
             }
             _ => None,
         };
-        let Some((source, (field, default))) = found else {
+        let Some((source, (field_site, field, default))) = found else {
             return;
         };
         let rest = self.mask();
@@ -162,10 +178,13 @@ impl Builder {
         steps[start..].iter_mut().for_each(|step| step.mask = rest);
         match (source, &mut steps[start].op) {
             (Some((site, filter, guarded)), _) => {
+                let (filter_site, filter) = filter.unzip();
                 let fold = FoldOp {
                     dst,
                     function,
                     site,
+                    field_site,
+                    filter_site,
                     filter,
                     field,
                     default,
@@ -179,6 +198,7 @@ impl Builder {
                 filter.tally = Some(Tally {
                     dst,
                     function,
+                    field_site,
                     field,
                     default,
                     rest,
@@ -222,38 +242,79 @@ impl LaneCompiler<'_> {
         })
     }
 
+    // Only the result escapes the common register. A deterministic
+    // argument can create a temporary receiver (e.g. len(split(...))).
+    pub(super) fn shareable_call(&self, node: Id) -> bool {
+        self.scalar_result(node) && self.stable_operand(node)
+    }
+
     #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
-    pub(super) fn shareable(&self, node: Id) -> bool {
+    fn scalar_result(&self, node: Id) -> bool {
+        match &self.tree[node] {
+            Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::String(_) => true,
+            Expr::Parenthesized(inner) => self.scalar_result(*inner),
+            Expr::Conditional {
+                on_true, on_false, ..
+            } => self.scalar_result(*on_true) && self.scalar_result(*on_false),
+            Expr::MethodCall {
+                kind: crate::functions::MethodKind::DateMethod(_),
+                ..
+            } => true,
+            Expr::FunctionCall {
+                kind, arguments, ..
+            } => match Effect::result(kind) {
+                CallResult::Scalar => true,
+                CallResult::Fresh | CallResult::FreshWithChildren => false,
+                // Hints are speculative. A site specialized on text can
+                // receive an array on another row or the next invocation.
+                CallResult::ArrayIfArrayInput => {
+                    arguments.first().is_some_and(|&a| self.scalar_result(a))
+                }
+            },
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+    fn stable_operand(&self, node: Id) -> bool {
         match &self.tree[node] {
             Expr::Number(n) => n.scale() == 0 && !n.is_sign_negative(),
             Expr::Null | Expr::Bool(_) | Expr::String(_) => true,
-            Expr::Identifier(name) => !name.starts_with('$') && self.linked(node).is_none(),
+            Expr::Identifier(name) | Expr::External(name) => {
+                !name.starts_with('$') && self.linked(node).is_none()
+            }
+            Expr::Qualified(parts) => !parts[0].starts_with('$') && self.linked(node).is_none(),
             Expr::Member {
                 node: inner,
                 property,
             } => {
                 !self.dollar_rooted(node)
                     && self.linked(node).is_none()
-                    && self.shareable(*inner)
-                    && self.shareable(*property)
+                    && self.stable_operand(*inner)
+                    && self.stable_operand(*property)
             }
-            Expr::Parenthesized(inner) | Expr::Unary { node: inner, .. } => self.shareable(*inner),
-            Expr::Binary { left, right, .. } => self.shareable(*left) && self.shareable(*right),
+            Expr::Parenthesized(inner) | Expr::Unary { node: inner, .. } => {
+                self.stable_operand(*inner)
+            }
+            Expr::Binary { left, right, .. } | Expr::Interval { left, right, .. } => {
+                self.stable_operand(*left) && self.stable_operand(*right)
+            }
             Expr::Conditional {
                 condition,
                 on_true,
                 on_false,
             } => {
-                self.shareable(*condition) && self.shareable(*on_true) && self.shareable(*on_false)
+                self.stable_operand(*condition)
+                    && self.stable_operand(*on_true)
+                    && self.stable_operand(*on_false)
             }
-            Expr::Interval { left, right, .. } => self.shareable(*left) && self.shareable(*right),
             Expr::FunctionCall {
                 kind: kind @ (FunctionKind::Internal(_) | FunctionKind::Deprecated(_)),
                 arguments,
                 ..
             } => {
                 Effect::function(kind) != Effect::Random
-                    && arguments.iter().all(|a| self.shareable(*a))
+                    && arguments.iter().all(|a| self.stable_operand(*a))
             }
             Expr::MethodCall {
                 kind,
@@ -261,8 +322,8 @@ impl LaneCompiler<'_> {
                 arguments,
             } => {
                 Effect::method(kind) != Effect::Random
-                    && self.shareable(*this)
-                    && arguments.iter().all(|a| self.shareable(*a))
+                    && self.stable_operand(*this)
+                    && arguments.iter().all(|a| self.stable_operand(*a))
             }
             _ => false,
         }

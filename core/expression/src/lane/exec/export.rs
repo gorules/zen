@@ -194,6 +194,16 @@ impl<M: LaneSet> Frame<M> {
         }
     }
 
+    // Only for a single typed primitive register. Keep nulls, boxed
+    // exceptions and failed lanes on the ordinary column export path.
+    pub(crate) fn scalar_result(&self, reg: Reg) -> Option<Variable> {
+        (self.alive.get(0)
+            && self.soft.is_empty()
+            && !self.boxed[reg as usize].get(0)
+            && (self.kind(reg) != Kind::Num || !self.wide[reg as usize].get(0)))
+        .then(|| self.value(reg, 0))
+    }
+
     pub fn export_outputs(
         &mut self,
         program: &Program,
@@ -202,10 +212,35 @@ impl<M: LaneSet> Frame<M> {
         n: usize,
         mut failure: impl FnMut(usize, usize, Fault),
     ) {
-        if program.isolated {
-            self.revive();
-        }
         let failed = !self.alive & M::all(n);
+        if !self.soft.is_empty() {
+            // Visible outputs and collected faults are both in stage
+            // order. A hidden stage contributes only a diagnostic.
+            let mut next = 0;
+            for (slot, (&reg, out)) in program.outputs.iter().zip(outs.iter_mut()).enumerate() {
+                let mut unavailable = self.none();
+                while let Some(entry) = self.soft.get(next) {
+                    if let Some(export) = entry.export {
+                        if export != slot {
+                            break;
+                        }
+                        unavailable.set(entry.lane);
+                    }
+                    next += 1;
+                }
+                self.export_value(reg, out, start, n, unavailable);
+            }
+            for entry in self.soft.drain(..) {
+                let fault = match entry.fault {
+                    Some(fault) => fault,
+                    None => self.errors[entry.lane]
+                        .take()
+                        .unwrap_or_else(Fallbacks::fault),
+                };
+                failure(start + entry.lane, entry.position.site as usize, fault);
+            }
+            return;
+        }
         match (
             program.outputs.is_empty(),
             &program.layout,
@@ -221,7 +256,7 @@ impl<M: LaneSet> Frame<M> {
                 {
                     let mut unavailable = failed;
                     for lane in Lanes::of(failed) {
-                        if stage < self.stages[lane] as usize {
+                        if stage < self.stages[lane].stage as usize {
                             unavailable.unset(lane);
                         }
                     }
@@ -234,12 +269,9 @@ impl<M: LaneSet> Frame<M> {
                 }
             }
         }
-        for (lane, stage, fault) in self.soft.drain(..) {
-            failure(start + lane, stage as usize, fault);
-        }
         for lane in Lanes::of(failed) {
             let fault = self.errors[lane].take().unwrap_or_else(Fallbacks::fault);
-            failure(start + lane, self.stages[lane] as usize, fault);
+            failure(start + lane, self.stage_of(lane) as usize, fault);
         }
     }
 
@@ -262,7 +294,7 @@ impl<M: LaneSet> Frame<M> {
                 for ((_, field), (_, output)) in fields.iter().zip(outputs.iter_mut()) {
                     self.export_shape(field, output, start, n, failed);
                 }
-                (failed).store(&mut out.failed, start / 64);
+                failed.store_bits(&mut out.failed, start, n);
             }
             (Layout::List(items), Shape::List(child))
                 if failed.is_empty() && self.strided(items, child.kind(), n) =>
@@ -314,7 +346,6 @@ impl<M: LaneSet> Frame<M> {
         failed: M,
     ) {
         let r = reg as usize;
-        let word = start / 64;
         let lanes = M::all(n);
         let base = r * self.width;
         let boxed = match self.kinds[r] {
@@ -324,7 +355,7 @@ impl<M: LaneSet> Frame<M> {
                 (self.boxed[r] | self.wide[r]) & lanes & !failed
             }
             Kind::Bool => {
-                (self.bits[r] & lanes & !failed).store(&mut out.bits, word);
+                (self.bits[r] & lanes & !failed).store_bits(&mut out.bits, start, n);
                 self.boxed[r] & lanes & !failed
             }
             Kind::Dyn => {
@@ -394,7 +425,7 @@ impl<M: LaneSet> Frame<M> {
                             .unwrap_or_default()
                             .as_bytes();
                         out.repeat_text(text, n);
-                        return self.export_rest(out, start, failed, self.none(), reg);
+                        return self.export_rest(out, start, n, failed, self.none(), reg);
                     }
                 }
                 if let (true, Some((a, b))) = (clean, Self::block(spans)) {
@@ -403,7 +434,7 @@ impl<M: LaneSet> Frame<M> {
                         out.data.extend_from_slice(text.as_bytes());
                         out.offsets
                             .extend(spans.iter().map(|(_, end)| (*end as i64 + shift) as u32));
-                        return self.export_rest(out, start, failed, self.none(), reg);
+                        return self.export_rest(out, start, n, failed, self.none(), reg);
                     }
                 }
                 let plain = lanes & !failed & !boxed;
@@ -419,23 +450,36 @@ impl<M: LaneSet> Frame<M> {
                 boxed
             }
         };
-        self.export_rest(out, start, failed, boxed, reg)
+        self.export_rest(out, start, n, failed, boxed, reg)
     }
 
     pub(super) fn export_rest(
         &mut self,
         out: &mut Output,
         start: usize,
+        n: usize,
         failed: M,
         boxed: M,
         reg: Reg,
     ) {
-        for lane in Lanes::of(boxed) {
-            let v = self.take(reg, lane);
-            out.extra.push(((start + lane) as u32, v));
+        // Reset outputs normally have clear destination words. A draw
+        // boundary may share a word with the prior block, and direct
+        // exports can replace an existing range. Preserve both cases.
+        let clear = |words: &[u64]| {
+            words
+                .get(start / 64..(start + n).div_ceil(64))
+                .is_some_and(crate::lane::Bits::none)
+        };
+        if !boxed.is_empty() || !clear(&out.boxed) {
+            for lane in Lanes::of(boxed) {
+                let v = self.take(reg, lane);
+                out.extra.push(((start + lane) as u32, v));
+            }
+            boxed.store_bits(&mut out.boxed, start, n);
         }
-        (boxed).store(&mut out.boxed, start / 64);
-        (failed).store(&mut out.failed, start / 64);
+        if !failed.is_empty() || !clear(&out.failed) {
+            failed.store_bits(&mut out.failed, start, n);
+        }
     }
 
     pub fn take_result(&mut self, program: &Program, lane: usize) -> Result<Variable, VMError> {
@@ -448,6 +492,409 @@ impl<M: LaneSet> Frame<M> {
                 .take()
                 .map(Fault::vm)
                 .unwrap_or_else(Fallbacks::error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    use crate::context::{EvaluationContext, Pinned, Site};
+    use crate::functions::{FunctionKind, InternalFunction};
+    use crate::lane::{
+        Binding, Bits, Column, Columns, Executor, LaneProgram, LaneRunner, Op, RecordScopes, Term,
+        Values, Word,
+    };
+    use crate::Scope;
+    use serde_json::json;
+
+    fn fresh() -> EvaluationContext {
+        EvaluationContext::batch(Pinned {
+            seed: Some(123),
+            ..Default::default()
+        })
+    }
+
+    fn site(p: &Program) -> Site {
+        p.steps
+            .iter()
+            .find_map(|step| match &step.op {
+                Op::Call {
+                    kind: FunctionKind::Internal(InternalFunction::Rand),
+                    draw,
+                    ..
+                } => Some(*draw),
+                _ => None,
+            })
+            .expect("rand draw")
+    }
+
+    // Stream 63 owns positions 63 and 64. It runs in the second block
+    // as a unit, so that block begins at the last bit of the first word.
+    fn repeated(n: usize) -> Vec<usize> {
+        (0..n).map(|i| if i >= 64 { i - 1 } else { i }).collect()
+    }
+
+    #[test]
+    fn scalar_handoff_matches_export_and_borrows_scratch_only_on_fallback() {
+        let columns = Columns::new(3)
+            .column("x", Column::new(Values::I64(&[0, 4, 9])))
+            .column("s", Column::new(Values::Strs(&["", "two", "é"])))
+            .column("d", Column::new(Values::Date(&[None, None, None])))
+            .column(
+                "amount",
+                Column::with_validity(
+                    Values::Scaled {
+                        mant: &[99, 1200, 30],
+                        scale: &[2, 3, 1],
+                    },
+                    &[0b110],
+                    0,
+                ),
+            );
+        let mut runner = LaneRunner::new();
+        let mut scratch = Vec::new();
+        let mut reference = Vec::new();
+        let scopes = vec![Scope::default(); 3];
+        let projected = LaneProgram::compile_many(&[("a", "x"), ("b", "x > 0")], false)
+            .unwrap()
+            .project_outputs(&[1])
+            .unwrap();
+        let term = |s| LaneProgram::standard(s).unwrap();
+        for (program, row, direct) in [
+            (term("amount"), 0, false),
+            (term("amount"), 1, true),
+            (term("s"), 2, true),
+            (term("x > 5"), 1, true),
+            (term("d"), 1, false),
+            (term("{v: x}"), 2, false),
+            (projected, 1, false),
+            (term("rand(10) > 4"), 2, true),
+            (term("(rand(10) + 1) / x"), 0, false),
+            (term("amount"), 2, true),
+            (term("amount"), 0, false),
+        ] {
+            let program = program.specialize_columns(&columns).unwrap();
+            let p = program.program();
+            let sites: Vec<_> = p
+                .read_sites()
+                .map(|key| key.map_or(Binding::Row, |name| columns.bind(name)))
+                .collect();
+            let (context, baseline) = (fresh(), fresh());
+            let mut faults = Vec::new();
+            let mut expected = Vec::new();
+            let mut prepared = false;
+            let (mark, buffer) = (&mut prepared, &mut scratch);
+            let cell = runner.evaluate_record_result(
+                &program,
+                &context,
+                RecordScopes::Supplied(&scopes),
+                &columns,
+                &sites,
+                &[],
+                Some(&[row]),
+                true,
+                move || {
+                    *mark = true;
+                    buffer
+                },
+                |i, stage, _| faults.push((i, stage)),
+            );
+            runner.evaluate_record_scopes(
+                &program,
+                &baseline,
+                RecordScopes::Supplied(&scopes),
+                &columns,
+                &sites,
+                &[],
+                Some(&[row]),
+                &mut reference,
+                |i, stage, _| expected.push((i, stage)),
+            );
+            assert_eq!(faults, expected);
+            assert_eq!(cell.is_some(), direct, "{:?}", program.source());
+            assert_eq!(prepared, !direct);
+            let value = if let Some(value) = cell {
+                Some(value)
+            } else {
+                assert_eq!(scratch[0].failed(), reference[0].failed());
+                assert_eq!(scratch[0].boxed(), reference[0].boxed());
+                assert_eq!(scratch[0].kind(), reference[0].kind());
+                scratch[0].variable(0).map(Result::unwrap)
+            };
+            let expected = reference[0].variable(0).map(Result::unwrap);
+            if let (Some(Variable::Number(a)), Some(Variable::Number(b))) = (&value, &expected) {
+                assert_eq!(a.scale(), b.scale());
+            }
+            if reference[0].kind() == Kind::Date {
+                // Dynamic dates compare handle identity. Compare the
+                // preserved physical cells instead of fresh handles.
+                assert_eq!(scratch[0].dates(), reference[0].dates());
+            } else {
+                assert_eq!(value, expected);
+            }
+            if p.draws {
+                let draw = site(p);
+                for i in 0..3 {
+                    assert_eq!(context.next_u64(i, draw), baseline.next_u64(i, draw));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_export_masks_clear_reused_ranges_across_a_word_boundary() {
+        let mut output = Output::new();
+        output.reset(Kind::Bool, 67);
+        output.boxed = Bits::of(67, |i| (62..66).contains(&i));
+        output.failed = output.boxed.clone();
+        let mut frame = Frame::<Word>::default();
+        frame.export_rest(&mut output, 63, 2, Word::none(2), Word::none(2), 0);
+        let remaining = Bits::of(67, |i| matches!(i, 62 | 65));
+        assert_eq!(output.boxed(), remaining.as_slice());
+        assert_eq!(output.failed(), remaining.as_slice());
+    }
+
+    #[test]
+    fn isolated_outputs_keep_errors_nulls_and_draws_in_dense_and_selected_order() {
+        let cells = LaneProgram::compile_cells(
+            ["len(xs)", "true", "rand(10)", "flag"]
+                .map(Term::text)
+                .into(),
+            &[10, 20, 30, 40],
+        )
+        .unwrap();
+        let mut runner = LaneRunner::new();
+        let mut outputs = Vec::new();
+        for n in [65, 128, 130, 64, 65] {
+            let bad = |i| i == 7 || n > 65 && matches!(i, 62 | 63 | 64 | 127);
+            let xs: Vec<_> = (0..n)
+                .map(|i| Variable::from(if bad(i) { json!(false) } else { json!([1, 2]) }))
+                .collect();
+            let bits = Bits::of(n + 5, |i| i % 3 == 0);
+            let valid = Bits::of(n + 11, |i| !matches!(i % 64, 10 | 11 | 14));
+            let flag = Column::with_validity(
+                Values::Bool {
+                    bits: &bits,
+                    offset: 5,
+                },
+                &valid,
+                11,
+            );
+            let columns = Columns::new(n)
+                .column("xs", Column::new(Values::Any(&xs)))
+                .column("flag", flag);
+            let plan = cells.specialize_columns(&columns).unwrap();
+            let p = plan.program();
+            let draw = site(p);
+            let bound: Vec<_> = p
+                .read_sites()
+                .map(|key| key.map_or(Binding::Row, |name| columns.bind(name)))
+                .collect();
+            let streams = repeated(n);
+            let scopes = vec![Scope::default(); n];
+            for selected in [false, true, true, false] {
+                let context = if selected {
+                    fresh()
+                } else {
+                    fresh().rows(&streams)
+                };
+                let reference = fresh();
+                let source = |i: usize| if selected { streams[i] } else { i };
+                if n == 65 {
+                    let blocks = Executor::blocks(n, 1024, p.draws, &context, source);
+                    assert_eq!(blocks.as_slice(), &[(0, 63), (63, 2)]);
+                }
+                let mut faults = Vec::new();
+                let fail = |row, stage, _| faults.push((row, stage));
+                if selected {
+                    runner.evaluate_sites(
+                        &plan,
+                        &context,
+                        &scopes,
+                        &columns,
+                        &bound,
+                        Some(&streams),
+                        &mut outputs,
+                        fail,
+                    );
+                } else {
+                    runner.evaluate_columns_many(&plan, &context, &columns, &mut outputs, fail);
+                }
+                let failed = Bits::of(n, |i| bad(source(i)));
+                assert_eq!(
+                    faults,
+                    Bits::rows(&failed).map(|i| (i, 0)).collect::<Vec<_>>()
+                );
+                assert_eq!(outputs[0].failed(), failed.as_slice());
+                assert_eq!(outputs[1].bools(), Bits::ones(n).as_slice());
+                assert_eq!(outputs[3].kind(), Kind::Bool);
+                assert_eq!(
+                    outputs[3].boxed(),
+                    Bits::of(n, |i| !flag.valid(source(i))).as_slice()
+                );
+                for (i, &stream) in streams.iter().enumerate() {
+                    let row = source(i);
+                    let length = outputs[0].variable(i);
+                    if bad(row) {
+                        assert!(length.is_none());
+                    } else {
+                        assert_eq!(length.unwrap().unwrap().to_value(), 2);
+                    }
+                    let expected = reference.random_int(stream, draw, 10).unwrap();
+                    assert_eq!(
+                        outputs[2].variable(i).unwrap().unwrap().to_value(),
+                        expected
+                    );
+                    assert_eq!(
+                        outputs[3].variable(i).unwrap().unwrap().to_value(),
+                        flag.variable(row).to_value()
+                    );
+                }
+                for (i, &stream) in streams.iter().enumerate() {
+                    assert_eq!(
+                        context.next_u64(source(i), draw),
+                        reference.next_u64(stream, draw)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn struct_and_projected_masks_follow_the_same_error_rows_as_scalars() {
+        let streams = repeated(130);
+        let n = streams.len();
+        let bad = |row| matches!(row, 7 | 63 | 66 | 127);
+        let xs: Vec<_> = (0..n)
+            .map(|i| Variable::from(if bad(i) { json!(false) } else { json!([1]) }))
+            .collect();
+        let columns = Columns::new(n).column("xs", Column::new(Values::Any(&xs)));
+        let rows: Vec<_> = (0..n).map(|i| Scope::new(columns.row(i))).collect();
+        let fresh_rows = || fresh().rows(&streams);
+        let failed = Bits::of(n, bad);
+        let shape = LaneProgram::standard(
+            "{ok: true, inner: {flags: [true, false], sample: rand(10)}, size: len(xs)}",
+        )
+        .unwrap();
+        let projected = LaneProgram::compile_many_located(
+            &[
+                ("skip", "0"),
+                ("ok", "true"),
+                ("sample", "rand(10)"),
+                ("size", "len(xs)"),
+            ],
+            false,
+            &[5, 6, 7, 8],
+        )
+        .unwrap()
+        .project_outputs(&[1, 2, 3])
+        .unwrap();
+        let mut runner = LaneRunner::new();
+        let mut output = Output::new();
+        let mut many = Vec::new();
+        let expected = runner.evaluate(&shape, &fresh_rows(), &rows);
+        for plan in [&shape, &shape.specialize_columns(&columns).unwrap()] {
+            runner.evaluate_columns_into(plan, &fresh_rows(), &columns, &mut output);
+            assert_eq!(output.failed(), failed.as_slice());
+            assert_eq!(output.fields().len(), 3);
+            for (_, field) in output.fields() {
+                assert_eq!(field.failed(), failed.as_slice());
+            }
+            for (i, expected) in expected.iter().enumerate() {
+                let result = output.variable(i).unwrap();
+                if bad(i) {
+                    assert!(expected.is_err() && result.is_err());
+                } else {
+                    assert_eq!(
+                        result.unwrap().to_value(),
+                        expected.as_ref().unwrap().to_value()
+                    );
+                }
+            }
+        }
+        for plan in [&shape, &projected, &shape] {
+            let mut faults = Vec::new();
+            runner.evaluate_columns_many(
+                plan,
+                &fresh_rows(),
+                &columns,
+                &mut many,
+                |row, stage, _| {
+                    faults.push((row, stage));
+                },
+            );
+            let stage = if many.len() == 1 { 0 } else { 2 };
+            assert_eq!(
+                faults,
+                Bits::rows(&failed)
+                    .map(|row| (row, stage))
+                    .collect::<Vec<_>>()
+            );
+            for out in &many {
+                assert_eq!(out.failed(), failed.as_slice());
+            }
+            for (i, expected) in expected.iter().enumerate() {
+                let result = many[0].variable(i);
+                if bad(i) {
+                    assert!(result.is_none());
+                } else if many.len() == 1 {
+                    assert_eq!(
+                        result.unwrap().unwrap().to_value(),
+                        expected.as_ref().unwrap().to_value()
+                    );
+                } else {
+                    assert_eq!(result.unwrap().unwrap().to_value(), true);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closure_truths_keep_draw_positions_across_unaligned_parent_groups() {
+        let values = Column::new(Values::I64(&[1; 132]));
+        let xs = Column::new(Values::List {
+            offsets: &[0, 63, 65, 127, 132],
+            child: (&values).into(),
+        });
+        let columns = Columns::new(4).column("xs", xs);
+        let plan = LaneProgram::standard("count(xs, # == rand(1))").unwrap();
+        let mut runner = LaneRunner::new();
+        let mut outputs = Vec::new();
+        for plan in [&plan, &plan.specialize_columns(&columns).unwrap()] {
+            let draw = plan
+                .program()
+                .steps
+                .iter()
+                .find_map(|step| match &step.op {
+                    Op::Closure(c) => Some(site(&c.body)),
+                    _ => None,
+                })
+                .unwrap();
+            for rows in [[0, 1, 2, 3], [2, 0, 1, 1]] {
+                let context = fresh();
+                let reference = fresh();
+                runner.evaluate_bound_into(
+                    plan,
+                    &context,
+                    &vec![Scope::default(); 4],
+                    &columns,
+                    &|key| columns.bind(key),
+                    Some(&rows),
+                    &mut outputs,
+                    |_, _, _| panic!(),
+                );
+                for (i, row) in rows.into_iter().enumerate() {
+                    let (a, b) = xs.list_range(row).unwrap();
+                    let count = (a..b)
+                        .filter(|_| reference.random_int(row, draw, 1) == Some(1))
+                        .count();
+                    assert_eq!(outputs[0].variable(i).unwrap().unwrap().to_value(), count);
+                }
+                for row in 0..4 {
+                    assert_eq!(context.next_u64(row, draw), reference.next_u64(row, draw));
+                }
+            }
         }
     }
 }

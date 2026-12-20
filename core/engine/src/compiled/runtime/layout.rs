@@ -798,7 +798,7 @@ impl<'a> Fields<'a> {
         }
     }
 
-    pub(super) fn last_slot(&self, key: &str) -> Option<usize> {
+    pub(crate) fn last_slot(&self, key: &str) -> Option<usize> {
         match self.shape() {
             Some(shape) => self
                 .tail

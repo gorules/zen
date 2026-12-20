@@ -1,18 +1,19 @@
 //! Relocation for owned Lane IR. The source program may itself be a
 //! projection. Copy only the expression's child-first span, with its type,
-//! effect, and site information. Bind stage links in the destination.
+//! effect, and site information. Only free reads can bind in the destination.
 use super::{Effects, Expr, Id, Input, Link, Mode, Plan, Stages, Tree};
 use crate::compiler::CompilerError;
-use crate::lane::region::{Arm, ArmValue, Source};
+use crate::lane::region::{Arm, ArmValue, Fragment, Source};
 use crate::lexer::{ComparisonOperator, Operator};
 use crate::IsolateError;
 use std::sync::Arc;
 
 impl Expr {
-    fn operands(&mut self, mut visit: impl FnMut(&mut Id)) {
+    pub(super) fn operands(&mut self, mut visit: impl FnMut(&mut Id)) {
         use Expr::*;
         match self {
-            Null | Bool(_) | Number(_) | String(_) | Identifier(_) | Pointer(_) | Root | Error => {}
+            Null | Bool(_) | Number(_) | String(_) | Identifier(_) | External(_) | Qualified(_)
+            | Pointer(_) | Root | Error => {}
             Array(nodes)
             | TemplateString(nodes)
             | FunctionCall {
@@ -32,7 +33,7 @@ impl Expr {
                     visit(id);
                 }
             }
-            Parenthesized(id) | Closure(id) | Unary { node: id, .. } => visit(id),
+            Parenthesized(id) | Snapshot(id) | Closure(id) | Unary { node: id, .. } => visit(id),
             Member { node, property } => {
                 visit(node);
                 visit(property);
@@ -70,14 +71,27 @@ impl Expr {
 }
 
 impl Tree {
-    fn append(&mut self, other: &Tree, mut root: Id) -> Result<Id, CompilerError> {
+    fn append(
+        &mut self,
+        other: &Tree,
+        mut root: Id,
+        arm: Option<u32>,
+    ) -> Result<Id, CompilerError> {
         let start = self.nodes.len();
         let mut first = root.slot;
+        let end = other.links.partition_point(|(slot, _)| *slot <= root.slot);
+        let mut links = other.links[..end].iter().rev().peekable();
         for slot in (0..=root.slot).rev() {
             if slot < first {
                 break;
             }
-            let mut node = other.nodes[slot as usize].clone();
+            let mut node = match links.next_if(|(at, _)| *at == slot) {
+                // The producing register belongs to the original region.
+                // Its old lexical spelling is not an external input.
+                Some((_, Link::Output { .. })) => return Err(CompilerError::UnexpectedErrorNode),
+                Some((_, Link::Missing)) => Expr::Null,
+                _ => other.nodes[slot as usize].clone(),
+            };
             node.operands(|child| first = first.min(child.slot));
             self.nodes.push(node);
         }
@@ -89,6 +103,19 @@ impl Tree {
         self.nodes[start..].reverse();
         for node in &mut self.nodes[start..] {
             node.operands(relocate);
+        }
+        if let Some(site) = arm {
+            if root.effects.may_fail() {
+                self.sites.push((base + (root.slot - first), site));
+            }
+        } else if !other.sites.is_empty() {
+            let from = other.sites.partition_point(|(slot, _)| *slot < first);
+            for &(slot, site) in &other.sites[from..] {
+                if slot > root.slot {
+                    break;
+                }
+                self.sites.push((base + (slot - first), site));
+            }
         }
         relocate(&mut root);
         Ok(root)
@@ -114,21 +141,29 @@ impl Tree {
         })
     }
 
-    fn arm(&mut self, plan: &Plan, site: u32) -> Result<Id, CompilerError> {
-        let (tree, id) = plan.fragment(0).ok_or(CompilerError::UnexpectedErrorNode)?;
-        let root = self.append(tree, id)?;
-        if root.effects.may_fail() {
-            self.sites.push((root.slot, site));
+    fn arm(&mut self, source: &Fragment, site: u32, local: bool) -> Result<Id, CompilerError> {
+        let (tree, mut id) = source.resolve()?;
+        if local && source.snapshot {
+            // A snapshot on the test or just one branch is not a
+            // guarantee about the merged output.
+            id.effects.0 &= !Effects::SNAPSHOT;
+            let inner = self.append(tree, id, Some(site))?;
+            return self.push_expr(Expr::Snapshot(inner), inner.effects);
         }
-        Ok(root)
+        self.append(tree, id, Some(site))
     }
 
     fn choice(&mut self, arms: &[Arm]) -> Result<Id, CompilerError> {
+        // If every non-null result owns a snapshot, it can still be
+        // applied once at the stage output. Otherwise keep it local.
+        let mixed = arms
+            .iter()
+            .any(|arm| matches!(&arm.value, ArmValue::Result(Some(source)) if !source.snapshot));
         let mut branches = Vec::with_capacity(arms.len());
         let mut tail = None;
         for arm in arms {
             let condition = if let Some(test) = &arm.test {
-                let left = self.arm(test, arm.site)?;
+                let left = self.arm(test, arm.site, true)?;
                 let right = self.push_expr(Expr::Bool(true), Effects::default())?;
                 // A policy arm hits only on a boolean true.
                 Some(self.push_expr(
@@ -146,7 +181,7 @@ impl Tree {
                 ArmValue::Index(at) => {
                     self.push_expr(Expr::Number((*at).into()), Effects::default())?
                 }
-                ArmValue::Result(Some(value)) => self.arm(value, arm.site + 1)?,
+                ArmValue::Result(Some(value)) => self.arm(value, arm.site + 1, mixed)?,
                 ArmValue::Result(None) => self.push_expr(Expr::Null, Effects::default())?,
             };
             let Some(condition) = condition else {
@@ -204,6 +239,27 @@ impl Tree {
     }
 }
 
+impl Fragment {
+    fn resolve(&self) -> Result<(&Tree, Id), CompilerError> {
+        let (tree, mut root) = self
+            .plan
+            .fragment(self.at)
+            .ok_or(CompilerError::UnexpectedErrorNode)?;
+        // Both dynamic chains and guarded static chains can see a prior
+        // insertion. Even a statically missing field can exist on entry.
+        if self.chain
+            && self.at != 0
+            && (root.effects.reads_dollar() || root.effects.reads_root_scope())
+        {
+            return Err(CompilerError::UnexpectedErrorNode);
+        }
+        if self.snapshot {
+            root.effects.0 |= Effects::SNAPSHOT;
+        }
+        Ok((tree, root))
+    }
+}
+
 impl Plan {
     fn fragment(&self, at: usize) -> Option<(&Tree, Id)> {
         match &self.input {
@@ -221,13 +277,11 @@ impl Plan {
         let mut labels = Vec::with_capacity(entries.len());
         for (name, source) in entries {
             let (root, label) = match source {
-                Source::Compiled(plan, at) => {
-                    let (input, root) = plan
-                        .fragment(*at)
-                        .ok_or(CompilerError::UnexpectedErrorNode)?;
+                Source::Compiled(fragment) => {
+                    let (input, root) = fragment.resolve()?;
                     (
-                        tree.append(input, root)?,
-                        plan.labels.get(*at).copied().unwrap_or(0),
+                        tree.append(input, root, None)?,
+                        fragment.plan.labels.get(fragment.at).copied().unwrap_or(0),
                     )
                 }
                 Source::Choice(arms) if isolated => (tree.choice(arms)?, 0),
@@ -239,14 +293,13 @@ impl Plan {
                     })?;
                     let (input, root) =
                         plan.fragment(0).ok_or(CompilerError::UnexpectedErrorNode)?;
-                    (tree.append(input, root)?, 0)
+                    (tree.append(input, root, None)?, 0)
                 }
             };
             roots.push((Box::<str>::from(name.as_str()), root));
             labels.push(label);
         }
         let stages = Stages::resolve(Mode::Named { isolated }, &roots)?;
-        tree.bind(stages.exports, &roots);
         Ok(Self {
             input: Input::Entries {
                 stages,

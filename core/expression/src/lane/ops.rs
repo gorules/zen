@@ -19,6 +19,39 @@ pub(crate) struct Ops;
 
 type VMResult<T> = Result<T, VMError>;
 
+// A static member has already passed the compiler's u32 conversion.
+// A Fetch evaluates its original key and can still fail conversion, even
+// for the empty list substituted by a null guard.
+pub(super) enum Subscript {
+    Static(u32),
+    Fetch(Variable, bool),
+}
+
+impl Subscript {
+    pub(super) fn item(
+        self,
+        range: Option<(usize, usize)>,
+        read: impl FnOnce(usize, usize) -> Variable,
+    ) -> VMResult<Variable> {
+        match self {
+            Self::Static(index) => Ok(Ops::at(range, index as usize, read)),
+            Self::Fetch(key, guarded) => {
+                Ops::list_item(range.or_else(|| guarded.then_some((0, 0))), key, read)
+            }
+        }
+    }
+
+    pub(super) fn fetch(self, receiver: Variable) -> VMResult<Variable> {
+        match self {
+            Self::Static(index) => Ok(Ops::member(receiver, &FetchFastTarget::Number(index))),
+            Self::Fetch(key, true) if matches!(receiver, Null) => {
+                Ops::list_item(Some((0, 0)), key, |_, _| Null)
+            }
+            Self::Fetch(key, _) => Ops::fetch(receiver, key),
+        }
+    }
+}
+
 impl Ops {
     pub(crate) fn error(opcode: &str, message: impl Into<StdString>) -> VMError {
         OpcodeErr {
@@ -44,11 +77,21 @@ impl Ops {
         let (Some((start, end)), Number(n)) = (range, key) else {
             return Ok(Null);
         };
-        let index = Self::subscript(n)?;
-        Ok(match start.checked_add(index) {
+        Ok(Self::at(Some((start, end)), Self::subscript(n)?, read))
+    }
+
+    fn at(
+        range: Option<(usize, usize)>,
+        index: usize,
+        read: impl FnOnce(usize, usize) -> Variable,
+    ) -> Variable {
+        let Some((start, end)) = range else {
+            return Null;
+        };
+        match start.checked_add(index) {
             Some(item) if item < end => read(start, item),
             _ => Null,
-        })
+        }
     }
 
     pub(crate) fn fetch(a: Variable, b: Variable) -> VMResult<Variable> {

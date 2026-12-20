@@ -11,7 +11,8 @@ mod shape;
 mod v1;
 
 pub(crate) use format::{core, transcode, value};
-pub(crate) use v1::policy::{Execution, Outcome, PolicyDocument};
+pub(crate) use publication::Rows as RecordWrite;
+pub(crate) use v1::policy::{Execution, Outcome, PolicyDocument, PolicySite};
 pub(crate) use v1::{native, rows};
 
 pub(crate) use api::Evaluation;
@@ -195,7 +196,7 @@ pub struct TraceBatch<'a> {
 impl<'a> TraceBatch<'a> {
     pub(in crate::compiled) fn new(
         bundle: &crate::compiled::graph::link::Bundle<'_>,
-        events: Vec<Vec<crate::compiled::runtime::Event<'a>>>,
+        events: crate::compiled::runtime::Events<'a>,
         logs: Vec<Option<Variable>>,
         requests: crate::compiled::runtime::Data<'a>,
         failures: Vec<Option<String>>,

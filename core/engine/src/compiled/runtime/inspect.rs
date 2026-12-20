@@ -55,6 +55,11 @@ pub(crate) enum ColumnEvent {
         writes: Vec<Reg>,
         rows: usize,
     },
+    FieldIssue {
+        reads: usize,
+        writes: usize,
+        rows: usize,
+    },
     Operand {
         reads: Vec<Reg>,
         rows: usize,
@@ -89,9 +94,21 @@ pub(in crate::compiled) fn column(event: ColumnEvent) {
 }
 
 thread_local! {
+    pub(super) static RETAINED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VECTORS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static COLUMNS: RefCell<Option<Vec<ColumnEvent>>> = const { RefCell::new(None) };
     static ISSUED: RefCell<Option<Vec<Issued>>> = const { RefCell::new(None) };
     static PLANS: RefCell<Option<Vec<Physical>>> = const {RefCell::new(None)};
+}
+
+// Count actual submissions independently of logical issue and frame events.
+pub(super) fn vector(rows: usize) {
+    let (calls, total) = VECTORS.get();
+    VECTORS.set((calls + 1, total + rows));
+}
+
+pub(super) fn take_vectors() -> (usize, usize) {
+    VECTORS.take()
 }
 
 pub(crate) fn record() {

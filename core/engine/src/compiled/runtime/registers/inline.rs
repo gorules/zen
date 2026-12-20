@@ -198,15 +198,9 @@ impl<'p> Code<'p> {
     // These inputs belong exclusively to this issue. Every compute in
     // the interval replaces the entire scope. The allocator never reuses
     // an import from a superseded scope, even under the same name.
-    pub(super) fn enter(
-        self,
-        i: usize,
-        args: &Arguments,
-        file: &mut File<'_>,
-        rows: usize,
-    ) -> bool {
+    pub(super) fn entry(self, i: usize) -> (Option<dates::Bound<'p>>, bool) {
         let Some((_, origins)) = self.linked else {
-            return false;
+            return (None, false);
         };
         let Origin::Child {
             caller,
@@ -214,21 +208,14 @@ impl<'p> Code<'p> {
             delete_nulls,
         } = origins[i]
         else {
-            return false;
+            return (None, false);
         };
-        if stage.first {
-            let call = &self.outer[caller].step;
-            file.enter(
-                args,
-                &self.op(i).step,
-                call.dates.bind(self.normalized),
-                rows,
-                "inline child",
-            );
-        }
+        let dates = stage
+            .first
+            .then(|| self.outer[caller].step.dates.bind(self.normalized));
         // A composed allocator has already encoded the live ending
         // stores. Only a borrowed single-child block needs this flag.
-        delete_nulls && self.outer.len() == 1
+        (dates, delete_nulls && self.outer.len() == 1)
     }
 }
 
@@ -400,7 +387,7 @@ impl Inline {
                 && output.step.plan.publication == plan::Publication::Pass
                 && sink.step.plan.publication == plan::Publication::Pass
                 && matches!(output.step.plan.input, plan::Input::Join(id, plan::Ownership::Take) if id == last.action.dst)
-                && matches!(sink.step.plan.input, plan::Input::Sink(id, plan::Ownership::Take) if id == output.step.action.dst)
+                && matches!(sink.step.plan.input, plan::Input::Sink(id, plan::Ownership::Take, _) if id == output.step.action.dst)
             {
                 if let Some(Origin::Child { delete_nulls, .. }) = origins.last_mut() {
                     *delete_nulls = false;
@@ -596,8 +583,9 @@ impl Inline {
                 None,
                 plan::Ownership::Take,
                 None,
-            );
+            )
+            .map(BoundBlock::call);
         }
-        BoundBlock::admit(block, code, input, selected, ownership, None)
+        BoundBlock::admit(block, code, input, selected, ownership, None).map(BoundBlock::call)
     }
 }

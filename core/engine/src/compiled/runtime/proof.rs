@@ -210,7 +210,7 @@ impl RootReturn {
                 return None;
             }
             result = match step.plan.input {
-                plan::Input::Join(src, _) | plan::Input::Sink(src, _) => src,
+                plan::Input::Join(src, _) | plan::Input::Sink(src, ..) => src,
                 _ => return None,
             };
         };
@@ -383,12 +383,16 @@ impl Member {
                     DotPath::tail(key, name).is_some_and(|p| DotPath::overlaps(owner, p))
                 })
         };
+        // In a root entity pool the item shadows the collection at
+        // exactly the same name. A dotted read (also in a probe) is of
+        // the current item. Whole-item reads still fail observes below.
+        let local = |key: &str| map.path.as_ref() == name && DotPath::under(key, name);
         let mut peers = Peers::None;
         let mut visible = false;
         a.op.expressions(|p, escapes| {
             for (slot, key) in p.reads().enumerate() {
                 visible |= observes(key);
-                if DotPath::overlaps(&map.path, key) {
+                if !local(key) && DotPath::overlaps(&map.path, key) {
                     peers = Peers::Fields;
                     visible |= key != map.path.as_ref()
                         || escapes && !p.scalar()
@@ -403,7 +407,7 @@ impl Member {
             if peers != Peers::None && key == &map.path {
                 peers = Peers::Observed;
             } else {
-                visible |= DotPath::overlaps(&map.path, key);
+                visible |= !local(key) && DotPath::overlaps(&map.path, key);
             }
         }
         if visible
@@ -577,8 +581,8 @@ pub(super) struct Operation {
     issue: Issue,
     pub member: Option<Member>,
     pub repeatable: bool,
-    // Lane snapshots every output before exporting it. No local or
-    // shared store can observe an alias to the borrowed history.
+    // Lane snapshots every output that can observe the injected binding.
+    // Whole history and root forwarding still require every output.
     pub detached_history: bool,
     // A subset of the caller can be bound even when ordered Lane execution
     // still needs a row scope. This excludes observation and the selector,
@@ -649,9 +653,15 @@ impl Operation {
             member,
             projectable,
             repeatable,
-            detached_history: a.history.body.whole()
-                && matches!(&a.op, Op::Compute(c)
-                    if !c.program.mutable() && c.program.detached_outputs()),
+            detached_history: match (&a.history.body, &a.op) {
+                (read, Op::Compute(c)) if read.whole() => {
+                    !c.program.mutable() && c.program.detached_outputs()
+                }
+                (HistoryRead::Fields(_) | HistoryRead::Sites(_), Op::Compute(c)) => {
+                    !c.outputs.is_empty() && c.program.lane().snapshots_local("$nodes")
+                }
+                _ => false,
+            },
         }
     }
 
@@ -857,41 +867,42 @@ pub(super) struct RegisterCall {
 // transition until the block guard has admitted this actual argument.
 pub(super) struct RegisterIssue<'p, 'a> {
     pub entry: Option<&'p LinkedStep>,
+    pub events: usize,
     pub block: registers::BoundBlock<'p, 'a, 'p>,
     pub ending: Option<(&'p LinkedStep, &'p LinkedStep)>,
 }
 
-impl RegisterCall {
-    pub fn derive(fun: &Function) -> Option<Self> {
-        if !fun.effects.frozen
-            || !fun.effects.repeatable
-            || fun.flow.is_some()
-            || !fun.receivers.is_empty()
-        {
+// Only transfer-only graph edges may disappear. The physical instruction
+// between them still consumes a real join (including scalar inputs), and
+// its observable terminal precedes the null-removing sink.
+struct Linear;
+
+impl Linear {
+    fn pass(step: &LinkedStep) -> bool {
+        step.plan.publication == plan::Publication::Pass
+            && step.action.gate.is_none()
+            && step.expose.is_empty()
+            && step.fork.is_none()
+    }
+
+    fn start(fun: &Function) -> Option<usize> {
+        if !fun.effects.frozen || fun.flow.is_some() || !fun.receivers.is_empty() {
             return None;
         }
-        let pass = |step: &LinkedStep| {
-            step.plan.publication == plan::Publication::Pass
-                && step.action.gate.is_none()
-                && step.expose.is_empty()
-                && step.fork.is_none()
-        };
         let first = &fun.code.first()?.step;
         let (start, input) = if first.action.inherit
             && matches!(first.plan.input, plan::Input::Slot(Slot::INPUT, _))
             && !first.action.terminal
-            && pass(first)
+            && Self::pass(first)
         {
             (1, first.action.dst)
         } else {
             (0, Slot::INPUT)
         };
-        let head = fun.code.get(start)?;
-        let block = head.block.as_deref()?;
-        if head.step.action.src.direct() != Some(input) {
-            return None;
-        }
-        let end = start + block.issues.len();
+        (fun.code.get(start)?.step.action.src.direct() == Some(input)).then_some(start)
+    }
+
+    fn end(fun: &Function, end: usize) -> Option<()> {
         let last = &fun.code[end - 1].step;
         if last.fork.is_some() {
             return None;
@@ -899,17 +910,209 @@ impl RegisterCall {
         let result = match &fun.code[end..] {
             [] => last.action.dst,
             [output, sink]
-                if pass(&output.step)
+                if Self::pass(&output.step)
                     && output.step.action.terminal
                     && matches!(output.step.plan.input, plan::Input::Join(id, _) if id == last.action.dst)
-                    && pass(&sink.step)
-                    && matches!(sink.step.plan.input, plan::Input::Sink(id, _) if id == output.step.action.dst)
+                    && Self::pass(&sink.step)
+                    && matches!(sink.step.plan.input, plan::Input::Sink(id, ..) if id == output.step.action.dst)
                     && sink.step.observation.site().is_none() =>
             {
                 sink.step.action.dst
             }
             _ => return None,
         };
+        (result == fun.result).then_some(())
+    }
+}
+
+// A sole graph ending removes explicit top-level nulls and narrows
+// insertion ranks to the surviving fields. After an unwrapped replacing
+// call, a contiguous chain of transfers can only select those fields and
+// rows. An opaque root still needs the actual merge at each boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    Merge,
+    Forward,
+}
+
+impl Ending {
+    fn sink(fun: &Function) -> Option<(Slot, &[Instruction])> {
+        let (last, code) = fun.code.split_last()?;
+        let sink = &last.step;
+        let plan::Input::Sink(slot, plan::Ownership::Take, _) = sink.plan.input else {
+            return None;
+        };
+        (fun.flow.is_none()
+            && fun.receivers.is_empty()
+            && sink.action.dst == fun.result
+            && sink.retain.is_empty()
+            && Linear::pass(sink))
+        .then_some((slot, code))
+    }
+
+    pub fn forward(fun: &Function, functions: &[Function]) -> Option<plan::Input> {
+        let (sink, code) = Self::sink(fun)?;
+        let mut slot = sink;
+        for op in code.iter().rev() {
+            let step = &op.step;
+            if step.action.dst != slot {
+                return None;
+            }
+            if Linear::pass(step) && step.retain.is_empty() {
+                slot = match step.plan.input {
+                    plan::Input::Join(id, plan::Ownership::Take)
+                    | plan::Input::Slot(id, plan::Ownership::Take) => id,
+                    _ => return None,
+                };
+                continue;
+            }
+            let Op::Call(target) = step.action.op else {
+                return None;
+            };
+            // A straight register composition may deliberately defer
+            // the child's deletion to this very sink.
+            if step.plan.publication != plan::Publication::Replace
+                || step.action.publish.path.is_some()
+                || step.plan.items != plan::Items::Rows
+                || step.plan.input.inplace()
+                || step.plan.save.is_some()
+                || step.action.gate.is_some()
+                || !step.action.needs.is_empty()
+                || step.fork.is_some()
+                || step.memo != plan::Memo::Once
+                || Embedded::straight(step).is_some()
+            {
+                return None;
+            }
+            Self::sink(&functions[target.0])?;
+            return Some(plan::Input::Sink(
+                sink,
+                plan::Ownership::Take,
+                Self::Forward,
+            ));
+        }
+        None
+    }
+}
+
+// A single anonymous map or a direct relay into another such body.
+// This is not a replay proof: maps are not repeatable. Each selection,
+// child call and Lane issue still executes once at its original site.
+#[derive(Clone, Copy)]
+pub(super) struct MappedCall {
+    entry: bool,
+    join: bool,
+    terminal: bool,
+    relay: bool,
+    activation: effects::Activation,
+}
+
+impl MappedCall {
+    pub fn derive(fun: &Function) -> Option<Self> {
+        let pc = Linear::start(fun)?;
+        Linear::end(fun, pc + 1)?;
+        let op = &fun.code[pc];
+        let s = &op.step;
+        if fun.effects.host
+            || fun.effects.history
+            || fun.effects.barrier
+            || op.fusion.is_some()
+            || s.action.gate.is_some()
+            || s.action.terminal
+            || s.action.inherit
+            || s.action.history.needed()
+            || !s.action.needs.is_empty()
+            || s.plan.save.is_some()
+            || !s.expose.is_empty()
+            || !s.retain.is_empty()
+            || s.memo != plan::Memo::Once
+            || s.plan.publication != plan::Publication::Replace
+            || !matches!(s.plan.protection, plan::Protection::Read)
+            || !matches!(s.plan.waves, plan::Waves::Together)
+            || !s.plan.input.direct().1.transfers()
+        {
+            return None;
+        }
+        let map = match s.plan.items {
+            plan::Items::Collect(plan::ItemInput::Transfer) => true,
+            plan::Items::Rows => false,
+            _ => return None,
+        };
+        let mut activation = fun.effects.activation;
+        let mut relay = false;
+        match (&s.action.op, &s.binding) {
+            (Op::Compute(_), _) if map => {}
+            (Op::Call(_), bindings::Binding::Call(call))
+                if call.access == bindings::Access::Borrowed
+                    && (call.mapped.is_some() || map && call.registers.is_some()) =>
+            {
+                // Only an unconditional, whole-domain move has no work
+                // between the linked argument and the returned columns.
+                // Prove this for every observation variant. A selector,
+                // prefix or enhanced operand still needs the ordinary issue.
+                if let Some(child) = call.mapped {
+                    relay = !map
+                        && s.action.select.is_none()
+                        && s.action.publish.path.is_none()
+                        && s.observation.operands().is_none()
+                        && s.access.selected_records.is_empty()
+                        && [
+                            call.as_ref(),
+                            call.binding(true, false),
+                            call.binding(true, true),
+                        ]
+                        .iter()
+                        .all(|c| c.argument == bindings::Argument::Move);
+                    if relay {
+                        activation = child.activation;
+                    } else if map {
+                        activation = effects::Activation::default().include(child.activation);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(Self {
+            entry: pc != 0,
+            join: matches!(s.plan.input, plan::Input::Join(..)),
+            terminal: pc + 1 < fun.code.len(),
+            relay,
+            activation,
+        })
+    }
+
+    pub fn activation(self) -> effects::Activation {
+        self.activation
+    }
+
+    pub fn relay(self) -> bool {
+        self.relay
+    }
+
+    pub fn pc(self) -> usize {
+        usize::from(self.entry)
+    }
+
+    pub fn joins(self) -> bool {
+        self.join
+    }
+
+    pub fn ending(self, fun: &Function) -> Option<(&LinkedStep, &LinkedStep)> {
+        self.terminal.then(|| {
+            let pc = self.pc();
+            (&fun.code[pc + 1].step, &fun.code[pc + 2].step)
+        })
+    }
+}
+
+impl RegisterCall {
+    pub fn derive(fun: &Function) -> Option<Self> {
+        if !fun.effects.repeatable {
+            return None;
+        }
+        let start = Linear::start(fun)?;
+        let end = start + fun.code[start].block.as_deref()?.issues.len();
+        Linear::end(fun, end)?;
         // Retention belongs to the definition of the read operand. Both
         // allocators carry it into their own layout and store guards. A
         // repeated read alone does not keep the incoming scope alive.
@@ -918,7 +1121,7 @@ impl RegisterCall {
                 && op.step.proof.projectable
                 && op.step.fork.is_none()
         });
-        (result == fun.result).then_some(Self {
+        Some(Self {
             start,
             end,
             replacing,
@@ -941,8 +1144,9 @@ impl RegisterCall {
         let code = &fun.code[self.start()..self.end()];
         let block = registers::BoundBlock::bind(code, input, None, plan::Ownership::Take, None)?;
         Some(RegisterIssue {
+            events: fun.scratch.events,
             entry: (self.start() != 0).then(|| &fun.code[0].step),
-            block,
+            block: block.call(),
             ending: (self.end() != fun.code.len())
                 .then(|| (&fun.code[self.end()].step, &fun.code[self.end() + 1].step)),
         })
@@ -1050,6 +1254,10 @@ pub(super) struct CallStage {
 }
 
 impl CallStage {
+    pub fn events(self, functions: &[Function]) -> usize {
+        functions[self.target.0].scratch.events
+    }
+
     pub fn instruction(self, functions: &[Function]) -> &Instruction {
         &functions[self.target.0].code[self.pc]
     }

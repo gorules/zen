@@ -195,6 +195,9 @@ pub(crate) struct Records<'a> {
     dynamic_fields: OnceCell<Box<[usize]>>,
     alive: OnceCell<Option<Vec<u64>>>,
     maker: OnceCell<Option<Maker>>,
+    // Assigned only when an indexed trace return proves every field
+    // immutable. An untouched trace can still share this physical span.
+    pub(super) observed: OnceCell<super::occurrence::Identity>,
     labels: OnceCell<Vec<Box<str>>>,
     nested: OnceCell<Option<nested::Group<'a>>>,
 }
@@ -204,27 +207,32 @@ pub(crate) struct Maker {
     uniform: Option<Rc<zen_types::variable::Shape>>,
     shapes: std::cell::RefCell<Specialized<u64, Option<Rc<zen_types::variable::Shape>>, 64>>,
     cached: Vec<Option<Decoded>>,
+    lists: OnceCell<bool>,
 }
 
 type Decoded = (Rc<[i32]>, Vec<Variable>);
 
 impl<'a> Leaf<'a> {
-    // The normal gather cache gives a selected record's members fresh
-    // occurrences. Publication instead needs the very arrays observed
-    // by materialize(row). Rebase only when a loan crosses this item
-    // boundary. Mixed sources retain their own routes in the overlay.
-    pub(crate) fn rebase_lent_items(&self) -> Result<Option<Self>, ()> {
+    // A transfer crosses a parent boundary without introducing fresh
+    // occurrences for the *original* members. Existing member loans
+    // belong to those occurrences, even when a parent was picked twice.
+    // Callers handle any live outer array before asking for its span.
+    pub(crate) fn transfer_spans(&self) -> Result<Option<Self>, ()> {
         let base = self.physical_base();
         let count = match base {
-            Some(Self::Records(records))
-                if records
-                    .receivers()
-                    .any(|(_, field, _)| field.exposed_lists()) =>
-            {
-                records.count()
-            }
-            Some(Self::List(list)) if list.child.exposed_lists() => list.child.len(),
+            Some(Self::Records(records)) => records.count(),
+            Some(Self::List(list)) => list.child.len(),
             _ => return Ok(None),
+        };
+        // A malformed short field has no physical position at its
+        // missing tail. Keep cell semantics for such spans. A longer
+        // field must still be trimmed before exposing raw values.
+        let available = match base {
+            Some(Self::Records(records)) => records
+                .fields
+                .iter()
+                .fold(count, |n, (_, field, _)| n.min(field.len())),
+            _ => count,
         };
         let mut layout = Layout::new(self.len());
         for row in 0..self.len() {
@@ -233,7 +241,9 @@ impl<'a> Leaf<'a> {
                 Self::List(list) => list.range(at),
                 _ => unreachable!("uniform selected list"),
             });
-            if !layout.push(range) {
+            if range.is_some_and(|(start, end)| start < end && end > available)
+                || !layout.push(range)
+            {
                 return Err(());
             }
         }
@@ -443,6 +453,31 @@ impl<'a> Records<'a> {
             output.order = Some(slots.into());
         }
         Some(Leaf::Records(Rc::new(output)))
+    }
+
+    // A removed top-level member needs no decoding, even when it was
+    // an item's only key. Keep the same nulls, spans and insertion ranks.
+    pub(crate) fn retain_fields(&self, keep: impl Fn(&str) -> bool) -> Option<Self> {
+        if self.fields.iter().all(|(key, _, _)| keep(key.as_str())) {
+            return None;
+        }
+        let visible = |fields: &[Field<'a>]| {
+            fields
+                .iter()
+                .filter(|(key, _, _)| keep(key.as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        Some(
+            Self::new(
+                self.rows,
+                self.offsets.clone(),
+                self.parents.clone(),
+                visible(&self.fields),
+                self.nulled.clone(),
+            )
+            .with_order(self.order.as_deref().map(visible)),
+        )
     }
 
     pub fn with_order(mut self, order: Option<Vec<Field<'a>>>) -> Self {
@@ -702,6 +737,7 @@ impl<'a> Records<'a> {
             dynamic_fields: OnceCell::new(),
             alive: OnceCell::new(),
             maker: OnceCell::new(),
+            observed: OnceCell::new(),
             labels: OnceCell::new(),
             nested: OnceCell::new(),
         }
@@ -801,13 +837,19 @@ impl<'a> Records<'a> {
                     uniform,
                     shapes: Default::default(),
                     cached,
+                    lists: OnceCell::new(),
                 })
             })
             .as_ref()
     }
 
-    fn made(&self, maker: &Maker, item: usize) -> Variable {
-        let value = |(at, (_, leaf, _)): (usize, &Field<'a>)| match maker
+    fn made(
+        &self,
+        maker: &Maker,
+        item: usize,
+        mut read: impl FnMut(&Leaf<'a>, usize) -> Variable,
+    ) -> Variable {
+        let mut value = |(at, (_, leaf, _)): (usize, &Field<'a>)| match maker
             .cached
             .get(at)
             .and_then(Option::as_ref)
@@ -818,7 +860,7 @@ impl<'a> Records<'a> {
                 .and_then(|code| values.get(code))
                 .cloned()
                 .unwrap_or(Variable::Null),
-            None => leaf.materialize(item),
+            None => read(leaf, item),
         };
         let fields = self.ordered_fields();
         if let Some(shape) = &maker.uniform {
@@ -955,7 +997,7 @@ impl<'a> Records<'a> {
 
     fn decode(&self, item: usize, maker: Option<&Maker>) -> Variable {
         if let Some(maker) = maker {
-            return self.made(maker, item);
+            return self.made(maker, item, Leaf::materialize);
         }
         if self.nulled.as_ref().is_some_and(|n| Bits::get(n, item)) {
             return Variable::Null;
@@ -967,10 +1009,37 @@ impl<'a> Records<'a> {
     }
 
     pub fn materialize(&self, row: usize) -> Variable {
+        self.materialize_with(row, Leaf::materialize)
+    }
+
+    // Only trace projection asks whether field reads can visit a list.
+    // Irregular records retain the normal null and dotted-path decoder.
+    pub(crate) fn projects_lists(&self) -> bool {
+        self.maker().is_some_and(|maker| {
+            *maker.lists.get_or_init(|| {
+                self.ordered_fields()
+                    .iter()
+                    .any(|(_, field, _)| field.plain_lists())
+            })
+        })
+    }
+
+    pub(crate) fn materialize_with(
+        &self,
+        row: usize,
+        mut read: impl FnMut(&Leaf<'a>, usize) -> Variable,
+    ) -> Variable {
         self.range(row).map_or(Variable::Null, |(start, end)| {
             let maker = self.maker();
             crate::compiled::census::Census::domain("record item objects", end - start, 0);
-            Variable::from_array((start..end).map(|item| self.decode(item, maker)).collect())
+            Variable::from_array(
+                (start..end)
+                    .map(|item| match maker {
+                        Some(maker) => self.made(maker, item, &mut read),
+                        None => self.decode(item, None),
+                    })
+                    .collect(),
+            )
         })
     }
 

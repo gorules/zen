@@ -14,7 +14,7 @@ use crate::policy::refs::RefPoolIndex;
 use crate::policy::MAX_RECURSION_DEPTH;
 use crate::workspace::db::Db;
 use crate::workspace::types::InputValidationError;
-use zen_expression::lane::{Column, Columns, Values};
+use zen_expression::lane::{Bits, Column, Columns, Values};
 use zen_types::symbol::Symbol;
 
 type Properties = HashMap<Key, Arc<Property>>;
@@ -368,6 +368,17 @@ impl DatingAt {
             dated: &self.dated,
         }
     }
+
+    fn subrule(&self, at: DatesAt) -> Option<Rc<dyn Dating>> {
+        self.dates().holds(&at).then(|| {
+            Rc::new(DatingAt {
+                entities: self.entities.clone(),
+                dated: self.dated.clone(),
+                at,
+                texts: self.texts.clone(),
+            }) as Rc<dyn Dating>
+        })
+    }
 }
 
 impl Dating for DatingAt {
@@ -381,16 +392,32 @@ impl Dating for DatingAt {
             DatesAt::Property(property, _) => property.array,
             DatesAt::Entity(..) => false,
         };
+        if !listed {
+            return None;
+        }
+        self.subrule(self.dates().step(&self.at, field)?)
+    }
+
+    fn record(&self) -> bool {
+        match &self.at {
+            DatesAt::Entity(..) => true,
+            DatesAt::Property(property, _) => {
+                !property.array && matches!(property.kind, PropertyTypeIr::Relationship { .. })
+            }
+            DatesAt::Items(..) => false,
+        }
+    }
+
+    fn member(&self, path: &str) -> Option<Rc<dyn Dating>> {
         let dates = self.dates();
-        let at = dates
-            .step(&self.at, field)
-            .filter(|at| listed && dates.holds(at))?;
-        Some(Rc::new(DatingAt {
-            entities: self.entities.clone(),
-            dated: self.dated.clone(),
-            at,
-            texts: self.texts.clone(),
-        }))
+        let mut at = self.at.clone();
+        for segment in path.split('.') {
+            if matches!(&at, DatesAt::Property(property, _) if property.array) {
+                return None;
+            }
+            at = dates.step(&at, &zen_types::path::DotPath::unescape(segment))?;
+        }
+        self.subrule(at)
     }
 }
 
@@ -1084,7 +1111,11 @@ enum Check {
     Codes(Box<Check>),
 }
 
-pub(super) struct SchemaChecks(Box<[(ColumnSlot, Key, Check)]>);
+#[derive(Default)]
+pub(super) struct SchemaChecks {
+    direct: Vec<(ColumnSlot, Key, Check)>,
+    repeated: Vec<Box<[(ColumnSlot, Option<Check>)]>>,
+}
 
 impl InputSchema {
     fn object(&self, target: &Key, column: Column<'_>) -> Check {
@@ -1184,24 +1215,34 @@ impl InputSchema {
     }
 
     pub(super) fn bind(&self, raw: &RawLayout<'_>, columns: &Columns<'_>) -> SchemaChecks {
+        let mut checks = SchemaChecks::default();
         if !self.has_paths() {
-            return SchemaChecks(Box::default());
+            return checks;
         }
         Census::domain("policy schema paths bound", columns.len(), 0);
-        let checks = raw
-            .columns()
-            .filter_map(|(slot, path)| {
+        for (slot, path) in raw.columns() {
+            if raw.first(path) != Some(slot) {
+                continue;
+            }
+            let depth = path.bytes().filter(|&b| b == b'.').count() + 1;
+            let bind = |slot: ColumnSlot| {
                 let column = slot.read(columns);
-                let depth = path.bytes().filter(|&b| b == b'.').count() + 1;
-                let check = if depth + nesting(column) > MAX_RECURSION_DEPTH / 2 {
-                    Check::Row
+                if depth + nesting(column) > MAX_RECURSION_DEPTH / 2 {
+                    Some(Check::Row)
                 } else {
-                    self.path(path, column)?
-                };
-                Some((slot, Key::from(path), check))
-            })
-            .collect();
-        SchemaChecks(checks)
+                    self.path(path, column)
+                }
+            };
+            if let Some(slots) = raw.repeated(path) {
+                let group: Box<[_]> = slots.iter().map(|&slot| (slot, bind(slot))).collect();
+                if group.iter().any(|(_, check)| check.is_some()) {
+                    checks.repeated.push(group);
+                }
+            } else if let Some(check) = bind(slot) {
+                checks.direct.push((slot, Key::from(path), check));
+            }
+        }
+        checks
     }
 
     pub(super) fn admit(
@@ -1216,7 +1257,7 @@ impl InputSchema {
             timezone,
             dates: RefCell::new(HashMap::new()),
         };
-        for (slot, path, check) in &checks.0 {
+        for (slot, path, check) in &checks.direct {
             let column = slot.read(columns);
             let Some(bad) = sureness.doubts(check, column, columns.rows) else {
                 continue;
@@ -1234,6 +1275,27 @@ impl InputSchema {
                     dropped,
                     0,
                 );
+            }
+        }
+        // An earlier declaration is invisible where a later one won.
+        // Follow only the winning scalars and item spans, including when
+        // that declaration is present null or has a different shape.
+        if !checks.repeated.is_empty() {
+            let mut seen = vec![0; columns.rows.div_ceil(64)];
+            for group in &checks.repeated {
+                seen.fill(0);
+                for (slot, check) in group {
+                    let column = slot.read(columns);
+                    let dynamic = check.as_ref().filter(|c| !Sureness::typed(c, column));
+                    for (row, keep) in sure.iter_mut().enumerate() {
+                        if *keep && !Bits::get(&seen, row) && column.valid(row) {
+                            Bits::on(&mut seen, row);
+                            if let Some(check) = dynamic {
+                                *keep = sureness.single(check, column, row);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -1,10 +1,11 @@
 use super::{link::Bundle, services::Services, CompiledGraph, Content};
 use crate::compiled::diagnostics::Paths;
 use crate::compiled::host::NodeHandlerExtensions;
+use crate::compiled::input::GraphInput;
 use crate::compiled::leaf::Leaf;
 use crate::compiled::output::OutputColumn;
 use crate::compiled::runtime::{self, Data, Options};
-use crate::compiled::shred::{Normalizer, Shredder};
+use crate::compiled::shred::Shredder;
 use crate::compiled::trace::{self, GraphResult, TraceBatch};
 use crate::decision_graph::cleaner::ZEN_RESERVED_PROPERTIES;
 use crate::EvaluationError;
@@ -339,7 +340,7 @@ impl CompiledGraph {
         &self,
         bundle: &Bundle<'_>,
         extensions: &NodeHandlerExtensions,
-        mut input: Data<'a>,
+        input: GraphInput<'a>,
         history: Option<Data<'a>>,
         traced: bool,
     ) -> Results<'a> {
@@ -351,16 +352,12 @@ impl CompiledGraph {
         };
         let options = Options {
             trace: traced,
+            clean_graph: extensions.depth == 0 && ZEN_RESERVED_PROPERTIES.contains(&"$nodes"),
             depth: extensions.depth as usize,
             max_depth: extensions.settings.max_depth as usize,
             ..Options::default()
         };
-        // Cross the public boundary with source text for declared dates.
-        // A schema can then interpret them in this invocation's own zone.
-        // Preserve external absence separately from explicit null.
-        for (_, leaf) in input.fields.values_mut() {
-            Normalizer::input(leaf);
-        }
+        let input = input.into_data();
         let requests = traced.then(|| input.snapshot());
         let run = bundle
             .linked
@@ -413,12 +410,6 @@ impl CompiledGraph {
         }
     }
 
-    fn rows(&self, inputs: &[Variable]) -> Data<'static> {
-        // Shredder keeps repeated nested handles intact. Even a graph
-        // with a writer can borrow the other fields in their usual layout.
-        Data::from_fields(inputs.len(), self.layouts.adapt(inputs).into_fields())
-    }
-
     async fn rows_with<R>(
         &self,
         content: &Arc<Content>,
@@ -447,7 +438,7 @@ impl CompiledGraph {
         let history = parent
             .filter(|_| bundle.linked.enabled)
             .map(|p| Data::whole(vec![p]));
-        let input = self.rows(inputs);
+        let input = self.layouts.adapt(inputs);
         let result = self
             .invoke(&bundle, extensions, input, history, traced)
             .await;
@@ -572,16 +563,15 @@ impl CompiledGraph {
                 let mut parts = Vec::new();
                 for (part, selected) in tiles {
                     let scope = extensions.scoped(selected.context);
-                    parts.push(
-                        self.invoke(&bundle, &scope, Data::input(&part), None, traced)
-                            .await
-                            .columns(),
-                    );
+                    let input = GraphInput::native(&part);
+                    let result = self.invoke(&bundle, &scope, input, None, traced).await;
+                    parts.push(result.columns());
                 }
                 return ColumnarOutput::concatenate(parts);
             }
         }
-        self.invoke(&bundle, extensions, Data::input(columns), None, traced)
+        let input = GraphInput::native(columns);
+        self.invoke(&bundle, extensions, input, None, traced)
             .await
             .columns()
     }

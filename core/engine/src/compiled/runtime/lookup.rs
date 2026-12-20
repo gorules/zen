@@ -1,14 +1,16 @@
 //! Ordered lookup over a selected domain. Each present cell is one Lane site.
 //! The producer supplies column positions and fault sites and keeps source
 //! rule IDs and column names in its own observation metadata.
+use super::data::IndependentFields;
 use super::expression::ReferenceRead;
+use super::kernel::{Active, Evaluation, PathProbe};
 use super::{observation, Census, Condition, Data, Expression, Kernel, Key, Need};
 use crate::compiled::leaf::{Array, Bits, ColumnBuilder, Leaf, Records};
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::intellisense::{ArmTest, IntelliSense};
 use zen_expression::lane::{CellSet, LaneProgram};
-use zen_expression::{ExpressionKind, IsolateError, Variable};
+use zen_expression::{ExpressionKind, IsolateError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -62,15 +64,16 @@ impl Cell {
         cx: &mut Kernel<'_, 'a>,
         input: &Data<'a>,
         rows: &[usize],
-        header: &Leaf<'a>,
-    ) -> Leaf<'a> {
+        header: Option<&Leaf<'a>>,
+    ) -> Evaluation<'a> {
         let Some(program) = &self.program else {
-            return self.eval(cx, input, rows);
+            return Evaluation::Columns(smallvec::smallvec![self.eval(cx, input, rows)]);
         };
-        cx.predicate(program, input, rows, self.stage, header)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| Leaf::nulls(rows.len()))
+        // Scan filters ordered active rows. Sparse visits sort unique
+        // (rule, row) pairs and diagnostics only filter those same rows.
+        // Only this producer can infer identity from the length alone.
+        let selection = (rows.len() != input.rows).then_some(rows);
+        cx.predicate(program, input, selection, self.stage, header)
     }
 
     fn eval<'a>(&self, cx: &mut Kernel<'_, 'a>, input: &Data<'a>, rows: &[usize]) -> Leaf<'a> {
@@ -119,18 +122,18 @@ impl HeaderRead {
         }
     }
 
-    // Layout positions are guarded by the exact field order. Storage and
-    // dictionary kinds may change on each invocation of that layout.
-    fn borrow<'a>(self, field: &Cell, input: &Data<'a>) -> Option<Leaf<'a>> {
-        use zen_expression::lane::Values;
-        if !matches!(self, Self::Path) || input.root().is_some() {
+    fn probe<'d, 'a>(self, field: &'d Cell, input: &'d Data<'a>) -> Option<PathProbe<'d, 'a>> {
+        if !matches!(self, Self::Path) {
             return None;
         }
-        let positions = field.program.as_ref()?.positions(input);
-        let [super::data::Read::Field(slot)] = positions.as_slice() else {
-            return None;
-        };
-        let value = &input.fields[*slot].1;
+        PathProbe::new(field.program.as_ref()?, input)
+    }
+
+    // Layout positions are guarded by the exact field order. Storage and
+    // dictionary kinds may change on each invocation of that layout.
+    fn borrow<'a>(probe: &PathProbe<'_, 'a>) -> Option<Leaf<'a>> {
+        use zen_expression::lane::Values;
+        let value = probe.field()?;
         let mut column = match value {
             Leaf::Typed(array) => array.column(),
             Leaf::Input(input) => input.column,
@@ -239,14 +242,14 @@ impl Analysis {
 #[derive(Clone)]
 pub(crate) struct Lookup {
     pub mode: Mode,
-    pub inputs: Vec<Option<Cell>>,
-    pub outputs: Vec<(Key, bool)>,
+    inputs: Vec<Option<Cell>>,
+    outputs: Vec<(Key, bool)>,
     /// Ordered scalar slots stop at their first selected cell unless
     /// they share a source column ID with a repeated destination.
     once: Vec<bool>,
     pub rules: Vec<Rule>,
     repeated: bool,
-    independent: bool,
+    independent: Option<IndependentFields>,
     first: Vec<usize>,
     scalars: usize,
     cache_slots: Vec<HeaderSlot>,
@@ -338,7 +341,7 @@ impl Visits {
         Self::Sparse { pairs, next: 0 }
     }
 
-    fn next(&mut self, active: &mut Vec<usize>) -> Option<usize> {
+    fn next(&mut self, active: &mut Active) -> Option<usize> {
         match self {
             Self::Scan(rules) => rules.next(),
             Self::Sparse { pairs, next } => {
@@ -520,7 +523,7 @@ impl Demand {
 struct Work {
     rule: usize,
     col: usize,
-    rows: Vec<usize>,
+    rows: Active,
 }
 
 /// Staged values prevent effectful outputs from being evaluated again
@@ -529,9 +532,11 @@ pub(crate) struct Picks<'a> {
     pub hits: Vec<Vec<usize>>,
     pub cells: Vec<Vec<(usize, usize)>>,
     pub passes: Vec<Vec<u8>>,
-    pub writes: Vec<Vec<(Key, Variable)>>,
+    pub writes: Vec<Vec<(Key, observation::Written)>>,
     work: Vec<Work>,
     staged: Option<Data<'a>>,
+    // Assigned only after predicate failures have narrowed the wave.
+    pub(super) writable: Option<Rc<[u64]>>,
 }
 
 impl<'a> Picks<'a> {
@@ -574,7 +579,7 @@ impl<'a> Picks<'a> {
                 .collect();
         }
         debug_assert!(self.writes.is_empty());
-        self.staged = self.staged.map(|data| data.pick(&Rc::from(rows)));
+        self.staged = self.staged.map(|data| data.borrow_rows(&Rc::from(rows)));
         self
     }
 }
@@ -616,7 +621,7 @@ impl<'a> Header<'a> {
         read: HeaderRead,
         test: &Cell,
         strict: bool,
-        mut rows: Vec<usize>,
+        mut rows: Active,
         mut passed: impl FnMut(usize),
     ) {
         if rows.is_empty() {
@@ -625,14 +630,14 @@ impl<'a> Header<'a> {
         observation::movement("trace table header probes", rows.len(), size_of::<usize>());
         let mut probe = Kernel::new(cx.context, &mut *cx.runner, &mut *cx.failures, false, false);
         let values = self.clone().bind(&mut probe, input, field, read, &rows);
-        rows.retain(|&row| probe.failures.take(row).is_none());
+        rows.retain(|&mut row| probe.failures.take(row).is_none());
         if rows.is_empty() {
             return;
         }
-        let tests = test.predicate(&mut probe, input, &rows, &values);
+        let tests = test.predicate(&mut probe, input, &rows, Some(&values));
         for (i, row) in rows.into_iter().enumerate() {
             if probe.failures.take(row).is_none()
-                && (!strict || tests.read().shape(i) == crate::compiled::leaf::Shape::Boolean)
+                && (!strict || tests.boolean(i))
                 && tests.truthy(i)
             {
                 passed(row);
@@ -651,21 +656,27 @@ impl<'a> Header<'a> {
         if self.complete {
             return self.values.as_ref().expect("complete header").clone();
         }
-        if self.values.is_none() {
-            if let Some(value) = read.borrow(field, input) {
-                Census::domain("table header borrowed", input.rows, 0);
-                self.complete = true;
-                self.values = Some(value.clone());
-                return value;
-            }
+        let probe = if self.values.is_none() {
+            read.probe(field, input)
+        } else {
+            None
+        };
+        if let Some(value) = probe.as_ref().and_then(HeaderRead::borrow) {
+            Census::domain("table header borrowed", input.rows, 0);
+            self.complete = true;
+            self.values = Some(value.clone());
+            return value;
         }
         if self.ready.is_empty() {
             self.ready.resize(input.rows, false);
         }
-        let missing: Vec<_> = rows.iter().copied().filter(|&r| !self.ready[r]).collect();
+        let missing: Active = rows.iter().copied().filter(|&r| !self.ready[r]).collect();
         if !missing.is_empty() {
             let prior = cx.failures.count();
-            let values = field.eval(cx, input, &missing);
+            let values = match probe {
+                Some(path) => path.eval(cx, &missing, field.stage),
+                None => field.eval(cx, input, &missing),
+            };
             let failed = cx.failures.count() != prior;
             for &row in &missing {
                 self.ready[row] = !failed || cx.failures[row].is_none();
@@ -787,14 +798,10 @@ impl Lookup {
         let repeated = outputs
             .iter()
             .any(|(key, repeat)| *repeat && (mode != Mode::Ordered || !key.is_empty()));
-        let independent = (mode == Mode::Collect || mode == Mode::First && !repeated) && {
-            let keys: ahash::HashSet<&str> = outputs.iter().map(|(key, _)| key.as_ref()).collect();
-            keys.len() == outputs.len()
-                && !keys.contains("")
-                && keys.iter().all(|key| {
-                    key.match_indices('.')
-                        .all(|(at, _)| !keys.contains(&key[..at]))
-                })
+        let independent = if mode == Mode::Collect || mode == Mode::First && !repeated {
+            IndependentFields::link(outputs.iter().map(|(key, _)| key.as_ref()))
+        } else {
+            None
         };
         let first = if mode == Mode::Ordered {
             let mut positions = ahash::HashMap::default();
@@ -855,6 +862,16 @@ impl Lookup {
             checkpoints: checkpoints.into(),
             plans: analysis.plans.into(),
         }
+    }
+
+    // A header strategy and the independent destination proof belong to
+    // these exact declarations. Analysis borrows them without editing.
+    pub(super) fn inputs(&self) -> &[Option<Cell>] {
+        &self.inputs
+    }
+
+    pub(super) fn outputs(&self) -> &[(Key, bool)] {
+        &self.outputs
     }
 
     pub(crate) fn reassign(&mut self, column: usize) {
@@ -997,8 +1014,10 @@ impl Lookup {
             writes: Vec::new(),
             work: Vec::new(),
             staged: None,
+            writable: None,
         };
-        let mut headers: Vec<_> = self.inputs.iter().map(|_| Header::default()).collect();
+        let mut headers: smallvec::SmallVec<[_; 1]> =
+            self.inputs.iter().map(|_| Header::default()).collect();
         let mut active = cx.active(n);
         let mut known_faults = cx.failures.count();
         let indexes = self.candidates(cx, data, &active, &mut headers);
@@ -1020,7 +1039,7 @@ impl Lookup {
         } else {
             Vec::new()
         };
-        let mut counts = vec![0usize; n];
+        let mut counts: smallvec::SmallVec<[usize; 2]> = smallvec::smallvec![0; n];
         let mut references = References::default();
         let mut visits = Visits::plan(&indexes, &active, self);
         let sparse = matches!(visits, Visits::Sparse { .. });
@@ -1029,15 +1048,12 @@ impl Lookup {
         } else {
             vec![false; n]
         };
-        let mut testing = Vec::new();
+        let mut testing = Active::new();
         let mut batches = Vec::new();
-        let mut passed = vec![false; n];
+        let mut passed: smallvec::SmallVec<[bool; 16]> = smallvec::smallvec![false; n];
         let can_finish = !self.repeated && self.mode != Mode::Collect;
-        let mut done = if can_finish {
-            vec![false; n]
-        } else {
-            Vec::new()
-        };
+        let mut done: smallvec::SmallVec<[bool; 16]> =
+            smallvec::smallvec![false; if can_finish { n } else { 0 }];
         let mut completed = false;
         while let Some(rule) = visits.next(&mut active) {
             let entry = &self.rules[rule];
@@ -1051,7 +1067,8 @@ impl Lookup {
             // fresh row set and must consult all previous completions.
             let prune = completed && !cx.enhanced;
             if failed || prune {
-                active.retain(|&r| (!failed || cx.failures[r].is_none()) && (!prune || !done[r]));
+                active
+                    .retain(|&mut r| (!failed || cx.failures[r].is_none()) && (!prune || !done[r]));
                 known_faults = cx.failures.count();
                 completed &= sparse;
             }
@@ -1109,7 +1126,7 @@ impl Lookup {
                 let test = entry.tests[col].as_ref().expect("linked test");
                 let diagnostic = cx.enhanced && predicate.diagnostic;
                 if let Some(slot) = predicate.slot.filter(|_| diagnostic) {
-                    let skipped: Vec<_> = active
+                    let skipped: Active = active
                         .iter()
                         .copied()
                         .filter(|&r| !passed[r] && cx.failures[r].is_none())
@@ -1156,7 +1173,7 @@ impl Lookup {
                     let before = cx.failures.count();
                     let values = headers[slot.0].bind(cx, scope, field, self.reads[col], &testing);
                     if cx.failures.count() != before {
-                        testing.retain(|&row| {
+                        testing.retain(|&mut row| {
                             if failed(cx, row, passed[row]) {
                                 passed[row] = false;
                                 return false;
@@ -1171,20 +1188,17 @@ impl Lookup {
                         references.install(slot, &testing, n);
                     }
                     prior = cx.failures.count();
-                    test.predicate(cx, data, &testing, &values)
+                    test.predicate(cx, data, &testing, Some(&values))
                 } else {
                     prior = cx.failures.count();
                     Census::domain("table standard predicate", testing.len(), 0);
-                    test.eval(cx, scope, &testing)
+                    test.predicate(cx, scope, &testing, None)
                 };
                 let faulted = cx.failures.count() != prior;
                 for (i, &row) in testing.iter().enumerate() {
                     let matches = if faulted && failed(cx, row, passed[row]) {
                         false
-                    } else if strict
-                        && predicate.slot.is_some()
-                        && values.read().shape(i) != crate::compiled::leaf::Shape::Boolean
-                    {
+                    } else if strict && predicate.slot.is_some() && !values.boolean(i) {
                         if passed[row] {
                             cx.fail(row, test.stage, IsolateError::ValueCastError);
                         }
@@ -1198,7 +1212,7 @@ impl Lookup {
                     passed[row] &= matches;
                 }
             }
-            let mut hits: Vec<_> = active.iter().copied().filter(|&r| passed[r]).collect();
+            let mut hits: Active = active.iter().copied().filter(|&r| passed[r]).collect();
             if hits.is_empty() {
                 continue;
             }
@@ -1209,7 +1223,7 @@ impl Lookup {
                     if path.is_empty() || entry.values.get(col).is_none_or(Option::is_none) {
                         continue;
                     }
-                    let mut rows = Vec::new();
+                    let mut rows = Active::new();
                     for &row in &hits {
                         if let Some(used) = taken[col].get_mut(row) {
                             if std::mem::replace(used, true) {
@@ -1260,11 +1274,11 @@ impl Lookup {
         cx: &mut Kernel<'_, 'a>,
         scope: &Data<'a>,
         rule: usize,
-        hits: &mut Vec<usize>,
+        hits: &mut Active,
         counts: &[usize],
         picks: &mut Picks<'a>,
     ) -> Option<Batch<'a>> {
-        let mut fields = Vec::new();
+        let mut fields = BatchFields::new();
         for (col, (path, repeat)) in self.outputs.iter().enumerate() {
             if path.is_empty() {
                 continue;
@@ -1286,54 +1300,47 @@ impl Lookup {
             let prior = cx.failures.count();
             let values = cell.eval(cx, scope, &rows);
             if cx.failures.count() != prior {
-                hits.retain(|&r| cx.failures.take(r).is_none());
+                hits.retain(|&mut r| cx.failures.take(r).is_none());
             }
             if hits.is_empty() {
                 return None;
             }
             // Record results are snapshots. Only values that can hold mutable
             // objects require a copy across a subsequent expression.
-            let values = if values.scalar() {
-                values
-            } else {
-                Data::detached(&values)
-            };
-            fields.push((col, rows, values));
+            fields.push((col, rows, Data::detached(values)));
         }
-        let mut kept = Vec::with_capacity(fields.len());
-        for (col, rows, values) in fields {
-            if rows == *hits {
-                if !picks.cells.is_empty() {
-                    for &row in &rows {
-                        picks.cells[row].push((rule, col));
+        // Keep a field's original row coordinates until every cell has
+        // run. Only a later fault can require filtering an earlier result.
+        fields.retain(|(col, rows, values)| {
+            if *rows != *hits {
+                let mut at = Vec::new();
+                let mut pos = 0;
+                let original = rows.len();
+                rows.retain(|row| {
+                    let keep = hits.binary_search(row).is_ok();
+                    if keep {
+                        at.push(pos);
                     }
+                    pos += 1;
+                    keep
+                });
+                if rows.is_empty() {
+                    return false;
                 }
-                kept.push((col, rows, values));
-                continue;
-            }
-            let mut selected = Vec::new();
-            let mut at = Vec::new();
-            for (pos, row) in rows.iter().copied().enumerate() {
-                if hits.binary_search(&row).is_ok() {
-                    if let Some(cells) = picks.cells.get_mut(row) {
-                        cells.push((rule, col));
-                    }
-                    selected.push(row);
-                    at.push(pos);
+                if rows.len() != original {
+                    *values = values.borrow_rows(&at.into());
                 }
             }
-            if !selected.is_empty() {
-                let leaf = if at.len() == rows.len() {
-                    values
-                } else {
-                    values.pick(&at.into())
-                };
-                kept.push((col, selected, leaf));
+            if !picks.cells.is_empty() {
+                for &row in rows.iter() {
+                    picks.cells[row].push((rule, *col));
+                }
             }
-        }
+            true
+        });
         Some(Batch {
             rows: hits.clone(),
-            fields: kept,
+            fields,
         })
     }
 
@@ -1354,7 +1361,7 @@ impl Lookup {
             for batch in batches {
                 let count = batch.rows.len();
                 let mut part = Data::empty(count);
-                if self.independent {
+                if self.independent.is_some() {
                     let mut cells = batch.fields.into_iter().peekable();
                     let mut missing = None;
                     for (i, (key, _)) in self.outputs.iter().enumerate() {
@@ -1383,7 +1390,7 @@ impl Lookup {
                     .collect();
                 fragments.push((positions, part));
             }
-            let flat = if self.independent || fragments.len() <= 1 {
+            let flat = if self.independent.is_some() || fragments.len() <= 1 {
                 Data::weave(count, fragments)
             } else {
                 // Overlapping declarations can change both the effective
@@ -1395,7 +1402,7 @@ impl Lookup {
                 }
                 flat
             };
-            let (fields, order) = flat.record_fields();
+            let (fields, order) = flat.collect_fields(self.independent);
             let records = Records::new(n, offsets, Bits::ones(n), fields, flat.nulls);
             let list = Leaf::Records(Rc::new(records.with_order(order)));
             return Data::one(Arc::from(""), list);
@@ -1404,7 +1411,7 @@ impl Lookup {
         // First-hit rules partition the result rows. When their layouts
         // agree, build one shared row mapping for all destinations instead
         // of scattering each additional cell over the entire result.
-        if self.independent
+        if self.independent.is_some()
             && !batches.is_empty()
             && batches.iter().all(|batch| {
                 batch
@@ -1424,7 +1431,7 @@ impl Lookup {
                         .map(|(col, _, leaf)| (self.outputs[col].0.clone(), leaf))
                         .collect();
                     let part = Data::from_fields(batch.rows.len(), fields);
-                    (batch.rows.into(), part)
+                    (Rc::from(batch.rows.as_slice()), part)
                 })
                 .collect();
             let mut patch = Data::weave(n, parts);
@@ -1479,7 +1486,10 @@ impl Lookup {
         data: &Data<'a>,
         picks: &mut Picks<'a>,
     ) -> Data<'a> {
-        if let Some(staged) = picks.staged.take() {
+        if let Some(mut staged) = picks.staged.take() {
+            if let Some(writable) = &picks.writable {
+                staged.restrict_mask(writable);
+            }
             return staged;
         }
         let n = data.rows;
@@ -1501,7 +1511,11 @@ impl Lookup {
             })
             .collect();
         if cx.trace {
-            observation::movement("trace table writes", n, size_of::<Vec<(Key, Variable)>>());
+            observation::movement(
+                "trace table writes",
+                n,
+                size_of::<Vec<(Key, observation::Written)>>(),
+            );
             picks.writes.resize_with(n, Vec::new);
         }
         let first = &self.first;
@@ -1512,7 +1526,7 @@ impl Lookup {
         } in std::mem::take(&mut picks.work)
         {
             if cx.failures.any() {
-                rows.retain(|&row| cx.failures[row].is_none());
+                rows.retain(|&mut row| cx.failures[row].is_none());
             }
             if rows.is_empty() {
                 continue;
@@ -1543,7 +1557,7 @@ impl Lookup {
             if key.is_empty() || *repeat || first[col] != col {
                 continue;
             }
-            let missing: Vec<_> = (0..n)
+            let missing: Active = (0..n)
                 .filter(|&r| cx.failures[r].is_none() && !written[col][r])
                 .collect();
             if !missing.is_empty() {
@@ -1575,7 +1589,7 @@ impl Lookup {
         };
         TableShape {
             mode: self.mode,
-            independent: self.independent,
+            independent: self.independent.is_some(),
             first: self.first.clone(),
             inputs: describe(&self.inputs),
             outputs: self.outputs.clone(),
@@ -1619,34 +1633,42 @@ impl<'a> Picks<'a> {
     ) {
         if cx.trace {
             for (i, &row) in rows.iter().enumerate() {
-                self.writes[row].push((key.clone(), values.materialize(i).deep_clone()));
+                self.writes[row].push((key.clone(), observation::Written::capture(&values, i)));
             }
         }
+        // Preserve the evaluated value in trace. A subsequent cell reads
+        // the committed version, including the no-op on a null item.
+        let values = match &self.writable {
+            Some(mask) if rows.len() == data.rows => Leaf::masked(values, mask),
+            Some(mask) => Leaf::masked(values, &Bits::gather(mask, rows).into()),
+            None => values,
+        };
         assign(data, key, rows, values);
     }
 }
 
-fn successful<'a>(
-    cx: &Kernel<'_, 'a>,
-    rows: Vec<usize>,
-    values: Leaf<'a>,
-) -> (Vec<usize>, Leaf<'a>) {
+fn successful<'a>(cx: &Kernel<'_, 'a>, rows: Active, values: Leaf<'a>) -> (Active, Leaf<'a>) {
     if !cx.failures.any() || rows.iter().all(|&row| cx.failures[row].is_none()) {
         return (rows, values);
     }
     let at: Rc<[usize]> = (0..rows.len())
         .filter(|&i| cx.failures[rows[i]].is_none())
         .collect();
-    (at.iter().map(|&i| rows[i]).collect(), values.pick(&at))
+    (
+        at.iter().map(|&i| rows[i]).collect(),
+        values.borrow_rows(&at),
+    )
 }
 
 fn assign<'a>(data: &mut Data<'a>, key: &Key, rows: &[usize], value: Leaf<'a>) {
     data.write_rows(key.clone(), rows, value);
 }
 
+type BatchFields<'a> = smallvec::SmallVec<[(usize, Active, Leaf<'a>); 1]>;
+
 struct Batch<'a> {
-    rows: Vec<usize>,
-    fields: Vec<(usize, Vec<usize>, Leaf<'a>)>,
+    rows: Active,
+    fields: BatchFields<'a>,
 }
 
 struct List<'a> {
@@ -1683,6 +1705,7 @@ mod tests {
     use serde_json::json;
     use zen_expression::context::EvaluationContext;
     use zen_expression::lane::{Column, Columns, LaneRunner, Values};
+    use zen_expression::Variable;
 
     fn cell(source: &str, stage: usize) -> Option<Cell> {
         Some(Cell::new(LaneProgram::standard(source).unwrap(), stage))
@@ -1755,6 +1778,53 @@ mod tests {
                     run.data.materialize_row(row).to_value(),
                     json!({"v":expected})
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn path_header_reuses_the_probe_even_without_a_register_file() {
+        use crate::compiled::runtime::layout;
+        use inspect::ColumnEvent::Domain;
+        let field = cell("obj.n", 0);
+        let read = HeaderRead::link(&field);
+        let field = field.unwrap();
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        let any = |v: serde_json::Value| Leaf::Any(Rc::from([Variable::from(v)]));
+        for trace in [false, true] {
+            for (name, leaf, expected, borrowed) in [
+                ("obj.n", any(json!(3)), json!(3), false),
+                ("obj", any(json!({"n":4})), json!(4), false),
+                ("other", any(json!(5)), json!(null), false),
+                (
+                    "obj.n",
+                    Leaf::input(Column::new(Values::I64(&[6])), 1),
+                    json!(6),
+                    true,
+                ),
+                ("obj.n", any(json!(7)), json!(7), false),
+            ] {
+                let data = Data::one(name.into(), leaf);
+                let mut faults = Faults::empty(1);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                let mut header = Header::default();
+                inspect::record_columns();
+                layout::record();
+                let result = header.bind(&mut kernel, &data, &field, read, &[0]);
+                let work = layout::counts();
+                let log = inspect::columns();
+                assert_eq!(faults.count(), 0);
+                assert_eq!(result.materialize(0).to_value(), expected);
+                assert_eq!(log.contains(&Domain("table header borrowed", 1)), borrowed);
+                assert_eq!(
+                    work.iter()
+                        .filter(|e| **e == ("Lane positions bound", 1))
+                        .count(),
+                    1,
+                    "{work:?}"
+                );
+                assert!(!work.iter().any(|(op, _)| *op == "layout names hashed"));
             }
         }
     }
@@ -2292,7 +2362,7 @@ mod tests {
                 },
             ],
         );
-        assert!(table.independent);
+        assert!(table.independent.is_some());
         let columns = Columns::new(4).column("n", Column::new(Values::I64(&[2, -1, 0, 3])));
         let data = Data::input(&columns);
         let ctx = EvaluationContext::default();
@@ -2317,7 +2387,9 @@ mod tests {
         assert_eq!(picks.cells[1], vec![(1, 0), (1, 1)]);
         for keys in [["a", "a.x"], ["a.x", "a"], ["b", "b"]] {
             let outputs = keys.map(|k| (k.into(), false)).to_vec();
-            assert!(!Lookup::new(Mode::First, vec![], outputs, vec![]).independent);
+            assert!(Lookup::new(Mode::First, vec![], outputs, vec![])
+                .independent
+                .is_none());
         }
     }
 

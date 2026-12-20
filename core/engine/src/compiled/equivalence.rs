@@ -183,9 +183,9 @@ fn compute(output: &str, source: &str) -> Operands {
 
 // Specify the input wire and the forwarded result explicitly. Retaining the
 // two source stages alone cannot show that the fused code has this dependency.
-fn account_kernel() -> Operands {
-    let first = LaneProgram::located("account.x * 2", Standard, 1).unwrap();
-    let second = LaneProgram::located("account.first + 3", Standard, 2).unwrap();
+fn account_kernel(first: &str, second: &str) -> Operands {
+    let first = LaneProgram::located(first, Standard, 1).unwrap();
+    let second = LaneProgram::located(second, Standard, 2).unwrap();
     let mut region = Region::default();
     region.embed(
         "",
@@ -208,11 +208,29 @@ fn account_kernel() -> Operands {
 
 #[tokio::test]
 async fn account_and_two_imports_share_a_region_with_the_graph() {
+    // Dynamic addition can only succeed with a scalar result.
+    assert_account_region("account.x * 2", "account.first + 3", json!(11), None).await;
+    // The null test borrows x. Forwarding the resulting list shares first.
+    assert_account_region(
+        "[account.x != null]",
+        "account.first",
+        json!([true]),
+        Some("account.first"),
+    )
+    .await;
+}
+
+async fn assert_account_region(
+    first_source: &str,
+    second_source: &str,
+    expected_final: Value,
+    retained: Option<&str>,
+) {
     for trace in [false, true] {
         let input = json!({"account":{"x":4}});
         let schema = model("account", json!([{"id":"x","name":"x","type":"number"}]));
-        let a = ("account.first", "account.x * 2");
-        let b = ("account.final", "account.first + 3");
+        let a = ("account.first", first_source);
+        let b = ("account.final", second_source);
         let (direct, expected) = policy(
             vec![(
                 "main",
@@ -234,14 +252,14 @@ async fn account_and_two_imports_share_a_region_with_the_graph() {
             trace,
         );
         let (graph, result) = graph(vec![node(a.0, a.1), node(b.0, b.1)], input, trace).await;
-        assert_eq!(expected["account"]["final"], 11);
+        assert_eq!(expected["account"]["final"], expected_final);
         assert_eq!(actual, expected);
         assert_eq!(result, expected);
         assert_eq!(
             direct, imports,
             "source location cannot change the linked plan"
         );
-        let kernel = account_kernel();
+        let kernel = account_kernel(a.1, b.1);
         let first = compute(a.0, a.1);
         let second = compute(b.0, b.1);
         let mut policy_op = instruction(assign(Site(0), kernel.clone(), &["account.x"]), &[]);
@@ -249,10 +267,10 @@ async fn account_and_two_imports_share_a_region_with_the_graph() {
             assign(Site(0), first.clone(), &["account.x"]),
             assign(Site(1), second.clone(), &["account.first"]),
         ];
-        // The second source can expose a container through dynamic addition.
-        // Its retention follows the operand into the fused instruction.
-        policy_op.stages[1].retain_shared(a.0);
-        policy_op.step.retain_shared(a.0);
+        if let Some(field) = retained {
+            policy_op.stages[1].retain_shared(field);
+            policy_op.step.retain_shared(field);
+        }
         assert_eq!(
             direct,
             single_body(true, true, Slot::INPUT, vec![policy_op])
@@ -263,8 +281,10 @@ async fn account_and_two_imports_share_a_region_with_the_graph() {
             patch(Slot(1), Slot(2), first),
             patch(Slot(2), Slot(3), second),
         ];
-        graph_op.stages[1].retain_shared(a.0);
-        graph_op.step.retain_shared(a.0);
+        if let Some(field) = retained {
+            graph_op.stages[1].retain_shared(field);
+            graph_op.step.retain_shared(field);
+        }
         assert_eq!(graph, graph_plan(Slot(3), true, vec![graph_op]));
         assert_eq!(
             direct.functions[0].code[0].step.operands,

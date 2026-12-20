@@ -3,10 +3,11 @@
 //! child names to the guard. Nested names also guard the decision to
 //! resolve overlapping members before exposing a field to Lane.
 use super::{count, Bound, Key, OnceCell, Rc, RefCell, Shape, Site, SmallVec, Specialized, HASH};
-use crate::compiled::leaf::Leaf;
+use crate::compiled::core::list::Positions;
+use crate::compiled::leaf::{Bits, Field, FieldLayers, Leaf, NativeRows, Occurrences};
 use crate::compiled::runtime::{data, Data};
 use ahash::HashMap;
-use zen_expression::lane::{Column, Columns, Values};
+use zen_expression::lane::{Column, Columns, Dictionary, Values};
 use zen_types::path::DotPath;
 
 #[derive(Hash, PartialEq, Eq)]
@@ -55,13 +56,339 @@ struct Input {
     sources: Box<[Source]>,
     shape: Rc<Shape>,
     raw: OnceCell<Rc<Shape>>,
-    layers: HashMap<Key, Vec<usize>>,
+    layers: Option<Box<Layers>>,
+}
+
+// A physical path has one read slot and potentially several insertion
+// ranks. Only paths that compete with a descendant require receiver edits.
+// Bind those groups at their shortest declared ancestor, so siblings of
+// that ancestor remain ordinary borrowed fields.
+struct Layers {
+    fields: FieldLayers,
+    edits: Box<[data::ReceiverEdits]>,
+    shape: OnceCell<Rc<Shape>>,
+}
+
+impl Layers {
+    fn paths(names: &[Key]) -> Option<Box<Self>> {
+        if names.len() < 2 {
+            return None;
+        }
+        let affected = data::overlaps(names.iter().map(|k| k.as_ref()), true);
+        if affected.is_empty() {
+            return None;
+        }
+        let mut groups = HashMap::<&str, Vec<usize>>::default();
+        for &path in &affected {
+            if let Some((end, _)) = path
+                .match_indices('.')
+                .find(|&(end, _)| affected.contains(&path[..end]))
+            {
+                groups.entry(&path[..end]).or_default();
+            }
+        }
+        let fields = FieldLayers::bind(names.iter().enumerate().map(|(slot, key)| {
+            let path = key.as_ref();
+            if !groups.is_empty() && affected.contains(path) {
+                for end in path.match_indices('.').map(|(i, _)| i).chain([path.len()]) {
+                    let root = &path[..end];
+                    if let Some(group) = groups.get_mut(root) {
+                        group.push(slot);
+                        return root;
+                    }
+                }
+            }
+            path
+        }));
+        let edits = groups
+            .into_iter()
+            .map(|(key, slots)| {
+                data::ReceiverEdits::link(
+                    key.into(),
+                    slots.into_iter().map(|slot| (slot, names[slot].as_ref())),
+                )
+            })
+            .collect();
+        Some(Box::new(Self {
+            fields,
+            edits,
+            shape: OnceCell::new(),
+        }))
+    }
+
+    fn bind<'a>(&self, count: usize, source: impl Iterator<Item = (Key, Leaf<'a>)>) -> Data<'a> {
+        let full = OnceCell::new();
+        let mut inputs: Vec<Field<'a, Key>> = source
+            .map(|(name, field)| {
+                let mask = field.presence(count).map_or_else(
+                    || {
+                        full.get_or_init(|| Rc::<[u64]>::from(Bits::ones(count)))
+                            .clone()
+                    },
+                    Rc::from,
+                );
+                (name, field, mask)
+            })
+            .collect();
+        for edits in &self.edits {
+            let value = edits.apply(count, |slot| &inputs[slot].1);
+            for slot in edits.slots() {
+                // Keep each occurrence's original mask. The first live
+                // edit fixes the receiver's rank relative to other paths.
+                inputs[slot].0 = edits.root.clone();
+                inputs[slot].1 = value.clone();
+            }
+        }
+        let (members, ranks) = self.fields.projected(count, inputs);
+        let mut data = Data::from_fields(
+            count,
+            members
+                .into_iter()
+                .map(|(name, value, _)| (name, value))
+                .collect(),
+        );
+        if data.fields.len() > super::INLINE {
+            let shape = self.shape.get_or_init(|| {
+                Shape::new(data.fields.iter().map(|(key, _)| key.clone()).collect())
+            });
+            data.fields.layout = OnceCell::from(shape.clone());
+        }
+        data.order = ranks.map(|r| r.into_iter().map(|(name, _, bits)| (name, bits)).collect());
+        data
+    }
 }
 
 struct Source {
     slot: usize,
     member: Option<usize>,
-    layered: bool,
+    plan: SourcePlan,
+}
+
+enum SourcePlan {
+    Direct,
+    ScalarLayers,
+    Record(Box<Record>),
+}
+
+// Keep literal labels and their conflicts in the layout. Never cache
+// validity, dictionary codes, winning slots or insertion ranks here.
+pub(crate) struct Record {
+    members: Box<[(Key, Option<Box<Record>>)]>,
+    layers: Layers,
+}
+
+// A dictionary can refer to the same record repeatedly. Carry the
+// original logical positions separately from its physical target rows.
+#[derive(Clone, Copy)]
+struct Codes<'a, 's> {
+    keys: &'a [i32],
+    selected: Option<&'s Positions>,
+}
+
+type Owner<'a, 's> = (&'s crate::compiled::leaf::Input<'a>, &'s Occurrences);
+
+impl std::fmt::Debug for Record {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Record").finish_non_exhaustive()
+    }
+}
+
+impl Record {
+    pub(crate) fn link(mut column: Column<'_>) -> Box<Self> {
+        while let Values::Dict { values, .. } = column.values {
+            column = values.column();
+        }
+        let Values::Struct { fields, .. } = column.values else {
+            unreachable!("guarded layered record")
+        };
+        Box::new(Self {
+            members: fields
+                .iter()
+                .map(|&(key, child)| {
+                    let nested = layered(child).then(|| Self::link(child));
+                    (Key::from(DotPath::escape(key).as_ref()), nested)
+                })
+                .collect(),
+            layers: Layers {
+                fields: FieldLayers::bind(fields.iter().map(|(key, _)| *key)),
+                edits: Box::default(),
+                shape: OnceCell::new(),
+            },
+        })
+    }
+
+    pub(crate) fn position(&self, slot: usize) -> usize {
+        self.layers.fields.position(slot)
+    }
+
+    // Only reached, valid records enter this projection. Unlike the
+    // external binding, absence and nulls stay in the original source.
+    // The same field directory resolves literal duplicates and ranks.
+    pub(crate) fn selected<'a>(
+        &self,
+        input: &crate::compiled::leaf::Input<'a>,
+        mut pick: Positions,
+        occurrences: &Occurrences,
+    ) -> Data<'a> {
+        let mut column = input.column;
+        let mut dictionary = None;
+        let mut ancestry = None;
+        while let Values::Dict { keys, values } = column.values {
+            if let Some((_, logical)) = &dictionary {
+                ancestry.get_or_insert_with(|| occurrences.dictionary(input, logical));
+            }
+            let target = Positions::Rows(
+                pick.iter()
+                    .map(|row| column.code(row).expect("live date receiver"))
+                    .collect(),
+            );
+            dictionary = Some((keys, pick));
+            pick = target;
+            column = values.column();
+        }
+        let keys = dictionary.as_ref().map(|(codes, at)| Codes {
+            keys: *codes,
+            selected: Some(at),
+        });
+        let owner = (input, ancestry.as_ref().unwrap_or(occurrences));
+        self.project(column, pick.len(), Some(pick), keys, Some(owner))
+    }
+
+    fn bind<'a>(
+        &self,
+        mut column: Column<'a>,
+        count: usize,
+        mut pick: Option<Positions>,
+        mut keys: Option<Codes<'a, '_>>,
+        owner: Option<Owner<'a, '_>>,
+    ) -> Leaf<'a> {
+        crate::compiled::census::Census::domain("layered parent rows", count, 0);
+        // Only the outer mask controls membership. A present dictionary
+        // with a missing code or invalid target occupies its key with null.
+        let present = NativeRows::selection(count, pick.as_ref()).mask(column);
+        let mut nulls = None;
+        let mut projected = None;
+        let mut ancestry = None;
+        while let Values::Dict {
+            keys: codes,
+            values,
+        } = column.values
+        {
+            let target = values.column();
+            keys = pick.is_none().then_some(Codes {
+                keys: codes,
+                selected: None,
+            });
+            let at = (0..count)
+                .map(|row| {
+                    let index = pick.as_ref().map_or(row, |p| p.at(row));
+                    if let Some(code) = column.code(index).filter(|&code| target.valid(code)) {
+                        return code;
+                    }
+                    let bits = nulls.get_or_insert_with(|| vec![0; count.div_ceil(64)]);
+                    Bits::on(bits, row);
+                    0
+                })
+                .collect();
+            if let Some((input, occurrences)) = owner {
+                if let Some((_, Some(logical))) = &projected {
+                    ancestry.get_or_insert_with(|| occurrences.dictionary(input, logical));
+                }
+                projected = Some((codes, pick));
+            }
+            pick = Some(Positions::Rows(at));
+            column = target;
+        }
+        let keys = projected
+            .as_ref()
+            .map(|(codes, at)| Codes {
+                keys: *codes,
+                selected: at.as_ref(),
+            })
+            .or(keys);
+        let owner =
+            owner.map(|(input, occurrences)| (input, ancestry.as_ref().unwrap_or(occurrences)));
+        let mut data = self.project(column, count, pick, keys, owner);
+        data.nulls = nulls.map(Rc::from);
+        let record = data.history_object();
+        match present {
+            Some(bits) => data::masked(record, bits),
+            None => record,
+        }
+    }
+
+    fn project<'a>(
+        &self,
+        column: Column<'a>,
+        count: usize,
+        pick: Option<Positions>,
+        keys: Option<Codes<'a, '_>>,
+        owner: Option<Owner<'a, '_>>,
+    ) -> Data<'a> {
+        let Values::Struct { fields, len } = column.values else {
+            unreachable!("guarded layered record")
+        };
+        let rows = NativeRows::selection(if pick.is_some() { len } else { count }, pick.as_ref());
+        let inputs = self.members.iter().zip(fields).enumerate().map(
+            |(slot, ((name, nested), (_, child)))| {
+                let coded = |keys: &'a [i32]| {
+                    Column::new(Values::Dict {
+                        keys,
+                        values: Dictionary::Column(child),
+                    })
+                };
+                let value = if let Some((input, occurrences)) = owner {
+                    // The owner and raw slot uniquely determine the source,
+                    // including its last dictionary wrapper. Only the pick
+                    // and validity depend on this visit. Never cache either.
+                    let (source, extent, selected) = match keys {
+                        Some(Codes { keys, selected }) => (coded(keys), keys.len(), selected),
+                        None => (*child, input.rows, pick.as_ref()),
+                    };
+                    if let Some(record) = nested {
+                        let Leaf::Input(member) = input.structural_member(slot, source, extent)
+                        else {
+                            unreachable!("native record child")
+                        };
+                        record.bind(
+                            source,
+                            count,
+                            selected.cloned(),
+                            None,
+                            Some((&member, occurrences)),
+                        )
+                    } else {
+                        NativeRows::selection(extent, selected).member(
+                            input,
+                            slot,
+                            source,
+                            occurrences,
+                        )
+                    }
+                } else if let Some(record) = nested {
+                    // The raw binding already carries the target selection.
+                    return (
+                        name.clone(),
+                        record.bind(*child, count, pick.clone(), keys, None),
+                    );
+                } else if let Some(codes) = keys {
+                    Leaf::input(coded(codes.keys), count)
+                } else {
+                    rows.bind(*child)
+                };
+                let field = match keys.and_then(|_| rows.mask(*child)) {
+                    Some(bits) => data::masked(value, bits),
+                    None => value,
+                };
+                (name.clone(), field)
+            },
+        );
+        let projected = self.layers.bind(count, inputs);
+        if let Some((input, _)) = owner {
+            self.layers.fields.retain_conflicts(input, fields);
+        }
+        projected
+    }
 }
 
 impl Source {
@@ -77,10 +404,14 @@ impl Source {
     }
 
     fn bind<'a>(&self, columns: &Columns<'a>) -> Leaf<'a> {
-        let leaf = Leaf::input(self.column(columns), columns.rows);
-        if !self.layered {
-            return leaf;
-        }
+        let column = self.column(columns);
+        let leaf = match &self.plan {
+            SourcePlan::Direct => return Leaf::input(column, columns.rows),
+            SourcePlan::Record(record) => {
+                return record.bind(column, columns.rows, None, None, None)
+            }
+            SourcePlan::ScalarLayers => Leaf::input(column, columns.rows),
+        };
         // Lane addresses a struct by a single member ordinal. Repeated
         // names instead mean the last *present* value at each row, even
         // when that value is explicitly null. Decode just this source.
@@ -93,21 +424,33 @@ impl Source {
     }
 }
 
+fn repeated(fields: &[(&str, Column<'_>)]) -> bool {
+    if fields.len() <= super::INLINE {
+        fields
+            .iter()
+            .enumerate()
+            .any(|(i, (k, _))| fields[..i].iter().any(|(prev, _)| prev == k))
+    } else {
+        let mut seen = ahash::HashSet::default();
+        fields.iter().any(|(key, _)| !seen.insert(*key))
+    }
+}
+
+fn contains_list(column: Column<'_>) -> bool {
+    match column.values {
+        Values::List { .. } => true,
+        Values::Struct { fields, .. } => fields.iter().any(|(_, child)| contains_list(*child)),
+        Values::Dict { values, .. } => contains_list(values.column()),
+        _ => false,
+    }
+}
+
 // A list starts a new item domain. Repeated names in that domain are
 // resolved on a field read or loop, never by loading the parent list.
 pub(super) fn layered(column: Column<'_>) -> bool {
     match column.values {
         Values::Struct { fields, .. } => {
-            let repeated = if fields.len() <= super::INLINE {
-                fields
-                    .iter()
-                    .enumerate()
-                    .any(|(i, (k, _))| fields[..i].iter().any(|(prev, _)| prev == k))
-            } else {
-                let mut seen = ahash::HashSet::default();
-                fields.iter().any(|(key, _)| !seen.insert(*key))
-            };
-            repeated || fields.iter().any(|(_, child)| layered(*child))
+            repeated(fields) || fields.iter().any(|(_, child)| layered(*child))
         }
         Values::Dict { values, .. } => layered(values.column()),
         _ => false,
@@ -133,7 +476,7 @@ impl ColumnSlot {
     }
 }
 
-pub(crate) struct RawLayout<'s>(&'s Shape);
+pub(crate) struct RawLayout<'s>(&'s Shape, OnceCell<HashMap<Key, Vec<ColumnSlot>>>);
 
 impl RawLayout<'_> {
     pub(crate) fn columns(&self) -> impl Iterator<Item = (ColumnSlot, &str)> {
@@ -155,14 +498,36 @@ impl RawLayout<'_> {
         self.0.below(name).iter().copied().map(ColumnSlot)
     }
 
-    // With these slots absent, each path has one source, and a parent
-    // and its descendants never compete. Presence is still row-specific.
+    // Last declaration first. Probes inspect only the validity of these
+    // positions to find the same winner as the executable field.
+    pub(crate) fn repeated(&self, name: &str) -> Option<&[ColumnSlot]> {
+        let &(first, last) = self.0.positions().get(name)?;
+        if first == last {
+            return None;
+        }
+        let repeated = self.1.get_or_init(|| {
+            count("repeated input positions indexed", self.0.names.len());
+            let positions = self.0.positions();
+            let mut repeated = HashMap::<Key, Vec<ColumnSlot>>::default();
+            for (slot, key) in self.0.names.iter().enumerate().rev() {
+                let (first, last) = positions[key];
+                if first != last {
+                    repeated
+                        .entry(key.clone())
+                        .or_default()
+                        .push(ColumnSlot(slot));
+                }
+            }
+            repeated
+        });
+        repeated.get(name).map(Vec::as_slice)
+    }
+
+    // Only actual ancestor edits need ordered row diagnostics. If the
+    // ancestor itself is repeated, any of its occurrences can be live.
     pub(crate) fn layers(&self) -> Box<[ColumnSlot]> {
         let mut layers = Vec::new();
-        for (slot, name) in self.columns() {
-            if self.first(name) != Some(slot) {
-                layers.push(slot);
-            }
+        for (_, name) in self.columns() {
             for (end, _) in name.match_indices('.') {
                 if let Some(parent) = self.first(&name[..end]) {
                     layers.push(parent);
@@ -171,6 +536,16 @@ impl RawLayout<'_> {
         }
         layers.sort_unstable();
         layers.dedup();
+        let parents = layers.len();
+        for i in 0..parents {
+            let first = layers[i];
+            if let Some(slots) = self.repeated(&self.0.names[first.0]) {
+                layers.extend(slots.iter().copied().filter(|&slot| slot != first));
+            }
+        }
+        if layers.len() != parents {
+            layers.sort_unstable();
+        }
         layers.into_boxed_slice()
     }
 }
@@ -207,7 +582,9 @@ impl<T: 'static> InputSite<T> {
                     .collect(),
             )
         });
-        let bound = self.0.resolve(&raw.plans, || build(&RawLayout(raw), &data));
+        let bound = self.0.resolve(&raw.plans, || {
+            build(&RawLayout(raw, OnceCell::new()), &data)
+        });
         (data, bound)
     }
 }
@@ -265,7 +642,9 @@ fn lookup(columns: &Columns<'_>, nested: bool, shredded: bool) -> Rc<Input> {
             if len == columns.rows && fields.iter().any(|(_, field)| Leaf::unmasked(*field)) {
                 for &(key, field) in fields {
                     guard.push(Name::Member(key));
-                    guard_source(field, nested, &mut guard);
+                    // An otherwise expandable parent with repeated labels
+                    // uses a different plan when it contains native lists.
+                    structure(field, &mut guard);
                 }
                 continue;
             }
@@ -350,17 +729,7 @@ impl Input {
             }
             slot += 1;
         }
-        let mut layers = HashMap::<Key, Vec<usize>>::default();
-        for key in data::overlaps(names.iter().map(|k| k.as_ref()), true) {
-            layers.entry(data::head(key).into()).or_default();
-        }
-        if !layers.is_empty() {
-            for (i, key) in names.iter().enumerate() {
-                if let Some(group) = layers.get_mut(data::head(key)) {
-                    group.push(i);
-                }
-            }
-        }
+        let layers = Layers::paths(&names);
         Rc::new(Self {
             guard: guard.iter().map(Name::owned).collect(),
             sources: sources
@@ -369,9 +738,16 @@ impl Input {
                     let mut source = Source {
                         slot,
                         member,
-                        layered: false,
+                        plan: SourcePlan::Direct,
                     };
-                    source.layered = layered(source.column(columns));
+                    let column = source.column(columns);
+                    if layered(column) {
+                        source.plan = if contains_list(column) {
+                            SourcePlan::Record(Record::link(column))
+                        } else {
+                            SourcePlan::ScalarLayers
+                        };
+                    }
                     source
                 })
                 .collect(),
@@ -386,7 +762,9 @@ impl Input {
             unreachable!("guarded struct members")
         };
         if fields.iter().all(|(name, _)| DotPath::plain(name)) {
-            return true;
+            // Retain the receiver directory for repeated native members
+            // with list children, including their mutable item aliases.
+            return !repeated(fields) || !contains_list(column);
         }
         count("native literal structs retained", 1);
         false
@@ -397,15 +775,14 @@ impl Input {
             .sources
             .iter()
             .zip(&self.shape.names)
-            .map(|(source, key)| (key.clone(), source.bind(columns)))
-            .collect();
-        let mut data = Data::from_fields(columns.rows, fields);
-        if self.layers.is_empty() {
-            if data.fields.len() > super::INLINE {
-                data.fields.layout = std::cell::OnceCell::from(self.shape.clone());
-            }
-        } else {
-            data.apply_layers(&self.layers);
+            .map(|(source, key)| (key.clone(), source.bind(columns)));
+        if let Some(layers) = &self.layers {
+            crate::compiled::census::Census::domain("layered path rows", columns.rows, 0);
+            return layers.bind(columns.rows, fields);
+        }
+        let mut data = Data::from_fields(columns.rows, fields.collect());
+        if data.fields.len() > super::INLINE {
+            data.fields.layout = std::cell::OnceCell::from(self.shape.clone());
         }
         data
     }
@@ -466,6 +843,134 @@ fn native_member_spelling_changes_expansion_only_on_a_layout_miss() {
         2,
         "{events:?}"
     );
+}
+
+#[test]
+fn input_paths_keep_live_order_and_only_edit_the_competing_subtree() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use zen_expression::Variable;
+    let values = vec![5; 4097];
+    let numbers = Column::new(Values::I64(&values));
+    let items = Column::new(Values::List {
+        offsets: &[0, 4096, 4097],
+        child: (&numbers).into(),
+    });
+    let marker = Column::new(Values::I64(&[3, 7]));
+    let early = Column::with_validity(Values::I64(&[1, 2]), &[2], 0);
+    let objects = vec![Variable::from(serde_json::json!({"n":4})); 2];
+    let receiver = Column::new(Values::Any(&objects));
+    let base = Columns::new(2)
+        .column("parent.tag", early)
+        .column("marker", marker)
+        .column("parent.items", items)
+        .column("parent.tag", marker);
+    let edited = Columns::new(2)
+        .column("parent.detail.early", early)
+        .column("marker", marker)
+        .column("parent.items", items)
+        .column("parent.detail", receiver)
+        .column("parent.detail.late", marker)
+        .column("parent.extra", early)
+        .column("parent.extra", marker);
+    for columns in [&base, &edited, &base, &edited] {
+        inspect::record_columns();
+        let input = Data::input(columns);
+        let log = inspect::columns();
+        assert!(log.contains(&Domain("layered path rows", 2)), "{log:?}");
+        assert!(
+            !log.iter().any(|e| matches!(
+                e,
+                Domain(
+                    "native list materialized" | "woven cells" | "record aggregate",
+                    _
+                )
+            )),
+            "{log:?}"
+        );
+        let field = input.materialize_field("parent.items");
+        let Values::List { child, .. } = field.materialize_column().values else {
+            panic!("unrelated list was opened")
+        };
+        let Values::I64(original) = child.column().values else {
+            panic!("native child")
+        };
+        assert!(std::ptr::eq(original, &values[..]));
+        for row in 0..2 {
+            let value = input.materialize_row(row);
+            assert_eq!(value.to_string(), columns.row(row).to_string());
+            let first = if row == 0 { "marker" } else { "parent" };
+            let object = value.as_object().unwrap();
+            assert_eq!(object.borrow().keys().next().unwrap().as_str(), first);
+        }
+        let selected = input.pick(&Rc::from([1, 0, 1]));
+        for (row, at) in [1, 0, 1].into_iter().enumerate() {
+            assert_eq!(
+                selected.materialize_row(row).to_string(),
+                columns.row(at).to_string()
+            );
+        }
+    }
+    for value in objects {
+        assert_eq!(value.to_value(), serde_json::json!({"n":4}));
+    }
+}
+
+#[test]
+fn interleaved_raw_repetitions_share_one_reverse_directory() {
+    use crate::compiled::runtime::layout;
+    let names: Vec<_> = (0..1024).map(|i| Key::from(format!("p.k{i}"))).collect();
+    let shape = Shape::new(names.iter().chain(&names).cloned().collect());
+    let raw = RawLayout(&shape, OnceCell::new());
+    layout::record();
+    assert!(raw.layers().is_empty());
+    for _ in 0..2 {
+        for (i, name) in names.iter().enumerate() {
+            let slots = raw.repeated(name).unwrap();
+            assert!(slots == [ColumnSlot(i + names.len()), ColumnSlot(i)]);
+        }
+    }
+    let log = layout::counts();
+    assert_eq!(
+        log.iter()
+            .filter(|&&event| event == ("repeated input positions indexed", 2048))
+            .count(),
+        1,
+        "{log:?}"
+    );
+}
+
+#[test]
+fn repeated_members_guard_scalar_and_list_storage_in_warm_layouts() {
+    let n = Column::new(Values::I64(&[3, 8]));
+    let list = Column::new(Values::List {
+        offsets: &[0, 1, 2],
+        child: (&n).into(),
+    });
+    let first = Column::with_validity(n.values, &[1], 0);
+    for opaque in [false, true] {
+        for (value, projected) in [(n, false), (list, true), (n, false), (list, true)] {
+            let fields = [("tag", first), ("value", value), ("tag", n)];
+            let values = Values::Struct {
+                fields: &fields,
+                len: 2,
+            };
+            let column = if opaque {
+                Column::with_validity(values, &[3], 0)
+            } else {
+                Column::new(values)
+            };
+            let columns = Columns::new(2).column("record", column);
+            let input = Data::input(&columns);
+            let receiver = input.materialize_field("record");
+            assert_eq!(matches!(receiver, Leaf::Object(_)), projected);
+            for row in 0..2 {
+                assert_eq!(
+                    input.materialize_row(row).to_string(),
+                    columns.row(row).to_string()
+                );
+            }
+        }
+    }
 }
 
 #[test]

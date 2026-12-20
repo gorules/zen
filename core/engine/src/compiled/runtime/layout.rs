@@ -14,12 +14,15 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use zen_types::path::DotPath;
 
+mod cache;
 mod input;
 mod item;
+use cache::{Identity, Sites, Transitions};
 pub(super) use input::columns;
-pub(crate) use input::{ColumnSlot, InputSite, RawLayout};
+pub(crate) use input::{ColumnSlot, InputSite, RawLayout, Record as NativeRecord};
 pub(super) use item::Item;
 
 // Tiny transient records are common in leaf policies, literals and single
@@ -56,7 +59,6 @@ pub(super) fn counts() -> Vec<(&'static str, usize)> {
 
 thread_local! {
     static HASH: ahash::RandomState = ahash::RandomState::default();
-    static EXTENSIONS: RefCell<Specialized<(usize, Key), Rc<Plans>, 512>> = RefCell::new(Default::default());
     static SHAPES: RefCell<Specialized<u64, Rc<Shape>, 32>> = RefCell::new(Default::default());
 }
 
@@ -94,6 +96,7 @@ struct Shape {
     positions: OnceCell<HashMap<Key, (usize, usize)>>,
     dotted: OnceCell<Box<[usize]>>,
     plans: Rc<Plans>,
+    extensions: OnceCell<Box<RefCell<Transitions>>>,
 }
 
 impl Shape {
@@ -105,6 +108,7 @@ impl Shape {
             positions: Default::default(),
             dotted: Default::default(),
             plans: Plans::new(),
+            extensions: Default::default(),
         })
     }
 
@@ -158,10 +162,7 @@ struct Plans {
     id: usize,
     record: OnceCell<bool>,
     plain: OnceCell<bool>,
-    // A worker can see a long succession of different prepared programs
-    // with the same input shape. Old instructions must not permanently
-    // prevent later programs from binding that shape.
-    sites: RefCell<Specialized<usize, Rc<dyn Any>, 512>>,
+    sites: RefCell<Sites<Rc<dyn Any>>>,
 }
 
 impl Plans {
@@ -188,23 +189,18 @@ struct Tail {
 }
 
 impl Tail {
-    fn plans(&self, fields: &Fields<'_>) -> Rc<Plans> {
+    fn plans(&self, shape: &Shape, fields: &Fields<'_>) -> Rc<Plans> {
         let mut bound = self.bound.borrow_mut();
-        for (key, _) in &fields[bound.0..] {
-            let id = bound.1.id;
-            if id == 0 {
-                break;
+        if bound.0 < fields.len() {
+            let mut extensions = shape.extensions.get_or_init(Default::default).borrow_mut();
+            for (key, _) in &fields[bound.0..] {
+                if bound.1.id == 0 {
+                    break;
+                }
+                bound.1 = extensions.append(bound.1.id, key);
             }
-            let mut cost = "layout transition hit";
-            bound.1 = EXTENSIONS.with_borrow_mut(|cache| {
-                cache.get_or_insert_with(&(id, key.clone()), || {
-                    cost = "layout transition miss";
-                    Plans::new()
-                })
-            });
-            count(cost, 1);
+            bound.0 = fields.len();
         }
-        bound.0 = fields.len();
         bound.1.clone()
     }
 
@@ -222,19 +218,19 @@ impl Tail {
     }
 }
 
-// Unique linked-site IDs travel with the Program. A moved program may bind
-// again on a new worker. A clone that is subsequently edited during linking
-// gets a different site. No instruction address or hash identifies a plan.
+// Allocate an identity only for sites that reach a cache. It travels with
+// the Program. A worker can bind the site without sharing its Rc or cells.
+// Clones edited during linking must start with a different identity.
 #[derive(Debug)]
 pub(crate) struct Site<T> {
-    id: usize,
+    identity: OnceLock<Arc<Identity>>,
     kind: PhantomData<fn() -> T>,
 }
 
 impl<T> Default for Site<T> {
     fn default() -> Self {
         Self {
-            id: unique(),
+            identity: OnceLock::new(),
             kind: PhantomData,
         }
     }
@@ -263,6 +259,10 @@ impl<T> Deref for Bound<T> {
 }
 
 impl<T: 'static> Site<T> {
+    fn identity(&self) -> &Arc<Identity> {
+        self.identity.get_or_init(Identity::new)
+    }
+
     // Public output vectors can be rearranged between reads. Check their
     // names every time and only reuse a plan on exact declaration order.
     pub(crate) fn for_names<'k>(
@@ -284,17 +284,34 @@ impl<T: 'static> Site<T> {
         self.resolve(&plans, build)
     }
 
+    // A linked record declaration can recur even at inline widths. Only
+    // its ordered names, never its cells or order masks, enter the plan.
+    pub(super) fn bind_ordered(&self, fields: &Fields<'_>, build: impl FnOnce() -> T) -> Bound<T> {
+        self.resolve(&fields.ordered_plans(), build)
+    }
+
+    // One immutable structural item layout can supply many disjoint
+    // parent selections. Even a narrow object needs a stable slot plan.
+    pub(in crate::compiled) fn for_object(
+        &self,
+        object: &super::Object<'_>,
+        build: impl FnOnce() -> T,
+    ) -> Bound<T> {
+        self.bind_ordered(&object.snapshot().fields, build)
+    }
+
     fn resolve(&self, plans: &Plans, build: impl FnOnce() -> T) -> Bound<T> {
-        if plans.id == 0 || self.id == 0 {
+        let site = self.identity();
+        if plans.id == 0 || site.id == 0 {
             return Bound::Inline(build());
         }
-        if let Some(plan) = plans.sites.borrow().get(&self.id) {
+        if let Some(plan) = plans.sites.borrow().get(site) {
             count("layout binding hit", 1);
             return Bound::Shared(plan.downcast::<T>().expect("linked layout type"));
         }
         count("layout binding miss", 1);
         let plan = Rc::new(build());
-        let retired = plans.sites.borrow_mut().insert_new(self.id, plan.clone());
+        let retired = plans.sites.borrow_mut().insert(site, plan.clone());
         if retired != 0 {
             count("layout bindings retired", retired);
         }
@@ -321,6 +338,34 @@ fn replacement_programs_can_still_bind_a_long_lived_shape() {
     assert_eq!(*original.resolve(&plans, || unreachable!()), 77);
 }
 
+// Keep payload-dependent decisions on a single immutable source version.
+// No values, masks, or references to a caller belong in name-only plans.
+#[derive(Default)]
+pub(crate) struct ItemCache {
+    plans: OnceCell<Rc<Plans>>,
+}
+
+impl std::fmt::Debug for ItemCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemCache").finish_non_exhaustive()
+    }
+}
+
+impl ItemCache {
+    pub(in crate::compiled) fn bind<T: 'static>(
+        &self,
+        site: &Site<T>,
+        build: impl FnOnce() -> T,
+    ) -> Bound<T> {
+        site.resolve(self.plans.get_or_init(Plans::new), build)
+    }
+}
+
+pub(crate) enum ItemLayout<'d> {
+    Immutable(&'d Descriptor),
+    Mixed,
+}
+
 // Immutable native columns and packed lists keep their descriptor for
 // repeated member reads and mapped calls. It contains exactly the same
 // ordered names as Fields. No leaf or borrowed descriptor enters the cache.
@@ -328,9 +373,11 @@ fn replacement_programs_can_still_bind_a_long_lived_shape() {
 pub(crate) struct Descriptor {
     names: OnceCell<Rc<Shape>>,
     layered_items: OnceCell<bool>,
+    native_lists: OnceCell<bool>,
+    padded_receivers: OnceCell<bool>,
     // Unlike physical ordinals, Lane kinds belong to one immutable input
     // or packed list, never to a global shape with the same field names.
-    hints: OnceCell<Rc<Plans>>,
+    hints: ItemCache,
 }
 
 impl std::fmt::Debug for Descriptor {
@@ -340,11 +387,62 @@ impl std::fmt::Debug for Descriptor {
 }
 
 impl Descriptor {
+    // An unmasked field is present even past its buffer (usually null).
+    // Otherwise a padded ordinal can require an explicit empty receiver.
+    // Check the metadata and non-monotone offsets once per immutable input.
+    pub(super) fn padded_receivers(&self, mut list: zen_expression::lane::Column<'_>) -> bool {
+        use zen_expression::lane::Values;
+        *self.padded_receivers.get_or_init(|| {
+            while let Values::Dict { values, .. } = list.values {
+                list = values.column();
+            }
+            let Values::List { offsets, child } = list.values else {
+                return false;
+            };
+            let Values::Struct { fields, len } = child.column().values else {
+                return false;
+            };
+            if fields.iter().any(|(_, field)| Leaf::unmasked(*field)) {
+                return false;
+            }
+            let mut inspected = 0;
+            let padded = offsets.windows(2).any(|pair| {
+                inspected += 1;
+                pair[1] > pair[0] && pair[1] > 0 && pair[1] as usize > len
+            });
+            count("native list ends checked", inspected);
+            padded
+        })
+    }
+
+    // The same immutable source can be read as a whole parent before
+    // any projected member has opened its receiver directory.
+    pub(in crate::compiled) fn native_lists(
+        &self,
+        column: zen_expression::lane::Column<'_>,
+    ) -> bool {
+        #[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+        fn contains(column: zen_expression::lane::Column<'_>) -> bool {
+            use zen_expression::lane::Values;
+            match column.values {
+                Values::List { .. } => true,
+                Values::Dict { values, .. } => contains(values.column()),
+                Values::Struct { fields, .. } => fields.iter().any(|(_, field)| contains(*field)),
+                _ => false,
+            }
+        }
+        *self.native_lists.get_or_init(|| contains(column))
+    }
+
     pub(in crate::compiled) fn layered_items(
         &self,
         child: zen_expression::lane::Column<'_>,
     ) -> bool {
         *self.layered_items.get_or_init(|| input::layered(child))
+    }
+
+    pub(in crate::compiled) fn layered_member(field: zen_expression::lane::Column<'_>) -> bool {
+        input::layered(field)
     }
 
     pub(crate) fn record_slot(
@@ -367,7 +465,7 @@ impl Descriptor {
         site: &Site<T>,
         bind: impl FnOnce() -> T,
     ) -> Bound<T> {
-        site.resolve(self.hints.get_or_init(Plans::new), bind)
+        self.hints.bind(site, bind)
     }
 
     // A repeated label is a row-dependent lookup. No single child,
@@ -424,7 +522,7 @@ impl Descriptor {
     pub(super) fn projected_members<'a>(
         &self,
         fields: &[(&str, zen_expression::lane::Column<'a>)],
-        projection: &super::bindings::Projection,
+        projection: Option<&super::bindings::Projection>,
         select: impl FnMut(usize) -> Leaf<'a>,
     ) -> Option<Fields<'a>> {
         let names = fields.iter().map(|(name, _)| DotPath::escape(name));
@@ -436,7 +534,7 @@ impl Descriptor {
         } else {
             self.column_shape(names.clone()).positions().len() != fields.len()
         };
-        (!repeated).then(|| self.columns(names, Some(projection), select))
+        (!repeated).then(|| self.columns(names, projection, select))
     }
 
     pub(super) fn columns<'a, 's>(
@@ -597,25 +695,29 @@ impl<'a> Fields<'a> {
         }
     }
 
-    fn shape(&self) -> Option<&Shape> {
-        (self.len() > INLINE).then(|| {
-            self.layout
-                .get_or_init(|| {
-                    intern(self.values.iter().map(|(k, _)| k.as_ref()), || {
-                        self.values.iter().map(|(k, _)| k.clone()).collect()
-                    })
+    fn ordered_shape(&self) -> &Shape {
+        self.layout
+            .get_or_init(|| {
+                intern(self.values.iter().map(|(k, _)| k.as_ref()), || {
+                    self.values.iter().map(|(k, _)| k.clone()).collect()
                 })
-                .as_ref()
-        })
+            })
+            .as_ref()
+    }
+
+    fn shape(&self) -> Option<&Shape> {
+        (self.len() > INLINE).then(|| self.ordered_shape())
+    }
+
+    fn ordered_plans(&self) -> Rc<Plans> {
+        let shape = self.ordered_shape();
+        self.tail
+            .as_ref()
+            .map_or_else(|| shape.plans.clone(), |tail| tail.plans(shape, self))
     }
 
     fn plans(&self) -> Option<Rc<Plans>> {
-        let shape = self.shape()?;
-        Some(
-            self.tail
-                .as_ref()
-                .map_or_else(|| shape.plans.clone(), |tail| tail.plans(self)),
-        )
+        (self.len() > INLINE).then(|| self.ordered_plans())
     }
 
     fn version(&self, width: usize) -> Option<usize> {

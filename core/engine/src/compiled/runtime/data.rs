@@ -5,11 +5,13 @@ use super::domain::{ListReturn, Tracking};
 use super::effects::{Retention, Storage};
 use super::{layout, Key};
 use crate::compiled::core::list::Positions;
-use crate::compiled::leaf::{Bits, Field, Group, Leaf, NativeRows, Shape};
+use crate::compiled::leaf::{
+    Bits, Field, FieldLayers, Group, Leaf, NativeRows, Occurrences, Picked, Shape,
+};
 use crate::compiled::merge::{self, Merge};
 use ahash::{HashMap, HashSet};
 use std::rc::Rc;
-use zen_expression::lane::{Column, Columns, Values};
+use zen_expression::lane::{Column, Columns, LaneRunner, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 use zen_types::symbol::Symbol;
@@ -64,6 +66,33 @@ pub(super) enum Read<R = Box<[(usize, Key)]>> {
     Missing,
 }
 
+// An offset projection must never become a receiver register. A different
+// issue can consume or expose the real value of the very same import.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberUse {
+    Value,
+    Length,
+}
+
+// A materialized Lane operand may expose its children even on the first
+// read. Ordinary snapshots still reconstruct the stored version.
+#[derive(Clone, Copy)]
+pub(super) enum RowAccess<'s> {
+    Stored,
+    Lane(&'s LaneRunner),
+}
+
+impl RowAccess<'_> {
+    fn field(self, leaf: &Leaf<'_>, row: usize) -> Variable {
+        match self {
+            Self::Lane(runner) if leaf.can_lend() => {
+                leaf.lane_value(runner.packed_owner(), row, None)
+            }
+            _ => leaf.materialize(row),
+        }
+    }
+}
+
 // A selector binds just one path. Keep short projections inline.
 type RecordFields = smallvec::SmallVec<[(usize, Key); 4]>;
 pub(super) type SelectedPath = Read<RecordFields>;
@@ -71,6 +100,63 @@ pub(super) type SelectedPath = Read<RecordFields>;
 pub(super) struct ReceiverFields {
     key: Key,
     slots: RecordFields,
+}
+
+// Only genuine ancestor conflicts need ordered edits. Resolve suffixes
+// once, treating an exact replacement separately from a descendant.
+pub(super) struct ReceiverEdits {
+    pub(super) root: Key,
+    steps: Box<[(usize, Option<Key>)]>,
+}
+
+impl ReceiverEdits {
+    pub(super) fn link<'s>(root: Key, fields: impl Iterator<Item = (usize, &'s str)>) -> Self {
+        let steps = fields
+            .map(|(slot, key)| (slot, DotPath::tail(key, &root).map(Key::from)))
+            .collect();
+        Self { root, steps }
+    }
+
+    pub(super) fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.steps.iter().map(|(slot, _)| *slot)
+    }
+
+    pub(super) fn apply<'s, 'a: 's>(
+        &self,
+        rows: usize,
+        field: impl Fn(usize) -> &'s Leaf<'a>,
+    ) -> Leaf<'a> {
+        let mut present = vec![0; rows.div_ceil(64)];
+        let values = (0..rows)
+            .map(|row| {
+                // A later full replacement hides all preceding payloads.
+                // Their first-live insertion rank is still kept separately.
+                let start = self
+                    .steps
+                    .iter()
+                    .rposition(|(slot, path)| path.is_none() && field(*slot).present_at(row))
+                    .unwrap_or(0);
+                let mut current: Option<Variable> = None;
+                for (slot, path) in &self.steps[start..] {
+                    let leaf = field(*slot);
+                    if !leaf.present_at(row) {
+                        continue;
+                    }
+                    Bits::on(&mut present, row);
+                    let value = leaf.materialize(row).deep_clone();
+                    if let Some(path) = path {
+                        current
+                            .get_or_insert_with(Variable::empty_object)
+                            .escaped_insert(path, value);
+                    } else {
+                        current = Some(value);
+                    }
+                }
+                current.unwrap_or(Variable::Null)
+            })
+            .collect();
+        masked(Leaf::Any(values), present)
+    }
 }
 
 impl Storage {
@@ -88,6 +174,9 @@ impl Storage {
     pub(super) fn required(self, leaf: &Leaf<'_>) -> bool {
         match self {
             Self::Borrowed | Self::Projected => false,
+            Self::Operand => {
+                !matches!(leaf, Leaf::List(_) | Leaf::Records(_)) && leaf.reconstructs_at("")
+            }
             Self::Shared => leaf.reconstructs_at(""),
             Self::Items => match leaf.base() {
                 Some(Leaf::Input(input)) => input
@@ -188,10 +277,18 @@ pub(crate) struct Data<'a> {
 pub(crate) struct Object<'a> {
     data: Data<'a>,
     mutable: std::cell::OnceCell<Vec<usize>>,
-    handles: std::cell::OnceCell<bool>,
+    fixed_handles: std::cell::OnceCell<bool>,
+    plain: std::cell::OnceCell<bool>,
     members: std::cell::RefCell<HashMap<Key, (Data<'a>, Vec<u64>)>>,
+    independent: std::cell::OnceCell<bool>,
     group: std::cell::OnceCell<Group<'a>>,
     dense: std::cell::OnceCell<Vec<Variable>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectSlot {
+    Stored(usize),
+    Missing,
 }
 
 impl<'a> Object<'a> {
@@ -214,30 +311,27 @@ impl<'a> Object<'a> {
 
     // The caller supplies presence separately. A named result or Lane
     // local can be an object even when every selected field is absent.
-    fn record(mut data: Data<'a>) -> Leaf<'a> {
+    pub(crate) fn record(mut data: Data<'a>) -> Leaf<'a> {
         let nulls = data.nulls.take();
         crate::compiled::census::Census::domain("structural receiver fields", data.fields.len(), 0);
         let record = Leaf::Object(Rc::new(Self {
             data,
             mutable: Default::default(),
-            handles: Default::default(),
+            fixed_handles: Default::default(),
+            plain: Default::default(),
             members: Default::default(),
+            independent: Default::default(),
             group: Default::default(),
             dense: Default::default(),
         }));
         // A nullable record can occupy its key even on a null row. Keep
         // the row value separate from structural presence, as in aggregate.
         if let Some(nulls) = nulls {
-            let locations = (0..record.len())
-                .map(|row| {
-                    if Bits::get(&nulls, row) {
-                        (1, 0)
-                    } else {
-                        (0, row)
-                    }
-                })
-                .collect();
-            Leaf::stitched(vec![record, Leaf::nulls(1)], locations)
+            let mut live = Bits::ones(record.len());
+            for (bits, null) in live.iter_mut().zip(nulls.iter()) {
+                *bits &= !*null;
+            }
+            Leaf::nullable_record(record, live.into())
         } else {
             record
         }
@@ -251,33 +345,50 @@ impl<'a> Object<'a> {
         self.data.fields.iter()
     }
 
-    pub(crate) fn unique_field(&self, path: &str) -> Option<(usize, &Leaf<'a>)> {
+    // A missing exact name is a guaranteed null only if no other
+    // declaration can supply it when the receiver is assembled.
+    pub(crate) fn projected_slot(&self, path: &str) -> Option<ObjectSlot> {
         let fields = &self.data.fields;
-        let slot = fields.first_slot(path)?;
-        (fields.last_slot(path) == Some(slot)
-            && !fields.below(path)
-            && fields.ancestor(path, true).is_none())
-        .then(|| (slot, self.field_at(slot)))
+        let slot = fields.first_slot(path);
+        if path.is_empty()
+            || fields.last_slot(path) != slot
+            || fields.below(path)
+            || fields.ancestor(path, true).is_some()
+        {
+            return None;
+        }
+        Some(slot.map_or(ObjectSlot::Missing, ObjectSlot::Stored))
     }
 
     pub(crate) fn field_at(&self, slot: usize) -> &Leaf<'a> {
         &self.data.fields[slot].1
     }
 
-    pub(super) fn receivers(&self) -> impl Iterator<Item = &Leaf<'a>> {
+    pub(in crate::compiled) fn receiver_slots(&self) -> &[usize] {
         // A sparse call can select just one row of this shell. Index
         // possible receiver fields by storage without reading other rows.
-        self.mutable
-            .get_or_init(|| {
-                self.data
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, (_, value))| value.dynamic_storage().then_some(i))
-                    .collect()
-            })
-            .iter()
-            .map(move |&i| &self.data.fields[i].1)
+        self.mutable.get_or_init(|| {
+            self.data
+                .fields
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, value))| value.receiver_storage().then_some(i))
+                .collect()
+        })
+    }
+
+    pub(in crate::compiled) fn receivers(&self) -> impl Iterator<Item = &Leaf<'a>> {
+        self.receiver_slots().iter().map(move |&i| self.field_at(i))
+    }
+
+    pub(crate) fn plain_lists(&self) -> bool {
+        *self
+            .plain
+            .get_or_init(|| self.fields().any(|(_, field)| field.plain_lists()))
+    }
+
+    pub(crate) fn project_rows(&self, rows: &Positions, occurrences: &Occurrences) -> Data<'a> {
+        self.data.select_as(rows, occurrences)
     }
 
     pub(super) fn snapshot(&self) -> &Data<'a> {
@@ -298,6 +409,19 @@ impl<'a> Object<'a> {
         changed.map(Self::record)
     }
 
+    // Only disjoint declarations describe a set of independent members.
+    // A layered shell must apply its writes in order at the selected row.
+    fn independent_fields(&self) -> Option<&Data<'a>> {
+        let independent = self
+            .independent
+            .get_or_init(|| self.data.root().is_none() && self.data.fields.record_layout());
+        independent.then_some(&self.data)
+    }
+
+    pub(crate) fn comparison_group(&self) -> Option<&Group<'a>> {
+        self.independent_fields().map(|_| self.group())
+    }
+
     // The list writer and a standalone object use the same escaped
     // member names, present masks and first-live insertion ranks.
     pub(crate) fn group(&self) -> &Group<'a> {
@@ -309,7 +433,7 @@ impl<'a> Object<'a> {
         })
     }
 
-    pub(crate) fn stored_member(&self, path: &str) -> Option<Leaf<'a>> {
+    pub(crate) fn stored_member(&self, path: &str, usage: MemberUse) -> Option<Leaf<'a>> {
         if let Some(slot) = self.data.fields.last_slot(path) {
             return Some(self.data.fields[slot].1.clone());
         }
@@ -318,12 +442,68 @@ impl<'a> Object<'a> {
         // the decoded member rule (last live duplicate, not first label).
         let slot = self.data.fields.ancestor(path, false)?;
         let (prefix, leaf) = &self.data.fields[slot];
-        leaf.stored_member(DotPath::tail(path, prefix)?)
+        leaf.route_member(DotPath::tail(path, prefix)?, usage)
+    }
+
+    // Follow only a stored field or a true ancestor. A virtual subrecord
+    // still needs its ordinary record-presence and insertion rules.
+    pub(crate) fn member_source<'s>(&self, path: &'s str) -> Option<(&Leaf<'a>, &'s str)> {
+        match self.data.direct::<()>(path)? {
+            Read::Field(slot) => Some((&self.data.fields[slot].1, "")),
+            Read::Member(slot, offset) => Some((&self.data.fields[slot].1, &path[offset..])),
+            _ => None,
+        }
+    }
+
+    // An implicit object such as box in box.items needs a presence
+    // mask and its member directory, even if no row shell is requested.
+    pub(crate) fn subrecord(&self, path: &str) -> Option<Leaf<'a>> {
+        let fields: RecordFields = self.data.descendants(path)?;
+        Some(Self::structural(self.data.record_view(path, &fields)))
     }
 
     pub(crate) fn materialize(&self, row: usize) -> Variable {
+        self.materialize_with(row, |field| field.materialize(row))
+    }
+
+    pub(crate) fn materialize_with(
+        &self,
+        row: usize,
+        read: impl FnMut(&Leaf<'a>) -> Variable,
+    ) -> Variable {
         crate::compiled::census::Census::domain("structural receiver materialized", 1, 0);
-        self.data.materialize_row(row)
+        self.data.row_with(row, read)
+    }
+
+    // A structural parent can lend the same item as a separate member
+    // read. Only rebuild rows with live handles, retaining their first
+    // insertion ranks and the original masks of all other fields.
+    pub(crate) fn with_live_members(
+        &self,
+        row: usize,
+        mut read: impl FnMut(&Leaf<'a>) -> Option<Variable>,
+        mut unchanged: impl FnMut(&Leaf<'a>) -> Variable,
+    ) -> Option<Variable> {
+        // Split ranks can visit fields out of physical order. The
+        // immutable slot itself identifies each receiver without a gather.
+        let mut changed = HashMap::default();
+        for (_, field) in self.fields() {
+            if field.present_at(row) {
+                if let Some(value) = read(field) {
+                    changed.insert(std::ptr::from_ref(field), value);
+                }
+            }
+        }
+        if changed.is_empty() {
+            return None;
+        }
+        crate::compiled::census::Census::domain("native parents with live members", 1, 0);
+        Some(self.data.row_with(row, |field| {
+            changed
+                .get(&std::ptr::from_ref(field))
+                .cloned()
+                .unwrap_or_else(|| unchanged(field))
+        }))
     }
 
     pub(crate) fn dense(&self) -> &[Variable] {
@@ -376,42 +556,131 @@ impl<'a> Object<'a> {
         .unwrap_or(Shape::Null)
     }
 
+    fn field_value(field: &Leaf<'a>, row: usize, tail: &str) -> Option<Variable> {
+        if tail.is_empty() {
+            Some(field.materialize(row))
+        } else {
+            field.materialize_member_at(row, tail)
+        }
+    }
+
     pub(crate) fn member(&self, row: usize, path: &str) -> Option<Variable> {
         self.select(
             row,
             path,
-            |field, tail| {
-                if tail.is_empty() {
-                    Some(field.materialize(row))
-                } else {
-                    field.materialize_member_at(row, tail)
-                }
-            },
+            |field, tail| Self::field_value(field, row, tail),
             |view| Some(view.materialize_row(row)),
         )
         .flatten()
+    }
+
+    fn lookup(
+        &self,
+        row: usize,
+        key: &str,
+        field: Option<&str>,
+        member: impl FnOnce(&Leaf<'a>, &str) -> Option<Variable>,
+        object: impl FnOnce(&Data<'a>) -> Option<Variable>,
+    ) -> Variable {
+        let key = DotPath::escape(key);
+        let joined;
+        let path: &str = if let Some(field) = field {
+            let suffix = DotPath::escape(field);
+            // A dynamic key is one literal segment, including dots,
+            // slashes and empty names. Only the statically proven next
+            // field can be read without exposing the record.
+            if let Some(slot) = self.data.fields.last_slot(&key) {
+                return member(&self.data.fields[slot].1, &suffix).unwrap_or(Variable::Null);
+            }
+            joined = format!("{key}.{suffix}");
+            &joined
+        } else {
+            &key
+        };
+        self.select(row, path, member, object)
+            .flatten()
+            .unwrap_or(Variable::Null)
+    }
+}
+
+// The record and its member directory remain immutable. Consult the
+// current owner only on a value lookup, never for keys or null probes.
+pub(super) struct LiveRecord<'s, 'a> {
+    record: &'s Object<'a>,
+    pick: Option<&'s Picked<'a>>,
+    owner: Rc<()>,
+}
+
+impl<'s, 'a> LiveRecord<'s, 'a> {
+    pub(super) fn bind(leaf: &'s Leaf<'a>, runner: &LaneRunner) -> Option<Self> {
+        let (base, pick) = match leaf {
+            Leaf::Picked(pick) => (pick.parts().0, Some(pick.as_ref())),
+            _ => (leaf, None),
+        };
+        let Leaf::Object(record) = base else {
+            return None;
+        };
+        Some(Self {
+            record,
+            pick,
+            owner: runner.packed_owner().clone(),
+        })
+    }
+
+    fn at(&self, row: usize) -> usize {
+        self.pick.map_or(row, |pick| pick.parts().1.at(row))
+    }
+
+    fn value(&self, row: usize, field: &Leaf<'a>, suffix: &str) -> Option<Variable> {
+        let at = self.at(row);
+        if !field.can_lend() {
+            return Object::field_value(field, at, suffix);
+        }
+        let parent = self.pick.map(|pick| (pick, row));
+        if suffix.is_empty() {
+            return Some(field.lane_value(&self.owner, at, parent));
+        }
+        let reached = field.borrow_rows(&Rc::from([at]));
+        let member = Data::materialize_member(&reached, suffix);
+        Some(member.lane_value(&self.owner, 0, parent))
+    }
+}
+
+impl zen_expression::lane::RecordView for LiveRecord<'_, '_> {
+    fn member(&self, row: usize, key: &str, field: Option<&str>) -> Variable {
+        self.record.lookup(
+            self.at(row),
+            key,
+            field,
+            |leaf, tail| self.value(row, leaf, tail),
+            // Read the selected subrecord directly. The parent selection
+            // still owns every list the subrecord may expose.
+            |view| {
+                let at = self.at(row);
+                let parent = self.pick.map(|pick| (pick, row));
+                Some(view.row_with(at, |field| field.lane_value(&self.owner, at, parent)))
+            },
+        )
+    }
+
+    fn member_is_null(&self, row: usize, key: &str) -> bool {
+        self.record.shape(self.at(row), &DotPath::escape(key)) == Shape::Null
+    }
+
+    fn keys(&self, row: usize) -> Vec<Variable> {
+        self.record.group().keys(self.at(row))
     }
 }
 
 impl zen_expression::lane::RecordView for Object<'_> {
     fn member(&self, row: usize, key: &str, field: Option<&str>) -> Variable {
-        let key = DotPath::escape(key);
-        let Some(field) = field else {
-            return Object::member(self, row, &key).unwrap_or(Variable::Null);
-        };
-        let suffix = DotPath::escape(field);
-        // A dynamic key is one literal segment, including dots, slashes
-        // and empty names. Only the statically proven next field can be
-        // read through that member without exposing its record.
-        if let Some(slot) = self.data.fields.last_slot(&key) {
-            let leaf = &self.data.fields[slot].1;
-            return leaf
-                .materialize_member_at(row, &suffix)
-                .unwrap_or(Variable::Null);
-        }
-        // For an implicit parent the complete path indexes the same
-        // cached subrecord and presence mask as any other member read.
-        Object::member(self, row, &format!("{key}.{suffix}")).unwrap_or(Variable::Null)
+        self.lookup(
+            row,
+            key,
+            field,
+            |leaf, tail| Self::field_value(leaf, row, tail),
+            |view| Some(view.materialize_row(row)),
+        )
     }
 
     fn member_is_null(&self, row: usize, key: &str) -> bool {
@@ -492,6 +761,25 @@ fn exact(leaf: &Leaf<'_>) -> Mask {
     leaf.presence(leaf.len())
         .unwrap_or_else(|| Bits::ones(leaf.len()))
         .into()
+}
+
+// Each successful collect fragment installs these destinations in order,
+// including absent cells. A short name can be copied directly into the
+// output Symbol. Longer names need a worker-local shared allocation.
+#[derive(Clone, Copy)]
+pub(super) struct IndependentFields {
+    inline: bool,
+}
+
+impl IndependentFields {
+    pub(super) fn link<'s>(mut names: impl Iterator<Item = &'s str> + Clone) -> Option<Self> {
+        if names.clone().any(str::is_empty) || !overlaps(names.clone(), true).is_empty() {
+            return None;
+        }
+        Some(Self {
+            inline: names.all(|name| name.len() <= Symbol::inline_capacity()),
+        })
+    }
 }
 
 pub(super) fn identity(rows: usize, picks: &[usize]) -> bool {
@@ -622,37 +910,15 @@ impl<'a> Data<'a> {
             }
         }
         layers.retain(|_, group| !group.is_empty());
-        self.apply_layers(&layers);
-    }
-
-    pub(super) fn apply_layers(&mut self, layers: &HashMap<Key, Vec<usize>>) {
-        let rows = self.rows;
-        for (root, group) in layers {
-            let mut present = vec![0; rows.div_ceil(64)];
-            let values = (0..rows)
-                .map(|row| {
-                    let mut current: Option<Variable> = None;
-                    for &slot in group {
-                        let (key, leaf) = &self.fields[slot];
-                        if !leaf.present_at(row) {
-                            continue;
-                        }
-                        Bits::on(&mut present, row);
-                        let value = leaf.materialize(row).deep_clone();
-                        if let Some(path) = DotPath::tail(key, root) {
-                            current
-                                .get_or_insert_with(Variable::empty_object)
-                                .escaped_insert(path, value);
-                        } else {
-                            current = Some(value);
-                        }
-                    }
-                    current.unwrap_or(Variable::Null)
-                })
-                .collect();
-            // A layered input can declare the receiver before or after
-            // its descendants. Replace all layers at their first position.
-            self.fields[group[0]] = (root.clone(), masked(Leaf::Any(values), present));
+        for (root, group) in &layers {
+            let edits = ReceiverEdits::link(
+                root.clone(),
+                group
+                    .iter()
+                    .map(|&slot| (slot, self.fields[slot].0.as_ref())),
+            );
+            let value = edits.apply(self.rows, |slot| &self.fields[slot].1);
+            self.fields[group[0]] = (root.clone(), value);
         }
         let mut i = 0;
         self.fields.retain(|(key, _)| {
@@ -680,12 +946,36 @@ impl<'a> Data<'a> {
     }
 
     pub fn materialize_row(&self, row: usize) -> Variable {
+        self.read_row(row, RowAccess::Stored)
+    }
+
+    fn read_row(&self, row: usize, access: RowAccess<'_>) -> Variable {
+        self.row_with(row, |leaf| access.field(leaf, row))
+    }
+
+    // An explicit base owns $root. Named locals shadow its members for
+    // lexical loads only. A shredded record uses its actual insertion ranks.
+    pub(super) fn lane_scope(&self, row: usize, access: RowAccess<'_>) -> zen_expression::Scope {
+        if let Some(base) = self.root() {
+            let mut scope = zen_expression::Scope::new(access.field(base, row));
+            for (key, field) in &self.fields {
+                if !key.is_empty() && field.present_at(row) {
+                    scope.set_local(key.as_ref().into(), access.field(field, row));
+                }
+            }
+            scope
+        } else {
+            zen_expression::Scope::new(self.read_row(row, access))
+        }
+    }
+
+    fn row_with(&self, row: usize, mut read: impl FnMut(&Leaf<'a>) -> Variable) -> Variable {
         if row >= self.rows || self.nulls.as_ref().is_some_and(|bits| Bits::get(bits, row)) {
             return Variable::Null;
         }
         if let [(key, leaf)] = self.fields.as_slice() {
             if key.is_empty() {
-                return leaf.materialize(row);
+                return read(leaf);
             }
         }
         crate::compiled::census::Census::domain("record row materialized", 1, 0);
@@ -698,7 +988,7 @@ impl<'a> Data<'a> {
                     continue;
                 }
                 if let Some((_, leaf)) = self.ranked(slot, key) {
-                    result.escaped_insert(key, leaf.materialize(row));
+                    result.escaped_insert(key, read(leaf));
                 }
             }
         } else {
@@ -707,9 +997,9 @@ impl<'a> Data<'a> {
                     continue;
                 }
                 if key.is_empty() {
-                    result = value.materialize(row).depth_clone(1);
+                    result = read(value).depth_clone(1);
                 } else {
-                    result.escaped_insert(key, value.materialize(row));
+                    result.escaped_insert(key, read(value));
                 }
             }
         }
@@ -728,54 +1018,75 @@ impl<'a> Data<'a> {
     // A structural projection keeps native child buffers and their field
     // masks. Crossing an opaque container decodes only the requested field.
     pub(super) fn materialize_member(value: &Leaf<'a>, path: &str) -> Leaf<'a> {
+        Self::bind_member(value, path, MemberUse::Value)
+    }
+
+    pub(super) fn bind_member(value: &Leaf<'a>, path: &str, usage: MemberUse) -> Leaf<'a> {
         if path.is_empty() {
             return value.clone();
         }
-        let (base, pick) = match value {
+        let indirect = || {
+            if usage == MemberUse::Length && !value.stable_cells() {
+                value.project_lengths(path)
+            } else if usage == MemberUse::Value && value.can_lend() {
+                value.project_list_members(path)
+            } else {
+                Self::decoded_member(value, path)
+            }
+        };
+        let (base, pick, occurrences) = match value {
             Leaf::Picked(pick) => {
                 let (source, positions) = pick.parts();
-                (source, Some(positions))
+                (source, Some(positions), &pick.occurrences)
             }
-            Leaf::Masked(mask) => {
+            Leaf::Masked(mask) if usage == MemberUse::Value => {
                 let (inner, bits) = mask.parts();
                 return Leaf::masked(Self::materialize_member(inner, path), bits);
             }
-            _ => (value, None),
+            _ => (value, None, &Occurrences::Borrowed),
         };
-        if let Leaf::Object(object) = base {
-            // Lend the stored leaf directly. In particular a history
-            // local does not require an object shell for each Lane row.
-            if let Some(field) = object.stored_member(path) {
-                return match pick {
-                    Some(at) => field.select(at),
-                    None => field,
-                };
+        // Route the original view, including every mask, pick and
+        // scatter above the stored field. A mixed source that cannot
+        // share one route keeps the reached fields by row instead.
+        if matches!(base, Leaf::Object(_))
+            || usage == MemberUse::Length
+                && matches!(
+                    base,
+                    Leaf::Masked(_) | Leaf::Scattered(_) | Leaf::Stitched(_)
+                )
+        {
+            if let Some(field) = value.route_member(path, usage) {
+                return field;
             }
         }
         if let Leaf::Input(input) = base {
             let col = input.column;
             if let Values::Struct { fields, .. } = col.values {
                 let (key, tail) = path.split_once('.').unwrap_or((path, ""));
+                // A hidden ancestor must not open an opaque grandchild.
+                if usage == MemberUse::Length && !tail.is_empty() && col.validity.is_some() {
+                    return indirect();
+                }
                 let slot = match input
                     .descriptor
                     .member_slot(fields, &DotPath::unescape(key))
                 {
                     Ok(Some(slot)) => slot,
                     Ok(None) => return absent(value.len()),
-                    Err(()) => return Self::decoded_member(value, path),
+                    Err(()) => return indirect(),
                 };
                 // Project the selection first. Building a mask or decoding an
                 // opaque descendant over the unselected extent can be huge.
                 let selection = NativeRows::selection(input.rows, pick);
-                let member = selection.member(input, slot, fields[slot].1);
-                let out = Self::materialize_member(&member, tail);
+                let member = selection.member(input, slot, fields[slot].1, occurrences);
+                let out = Self::bind_member(&member, tail, usage);
                 return match selection.mask(col) {
                     Some(bits) => masked(out, bits),
                     None => out,
                 };
             }
         }
-        Self::decoded_member(value, path)
+        indirect()
     }
 
     // A saved receiver follows the semantics of its decoded object.
@@ -795,7 +1106,7 @@ impl<'a> Data<'a> {
         masked(Leaf::Any(values), present)
     }
 
-    fn aggregate(&self, selected: Option<&[usize]>) -> Leaf<'a> {
+    fn aggregate(&self, selected: Option<&[usize]>, access: RowAccess<'_>) -> Leaf<'a> {
         let rows = selected.map_or(self.rows, <[usize]>::len);
         crate::compiled::census::Census::domain("record aggregate", rows, size_of::<Variable>());
         // Presence and ranks belong to this projection of the live data.
@@ -805,7 +1116,7 @@ impl<'a> Data<'a> {
                 let row = selected.map_or(i, |at| at[i]);
                 if self.fields.iter().any(|(_, leaf)| leaf.present_at(row)) {
                     Bits::on(&mut present, i);
-                    self.materialize_row(row)
+                    self.read_row(row, access)
                 } else {
                     Variable::Null
                 }
@@ -893,17 +1204,27 @@ impl<'a> Data<'a> {
         read: &Read,
         selected: Option<&Rc<[usize]>>,
     ) -> Leaf<'a> {
+        self.borrowed_in(path, read, selected, RowAccess::Stored)
+    }
+
+    pub(super) fn borrowed_in(
+        &self,
+        path: &str,
+        read: &Read,
+        selected: Option<&Rc<[usize]>>,
+        access: RowAccess<'_>,
+    ) -> Leaf<'a> {
         let view = match read {
             Read::Record(fields) => self.record_view(path, fields),
             Read::Whole if self.root().is_none() => self.clone(),
-            _ => return self.selected_operand(path, read, selected),
+            _ => return self.operand_in(path, read, selected, access),
         };
         let view = match selected {
-            Some(at) => view.pick(at),
+            Some(at) => view.borrow_rows(at),
             None => view,
         };
         if !view.fields.record_layout() {
-            return self.selected_operand(path, read, selected);
+            return self.operand_in(path, read, selected, access);
         }
         crate::compiled::census::Census::domain("record versions bound", view.rows, 0);
         if matches!(read, Read::Whole) {
@@ -919,23 +1240,33 @@ impl<'a> Data<'a> {
         read: &Read<R>,
         selected: Option<&Rc<[usize]>>,
     ) -> Leaf<'a> {
+        self.operand_in(path, read, selected, RowAccess::Stored)
+    }
+
+    pub(super) fn operand_in<R: AsRef<[(usize, Key)]>>(
+        &self,
+        path: &str,
+        read: &Read<R>,
+        selected: Option<&Rc<[usize]>>,
+        access: RowAccess<'_>,
+    ) -> Leaf<'a> {
         let rows = selected.map_or(self.rows, |at| at.len());
         match *read {
             Read::Field(slot) => {
                 let field = &self.fields[slot].1;
-                selected.map_or_else(|| field.clone(), |at| field.pick(at))
+                selected.map_or_else(|| field.clone(), |at| field.borrow_rows(at))
             }
             Read::Member(slot, offset) => {
                 let field = &self.fields[slot].1;
-                let picked = selected.map(|at| field.pick(at));
+                let picked = selected.map(|at| field.borrow_rows(at));
                 Self::materialize_member(picked.as_ref().unwrap_or(field), &path[offset..])
             }
             Read::Record(ref fields) => self
                 .record_view(path, fields.as_ref())
-                .aggregate(selected.map(AsRef::as_ref)),
+                .aggregate(selected.map(AsRef::as_ref), access),
             Read::Whole => Leaf::Any(
                 (0..rows)
-                    .map(|i| self.materialize_row(selected.map_or(i, |at| at[i])))
+                    .map(|i| self.read_row(selected.map_or(i, |at| at[i]), access))
                     .collect(),
             ),
             Read::Missing => absent(rows),
@@ -949,6 +1280,22 @@ impl<'a> Data<'a> {
 
     pub fn project(&self, path: &str) -> Self {
         self.select_path(path, None)
+    }
+
+    // An independent member already has a shell mask. Inferring it from
+    // its fields would drop empty objects and could revive null ordinals.
+    pub(super) fn project_member(&self, path: &str, nulls: Option<Mask>) -> Self {
+        let mut data = match self.descendants::<RecordFields>(path) {
+            Some(slots) => self.record_view(path, &slots),
+            None => match self.direct::<RecordFields>(path) {
+                Some(read) => {
+                    return Self::one(Key::from(""), self.selected_operand(path, &read, None))
+                }
+                None => Self::empty(self.rows),
+            },
+        };
+        data.nulls = nulls;
+        data
     }
 
     fn record_view(&self, path: &str, slots: &[(usize, Key)]) -> Self {
@@ -976,14 +1323,11 @@ impl<'a> Data<'a> {
         data
     }
 
-    pub(super) fn select_path(
+    fn selector(
         &self,
         path: &str,
         site: Option<&layout::Site<SelectedPath>>,
-    ) -> Self {
-        if path.is_empty() {
-            return self.clone();
-        }
+    ) -> layout::Bound<SelectedPath> {
         // A selector projects descendants first, even on layered data.
         // Ordinary expression operands prefer an exact or opaque receiver.
         let resolve = || {
@@ -992,14 +1336,17 @@ impl<'a> Data<'a> {
                 .or_else(|| self.direct(path))
                 .unwrap_or(Read::Missing)
         };
-        let bound = match site {
+        match site {
             Some(site) => site.bind(&self.fields, || {
                 layout::count("call selector bound", 1);
                 resolve()
             }),
             None => layout::Bound::Inline(resolve()),
-        };
-        let mut data = match &*bound {
+        }
+    }
+
+    fn selected_record(&self, path: &str, read: &SelectedPath) -> Self {
+        let mut data = match read {
             Read::Record(slots) => self.record_view(path, slots),
             read => return Self::one(Key::from(""), self.selected_operand(path, read, None)),
         };
@@ -1007,45 +1354,70 @@ impl<'a> Data<'a> {
         data
     }
 
+    pub(super) fn select_path(
+        &self,
+        path: &str,
+        site: Option<&layout::Site<SelectedPath>>,
+    ) -> Self {
+        if path.is_empty() {
+            return self.clone();
+        }
+        self.selected_record(path, &self.selector(path, site))
+    }
+
+    // A replacing list call owns this argument vector. Preserve its
+    // allocation on an exact read. Dropping unrelated fields also drops
+    // the old layout, ranks and record masks, just like Self::one.
+    pub(super) fn take_path(mut self, path: &str, site: &layout::Site<SelectedPath>) -> Self {
+        if path.is_empty() {
+            return self;
+        }
+        let read = self.selector(path, Some(site));
+        let Read::Field(slot) = &*read else {
+            return self.selected_record(path, &read);
+        };
+        self.fields.swap(0, *slot);
+        self.fields.truncate(1);
+        self.fields[0].0 = Key::from("");
+        let rows = self.fields[0].1.len();
+        crate::compiled::census::Census::domain("transferred selector field", rows, 0);
+        Self {
+            fields: self.fields,
+            ..Self::empty(rows)
+        }
+    }
+
     // Borrow only the operands under a native record selector. Resolve
     // each level against its own immutable descriptor. Selections and
     // validity are live data, including masks from an earlier projection.
     // Decline an opaque path before touching any receiver.
     pub(super) fn native_argument(
-        mut source: &Leaf<'a>,
+        source: &Leaf<'a>,
         path: &str,
         projection: &super::bindings::Projection,
         selected: Option<&Rc<[usize]>>,
     ) -> Option<Self> {
-        let mut pick = selected.cloned().map(Positions::Rows);
+        Self::native_record(source, path, Some(projection), selected)
+    }
+
+    fn native_record(
+        source: &Leaf<'a>,
+        path: &str,
+        projection: Option<&super::bindings::Projection>,
+        selected: Option<&Rc<[usize]>>,
+    ) -> Option<Self> {
         let mut live: Option<Vec<u64>> = None;
         let mut intersect = |bits: Vec<u64>| match &mut live {
             Some(valid) => Bits::and(valid, &bits),
             None => live = Some(bits),
         };
-        let mut input =
-            loop {
-                match source {
-                    Leaf::Input(input) => break input.clone(),
-                    Leaf::Masked(m) => {
-                        let (inner, mask) = m.parts();
-                        intersect(pick.as_ref().map_or_else(
-                            || Bits::window(mask, 0, inner.len()),
-                            |at| at.gather(mask),
-                        ));
-                        source = inner;
-                    }
-                    Leaf::Picked(p) => {
-                        let (inner, at) = p.parts();
-                        pick = Some(
-                            pick.as_ref()
-                                .map_or_else(|| at.clone(), |child| child.through(at)),
-                        );
-                        source = inner;
-                    }
-                    _ => return None,
-                }
-            };
+        let (base, pick, occurrences) = source.selected_source(selected, |mask, rows, at| {
+            intersect(at.map_or_else(|| Bits::window(mask, 0, rows), |at| at.gather(mask)));
+        });
+        let Leaf::Input(base) = base else {
+            return None;
+        };
+        let mut input = base.clone();
         let rows = NativeRows::selection(input.rows, pick.as_ref());
         let mut tail = path.split_terminator('.');
         loop {
@@ -1060,18 +1432,19 @@ impl<'a> Data<'a> {
                 data.fields = input
                     .descriptor
                     .projected_members(fields, projection, |slot| {
-                        rows.member(&input, slot, fields[slot].1)
+                        rows.member(&input, slot, fields[slot].1, &occurrences)
                     })?;
                 // A present empty object is still an object. An absent
                 // parent becomes empty only at the child's own graph join.
                 if let Some(valid) = live.as_ref().filter(|v| !Bits::full(v, 0, data.rows)) {
                     data.nulls = Some(Bits::of(data.rows, |i| !Bits::get(valid, i)).into());
                 }
-                crate::compiled::census::Census::domain(
-                    "native selector fields",
-                    data.fields.len(),
-                    0,
-                );
+                let op = if projection.is_some() {
+                    "native selector fields"
+                } else {
+                    "native receiver fields"
+                };
+                crate::compiled::census::Census::domain(op, data.fields.len(), 0);
                 return Some(data);
             };
             let slot = input
@@ -1081,7 +1454,8 @@ impl<'a> Data<'a> {
             if !matches!(fields[slot].1.values, Values::Struct { .. }) {
                 return None;
             }
-            let Leaf::Input(next) = input.structural_member(slot, fields[slot].1) else {
+            let Leaf::Input(next) = input.structural_member(slot, fields[slot].1, input.rows)
+            else {
                 return None;
             };
             input = next;
@@ -1204,7 +1578,7 @@ impl<'a> Data<'a> {
         let at = at.filter(|rows| !identity(self.rows, rows));
         let mask =
             |bits: &Mask| at.map_or_else(|| bits.clone(), |rows| Bits::gather(bits, rows).into());
-        let pick = |leaf: &Leaf<'a>| at.map_or_else(|| leaf.clone(), |rows| leaf.pick(rows));
+        let pick = |leaf: &Leaf<'a>| at.map_or_else(|| leaf.clone(), |rows| leaf.borrow_rows(rows));
         let fields = if slots.len() == self.fields.len() {
             self.fields.map(pick)
         } else {
@@ -1283,8 +1657,7 @@ impl<'a> Data<'a> {
                     continue;
                 }
                 if let Leaf::Picked(pick) = &value {
-                    let (base, positions) = pick.parts();
-                    if previous.same(base) && positions.matches(at) {
+                    if pick.returns_to(previous, at) {
                         continue;
                     }
                 }
@@ -1340,6 +1713,17 @@ impl<'a> Data<'a> {
         });
     }
 
+    pub(super) fn borrow_rows(&self, at: &Rc<[usize]>) -> Self {
+        if identity(self.rows, at) {
+            return self.clone();
+        }
+        self.borrow_positions(&Positions::Rows(at.clone()))
+    }
+
+    pub(super) fn borrow_positions(&self, at: &Positions) -> Self {
+        self.select_as(at, &Occurrences::Borrowed)
+    }
+
     pub fn pick(&self, at: &Rc<[usize]>) -> Self {
         if identity(self.rows, at) {
             return self.clone();
@@ -1348,8 +1732,13 @@ impl<'a> Data<'a> {
     }
 
     pub(super) fn select(&self, at: &Positions) -> Self {
+        let plain = self.fields.iter().any(|(_, leaf)| leaf.plain_lists());
+        self.select_as(at, &Occurrences::gather(plain))
+    }
+
+    fn select_as(&self, at: &Positions, occurrences: &Occurrences) -> Self {
         let gather = |bits: &Mask| Rc::<[u64]>::from(at.gather(bits));
-        let fields = self.fields.map(|leaf| leaf.select(at));
+        let fields = self.fields.map(|leaf| leaf.select_as(at, occurrences));
         Self {
             rows: at.len(),
             fields,
@@ -1373,12 +1762,15 @@ impl<'a> Data<'a> {
         for &row in at {
             Bits::on(&mut bits, row);
         }
-        let mask: Mask = bits.into();
+        self.restrict_mask(&bits.into());
+    }
+
+    pub(super) fn restrict_mask(&mut self, mask: &Mask) {
         for (_, leaf) in self.fields.values_mut() {
-            *leaf = Leaf::masked(leaf.clone(), &mask);
+            *leaf = Leaf::masked(leaf.clone(), mask);
         }
         for (_, bits) in self.order.iter_mut().flatten() {
-            Bits::and(Rc::make_mut(bits), &mask);
+            Bits::and(Rc::make_mut(bits), mask);
         }
     }
 
@@ -1396,12 +1788,13 @@ impl<'a> Data<'a> {
             if !self.fields.below(path) {
                 return;
             }
-            self.aggregate(None)
+            self.aggregate(None, RowAccess::Stored)
         } else {
             let Some(fields) = self.descendants::<RecordFields>(path) else {
                 return;
             };
-            self.record_view(path, &fields).aggregate(None)
+            self.record_view(path, &fields)
+                .aggregate(None, RowAccess::Stored)
         };
         self.replace(Key::from(path), value);
     }
@@ -1716,8 +2109,7 @@ impl<'a> Data<'a> {
                     .map_or_else(|| absent(part.rows), |slot| part.fields[slot].1.clone())
             };
             if let Leaf::Picked(pick) = &right {
-                let (source, positions) = pick.parts();
-                if left.same(source) && positions.matches(at) {
+                if pick.returns_to(left, at) {
                     continue;
                 }
             }
@@ -1859,14 +2251,18 @@ impl<'a> Data<'a> {
             return result;
         }
         let mut result = self.without(key);
-        let added = other.prefix(key);
-        if result.order.is_some() || added.order.is_some() {
-            let mut order = result.slots();
-            order.extend(added.slots());
-            result.order = Some(order);
-        }
-        result.fields.extend(added.fields);
+        result.append_fields(other.prefix(key));
         result
+    }
+
+    pub(super) fn append_fields(&mut self, added: Self) {
+        debug_assert_eq!(self.rows, added.rows);
+        if self.order.is_some() || added.order.is_some() {
+            let mut order = self.slots();
+            order.extend(added.slots());
+            self.order = Some(order);
+        }
+        self.fields.extend(added.fields);
     }
 
     pub fn without(&self, key: &str) -> Self {
@@ -1985,7 +2381,36 @@ impl<'a> Data<'a> {
         self.replace(self.fields[at].0.clone(), value);
     }
 
-    fn combine(mut self, patch: &Self, pass: bool) -> Self {
+    // At the root, both joins and patches replace with an incoming array
+    // even on equality. A member instead keeps the old equal receiver.
+    // A mixed root still needs value-by-value merge semantics. Inspect
+    // actual validity and offsets without constructing either operand.
+    fn array_root(&self) -> bool {
+        let [(key, leaf)] = self.fields.as_slice() else {
+            return false;
+        };
+        if !key.is_empty()
+            || self.nulls.is_some()
+            || self.tracking.is_some()
+            || self.order.is_some()
+            || leaf.len() != self.rows
+        {
+            return false;
+        }
+        match leaf {
+            Leaf::Records(records) => Bits::full(records.validity(), 0, self.rows),
+            Leaf::List(list) => Bits::full(list.parents.spans(), 0, self.rows),
+            Leaf::Any(cells) => cells.iter().all(|v| matches!(v, Variable::Array(_))),
+            // Do not force a deferred conversion to prove a root shape.
+            _ if leaf.stable_cells() => {
+                let read = leaf.read();
+                (0..self.rows).all(|row| matches!(read.shape(row), Shape::List(_)))
+            }
+            _ => false,
+        }
+    }
+
+    fn combine(self, patch: &Self, pass: bool) -> Self {
         use crate::compiled::census::Census;
         debug_assert_eq!(patch.rows, self.rows);
         // A missed table row has no top-level patch. Never turn it into
@@ -1997,6 +2422,10 @@ impl<'a> Data<'a> {
         {
             Census::domain("null patch skipped", self.rows, 0);
             return self;
+        }
+        if patch.array_root() {
+            Census::domain("root arrays replaced", self.rows, 0);
+            return patch.clone();
         }
         if self.root().is_some() || patch.root().is_some() || self.nulls.is_some() {
             Census::domain("whole value merge", self.rows, size_of::<Variable>());
@@ -2014,6 +2443,13 @@ impl<'a> Data<'a> {
                     .collect(),
             );
         }
+        self.combine_fields(patch, None)
+    }
+
+    // Merging inside a stored receiver also needs the exact set of changed
+    // rows. Equal writes must keep the earlier receiver and its aliases.
+    fn combine_fields(mut self, patch: &Self, mut changed: Option<&mut [u64]>) -> Self {
+        use crate::compiled::census::Census;
         let selected;
         let patch = if patch.nulls.is_some() || patch.order.is_some() {
             // Mask the incoming fields alone. The original table and its
@@ -2034,6 +2470,9 @@ impl<'a> Data<'a> {
             if top != path.as_ref() {
                 // Absent subtrees are inserted intact, including null leaves.
                 if slot.is_none() {
+                    if let Some(changed) = changed.as_deref_mut() {
+                        Bits::or(changed, &exact(leaf));
+                    }
                     updates.push((path.clone(), leaf.clone()));
                     continue;
                 }
@@ -2054,7 +2493,7 @@ impl<'a> Data<'a> {
                     self.subtree(top)
                 }
             });
-            let merged = Self::merge_field(left.as_ref(), &incoming, None);
+            let merged = Self::merge_member(left.as_ref(), &incoming, None, changed.as_deref_mut());
             if left.as_ref().is_some_and(|old| old.same(&merged.value)) {
                 continue;
             }
@@ -2170,6 +2609,10 @@ impl<'a> Data<'a> {
     // The producer retains its original value for observation.
     pub(super) fn into_join(self) -> Self {
         if self.root().is_some() {
+            if self.array_root() {
+                crate::compiled::census::Census::domain("root arrays forwarded", self.rows, 0);
+                return self;
+            }
             return Self::whole(
                 (0..self.rows)
                     .map(|row| match self.materialize_row(row) {
@@ -2288,52 +2731,6 @@ impl<'a> Data<'a> {
         false
     }
 
-    // Only containers backed by mutable handles need copying. The memo is
-    // per request, shared across its fields, and discarded before another row.
-    pub fn private(mut self) -> Self {
-        let mutable: Vec<_> = self
-            .fields
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, leaf))| match leaf {
-                // A sparse wave must not scan every unselected dynamic
-                // cell for each use of a shared parent version.
-                Leaf::Picked(_) => super::identity::selected_handles(leaf),
-                _ => contains_handles(leaf),
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if mutable.is_empty() {
-            return self;
-        }
-        let mut values = vec![Vec::with_capacity(self.rows); mutable.len()];
-        let mut known = Copies::default();
-        let mut copied = 0;
-        for row in 0..self.rows {
-            known.clear();
-            for (&i, column) in mutable.iter().zip(&mut values) {
-                column.push(detach(&self.fields[i].1.materialize(row), &mut known, &[]));
-            }
-            copied += known.slots;
-        }
-        if copied != 0 {
-            crate::compiled::census::Census::domain(
-                "history copied slots",
-                copied,
-                size_of::<Variable>(),
-            );
-        }
-        for (i, values) in mutable.into_iter().zip(values) {
-            let field = self.fields.leaf_mut(i);
-            let owned = Leaf::Any(values.into());
-            *field = match field.presence(self.rows) {
-                Some(bits) => masked(owned, bits),
-                None => owned,
-            };
-        }
-        self
-    }
-
     // A synthesized item can be the same receiver as a separate return
     // register. Physical fields are immutable, so only the rows that
     // still observe an alias need a mutable overlay at write or export.
@@ -2353,11 +2750,9 @@ impl<'a> Data<'a> {
             // when another list or structural member contains the alias.
             let mut ids = None;
             for (slot, positions, lists) in &mut candidates {
-                if let Some(list) = self.fields[*slot].1.receiver_row(row, &mut |records, at| {
-                    records.exposed_list(owner, at, row, |id| {
-                        ids.get_or_insert_with(|| super::identity::handles(self, row))
-                            .contains(&id)
-                    })
+                if let Some(list) = self.fields[*slot].1.exposed_value(owner, row, |id| {
+                    ids.get_or_insert_with(|| super::identity::handles(self, row))
+                        .contains(&id)
                 }) {
                     positions.push(row);
                     lists.push(list);
@@ -2374,16 +2769,24 @@ impl<'a> Data<'a> {
     }
 
     pub(super) fn bind_lists(&mut self, slot: usize, positions: Vec<usize>, lists: Vec<Variable>) {
-        let owned = Leaf::Any(lists.into());
-        *self.fields.leaf_mut(slot) = if positions.len() == self.rows {
-            owned
-        } else {
-            let mut located: Vec<_> = (0..self.rows).map(|row| (0, row)).collect();
-            for (i, row) in positions.into_iter().enumerate() {
-                located[row] = (1, i);
-            }
-            Leaf::stitched(vec![self.fields[slot].1.clone(), owned], located.into())
-        };
+        let bound =
+            Self::overlay_cells(self.rows, &positions, lists, || self.fields[slot].1.clone());
+        *self.fields.leaf_mut(slot) = bound;
+    }
+
+    // Whole lists and individual items use the same sparse routing. A
+    // fully retained selection has no need for a second physical source.
+    pub(super) fn overlay_cells(
+        rows: usize,
+        positions: &[usize],
+        cells: Vec<Variable>,
+        source: impl FnOnce() -> Leaf<'a>,
+    ) -> Leaf<'a> {
+        debug_assert_eq!(positions.len(), cells.len());
+        if positions.len() == rows {
+            return Leaf::Any(cells.into());
+        }
+        source().overlay_rows(rows, positions.iter().copied().zip(cells))
     }
 
     // An escaping reference needs stable identity. Materialize just its
@@ -2495,7 +2898,7 @@ impl<'a> Data<'a> {
         }
     }
 
-    fn retain_slot(&mut self, slot: usize, kind: Storage, owner: Option<&Rc<()>>) {
+    pub(super) fn retain_slot(&mut self, slot: usize, kind: Storage, owner: Option<&Rc<()>>) {
         let leaf = &self.fields[slot].1;
         let bound = kind.bind(leaf.clone(), owner);
         if !leaf.same(&bound) {
@@ -2511,6 +2914,19 @@ impl<'a> Data<'a> {
             if let Some(slot) = self.fields.first_slot(key) {
                 self.retain_slot(slot, *kind, owner);
                 return;
+            }
+            // The same list can be stored below a structural receiver
+            // after a dotted patch. Lane borrows that exact child version.
+            if *kind == Storage::Operand {
+                if let Some(slot) = self.fields.receiver(key) {
+                    let (parent, leaf) = &self.fields[slot];
+                    if DotPath::tail(key, parent)
+                        .and_then(|tail| leaf.stored_member(tail))
+                        .is_some_and(|child| !kind.required(&child))
+                    {
+                        return;
+                    }
+                }
             }
         }
         if let Some(owner) = owner {
@@ -2566,7 +2982,17 @@ impl<'a> Data<'a> {
 
     // Graph table outputs have value semantics even for two occurrences
     // of one shared object. Request isolation instead preserves aliases.
-    pub(super) fn detached(value: &Leaf<'a>) -> Leaf<'a> {
+    pub(super) fn detached(value: Leaf<'a>) -> Leaf<'a> {
+        // Single-row Lane results use dynamic cells even for numbers and
+        // text. Only plain values can share that storage across snapshots.
+        if value.scalar()
+            || matches!(&value, Leaf::Any(cells) if cells.iter().all(|cell| matches!(
+                cell,
+                Variable::Null | Variable::Bool(_) | Variable::Number(_) | Variable::String(_)
+            )))
+        {
+            return value;
+        }
         let leaf = Leaf::Any(
             (0..value.len())
                 .map(|i| value.materialize(i).deep_clone())
@@ -2579,6 +3005,22 @@ impl<'a> Data<'a> {
     }
 
     pub(super) fn record_fields(&self) -> (Vec<Field<'a>>, Option<Vec<Field<'a>>>) {
+        self.collect_fields(None)
+    }
+
+    pub(super) fn collect_fields(
+        &self,
+        declaration: Option<IndependentFields>,
+    ) -> (Vec<Field<'a>>, Option<Vec<Field<'a>>>) {
+        if declaration.is_some_and(|fields| fields.inline) && self.order.is_none() {
+            layout::count("record inline symbols published", self.fields.len());
+            let columns = self
+                .fields
+                .iter()
+                .map(|(key, leaf)| (Symbol::from(key.as_ref()), leaf.clone(), exact(leaf)))
+                .collect();
+            return (columns, None);
+        }
         // Ordinary writers and lookup scatter already resolve overlaps.
         // Hand-built physical layouts can also declare a receiver beside
         // its descendants. Resolve those layers in insertion order before
@@ -2588,8 +3030,11 @@ impl<'a> Data<'a> {
         thread_local! {
             static RECORD: layout::Site<RecordLayout> = layout::Site::default();
         }
-        let layout =
-            RECORD.with(|plan| plan.bind(&self.fields, || RecordLayout::bind(&self.fields)));
+        let bind = || RecordLayout::bind(&self.fields, declaration);
+        let layout = RECORD.with(|plan| match declaration {
+            Some(_) => plan.bind_ordered(&self.fields, bind),
+            None => plan.bind(&self.fields, bind),
+        });
         if let RecordLayout::Layered(roots) = &*layout {
             let layers: HashMap<_, _> = roots.iter().map(|k| (k.clone(), Vec::new())).collect();
             let mut data = self.clone();
@@ -2621,7 +3066,7 @@ impl<'a> Data<'a> {
             data.order = Some(slots);
             return data.record_fields();
         }
-        let RecordLayout::Fields(names) = &*layout else {
+        let RecordLayout::Fields(names, layers) = &*layout else {
             unreachable!()
         };
         let columns: Vec<_> = self
@@ -2630,36 +3075,51 @@ impl<'a> Data<'a> {
             .zip(names)
             .map(|((_, leaf), name)| (name.clone(), leaf.clone(), exact(leaf)))
             .collect();
-        let order = self.order.as_ref().map(|slots| {
-            slots
-                .iter()
-                .filter_map(|(key, bits)| {
-                    let (name, leaf, _) = &columns[self.fields.last_slot(key)?];
-                    Some((name.clone(), leaf.clone(), bits.clone()))
-                })
-                .collect()
-        });
-        (columns, order)
+        let (columns, insertion) = match layers {
+            Some(layers) => layers.resolve(self.rows, columns, |_| false),
+            None => (columns, None),
+        };
+        let Some(slots) = &self.order else {
+            return (columns, insertion);
+        };
+        let order = slots
+            .iter()
+            .filter_map(|(key, bits)| {
+                let slot = self.fields.last_slot(key)?;
+                let (name, leaf, _) = &columns[layers.as_ref().map_or(slot, |l| l.position(slot))];
+                Some((name.clone(), leaf.clone(), bits.clone()))
+            })
+            .collect();
+        (columns, Some(order))
     }
 }
 
 enum RecordLayout {
-    Fields(smallvec::SmallVec<[Symbol; 4]>),
+    Fields(smallvec::SmallVec<[Symbol; 4]>, Option<Box<FieldLayers>>),
     Layered(Box<[Key]>),
 }
 
 impl RecordLayout {
-    fn bind(fields: &layout::Fields<'_>) -> Self {
+    fn bind(fields: &layout::Fields<'_>, declaration: Option<IndependentFields>) -> Self {
         layout::count("record layout fields bound", fields.len());
-        if fields.iter().any(|(key, _)| key.contains('.')) {
+        let mut layers = None;
+        if declaration.is_none() && fields.len() >= 2 {
             let affected = overlaps(fields.iter().map(|(key, _)| key.as_ref()), true);
             if !affected.is_empty() {
-                return Self::Layered(
-                    affected
-                        .into_iter()
-                        .map(|key| Key::from(head(key)))
-                        .collect(),
-                );
+                // Repeated declarations alone have one winning payload
+                // per row. Only a parent and descendant require edits to
+                // a receiver in declaration order.
+                if affected.len() > 1 && !overlaps(affected.iter().copied(), false).is_empty() {
+                    return Self::Layered(
+                        affected
+                            .into_iter()
+                            .map(|key| Key::from(head(key)))
+                            .collect(),
+                    );
+                }
+                layers = Some(Box::new(FieldLayers::bind(
+                    fields.iter().map(|(key, _)| key.as_ref()),
+                )));
             }
         }
         Self::Fields(
@@ -2667,6 +3127,7 @@ impl RecordLayout {
                 .iter()
                 .map(|(key, _)| Symbol::from(key.as_ref()))
                 .collect(),
+            layers,
         )
     }
 }
@@ -2699,27 +3160,37 @@ fn dynamic_cells(values: &[Variable]) -> bool {
 }
 
 pub(super) fn contains_handles(leaf: &Leaf<'_>) -> bool {
-    if leaf.scalar() {
-        return false;
-    }
+    // Walk structural storage once, crossing item domains without
+    // carrying a parent's occurrence into its children. The narrower
+    // plain_lists() predicate deliberately stops at those boundaries.
     match leaf {
-        Leaf::Object(object) => *object
-            .handles
-            .get_or_init(|| object.receivers().any(contains_handles)),
+        Leaf::Object(object) => {
+            // Buffer contents are stable. A candidate that can lend a
+            // shell must consult its current directory on every visit.
+            *object.fixed_handles.get_or_init(|| {
+                object
+                    .receivers()
+                    .any(|field| !field.can_lend() && contains_handles(field))
+            }) || object
+                .receivers()
+                .any(|field| field.can_lend() && contains_handles(field))
+        }
         Leaf::Masked(mask) => contains_handles(mask.parts().0),
-        Leaf::Picked(pick) => contains_handles(pick.parts().0),
+        Leaf::Scattered(scatter) => contains_handles(scatter.source()),
+        Leaf::Picked(pick) => leaf.lent_selection() || contains_handles(pick.parts().0),
+        Leaf::Stitched(stitch) => {
+            leaf.lent_selection() || stitch.parts().0.iter().any(contains_handles)
+        }
         Leaf::Records(records) => records
-            .fields()
-            .iter()
-            .any(|(_, leaf, _)| contains_handles(leaf)),
-        Leaf::List(list) => contains_handles(&list.child),
+            .receivers()
+            .any(|(_, field, _)| contains_handles(field)),
+        Leaf::List(list) => list.has_lent_cells() || contains_handles(&list.child),
         Leaf::Input(input) => dynamic(input.column),
-        // A sparse hit may select an explicit null or an absent slot in
-        // an otherwise numeric column. Inspect its sources without asking
-        // the enclosing record list for materialized cells.
-        Leaf::Scattered(_) | Leaf::Stitched(_) | Leaf::Typed(_) => leaf.any_storage(dynamic),
+        Leaf::Typed(array) => dynamic(array.column()),
         Leaf::Any(values) => dynamic_cells(values),
-        _ => true,
+        // A declaration can replace handles. Avoid opening unrelated
+        // rows here. The selected probe examines the effective value.
+        Leaf::Dated(_) => true,
     }
 }
 
@@ -2888,6 +3359,85 @@ mod tests {
     use super::*;
     use crate::compiled::leaf::Records;
     use serde_json::json;
+
+    #[test]
+    fn projected_slots_distinguish_absence_from_receiver_construction() {
+        for width in [0, 5] {
+            let lookup = |names: &[&str], path: &str| {
+                let fields = names
+                    .iter()
+                    .map(|&name| (Key::from(name), Leaf::nulls(1)))
+                    .chain((0..width).map(|i| (format!("cold{i}").into(), Leaf::nulls(1))))
+                    .collect();
+                let Leaf::Object(object) = Object::record(Data::from_fields(1, fields)) else {
+                    unreachable!()
+                };
+                object.projected_slot(path)
+            };
+            assert_eq!(lookup(&["a.b"], "a.b"), Some(ObjectSlot::Stored(0)));
+            assert_eq!(lookup(&["a.b"], "a.c"), Some(ObjectSlot::Missing));
+            assert_eq!(
+                lookup(&["a.b"], &DotPath::escape("a.b")),
+                Some(ObjectSlot::Missing)
+            );
+            assert_eq!(lookup(&["a", "a"], "a"), None);
+            assert_eq!(lookup(&["a"], "a.b"), None);
+            assert_eq!(lookup(&["a.b"], "a"), None);
+            assert_eq!(lookup(&["a", "a.b"], "a"), None);
+            assert_eq!(lookup(&["a", "a.b"], "a.b"), None);
+            assert_eq!(lookup(&[""], "a"), None);
+            assert_eq!(lookup(&["a"], ""), None);
+        }
+    }
+
+    #[test]
+    fn array_roots_replace_even_equal_arrays_but_members_preserve_their_receiver() {
+        let old = Variable::from(json!([{"v":1}]));
+        let new = Variable::from(json!([{"v":1}]));
+        let previous = Data::whole(vec![old.clone(), old.clone()]);
+        let incoming = Data::whole(vec![new.clone(), new.clone()]);
+        let same =
+            |a: Variable, b: &Variable| Rc::ptr_eq(&a.as_array().unwrap(), &b.as_array().unwrap());
+        let left = previous.root().unwrap();
+        let right = incoming.root().unwrap();
+        let member =
+            Data::one("at".into(), left.clone()).patch(&Data::one("at".into(), right.clone()));
+        assert!(same(member.materialize_row(0).dot("at").unwrap(), &old));
+        let masked = Data::one("".into(), Leaf::masked(right.clone(), &Rc::from([1])));
+        assert!(!masked.array_root());
+        let mixed = previous.patch(&masked);
+        assert!(same(mixed.materialize_row(0), &new));
+        assert!(same(mixed.materialize_row(1), &old));
+        let records = Leaf::Records(Rc::new(Records::new(
+            2,
+            vec![0, 1, 1],
+            vec![3],
+            Vec::new(),
+            None,
+        )));
+        let arrays = Data::one("".into(), records.clone());
+        assert!(previous.patch(&arrays).root().unwrap().same(&records));
+        assert!(arrays.into_join().root().unwrap().same(&records));
+        for merged in [
+            previous.patch(&incoming),
+            Data::join(&[previous.clone(), incoming.clone()], false),
+            Data::join(std::slice::from_ref(&incoming), true),
+        ] {
+            let root = merged.root().unwrap();
+            assert!(root.same(right));
+            let mut returned = Data::from_fields(
+                2,
+                vec![("all".into(), root.clone()), ("also".into(), right.clone())],
+            );
+            returned.isolate_output(&[]);
+            let row = returned.materialize_row(0);
+            let array = row.dot("all").unwrap().as_array().unwrap();
+            array.borrow_mut()[0].dot_insert("v", json!(7).into());
+            assert_eq!(row.to_value()["also"][0]["v"], 7);
+            assert_eq!(returned.materialize_row(1).to_value()["all"][0]["v"], 1);
+            assert_eq!(new.to_value()[0]["v"], 1);
+        }
+    }
 
     #[test]
     fn structural_identity_follows_selected_record_slots_without_rebuilding_shells() {
@@ -3205,6 +3755,35 @@ mod tests {
             4
         );
         assert!(unchanged.same(&data.materialize_field("unrelated")));
+    }
+
+    #[test]
+    fn narrow_collect_declarations_share_long_symbols_but_keep_live_masks_and_order() {
+        let key = Key::from("long_collect_field_that_requires_shared_storage");
+        let tag = Key::from("tag");
+        let linked = IndependentFields::link([key.as_ref(), tag.as_ref()].into_iter()).unwrap();
+        let mut data = Data::from_fields(
+            2,
+            vec![(key.clone(), Leaf::nulls(2)), (tag.clone(), Leaf::nulls(2))],
+        );
+        for (at, value, mask) in [(0, 1, 1u64), (1, 2, 2), (0, 3, 3), (1, 4, 1)] {
+            if data.fields[at].0 != key {
+                data.fields.swap(0, 1);
+            }
+            let leaf = Leaf::Any(vec![Variable::from(json!(value)); 2].into());
+            *data.fields.leaf_mut(at) = Leaf::masked(leaf, &Rc::from([mask]));
+            layout::record();
+            let (fields, order) = data.collect_fields(Some(linked));
+            let log = layout::counts();
+            assert!(order.is_none());
+            assert_eq!(fields[at].0.as_str(), key.as_ref());
+            assert_eq!(fields[1 - at].0.as_str(), tag.as_ref());
+            assert_eq!(fields[at].2.as_ref(), &[mask]);
+            let row = mask.trailing_zeros() as usize;
+            assert_eq!(fields[at].1.materialize(row).to_value(), value);
+            assert_eq!(log.contains(&("record layout fields bound", 2)), value <= 2);
+            assert_eq!(log.contains(&("layout binding hit", 1)), value > 2);
+        }
     }
 
     #[test]

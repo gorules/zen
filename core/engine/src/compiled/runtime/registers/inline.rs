@@ -25,6 +25,9 @@ pub(in crate::compiled::runtime) struct Inline {
 struct SelectorBinding {
     path: Key,
     members: Option<bindings::Projection>,
+    // A replacing child may consume only list lengths at its first
+    // issue. Only these imports can cross a mixed selector as views.
+    lengths: Box<[Key]>,
     fields: layout::Site<Option<SelectorSource>>,
 }
 
@@ -67,12 +70,33 @@ impl SelectorBinding {
         let slots = match fields.as_ref()? {
             SelectorSource::Fields(slots) => slots,
             SelectorSource::Receiver { slot, start } => {
-                return Data::native_argument(
-                    &input.fields[*slot].1,
-                    &self.path[*start..],
-                    self.members.as_ref()?,
-                    selected,
+                let source = &input.fields[*slot].1;
+                let path = &self.path[*start..];
+                let direct = Data::native_argument(source, path, self.members.as_ref()?, selected);
+                if direct.is_some() || self.lengths.is_empty() || source.has_dating() {
+                    return direct;
+                }
+                let picked = selected.map(|at| source.borrow_rows(at));
+                let parent = Data::bind_member(
+                    picked.as_ref().unwrap_or(source),
+                    path,
+                    data::MemberUse::Length,
                 );
+                // A scalar or array can change a join or fault on the
+                // child read. Preserve both joins in the general caller.
+                let rows = parent.len();
+                if (0..rows).any(|row| parent.read().shape(row).irregular()) {
+                    return None;
+                }
+                let fields = self
+                    .lengths
+                    .iter()
+                    .map(|key| {
+                        let leaf = Data::bind_member(&parent, key, data::MemberUse::Length);
+                        (key.clone(), leaf)
+                    })
+                    .collect();
+                return Some(Data::from_fields(rows, fields));
             }
         };
         // Ranks belong to the live argument, never to a layout. Preserve
@@ -95,7 +119,7 @@ impl SelectorBinding {
                     let field = &input.fields[*slot].1;
                     (
                         key.clone(),
-                        selected.map_or_else(|| field.clone(), |at| field.pick(at)),
+                        selected.map_or_else(|| field.clone(), |at| field.borrow_rows(at)),
                     )
                 })
                 .collect();
@@ -197,7 +221,7 @@ impl<'p> Code<'p> {
             file.enter(
                 args,
                 &self.op(i).step,
-                self.normalized && call.forwarded,
+                call.dates.bind(self.normalized),
                 rows,
                 "inline child",
             );
@@ -217,12 +241,12 @@ impl Inline {
             }
             for pc in 0..functions[id].code.len() {
                 if let Some(body) = proof::Embedded::selected(&functions[id].code[pc].step) {
-                    let width = functions[body.target.0].code[body.range.start()]
-                        .block
-                        .as_ref()
-                        .expect("register child")
-                        .registers;
+                    let mut dates = std::mem::take(&mut functions[id].code[pc].step.dates);
+                    let first = &functions[body.target.0].code[body.range.start()];
+                    dates.registers(&first.step);
+                    let width = first.block.as_ref().expect("register child").registers;
                     let fun = &mut functions[id];
+                    fun.code[pc].step.dates = dates;
                     fun.scratch.registers = fun.scratch.registers.max(width);
                     let bindings::Binding::Call(call) = &mut fun.code[pc].step.binding else {
                         unreachable!("embedded call")
@@ -340,8 +364,18 @@ impl Inline {
                 let bindings::Binding::Call(call) = &outer[0].step.binding else {
                     unreachable!("inline call")
                 };
+                let Origin::Child { stage, .. } = origins[0] else {
+                    unreachable!("inline entry")
+                };
+                let lengths = match &stage.instruction(functions).step.action.op {
+                    Op::Compute(c) if c.program.independent_lengths() && !c.program.root() => {
+                        c.program.reads().map(Key::from).collect()
+                    }
+                    _ => Box::default(),
+                };
                 Box::new(SelectorBinding {
                     path: Key::from(path),
+                    lengths,
                     members: call
                         .arguments
                         .as_ref()
@@ -393,8 +427,10 @@ impl Inline {
                 }
             }
             let mut composed = alloc.finish(code);
-            // Only escaping or subsequently read physical columns need
-            // null deletion. The observer has its own raw result view.
+            // A replacing lexical consumer reads values only. Missing and
+            // explicit null supply the same Lane operand, and no incoming
+            // field escapes that issue. The observer applies the ending to
+            // its own view. Keep masks for projections and root reads.
             for (i, origin) in plan.origins.iter().enumerate() {
                 if !matches!(
                     origin,
@@ -404,6 +440,14 @@ impl Inline {
                     }
                 ) {
                     continue;
+                }
+                if i + 1 < plan.origins.len() {
+                    let next = &code.op(i + 1).step;
+                    if matches!(&next.action.op, Op::Compute(c)
+                        if !c.program.root() && c.program.reads().all(DotPath::plain))
+                    {
+                        continue;
+                    }
                 }
                 let Op::Compute(c) = &code.op(i).step.action.op else {
                     unreachable!()

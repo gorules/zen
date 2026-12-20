@@ -55,10 +55,10 @@ pub fn escape_seg(s: &str, out: &mut String) {
     }
 }
 
-pub fn to_ptr(path: &[Seg]) -> String {
+pub fn to_ptr(path: &[impl AsRef<str>]) -> String {
     let mut s = String::new();
     for p in path {
-        escape_seg(p, &mut s);
+        escape_seg(p.as_ref(), &mut s);
     }
     s
 }
@@ -355,7 +355,7 @@ pub(crate) fn hnum(d: &Decimal) -> u64 {
     hmix(hmix(m as u64, (m >> 64) as u64), n.scale() as u64 + 1)
 }
 
-fn hash_of(v: &Val) -> u64 {
+pub(crate) fn hash_of(v: &Val) -> u64 {
     match v {
         Val::Null => 1,
         Val::Bool(true) => 2,
@@ -455,9 +455,9 @@ struct Run {
     d: Option<Step>,
 }
 
-pub(crate) enum Packing<T, D> {
+pub(crate) enum Packing<T, D, Index = u32> {
     Runs(Vec<(T, usize, Option<D>)>),
-    Pick(Vec<T>, Vec<u32>),
+    Pick(Vec<T>, Vec<Index>),
 }
 
 pub(crate) type PackedInts = Packing<i64, i64>;
@@ -722,6 +722,47 @@ fn pack_ints_general(ints: &[i64]) -> Option<PackedInts> {
 }
 
 pub(crate) fn pack_array(items: &[Val], hashes: &[u64], lens: &[usize]) -> Option<Val> {
+    match pack_projected(items, hashes, lens, json_len)? {
+        Packing::Runs(runs) => {
+            let list = runs
+                .into_iter()
+                .map(|(key, n, d)| {
+                    let v = items[key].clone();
+                    match (d, n) {
+                        (Some(d), n) => Val::arr(vec![v, Val::int(n as i64), d]),
+                        (None, 1) => Val::arr(vec![v]),
+                        (None, n) => Val::arr(vec![v, Val::int(n as i64)]),
+                    }
+                })
+                .collect();
+            let mut o = Obj::with_capacity(1);
+            o.insert(Rc::from("$runs"), Val::arr(list));
+            Some(Val::obj(o))
+        }
+        Packing::Pick(values, at) => {
+            let mut o = Obj::with_capacity(2);
+            o.insert(
+                Rc::from("$pick"),
+                Val::arr(values.into_iter().map(|i| items[i].clone()).collect()),
+            );
+            o.insert(
+                Rc::from("at"),
+                Val::arr(at.into_iter().map(|i| Val::int(i as i64)).collect()),
+            );
+            Some(Val::obj(o))
+        }
+    }
+}
+
+// A fixed record layout can price and compare a tuple of leaves without
+// building the containing objects for every item. Restore the actual keys
+// on the selected representatives and sparse numeric steps only.
+pub(crate) fn pack_projected(
+    items: &[Val],
+    hashes: &[u64],
+    lens: &[usize],
+    mut step_len: impl FnMut(&Val) -> usize,
+) -> Option<Packing<usize, Val, usize>> {
     if items.len() < PACK_MIN {
         return None;
     }
@@ -827,7 +868,7 @@ pub(crate) fn pack_array(items: &[Val], hashes: &[u64], lens: &[usize]) -> Optio
     let mut values: Vec<usize> = Vec::new();
     let mut seen: HashMap<u64, usize> = HashMap::default();
     let mut clash: Vec<(u64, usize)> = Vec::new();
-    let mut at: Vec<usize> = Vec::with_capacity(len);
+    let mut at = Vec::with_capacity(len);
     for i in 0..len {
         let first = seen.get(&hashes[i]).copied();
         let k = match first {
@@ -860,7 +901,7 @@ pub(crate) fn pack_array(items: &[Val], hashes: &[u64], lens: &[usize]) -> Optio
                 + 4
                 + r.d
                     .as_ref()
-                    .map(|d| json_len(&step_val(d)) + 1)
+                    .map(|d| step_len(&step_val(d)) + 1)
                     .unwrap_or(0)
         })
         .sum::<usize>()
@@ -870,32 +911,14 @@ pub(crate) fn pack_array(items: &[Val], hashes: &[u64], lens: &[usize]) -> Optio
         + 16;
     let plain8 = plain as f64 * 0.8;
     if (runs_size as f64) < plain8 && runs_size <= pick_size {
-        let list = runs
-            .iter()
-            .map(|r| {
-                let v = items[r.key].clone();
-                match (&r.d, r.n) {
-                    (Some(d), n) => Val::arr(vec![v, Val::int(n as i64), step_val(d)]),
-                    (None, 1) => Val::arr(vec![v]),
-                    (None, n) => Val::arr(vec![v, Val::int(n as i64)]),
-                }
-            })
-            .collect();
-        let mut o = Obj::with_capacity(1);
-        o.insert(Rc::from("$runs"), Val::arr(list));
-        return Some(Val::obj(o));
+        return Some(Packing::Runs(
+            runs.into_iter()
+                .map(|r| (r.key, r.n, r.d.as_ref().map(step_val)))
+                .collect(),
+        ));
     }
     if (pick_size as f64) < plain8 {
-        let mut o = Obj::with_capacity(2);
-        o.insert(
-            Rc::from("$pick"),
-            Val::arr(values.iter().map(|&i| items[i].clone()).collect()),
-        );
-        o.insert(
-            Rc::from("at"),
-            Val::arr(at.iter().map(|&i| Val::int(i as i64)).collect()),
-        );
-        return Some(Val::obj(o));
+        return Some(Packing::Pick(values, at));
     }
     None
 }

@@ -1,5 +1,5 @@
 use super::records::nested::{Group, Source};
-use super::{Bits, ColumnBuilder, Leaf, Records};
+use super::{Bits, ColumnBuilder, Leaf, List, Records};
 use std::rc::Rc;
 use zen_expression::lane::{Column, Values};
 use zen_expression::Variable;
@@ -8,6 +8,7 @@ pub(crate) enum Json<'c, 'a> {
     Text(Column<'c>),
     Number(Column<'c>),
     List(&'c Records<'a>, Fields<'c, 'a>),
+    Items(&'c List<'a>, &'c super::views::Locations, Vec<Self>),
     Object(Fields<'c, 'a>),
     Other(&'c Leaf<'a>),
 }
@@ -74,7 +75,24 @@ impl<'c, 'a> Json<'c, 'a> {
         if let Leaf::Object(object) = leaf {
             return Json::Object(Fields::nested(object.group()));
         }
-        if let Leaf::Records(records) = leaf {
+        // The structural items still have their ordered member masks.
+        // Stored receivers must be read live, including edits through a
+        // different output field after publication.
+        if let Leaf::List(list) = leaf {
+            if list.has_lent_cells() {
+                return Json::Other(leaf);
+            }
+            if let Leaf::Stitched(items) = &list.child {
+                let (sources, rows) = items.parts();
+                if sources
+                    .iter()
+                    .any(|source| matches!(source, Leaf::Object(_)))
+                {
+                    return Json::Items(list, rows, sources.iter().map(Json::of).collect());
+                }
+            }
+        }
+        if let Some(records) = leaf.record_view() {
             let fields = if let Some(group) = records.nested() {
                 Fields::nested(group)
             } else {
@@ -127,6 +145,18 @@ impl<'c, 'a> Json<'c, 'a> {
                         continue;
                     }
                     fields.write(item, out);
+                }
+                out.push(b']');
+                true
+            }),
+            Json::Items(list, rows, sources) => list.range(row).map(|(start, end)| {
+                out.push(b'[');
+                let span = rows.span(start..end).expect("packed item span");
+                for (index, (piece, at)) in span.enumerate() {
+                    if index != 0 {
+                        out.push(b',');
+                    }
+                    sources[piece].write(at, out);
                 }
                 out.push(b']');
                 true

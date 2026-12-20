@@ -37,6 +37,7 @@ impl ColumnBuilder {
         sources: &[Leaf],
         located: impl ExactSizeIterator<Item = Option<(usize, usize)>>,
     ) -> Array {
+        crate::compiled::census::Census::domain("woven cells", located.len(), 0);
         let views: Vec<_> = sources.iter().map(Leaf::gather_source).collect();
         let mut builder = Self::with_capacity(located.len());
         for at in located {

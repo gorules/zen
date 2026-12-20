@@ -18,7 +18,8 @@ use crate::lane::mask::{LaneSet, Lanes};
 use crate::lane::ops::Ops;
 use crate::lane::output::Item;
 use crate::lane::program::{
-    Binary, Const, FetchProjection, Input, Kind, NumCmp, ObjectKey, Op, Operand, Program, Reg,
+    Binary, Const, FetchProjection, Input, Kind, NumCmp, ObjectKey, Op, Operand, Program,
+    RecordQuery, Reg,
 };
 use crate::lane::scaled::Scaled;
 use crate::lane::RecordBinding;
@@ -300,19 +301,6 @@ impl Executor {
         out
     }
 
-    pub fn run<M: LaneSet>(
-        program: &Program,
-        frames: &mut [Frame<M>],
-        ctx: &mut Context,
-        rows: &[u32],
-    ) {
-        let Some((frame, _)) = frames.split_first_mut() else {
-            return;
-        };
-        Self::enter(program, frame, rows, None);
-        Self::execute(program, frames, ctx);
-    }
-
     pub(super) fn run_dense<M: LaneSet>(
         program: &Program,
         frames: &mut [Frame<M>],
@@ -322,18 +310,50 @@ impl Executor {
         let Some(frame) = frames.first_mut() else {
             return;
         };
-        frame.prepare(program, width);
-        frame.rows.extend(0..width as u32);
-        frame.dense = true;
+        Self::enter_dense(program, frame, width);
         Self::execute(program, frames, ctx);
     }
 
-    pub fn enter_top<M: LaneSet>(program: &Program, frame: &mut Frame<M>, rows: &[u32]) {
-        Self::enter(program, frame, rows, None);
+    pub(super) fn enter_dense<M: LaneSet>(program: &Program, frame: &mut Frame<M>, width: usize) {
+        frame.prepare(program, width);
+        frame.rows.extend(0..width as u32);
+        frame.dense = true;
+    }
+
+    // Bind selected rows in the frame itself. Keep arbitrary order and
+    // repetitions, including a single nonzero source row.
+    pub(super) fn run_selected<M: LaneSet>(
+        program: &Program,
+        frames: &mut [Frame<M>],
+        ctx: &mut Context,
+        rows: &[usize],
+    ) {
+        let Some(frame) = frames.first_mut() else {
+            return;
+        };
+        Self::enter_rows(program, frame, rows.iter().map(|&row| row as u32), true);
+        Self::execute(program, frames, ctx);
     }
 
     pub fn execute_top<M: LaneSet>(program: &Program, frames: &mut [Frame<M>], ctx: &mut Context) {
         Self::execute(program, frames, ctx);
+    }
+
+    fn enter_rows<M: LaneSet>(
+        program: &Program,
+        frame: &mut Frame<M>,
+        rows: impl ExactSizeIterator<Item = u32>,
+        top: bool,
+    ) {
+        frame.prepare(program, rows.len());
+        frame.rows.extend(rows);
+        frame.dense = top
+            && frame
+                .rows
+                .iter()
+                .zip(0u32..)
+                .fold(0u32, |acc, (r, i)| acc | (r ^ i))
+                == 0;
     }
 
     pub(super) fn enter<M: LaneSet>(
@@ -342,20 +362,32 @@ impl Executor {
         rows: &[u32],
         parent: Option<Parent<M>>,
     ) {
-        frame.prepare(program, rows.len());
-        frame.rows.extend_from_slice(rows);
-        frame.dense = parent.is_none()
-            && rows
-                .iter()
-                .zip(0u32..)
-                .fold(0u32, |acc, (r, i)| acc | (r ^ i))
-                == 0;
+        Self::enter_rows(program, frame, rows.iter().copied(), parent.is_none());
         if let Some((parent, parents, imports)) = parent {
             frame.parents.clear();
             frame.parents.extend_from_slice(parents);
             for (from, to) in imports {
                 for (lane, p) in parents.iter().enumerate() {
                     frame.import(*to, lane, parent, *from, *p as usize);
+                }
+            }
+        }
+    }
+
+    fn observe_record<M: LaneSet>(
+        query: RecordQuery,
+        view: &dyn crate::lane::RecordView,
+        dst: Reg,
+        active: M,
+        frame: &mut Frame<M>,
+        base: usize,
+    ) {
+        match query {
+            RecordQuery::Type => frame.fill_text(dst, active, "object"),
+            RecordQuery::Keys => {
+                for lane in Lanes::of(active) {
+                    let row = base + frame.rows[lane] as usize;
+                    frame.set(dst, lane, Variable::from_array(view.keys(row)));
                 }
             }
         }
@@ -554,14 +586,34 @@ impl Executor {
                             continue;
                         }
                     }
-                    Op::LoadCall(c)
-                        if matches!(c.kind, FunctionKind::Internal(InternalFunction::Keys)) =>
+                    // A record view is dense and the site proof only admits
+                    // LoadEq against null. Missing and nullable inputs keep
+                    // the ordinary column or scope implementation.
+                    Op::LoadEq { site, dst, not, .. }
+                        if matches!(ctx.record(*site), Some(RecordBinding::View(_))) =>
                     {
-                        if let Some(RecordBinding::View(view)) = ctx.record(c.site) {
-                            for lane in Lanes::of(active) {
-                                let row = ctx.base + frame.rows[lane] as usize;
-                                frame.set(c.dst, lane, Variable::from_array(view.keys(row)));
+                        frame.fill_bool(*dst, active, *not);
+                        continue;
+                    }
+                    Op::LoadCall(c) => {
+                        if let Some(query) = c.query {
+                            if let Some(RecordBinding::View(view)) = ctx.record(c.site) {
+                                Self::observe_record(query, view, c.dst, active, frame, ctx.base);
+                                continue;
                             }
+                        }
+                    }
+                    Op::GuardedRecord {
+                        site,
+                        query,
+                        out,
+                        skip,
+                        ..
+                    } => {
+                        if let Some(RecordBinding::View(view)) = ctx.record(*site) {
+                            frame.views.retain(|r| *r != *out);
+                            Self::observe_record(*query, view, *out, active, frame, ctx.base);
+                            steps = steps.as_slice()[*skip..].iter();
                             continue;
                         }
                     }
@@ -1143,8 +1195,12 @@ impl Executor {
             } => {
                 Self::split_at(*dst, *src, separator, *index, active, f);
             }
-            Op::IndexSource { dst, load, site } => match ctx.column(*site) {
-                Some(Some(column)) if column.items().is_some() => {}
+            Op::IndexSource { dst, load, site }
+            | Op::GuardedRecord {
+                dst, load, site, ..
+            } => match ctx.column(*site) {
+                Some(Some(column))
+                    if matches!(op, Op::IndexSource { .. }) && column.items().is_some() => {}
                 Some(_) => Self::column_load(site, dst, active, f, ctx),
                 None => match load {
                     crate::lane::program::Load::Env(key) => {

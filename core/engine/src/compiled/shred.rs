@@ -3,7 +3,7 @@ use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf};
 use crate::compiled::output::OutputColumn;
 use std::rc::Rc;
 use std::sync::Arc;
-use zen_expression::lane::{Column, Dictionary, Scaled, Values};
+use zen_expression::lane::{Column, Scaled, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 
@@ -32,6 +32,14 @@ pub(crate) struct Shelved {
 }
 
 type Fields = Vec<(Arc<str>, Leaf<'static>)>;
+
+// A singleton keeps its exact Variable even for wide decimals. Carry the
+// distinction available while flattening until the leaf is constructed.
+enum SingleField {
+    Scalar,
+    Vacant,
+    Opaque,
+}
 
 thread_local! {
     static SPARE: std::cell::RefCell<(Fields, String)> =
@@ -108,6 +116,14 @@ impl Members {
             slots: None,
             row: 0,
         }
+    }
+
+    // Reserve the same ordinal as an empty object, but keep the shell's
+    // absence separate from the presence of every individual field.
+    pub fn push_null(&mut self, nulls: &mut Option<Vec<u64>>) {
+        let bits = nulls.get_or_insert_with(|| vec![0; self.fields.rows.div_ceil(64)]);
+        Bits::on(bits, self.row);
+        self.row += 1;
     }
 
     // The opener supplies immediate, plain fields in declaration order.
@@ -449,12 +465,21 @@ impl Shredder {
     }
 
     pub(crate) fn row(input: &Variable) -> Shelved {
-        Self::named_row(input, &[])
+        // Policy schemas prepare their own fields from the original values.
+        Self::single(input, &[], |_| {})
     }
 
-    // The caller can lend names. Only the current object supplies the
-    // fields and their order, including when an ancestor changes shape.
+    // A graph needs source-text dates at entry. Only an opaque leaf can
+    // contain one. The supplied names never carry facts about past values.
     pub(super) fn named_row(input: &Variable, names: &[Arc<str>]) -> Shelved {
+        Self::single(input, names, Normalizer::input)
+    }
+
+    fn single(
+        input: &Variable,
+        names: &[Arc<str>],
+        prepare: impl Fn(&mut Leaf<'static>),
+    ) -> Shelved {
         let mut present: Option<Rc<[u64]>> = None;
         let (mut fields, mut path) = SPARE
             .try_with(|spare| {
@@ -471,19 +496,24 @@ impl Shredder {
         if path.capacity() == 0 {
             path.reserve(Self::ROW_PATH);
         }
-        Self::flat(
-            input,
-            &mut path,
-            true,
-            &mut |path: &str, value: Variable| {
-                let key = names
-                    .get(fields.len())
-                    .filter(|k| k.as_ref() == path)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::from(path));
-                fields.push((key, Self::lone(value, &mut present)));
-            },
-        );
+        Self::flat(input, &mut path, true, &mut |path, value, kind| {
+            let key = names
+                .get(fields.len())
+                .filter(|k| k.as_ref() == path)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(path));
+            let mut leaf = Leaf::Any(Rc::from([value]));
+            match kind {
+                SingleField::Scalar => {}
+                SingleField::Vacant => {
+                    leaf = Leaf::masked(leaf, present.get_or_insert_with(|| Rc::from([1u64])));
+                }
+                // Preparation only replaces the emitted leaf. The
+                // original row retains all handles during traversal.
+                SingleField::Opaque => prepare(&mut leaf),
+            }
+            fields.push((key, leaf));
+        });
         let _ = SPARE.try_with(|spare| {
             if let Ok(mut spare) = spare.try_borrow_mut() {
                 if path.capacity() <= Self::ROW_SPARE * 8 {
@@ -498,28 +528,25 @@ impl Shredder {
     const ROW_PATH: usize = 64;
     const ROW_SPARE: usize = 256;
 
-    fn lone(value: Variable, present: &mut Option<Rc<[u64]>>) -> Leaf<'static> {
-        match Self::vacant(&value) {
-            true => Leaf::masked(
-                Leaf::Any(Rc::from([value])),
-                present.get_or_insert_with(|| Rc::from([1u64])),
-            ),
-            false => Leaf::Any(Rc::from([value])),
-        }
-    }
-
-    fn flat(value: &Variable, path: &mut String, root: bool, out: &mut impl FnMut(&str, Variable)) {
+    fn flat(
+        value: &Variable,
+        path: &mut String,
+        root: bool,
+        out: &mut impl FnMut(&str, Variable, SingleField),
+    ) {
         match value {
             Variable::Object(map) => {
                 // Once a nested receiver is shared, splitting its properties
                 // would erase the identity needed by a later alias write.
-                if !root && Rc::strong_count(map) > 1 {
-                    out(path, value.clone());
+                let shared = !root && Rc::strong_count(map) > 1;
+                let map = map.borrow();
+                if !root && map.is_empty() {
+                    out(path, value.clone(), SingleField::Vacant);
                     return;
                 }
-                let map = map.borrow();
-                if (map.is_empty() && !root) || map.iter().any(|(key, _)| !DotPath::plain(key)) {
-                    out(path, value.clone());
+                if shared || map.iter().any(|(key, _)| !DotPath::plain(key)) {
+                    drop(map);
+                    out(path, value.clone(), SingleField::Opaque);
                     return;
                 }
                 let base = path.len();
@@ -533,7 +560,13 @@ impl Shredder {
                 }
             }
             Variable::Null if root => {}
-            other => out(path, other.clone()),
+            Variable::Null => out(path, Variable::Null, SingleField::Vacant),
+            Variable::Bool(_) | Variable::Number(_) | Variable::String(_) => {
+                out(path, value.clone(), SingleField::Scalar);
+            }
+            Variable::Array(_) | Variable::Dynamic(_) => {
+                out(path, value.clone(), SingleField::Opaque);
+            }
         }
     }
 
@@ -638,31 +671,19 @@ impl Shredder {
     }
 }
 
-impl Leaf<'_> {
-    // Both date conversion and receiver identity need to recognize
-    // opaque storage. This is a descriptor check, including on views.
-    // Only a selected value can tell us what a dynamic cell contains.
-    pub(crate) fn dynamic_storage(&self) -> bool {
-        self.has_dating() || self.any_storage(|col| Normalizer::dynamic(&col, |_| true))
-    }
-}
-
 impl Normalizer {
     // Preserve the external handle, including its cached physical descriptor
     // and validity, unless this invocation actually changes representation.
     pub(crate) fn input(leaf: &mut Leaf<'_>) {
+        if let Some(value) = leaf.source_dates("source date conversion") {
+            *leaf = value;
+            return;
+        }
         let Leaf::Input(external) = leaf else {
-            Self::normalize(leaf);
             return;
         };
         let (column, rows) = (external.column, external.rows);
-        if let Some(value) = Self::source_dates(column, rows) {
-            *leaf = match leaf.presence(rows) {
-                Some(bits) => Leaf::masked(value, &bits.into()),
-                None => value,
-            };
-            crate::compiled::census::Census::domain("source date conversion", rows, 0);
-        } else if let Some(validated) = Self::validated(column, rows) {
+        if let Some(validated) = Self::validated(column, rows) {
             *leaf = Leaf::input(validated, rows);
             crate::compiled::census::Census::domain("validated text input", rows, 0);
         } else {
@@ -677,187 +698,20 @@ impl Normalizer {
     }
 
     pub(crate) fn normalize(leaf: &mut Leaf<'_>) {
-        let input = Self::child(leaf.clone());
-        if !leaf.same(&input) {
-            crate::compiled::census::Census::domain("child date conversion", leaf.len(), 0);
+        if let Some(input) = leaf.source_dates("child date conversion") {
             *leaf = input;
         }
     }
 
-    // A schema belongs to the decision that declared it. At the next
-    // decision boundary, expose the original text of converted dates.
-    // A forwarded, already normalized input bypasses this at the call.
-    // Hand-built programs can also supply external dynamic cells directly.
-    pub(crate) fn child<'a>(leaf: Leaf<'a>) -> Leaf<'a> {
-        match &leaf {
-            Leaf::Input(input) => {
-                if let Some(value) = Self::source_dates(input.column, input.rows) {
-                    return match leaf.presence(input.rows) {
-                        Some(bits) => Leaf::masked(value, &bits.into()),
-                        None => value,
-                    };
-                }
-            }
-            Leaf::Any(_) | Leaf::Typed(_) => {
-                if let Some(converted) = Self::source_dates(leaf.materialize_column(), leaf.len()) {
-                    return converted;
-                }
-            }
-            Leaf::Masked(masked) => {
-                let (value, bits) = masked.parts();
-                let input = Self::child(value.clone());
-                if !input.same(value) {
-                    return Leaf::masked(input, bits);
-                }
-            }
-            Leaf::Dated(dated) => return Self::child(dated.dense().clone()),
-            Leaf::List(list) => {
-                let child = Self::child(list.child.clone());
-                if !child.same(&list.child) {
-                    return crate::compiled::leaf::List::leaf(
-                        child,
-                        list.offsets.clone(),
-                        list.valid.clone(),
-                    );
-                }
-            }
-            Leaf::Records(records) => {
-                if let Some(mapped) = records.map_fields(Self::child) {
-                    return Leaf::Records(Rc::new(mapped));
-                }
-            }
-            Leaf::Object(object) => {
-                if let Some(mapped) = object.map_fields(Self::child) {
-                    return mapped;
-                }
-            }
-            Leaf::Picked(_) | Leaf::Stitched(_) | Leaf::Scattered(_) => {
-                // Mapped calls can visit one ordinal at a time. Inspect only
-                // this wave, never every item in the original list per wave.
-                let lazy = leaf.has_dating();
-                if !lazy {
-                    if !leaf.any_storage(|col| Self::dynamic(&col, |_| true)) {
-                        return leaf;
-                    }
-                    if let Some(records) = leaf.records() {
-                        return match records.map_fields(Self::child) {
-                            Some(mapped) => Leaf::Records(Rc::new(mapped)),
-                            None => leaf,
-                        };
-                    }
-                }
-                // A selected declaration must not force the whole backing
-                // column even when the selected values are all null.
-                let mut rows = 0..leaf.len();
-                let convert = lazy || rows.any(|row| DeclaredDates::dated(&leaf.materialize(row)));
-                crate::compiled::census::Census::domain(
-                    "child date rows inspected",
-                    leaf.len() - rows.len(),
-                    0,
-                );
-                if convert {
-                    let values = Leaf::Any(
-                        (0..leaf.len())
-                            .map(|row| Self::original(leaf.materialize(row)))
-                            .collect(),
-                    );
-                    let present = Bits::of(leaf.len(), |row| leaf.present_at(row));
-                    if !Bits::full(&present, 0, leaf.len()) {
-                        return Leaf::masked(values, &present.into());
-                    }
-                    return values;
-                }
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn child<'a>(mut leaf: Leaf<'a>) -> Leaf<'a> {
+        Self::normalize(&mut leaf);
         leaf
     }
 
     pub(crate) fn original(value: Variable) -> Variable {
         DeclaredDates::prepare(&value, None, zen_expression::context::Timezone::UTC)
             .unwrap_or(value)
-    }
-
-    fn source_dates<'a>(column: Column<'_>, rows: usize) -> Option<Leaf<'a>> {
-        let dated = DeclaredDates::dated;
-        let nested = match column.values {
-            Values::Any(values) => {
-                let mut cells = values.iter().take(rows);
-                let result = cells.any(dated);
-                crate::compiled::census::Census::domain(
-                    "date source cells inspected",
-                    values.len().min(rows) - cells.len(),
-                    0,
-                );
-                result
-            }
-            Values::List {
-                child: Dictionary::Any(values),
-                ..
-            }
-            | Values::Dict {
-                values: Dictionary::Any(values),
-                ..
-            } => values.iter().any(dated),
-            Values::Struct { .. }
-            | Values::List {
-                child: Dictionary::Column(_),
-                ..
-            }
-            | Values::Dict {
-                values: Dictionary::Column(_),
-                ..
-            } => {
-                // The descriptor can contain unselected items. Inspect logical
-                // rows only after finding a possible source-text date.
-                Self::dynamic(&column, |values| values.iter().any(dated))
-                    && (0..rows)
-                        .any(|row| dated(&crate::compiled::leaf::materialize_native(column, row)))
-            }
-            _ => false,
-        };
-        match nested {
-            true => Some(Leaf::Any(
-                (0..rows)
-                    .map(|row| {
-                        Self::original(crate::compiled::leaf::materialize_native(column, row))
-                    })
-                    .collect(),
-            )),
-            false => None,
-        }
-    }
-
-    // Only dynamic leaves can retain a date's original spelling. Looking
-    // through the physical schema avoids reconstructing every nested array
-    // or record merely to decide whether a conversion could be necessary.
-    fn dynamic(root: &Column<'_>, check: impl Fn(&[Variable]) -> bool) -> bool {
-        let mut pending: smallvec::SmallVec<[&Column<'_>; 8]> = smallvec::smallvec![root];
-        while let Some(column) = pending.pop() {
-            match column.values {
-                Values::Struct { fields, .. } => {
-                    pending.extend(fields.iter().map(|(_, field)| field))
-                }
-                Values::List {
-                    child: Dictionary::Column(next),
-                    ..
-                }
-                | Values::Dict {
-                    values: Dictionary::Column(next),
-                    ..
-                } => pending.push(next),
-                Values::Any(values)
-                | Values::List {
-                    child: Dictionary::Any(values),
-                    ..
-                }
-                | Values::Dict {
-                    values: Dictionary::Any(values),
-                    ..
-                } if check(values) => return true,
-                _ => {}
-            }
-        }
-        false
     }
 
     fn validated<'a>(column: Column<'a>, rows: usize) -> Option<Column<'a>> {

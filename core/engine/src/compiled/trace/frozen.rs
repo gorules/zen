@@ -1,6 +1,6 @@
 //! Split only at complete wire records. Explicit portions (including custom
 //! values) are written once on the originating thread. Deferred portions
-//! contain immutable scalar edits and source coordinates only. No receiver,
+//! contain immutable cells, wire fragments and source coordinates only. No receiver,
 //! borrowed column, VM state or local handle escapes the invocation.
 use super::chain::Series;
 use super::rows::RowWriter;
@@ -20,6 +20,17 @@ pub(super) struct Pending(Vec<(usize, Part)>);
 
 impl Pending {
     pub fn push(&mut self, at: usize, part: Part) {
+        if cfg!(test) || Census::on() {
+            let count = match &part {
+                Part::Root(series) => series.children(),
+                Part::Children { calls, .. } => {
+                    calls.len() + calls.iter().map(Series::children).sum::<usize>()
+                }
+            };
+            if count > 0 {
+                Census::domain("trace deferred children", count, size_of::<Series>());
+            }
+        }
         self.0.push((at, part));
     }
 

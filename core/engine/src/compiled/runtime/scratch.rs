@@ -45,6 +45,8 @@ pub(super) fn reserve<T>(
     if width > values.capacity() {
         values.reserve_exact(width);
         Census::movement(allocated, width, values.capacity() * size_of::<T>());
+        #[cfg(test)]
+        super::inspect::column(super::inspect::ColumnEvent::Domain(allocated, width));
     } else if width != 0 {
         Census::domain(reused, width, 0);
     }
@@ -237,7 +239,7 @@ impl Bound {
     pub(super) fn specialized_over<'d>(
         columns: &Columns<'_>,
         program: &Expression,
-        descriptor: impl Fn(usize) -> Option<&'d super::Descriptor>,
+        descriptor: impl Fn(usize) -> Option<super::ItemLayout<'d>>,
     ) -> Option<Rc<LaneProgram>> {
         let lane = program.lane();
         let source = lane.program();

@@ -9,6 +9,7 @@ pub struct OutputColumn<'a>(
     pub(crate) Leaf<'a>,
     std::cell::OnceCell<Option<Vec<u64>>>,
     Publication,
+    std::cell::OnceCell<Option<Box<Leaf<'a>>>>,
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,12 +30,19 @@ enum Part {
     Branch(Box<str>, Vec<Part>),
 }
 
-pub(crate) struct Layout(BoundLayout<Option<Vec<Part>>>);
+struct Paths {
+    parts: Vec<Part>,
+    // If a parent recurs after a sibling, its first visible child
+    // determines insertion order. Only the presence bits vary by row.
+    first: Vec<usize>,
+}
+
+pub(crate) struct Layout(BoundLayout<Option<Paths>>);
 
 impl Layout {
     pub(crate) fn new(columns: &[(Arc<str>, OutputColumn)]) -> Self {
         thread_local! {
-            static JSON: LayoutSite<Option<Vec<Part>>> = LayoutSite::default();
+            static JSON: LayoutSite<Option<Paths>> = LayoutSite::default();
         }
         Layout(JSON.with(|site| {
             site.for_names(columns.iter().map(|(name, _)| name), || {
@@ -47,7 +55,13 @@ impl Layout {
                     .map(|(path, _)| path.split('.').collect())
                     .collect();
                 let all: Vec<usize> = (0..paths.len()).collect();
-                Self::parts(&paths, &all, 0)
+                let mut first = Vec::new();
+                let parts = Self::parts(&paths, &all, 0, &mut first)?;
+                // Multiple returns to a group, including a nested one,
+                // can depend on the same first field. Guard it once per row.
+                first.sort_unstable();
+                first.dedup();
+                Some(Paths { parts, first })
             })
         }))
     }
@@ -58,29 +72,40 @@ impl Layout {
         text.into_boxed_str()
     }
 
-    fn parts(paths: &[Vec<&str>], items: &[usize], depth: usize) -> Option<Vec<Part>> {
-        let mut parts: Vec<Part> = Vec::new();
-        let mut seen = ahash::HashSet::default();
-        let mut start = 0;
-        while start < items.len() {
-            let key = *paths[items[start]].get(depth)?;
-            let end = (start..items.len())
-                .find(|&at| paths[items[at]].get(depth) != Some(&key))
-                .unwrap_or(items.len());
-            if !seen.insert(key) {
-                return None;
+    fn parts(
+        paths: &[Vec<&str>],
+        items: &[usize],
+        depth: usize,
+        first: &mut Vec<usize>,
+    ) -> Option<Vec<Part>> {
+        let mut groups = Vec::<smallvec::SmallVec<[usize; 1]>>::new();
+        let mut seen = ahash::HashMap::default();
+        let mut previous = None;
+        for &index in items {
+            let key = *paths[index].get(depth)?;
+            let slot = *seen.entry(key).or_insert_with(|| {
+                groups.push(smallvec::SmallVec::new());
+                groups.len() - 1
+            });
+            let group = &mut groups[slot];
+            if !group.is_empty() && previous != Some(slot) {
+                first.push(group[0]);
             }
-            let group = &items[start..end];
+            group.push(index);
+            previous = Some(slot);
+        }
+        let mut parts = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let key = paths[group[0]][depth];
             let leaf = group.iter().any(|&index| paths[index].len() == depth + 1);
-            match (leaf, group) {
+            match (leaf, group.as_slice()) {
                 (true, [index]) => parts.push(Part::Leaf(Self::label(key), *index)),
                 (true, _) => return None,
                 (false, _) => parts.push(Part::Branch(
                     Self::label(key),
-                    Self::parts(paths, group, depth + 1)?,
+                    Self::parts(paths, group, depth + 1, first)?,
                 )),
             }
-            start = end;
         }
         Some(parts)
     }
@@ -134,7 +159,7 @@ impl Layout {
     pub(crate) fn cells<'c, 'a>(columns: &'c [(Arc<str>, OutputColumn<'a>)]) -> Vec<Json<'c, 'a>> {
         columns
             .iter()
-            .map(|(_, column)| Json::of(&column.0))
+            .map(|(_, column)| Json::of(column.view()))
             .collect()
     }
 
@@ -163,12 +188,17 @@ impl Layout {
         held: &mut Variable,
     ) {
         match &*self.0 {
-            Some(parts) => {
+            Some(paths)
+                if paths.first.iter().all(|&index| match &present[index] {
+                    Presence::Exact(bits) => bits.is_none_or(|bits| Bits::get(bits, row)),
+                    Presence::Values => false,
+                }) =>
+            {
                 out.push(b'{');
-                Self::fill(parts, cells, present, row, out);
+                Self::fill(&paths.parts, cells, present, row, out);
                 out.push(b'}');
             }
-            None => {
+            _ => {
                 let value = OutputColumn::row(columns, row);
                 let _ = serde_json::to_writer(&mut *out, &value);
                 *held = value;
@@ -203,15 +233,23 @@ impl<'a> OutputColumn<'a> {
         (path.into(), column)
     }
 
+    // Keep publication proportional to the parent selection. Child routes
+    // are shared by field readers and encoders only when one requests them.
+    fn view(&self) -> &Leaf<'a> {
+        self.3
+            .get_or_init(|| self.0.joined_output().map(Box::new))
+            .as_deref()
+            .unwrap_or(&self.0)
+    }
+
     pub fn column(&self) -> Column<'_> {
-        self.0.materialize_column()
+        self.0
+            .object_column()
+            .unwrap_or_else(|| self.0.materialize_column())
     }
 
     pub fn records(&self) -> Option<RecordsView<'_>> {
-        let records = match &self.0 {
-            Leaf::Records(records) => records,
-            _ => return None,
-        };
+        let records = self.view().record_view()?;
         Some(RecordsView {
             offsets: records.offsets(),
             valid: records.validity().to_vec(),
@@ -261,7 +299,7 @@ impl<'a> OutputColumn<'a> {
             } else {
                 None
             };
-            let leaves: Vec<_> = pieces.iter().map(|c| c.0.clone()).collect();
+            let leaves: Vec<_> = pieces.iter().map(|c| c.view().clone()).collect();
             let leaf = crate::compiled::leaf::Records::concatenate(&leaves, &located)
                 .unwrap_or_else(|| Leaf::stitched(leaves, located.clone()));
             columns.push((key.clone(), Self::bound(leaf, presence, column.2)));
@@ -274,6 +312,7 @@ impl<'a> OutputColumn<'a> {
             leaf,
             std::cell::OnceCell::new(),
             Publication::Path { keep_null: true },
+            std::cell::OnceCell::new(),
         )
     }
 
@@ -295,7 +334,7 @@ impl<'a> OutputColumn<'a> {
     fn bound(leaf: Leaf<'a>, presence: Option<std::rc::Rc<[u64]>>, mode: Publication) -> Self {
         let known = std::cell::OnceCell::new();
         let _ = known.set(presence.map(|bits| bits.to_vec()));
-        OutputColumn(leaf, known, mode)
+        OutputColumn(leaf, known, mode, std::cell::OnceCell::new())
     }
 
     fn whole(&self, path: &str) -> bool {
@@ -513,6 +552,24 @@ fn output_binds_labels_without_caching_cells_or_mutable_column_order() {
             .count(),
         2
     );
+}
+
+#[test]
+fn recurring_output_groups_check_each_leading_field_once() {
+    let mut columns = Vec::new();
+    for i in 0..128 {
+        for group in ["team.player", "probe", "team.rank"] {
+            let path = format!("{group}.k{i}");
+            let value = Variable::from(serde_json::json!(i));
+            columns.push((
+                Arc::from(path),
+                OutputColumn::exact(Leaf::Any(vec![value].into())),
+            ));
+        }
+    }
+    let layout = Layout::new(&columns);
+    // Both team and team.player depend on column zero.
+    assert_eq!(layout.0.as_ref().unwrap().first, [0, 1, 2]);
 }
 
 #[test]

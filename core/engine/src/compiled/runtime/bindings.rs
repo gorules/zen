@@ -16,6 +16,51 @@ pub(super) struct Projection {
     selectors: Vec<Key>,
 }
 
+// Named item fields shadow the entire local name. Only the other
+// operands belong to the parent domain. Keep diagnostic-only reads
+// off the ordinary binding, including for a lazily demanded writer.
+#[derive(Default)]
+pub(super) struct MemberInputs {
+    parents: Projection,
+    enhanced: Option<Box<Projection>>,
+}
+
+impl MemberInputs {
+    pub fn link(step: &Step, member: &proof::Member) -> Self {
+        let mut inputs = Self::default();
+        step.action.op.expressions(|p, _| {
+            for key in p.reads() {
+                inputs.read(member, key);
+            }
+        });
+        inputs.observe(member, &step.observation);
+        inputs
+    }
+
+    pub fn read(&mut self, member: &proof::Member, key: &str) {
+        if !DotPath::under(key, member.name()) {
+            self.parents.add(key);
+        }
+    }
+
+    pub fn observe(&mut self, member: &proof::Member, observation: &Observation) {
+        for key in observation.operands().into_iter().flatten() {
+            if !DotPath::under(key, member.name()) && !self.parents.covers(key) {
+                self.enhanced
+                    .get_or_insert_with(|| Box::new(self.parents.clone()))
+                    .add(key);
+            }
+        }
+    }
+
+    pub fn fields(&self, enhanced: bool) -> &Projection {
+        self.enhanced
+            .as_deref()
+            .filter(|_| enhanced)
+            .unwrap_or(&self.parents)
+    }
+}
+
 impl Projection {
     pub(super) fn add(&mut self, key: &str) {
         if !self.paths.contains(key) {
@@ -603,7 +648,7 @@ impl Signature {
             match &step.action.op {
                 Op::Compute(c) if !c.outputs.is_empty() => c.outputs.clone(),
                 Op::Lookup(t) if t.mode == lookup::Mode::First => {
-                    t.outputs.iter().map(|(key, _)| key.clone()).collect()
+                    t.outputs().iter().map(|(key, _)| key.clone()).collect()
                 }
                 Op::Choose(c) => vec![c.output.clone()?],
                 Op::Assert(a) => vec![a.output.clone()],
@@ -788,14 +833,22 @@ impl ItemDemand {
         input
     }
 
-    fn reads(action: &Action, proof: &proof::Operation) -> Option<Projection> {
+    fn reads(
+        action: &Action,
+        proof: &proof::Operation,
+        observation: Option<&Observation>,
+    ) -> Option<Projection> {
         match &action.op {
+            Op::Lookup(t) if t.mode == lookup::Mode::Ordered => return None,
             Op::Compute(_) | Op::Assert(_) | Op::Lookup(_) => {}
             Op::Choose(c) if c.output.is_some() => {}
             _ => return None,
         }
         let mut items = Projection::default();
         items.inputs(action, proof)?;
+        if let Some(observation) = observation {
+            items.observation(observation)?;
+        }
         Some(items)
     }
 
@@ -803,12 +856,11 @@ impl ItemDemand {
         if matches!(&step.action.op, Op::Lookup(t) if t.mode == lookup::Mode::Ordered) {
             return None;
         }
-        let projected = Self::reads(&step.action, &step.proof).and_then(|mut items| {
-            if enhanced {
-                items.observation(&step.observation)?;
-            }
-            Some(items)
-        });
+        let projected = Self::reads(
+            &step.action,
+            &step.proof,
+            enhanced.then_some(&step.observation),
+        );
         if let Some(Selector::List { fields, .. }) = &step.action.select {
             if !fields.is_empty() {
                 return Some(Self::literal(fields, projected.as_ref()));
@@ -892,13 +944,26 @@ impl Literal {
 pub(super) struct ItemOperands {
     pub fields: Option<Projection>,
     literal: Option<Literal>,
+    opening: Opening,
 }
 
 impl ItemOperands {
-    fn link(action: &Action, fields: Option<Projection>) -> Self {
+    fn link(action: &Action, fields: Option<Projection>, items: plan::Items) -> Self {
+        // Only a read-only replacement can omit fields while opening the
+        // source. Literal projections bind source names before the rename.
+        let mut opening = if matches!(items, plan::Items::Collect(plan::ItemInput::Transfer))
+            && (fields.is_some() || matches!(action.op, Op::Call(_)))
+        {
+            Opening::Items
+        } else {
+            Opening::All
+        };
         let literal = match &action.select {
             Some(Selector::List { fields: names, .. }) if !names.is_empty() => {
-                let visible = if action.publish.mode == Write::Patch {
+                if matches!(opening, Opening::Items) {
+                    opening = Opening::Source(ItemDemand::literal(names, fields.as_ref()));
+                }
+                let visible = if matches!(items, plan::Items::Patch { .. }) {
                     None
                 } else {
                     fields.as_ref()
@@ -907,25 +972,37 @@ impl ItemOperands {
             }
             _ => None,
         };
-        Self { fields, literal }
+        Self {
+            fields,
+            literal,
+            opening,
+        }
+    }
+
+    pub fn opening(&self) -> Option<&Projection> {
+        match &self.opening {
+            Opening::Items => self.fields.as_ref(),
+            Opening::Source(input) => Some(input),
+            Opening::All => None,
+        }
     }
 
     pub fn inline(
         step: &Step,
         access: &effects::Access,
         proof: &proof::Operation,
+        items: plan::Items,
     ) -> Option<Box<Self>> {
         let a = &step.action;
         if !a.map.as_ref().is_some_and(|map| map.name.is_none()) || matches!(a.op, Op::Call(_)) {
             return None;
         }
-        let fields =
-            if a.publish.mode == Write::Patch && access.items.is_empty() && a.needs.is_empty() {
-                ItemDemand::reads(a, proof)
-            } else {
-                None
-            };
-        let operands = Self::link(a, fields);
+        let fields = if access.items.is_empty() && a.needs.is_empty() && step.shared.is_empty() {
+            ItemDemand::reads(a, proof, Some(&step.observation))
+        } else {
+            None
+        };
+        let operands = Self::link(a, fields, items);
         (operands.fields.is_some() || operands.literal.is_some()).then(|| Box::new(operands))
     }
 
@@ -953,6 +1030,8 @@ pub(super) enum WriterSelection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Argument {
     Move,
+    // A static list selector is the only consumer of the parent.
+    Select,
     Keep,
     Bind,
     Fork,
@@ -1021,8 +1100,6 @@ pub(super) struct Call {
     pub retained: bool,
     pub access: Access,
     pub items: ItemOperands,
-    opening: Opening,
-    pub take_items: bool,
     pub returns: HashMap<Key, Key>,
     pub prefixed: layout::Site<smallvec::SmallVec<[Key; 4]>>,
     pub visible: Option<Projection>,
@@ -1043,6 +1120,14 @@ fn merge(left: &mut Option<Projection>, right: &Option<Projection>) {
             }
         }
     }
+}
+
+// A memo stores the child result before any caller's wrapper or patch.
+// Its argument has to cover every inherited field. Projecting the actual
+// return also needs the publication proof from every consuming call.
+struct SharedReturns {
+    requested: Option<Projection>,
+    project: bool,
 }
 
 // A single edge and an inherited patch consume the successor's liveness.
@@ -1119,7 +1204,7 @@ impl Call {
     // Date conversion changes only cell values. Field names, positions,
     // presence masks and the distinction between arrays and records cannot
     // change. A rejected wave must not normalize a second time.
-    pub fn prepare(&self, argument: &mut Data<'_>, mapped: bool, normalized: bool) {
+    pub fn prepare(&self, argument: &mut Data<'_>, mapped: bool, dates: dates::Bound<'_>) {
         let n = argument.rows;
         Census::movement(
             if mapped {
@@ -1147,14 +1232,7 @@ impl Call {
             keys: argument.fields.iter().map(|(key, _)| key.clone()).collect(),
             rows: n,
         });
-        if normalized {
-            Census::domain("call normalized view", fields, 0);
-        } else {
-            Census::domain("call normalize fields", fields, 0);
-            for (_, field) in argument.fields.values_mut() {
-                crate::compiled::shred::Normalizer::normalize(field);
-            }
-        }
+        dates.prepare(argument);
     }
 
     pub fn gather(&self) -> Option<&Projection> {
@@ -1166,11 +1244,7 @@ impl Call {
     }
 
     pub fn opening(&self) -> Option<&Projection> {
-        match &self.opening {
-            Opening::Items => self.items.fields.as_ref(),
-            Opening::Source(input) => Some(input),
-            Opening::All => None,
-        }
+        self.items.opening()
     }
 
     fn link(
@@ -1204,6 +1278,20 @@ impl Call {
             Write::Patch => Argument::Bind,
             _ if live && arguments.is_some() => Argument::Bind,
             _ if transfer => Argument::Move,
+            Write::Replace
+                if !live
+                    && targets == plan::Targets::None
+                    && child.is_some_and(|child| child.exit.is_some())
+                    && step.plan.items == plan::Items::Collect(plan::ItemInput::Transfer)
+                    && a.gate.is_none()
+                    && !a.history.needed()
+                    && step.retain.is_empty()
+                    && step.expose.is_empty()
+                    && matches!(step.plan.protection, plan::Protection::Read)
+                    && matches!(a.select, Some(Selector::Path(_) | Selector::List { .. })) =>
+            {
+                Argument::Select
+            }
             _ => Argument::Keep,
         };
         let view = if matches!(a.select, Some(Selector::Expr(_))) || a.history.selector.needed() {
@@ -1215,24 +1303,6 @@ impl Call {
         let collect_view = items.is_some()
             && requested.is_some()
             && child.is_some_and(|child| !matches!(child.inherited, Inheritance::None));
-        // Literal list renames have two coordinate systems. Keep the full
-        // logical list for observation and compile its live stores once.
-        let mut opening = if a.publish.mode == Write::Replace && step.access.items.is_empty() {
-            Opening::Items
-        } else {
-            Opening::All
-        };
-        // The item domain has already projected imports and literal renames.
-        // Only a receiver, patch or demand can need the original item fields
-        // after the call has taken them. Keep offsets for collection.
-        let take_items = matches!(opening, Opening::Items)
-            && a.map.as_ref().is_some_and(|map| map.name.is_none())
-            && a.needs.is_empty();
-        if let Some(Selector::List { fields, .. }) = &a.select {
-            if !fields.is_empty() && matches!(opening, Opening::Items) {
-                opening = Opening::Source(ItemDemand::literal(fields, items.as_ref()));
-            }
-        }
         let mut returns = HashMap::default();
         if let Some(path) = &step.action.publish.path {
             if step.action.map.is_some() {
@@ -1260,9 +1330,7 @@ impl Call {
                 (_, Some(_)) => Access::Mapped,
                 (_, None) => Access::Receiver,
             },
-            items: ItemOperands::link(a, items),
-            opening,
-            take_items,
+            items: ItemOperands::link(a, items, step.plan.items),
             returns,
             prefixed: Default::default(),
             visible,
@@ -1290,7 +1358,7 @@ impl Function {
         let observes = self.effects.transitions;
         let mut live = vec![Some(Projection::default()); self.scratch.slots];
         live[self.result.0] = None;
-        let mut shared = HashMap::<Slot, Option<Projection>>::default();
+        let mut shared = HashMap::<Slot, SharedReturns>::default();
         let mut lists = HashMap::<Slot, ItemDemand>::default();
         // Transferring a list into a mapped caller requires sole use.
         // Include the public result, memo dependencies and ending edges.
@@ -1353,9 +1421,8 @@ impl Function {
                 }
             }
             let a = &step.action;
-            let project = self.effects.calls
+            let mut project = self.effects.calls
                 && frozen
-                && step.memo == plan::Memo::Once
                 && step.fork.is_none()
                 && a.publish.mode == Write::Replace
                 && a.gate.is_none()
@@ -1390,16 +1457,17 @@ impl Function {
                     None
                 };
                 if let Some(slot) = step.memo.source() {
-                    merge(
-                        shared
-                            .entry(slot)
-                            .or_insert_with(|| Some(Projection::default())),
-                        &requested,
-                    );
+                    let uses = shared.entry(slot).or_insert_with(|| SharedReturns {
+                        requested: Some(Projection::default()),
+                        project: true,
+                    });
+                    merge(&mut uses.requested, &requested);
+                    uses.project &= project;
                 }
                 if step.memo == plan::Memo::Save {
-                    if let Some(others) = shared.remove(&step.action.dst) {
-                        merge(&mut requested, &others);
+                    if let Some(uses) = shared.remove(&a.dst) {
+                        merge(&mut requested, &uses.requested);
+                        project &= uses.project;
                     }
                 }
                 let targets = called[target.0];
@@ -1536,6 +1604,18 @@ pub(super) struct Writer {
     // intermediate columns are visible to its caller, not to its kernel.
     local: Option<Projection>,
     layout: Layout,
+    // The instruction carries its dispatch. Only a complete one-issue
+    // function may reuse the caller's activation on a dense demand.
+    continuation: Option<proof::Continuation>,
+    pub entry_plan: WriterEntry,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum WriterEntry {
+    #[default]
+    Frame,
+    Registers,
+    Resume,
 }
 
 // Positions in the caller can differ from the writer's compact arguments.
@@ -1607,12 +1687,33 @@ impl Index {
         )
     }
 
+    // The prefix proof includes every retained input, including ones not
+    // yet written. A missing slot cannot hide a structural receiver.
+    pub fn retain(&self, data: &mut Data<'_>, step: &LinkedStep, owner: Option<&Rc<()>>) {
+        for effects::Retention(key, kind) in &step.retain {
+            if let Some(slot) = self.slot(key) {
+                data.retain_slot(slot, *kind, owner);
+            }
+        }
+    }
+
     pub fn store<'a>(&mut self, data: &mut Data<'a>, key: Key, value: Leaf<'a>) {
         debug_assert_eq!(self.width, data.fields.len());
-        let slot = self.slot(&key);
+        // An append both resolves and installs a new physical position.
+        // Avoid probing the growing suffix twice on each first definition.
+        use std::collections::hash_map::Entry;
+        let slot = match self.added.entry(key.clone()) {
+            Entry::Occupied(entry) => Some(*entry.get()),
+            Entry::Vacant(entry) => {
+                let slot = self.seed.slots.get(&key).copied();
+                if slot.is_none() {
+                    entry.insert(self.width);
+                }
+                slot
+            }
+        };
         debug_assert!(slot.is_none_or(|i| data.fields[i].0 == key));
         if slot.is_none() {
-            self.added.insert(key.clone(), self.width);
             self.width += 1;
             Census::domain("writer indexed fields", 1, 0);
         }
@@ -1711,7 +1812,7 @@ impl Index {
                     let (key, value) = &data.fields[slot];
                     (
                         key.clone(),
-                        at.map_or_else(|| value.clone(), |rows| value.pick(rows)),
+                        at.map_or_else(|| value.clone(), |rows| value.borrow_rows(rows)),
                     )
                 })
                 .collect(),
@@ -1723,15 +1824,15 @@ impl Writer {
     // A rejected member group can still borrow its linked parent reads.
     // The collection is its only output. Hidden aliases stay in the
     // caller and participate in observation and private redirection.
-    pub fn members(member: &proof::Member, parents: &Projection, enhanced: &Projection) -> Self {
+    pub fn members(member: &proof::Member, inputs: &MemberInputs) -> Self {
         let mut writer = Self {
             layout: Layout::ReshapedLeaf,
-            arguments: parents.clone(),
+            arguments: inputs.parents.clone(),
             ..Self::default()
         };
         writer.arguments.add(member.path());
         writer.writes.add(member.path());
-        if parents.paths != enhanced.paths {
+        if let Some(enhanced) = &inputs.enhanced {
             writer.observations().extend(enhanced);
         }
         writer
@@ -1867,7 +1968,7 @@ impl Writer {
             Op::Assert(a) => result.writes.add(&a.output),
             Op::Choose(c) => result.writes.add(c.output.as_deref()?),
             Op::Lookup(t) if t.mode == lookup::Mode::Ordered => {
-                for (k, _) in &t.outputs {
+                for (k, _) in t.outputs() {
                     if !k.is_empty() {
                         result.writes.add(k);
                     }
@@ -1875,7 +1976,13 @@ impl Writer {
             }
             _ => return None,
         }
-        result.arguments.inputs(&step.action, &step.proof)?;
+        if let plan::Operands::Members(inputs) = &step.plan.operands {
+            // The current item and its observed fields are supplied by
+            // the collection, not by a like-named field of the caller.
+            result.arguments.extend(inputs.fields(false));
+        } else {
+            result.arguments.inputs(&step.action, &step.proof)?;
+        }
         result.arguments.extend(&result.writes);
         // A forwarded subrecord can be observable under its original
         // name in another writer, even if there is no in-program write.
@@ -1895,6 +2002,13 @@ impl Writer {
 
     fn instruction(op: &Instruction, known: &[Option<Arc<Self>>]) -> Option<Self> {
         let mut result = Self::step(&op.step, known)?;
+        if let plan::Operands::Members(inputs) = &op.step.plan.operands {
+            result.full_trace |= op.sources().iter().any(|source| source.observation.full());
+            if let Some(enhanced) = &inputs.enhanced {
+                result.observations().extend(enhanced);
+            }
+            return Some(result.finish());
+        }
         for source in op.sources() {
             result.full_trace |= source.observation.full();
             for key in source.observation.operands().into_iter().flatten() {
@@ -1905,7 +2019,28 @@ impl Writer {
                 }
             }
         }
-        Some(result.finish())
+        let mut result = result.finish();
+        // Indexed proves that no predicate, arm, observation or transitive
+        // assignment can address a physical ancestor. The only possible
+        // mutations of this closure are exact replacements, whose old
+        // leaves can still have live aliases. Preserve those via retain.
+        if matches!(result.layout, Layout::Indexed)
+            && !result.full_trace
+            && op
+                .step
+                .action
+                .needs
+                .iter()
+                .flat_map(|n| &n.targets)
+                .all(|id| {
+                    known[id.0]
+                        .as_ref()
+                        .is_some_and(|w| w.entry_plan != WriterEntry::Frame)
+                })
+        {
+            result.continuation = proof::Continuation::link(&op.step);
+        }
+        Some(result)
     }
 
     fn function(fun: &Function, known: &[Option<Arc<Self>>]) -> Option<Self> {
@@ -1938,7 +2073,32 @@ impl Writer {
                     Layout::Indexed | Layout::Shared => Layout::Shared,
                 };
             }
-            result.include(&Self::instruction(op, known)?);
+            let instruction = Self::instruction(op, known)?;
+            if fun.code.len() == 1
+                && fun.receivers.is_empty()
+                && slot == op.step.action.dst
+                && !instruction.full_trace
+                && !fun.effects.barrier
+                && !fun.effects.history
+                && !fun.effects.host
+                && !fun.effects.calls
+            {
+                if instruction.continuation.is_some() {
+                    result.entry_plan = WriterEntry::Resume;
+                } else if matches!(instruction.layout, Layout::Leaf)
+                    && matches!(
+                        op.step.plan.input,
+                        plan::Input::Slot(_, plan::Ownership::Update)
+                    )
+                    && op
+                        .block
+                        .as_ref()
+                        .is_some_and(|block| block.members.is_none())
+                {
+                    result.entry_plan = WriterEntry::Registers;
+                }
+            }
+            result.include(&instruction);
             slot = op.step.action.dst;
         }
         (slot == fun.result).then(|| result.finish())
@@ -2036,6 +2196,10 @@ impl Writer {
 
     pub fn has_local(&self) -> bool {
         self.local.is_some()
+    }
+
+    pub fn continuation(&self) -> Option<&proof::Continuation> {
+        self.continuation.as_ref()
     }
 }
 
@@ -2200,5 +2364,90 @@ pub(super) fn link(functions: &mut [Function], dependencies: effects::Dependenci
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_writer_or_scatter_can_replace_a_primary_row_with_its_duplicate() {
+    use crate::compiled::leaf::Records;
+
+    let source = Leaf::Records(Rc::new(Records::new(
+        2,
+        vec![0, 1, 2],
+        vec![3],
+        vec![("v".into(), Leaf::nulls(2), Rc::from([3]))],
+        None,
+    )));
+    let owner = Rc::new(());
+    let twice = source.pick(&Rc::from([0, 0]));
+    let held = twice.lane_rows(&owner, None);
+    let second = held[1].as_array().unwrap();
+    second.borrow_mut().clear();
+    let at = Rc::<[usize]>::from([0]);
+    let mut writer = Writer::default();
+    writer.writes.add("items");
+    for projected in [false, true] {
+        let mut input = Data::one("items".into(), source.clone());
+        let bound = writer.admit(&input, false, false, None).unwrap();
+        let publish = |data: &mut Data<'static>, part: Data<'static>| {
+            if projected {
+                bound.publish(data, &at, part, None);
+            } else {
+                data.scatter(&at, part);
+            }
+        };
+        let unchanged = input.borrow_rows(&at);
+        publish(&mut input, unchanged);
+        assert!(input.fields[0].1.same(&source));
+        let replacement = Data::one("items".into(), twice.pick(&Rc::from([1])));
+        publish(&mut input, replacement);
+        let result = input.fields[0].1.lane_rows(&owner, Some(&[0]));
+        assert!(Rc::ptr_eq(&result[0].as_array().unwrap(), &second));
+        assert_eq!(held[0].as_array().unwrap().borrow().len(), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn injective_plain_list_pieces_own_their_shells_after_rejoin_or_write() {
+    use crate::compiled::leaf::List;
+
+    let source = List::leaf(Leaf::nulls(4099), Rc::from([0, 4096, 4099]), Rc::from([3]));
+    let at = Rc::<[usize]>::from([1]);
+    let first = source.pick(&Rc::from([0]));
+    let piece = source.pick(&at);
+    let joined = Leaf::stitched(vec![first, piece.clone()], Rc::from([(0, 0), (1, 0)]));
+    let owner = Rc::new(());
+    let raw = source.lane_rows(&owner, Some(&[1]))[1].as_array().unwrap();
+    let held = piece.lane_rows(&owner, None)[0].as_array().unwrap();
+    assert!(!Rc::ptr_eq(&raw, &held));
+    held.borrow_mut().clear();
+    let mut writer = Writer::default();
+    writer.writes.add("items");
+    for projected in [false, true] {
+        let mut input = Data::one("items".into(), source.clone());
+        let bound = writer.admit(&input, false, false, None).unwrap();
+        let part = Data::one("items".into(), piece.clone());
+        inspect::record_columns();
+        if projected {
+            bound.publish(&mut input, &at, part, None);
+        } else {
+            input.scatter(&at, part);
+        }
+        for output in [&input.fields[0].1, &joined] {
+            let values = output.lane_rows(&owner, Some(&[1]));
+            assert!(Rc::ptr_eq(&held, &values[1].as_array().unwrap()));
+            assert!(Rc::ptr_eq(
+                &held,
+                &output.materialize(1).as_array().unwrap()
+            ));
+        }
+        assert!(!inspect::columns().iter().any(|event| matches!(
+            event,
+            inspect::ColumnEvent::Domain("list items materialized" | "list dense cells", _)
+        )));
+        assert_eq!(raw.borrow().len(), 3);
+        held.borrow_mut().push(Variable::Null);
     }
 }

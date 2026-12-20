@@ -74,10 +74,14 @@ impl DeclaredDates {
     }
 
     pub(crate) fn dated(value: &Variable) -> bool {
-        crate::compiled::exact::any_nested(
-            value,
-            |v| matches!(v, Variable::Dynamic(_) if DateValue::source_text(v).is_some()),
-        )
+        let has_source =
+            |v: &Variable| matches!(v, Variable::Dynamic(_) if DateValue::source(v).is_some());
+        match value {
+            Variable::Object(_) | Variable::Array(_) => {
+                crate::compiled::exact::any_nested(value, has_source)
+            }
+            _ => has_source(value),
+        }
     }
 
     fn structure<'s>(schema: &'s Map<String, Value>, key: &str) -> Option<&'s Value> {

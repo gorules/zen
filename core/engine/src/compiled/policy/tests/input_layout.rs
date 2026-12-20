@@ -577,6 +577,99 @@ fn dictionary_keys_are_checked_only_where_reached_and_never_retained() {
 }
 
 #[test]
+fn repeated_raw_paths_admit_only_the_current_winner_for_imported_goals() {
+    let artifact = imported();
+    let plan = PolicyPlan::compile(&artifact, vec!["acct.result".into()].into());
+    let values = vec![5; 4097];
+    let n = Column::new(Values::I64(&values));
+    let items = Column::new(Values::List {
+        offsets: &[0, 4096, 4097],
+        child: Dictionary::Column(&n),
+    });
+    let valid = Column::new(Values::I64(&[3, 4]));
+    let wrong = Column::new(Values::Strs(&["bad", "hidden"]));
+    let late = Column::with_validity(Values::I64(&[8, 9]), &[2], 0);
+    let nulls = [Variable::Null, Variable::Null];
+    let null = Column::with_validity(Values::Any(&nulls), &[2], 0);
+    let invalid = Column::with_validity(wrong.values, &[1], 0);
+    for trace in [false, true] {
+        for (first, last, inspected) in [
+            (wrong, valid, 0),
+            (valid, late, 0),
+            (valid, null, 1),
+            (wrong, late, 1),
+            (valid, invalid, 1),
+            (wrong, valid, 0),
+        ] {
+            let columns = Columns::new(2)
+                .column("acct.seed", first)
+                .column("marker", valid)
+                .column("acct.items", items)
+                .column("acct.seed", last);
+            let log = compare(&artifact, &plan, &columns, trace);
+            assert!(log.contains(&Domain("layered path rows", 2)), "{log:?}");
+            let diagnostics: usize = log
+                .iter()
+                .map(|event| match event {
+                    Domain("policy rows inspected", count) => *count,
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(diagnostics, inspected, "{log:?}");
+            if inspected == 0 && !trace {
+                assert!(
+                    !log.iter().any(|e| matches!(
+                        e,
+                        Domain("native list materialized" | "native object materialized", _)
+                    )),
+                    "{log:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn policy_keys_follow_the_first_live_path_in_each_row() {
+    let artifact = policy(
+        json!({"id":"names","type":"expression","props":{"data":{
+            "key":"names","value":"keys(acct)"
+        }}}),
+        json!({"id":"answer","type":"expression","props":{"data":{
+            "key":"result","value":"names"
+        }}}),
+    );
+    let plan = PolicyPlan::compile(&artifact, vec!["result".into()].into());
+    let n = Column::new(Values::I64(&[7, 9]));
+    for trace in [false, true] {
+        for mask in [2, 1, 2] {
+            let bits = [mask];
+            let columns = Columns::new(2)
+                .column("acct.seed", Column::with_validity(n.values, &bits, 0))
+                .column("marker", n)
+                .column("acct.tag", n)
+                .column("acct.seed", n);
+            compare(&artifact, &plan, &columns, trace);
+            let (out, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            for row in 0..2 {
+                let expected = if mask & (1 << row) != 0 {
+                    json!(["seed", "tag"])
+                } else {
+                    json!(["tag", "seed"])
+                };
+                assert_eq!(out.row(row).to_value()["result"], expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn layered_receivers_only_force_diagnostics_for_rows_where_they_are_present() {
     let artifact = imported();
     let plan = PolicyPlan::compile(&artifact, vec!["acct.result".into()].into());

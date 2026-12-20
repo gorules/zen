@@ -180,6 +180,9 @@ pub(super) enum Partition {
     Whole,
     Lists,
     Members,
+    // A promoted subset has its own list source. Rebind each physical
+    // group to that source or use the ordered receiver for that group.
+    Peers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -196,11 +199,40 @@ pub(super) enum Commit {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ItemInput {
+    Writable,
+    Borrow,
+    Transfer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Items {
     Rows,
-    Collect { borrow: bool },
+    Collect(ItemInput),
     Patch { borrow: bool, classify: bool },
     Named(Receiver, Commit),
+}
+
+// Bind all three together. An observed or aliased peer collection
+// cannot use the partition or commit protocol of a field-only issue.
+#[derive(Clone, Copy)]
+pub(super) struct Mapping {
+    pub items: Items,
+    pub waves: Waves,
+    pub partition: Partition,
+}
+
+impl Mapping {
+    pub fn ordered(self) -> Self {
+        let Items::Named(Receiver::Candidate, commit) = self.items else {
+            unreachable!("ordered peer requires a named candidate")
+        };
+        Self {
+            items: Items::Named(Receiver::Ordered, commit),
+            waves: Waves::Ordered,
+            partition: Partition::Whole,
+        }
+    }
 }
 
 // A declared field snapshot is a read of the published output, after
@@ -293,7 +325,7 @@ impl HistoryAccess {
         match self {
             Self::Live => data.materialize_field(""),
             Self::Detached => data.private().materialize_field(""),
-            Self::Private => data.private_history().history_object(),
+            Self::Private => data.private().history_object(),
             Self::Inspect => data.history_object(),
         }
     }
@@ -310,9 +342,10 @@ pub(super) enum History {
 }
 
 impl History {
-    // A path selector can use a view only in an immutable activation.
-    // Enumeration is already bound to Names for either reader coordinate.
-    pub fn specialize(&mut self, effects: &effects::Effects, path_selector: bool) {
+    // Frozen paths and Lane writes with their own output snapshots can
+    // inspect the original version. A mutable activation still needs the
+    // live selector or the detached expression operand.
+    pub fn specialize(&mut self, effects: &effects::Effects, inspect_whole: bool) {
         if !effects.frozen || effects.host {
             if let Self::Whole(HistoryAccess::Private) = self {
                 *self = Self::Whole(HistoryAccess::Detached);
@@ -320,7 +353,7 @@ impl History {
             return;
         }
         match self {
-            Self::Whole(access) if path_selector => *access = HistoryAccess::Inspect,
+            Self::Whole(access) if inspect_whole => *access = HistoryAccess::Inspect,
             // A finite selector can only expose projected members. The
             // read-only activation can lend those handles straight to Lane.
             Self::Fields(_, access @ HistoryAccess::Live) => *access = HistoryAccess::Inspect,
@@ -346,7 +379,7 @@ impl History {
             HistoryRead::Sites(sites) => {
                 Self::Fields(Box::new(HistoryFields::sites(sites)), access)
             }
-            HistoryRead::Whole => Self::Whole(access),
+            HistoryRead::Whole | HistoryRead::ReturnedRoot => Self::Whole(access),
         }
     }
 }
@@ -500,7 +533,7 @@ impl HistoryFields {
         for &(slot, index) in positions {
             let source = &self.sources[index];
             let (site, leaf) = &data.fields[slot];
-            let pick = || selected.map_or_else(|| leaf.clone(), |at| leaf.pick(at));
+            let pick = || selected.map_or_else(|| leaf.clone(), |at| leaf.borrow_rows(at));
             let mut members = Vec::new();
             let (paths, start, destination) = match &source.read {
                 VersionRead::Name | VersionRead::Presence => {
@@ -553,7 +586,7 @@ impl HistoryFields {
                     let value = match read {
                         data::Read::Member(slot, offset) => {
                             let field = &stored.fields[*slot].1;
-                            let picked = selected.map(|at| field.pick(at));
+                            let picked = selected.map(|at| field.borrow_rows(at));
                             Data::decoded_member(picked.as_ref().unwrap_or(field), &path[*offset..])
                         }
                         _ => stored.borrowed_operand(path, read, selected),
@@ -648,7 +681,7 @@ impl HistoryFields {
             // Keep lists borrowed. Extract standalone nulls and scalars so
             // handle discovery cannot reach the discarded object rows.
             let exceptions = if lists {
-                snapshot.pick(&extra.into())
+                snapshot.borrow_rows(&extra.into())
             } else {
                 Leaf::Any(
                     extra
@@ -888,15 +921,15 @@ pub(super) struct ItemReturn {
 impl ItemReturn {
     // A caller or a demanded writer could retain another reference to
     // the original array. Walk the linear suffix of an entry backwards.
-    // A complete item patch consumes the previous version, so the same
-    // proof applies to its producer until a fork or a live version intervenes.
+    // Complete item patches and pure scalar readers can both retire their
+    // input. Only the patches need a layout binding at publication.
     pub fn link(function: &mut Function) {
         if !function.effects.frozen || function.effects.host || function.flow.is_some() {
             return;
         }
         let mut result = function.result;
         for op in function.code.iter_mut().rev() {
-            let step = &mut op.step;
+            let step = &op.step;
             if step.action.dst != result || step.fork.is_some() || step.plan.save.is_some() {
                 break;
             }
@@ -907,17 +940,18 @@ impl ItemReturn {
                 };
                 continue;
             }
-            let Some(source) = proof::Recollect::derive(step) else {
+            if let Some(source) = proof::Recollect::derive(step) {
+                op.step.plan.item_return = Some(Box::new(Self {
+                    source,
+                    parent: Default::default(),
+                    items: Default::default(),
+                }));
+            } else if !proof::Recollect::consumer(op) {
                 break;
-            };
-            step.plan.item_return = Some(Box::new(Self {
-                source,
-                parent: Default::default(),
-                items: Default::default(),
-            }));
-            result = match step.plan.input {
+            }
+            result = match op.step.plan.input {
                 Input::Slot(id, access) | Input::Join(id, access)
-                    if access.transfers() && step.memo == Memo::Once =>
+                    if access.transfers() && op.step.memo == Memo::Once =>
                 {
                     id
                 }
@@ -932,7 +966,20 @@ impl ItemReturn {
 pub(super) enum Operands {
     All,
     Assignment(Box<bindings::Projection>),
+    Members(Box<bindings::MemberInputs>),
     Items(Box<bindings::ItemOperands>),
+}
+
+impl Operands {
+    pub fn items<'s>(
+        &'s self,
+        call: Option<&'s bindings::Call>,
+    ) -> Option<&'s bindings::ItemOperands> {
+        match self {
+            Self::Items(items) => Some(items),
+            _ => call.map(|call| &call.items),
+        }
+    }
 }
 
 pub(super) struct Execution {
@@ -953,6 +1000,14 @@ pub(super) struct Execution {
 }
 
 impl Execution {
+    pub fn mapping(&self) -> Mapping {
+        Mapping {
+            items: self.items,
+            waves: self.waves,
+            partition: self.partition,
+        }
+    }
+
     pub fn link(step: &Step, access: &effects::Access, proof: &proof::Operation) -> Self {
         let a = &step.action;
         let targets = Targets::link(&access.writes, access.history);
@@ -1022,13 +1077,21 @@ impl Execution {
                 Items::Named(receiver, commit)
             } else {
                 let borrow = access.items.is_empty();
-                if a.publish.mode == Write::Patch {
+                if matches!(access.shells, effects::ItemShells::Discarded) {
+                    // A later demand can rebind the item scope. Otherwise
+                    // only the spans survive a read-only replacement.
+                    Items::Collect(if !borrow {
+                        ItemInput::Writable
+                    } else if a.needs.is_empty() {
+                        ItemInput::Transfer
+                    } else {
+                        ItemInput::Borrow
+                    })
+                } else {
                     Items::Patch {
                         borrow,
                         classify: matches!(a.op, Op::Compute(_)),
                     }
-                } else {
-                    Items::Collect { borrow }
                 }
             }
         } else {
@@ -1067,7 +1130,9 @@ impl Execution {
             Write::Assign if matches!(a.op, Op::Lookup(_)) => Publication::Written,
             Write::Assign => Publication::Assign,
         };
-        let operands = if let Some(fields) = bindings::ItemOperands::inline(step, access, proof) {
+        let operands = if let Some(member) = &proof.member {
+            Operands::Members(Box::new(bindings::MemberInputs::link(step, member)))
+        } else if let Some(fields) = bindings::ItemOperands::inline(step, access, proof, items) {
             Operands::Items(fields)
         } else if publication == Publication::Assign
             && a.map.is_none()

@@ -28,7 +28,7 @@ mod packed_lane {
         inspect::record_columns();
         let values = kernel.eval(code, input, selected, 0, false);
         drop(kernel);
-        (values, faults, inspect::columns())
+        (values.into_vec(), faults, inspect::columns())
     }
 
     fn work(log: &[ColumnEvent], operation: &str) -> usize {
@@ -65,6 +65,67 @@ mod packed_lane {
         Leaf::Records(Rc::new(
             Records::new(3, vec![0, 4, 4, 7], vec![7], fields, nulls).with_order(Some(ordered)),
         ))
+    }
+
+    #[test]
+    fn record_queries_share_one_view_and_keep_fallbacks_lazy_on_other_inputs() {
+        let record = Data::from_fields(
+            3,
+            vec![
+                (
+                    "x".into(),
+                    Leaf::input(Column::new(Values::I64(&[1, 2, 3])), 3),
+                ),
+                ("z".into(), Leaf::masked(Leaf::nulls(3), &Rc::from([0b101]))),
+            ],
+        )
+        .history_object();
+        let columns = Columns::new(3).column("k", Column::new(Values::Strs(&["x", "x", "z"])));
+        let input = Data::input(&columns).local("rec".into(), record.clone());
+        let expression = |text| Expression::from(LaneProgram::standard(text).unwrap());
+        let query = expression(
+            "[type(rec ?? 17), keys(rec ?? {fallback: 1}), null != rec, rec[k], \
+             map([1, 2], # == 1 ? keys(rec ?? (1 + {})) : type(rec))]",
+        );
+        let expected = [
+            json!(["object", ["x", "z"], true, 1, [["x", "z"], "object"]]),
+            json!(["object", ["x"], true, 2, [["x"], "object"]]),
+            json!(["object", ["x", "z"], true, null, [["x", "z"], "object"]]),
+        ];
+        for trace in [false, true] {
+            let selected = [2, 1, 0, 2];
+            let (values, faults, log) = evaluate(&query, &input, Some(&selected), trace);
+            assert!(!faults.any(), "{log:?}");
+            assert_eq!(work(&log, "Lane record view"), selected.len(), "{log:?}");
+            assert_eq!(work(&log, "structural receiver materialized"), 0);
+            for (at, row) in selected.into_iter().enumerate() {
+                assert_eq!(values[0].materialize(at).to_value(), expected[row]);
+            }
+
+            let sparse = Data::one(
+                "rec".into(),
+                Leaf::masked(record.clone(), &Rc::from([0b101])),
+            );
+            let fallback = expression("[type(rec ?? 17), keys(rec ?? {fallback: 1}), rec == null]");
+            let (values, faults, _) = evaluate(&fallback, &sparse, None, trace);
+            assert!(!faults.any());
+            assert_eq!(
+                values[0].materialize(1).to_value(),
+                json!(["number", ["fallback"], true])
+            );
+            let failing = expression("keys(rec ?? (1 + {}))");
+            let (_, faults, _) = evaluate(&failing, &sparse, None, trace);
+            assert!(faults[0].is_none() && faults[1].is_some() && faults[2].is_none());
+
+            let escape = expression("[keys(rec ?? {}), type(rec), rec]");
+            let (values, faults, log) = evaluate(&escape, &input, None, trace);
+            assert!(!faults.any());
+            assert_eq!(work(&log, "Lane record view"), 0);
+            assert_eq!(
+                values[0].materialize(0).to_value()[2],
+                json!({"x":1,"z":null})
+            );
+        }
     }
 
     #[test]
@@ -215,6 +276,102 @@ mod packed_lane {
     }
 
     #[test]
+    fn layered_input_lengths_survive_parent_masks_and_reordered_selections() {
+        use zen_expression::lane::Dictionary;
+        let values = vec![5; 4098];
+        let numbers = Column::new(Values::I64(&values));
+        let items = Column::new(Values::List {
+            offsets: &[0, 4096, 4097, 4098],
+            child: Dictionary::Column(&numbers),
+        });
+        let later = Column::with_validity(
+            Values::List {
+                offsets: &[0, 0, 2, 2],
+                child: Dictionary::Column(&numbers),
+            },
+            &[2],
+            0,
+        );
+        let text = "2025-03-22T13:15:00+02:00";
+        let dates = vec![zen_expression::DateValue::from_text(text).unwrap(); 3];
+        let first = Column::with_validity(Values::Any(&dates), &[1], 0);
+        let nulls = [Variable::Null, Variable::Null, Variable::Null];
+        let last = Column::with_validity(Values::Any(&nulls), &[2], 0);
+        let fields = [
+            ("when", first),
+            ("items", items),
+            ("when", last),
+            ("items", later),
+        ];
+        let parent = Column::with_validity(
+            Values::Struct {
+                fields: &fields,
+                len: 3,
+            },
+            &[3],
+            0,
+        );
+        let coded = Column::with_validity(
+            Values::Dict {
+                keys: &[0, 1, 2, -1, 1, 0],
+                values: (&parent).into(),
+            },
+            &[0b101111],
+            0,
+        );
+        let columns = Columns::new(6).column("parent", coded);
+        inspect::record_columns();
+        let mut input = Data::input(&columns);
+        let log = inspect::columns();
+        assert_eq!(work(&log, "layered parent rows"), 6, "{log:?}");
+        for op in [
+            "duplicate member source rows",
+            "native list materialized",
+            "native object materialized",
+        ] {
+            assert_eq!(work(&log, op), 0, "{op} {log:?}");
+        }
+        for row in 0..columns.rows {
+            assert_eq!(
+                input.materialize_row(row).to_string(),
+                columns.row(row).to_string()
+            );
+        }
+        // The invalid target and negative code are present nulls. The
+        // outer invalid bit is missing. Ranks differ on the live rows.
+        assert_eq!(input.materialize_row(2).to_value(), json!({"parent":null}));
+        assert_eq!(input.materialize_row(3).to_value(), json!({"parent":null}));
+        assert_eq!(input.materialize_row(4).to_value(), json!({}));
+        inspect::record_columns();
+        for (_, leaf) in input.fields.values_mut() {
+            crate::compiled::shred::Normalizer::input(leaf);
+        }
+        let log = inspect::columns();
+        assert_eq!(work(&log, "source date conversion"), 2, "{log:?}");
+        assert_eq!(work(&log, "native list materialized"), 0, "{log:?}");
+        assert_eq!(work(&log, "structural receiver materialized"), 0, "{log:?}");
+        assert_eq!(input.materialize_row(0).to_value()["parent"]["when"], text);
+        let picks = Rc::from([1, 4, 5, 3, 1, 2]);
+        let picked = input.pick(&picks);
+        let size = entries(&[("n", "len(parent.items)")]);
+        for trace in [false, true] {
+            let (out, faults, log) = evaluate(&size, &picked, Some(&[0, 2, 4]), trace);
+            assert!(!faults.any(), "{faults:?}");
+            for (row, expected) in [2, 4096, 2].into_iter().enumerate() {
+                assert_eq!(out[0].materialize(row).to_value(), expected);
+            }
+            for op in [
+                "native list materialized",
+                "native object materialized",
+                "structural receiver materialized",
+                "woven cells",
+            ] {
+                assert_eq!(work(&log, op), 0, "{op} {log:?}");
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_item_labels_decode_only_for_selected_consumers() {
         use zen_expression::lane::Dictionary;
         let fields = [
@@ -276,6 +433,70 @@ mod packed_lane {
                 columns.row(1).to_value()
             );
         }
+    }
+
+    #[test]
+    fn collected_duplicate_fields_reopen_with_one_value_and_row_specific_order() {
+        let handle = Variable::from(json!({"n":1}));
+        let cells = [
+            json!(9).into(),
+            json!(8).into(),
+            Variable::Null,
+            handle.clone(),
+        ];
+        let source = Data::whole(vec![json!({"items":[{},{},{},{}]}).into()]);
+        let (domain, invalid) = super::Domain::open(&source, "items", false);
+        assert!(invalid.is_empty());
+        let old = Leaf::input(
+            Column::with_validity(Values::I64(&[1, 2, 3, 4]), &[7], 0),
+            4,
+        );
+        let sibling = Leaf::input(Column::new(Values::I64(&[5, 6, 7, 8])), 4);
+        let new = Leaf::input(Column::with_validity(Values::Any(&cells), &[13], 0), 4);
+        let list = domain.collect(Data::from_fields(
+            4,
+            vec![
+                ("v".into(), old),
+                ("other".into(), sibling.clone()),
+                ("v".into(), new),
+            ],
+        ));
+        let records = list.records().unwrap();
+        assert_eq!(records.fields().len(), 2);
+        assert!(records.fields()[1].1.same(&sibling));
+        assert_eq!(records.fields()[0].2.as_ref(), &[15]);
+        assert_eq!(records.ordered_fields()[0].2.as_ref(), &[7]);
+        assert_eq!(records.ordered_fields()[2].2.as_ref(), &[8]);
+        let input = Data::one("items".into(), list);
+        let (reopened, invalid) = super::Domain::open(&input, "items", false);
+        assert!(invalid.is_empty());
+        let values = reopened.items.materialize_field("v");
+        assert!(values.present_at(2) && values.null(2));
+        assert_eq!(values.materialize(0).to_value(), 9);
+        assert_eq!(values.materialize(1).to_value(), 2);
+        let code = entries(&[
+            ("seen", "map(items, #.v)"),
+            ("order", "map(items, keys(#))"),
+        ]);
+        for trace in [false, true] {
+            let (out, errors, _) = evaluate(&code, &input, None, trace);
+            assert!(!errors.any(), "{errors:?}");
+            assert_eq!(
+                out[0].materialize(0).to_value(),
+                json!([9, 2, null, {"n":1}])
+            );
+            assert_eq!(
+                out[1].materialize(0).to_value(),
+                json!([
+                    ["v", "other"],
+                    ["v", "other"],
+                    ["v", "other"],
+                    ["other", "v"]
+                ])
+            );
+        }
+        handle.dot_insert("n", json!(5).into());
+        assert_eq!(values.materialize(3).to_value(), json!({"n":5}));
     }
 
     #[test]
@@ -341,6 +562,1953 @@ mod packed_lane {
                 }
             }
         }
+    }
+
+    #[test]
+    fn missing_structural_descendants_skip_receivers_but_opaque_ancestors_still_resolve() {
+        let code = entries(&[
+            ("direct", "out[0].box.bonus.n"),
+            ("mapped", "map(out, #.box.bonus.n)"),
+        ]);
+        for (name, expected) in [("other", Value::Null), ("bonus", json!(8))] {
+            let column = Leaf::Any(vec![Variable::from(json!({"n":8})); 3].into());
+            let record = Data::one(name.into(), column).history_object();
+            let out = Leaf::Records(Rc::new(Records::new(
+                2,
+                vec![0, 2, 3],
+                vec![3],
+                vec![("box".into(), record, Rc::from([7]))],
+                None,
+            )));
+            let input = Data::one("out".into(), out);
+            for trace in [false, true] {
+                let (values, faults, log) = evaluate(&code, &input, Some(&[1, 0]), trace);
+                assert!(!faults.any(), "{faults:?}");
+                assert_eq!(values[0].materialize(0).to_value(), expected);
+                assert_eq!(values[1].materialize(0).to_value(), json!([expected]));
+                assert_eq!(
+                    values[1].materialize(1).to_value(),
+                    json!([expected, expected])
+                );
+                assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+                assert_eq!(work(&log, "list dense records"), 0, "{log:?}");
+                if name == "other" {
+                    assert_eq!(work(&log, "packed member receivers"), 0, "{log:?}");
+                    assert_eq!(work(&log, "structural receiver materialized"), 0);
+                } else {
+                    assert!(work(&log, "packed member receivers") > 0, "{log:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_structural_descendants_follow_lent_receiver_changes_in_one_owner() {
+        let record = Data::one("n".into(), Leaf::Any(Rc::from([json!(4).into()]))).history_object();
+        let out = Leaf::Records(Rc::new(Records::new(
+            1,
+            vec![0, 1],
+            vec![1],
+            vec![("box".into(), record, Rc::from([1]))],
+            None,
+        )));
+        let input = Data::one("out".into(), out);
+        let capture = entries(&[("member", "out[0].box")]);
+        let read = entries(&[
+            ("stored", "out[0].box.n"),
+            ("missing", "map(out, #.box.bonus)"),
+        ]);
+        for trace in [false, true] {
+            let context = EvaluationContext::default();
+            let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+            let mut faults = Faults::empty(1);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+            let initial = kernel.eval(&read, &input, None, 0, false);
+            assert_eq!(initial[0].materialize(0).to_value(), 4);
+            assert_eq!(initial[1].materialize(0).to_value(), json!([null]));
+            let member = kernel.eval(&capture, &input, None, 0, false)[0].materialize(0);
+            member.dot_insert("n", json!(8).into());
+            member.dot_insert("bonus", json!(12).into());
+            let changed = kernel.eval(&read, &input, None, 0, false);
+            assert_eq!(changed[0].materialize(0).to_value(), 8);
+            assert_eq!(changed[1].materialize(0).to_value(), json!([12]));
+            member.as_object().unwrap().borrow_mut().remove_str("n");
+            let deleted = kernel.eval(&read, &input, None, 0, false);
+            assert_eq!(deleted[0].materialize(0).to_value(), Value::Null);
+            drop(kernel);
+            assert!(!faults.any(), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn dotted_groups_follow_live_prefixes_including_new_and_deleted_keys() {
+        let capture = entries(&[("member", "out[0].box")]);
+        let read = entries(&[
+            ("stored", "out[0].box.n"),
+            ("missing", "map(out, #.box.bonus)"),
+        ]);
+        let deep = entries(&[
+            ("literal", "out[0].box.inner.n"),
+            ("computed", "out[idx].box.inner.n"),
+            ("mapped", "map(out, #.box.inner.n)"),
+            ("missing", "map(out, #.box.extra.n)"),
+            ("inner", "out[0].box.inner"),
+            ("suffix", "out[0].box.items[0].x"),
+        ]);
+        for trace in [false, true] {
+            for nested in [false, true] {
+                let name = if nested { "box.inner.n" } else { "box.n" };
+                let fields = vec![(
+                    name.into(),
+                    Leaf::Any(Rc::from([json!(4).into()])),
+                    Rc::from([1]),
+                )];
+                let source =
+                    Leaf::Records(Rc::new(Records::new(1, vec![0, 1], vec![1], fields, None)));
+                let input = Data::from_fields(
+                    1,
+                    vec![
+                        ("out".into(), source),
+                        ("idx".into(), Leaf::Any(Rc::from([json!(0).into()]))),
+                    ],
+                );
+                let context = EvaluationContext::default();
+                let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+                let mut faults = Faults::empty(1);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                let member = kernel.eval(&capture, &input, None, 0, false)[0].materialize(0);
+                if !nested {
+                    member.dot_insert("n", json!(8).into());
+                    member.dot_insert("bonus", json!(12).into());
+                    inspect::record_columns();
+                    let changed = kernel.eval(&read, &input, None, 0, false);
+                    let log = inspect::columns();
+                    assert_eq!(changed[0].materialize(0).to_value(), 8);
+                    assert_eq!(changed[1].materialize(0).to_value(), json!([12]));
+                    assert_eq!(work(&log, "packed live fields"), 2, "{log:?}");
+                    assert_eq!(work(&log, "record item objects"), 0);
+                    member.as_object().unwrap().borrow_mut().remove_str("n");
+                    let deleted = kernel.eval(&read, &input, None, 0, false);
+                    assert_eq!(deleted[0].materialize(0).to_value(), Value::Null);
+                } else {
+                    let detached = member.dot("inner").unwrap();
+                    detached.dot_insert("n", json!(99).into());
+                    let replacement = Variable::from(json!({"n":17}));
+                    member.dot_insert("inner", replacement.clone());
+                    member.dot_insert("extra", json!({"n":19}).into());
+                    member.dot_insert("items", json!([{"x":31}]).into());
+                    let changed = kernel.eval(&deep, &input, None, 0, false);
+                    for (column, expected) in changed.iter().zip([
+                        json!(17),
+                        json!(17),
+                        json!([17]),
+                        json!([19]),
+                        json!({"n":17}),
+                        json!(31),
+                    ]) {
+                        assert_eq!(column.materialize(0).to_value(), expected);
+                    }
+                    assert!(Rc::ptr_eq(
+                        &changed[4].materialize(0).as_object().unwrap(),
+                        &replacement.as_object().unwrap()
+                    ));
+                    member.dot_insert("inner", json!(42).into());
+                    let scalar = kernel.eval(&deep, &input, None, 0, false);
+                    assert_eq!(scalar[0].materialize(0).to_value(), Value::Null);
+                    assert_eq!(scalar[4].materialize(0).to_value(), 42);
+                    member.as_object().unwrap().borrow_mut().remove_str("inner");
+                    let gone = kernel.eval(&deep, &input, None, 0, false);
+                    assert_eq!(gone[4].materialize(0).to_value(), Value::Null);
+                    assert_eq!(detached.to_value()["n"], 99);
+                }
+                drop(kernel);
+                assert!(!faults.any(), "{faults:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_items_guard_direct_columns_folds_and_mixed_parents_without_object_gathers() {
+        let capture = entries(&[("item", "out[0]")]);
+        let read = entries(&[
+            ("head", "out[0].v"),
+            ("added", "map(out, #.bonus)"),
+            ("values", "map(out, #.v)"),
+            ("total", "sum(map(out, #.v))"),
+            ("selected", "sum(map(filter(out, #.kind == 'pos'), #.v))"),
+        ]);
+        for trace in [false, true] {
+            let source = ranked(false);
+            let input = Data::one("out".into(), source.clone());
+            let context = EvaluationContext::default();
+            let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+            let mut faults = Faults::empty(3);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+            let head = kernel.eval(&capture, &input, Some(&[0]), 0, false)[0].materialize(0);
+            head.dot_insert("v", json!(41).into());
+            head.dot_insert("bonus", json!(12).into());
+            inspect::record_columns();
+            let values = kernel.eval(&read, &input, None, 0, false);
+            let log = inspect::columns();
+            for (column, expected) in values.iter().zip([
+                json!(41),
+                json!([12, null, null, null]),
+                json!([41, 4, 1, 9]),
+                json!(55),
+                json!(41),
+            ]) {
+                assert_eq!(column.materialize(0).to_value(), expected);
+            }
+            assert_eq!(values[3].materialize(2).to_value(), 18);
+            assert!(work(&log, "packed live fields") > 0, "{log:?}");
+            assert!(work(&log, "packed stored fields") > 0, "{log:?}");
+            for name in [
+                "record item objects",
+                "packed object adapter",
+                "packed list rows",
+                "list dense records",
+                "woven cells",
+            ] {
+                assert_eq!(work(&log, name), 0, "{name} {log:?}");
+            }
+            let object = head.as_object().unwrap();
+            let held = object.borrow_mut();
+            inspect::record_columns();
+            let sparse = kernel.eval(&read, &input, Some(&[2]), 0, false);
+            let log = inspect::columns();
+            drop(held);
+            assert_eq!(sparse[2].materialize(0).to_value(), json!([3, 7, 8]));
+            assert_eq!(work(&log, "packed routed parents"), 1);
+            assert_eq!(work(&log, "packed unchanged parents"), 1);
+            assert_eq!(work(&log, "packed live fields"), 0);
+            assert_eq!(work(&log, "record item objects"), 0);
+            let mixed = Data::one(
+                "out".into(),
+                Leaf::stitched(
+                    vec![
+                        source,
+                        Leaf::Any(Rc::from([json!([{"v":6,"kind":"pos"}]).into()])),
+                    ],
+                    Rc::from([(0, 2), (1, 0), (0, 0)]),
+                ),
+            );
+            inspect::record_columns();
+            let result = kernel.eval(&read, &mixed, Some(&[2, 0, 1, 2]), 0, false);
+            let log = inspect::columns();
+            for (i, expected) in [55, 18, 6, 55].into_iter().enumerate() {
+                assert_eq!(result[3].materialize(i).to_value(), expected);
+            }
+            assert_eq!(work(&log, "record item objects"), 0);
+            assert_eq!(work(&log, "packed object adapter"), 0);
+            drop(kernel);
+            assert!(!faults.any(), "{faults:?}");
+            let (fresh, faults, log) = evaluate(&read, &input, None, trace);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(fresh[0].materialize(0).to_value(), 2);
+            assert_eq!(fresh[3].materialize(0).to_value(), 16);
+            assert_eq!(work(&log, "packed routed parents"), 0);
+            assert_eq!(head.to_value()["v"], 41);
+        }
+    }
+
+    #[test]
+    fn whole_array_lengths_and_replacements_follow_duplicate_occurrences_after_reordering() {
+        let capture = entries(&[("all", "out"), ("a", "out[0]"), ("b", "out[0]")]);
+        let length = Expression::from(LaneProgram::standard("len(out)").unwrap());
+        let read = entries(&[
+            ("head", "out[0]"),
+            ("values", "map(out, #.v)"),
+            ("size", "len(out)"),
+            ("bonus", "out[0].bonus"),
+        ]);
+        let forward = entries(&[("all", "out"), ("head", "out[0].v")]);
+        for trace in [false, true] {
+            for duplicate in [false, true] {
+                let source = ranked(false);
+                let source = if duplicate {
+                    source.pick(&Rc::from([0, 0]))
+                } else {
+                    source
+                };
+                let input = Data::one("out".into(), source);
+                let context = EvaluationContext::default();
+                let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+                let mut faults = Faults::empty(input.rows);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                let lent = kernel.eval(&capture, &input, None, 0, false);
+                let row = usize::from(duplicate);
+                let array = lent[0].materialize(row).as_array().unwrap();
+                let detached = lent[1].materialize(row);
+                let replacement = Variable::from(json!({"v":88,"bonus":12}));
+                array.borrow_mut().pop();
+                array.borrow_mut()[0] = replacement.clone();
+                detached.dot_insert("v", json!(103).into());
+                inspect::record_columns();
+                let lengths = kernel.eval(&length, &input, None, 0, false);
+                let log = inspect::columns();
+                assert_eq!(lengths[0].materialize(row).to_value(), 3);
+                if duplicate {
+                    assert_eq!(lengths[0].materialize(0).to_value(), 4);
+                }
+                assert_eq!(work(&log, "packed live lengths"), input.rows);
+                unopened_length_payloads(&log);
+                for selected in [&[row][..], &[row, 0, row][..]] {
+                    let sizes = kernel.eval(&length, &input, Some(selected), 0, false);
+                    let values = kernel.eval(&read, &input, Some(selected), 0, false);
+                    let returned = kernel.eval(&forward, &input, Some(selected), 0, false);
+                    for (i, &at) in selected.iter().enumerate() {
+                        let target = at == row;
+                        let n = if target { 3 } else { 4 };
+                        assert_eq!(sizes[0].materialize(i).to_value(), n);
+                        assert_eq!(values[2].materialize(i).to_value(), n);
+                        assert_eq!(
+                            values[3].materialize(i).to_value(),
+                            if target { json!(12) } else { Value::Null }
+                        );
+                        assert_eq!(
+                            values[1].materialize(i).to_value(),
+                            if target {
+                                json!([88, 4, 1])
+                            } else {
+                                json!([2, 4, 1, 9])
+                            }
+                        );
+                        let expected = lent[0].materialize(at).as_array().unwrap();
+                        assert!(Rc::ptr_eq(
+                            &values[0].materialize(i).as_object().unwrap(),
+                            &expected.borrow()[0].as_object().unwrap()
+                        ));
+                        assert!(Rc::ptr_eq(
+                            &returned[0].materialize(i).as_array().unwrap(),
+                            &expected
+                        ));
+                    }
+                }
+                array.borrow_mut().clear();
+                let empty = kernel.eval(&read, &input, Some(&[row]), 0, false);
+                assert_eq!(empty[0].materialize(0).to_value(), Value::Null);
+                assert_eq!(empty[1].materialize(0).to_value(), json!([]));
+                array.borrow_mut().push(json!({"v":9}).into());
+                let replaced = kernel.eval(&read, &input, Some(&[row]), 0, false);
+                assert_eq!(replaced[1].materialize(0).to_value(), json!([9]));
+                drop(kernel);
+                assert!(!faults.any(), "{faults:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn materialized_scopes_and_table_headers_share_the_reached_occurrence() {
+        let expression = |text| Expression::from(LaneProgram::standard(text).unwrap());
+        let capture = entries(&[("all", "items"), ("a", "items[0]"), ("b", "items[0]")]);
+        let root = expression("$root[k]");
+        let named = expression("rec[k]");
+        let length = expression("len($root[k])");
+        let table = expression("len($.items)");
+        let table_value = expression("$root['$'][k]");
+        let direct = expression("len(items)");
+        let write = expression("t = $root[k][0]; t.v = 37; len($root[k])");
+        let point = expression("items[0].v");
+        for trace in [false, true] {
+            for first in [&capture, &root, &named] {
+                let child = ranked(false).pick(&Rc::from([0, 0]));
+                let parent = Data::one("items".into(), child.clone()).history_object();
+                let key = Leaf::input(Column::new(Values::Strs(&["items", "items"])), 2);
+                let input = Data::one("items".into(), child).local("k".into(), key.clone());
+                let record = Data::one("rec".into(), parent.clone()).local("k".into(), key.clone());
+                let local =
+                    Data::from_fields(2, vec![("".into(), parent.clone()), ("k".into(), key)]);
+                let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+                let mut faults = Faults::empty(2);
+                let context = EvaluationContext::default();
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                let source = if std::ptr::eq(first, &named) {
+                    &record
+                } else {
+                    &input
+                };
+                let all = kernel.eval(first, source, None, 0, false);
+                let held = all[0].materialize(1).as_array().unwrap();
+                held.borrow_mut().pop();
+                let order = [1, 0, 1];
+                inspect::record_columns();
+                let sizes = kernel.eval(&length, &input, Some(&order), 0, false);
+                let log = inspect::columns();
+                assert_eq!(work(&log, "scope slots"), 2, "{log:?}");
+                assert_eq!(work(&log, "record row materialized"), 2, "{log:?}");
+                assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+                let header = kernel
+                    .predicate(&table, &input, Some(&order), 0, Some(&parent))
+                    .columns();
+                let values = kernel
+                    .predicate(&table_value, &input, Some(&order), 0, Some(&parent))
+                    .columns();
+                for (i, n) in [3, 4, 3].into_iter().enumerate() {
+                    let item = values[0].materialize(i).as_array().unwrap();
+                    assert!(Rc::ptr_eq(
+                        &item,
+                        &all[0].materialize(order[i]).as_array().unwrap()
+                    ));
+                    assert_eq!(sizes[0].materialize(i).to_value(), n);
+                    assert_eq!(header[0].materialize(i).to_value(), n);
+                }
+                for (read, data) in [(&root, &input), (&root, &local), (&named, &record)] {
+                    let result = kernel.eval(read, data, Some(&order), 0, false);
+                    for (i, row) in order.into_iter().enumerate() {
+                        let actual = result[0].materialize(i).as_array().unwrap();
+                        assert!(Rc::ptr_eq(
+                            &actual,
+                            &all[0].materialize(row).as_array().unwrap()
+                        ));
+                    }
+                }
+                let changed = kernel.eval(&write, &input, Some(&[1]), 0, false);
+                assert_eq!(changed[0].materialize(0).to_value(), 3);
+                assert_eq!(held.borrow()[0].dot("v").unwrap().to_value(), 37);
+                inspect::record_columns();
+                let sizes = kernel.eval(&direct, &input, Some(&[1]), 0, false);
+                let log = inspect::columns();
+                assert_eq!(sizes[0].materialize(0).to_value(), 3);
+                unopened_length_payloads(&log);
+                assert_eq!(work(&log, "scope slots"), 0, "{log:?}");
+                let values = kernel.eval(&point, &input, Some(&[1, 0]), 0, false);
+                assert_eq!(values[0].materialize(0).to_value(), 37);
+                assert_eq!(values[0].materialize(1).to_value(), 2);
+                drop(kernel);
+                assert!(!faults.any(), "{faults:?}");
+                let (fresh, errors, _) = evaluate(&root, &input, Some(&[1]), trace);
+                assert!(!errors.any(), "{errors:?}");
+                let other = fresh[0].materialize(0).as_array().unwrap();
+                assert!(!Rc::ptr_eq(&other, &held));
+                assert_eq!(other.borrow().len(), 4);
+                assert_eq!(other.borrow()[0].dot("v").unwrap().to_value(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_scope_reads_honor_ranks_masks_and_literal_dots() {
+        use zen_types::path::DotPath;
+        let key = Key::from(DotPath::escape("x.y").as_ref());
+        let child = ranked(false).pick(&Rc::from([0, 0]));
+        let mut input = Data::from_fields(
+            2,
+            vec![
+                (key.clone(), Leaf::masked(child.clone(), &Rc::from([2]))),
+                (
+                    "k".into(),
+                    Leaf::input(Column::new(Values::Strs(&["x.y", "x.y"])), 2),
+                ),
+            ],
+        );
+        input.order = Some(vec![("k".into(), Rc::from([3])), (key, Rc::from([2]))]);
+        let root = Expression::from(LaneProgram::standard("$root[k]").unwrap());
+        let keys = Expression::from(LaneProgram::standard("keys($root)").unwrap());
+        let mut runner = LaneRunner::new().with_graph_inputs(true, false);
+        let owner = runner.packed_owner().clone();
+        let mut faults = Faults::empty(2);
+        let context = EvaluationContext::default();
+        let mut kernel = Kernel::new(&context, &mut runner, &mut faults, false, false);
+        inspect::record_columns();
+        let values = kernel.eval(&root, &input, Some(&[1]), 0, false);
+        let log = inspect::columns();
+        assert_eq!(work(&log, "scope slots"), 1, "{log:?}");
+        assert_eq!(work(&log, "record item objects"), 4, "{log:?}");
+        let current = values[0].materialize(0).as_array().unwrap();
+        current.borrow_mut().clear();
+        let live = child.lane_rows(&owner, Some(&[1]));
+        assert!(Rc::ptr_eq(&live[1].as_array().unwrap(), &current));
+        let names = kernel.eval(&keys, &input, None, 0, false);
+        assert_eq!(names[0].materialize(0).to_value(), json!(["k"]));
+        assert_eq!(names[0].materialize(1).to_value(), json!(["k", "x.y"]));
+        let missing = kernel.eval(&root, &input, Some(&[0]), 0, false);
+        assert_eq!(missing[0].materialize(0).to_value(), Value::Null);
+        drop(kernel);
+        assert!(!faults.any(), "{faults:?}");
+    }
+
+    #[test]
+    fn dynamic_dictionary_members_and_whole_reads_share_the_first_capture() {
+        let item = [("v", Column::new(Values::I64(&[3, 5])))];
+        let child = Column::new(Values::Struct {
+            fields: &item,
+            len: 2,
+        });
+        let members = [(
+            "items",
+            Column::new(Values::List {
+                offsets: &[0, 2],
+                child: (&child).into(),
+            }),
+        )];
+        let parent = Column::new(Values::Struct {
+            fields: &members,
+            len: 1,
+        });
+        let inner = Column::new(Values::Dict {
+            keys: &[0],
+            values: (&parent).into(),
+        });
+        let code = Column::new(Values::Dict {
+            keys: &[0, 0],
+            values: (&inner).into(),
+        });
+        let capture = entries(&[
+            ("all", "rec.items"),
+            ("a", "rec.items[0]"),
+            ("b", "rec.items[0]"),
+        ]);
+        let whole = Expression::from(LaneProgram::standard("rec.items").unwrap());
+        let lookup = Expression::from(LaneProgram::standard("rec[k]").unwrap());
+        let joined = Expression::from(LaneProgram::standard("[rec, rec[k]]").unwrap());
+        let suffix = Expression::from(LaneProgram::standard("box[b].items").unwrap());
+        let length = Expression::from(LaneProgram::standard("len(rec.items)").unwrap());
+        for trace in [false, true] {
+            for first in [&joined, &lookup, &suffix, &capture, &whole] {
+                let rec = Leaf::input(code, 2);
+                let boxed = Data::one("rec".into(), rec.clone()).history_object();
+                let input = Data::from_fields(
+                    2,
+                    vec![
+                        ("rec".into(), rec.clone()),
+                        ("box".into(), boxed),
+                        (
+                            "k".into(),
+                            Leaf::input(Column::new(Values::Strs(&["items", "items"])), 2),
+                        ),
+                        (
+                            "b".into(),
+                            Leaf::input(Column::new(Values::Strs(&["rec", "rec"])), 2),
+                        ),
+                    ],
+                );
+                let context = EvaluationContext::default();
+                let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+                let mut faults = Faults::empty(2);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                let captured = kernel.eval(first, &input, None, 0, false);
+                let selected = captured[0].materialize(1).as_array().unwrap();
+                let held = if std::ptr::eq(first, &joined) {
+                    let pair = selected.borrow();
+                    let items = pair[0].dot("items").unwrap().as_array().unwrap();
+                    assert!(Rc::ptr_eq(&items, &pair[1].as_array().unwrap()));
+                    items
+                } else {
+                    selected
+                };
+                if std::ptr::eq(first, &capture) {
+                    for head in &captured[1..] {
+                        assert!(Rc::ptr_eq(
+                            &head.materialize(1).as_object().unwrap(),
+                            &held.borrow()[0].as_object().unwrap(),
+                        ));
+                    }
+                }
+                held.borrow_mut().clear();
+                let size = kernel.eval(&length, &input, Some(&[1]), 0, false);
+                assert_eq!(size[0].materialize(0).to_value(), 0);
+                for read in [&lookup, &suffix, &whole] {
+                    let current = kernel.eval(read, &input, Some(&[1]), 0, false);
+                    assert!(Rc::ptr_eq(
+                        &current[0].materialize(0).as_array().unwrap(),
+                        &held
+                    ));
+                }
+                inspect::record_columns();
+                let sizes = kernel.eval(&length, &input, Some(&[1, 0, 1]), 0, false);
+                let log = inspect::columns();
+                unopened_length_payloads(&log);
+                for (i, n) in [0, 2, 0].into_iter().enumerate() {
+                    assert_eq!(sizes[0].materialize(i).to_value(), n);
+                }
+                drop(kernel);
+                assert!(!faults.any(), "{faults:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn projected_native_lists_share_their_parent_before_and_after_a_point_capture() {
+        let values = [("v", Column::new(Values::I64(&[3, 5])))];
+        let item = [(
+            "box",
+            Column::new(Values::Struct {
+                fields: &values,
+                len: 2,
+            }),
+        )];
+        let child = Column::new(Values::Struct {
+            fields: &item,
+            len: 2,
+        });
+        let fields = [(
+            "items",
+            Column::new(Values::List {
+                offsets: &[0, 2],
+                child: (&child).into(),
+            }),
+        )];
+        let parent = Column::new(Values::Struct {
+            fields: &fields,
+            len: 1,
+        });
+        let inner = Column::new(Values::Dict {
+            keys: &[0],
+            values: (&parent).into(),
+        });
+        let code = Column::new(Values::Dict {
+            keys: &[0, 0],
+            values: (&inner).into(),
+        });
+        let expression = |text| Expression::from(LaneProgram::standard(text).unwrap());
+        let parent_first = entries(&[("p", "rec"), ("a", "rec.items"), ("head", "rec.items[0]")]);
+        let list_first = entries(&[("a", "rec.items"), ("head", "rec.items[0]"), ("p", "rec")]);
+        let record = expression("rec");
+        let point = expression("rec.items[0]");
+        let nested = expression("rec.items[0].box");
+        let dynamic = expression("rec[k]");
+        let sizes = expression("len(rec.items)");
+        let narrow = entries(&[
+            ("v", "rec.items[0].box.v"),
+            ("values", "map(rec.items, #.box.v)"),
+        ]);
+        for trace in [false, true] {
+            for first in [&record, &parent_first, &list_first, &point, &nested] {
+                let rec = Leaf::input(code, 2);
+                let input = Data::from_fields(
+                    2,
+                    vec![
+                        ("rec".into(), rec.clone()),
+                        (
+                            "k".into(),
+                            Leaf::input(Column::new(Values::Strs(&["items", "items"])), 2),
+                        ),
+                    ],
+                );
+                let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+                let mut faults = Faults::empty(2);
+                let context = EvaluationContext::default();
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                inspect::record_columns();
+                let cold = kernel.eval(&narrow, &input, Some(&[1]), 0, false);
+                let log = inspect::columns();
+                assert_eq!(cold[1].materialize(0).to_value(), json!([3, 5]));
+                assert!(!rec.any_records(|_| true));
+                assert_eq!(work(&log, "native item receivers"), 0, "{log:?}");
+                for name in [
+                    "record item objects",
+                    "packed object adapter",
+                    "woven cells",
+                    "native object materialized",
+                    "native list materialized",
+                ] {
+                    assert_eq!(work(&log, name), 0, "{log:?}");
+                }
+                inspect::record_columns();
+                let result = kernel.eval(first, &input, Some(&[1]), 0, false);
+                let log = inspect::columns();
+                assert_eq!(work(&log, "woven cells"), 0, "{log:?}");
+                let head = if std::ptr::eq(first, &point) || std::ptr::eq(first, &nested) {
+                    assert_eq!(work(&log, "packed list rows"), 0, "{log:?}");
+                    assert_eq!(
+                        work(&log, "record item objects"),
+                        usize::from(std::ptr::eq(first, &point)),
+                        "{log:?}"
+                    );
+                    let value = result[0].materialize(0);
+                    if std::ptr::eq(first, &nested) {
+                        value
+                    } else {
+                        value.dot("box").unwrap()
+                    }
+                } else {
+                    let (p, all, head) = if std::ptr::eq(first, &list_first) {
+                        (2, 0, 1)
+                    } else {
+                        (0, 1, 2)
+                    };
+                    let held = result[p]
+                        .materialize(0)
+                        .dot("items")
+                        .unwrap()
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(work(&log, "packed list rows"), 1, "{log:?}");
+                    if result.len() > 1 {
+                        assert!(Rc::ptr_eq(
+                            &held,
+                            &result[all].materialize(0).as_array().unwrap()
+                        ));
+                        assert!(Rc::ptr_eq(
+                            &held.borrow()[0].as_object().unwrap(),
+                            &result[head].materialize(0).as_object().unwrap(),
+                        ));
+                    }
+                    let member = held.borrow()[0].dot("box").unwrap();
+                    member
+                };
+                head.dot_insert("v", json!(42).into());
+                let updated = kernel.eval(&narrow, &input, Some(&[1, 0, 1]), 0, false);
+                for (i, expected) in [42, 3, 42].into_iter().enumerate() {
+                    assert_eq!(updated[0].materialize(i).to_value(), expected);
+                    assert_eq!(updated[1].materialize(i).to_value(), json!([expected, 5]));
+                }
+                let values = kernel.eval(&dynamic, &input, Some(&[1]), 0, false);
+                let held = values[0].materialize(0).as_array().unwrap();
+                let current = held.borrow()[0].dot("box").unwrap();
+                assert!(Rc::ptr_eq(
+                    &head.as_object().unwrap(),
+                    &current.as_object().unwrap()
+                ));
+                held.borrow_mut().clear();
+                let lengths = kernel.eval(&sizes, &input, None, 0, false);
+                assert_eq!(lengths[0].materialize(0).to_value(), 2);
+                assert_eq!(lengths[0].materialize(1).to_value(), 0);
+                drop(kernel);
+                assert!(!faults.any(), "{faults:?}");
+                let (fresh, errors, work) = evaluate(&sizes, &input, Some(&[1]), trace);
+                assert!(!errors.any(), "{errors:?}");
+                assert_eq!(fresh[0].materialize(0).to_value(), 2);
+                unopened_length_payloads(&work);
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_list_returns_keep_dense_and_repeated_sparse_coordinates() {
+        use crate::compiled::leaf::{Array, Store};
+
+        let read = entries(&[("result", "items")]);
+        let items = Array::parts(Store::Bool(vec![5]), Some(vec![5]), 3);
+        let values = Leaf::typed(Array::lists(vec![0, 2, 2, 3], items));
+        let dense = Data::one("items".into(), values.clone());
+        let sparse = Data::one(
+            "items".into(),
+            Leaf::scattered(values, Rc::from([0, 2, 3]), 4),
+        );
+        for trace in [false, true] {
+            let (results, faults, log) = evaluate(&read, &dense, None, trace);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "scalar list results forwarded"), 3, "{log:?}");
+            assert_eq!(work(&log, "native list materialized"), 0, "{log:?}");
+            assert!(results[0].same(&dense.fields[0].1));
+            let (results, faults, log) = evaluate(&read, &sparse, Some(&[3, 0, 3, 1, 2]), trace);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "scalar list results forwarded"), 5, "{log:?}");
+            assert_eq!(work(&log, "native list materialized"), 0, "{log:?}");
+            assert_eq!(work(&log, "full scatter"), 0, "{log:?}");
+            let rows: Vec<_> = (0..5)
+                .map(|row| {
+                    assert!(results[0].present_at(row));
+                    results[0].materialize(row).to_value()
+                })
+                .collect();
+            assert_eq!(json!(rows), json!([[true], [true, null], [true], null, []]));
+        }
+    }
+
+    #[test]
+    fn primitive_list_returns_keep_lane_member_semantics_and_the_parent_handle() {
+        let child = Column::new(Values::I64(&[7, 9]));
+        let fields = [(
+            "items",
+            Column::new(Values::List {
+                offsets: &[0, 2],
+                child: (&child).into(),
+            }),
+        )];
+        let parent = Column::new(Values::Struct {
+            fields: &fields,
+            len: 1,
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[0],
+            values: (&parent).into(),
+        });
+        let read = entries(&[
+            ("all", "rec.items"),
+            ("missing", "rec.items[0].v"),
+            ("parent", "rec"),
+        ]);
+        let length = Expression::from(LaneProgram::standard("len(rec.items)").unwrap());
+        for trace in [false, true] {
+            let input = Data::one("rec".into(), Leaf::input(coded, 1));
+            let context = EvaluationContext::default();
+            let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+            let mut faults = Faults::empty(1);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+            let values = kernel.eval(&read, &input, None, 0, false);
+            let current = values[0].materialize(0).as_array().unwrap();
+            let parent = values[2]
+                .materialize(0)
+                .dot("items")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            assert!(Rc::ptr_eq(&current, &parent));
+            assert_eq!(values[1].materialize(0).to_value(), Value::Null);
+            current.borrow_mut().pop();
+            let size = kernel.eval(&length, &input, None, 0, false);
+            assert_eq!(size[0].materialize(0).to_value(), 1);
+            drop(kernel);
+            assert!(!faults.any(), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn a_cold_mixed_native_list_links_only_the_reached_sources() {
+        let fields = [("v", Column::new(Values::I64(&[4, 6])))];
+        let child = Column::new(Values::Struct {
+            fields: &fields,
+            len: 2,
+        });
+        let list = Column::new(Values::List {
+            offsets: &[0, 1, 2],
+            child: (&child).into(),
+        });
+        let capture = entries(&[("all", "out"), ("a", "out[0]"), ("b", "out[0]")]);
+        let point = Expression::from(LaneProgram::standard("out[0]").unwrap());
+        let length = Expression::from(LaneProgram::standard("len(out)").unwrap());
+        for trace in [false, true] {
+            let reached = Leaf::input(list, 2);
+            let hidden = Leaf::input(list, 2);
+            let mixed = Leaf::stitched(
+                vec![
+                    reached.clone(),
+                    hidden.clone(),
+                    Leaf::Any(Rc::from([json!([{"v":9}]).into()])),
+                ],
+                Rc::from([(0, 0), (1, 0), (0, 1), (2, 0)]),
+            );
+            let source = Data::one("out".into(), reached.clone());
+            let input = Data::one("out".into(), Leaf::masked(mixed, &Rc::from([0b1101])));
+            let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+            let mut faults = Faults::empty(4);
+            let context = EvaluationContext::default();
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+            inspect::record_columns();
+            let sizes = kernel.eval(&length, &input, Some(&[2]), 0, false);
+            let log = inspect::columns();
+            assert_eq!(sizes[0].materialize(0).to_value(), 1);
+            unopened_length_payloads(&log);
+            assert!(!reached.any_records(|_| true));
+            inspect::record_columns();
+            let held = kernel.eval(&capture, &input, Some(&[2, 1, 3, 2]), 0, false);
+            let log = inspect::columns();
+            assert_eq!(work(&log, "packed routed parents"), 2, "{log:?}");
+            assert_eq!(work(&log, "record item objects"), 1, "{log:?}");
+            assert_eq!(work(&log, "woven cells"), 0, "{log:?}");
+            assert_eq!(work(&log, "packed object adapter"), 0, "{log:?}");
+            let current = held[0].materialize(0).as_array().unwrap();
+            assert_eq!(held[0].materialize(1).to_value(), Value::Null);
+            assert!(Rc::ptr_eq(
+                &current,
+                &held[0].materialize(3).as_array().unwrap()
+            ));
+            let head = kernel.eval(&point, &source, Some(&[1]), 0, false);
+            assert!(Rc::ptr_eq(
+                &current.borrow()[0].as_object().unwrap(),
+                &head[0].materialize(0).as_object().unwrap()
+            ));
+            current.borrow_mut().clear();
+            let sizes = kernel.eval(&length, &source, None, 0, false);
+            assert_eq!(sizes[0].materialize(0).to_value(), 1);
+            assert_eq!(sizes[0].materialize(1).to_value(), 0);
+            assert!(!hidden.any_records(|_| true));
+            drop(kernel);
+            assert!(!faults.any(), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn nested_gathers_do_not_use_the_positions_buffer_as_the_occurrence() {
+        let length = Expression::from(LaneProgram::standard("len(out)").unwrap());
+        for trace in [false, true] {
+            for reuse in [false, true] {
+                let at = Rc::<[usize]>::from([2, 2, 2]);
+                let first = ranked(false).pick(&at);
+                let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+                let owner = runner.packed_owner().clone();
+                let one = first.lane_rows(&owner, None);
+                let next = if reuse {
+                    at.clone()
+                } else {
+                    Rc::from([2, 2, 2])
+                };
+                let twice = first.pick(&next);
+                let two = twice.lane_rows(&owner, None);
+                let arrays = two
+                    .iter()
+                    .map(|v| v.as_array().unwrap())
+                    .collect::<Vec<_>>();
+                assert!(Rc::ptr_eq(&arrays[0], &one[2].as_array().unwrap()));
+                for (i, array) in arrays.iter().enumerate() {
+                    assert!(arrays[..i].iter().all(|other| !Rc::ptr_eq(array, other)));
+                }
+                arrays[2].borrow_mut().clear();
+                assert!(one
+                    .iter()
+                    .all(|v| v.as_array().unwrap().borrow().len() == 3));
+                let arguments = Data::one("out".into(), twice.clone());
+                let mut faults = Faults::empty(3);
+                let context = EvaluationContext::default();
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                inspect::record_columns();
+                let sizes = kernel.eval(&length, &arguments, Some(&[2, 0, 2, 1]), 0, false);
+                let log = inspect::columns();
+                for (i, n) in [0, 3, 0, 3].into_iter().enumerate() {
+                    assert_eq!(sizes[0].materialize(i).to_value(), n);
+                }
+                assert!(
+                    (3..=4).contains(&work(&log, "packed live lengths")),
+                    "{log:?}"
+                );
+                unopened_length_payloads(&log);
+                drop(kernel);
+                assert!(!faults.any(), "{faults:?}");
+                let reordered = twice
+                    .borrow_rows(&Rc::from([2, 0, 2, 1]))
+                    .lane_rows(&owner, None);
+                for (i, row) in [2, 0, 2, 1].into_iter().enumerate() {
+                    assert!(Rc::ptr_eq(&arrays[row], &reordered[i].as_array().unwrap()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_plain_list_scopes_reuse_sparse_and_dense_gather_shells() {
+        let length = Expression::from(LaneProgram::standard("len(items)").unwrap());
+        let dynamic = Expression::from(LaneProgram::standard("$root[k]").unwrap());
+        let arguments = Data::one("args".into(), ranked(false).pick(&Rc::from([0, 2])));
+        let (domain, errors) = super::Domain::open(&arguments, "args", false);
+        assert!(errors.is_empty());
+        for trace in [false, true] {
+            let list = List::leaf(Leaf::nulls(4099), Rc::from([0, 4096, 4099]), Rc::from([3]));
+            let gather = list.pick(&Rc::from([1, 1]));
+            let parent = Data::from_fields(
+                2,
+                vec![
+                    ("items".into(), gather.clone()),
+                    (
+                        "k".into(),
+                        Leaf::input(Column::new(Values::Strs(&["items", "items"])), 2),
+                    ),
+                ],
+            );
+            let borrowed = parent.borrow_rows(&Rc::from([1, 0, 1]));
+            let dense = domain.parents(&parent);
+            let sparse = domain.scope_at(&parent, "arg", None, &Rc::from([5, 0, 4]));
+            let (cold, errors, log) = evaluate(&length, &borrowed, None, trace);
+            assert!(!errors.any(), "{errors:?}");
+            assert_eq!(cold[0].materialize(0).to_value(), 3);
+            assert_eq!(work(&log, "list live lengths"), 0);
+            unopened_length_payloads(&log);
+            let owner = Rc::new(());
+            inspect::record_columns();
+            let held = gather.lane_rows(&owner, None);
+            assert_eq!(work(&inspect::columns(), "list items materialized"), 6);
+            let first = held[0].as_array().unwrap();
+            let second = held[1].as_array().unwrap();
+            assert!(!Rc::ptr_eq(&first, &second));
+            first.borrow_mut().pop();
+            second.borrow_mut().push(Variable::Null);
+            for promoted in [false, true] {
+                if promoted {
+                    inspect::record_columns();
+                    let column = borrowed.materialize_field("items");
+                    let values = column.materialize_column();
+                    assert!(Rc::ptr_eq(&values.variable(0).as_array().unwrap(), &second));
+                    assert!(Rc::ptr_eq(&values.variable(1).as_array().unwrap(), &first));
+                    assert!(Rc::ptr_eq(&values.variable(2).as_array().unwrap(), &second));
+                    assert!(Rc::ptr_eq(
+                        &gather.materialize_column().variable(1).as_array().unwrap(),
+                        &second
+                    ));
+                    assert_eq!(work(&inspect::columns(), "list items materialized"), 0);
+                    first.borrow_mut().push(Variable::Null);
+                    second.borrow_mut().clear();
+                }
+                for (scope, rows) in [
+                    (&borrowed, &[1usize, 0, 1][..]),
+                    (&dense, &[0, 0, 0, 0, 1, 1, 1][..]),
+                    (&sparse, &[1, 0, 1][..]),
+                ] {
+                    inspect::record_columns();
+                    let field = scope.materialize_field("items");
+                    assert!(ListParents::bind(&field).is_none());
+                    let arrays = field.lane_rows(&owner, None);
+                    assert_eq!(work(&inspect::columns(), "list items materialized"), 0);
+                    let (sizes, errors, log) = evaluate(&length, scope, None, trace);
+                    assert!(!errors.any(), "{errors:?}");
+                    assert_eq!(work(&log, "list live lengths"), rows.len(), "{log:?}");
+                    unopened_length_payloads(&log);
+                    for (i, &row) in rows.iter().enumerate() {
+                        let original = held[row].as_array().unwrap();
+                        assert!(Rc::ptr_eq(&arrays[i].as_array().unwrap(), &original));
+                        assert_eq!(sizes[0].materialize(i).to_value(), original.borrow().len());
+                    }
+                }
+                let (values, errors, log) = evaluate(&dynamic, &borrowed, Some(&[2, 1, 0]), trace);
+                assert!(!errors.any(), "{errors:?}");
+                assert_eq!(work(&log, "list items materialized"), 0);
+                for (i, expected) in [&second, &first, &second].into_iter().enumerate() {
+                    assert!(Rc::ptr_eq(
+                        expected,
+                        &values[0].materialize(i).as_array().unwrap()
+                    ));
+                }
+                let fresh = gather.pick(&Rc::from([1, 0]));
+                let (sizes, errors, log) =
+                    evaluate(&length, &Data::one("items".into(), fresh), None, trace);
+                assert!(!errors.any(), "{errors:?}");
+                assert_eq!(sizes[0].materialize(0).to_value(), 3);
+                assert_eq!(sizes[0].materialize(1).to_value(), 3);
+                unopened_length_payloads(&log);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_observation_restores_the_picked_plain_sibling_without_a_new_gather() {
+        let owner = Rc::new(());
+        let source = List::leaf(Leaf::nulls(9), Rc::from([0, 3, 6, 9]), Rc::from([7]));
+        let obj = Data::from_fields(
+            3,
+            vec![("a".into(), source.clone()), ("b".into(), ranked(false))],
+        )
+        .history_object()
+        .pick(&Rc::from([0, 0]));
+        let held = obj.lane_rows(&owner, None);
+        let first = held[0].dot("a").unwrap().as_array().unwrap();
+        let second = held[1].dot("a").unwrap().as_array().unwrap();
+        assert!(!Rc::ptr_eq(&first, &second));
+        second.borrow_mut().clear();
+        let packed = held[1].dot("b").unwrap();
+        let check = |record: Variable| {
+            let plain = record.dot("a").unwrap().as_array().unwrap();
+            assert!(Rc::ptr_eq(&plain, &second));
+            assert!(plain.borrow().is_empty());
+            assert!(Rc::ptr_eq(
+                &record.dot("b").unwrap().as_array().unwrap(),
+                &packed.as_array().unwrap(),
+            ));
+        };
+        inspect::record_columns();
+        let returned = obj.live_return(&owner, None, obj.clone());
+        let log = inspect::columns();
+        assert_eq!(work(&log, "packed return overlays"), 2, "{log:?}");
+        assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+        assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+        check(returned.materialize(1));
+        assert!(Rc::ptr_eq(
+            &first,
+            &returned
+                .materialize(0)
+                .dot("a")
+                .unwrap()
+                .as_array()
+                .unwrap()
+        ));
+        let order = Rc::<[usize]>::from([1, 0, 1]);
+        let sparse = obj.live_return(&owner, Some(&order), obj.borrow_rows(&order));
+        check(sparse.materialize(0));
+        check(sparse.materialize(2));
+        let mut published = Data::from_fields(
+            2,
+            vec![
+                ("record".into(), obj.clone()),
+                (
+                    "alias".into(),
+                    Leaf::Any(Rc::from([Variable::Null, packed.clone()])),
+                ),
+            ],
+        );
+        inspect::record_columns();
+        published.bind_escaped_lists(&owner);
+        let log = inspect::columns();
+        assert_eq!(work(&log, "packed aliased lists"), 1, "{log:?}");
+        assert_eq!(work(&log, "native parents with live members"), 1, "{log:?}");
+        assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+        assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+        check(published.fields[0].1.materialize(1));
+        assert_eq!(first.borrow().len(), 3);
+        assert!(!source.exposed_lists());
+
+        // Keeping b outside the published registers is not a reason to
+        // rebuild the record. The stored a must not qualify itself.
+        let mut inactive = Data::one("record".into(), obj.clone());
+        inspect::record_columns();
+        inactive.bind_escaped_lists(&owner);
+        let other = obj.live_return(&Rc::new(()), None, obj.clone());
+        let log = inspect::columns();
+        assert!(inactive.fields[0].1.same(&obj));
+        assert!(other.same(&obj));
+        assert_eq!(work(&log, "packed aliased lists"), 0, "{log:?}");
+        assert_eq!(work(&log, "native parents with live members"), 0, "{log:?}");
+        unopened_length_payloads(&log);
+    }
+
+    #[test]
+    fn observing_only_a_packed_member_never_lends_the_cold_plain_sibling() {
+        let owner = Rc::new(());
+        let plain = List::leaf(
+            Leaf::nulls(4102),
+            Rc::from([0, 4096, 4099, 4102]),
+            Rc::from([7]),
+        );
+        let mut data = Data::from_fields(
+            3,
+            vec![
+                ("a".into(), plain.clone()),
+                ("hidden".into(), Leaf::masked(plain.clone(), &Rc::from([1]))),
+                ("b".into(), ranked(false)),
+            ],
+        );
+        data.order = Some(vec![
+            ("b".into(), Rc::from([7])),
+            ("hidden".into(), Rc::from([1])),
+            ("a".into(), Rc::from([7])),
+        ]);
+        let obj = data.history_object().pick(&Rc::from([0, 2]));
+        let field = Data::materialize_member(&obj, "b");
+        let held = field.lane_rows(&owner, Some(&[1]));
+        let selected = Rc::<[usize]>::from([1]);
+        inspect::record_columns();
+        let returned = obj.live_return(&owner, Some(&selected), obj.borrow_rows(&selected));
+        let record = returned.materialize(0);
+        let log = inspect::columns();
+        assert_eq!(work(&log, "list items materialized"), 3, "{log:?}");
+        assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+        assert_eq!(work(&log, "native parents with live members"), 1, "{log:?}");
+        assert!(!obj.exposed_lists());
+        assert!(!plain.exposed_lists());
+        assert!(record.dot("hidden").is_none());
+        assert!(Rc::ptr_eq(
+            &held[1].as_array().unwrap(),
+            &record.dot("b").unwrap().as_array().unwrap()
+        ));
+        let keys = record.as_object().unwrap();
+        assert_eq!(
+            keys.borrow()
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+    }
+
+    #[test]
+    fn a_plain_list_projection_shares_the_picked_parent_and_survives_a_sibling_merge() {
+        let list = List::leaf(Leaf::nulls(4099), Rc::from([0, 4096, 4099]), Rc::from([3]));
+        let parent = Data::one("items".into(), list.clone())
+            .history_object()
+            .pick(&Rc::from([1, 1]));
+        let child = Data::materialize_member(&parent, "items");
+        let owner = Rc::new(());
+        let held = parent.lane_rows(&owner, None);
+        let first = held[0].dot("items").unwrap().as_array().unwrap();
+        let second = held[1].dot("items").unwrap().as_array().unwrap();
+        assert!(!Rc::ptr_eq(&first, &second));
+        second.borrow_mut().clear();
+        let tag = Leaf::input(Column::new(Values::I64(&[7, 7])), 2);
+        let patch = Leaf::masked(
+            Data::one("tag".into(), tag).history_object(),
+            &Rc::from([2]),
+        );
+        inspect::record_columns();
+        let merged = Data::field(Some(&parent), &patch);
+        let rows = merged.lane_rows(&owner, None);
+        assert_eq!(rows[1].to_value(), json!({"items":[], "tag":7}));
+        assert!(Rc::ptr_eq(
+            &second,
+            &rows[1].dot("items").unwrap().as_array().unwrap()
+        ));
+        for source in [child, Data::materialize_member(&merged, "items")] {
+            let values = source.lane_rows(&owner, None);
+            assert!(Rc::ptr_eq(&first, &values[0].as_array().unwrap()));
+            assert!(Rc::ptr_eq(&second, &values[1].as_array().unwrap()));
+        }
+        assert_eq!(work(&inspect::columns(), "list items materialized"), 0);
+        let raw = list.lane_rows(&owner, Some(&[1]))[1].as_array().unwrap();
+        assert!(!Rc::ptr_eq(&first, &raw));
+        raw.borrow_mut().pop();
+        let input = Data::one("rec".into(), merged);
+        let length = Expression::from(LaneProgram::standard("len(rec.items)").unwrap());
+        let (sizes, faults, log) = evaluate(&length, &input, Some(&[1, 0, 1]), true);
+        assert!(!faults.any(), "{faults:?}");
+        assert_eq!(sizes[0].materialize(0).to_value(), 0);
+        assert_eq!(sizes[0].materialize(1).to_value(), 3);
+        unopened_length_payloads(&log);
+    }
+
+    #[test]
+    fn borrowed_plain_list_promotion_keeps_explicit_null_separate_from_missing() {
+        use crate::compiled::leaf::ListMask;
+
+        let list = List::packed(
+            Leaf::nulls(2),
+            Rc::from([0, 1, 1, 2]),
+            ListMask::bind(vec![1], &Leaf::masked(Leaf::nulls(3), &Rc::from([3]))),
+        );
+        let view = list.borrow_rows(&Rc::from([2, 1, 0, 1]));
+        let held = list.lane_rows(&Rc::new(()), Some(&[0]))[0]
+            .as_array()
+            .unwrap();
+        held.borrow_mut().clear();
+        let dense = view.materialize_column();
+        for (i, present) in [false, true, true, true].into_iter().enumerate() {
+            assert_eq!(view.present_at(i), present);
+            assert_eq!(dense.valid(i), present);
+        }
+        assert_eq!(dense.variable(1).to_value(), Value::Null);
+        assert!(Rc::ptr_eq(&held, &dense.variable(2).as_array().unwrap()));
+    }
+
+    #[test]
+    fn ordinary_kernel_exposure_of_a_dense_plain_list_preserves_dropped_edits() {
+        let all = Expression::from(LaneProgram::standard("items").unwrap());
+        let point = Expression::from(LaneProgram::standard("items[0]").unwrap());
+        for trace in [false, true] {
+            let list = List::leaf(
+                Leaf::input(Column::new(Values::I64(&[3, 7])), 2),
+                Rc::from([0, 2]),
+                Rc::from([1]),
+            );
+            let _ = list.materialize_column();
+            let mut input = Data::one("items".into(), list);
+            let (values, faults, log) = evaluate(&all, &input, None, trace);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "list items materialized"), 0);
+            values[0]
+                .materialize(0)
+                .as_array()
+                .unwrap()
+                .borrow_mut()
+                .reverse();
+            drop(values);
+            let (head, errors, log) = evaluate(&point, &input, Some(&[0]), trace);
+            assert!(!errors.any(), "{errors:?}");
+            assert_eq!(head[0].materialize(0).to_value(), 7);
+            assert_eq!(work(&log, "list items materialized"), 0);
+            input.isolate_output(&[]);
+            assert_eq!(
+                input.materialize_field("items").materialize(0).to_value(),
+                json!([7, 3])
+            );
+        }
+    }
+
+    #[test]
+    fn reopening_a_plain_list_keeps_cold_spans_and_live_parent_order() {
+        let list = List::leaf(Leaf::nulls(4099), Rc::from([0, 4096, 4099]), Rc::from([3]));
+        let held = list.lane_rows(&Rc::new(()), Some(&[1]))[1]
+            .as_array()
+            .unwrap();
+        *held.borrow_mut() = vec![json!(7).into(), json!(8).into()];
+        let input = Data::one("items".into(), list.borrow_rows(&Rc::from([1, 0, 1])));
+        inspect::record_columns();
+        let (domain, errors) = super::Domain::open(&input, "items", false);
+        assert!(errors.is_empty());
+        assert_eq!(domain.offsets.range(0), 0..2);
+        assert_eq!(domain.offsets.range(1), 2..4098);
+        assert_eq!(domain.offsets.range(2), 4098..4100);
+        let child = domain.items.materialize_field("");
+        assert_eq!(child.materialize(0).to_value(), 7);
+        assert_eq!(child.materialize(4099).to_value(), 8);
+        let log = inspect::columns();
+        assert_eq!(work(&log, "list live item handles"), 2, "{log:?}");
+        assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+    }
+
+    #[test]
+    fn list_waves_borrow_the_parent_array_for_every_child() {
+        let arguments = Data::one("args".into(), ranked(false).pick(&Rc::from([0, 2])));
+        let (domain, errors) = super::Domain::open(&arguments, "args", false);
+        assert!(errors.is_empty());
+        let source = ranked(false).pick(&Rc::from([0, 0]));
+        let owner = Rc::new(());
+        let held = source.lane_rows(&owner, None);
+        held[1].as_array().unwrap().borrow_mut().clear();
+        let parent = Data::one("items".into(), source);
+        let dense = domain.parents(&parent);
+        let sparse = domain.scope_at(&parent, "arg", None, &Rc::from([5, 0, 4]));
+        for (scope, rows) in [
+            (&dense, &[0usize, 0, 0, 0, 1, 1, 1][..]),
+            (&sparse, &[1, 0, 1][..]),
+        ] {
+            inspect::record_columns();
+            let items = scope.materialize_field("items").lane_rows(&owner, None);
+            let log = inspect::columns();
+            assert_eq!(work(&log, "packed list rows"), 0, "{log:?}");
+            for (i, &row) in rows.iter().enumerate() {
+                assert!(Rc::ptr_eq(
+                    &held[row].as_array().unwrap(),
+                    &items[i].as_array().unwrap()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_sparse_record_merge_retains_the_selected_child_receiver() {
+        let old = Data::one("items".into(), ranked(false))
+            .history_object()
+            .pick(&Rc::from([0, 0]));
+        let owner = Rc::new(());
+        let held = old.lane_rows(&owner, None);
+        let second = held[1].dot("items").unwrap().as_array().unwrap();
+        second.borrow_mut().clear();
+        let tag = Leaf::input(Column::new(Values::I64(&[7, 7])), 2);
+        let patch = Leaf::masked(
+            Data::one("tag".into(), tag).history_object(),
+            &Rc::from([2]),
+        );
+        inspect::record_columns();
+        let merged = Data::field(Some(&old), &patch);
+        let current = merged.lane_rows(&owner, Some(&[1]));
+        let log = inspect::columns();
+        assert_eq!(work(&log, "structural object merges"), 1, "{log:?}");
+        assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+        assert_eq!(current[1].to_value(), json!({"items":[], "tag":7}));
+        assert!(Rc::ptr_eq(
+            &second,
+            &current[1].dot("items").unwrap().as_array().unwrap()
+        ));
+        let first = merged.lane_rows(&owner, Some(&[0]));
+        assert!(first[0].dot("tag").is_none());
+        assert!(Rc::ptr_eq(
+            &held[0].dot("items").unwrap().as_array().unwrap(),
+            &first[0].dot("items").unwrap().as_array().unwrap(),
+        ));
+    }
+
+    #[test]
+    fn packed_occurrences_survive_structural_parents_and_borrowed_issues() {
+        let capture = entries(&[("all", "out"), ("a", "out[0]"), ("b", "out[0]")]);
+        let length = Expression::from(LaneProgram::standard("len(parent.items)").unwrap());
+        let indexed = entries(&[
+            ("head", "parent.items[0].v"),
+            ("all", "map(parent.items, #.v)"),
+        ]);
+        let header = Expression::from(LaneProgram::standard("len($)").unwrap());
+        let dynamic = Expression::from(LaneProgram::standard("parent[k]").unwrap());
+        let dynamic_len = Expression::from(LaneProgram::standard("len(parent[k])").unwrap());
+        let probes = Expression::from(
+            LaneProgram::standard("[keys(parent), type(parent), parent[k] == null]").unwrap(),
+        );
+        for trace in [false, true] {
+            for repeated in [false, true] {
+                let source = ranked(false);
+                let child = if repeated {
+                    source.pick(&Rc::from([0, 0]))
+                } else {
+                    source
+                };
+                let rows = child.len();
+                let target = usize::from(repeated);
+                let direct = Data::one("out".into(), child.clone());
+                let parent = Data::one("items".into(), child.clone()).history_object();
+                let record = Data::from_fields(
+                    rows,
+                    vec![
+                        ("parent".into(), parent.clone()),
+                        (
+                            "k".into(),
+                            Leaf::Any(vec![Variable::from(json!("items")); rows].into()),
+                        ),
+                    ],
+                );
+                let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+                let mut faults = Faults::empty(rows);
+                let context = EvaluationContext::default();
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+                let lent = kernel.eval(&capture, &direct, None, 0, false);
+                let current = lent[0].materialize(target).as_array().unwrap();
+                current.borrow_mut().pop();
+                current.borrow_mut()[0] = json!({"v":28}).into();
+                let repeated_issue = [target, target, 1 - target];
+                for issue in [&[target][..], &repeated_issue[..], &[1, 0][..]] {
+                    inspect::record_columns();
+                    let sizes = kernel.eval(&length, &record, Some(issue), 0, false);
+                    let log = inspect::columns();
+                    unopened_length_payloads(&log);
+                    assert!(
+                        (1..=issue.len()).contains(&work(&log, "packed live lengths")),
+                        "{log:?}"
+                    );
+                    let argument = kernel
+                        .predicate(&header, &record, Some(issue), 0, Some(&child))
+                        .columns();
+                    inspect::record_columns();
+                    let values = kernel.eval(&indexed, &record, Some(issue), 0, false);
+                    let log = inspect::columns();
+                    assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+                    assert_eq!(work(&log, "packed object adapter"), 0, "{log:?}");
+                    let keys = kernel.eval(&dynamic, &record, Some(issue), 0, false);
+                    let lengths = kernel.eval(&dynamic_len, &record, Some(issue), 0, false);
+                    for (i, &row) in issue.iter().enumerate() {
+                        let expected = lent[0].materialize(row).as_array().unwrap();
+                        let n = expected.borrow().len();
+                        assert_eq!(sizes[0].materialize(i).to_value(), n);
+                        assert_eq!(argument[0].materialize(i).to_value(), n);
+                        assert_eq!(lengths[0].materialize(i).to_value(), n);
+                        assert!(Rc::ptr_eq(
+                            &expected,
+                            &keys[0].materialize(i).as_array().unwrap()
+                        ));
+                        let first = if row == target {
+                            json!(28)
+                        } else if repeated {
+                            json!(2)
+                        } else {
+                            Value::Null
+                        };
+                        assert_eq!(values[0].materialize(i).to_value(), first);
+                        assert_eq!(
+                            values[1]
+                                .materialize(i)
+                                .to_value()
+                                .as_array()
+                                .unwrap()
+                                .len(),
+                            n
+                        );
+                    }
+                }
+                let held = current.borrow_mut();
+                inspect::record_columns();
+                let metadata = kernel.eval(&probes, &record, Some(&[target]), 0, false);
+                let log = inspect::columns();
+                drop(held);
+                assert_eq!(metadata[0].materialize(0).to_value()[0], json!(["items"]));
+                unopened_length_payloads(&log);
+                drop(kernel);
+                assert!(!faults.any(), "{faults:?}");
+                let owner = runner.packed_owner();
+                let order = Rc::<[usize]>::from([1, 0]);
+                let reordered = parent.pick(&order);
+                let moved_child = Data::one("items".into(), child.pick(&order)).history_object();
+                for (view, positions) in [
+                    (&parent, &[0usize, 1, 2][..rows]),
+                    (&reordered, &order[..]),
+                    (&moved_child, &order[..]),
+                ] {
+                    let lane = view.lane_rows(owner, None);
+                    let returned = view.live_return(owner, None, view.clone());
+                    let mut published = Data::from_fields(
+                        view.len(),
+                        vec![
+                            ("record".into(), view.clone()),
+                            ("held".into(), lent[0].pick(&Rc::from(positions))),
+                        ],
+                    );
+                    published.bind_escaped_lists(owner);
+                    for (i, &row) in positions.iter().enumerate() {
+                        let expected = lent[0].materialize(row).as_array().unwrap();
+                        for value in [
+                            lane[i].clone(),
+                            returned.materialize(i),
+                            published.fields[0].1.materialize(i),
+                        ] {
+                            assert!(Rc::ptr_eq(
+                                &value.dot("items").unwrap().as_array().unwrap(),
+                                &expected
+                            ));
+                        }
+                    }
+                }
+                let masked = Leaf::masked(child, &Rc::from([1u64 << target]));
+                let masked = Data::one("items".into(), masked).history_object();
+                let result = masked.live_return(owner, None, masked.clone());
+                assert!(result.materialize(1 - target).dot("items").is_none());
+                assert!(Rc::ptr_eq(
+                    &result
+                        .materialize(target)
+                        .dot("items")
+                        .unwrap()
+                        .as_array()
+                        .unwrap(),
+                    &current,
+                ));
+                let (fresh, errors, log) = evaluate(&length, &record, Some(&[target]), trace);
+                assert!(!errors.any(), "{errors:?}");
+                assert_eq!(fresh[0].materialize(0).to_value(), 4);
+                assert_eq!(work(&log, "packed live lengths"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn prebuilt_rejoins_keep_a_duplicate_even_when_physical_rows_form_an_identity() {
+        let child = ranked(false).pick(&Rc::from([0, 0, 1, 2]));
+        let joined = Leaf::stitched(vec![child.clone()], Rc::from([(0, 1), (0, 2), (0, 3)]));
+        let mixed = Leaf::stitched(
+            vec![joined.clone(), Leaf::nulls(1)],
+            Rc::from([(0, 0), (1, 0), (0, 2)]),
+        );
+        let owner = Rc::new(());
+        let held = child.lane_rows(&owner, None);
+        let second = held[1].as_array().unwrap();
+        second.borrow_mut().clear();
+        for source in [joined, mixed] {
+            inspect::record_columns();
+            let rows = source.lane_rows(&owner, Some(&[0]));
+            let log = inspect::columns();
+            assert!(Rc::ptr_eq(&rows[0].as_array().unwrap(), &second));
+            assert_eq!(work(&log, "record item objects"), 0);
+            assert_eq!(work(&log, "packed list rows"), 0);
+        }
+    }
+
+    #[test]
+    fn native_rejoins_built_before_a_capture_retain_the_repeated_child() {
+        let fields = [("v", Column::new(Values::I64(&[2, 4])))];
+        let item = Column::new(Values::Struct {
+            fields: &fields,
+            len: 2,
+        });
+        let native = Column::new(Values::List {
+            offsets: &[0, 2],
+            child: (&item).into(),
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[0],
+            values: (&native).into(),
+        });
+        for column in [native, coded] {
+            let raw = Leaf::input(column, 1);
+            let child = raw.pick(&Rc::from([0, 0]));
+            let joined = Leaf::stitched(vec![child.clone()], Rc::from([(0, 1)]));
+            let mixed = Leaf::stitched(
+                vec![joined.clone(), Leaf::nulls(1)],
+                Rc::from([(0, 0), (1, 0)]),
+            );
+            let outer = Leaf::stitched(
+                vec![mixed.clone(), Leaf::nulls(1)],
+                Rc::from([(0, 0), (1, 0)]),
+            );
+            assert!(!raw.any_records(|_| true));
+            let owner = Rc::new(());
+            assert!(child.native_receivers().is_some());
+            let held = child.lane_rows(&owner, None);
+            let second = held[1].as_array().unwrap();
+            second.borrow_mut().clear();
+            assert_eq!(held[0].as_array().unwrap().borrow().len(), 2);
+            for source in [joined, mixed, outer] {
+                inspect::record_columns();
+                let rows = source.lane_rows(&owner, Some(&[0]));
+                let log = inspect::columns();
+                assert!(Rc::ptr_eq(&rows[0].as_array().unwrap(), &second));
+                assert_eq!(work(&log, "record item objects"), 0);
+                assert_eq!(work(&log, "packed list rows"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_structural_parent_repetitions_are_owned_by_the_original_view() {
+        let capture = entries(&[
+            ("all", "rec.items"),
+            ("a", "rec.items[0]"),
+            ("b", "rec.items[0]"),
+        ]);
+        let length = Expression::from(LaneProgram::standard("len(rec.items)").unwrap());
+        let parent = Data::one("items".into(), ranked(false))
+            .history_object()
+            .pick(&Rc::from([0, 0, 2]));
+        let input = Data::one("rec".into(), parent.clone());
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new().with_graph_inputs(true, false);
+        let mut faults = Faults::empty(input.rows);
+        let mut kernel = Kernel::new(&context, &mut runner, &mut faults, false, false);
+        let result = kernel.eval(&capture, &input, None, 0, false);
+        let first = result[0].materialize(0).as_array().unwrap();
+        let second = result[0].materialize(1).as_array().unwrap();
+        assert!(!Rc::ptr_eq(&first, &second));
+        second.borrow_mut().clear();
+        let mixed = Leaf::stitched(
+            vec![
+                parent.clone(),
+                Leaf::Any(Rc::from([json!({"items":[1,2]}).into()])),
+            ],
+            Rc::from([(0, 1), (1, 0), (0, 0)]),
+        );
+        let data = Data::one("rec".into(), mixed.clone());
+        inspect::record_columns();
+        let sizes = kernel.eval(&length, &data, Some(&[0, 2]), 0, false);
+        let log = inspect::columns();
+        assert_eq!(sizes[0].materialize(0).to_value(), 0);
+        assert_eq!(sizes[0].materialize(1).to_value(), 4);
+        assert_eq!(work(&log, "packed live lengths"), 2, "{log:?}");
+        unopened_length_payloads(&log);
+        drop(kernel);
+        assert!(!faults.any(), "{faults:?}");
+        let rows = mixed.lane_rows(runner.packed_owner(), Some(&[0, 2]));
+        for (row, expected) in [(0, &second), (2, &first)] {
+            assert!(Rc::ptr_eq(
+                &rows[row].dot("items").unwrap().as_array().unwrap(),
+                expected
+            ));
+        }
+    }
+
+    #[test]
+    fn date_winner_projections_retain_original_member_occurrences() {
+        use crate::compiled::shred::Normalizer;
+
+        let dates = [zen_expression::DateValue::from_text("2025-03-22T13:15:00+02:00").unwrap()];
+        let fields = [("v", Column::new(Values::I64(&[2, 4])))];
+        let child = Column::new(Values::Struct {
+            fields: &fields,
+            len: 2,
+        });
+        let fields = [
+            (
+                "items",
+                Column::new(Values::List {
+                    offsets: &[0, 2],
+                    child: (&child).into(),
+                }),
+            ),
+            ("when", Column::new(Values::Any(&dates))),
+        ];
+        let native = Leaf::input(
+            Column::new(Values::Struct {
+                fields: &fields,
+                len: 1,
+            }),
+            1,
+        );
+        let packed = Leaf::Records(Rc::new(Records::new(
+            1,
+            vec![0, 2],
+            vec![1],
+            vec![(
+                "v".into(),
+                Leaf::input(Column::new(Values::I64(&[2, 4])), 2),
+                Rc::from([3]),
+            )],
+            None,
+        )));
+        let object = Data::from_fields(
+            1,
+            vec![
+                ("items".into(), packed.pick(&Rc::from([0]))),
+                ("when".into(), Leaf::Any(Rc::from(dates.as_slice()))),
+            ],
+        )
+        .history_object();
+        for record in [object, native] {
+            let owner = Rc::new(());
+            let parent = record.pick(&Rc::from([0, 0]));
+            let field = Data::materialize_member(&parent, "items");
+            let _ = field.native_receivers();
+            let lent = field.lane_rows(&owner, None);
+            let second = lent[1].as_array().unwrap();
+            second.borrow_mut().clear();
+            inspect::record_columns();
+            let selected = Normalizer::child(parent.pick(&Rc::from([1, 0])));
+            let log = inspect::columns();
+            assert_eq!(work(&log, "date receiver rows projected"), 2, "{log:?}");
+            unopened_length_payloads(&log);
+            let member = Data::materialize_member(&selected, "items");
+            let values = member.lane_rows(&owner, None);
+            let rows = selected.lane_rows(&owner, None);
+            for (i, source) in [1, 0].into_iter().enumerate() {
+                let expected = lent[source].as_array().unwrap();
+                assert!(Rc::ptr_eq(&values[i].as_array().unwrap(), &expected));
+                assert!(Rc::ptr_eq(
+                    &rows[i].dot("items").unwrap().as_array().unwrap(),
+                    &expected
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_dictionary_date_projections_keep_live_arrays_and_separate_conversions() {
+        use crate::compiled::shred::Normalizer;
+
+        let text = "2025-03-22T13:15:00+02:00";
+        let dated = Variable::empty_object();
+        dated.dot_insert("day", zen_expression::DateValue::from_text(text).unwrap());
+        let cells = [dated.clone()];
+        let items = [("v", Column::new(Values::I64(&[2, 4])))];
+        let item = Column::new(Values::Struct {
+            fields: &items,
+            len: 2,
+        });
+        let fields = [
+            (
+                "items",
+                Column::new(Values::List {
+                    offsets: &[0, 1],
+                    child: (&item).into(),
+                }),
+            ),
+            ("on", Column::new(Values::Any(&cells))),
+            (
+                "items",
+                Column::new(Values::List {
+                    offsets: &[0, 2],
+                    child: (&item).into(),
+                }),
+            ),
+            ("on", Column::with_validity(Values::Any(&cells), &[0], 0)),
+        ];
+        let detail = Column::new(Values::Struct {
+            fields: &fields,
+            len: 1,
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[0],
+            values: (&detail).into(),
+        });
+        let fields = [("detail", coded)];
+        let parent = Column::new(Values::Struct {
+            fields: &fields,
+            len: 1,
+        });
+        let single = Column::new(Values::Dict {
+            keys: &[0, 0],
+            values: (&parent).into(),
+        });
+        let multiple = Column::new(Values::Dict {
+            keys: &[0, 0],
+            values: (&single).into(),
+        });
+        for column in [single, multiple] {
+            for repeat in [false, true] {
+                let raw = Leaf::input(column, 2);
+                let parent = if repeat {
+                    raw.pick(&Rc::from([0, 0]))
+                } else {
+                    raw
+                };
+                let first = Normalizer::child(parent.clone());
+                let on = first.stored_member("detail.on").unwrap();
+                let before = on.materialize(1);
+                before.dot_insert("day", Variable::Null);
+                assert_eq!(on.materialize(0).dot("day").unwrap().to_value(), text);
+                assert!(zen_expression::DateValue::is(&dated.dot("day").unwrap()));
+
+                let owner = Rc::new(());
+                let list = first.stored_member("detail.items").unwrap();
+                assert!(list.native_receivers().is_some());
+                let held = list.lane_rows(&owner, None);
+                let second = held[1].as_array().unwrap();
+                second.borrow_mut().clear();
+                assert_eq!(held[0].as_array().unwrap().borrow().len(), 2);
+                let reverse = parent.pick(&Rc::from([1, 0]));
+                inspect::record_columns();
+                let next = Normalizer::child(reverse.clone());
+                let log = inspect::columns();
+                assert_eq!(work(&log, "date member positions bound"), 0, "{log:?}");
+                assert_eq!(work(&log, "date receiver plans bound"), 0, "{log:?}");
+                assert_eq!(work(&log, "date receiver rows projected"), 4, "{log:?}");
+                unopened_length_payloads(&log);
+                let after = next.stored_member("detail.on").unwrap().materialize(0);
+                assert!(!Rc::ptr_eq(
+                    &before.as_object().unwrap(),
+                    &after.as_object().unwrap()
+                ));
+                assert_eq!(after.dot("day").unwrap().to_value(), text);
+                let values = next
+                    .stored_member("detail.items")
+                    .unwrap()
+                    .lane_rows(&owner, None);
+                let raw_rows = reverse.lane_rows(&owner, None);
+                let lengths = reverse
+                    .project_lengths("detail.items")
+                    .lane_rows(&owner, None);
+                for (i, source) in [1, 0].into_iter().enumerate() {
+                    let expected = held[source].as_array().unwrap();
+                    let raw = raw_rows[i].dot("detail.items").unwrap().as_array().unwrap();
+                    assert!(Rc::ptr_eq(&values[i].as_array().unwrap(), &expected));
+                    assert!(Rc::ptr_eq(&lengths[i].as_array().unwrap(), &expected));
+                    assert!(Rc::ptr_eq(&raw, &expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_scalar_fallback_observes_lent_elements_and_replacements() {
+        let capture = entries(&[("all", "out"), ("a", "out[0]"), ("b", "out[0]")]);
+        let count = Expression::from(LaneProgram::standard("count(out, # == null)").unwrap());
+        // Equality is scalar in both VMs. Even two empty arrays compare
+        // false. Test emptiness through a whole-element consumer so the
+        // length-only adapter cannot conceal a stale scalar operand.
+        let equal = Expression::from(LaneProgram::standard("out == []").unwrap());
+        let empty = Expression::from(
+            LaneProgram::standard("count(out, # == null or # != null) == 0").unwrap(),
+        );
+        assert!(!empty.length_only(0) && empty.packed(0).is_none());
+        let whole = Expression::from(LaneProgram::standard("out").unwrap());
+        let projected = entries(&[("values", "map(out, #.v)")]);
+        for trace in [false, true] {
+            let source = ranked(false);
+            let direct = Data::one("out".into(), source.clone());
+            let mixed = Data::one(
+                "out".into(),
+                Leaf::stitched(
+                    vec![source, Leaf::Any(Rc::from([json!([{"v":6}]).into()]))],
+                    Rc::from([(0, 2), (1, 0), (0, 0)]),
+                ),
+            );
+            let context = EvaluationContext::default();
+            let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+            let mut faults = Faults::empty(3);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+            let lent = kernel.eval(&capture, &direct, None, 0, false);
+            let current = lent[0].materialize(0).as_array().unwrap();
+            *current.borrow_mut() = vec![Variable::Null];
+            let counts = kernel.eval(&count, &mixed, Some(&[2, 1, 2]), 0, false);
+            for (row, n) in [1, 0, 1].into_iter().enumerate() {
+                assert_eq!(counts[0].materialize(row).to_value(), n);
+            }
+            current.borrow_mut().clear();
+            let comparison = kernel.eval(&equal, &mixed, None, 0, false);
+            assert_eq!(comparison[0].materialize(2).to_value(), false);
+            assert_eq!(comparison[0].materialize(0).to_value(), false);
+            let result = kernel.eval(&empty, &mixed, None, 0, false);
+            assert_eq!(result[0].materialize(2).to_value(), true);
+            assert_eq!(result[0].materialize(0).to_value(), false);
+            current.borrow_mut().push(json!({"v":41}).into());
+            let returned = kernel.eval(&whole, &mixed, Some(&[2]), 0, false);
+            assert!(Rc::ptr_eq(
+                &returned[0].materialize(0).as_array().unwrap(),
+                &current
+            ));
+            inspect::record_columns();
+            let changed = kernel.eval(&projected, &mixed, Some(&[2]), 0, false);
+            let log = inspect::columns();
+            assert_eq!(changed[0].materialize(0).to_value(), json!([41]));
+            assert_eq!(work(&log, "packed live fields"), 1, "{log:?}");
+            assert_eq!(work(&log, "packed object adapter"), 0, "{log:?}");
+            assert_eq!(work(&log, "record item objects"), 0, "{log:?}");
+            drop(kernel);
+            assert!(!faults.any(), "{faults:?}");
+            let (fresh, errors, log) = evaluate(&count, &mixed, None, trace);
+            assert!(!errors.any(), "{errors:?}");
+            assert_eq!(fresh[0].materialize(2).to_value(), 0);
+            assert_eq!(work(&log, "packed live fields"), 0);
+        }
+    }
+
+    #[test]
+    fn native_point_reads_and_nested_length_views_reopen_the_same_live_array() {
+        let fields = [("n", Column::new(Values::I64(&[4, 5, 6])))];
+        let child = Column::new(Values::Struct {
+            fields: &fields,
+            len: 3,
+        });
+        let items = Column::new(Values::List {
+            offsets: &[0, 2, 3],
+            child: (&child).into(),
+        });
+        let nested = [("items", items)];
+        let fields = [(
+            "box",
+            Column::new(Values::Struct {
+                fields: &nested,
+                len: 2,
+            }),
+        )];
+        let envelope = Leaf::input(
+            Column::with_validity(
+                Values::Struct {
+                    fields: &fields,
+                    len: 2,
+                },
+                &[1],
+                0,
+            ),
+            2,
+        );
+        let nested = Data::one("parent".into(), envelope.clone());
+        let direct = Data::one(
+            "items".into(),
+            Data::materialize_member(&envelope, "box.items"),
+        );
+        let capture = entries(&[("head", "items[0]")]);
+        let read = entries(&[
+            ("n", "parent.box.items[0].n"),
+            ("bonus", "map(parent.box.items ?? [], #.bonus)"),
+        ]);
+        let lend = entries(&[("all", "items"), ("a", "items[0]"), ("b", "items[0]")]);
+        let length =
+            Expression::from(LaneProgram::standard("len(parent.box.items ?? [])").unwrap());
+        for trace in [false, true] {
+            let context = EvaluationContext::default();
+            let mut runner = LaneRunner::new().with_graph_inputs(true, trace);
+            let mut faults = Faults::empty(2);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, trace);
+            let head = kernel.eval(&capture, &direct, Some(&[0]), 0, false)[0].materialize(0);
+            assert_eq!(head.to_value()["n"], 4);
+            head.dot_insert("n", json!(12).into());
+            head.dot_insert("bonus", json!(13).into());
+            let current = kernel.eval(&read, &nested, None, 0, false);
+            assert_eq!(current[0].materialize(0).to_value(), 12);
+            assert_eq!(current[1].materialize(0).to_value(), json!([13, null]));
+            assert_eq!(current[1].materialize(1).to_value(), json!([]));
+            let all = kernel.eval(&lend, &direct, Some(&[0]), 0, false);
+            let live = all[0].materialize(0).as_array().unwrap();
+            assert!(Rc::ptr_eq(
+                &head.as_object().unwrap(),
+                &live.borrow()[0].as_object().unwrap()
+            ));
+            live.borrow_mut().remove(0);
+            inspect::record_columns();
+            let result = kernel.eval(&length, &nested, None, 0, false);
+            let log = inspect::columns();
+            assert_eq!(result[0].materialize(0).to_value(), 1);
+            assert_eq!(result[0].materialize(1).to_value(), 0);
+            assert_eq!(work(&log, "packed live lengths"), 1, "{log:?}");
+            unopened_length_payloads(&log);
+            let sizes = kernel.eval(&length, &nested, Some(&[0, 0, 1]), 0, false);
+            for (i, expected) in [1, 1, 0].into_iter().enumerate() {
+                assert_eq!(sizes[0].materialize(i).to_value(), expected);
+            }
+            let after = kernel.eval(&read, &nested, Some(&[0]), 0, false);
+            assert_eq!(after[0].materialize(0).to_value(), 5);
+            drop(kernel);
+            assert!(!faults.any(), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_item_captures_survive_interleaved_owners_and_sparse_replay() {
+        let capture = entries(&[("a", "out[0]")]);
+        let check = entries(&[("a", "out[0].v"), ("b", "map(out, #.v)")]);
+        let input = Data::one("out".into(), ranked(false).pick(&Rc::from([0, 0])));
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new().with_graph_inputs(true, false);
+        let mut other = LaneRunner::new().with_graph_inputs(true, true);
+        let mut faults = Faults::empty(2);
+        let mut errors = Faults::empty(2);
+        let mut first = Kernel::new(&context, &mut runner, &mut faults, false, false);
+        let mut second = Kernel::new(&context, &mut other, &mut errors, true, true);
+        let captures = first.eval(&capture, &input, Some(&[0, 1]), 0, false);
+        captures[0].materialize(1).dot_insert("v", json!(17).into());
+        let other = second.eval(&capture, &input, Some(&[1]), 0, false);
+        assert_eq!(other[0].materialize(0).to_value()["v"], 2);
+        other[0].materialize(0).dot_insert("v", json!(19).into());
+        for rows in [&[1usize, 0][..], &[1][..], &[1, 0, 1][..]] {
+            let one = first.eval(&check, &input, Some(rows), 0, false);
+            let two = second.eval(&check, &input, Some(rows), 0, false);
+            for (i, &row) in rows.iter().enumerate() {
+                for (out, value) in [(&one, 17), (&two, 19)] {
+                    let expected = if row == 1 { value } else { 2 };
+                    assert_eq!(out[0].materialize(i).to_value(), expected);
+                    assert_eq!(out[1].materialize(i).to_value()[0], expected);
+                }
+            }
+        }
+        drop(first);
+        drop(second);
+        assert!(!faults.any() && !errors.any());
     }
 
     #[test]
@@ -879,6 +3047,73 @@ mod packed_lane {
     }
 
     #[test]
+    fn a_return_and_one_index_share_the_reached_receiver_and_mask_failed_exports() {
+        let input = Data::one("out".into(), ranked(true));
+        let code = entries(&[
+            ("all", "out"),
+            ("head", "out[0]"),
+            ("ok", "len(out) == 3 ? 1 + {} : 1"),
+        ]);
+        for trace in [false, true] {
+            let (result, faults, log) = evaluate(&code, &input, None, trace);
+            assert_eq!(faults.count(), 1);
+            assert_eq!(faults[2].as_ref().unwrap().stage, 2);
+            assert_eq!(work(&log, "indexed list forwarded"), 3, "{log:?}");
+            assert_eq!(work(&log, "packed list rows"), 0);
+            assert_eq!(work(&log, "list dense records"), 0);
+            assert_eq!(result[0].materialize(2).to_value(), Value::Null);
+            assert_eq!(result[0].materialize(1).to_value(), json!([]));
+            assert_eq!(result[1].materialize(1).to_value(), Value::Null);
+            let list = result[0].materialize(0).as_array().unwrap();
+            let head = result[1].materialize(0);
+            head.dot_insert("v", json!(75).into());
+            assert_eq!(list.borrow()[0].to_value()["v"], 75);
+            assert_eq!(input.materialize_row(0).to_value()["out"][0]["v"], 2);
+        }
+        let shared = entries(&[("all", "out"), ("a", "out[0]"), ("b", "out[0]")]);
+        let (values, faults, log) = evaluate(&shared, &input, None, false);
+        assert!(!faults.any());
+        assert_eq!(work(&log, "indexed list forwarded"), 0, "{log:?}");
+        values[1].materialize(0).dot_insert("v", json!(77).into());
+        assert_eq!(values[2].materialize(0).to_value()["v"], 77);
+        assert_eq!(values[0].materialize(0).to_value()[0]["v"], 77);
+    }
+
+    #[test]
+    fn an_earlier_capture_prevents_an_independent_indexed_return() {
+        let point = entries(&[("first", "out[0]")]);
+        let pair = entries(&[("first", "out[0]"), ("all", "out")]);
+        for source in [
+            ranked(false),
+            List::leaf(ranked(false), Rc::from([0, 2, 2, 3]), Rc::from([7])),
+        ] {
+            let input = Data::one("out".into(), source);
+            let context = EvaluationContext::default();
+            let mut runner = LaneRunner::new().with_graph_inputs(true, false);
+            let mut faults = Faults::empty(3);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, false, false);
+            let prior = kernel.eval(&point, &input, None, 0, false);
+            inspect::record_columns();
+            let both = kernel.eval(&pair, &input, None, 0, false);
+            let log = inspect::columns();
+            drop(kernel);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "indexed list forwarded"), 0, "{log:?}");
+            let first = prior[0].materialize(0);
+            let all = both[1].materialize(0).as_array().unwrap();
+            match &first {
+                Variable::Array(items) => items.borrow_mut().clear(),
+                Variable::Object(_) => {
+                    first.dot_insert("v", json!(90).into());
+                }
+                _ => panic!("missing captured receiver"),
+            }
+            assert_eq!(both[0].materialize(0), first);
+            assert_eq!(all.borrow()[0], first);
+        }
+    }
+
+    #[test]
     fn item_aliases_survive_publication_in_either_order_and_do_not_cross_requests() {
         for list in ["out", "map(filter(out, #.v > 0), #)"] {
             for head_first in [false, true] {
@@ -952,6 +3187,623 @@ mod packed_lane {
             input.fields[0].1.materialize(0).to_value()
         );
         assert_eq!(result[0].materialize(0).to_value(), 18);
+    }
+
+    #[test]
+    fn mixed_item_projections_read_live_handles_and_forward_the_original_selection() {
+        let keep = Variable::from(json!({"v":1}));
+        keep.dot_insert("v", Variable::Number(rust_decimal::Decimal::new(100, 2)));
+        let source = Leaf::Any(Rc::from([
+            Variable::from_array(vec![keep.clone(), json!({"v":0}).into()]),
+            json!([]).into(),
+            json!([{"v":8}]).into(),
+        ]));
+        let parent = Data::one("items".into(), source.clone());
+        let records = Records::new(
+            3,
+            vec![0, 2, 2, 3],
+            vec![7],
+            vec![(
+                "v".into(),
+                Leaf::input(Column::new(Values::I64(&[1, 9, 777])), 3),
+                Rc::from([3]),
+            )],
+            None,
+        );
+        let mut output = Data::one("out".into(), Leaf::Records(Rc::new(records)));
+        crate::compiled::runtime::Domain::restore_shells(
+            &parent,
+            source,
+            &effects::ItemShells::Exposed,
+            None,
+            &mut output,
+        );
+        let list = output.materialize_field("out");
+        let first = list.materialize(0).as_array().unwrap();
+        let decimal = first.borrow()[0].dot("v").unwrap();
+        assert_eq!(decimal.as_number().unwrap().scale(), 2);
+        assert_eq!(list.materialize(2).to_value(), json!([{}]));
+        let selected = list.pick(&Rc::from([2, 0, 1, 0]));
+        let input = Data::one("out".into(), selected);
+        let code = entries(&[("values", "map(out, #.v)"), ("all", "out")]);
+        for (trace, next) in [
+            (false, json!("two")),
+            (true, json!(null)),
+            (false, json!(4)),
+        ] {
+            keep.dot_insert("v", next.clone().into());
+            let (values, errors, log) = evaluate(&code, &input, None, trace);
+            assert!(!errors.any(), "{errors:?}");
+            assert_eq!(work(&log, "list receiver fields read"), 1, "{log:?}");
+            assert_eq!(work(&log, "packed list forwarded"), 4, "{log:?}");
+            assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+            assert_eq!(work(&log, "structural receiver materialized"), 0, "{log:?}");
+            assert_eq!(values[0].materialize(0).to_value(), json!([null]));
+            assert_eq!(values[0].materialize(2).to_value(), json!([]));
+            for row in [1, 3] {
+                assert_eq!(values[0].materialize(row).to_value(), json!([next, 9]));
+                let array = values[1].materialize(row).as_array().unwrap();
+                assert!(Rc::ptr_eq(
+                    &array.borrow()[0].as_object().unwrap(),
+                    &keep.as_object().unwrap()
+                ));
+            }
+        }
+        let (values, errors, log) = evaluate(&code, &input, Some(&[0, 2]), false);
+        assert!(!errors.any(), "{errors:?}");
+        assert_eq!(work(&log, "list receiver fields read"), 0, "{log:?}");
+        assert_eq!(work(&log, "list item fields projected"), 1, "{log:?}");
+        assert_eq!(values[0].materialize(0).to_value(), json!([null]));
+        assert_eq!(values[0].materialize(1).to_value(), json!([]));
+        let escape = entries(&[("head", "out[0]")]);
+        let (head, errors, log) = evaluate(&escape, &input, Some(&[1]), false);
+        assert!(!errors.any(), "{errors:?}");
+        assert_eq!(work(&log, "list item fields projected"), 0);
+        assert!(Rc::ptr_eq(
+            &head[0].materialize(0).as_object().unwrap(),
+            &keep.as_object().unwrap()
+        ));
+    }
+
+    #[test]
+    fn woven_counter_measures_the_actual_route_count() {
+        let source = Leaf::stitched(
+            vec![Leaf::Any(Rc::from([Variable::Bool(true), Variable::Null]))],
+            Rc::from([(0, 0), (0, 1), (0, 0)]),
+        );
+        inspect::record_columns();
+        let physical = source.materialize_column();
+        // A packed boolean has word-sized capacity. Only the logical
+        // routes count as work, including the explicit null.
+        assert_eq!(source.len(), 3);
+        assert_eq!(physical.len(), 64);
+        assert_eq!(physical.variable(0), Variable::Bool(true));
+        assert_eq!(physical.variable(1), Variable::Null);
+        assert_eq!(physical.variable(2), Variable::Bool(true));
+        assert_eq!(work(&inspect::columns(), "woven cells"), 3);
+    }
+
+    // The large parent alternates live and structural items. Parent 1
+    // contains a live item, a structural one, and a masked structural key.
+    // Parents 2 and 3 are respectively empty and entirely structural.
+    fn mixed_source(bulk: usize, cold: &Variable, hot: &Variable, reverse: bool) -> Leaf<'static> {
+        let rows = bulk + 4;
+        let repeat = Rc::<[usize]>::from(vec![0; rows]);
+        let values = Leaf::stitched(
+            vec![Leaf::input(Column::new(Values::I64(&[9])), 1)],
+            vec![(0, 0); rows].into(),
+        );
+        let values = Leaf::masked(values, &Bits::of(rows, |row| row != bulk + 2).into());
+        let mut fields = vec![
+            ("v".into(), values),
+            (
+                zen_types::path::DotPath::escape("tag.x").as_ref().into(),
+                Leaf::Any(Rc::from([json!("S").into()])).pick(&repeat),
+            ),
+            (
+                "box".into(),
+                Leaf::Any(Rc::from([json!({"n":37}).into()])).pick(&repeat),
+            ),
+        ];
+        if reverse {
+            fields.reverse();
+        }
+        let record = Data::from_fields(rows, fields).history_object();
+        let mut live = vec![cold.clone(); bulk / 2];
+        live.push(hot.clone());
+        let mut routes: Vec<_> = (0..bulk)
+            .map(|i| if i % 2 == 0 { (1, i / 2) } else { (0, i) })
+            .collect();
+        routes.extend([(1, bulk / 2), (0, bulk + 1), (0, bulk + 2), (0, bulk + 3)]);
+        let child = Leaf::stitched(vec![record, Leaf::Any(live.into())], routes.into());
+        let b = bulk as i32;
+        List::leaf(child, Rc::from([0, b, b + 3, b + 3, b + 4]), Rc::from([15]))
+    }
+
+    #[test]
+    fn absent_structural_members_follow_current_live_keys_without_opening_other_spans() {
+        let code = entries(&[("values", "map(out, #.bonus)"), ("all", "out")]);
+        let cold = Variable::from(json!({"bonus":"cold"}));
+        let hot = Variable::from(json!({"extra.info":{"n":7}}));
+        let hidden = cold.as_object().unwrap();
+        let input = Data::one("out".into(), mixed_source(4096, &cold, &hot, false));
+        for trace in [false, true] {
+            for (issue, next) in [Value::Null, json!("new"), Value::Null]
+                .into_iter()
+                .enumerate()
+            {
+                if next.is_null() {
+                    hot.as_object().unwrap().borrow_mut().remove_str("bonus");
+                } else {
+                    hot.dot_insert("bonus", next.clone().into());
+                }
+                let held = hidden.borrow_mut();
+                let (values, faults, log) = evaluate(&code, &input, Some(&[1]), trace);
+                drop(held);
+                assert!(!faults.any(), "{faults:?}");
+                assert_eq!(work(&log, "list receiver fields read"), 1, "{log:?}");
+                assert_eq!(work(&log, "list projected item cells"), 3, "{log:?}");
+                assert_eq!(
+                    work(&log, "packed projection bound"),
+                    usize::from(!trace && issue == 0)
+                );
+                assert_eq!(work(&log, "packed list forwarded"), 1);
+                for op in ["list dense cells", "list items materialized", "woven cells"] {
+                    assert_eq!(work(&log, op), 0, "{log:?}");
+                }
+                assert_eq!(
+                    values[0].materialize(0).to_value(),
+                    json!([next, null, null])
+                );
+                let all = values[1].materialize(0).as_array().unwrap();
+                let items = all.borrow();
+                assert!(Rc::ptr_eq(
+                    &items[0].as_object().unwrap(),
+                    &hot.as_object().unwrap()
+                ));
+                assert!(!items[1]
+                    .as_object()
+                    .unwrap()
+                    .borrow()
+                    .contains_key_str("bonus"));
+            }
+        }
+        let escaped = entries(&[
+            ("nested", "map(out, #['extra.info'].n)"),
+            ("stored", "map(out, #.v)"),
+        ]);
+        let (values, faults, log) = evaluate(&escaped, &input, Some(&[1, 1]), true);
+        assert!(!faults.any(), "{faults:?}");
+        assert_eq!(work(&log, "list projected item cells"), 6);
+        assert_eq!(work(&log, "list receiver fields read"), 2);
+        assert_eq!(work(&log, "list items materialized"), 0);
+        for row in 0..2 {
+            assert_eq!(
+                values[0].materialize(row).to_value(),
+                json!([7, null, null])
+            );
+            assert_eq!(
+                values[1].materialize(row).to_value(),
+                json!([null, 9, null])
+            );
+        }
+    }
+
+    #[test]
+    fn successive_indexed_captures_keep_live_pieces_and_null_items_projectable() {
+        let capture = [
+            entries(&[("all", "out"), ("head", "out[0]")]),
+            entries(&[("all", "out"), ("head", "out[1]")]),
+        ];
+        let read = entries(&[("values", "map(out, #.v)"), ("all", "out")]);
+        let mut values = vec![Variable::from(json!(9)); 4096];
+        values.extend([json!(3), json!(7), json!(99)].map(Variable::from));
+        let large = Leaf::Records(Rc::new(Records::new(
+            2,
+            vec![0, 4096, 4099],
+            vec![3],
+            vec![(
+                "v".into(),
+                Leaf::Any(values.into()),
+                Bits::ones(4099).into(),
+            )],
+            Some(Bits::of(4099, |i| i == 4098).into()),
+        )));
+        for (source, row) in [(ranked(true), 2), (large, 1)] {
+            let mut input = Data::one("out".into(), source);
+            let mut handles = Vec::new();
+            for (issue, step) in capture.iter().enumerate() {
+                let (result, faults, log) = evaluate(step, &input, None, issue == 0);
+                assert!(!faults.any(), "{faults:?}");
+                assert_eq!(work(&log, "indexed list forwarded"), input.rows, "{log:?}");
+                assert_eq!(work(&log, "list items materialized"), 0);
+                handles.push(result[1].materialize(row));
+                input = Data::one("out".into(), result[0].clone());
+                for trace in [false, true] {
+                    if trace {
+                        handles[issue].dot_insert("v", json!(10 + issue).into());
+                    }
+                    let (result, faults, log) = evaluate(&read, &input, Some(&[row]), trace);
+                    assert!(!faults.any(), "{faults:?}");
+                    assert_eq!(
+                        work(&log, "list receiver fields read"),
+                        issue + 1,
+                        "{log:?}"
+                    );
+                    assert_eq!(work(&log, "list projected item cells"), 3);
+                    assert_eq!(work(&log, "list dense cells"), 0);
+                    assert_eq!(work(&log, "list items materialized"), 0);
+                    assert_eq!(work(&log, "woven cells"), 0);
+                    let first = if issue == 0 && !trace { 3 } else { 10 };
+                    let second = if issue == 1 && trace { 11 } else { 7 };
+                    assert_eq!(
+                        result[0].materialize(0).to_value(),
+                        json!([first, second, null])
+                    );
+                    let all = result[1].materialize(0).as_array().unwrap();
+                    for (i, handle) in handles.iter().enumerate() {
+                        assert!(Rc::ptr_eq(
+                            &all.borrow()[i].as_object().unwrap(),
+                            &handle.as_object().unwrap()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_projections_bind_by_layout_and_only_visit_distinct_selected_spans() {
+        let code = entries(&[
+            ("values", "map(out, #.v)"),
+            ("tags", "map(out, #['tag.x'])"),
+            ("nested", "map(out, #.box.n)"),
+            ("head", "out[0].box.n"),
+            ("all", "out"),
+        ]);
+        let cold = Variable::from(json!({"v":2,"tag.x":"C","box":{"n":17}}));
+        let hot = Variable::from(json!({"v":1,"tag.x":"H","box":{"n":42}}));
+        let hidden = cold.as_object().unwrap();
+        for (bulk, reverse, initial) in [(2, false, 3), (4096, true, 3), (4096, false, 0)] {
+            let input = Data::one("out".into(), mixed_source(bulk, &cold, &hot, reverse));
+            for (issue, next) in [Some(json!(3)), Some(json!("four")), None, Some(json!(8))]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(value) = &next {
+                    hot.dot_insert("v", value.clone().into());
+                } else {
+                    hot.as_object().unwrap().borrow_mut().remove_str("v");
+                }
+                let held = hidden.borrow_mut();
+                let (values, faults, log) = evaluate(&code, &input, Some(&[1]), issue % 2 != 0);
+                drop(held);
+                assert!(!faults.any(), "{faults:?}");
+                assert_eq!(work(&log, "list receiver fields read"), 3, "{log:?}");
+                assert_eq!(work(&log, "list projected item cells"), 9, "{log:?}");
+                assert_eq!(
+                    work(&log, "packed projection bound"),
+                    if issue == 0 { initial } else { 0 }
+                );
+                assert_eq!(
+                    work(&log, "list projected storage checked"),
+                    if issue == 0 { 3 } else { 0 }
+                );
+                assert_eq!(work(&log, "list parent keys selected"), 1, "{log:?}");
+                if issue != 0 {
+                    assert_eq!(work(&log, "list parent keys initialized"), 0, "{log:?}");
+                }
+                assert_eq!(work(&log, "woven cells"), 0, "{log:?}");
+                assert_eq!(work(&log, "packed list forwarded"), 1, "{log:?}");
+                assert!(work(&log, "packed projected column") > 0, "{log:?}");
+                assert_eq!(work(&log, "list items materialized"), 0);
+                assert_eq!(values[0].materialize(0).to_value(), json!([next, 9, null]));
+                assert_eq!(values[1].materialize(0).to_value(), json!(["H", "S", "S"]));
+                assert_eq!(values[2].materialize(0).to_value(), json!([42, 37, 37]));
+                assert_eq!(values[3].materialize(0).to_value(), 42);
+                let all = values[4].materialize(0).as_array().unwrap();
+                let first = all.borrow()[0].as_object().unwrap();
+                assert!(Rc::ptr_eq(&first, &hot.as_object().unwrap()));
+                assert_eq!(first.borrow().contains_key_str("v"), next.is_some());
+            }
+            for trace in [false, true] {
+                let (values, faults, log) = evaluate(&code, &input, None, trace);
+                assert!(!faults.any(), "{faults:?}");
+                assert_eq!(work(&log, "list receiver fields read"), 3 * (bulk / 2 + 1));
+                assert_eq!(work(&log, "list projected item cells"), 3 * (bulk + 4));
+                assert_eq!(work(&log, "packed projection bound"), 0);
+                assert_eq!(work(&log, "list parent keys selected"), 0);
+                assert_eq!(work(&log, "woven cells"), 0);
+                assert_eq!(values[3].materialize(0).to_value(), 17);
+                assert_eq!(values[0].materialize(1).to_value(), json!([8, 9, null]));
+                assert_eq!(values[0].materialize(2).to_value(), json!([]));
+                assert_eq!(values[3].materialize(3).to_value(), 37);
+                let large = values[0].materialize(0).as_array().unwrap();
+                assert_eq!(large.borrow().len(), bulk);
+                assert!(large
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| { v.to_value() == if i % 2 == 0 { 2 } else { 9 } }));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_wide_hints_refresh_live_kinds_and_limit_reused_keys_to_this_issue() {
+        let code = entries(&[
+            ("v", "out[0].v"),
+            ("a", "out[0].a"),
+            ("b", "out[0].b"),
+            ("c", "out[0].c"),
+            ("d", "out[0].d"),
+        ]);
+        let record = Data::from_fields(
+            1,
+            ["b", "v", "a", "d", "c"]
+                .into_iter()
+                .map(|key| (key.into(), Leaf::nulls(1)))
+                .collect(),
+        )
+        .history_object();
+        let hot = Variable::from(json!({"a":1,"b":2,"c":3,"d":4,"v":0}));
+        let child = Leaf::stitched(
+            vec![record, Leaf::Any(Rc::from([hot.clone()]))],
+            Rc::from([(0, 0), (1, 0)]),
+        );
+        let list = List::leaf(child, Rc::from([0, 1, 2]), Rc::from([3]));
+        for (issue, (rows, next)) in [(2048, json!(6)), (4, json!("new")), (17, json!(true))]
+            .into_iter()
+            .enumerate()
+        {
+            hot.dot_insert("v", next.clone().into());
+            let mut picks = vec![0; rows];
+            picks[1] = 1;
+            picks[rows - 1] = 1;
+            let input = Data::one("out".into(), list.pick(&picks.into()));
+            let (values, faults, log) = evaluate(&code, &input, Some(&[rows - 1, 1]), issue != 0);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "list receiver fields read"), 5, "{log:?}");
+            assert_eq!(work(&log, "list projected item cells"), 5);
+            assert_eq!(
+                work(&log, "packed projection bound"),
+                if issue == 0 { 5 } else { 0 }
+            );
+            assert_eq!(work(&log, "Lane mixed field kinds"), 5, "{log:?}");
+            assert_eq!(work(&log, "packed selected parents"), rows);
+            assert_eq!(work(&log, "list parent keys selected"), 2);
+            assert_eq!(work(&log, "woven cells"), 0);
+            if issue != 0 {
+                assert_eq!(work(&log, "list parent keys initialized"), 0);
+            }
+            for row in 0..2 {
+                assert_eq!(values[0].materialize(row).to_value(), next);
+                for (at, value) in values.iter().enumerate().skip(1) {
+                    assert_eq!(value.materialize(row).to_value(), at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_slot_plans_recheck_structural_storage_on_each_new_source() {
+        let code = entries(&[("nested", "out[0].box.n")]);
+        let opaque = Leaf::Any(Rc::from([json!({"n":11}).into()]));
+        let rebuilt =
+            Data::one("n".into(), Leaf::Any(Rc::from([json!(23).into()]))).history_object();
+        for (issue, (member, expected, projected)) in
+            [(opaque.clone(), 11, 2), (rebuilt, 23, 0), (opaque, 11, 2)]
+                .into_iter()
+                .enumerate()
+        {
+            let structural = Data::one("box".into(), member).history_object();
+            let live = Leaf::Any(Rc::from([json!({"box":{"n":8}}).into()]));
+            let child = Leaf::stitched(vec![structural, live], Rc::from([(0, 0), (1, 0)]));
+            let list = List::leaf(child, Rc::from([0, 1, 2]), Rc::from([3]));
+            let input = Data::one("out".into(), list);
+            for trace in [false, true] {
+                let (values, faults, log) = evaluate(&code, &input, None, trace);
+                assert!(!faults.any(), "{faults:?}");
+                assert_eq!(values[0].materialize(0).to_value(), expected);
+                assert_eq!(values[0].materialize(1).to_value(), 8);
+                assert_eq!(work(&log, "list projected item cells"), projected);
+                assert_eq!(
+                    work(&log, "list projected storage checked"),
+                    usize::from(!trace)
+                );
+                assert_eq!(
+                    work(&log, "packed projection bound"),
+                    usize::from(issue == 0 && !trace)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_mixed_slots_only_build_selected_receivers_and_lend_them_to_dense_reads() {
+        let read = entries(&[("nested", "out[0].box.n"), ("all", "out")]);
+        let check = entries(&[("values", "map(out, #.bonus)")]);
+        let length = entries(&[("size", "len(out)")]);
+        let member =
+            Data::one("n".into(), Leaf::Any(Rc::from([json!(23).into()]))).history_object();
+        let structural = Data::one("box".into(), member).history_object();
+        let cold = Variable::from(json!({"box":{"n":5}}));
+        let hot = Variable::from(json!({"box":{"n":8}}));
+        let mut routes = vec![(1, 0); 4096];
+        routes.extend([(0, 0), (1, 1), (0, 0)]);
+        let child = Leaf::stitched(
+            vec![structural, Leaf::Any(Rc::from([cold.clone(), hot.clone()]))],
+            routes.into(),
+        );
+        let list = List::leaf(child, Rc::from([0, 4096, 4099]), Rc::from([3]));
+        let input = Data::one("out".into(), list.clone());
+        let hidden = cold.as_object().unwrap();
+        let held = hidden.borrow_mut();
+        let (result, faults, log) = evaluate(&read, &input, Some(&[1, 1]), false);
+        assert!(!faults.any(), "{faults:?}");
+        assert_eq!(work(&log, "list projected storage checked"), 1);
+        assert_eq!(work(&log, "list projected item cells"), 0);
+        assert_eq!(work(&log, "list dense cells"), 0);
+        assert_eq!(work(&log, "list items materialized"), 3);
+        assert_eq!(result[0].materialize(0).to_value(), 23);
+        let all = result[1].materialize(0).as_array().unwrap();
+        assert!(Rc::ptr_eq(
+            &all,
+            &result[1].materialize(1).as_array().unwrap()
+        ));
+        assert!(Rc::ptr_eq(
+            &all.borrow()[1].as_object().unwrap(),
+            &hot.as_object().unwrap()
+        ));
+        all.borrow()[0].dot_insert("box.n", json!(37).into());
+        all.borrow()[0].dot_insert("bonus", json!(19).into());
+        all.borrow_mut().pop();
+        let (again, faults, log) = evaluate(&read, &input, Some(&[1]), true);
+        assert!(!faults.any(), "{faults:?}");
+        assert_eq!(work(&log, "list items materialized"), 0);
+        assert_eq!(work(&log, "list dense cells"), 0);
+        assert_eq!(again[0].materialize(0).to_value(), 37);
+        assert!(Rc::ptr_eq(
+            &all,
+            &again[1].materialize(0).as_array().unwrap()
+        ));
+        for (code, expected) in [(&check, json!([19, null])), (&length, json!(2))] {
+            let (result, faults, log) = evaluate(code, &input, Some(&[1]), true);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "list items materialized"), 0);
+            assert_eq!(result[0].materialize(0).to_value(), expected);
+        }
+        for trace in [false, true] {
+            let (sizes, faults, log) = evaluate(&length, &input, None, trace);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(sizes[0].materialize(0).to_value(), 4096);
+            assert_eq!(sizes[0].materialize(1).to_value(), 2);
+            assert_eq!(work(&log, "Lane length rows"), 2, "{log:?}");
+            assert_eq!(work(&log, "list dense cells"), 0);
+            assert_eq!(work(&log, "list items materialized"), 0);
+            assert_eq!(work(&log, "woven cells"), 0);
+        }
+        drop(held);
+        let (dense, faults, log) = evaluate(&read, &input, None, false);
+        assert!(!faults.any(), "{faults:?}");
+        assert_eq!(work(&log, "list items materialized"), 4096);
+        assert_eq!(dense[0].materialize(0).to_value(), 5);
+        assert_eq!(dense[0].materialize(1).to_value(), 37);
+        assert!(Rc::ptr_eq(
+            &all,
+            &dense[1].materialize(1).as_array().unwrap()
+        ));
+        all.borrow_mut().clear();
+        let (sizes, faults, _) = evaluate(&length, &input, None, false);
+        assert!(!faults.any(), "{faults:?}");
+        assert_eq!(sizes[0].materialize(1).to_value(), 0);
+    }
+
+    #[test]
+    fn sparse_list_fallback_keeps_gathered_shells_distinct_through_masks_and_weaves() {
+        let cold = Variable::from(json!({"v":1}));
+        let hot = Variable::from(json!({"v":2}));
+        let source = mixed_source(4096, &cold, &hot, false);
+        let joined = Leaf::stitched(vec![source.clone()], Rc::from([(0, 1), (0, 0)]));
+        let picked = Leaf::masked(joined, &Rc::from([1])).pick(&Rc::from([0, 0, 1]));
+        let woven = Leaf::stitched(vec![source], Rc::from([(0, 1), (0, 1)]));
+        let read = entries(&[("head", "out[1]"), ("all", "out")]);
+        let length = entries(&[("n", "len(out ?? [])")]);
+        for (list, woven_cells) in [(picked, 0), (woven, 2)] {
+            let input = Data::one("out".into(), list);
+            let (result, faults, log) = evaluate(&read, &input, Some(&[1, 0, 1]), false);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "list items materialized"), 6, "{log:?}");
+            assert_eq!(work(&log, "list dense cells"), 0);
+            assert_eq!(work(&log, "woven cells"), 0);
+            let head = result[0].materialize(0);
+            head.dot_insert("v", json!(77).into());
+            assert_eq!(result[0].materialize(1).to_value()["v"], 9);
+            assert_eq!(result[0].materialize(2).to_value()["v"], 77);
+            let shortened = result[1].materialize(0).as_array().unwrap();
+            shortened.borrow_mut().pop();
+            let (sizes, faults, log) = evaluate(&length, &input, None, false);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(sizes[0].materialize(0).to_value(), 3);
+            assert_eq!(sizes[0].materialize(1).to_value(), 2);
+            assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+            assert_eq!(work(&log, "woven cells"), 0);
+            let (dense, faults, log) = evaluate(&read, &input, None, true);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(work(&log, "list items materialized"), 0, "{log:?}");
+            assert_eq!(work(&log, "woven cells"), woven_cells);
+            assert_eq!(dense[0].materialize(0).to_value()["v"], 9);
+            let items = dense[1].materialize(1).as_array().unwrap();
+            assert!(Rc::ptr_eq(&shortened, &items));
+            assert!(Rc::ptr_eq(
+                &head.as_object().unwrap(),
+                &items.borrow()[1].as_object().unwrap()
+            ));
+            if input.rows == 3 {
+                assert_eq!(dense[1].materialize(2).to_value(), Value::Null);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_and_stored_operands_keep_parent_faults_and_forwarding_in_caller_order() {
+        let code = entries(&[
+            ("prior", "stored[0].v"),
+            ("nested", "map(out ?? [], #.box.n)"),
+            ("head", "out[0].box.n"),
+            ("all", "out"),
+            ("reject", "bad ? 1 + {} : 1"),
+            ("later", "bad ? 2 + {} : 2"),
+        ]);
+        let cold = Variable::from(json!({"box":{"n":7}}));
+        let hot = Variable::from(json!({"box":{"n":8}}));
+        let hidden = cold.as_object().unwrap();
+        let stored = ranked(false).pick(&Rc::from([0, 2, 0, 2, 0, 2, 0]));
+        for (issue, reverse) in [false, true, false].into_iter().enumerate() {
+            hot.dot_insert("box.n", json!(8 + issue).into());
+            let list = mixed_source(1024, &cold, &hot, reverse);
+            let picked = list.pick(&Rc::from([0, 1, 2, 3, 1, 0, 0]));
+            let input = Data::from_fields(
+                7,
+                vec![
+                    ("stored".into(), stored.clone()),
+                    ("out".into(), Leaf::masked(picked, &Rc::from([0b11110]))),
+                    (
+                        "bad".into(),
+                        Leaf::Any((0..7).map(|i| Variable::Bool(i == 1)).collect()),
+                    ),
+                ],
+            );
+            let held = hidden.borrow_mut();
+            let (values, faults, log) = evaluate(&code, &input, Some(&[4, 5, 1, 2, 4]), issue != 0);
+            drop(held);
+            assert_eq!(faults.count(), 1, "{log:?}");
+            assert_eq!(faults[1].as_ref().unwrap().stage, 4);
+            assert_eq!(work(&log, "list receiver fields read"), 1);
+            assert_eq!(work(&log, "list projected item cells"), 3);
+            assert_eq!(work(&log, "packed projection bound"), [2, 1, 0][issue]);
+            assert_eq!(work(&log, "woven cells"), 0);
+            assert_eq!(work(&log, "packed list forwarded"), 5);
+            assert!(work(&log, "packed projected column") > 0, "{log:?}");
+            for i in [0, 4] {
+                assert_eq!(values[0].materialize(i).to_value(), 2);
+                assert_eq!(
+                    values[1].materialize(i).to_value(),
+                    json!([8 + issue, 37, 37])
+                );
+                assert_eq!(values[2].materialize(i).to_value(), 8 + issue);
+                let all = values[3].materialize(i).as_array().unwrap();
+                assert!(Rc::ptr_eq(
+                    &all.borrow()[0].as_object().unwrap(),
+                    &hot.as_object().unwrap()
+                ));
+            }
+            assert_eq!(values[0].materialize(1).to_value(), 3);
+            assert_eq!(values[1].materialize(1).to_value(), json!([]));
+            assert_eq!(values[3].materialize(1).to_value(), Value::Null);
+            assert_eq!(values[3].materialize(2).to_value(), Value::Null);
+            assert_eq!(values[3].materialize(3).to_value(), json!([]));
+        }
     }
 
     #[test]
@@ -1176,6 +4028,525 @@ mod packed_lane {
                 expected.to_value()
             );
             assert_eq!(result[2].materialize(row).to_value(), 1);
+        }
+    }
+
+    #[test]
+    fn length_sites_follow_mixed_parents_masks_and_live_closure_rows() {
+        let child = Column::new(Values::I64(&[5, 6]));
+        let list = Column::new(Values::List {
+            offsets: &[0, 2, 2],
+            child: (&child).into(),
+        });
+        let coded = Column::new(Values::Dict {
+            keys: &[0, -1, 1],
+            values: (&list).into(),
+        });
+        let native = Leaf::input(coded, 3);
+        let packed = List::leaf(Leaf::nulls(3), Rc::from([0, 3]), Rc::from([1]));
+        let records = Leaf::Records(Rc::new(Records::new(
+            1,
+            vec![0, 4],
+            vec![1],
+            vec![("x".into(), Leaf::nulls(4), Rc::from([15]))],
+            None,
+        )));
+        let text = "2025-03-22T13:15:00+02:00";
+        let live = Variable::from(json!([1]));
+        let values = Leaf::Any(Rc::from([
+            live.clone(),
+            Variable::Null,
+            json!("é").into(),
+            zen_expression::DateValue::from_text(text).unwrap(),
+            json!(17).into(),
+            Variable::Bool(false),
+        ]));
+        let object = Data::one("inner".into(), native.clone()).history_object();
+        let joined = Leaf::stitched(
+            vec![native, packed, records, values, object],
+            Rc::from([
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (0, 2),
+                (0, 1),
+                (3, 1),
+                (3, 2),
+                (3, 3),
+                (3, 4),
+                (3, 5),
+                (4, 0),
+                (3, 0),
+                (1, 0),
+            ]),
+        );
+        let picked = joined.pick(&Rc::from([11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]));
+        let source = Leaf::masked(picked, &Rc::from([0xfff]));
+        assert!(source.present_at(5) && source.present_at(6) && !source.present_at(12));
+        let expected = [
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(0),
+            None,
+            None,
+            Some("é".len()),
+            Some(text.len()),
+            None,
+            None,
+            None,
+            None,
+        ];
+        let bonus = Leaf::input(Column::new(Values::I64(&[9; 13])), 13);
+        let input = Data::from_fields(
+            13,
+            vec![("out".into(), source.clone()), ("bonus".into(), bonus)],
+        );
+        let strict = Expression::from(LaneProgram::standard("len(out)").unwrap());
+        let guarded = entries(&[
+            ("twice", "len(out ?? []) + bonus + len(out ?? [])"),
+            ("mapped", "map([1, 2], # + len(out ?? []))"),
+        ]);
+        assert!(guarded.length_only(0));
+        let sparse = [8, 5, 12, 1, 6, 3, 8, 11, 2];
+        for trace in [false, true] {
+            for selected in [None, Some(sparse.as_slice()), Some(&[2][..])] {
+                // A sparse issue must not even borrow the unselected array.
+                let cell = live.as_array().unwrap();
+                let _held = selected.map(|_| cell.borrow_mut());
+                for code in [&strict, &guarded] {
+                    let (result, faults, log) = evaluate(code, &input, selected, trace);
+                    let count = selected.map_or(input.rows, <[usize]>::len);
+                    assert_eq!(work(&log, "Lane length rows"), count, "{log:?}");
+                    for op in [
+                        "woven cells",
+                        "native list materialized",
+                        "list items materialized",
+                        "record item objects",
+                        "structural receiver materialized",
+                    ] {
+                        assert_eq!(work(&log, op), 0, "{op} {log:?}");
+                    }
+                    for at in 0..count {
+                        let row = selected.map_or(at, |rows| rows[at]);
+                        let mut n = expected[row];
+                        if result.len() == 2 && matches!(row, 5 | 6 | 12) {
+                            n = Some(0);
+                        }
+                        assert_eq!(faults[row].is_none(), n.is_some(), "row {row} {faults:?}");
+                        if let Some(n) = n {
+                            if result.len() == 1 {
+                                assert_eq!(result[0].materialize(at).to_value(), n);
+                            } else {
+                                assert_eq!(result[0].materialize(at).to_value(), 9 + n * 2);
+                                assert_eq!(
+                                    result[1].materialize(at).to_value(),
+                                    json!([1 + n, 2 + n])
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        live.as_array().unwrap().borrow_mut().push(Variable::Null);
+        let (out, faults, _) = evaluate(&strict, &input, Some(&[0]), false);
+        assert!(!faults.any());
+        assert_eq!(out[0].materialize(0).to_value(), 2);
+        assert!(source.present_at(5) && source.present_at(6) && !source.present_at(12));
+    }
+
+    #[test]
+    fn nested_lengths_bind_only_reached_members_and_preserve_duplicate_precedence() {
+        use zen_types::path::DotPath;
+
+        let numbers = vec![7; 4097];
+        let child = Column::new(Values::I64(&numbers));
+        let items = Column::new(Values::List {
+            offsets: &[0, 4096, 4097, 4097, 4097],
+            child: (&child).into(),
+        });
+        let replacement = [
+            Variable::Null,
+            Variable::from(json!("é")),
+            Variable::Null,
+            Variable::from(json!(17)),
+        ];
+        let later = Column::with_validity(Values::Any(&replacement), &[0b1110], 0);
+        let fields = [
+            ("items", items),
+            ("x.y", items),
+            ("items", later),
+            ("x.y", later),
+            ("spare", items),
+        ];
+        let record = Column::with_validity(
+            Values::Struct {
+                fields: &fields,
+                len: 4,
+            },
+            &[15],
+            0,
+        );
+        let source = Leaf::input(
+            Column::new(Values::Dict {
+                keys: &[0, 1, 2, -1, 3],
+                values: (&record).into(),
+            }),
+            5,
+        );
+        let hidden = Variable::from(json!({"items":[8,9]}));
+        let woven = Leaf::stitched(
+            vec![source.clone(), Leaf::Any(Rc::from([hidden.clone()]))],
+            Rc::from([(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 0)]),
+        );
+        let mixed = Leaf::masked(
+            woven.pick(&Rc::from([5, 1, 0, 2, 3, 4, 5])),
+            &Rc::from([63]),
+        );
+        let parent = Leaf::scattered(mixed, Rc::from([0, 2, 3, 4, 5, 6, 7]), 9);
+        let input = Data::from_fields(
+            9,
+            vec![
+                ("parent".into(), parent),
+                (
+                    "bonus".into(),
+                    Leaf::input(Column::new(Values::I64(&[1; 9])), 9),
+                ),
+            ],
+        );
+        let code = Expression::from(
+            LaneProgram::standard("len(parent.items ?? []) + bonus + len(parent.items ?? [])")
+                .unwrap(),
+        );
+        assert!(code.length_only(0) && !code.length_only(1));
+        let object = hidden.as_object().unwrap();
+        for picked in [&[4, 2, 3, 7, 1, 3, 5][..], &[3][..], &[2, 3, 4, 5, 6][..]] {
+            let _hold = object.borrow_mut();
+            let (out, faults, log) = evaluate(&code, &input, Some(picked), false);
+            assert_eq!(work(&log, "length member rows"), picked.len(), "{log:?}");
+            assert_eq!(
+                work(&log, "length member fields bound"),
+                fields.len(),
+                "{log:?}"
+            );
+            for event in [
+                "native object materialized",
+                "native list materialized",
+                "woven cells",
+            ] {
+                assert_eq!(work(&log, event), 0, "{event} {log:?}");
+            }
+            for (at, &row) in picked.iter().enumerate() {
+                assert_eq!(faults[row].is_some(), row == 6, "{faults:?}");
+                if row != 6 {
+                    let n = match row {
+                        2 => "é".len(),
+                        3 => 4096,
+                        _ => 0,
+                    };
+                    assert_eq!(out[0].materialize(at).to_value(), 2 * n + 1);
+                }
+            }
+        }
+        let escaped = DotPath::escape("x.y");
+        let scattered = Leaf::scattered(source, Rc::from([0, 1, 2, 4, 5]), 7);
+        let view = Data::bind_member(&scattered, &escaped, data::MemberUse::Length);
+        assert_eq!(
+            view.read().shape(0),
+            crate::compiled::leaf::Shape::List(4096)
+        );
+        assert_eq!(view.materialize(1).to_value(), "é");
+        assert!(view.present_at(2));
+        assert!(matches!(view.materialize(2), Variable::Null));
+        assert!(!view.present_at(3));
+        assert!(!view.present_at(4));
+
+        // An ordinary site for this same operand must still obtain the
+        // actual array. No projected member escapes to that read.
+        let values = entries(&[("n", "len(parent.items)"), ("payload", "parent.items")]);
+        assert!(!values.length_only(0));
+        let (result, faults, log) = evaluate(&values, &input, Some(&[3]), false);
+        assert!(!faults.any());
+        assert_eq!(work(&log, "length member rows"), 0);
+        assert_eq!(result[0].materialize(0).to_value(), 4096);
+        let payload = result[1].materialize(0).as_array().unwrap();
+        assert_eq!(payload.borrow().len(), 4096);
+        assert_eq!(payload.borrow()[4095].to_value(), 7);
+    }
+
+    fn unopened_length_payloads(log: &[ColumnEvent]) {
+        for op in [
+            "list items materialized",
+            "record item objects",
+            "list dense cells",
+            "list dense records",
+            "packed Lane fields",
+            "packed object adapter",
+            "native list materialized",
+            "native object materialized",
+            "woven cells",
+            "structural receiver materialized",
+            "record row materialized",
+        ] {
+            assert_eq!(work(log, op), 0, "{op} {log:?}");
+        }
+    }
+
+    #[test]
+    fn selected_structural_lengths_route_packed_fields_through_masks_and_scatters() {
+        use crate::compiled::leaf::{Dated, Dating};
+
+        struct Pending;
+        impl Dating for Pending {
+            fn convert(&self, _: &Variable) -> Option<Variable> {
+                panic!("a container length must not force its date declaration")
+            }
+
+            fn within(&self, _: &str) -> Option<Rc<dyn Dating>> {
+                None
+            }
+        }
+
+        let values = Leaf::nulls(4097);
+        let list = List::leaf(values.clone(), Rc::from([0, 4096, 4097]), Rc::from([3]));
+        let records = Leaf::Records(Rc::new(Records::new(
+            2,
+            vec![0, 4096, 4097],
+            vec![3],
+            vec![("x".into(), values, Bits::ones(4097).into())],
+            None,
+        )));
+        let code = Expression::from(LaneProgram::standard("len(parent.items)").unwrap());
+        assert!(code.length_only(0));
+        for items in [list, records] {
+            let object = Data::one("items".into(), items).history_object();
+            let masked = Leaf::masked(object.clone(), &Rc::from([1]));
+            let scattered = Leaf::scattered(object.clone(), Rc::from([2, 66]), 68);
+            for (parent, selected, expected) in [
+                (masked.clone(), &[0usize][..], &[Some(4096usize)][..]),
+                (masked, &[1, 0, 0][..], &[None, Some(4096), Some(4096)][..]),
+                (
+                    scattered,
+                    &[66, 0, 2, 2][..],
+                    &[Some(1), None, Some(4096), Some(4096)][..],
+                ),
+            ] {
+                let input = Data::one("parent".into(), parent);
+                for trace in [false, true] {
+                    let (out, faults, log) = evaluate(&code, &input, Some(selected), trace);
+                    assert_eq!(work(&log, "list length view"), selected.len(), "{log:?}");
+                    assert_eq!(work(&log, "length member rows"), 0, "{log:?}");
+                    unopened_length_payloads(&log);
+                    for (at, &row) in selected.iter().enumerate() {
+                        assert_eq!(faults[row].is_none(), expected[at].is_some(), "{faults:?}");
+                        if let Some(n) = expected[at] {
+                            assert_eq!(out[0].materialize(at).to_value(), n);
+                        }
+                    }
+                }
+            }
+            let dated = Data::one("parent".into(), Dated::leaf(object, 2, Rc::new(Pending)));
+            let (out, faults, log) = evaluate(&code, &dated, Some(&[0]), false);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(out[0].materialize(0).to_value(), 4096);
+            assert_eq!(work(&log, "length member rows"), 1, "{log:?}");
+            unopened_length_payloads(&log);
+        }
+    }
+
+    #[test]
+    fn mixed_nested_lengths_keep_packed_coordinates_and_rebind_live_values() {
+        use crate::compiled::leaf::ListMask;
+
+        // Row one has a physical payload and a present key, but no valid span.
+        let list = List::packed(
+            Leaf::nulls(4097),
+            Rc::from([0, 4096, 4097]),
+            ListMask::bind(vec![1], &Leaf::nulls(2)),
+        );
+        let records = Leaf::Records(Rc::new(Records::new(
+            2,
+            vec![0, 3, 3],
+            vec![3],
+            vec![("x".into(), Leaf::nulls(3), Rc::from([7]))],
+            None,
+        )));
+        let nested = Data::one("items".into(), list).history_object();
+        let live = Variable::from(json!({"box":{"items":[1,2]}}));
+        let hidden = Variable::from(json!({"box":{"items":[1]}}));
+        let opaque = Leaf::Any(Rc::from([
+            live.clone(),
+            hidden.clone(),
+            Variable::empty_object(),
+        ]));
+        let object = Data::one("child".into(), records.clone()).history_object();
+        let text = "2025-03-22T13:15:00+02:00";
+        let date = Leaf::Any(Rc::from([
+            zen_expression::DateValue::from_text(text).unwrap()
+        ]));
+        let parent = Leaf::stitched(
+            vec![
+                Data::one("box".into(), nested).history_object(),
+                Data::one("box.items".into(), records).history_object(),
+                opaque,
+                Data::one("box.items".into(), object).history_object(),
+                Data::one("box.items".into(), date).history_object(),
+                Data::one(
+                    "box.items.child".into(),
+                    List::leaf(Leaf::nulls(4096), Rc::from([0, 4096]), Rc::from([1])),
+                )
+                .history_object(),
+            ],
+            Rc::from([
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (1, 1),
+                (2, 0),
+                (2, 1),
+                (2, 2),
+                (3, 0),
+                (4, 0),
+                (5, 0),
+            ]),
+        );
+        let parent = Leaf::masked(parent, &Rc::from([0b1111011111]));
+        let hidden = hidden.as_object().unwrap();
+        let _held = hidden.borrow_mut();
+        let view = Data::bind_member(&parent, "box.items", data::MemberUse::Length);
+        assert!(view.present_at(1) && view.null(1));
+        assert!(!view.present_at(5) && !view.present_at(6));
+        assert!(view.present_at(3) && !view.null(3));
+        let input = Data::one("parent".into(), parent);
+        let code = Expression::from(LaneProgram::standard("len(parent.box.items ?? [])").unwrap());
+        assert!(code.length_only(0));
+        let picks = [4, 5, 0, 7, 8, 2, 3, 6, 1, 0, 9];
+        for (next, size) in [
+            (json!([1, 2]), 2),
+            (json!("éλ"), "éλ".len()),
+            (json!([]), 0),
+        ] {
+            live.dot_insert("box.items", next.into());
+            let expected = [4096, 0, 3, 0, size, 0, 0, 0, text.len(), 0];
+            for trace in [false, true] {
+                for selected in [None, Some(picks.as_slice()), Some(&[0, 2][..])] {
+                    let (out, faults, log) = evaluate(&code, &input, selected, trace);
+                    let count = selected.map_or(input.rows, <[usize]>::len);
+                    assert_eq!(work(&log, "length member rows"), count, "{log:?}");
+                    unopened_length_payloads(&log);
+                    for at in 0..count {
+                        let row = selected.map_or(at, |rows| rows[at]);
+                        assert_eq!(faults[row].is_some(), matches!(row, 7 | 9), "{faults:?}");
+                        if !matches!(row, 7 | 9) {
+                            assert_eq!(out[0].materialize(at).to_value(), expected[row]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_member_lengths_follow_the_lending_view_after_mutation() {
+        let list = List::leaf(Leaf::nulls(4099), Rc::from([0, 4096, 4099]), Rc::from([3]));
+        let gather = list.pick(&Rc::from([1, 1]));
+        // The source and both occurrences of the same parent own separate shells.
+        let owner = Rc::new(());
+        let source = list.lane_rows(&owner, Some(&[1]))[1].as_array().unwrap();
+        let lent = gather.lane_rows(&owner, Some(&[0, 1]));
+        let first = lent[0].as_array().unwrap();
+        let second = lent[1].as_array().unwrap();
+        source.borrow_mut().clear();
+        first.borrow_mut().pop();
+        second.borrow_mut().push(Variable::Null);
+        let parent = Data::one("items".into(), gather.clone()).history_object();
+        let uniform = Data::from_fields(
+            2,
+            vec![
+                (
+                    "parent".into(),
+                    Leaf::masked(parent.clone(), &Rc::from([3])),
+                ),
+                ("other".into(), gather.clone()),
+            ],
+        );
+        let mixed = Data::one(
+            "parent".into(),
+            Leaf::stitched(
+                vec![
+                    parent,
+                    Data::one("items".into(), list).history_object(),
+                    Leaf::Any(Rc::from([json!({"items":"abc"}).into()])),
+                ],
+                Rc::from([(0, 0), (0, 1), (1, 1), (1, 0), (2, 0)]),
+            ),
+        );
+        let code = Expression::from(LaneProgram::standard("len(parent.items)").unwrap());
+        assert!(code.length_only(0));
+        let pair =
+            Expression::from(LaneProgram::standard("len(parent.items) + len(other)").unwrap());
+        assert!(pair.length_only(0) && pair.length_only(1));
+        for trace in [false, true] {
+            let expected = [first.borrow().len(), second.borrow().len(), 0, 4096, 3];
+            for (input, selected) in [(&uniform, &[1, 0, 1][..]), (&mixed, &[4, 2, 1, 3, 0][..])] {
+                let (out, faults, log) = evaluate(&code, input, Some(selected), trace);
+                assert!(!faults.any(), "{faults:?}");
+                unopened_length_payloads(&log);
+                for (at, &row) in selected.iter().enumerate() {
+                    assert_eq!(out[0].materialize(at).to_value(), expected[row]);
+                }
+            }
+            let (out, faults, log) = evaluate(&pair, &uniform, Some(&[1]), trace);
+            assert!(!faults.any(), "{faults:?}");
+            assert_eq!(out[0].materialize(0).to_value(), 2 * expected[1]);
+            assert_eq!(work(&log, "length argument rows"), 1, "{log:?}");
+            unopened_length_payloads(&log);
+            // Promote the same sparse handles to the dense cache, then
+            // change both arrays again before the next length issue.
+            let dense = gather.materialize_column();
+            assert!(Rc::ptr_eq(&first, &dense.variable(0).as_array().unwrap()));
+            first.borrow_mut().push(Variable::Null);
+            second.borrow_mut().clear();
+        }
+    }
+
+    #[test]
+    fn mixed_lengths_do_not_sum_unrelated_offset_spaces() {
+        let values = vec![7; 65_536];
+        let child = Column::new(Values::I64(&values));
+        let native = Leaf::input(
+            Column::new(Values::List {
+                offsets: &[0, 65_536],
+                child: (&child).into(),
+            }),
+            1,
+        );
+        let mut positions = vec![(0, 0); 32_770];
+        positions[65] = (1, 0);
+        let source = Leaf::stitched(
+            vec![native, Leaf::Any(Rc::from([Variable::empty_array()]))],
+            positions.into(),
+        );
+        // Check the binding before entering a domain whose combined
+        // child count exceeds i32::MAX. No large backing array is needed.
+        assert!(matches!(
+            source.lengths(false),
+            crate::compiled::leaf::LengthBinding::Rows(_)
+        ));
+        let input = Data::one("out".into(), source);
+        let code = Expression::from(LaneProgram::standard("len(out)").unwrap());
+        assert!(code.length_only(0));
+        let (out, faults, log) = evaluate(&code, &input, None, false);
+        assert!(!faults.any(), "{faults:?}");
+        assert_eq!(work(&log, "native list materialized"), 0, "{log:?}");
+        assert_eq!(work(&log, "woven cells"), 0);
+        for row in [0, 64, 65, 66, 32_769] {
+            assert_eq!(
+                out[0].materialize(row).to_value(),
+                if row == 65 { 0 } else { 65_536 }
+            );
         }
     }
 
@@ -2266,6 +5637,731 @@ fn member_writer(expr: &str, key: &str) -> Step {
 }
 
 #[test]
+fn native_nullable_parent_versions_keep_list_lengths_and_logical_trace_snapshots() {
+    use inspect::ColumnEvent::Domain;
+    let mut a = member_writer("item.n + 1", "item.a");
+    a.observation = Observation::Transition(Site(1));
+    let mut b = member_writer("item.a * 2", "item.b");
+    b.observation = Observation::Transition(Site(2));
+    let mut len = compute(Slot(0), Slot(1), "len(cart.items ?? [])", "size");
+    len.observation = Observation::Transition(Site(3));
+    len.action.publish.mode = Write::Patch;
+    let program = Program::link(vec![body(vec![a, b, len])]);
+    let fields = [("n", Column::new(Values::I64(&[2, 4])))];
+    let items = Column::new(Values::Struct {
+        fields: &fields,
+        len: 2,
+    });
+    let lists = Column::new(Values::List {
+        offsets: &[0, 2, 2],
+        child: (&items).into(),
+    });
+    let columns = Columns::new(5)
+        .column("cart.keep", Column::new(Values::I64(&[1; 5])))
+        .column(
+            "cart.items",
+            Column::with_validity(
+                Values::Dict {
+                    keys: &[0, -1, 1, 0, 0],
+                    values: (&lists).into(),
+                },
+                &[0b10111],
+                0,
+            ),
+        );
+    for separate_blocks in [false, true] {
+        for trace in [false, true] {
+            inspect::record_columns();
+            let run = crate::compiled::controls::Controls {
+                separate_blocks,
+                ..Default::default()
+            }
+            .run(|| {
+                program.run_sync(
+                    Id::ROOT,
+                    Data::input(&columns),
+                    &EvaluationContext::default(),
+                    Options {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+            });
+            let log = inspect::columns();
+            assert!(!run.failures.any(), "{log:?}");
+            assert!(log.contains(&Domain("list length view", 5)), "{log:?}");
+            assert!(log.contains(&Domain("list field issue", 4)), "{log:?}");
+            assert!(log.contains(&Domain("list record output", 4)), "{log:?}");
+            assert!(
+                !log.iter().any(|e| matches!(
+                    e,
+                    Domain(
+                        "list cell output"
+                            | "record row materialized"
+                            | "record item objects"
+                            | "list receiver issue"
+                            | "list dense records",
+                        _
+                    )
+                )),
+                "{log:?}"
+            );
+            let field = run.data.materialize_field("cart.items");
+            assert_eq!(field.presence(5), Some(vec![0b10111]));
+            assert_eq!(field.records().unwrap().validity(), &[0b10101]);
+            for row in 0..5 {
+                let value = run.data.materialize_row(row).to_value();
+                let full = row == 0 || row == 4;
+                assert_eq!(value["size"], if full { 2 } else { 0 });
+                assert_eq!(
+                    value["cart"].as_object().unwrap().contains_key("items"),
+                    row != 3
+                );
+                let expected = match row {
+                    0 | 4 => json!([{"n":2,"a":3,"b":6},{"n":4,"a":5,"b":10}]),
+                    2 => json!([]),
+                    _ => Value::Null,
+                };
+                assert_eq!(value["cart"]["items"], expected);
+                if trace {
+                    let events = &run.events[row];
+                    assert_eq!(events.len(), 3);
+                    for (stage, event) in events[..2].iter().enumerate() {
+                        let snapshot = event.output.to_value();
+                        let cart = snapshot["cart"].as_object().unwrap();
+                        assert_eq!(cart.contains_key("items"), row != 3);
+                        if stage == 0 && full {
+                            assert_eq!(cart["items"], json!([{"n":2,"a":3},{"n":4,"a":5}]));
+                        } else {
+                            assert_eq!(snapshot["cart"]["items"], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nullable_members_keep_offsets_presence_and_hidden_payloads_across_layouts() {
+    use inspect::ColumnEvent::Domain;
+    use zen_expression::lane::Dictionary;
+
+    let mut store = member_writer("(item.n ?? -1) + 1", "item.answer");
+    store.observation =
+        Observation::Project(Site(0), vec!["item.n".into(), "item.answer".into()].into());
+    let local = Program::link(vec![body(vec![store])]);
+    let peers = Program::link(vec![body(vec![member_writer(
+        "count(cart.items as p, p.n == null) + (item.n ?? 0)",
+        "item.answer",
+    )])]);
+    let flat = [
+        Variable::from(json!([{"n":2},{},null,{"n":null}])),
+        Variable::from(json!([])),
+        Variable::from(json!([null, {}])),
+    ];
+    let live = Variable::from(json!({"n":2}));
+    // An alias under a false child bit is not an occurrence of the object.
+    let objects = [
+        live.clone(),
+        Variable::empty_object(),
+        live.clone(),
+        json!({"n":null}).into(),
+        live.clone(),
+        Variable::empty_object(),
+    ];
+    let mut values = [2, 0, 50, 0, 60, 0].map(|n| Variable::from(json!(n)));
+    values[3] = Variable::Null;
+    let fields = [(
+        "n",
+        Column::with_validity(Values::Any(&values), &[0b011101], 0),
+    )];
+    let records = Column::with_validity(
+        Values::Struct {
+            fields: &fields,
+            len: 6,
+        },
+        &[0b1010110],
+        1,
+    );
+    let cells = Column::with_validity(Values::Any(&objects), &[0b1010110], 1);
+    let list = |child| {
+        Column::new(Values::List {
+            offsets: &[0, 4, 4, 6],
+            child: Dictionary::Column(child),
+        })
+    };
+    for (program, peer) in [(&local, false), (&peers, true)] {
+        for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+            for (column, native) in [
+                (Column::new(Values::Any(&flat)), false),
+                (list(&records), true),
+                (list(&cells), false),
+            ] {
+                let input = Columns::new(3).column("cart.items", column);
+                inspect::record_columns();
+                let result = program.run_sync(
+                    Id::ROOT,
+                    Data::input(&input),
+                    &EvaluationContext::default(),
+                    Options {
+                        trace,
+                        enhanced,
+                        ..Default::default()
+                    },
+                );
+                let log = inspect::columns();
+                assert!(!result.failures.any(), "{log:?}");
+                let work = |key: &str| {
+                    log.iter()
+                        .map(|e| match e {
+                            Domain(op, n) if *op == key => *n,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                assert_eq!(work("independent member rows"), 6, "{log:?}");
+                assert_eq!(work("list dynamic fields"), if native { 0 } else { 6 });
+                assert_eq!(work("list record output"), 6);
+                assert_eq!(work("peer field rows"), if peer { 6 } else { 0 });
+                for key in [
+                    "private receiver",
+                    "list item handles",
+                    "ordered peer parents",
+                    "record row materialized",
+                    "native object materialized",
+                ] {
+                    assert_eq!(work(key), 0, "{key} {log:?}");
+                }
+                let answer = if peer { 3 } else { 0 };
+                let first = if peer { 5 } else { 3 };
+                let last = if peer { 2 } else { 0 };
+                let expected = [
+                    json!([{"n":2,"answer":first},{"answer":answer},null,{"n":null,"answer":answer}]),
+                    json!([]),
+                    json!([null,{"answer":last}]),
+                ];
+                for (row, expected) in expected.iter().enumerate() {
+                    assert_eq!(
+                        &result.data.materialize_row(row).to_value()["cart"]["items"],
+                        expected
+                    );
+                    if trace {
+                        let facts = &result.events[row][0].facts;
+                        assert_eq!(facts.len(), expected.as_array().unwrap().len());
+                        for (index, fact) in facts.iter().enumerate() {
+                            assert_eq!(fact.ordinal, Some(index));
+                        }
+                    }
+                }
+                if enhanced && !peer {
+                    let facts = &result.events[0][0].facts;
+                    assert_eq!(facts[1].operands.len(), 1);
+                    assert!(facts[2].operands.is_empty());
+                    assert_eq!(facts[2].writes[0].1.to_value(), 0);
+                    assert_eq!(facts[3].operands.len(), 2);
+                    assert_eq!(facts[3].operands[0].1, Variable::Null);
+                }
+                if enhanced && peer {
+                    let facts = &result.events[0][0].facts;
+                    assert_eq!(facts[0].operands[0].1.to_value(), 2);
+                    assert!(facts[1].operands.is_empty());
+                    assert!(facts[2].operands.is_empty());
+                    assert_eq!(facts[2].writes[0].1.to_value(), 3);
+                    assert_eq!(facts[3].operands.len(), 1);
+                    assert_eq!(facts[3].operands[0].1, Variable::Null);
+                }
+                assert_eq!(live.to_value(), json!({"n":2}));
+                assert_eq!(flat[0].to_value(), json!([{"n":2},{},null,{"n":null}]));
+            }
+        }
+    }
+}
+
+#[test]
+fn nullable_member_stores_mask_forwarded_stages_and_repeated_writes() {
+    use inspect::ColumnEvent::Domain;
+    let mut first = member_writer("1", "item.a");
+    first.observation = Observation::Project(Site(0), vec!["item.a".into()].into());
+    let mut second = member_writer("item.a ?? 9", "item.b");
+    second.observation =
+        Observation::Project(Site(1), vec!["item.a".into(), "item.missing".into()].into());
+    let again = member_match(
+        2,
+        "item.a",
+        &[("item.a == null", "100"), ("", "item.b + 5")],
+    );
+    let program = Program::link(vec![body(vec![first, second, again])]);
+    let lists = [Variable::from(json!([{},null,{"a":7,"x":null}]))];
+    let columns = Columns::new(1).column("cart.items", Column::new(Values::Any(&lists)));
+    for separate_blocks in [false, true] {
+        for trace in [false, true] {
+            inspect::record_columns();
+            let result = crate::compiled::controls::Controls {
+                separate_blocks,
+                ..Default::default()
+            }
+            .run(|| {
+                program.run_sync(
+                    Id::ROOT,
+                    Data::input(&columns),
+                    &EvaluationContext::default(),
+                    Options {
+                        trace,
+                        enhanced: trace,
+                        ..Default::default()
+                    },
+                )
+            });
+            let log = inspect::columns();
+            assert!(!result.failures.any(), "{log:?}");
+            assert_eq!(
+                log.contains(&Domain("member interval items", 3)),
+                !separate_blocks
+            );
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e, Domain("private receiver" | "list item handles", _))));
+            let items = result.data.materialize_field("cart.items").materialize(0);
+            assert_eq!(
+                serde_json::to_string(&items).unwrap(),
+                r#"[{"a":6,"b":1},null,{"a":6,"x":null,"b":1}]"#
+            );
+            if trace {
+                let events = &result.events[0];
+                assert_eq!(events.len(), 3);
+                for (event, raw) in events.iter().zip([1, 9, 100]) {
+                    assert_eq!(event.facts[1].writes[0].1.to_value(), raw);
+                    assert!(event.facts[1].operands.is_empty());
+                }
+                assert_eq!(events[2].facts[1].hits, [0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn nullable_tables_rebase_store_masks_after_a_parent_fault() {
+    use inspect::ColumnEvent::Domain;
+    use lookup::{Cell, Mode, Rule};
+    let cell = |s, stage| Some(Cell::new(LaneProgram::standard(s).unwrap(), stage));
+    let mut table = member_writer("0", "item.a");
+    table.action.op = Op::Lookup(Arc::new(Lookup::new(
+        Mode::Ordered,
+        vec![None],
+        vec![("item.a".into(), false), ("item.b".into(), false)],
+        vec![Rule {
+            tests: vec![cell("10 / (item.n ?? 2) > 0", 0)],
+            values: vec![cell("7", 1), cell("item.a ?? 9", 2)],
+        }],
+    )));
+    let program = Program::link(vec![body(vec![table])]);
+    let lists = [json!([{"n":0},null]), json!([null,{},{"n":2}])].map(Variable::from);
+    let columns = Columns::new(2).column("cart.items", Column::new(Values::Any(&lists)));
+    for trace in [false, true] {
+        inspect::record_columns();
+        let result = program.run_sync(
+            Id::ROOT,
+            Data::input(&columns),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                enhanced: trace,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert_eq!(result.failures.count(), 1);
+        assert_eq!(result.failures[0].as_ref().unwrap().stage, 0);
+        assert!(log.contains(&Domain("list field issue", 3)), "{log:?}");
+        assert_eq!(
+            result.data.materialize_row(1).to_value()["cart"]["items"],
+            json!([null,{"a":7,"b":7},{"n":2,"a":7,"b":7}])
+        );
+        if trace {
+            let null = &result.events[1][0].facts[0];
+            assert_eq!(null.writes[0].1.to_value(), 7);
+            assert_eq!(null.writes[1].1.to_value(), 9);
+        }
+    }
+}
+
+#[test]
+fn repeated_empty_receivers_reject_only_the_aliased_parent() {
+    use inspect::ColumnEvent::Domain;
+    let program = Program::link(vec![body(vec![member_writer(
+        "(item.n ?? 0) + 1",
+        "item.n",
+    )])]);
+    let item = Variable::empty_object();
+    let lists = [
+        Variable::from(json!([null,{},{"n":4}])),
+        Variable::from_array(vec![item.clone(), Variable::Null, item.clone()]),
+    ];
+    let visible = [Variable::Null, item.clone()];
+    let columns = Columns::new(2)
+        .column("cart.items", Column::new(Values::Any(&lists)))
+        .column("visible", Column::new(Values::Any(&visible)));
+    for trace in [false, true] {
+        inspect::record_columns();
+        let result = program.run_sync(
+            Id::ROOT,
+            Data::input(&columns),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                enhanced: trace,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert!(!result.failures.any(), "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("private receiver", 1))
+                .count(),
+            1
+        );
+        assert!(log.contains(&Domain("list field issue", 3)), "{log:?}");
+        assert!(log.contains(&Domain("list item handles", 3)), "{log:?}");
+        assert_eq!(
+            result.data.materialize_row(0).to_value()["cart"]["items"],
+            json!([null,{"n":1},{"n":5}])
+        );
+        let row = result.data.materialize_row(1);
+        assert_eq!(
+            row.to_value()["cart"]["items"],
+            json!([{"n":2},null,{"n":2}])
+        );
+        let list = row.dot("cart.items").unwrap().as_array().unwrap();
+        let shared = row.dot("visible").unwrap().as_object().unwrap();
+        for index in [0, 2] {
+            assert!(Rc::ptr_eq(
+                &shared,
+                &list.borrow()[index].as_object().unwrap()
+            ));
+        }
+        assert_eq!(item.to_value(), json!({}));
+    }
+}
+
+#[test]
+fn peer_reads_require_every_lane_site_to_hide_the_item_store() {
+    for source in [
+        "count(cart.items as p, p.n == null) + (item.n ?? 0)",
+        "count(cart.items as p, p.n != item.n) + 1",
+        "count(cart.items as p, p.n >= item.n) + 1",
+        "count(cart.items as p, item.n > 0 ? p.n > 1 : p.n == 0)",
+        "count(other as q, count(cart.items as p, p.n > item.n) > 1)",
+    ] {
+        let step = member_writer(source, "item.answer");
+        let Op::Compute(c) = &step.action.op else {
+            unreachable!()
+        };
+        let slot = c
+            .program
+            .reads()
+            .position(|key| key == "cart.items")
+            .unwrap();
+        assert!(c.program.scalar(), "{source}");
+        assert_eq!(
+            c.program.item_fields(slot),
+            Some(&[Key::from("n")][..]),
+            "{source}"
+        );
+        let plan = Program::link(vec![body(vec![step])]);
+        let instruction = &plan.functions[0].code[0];
+        assert!(!instruction.step.access.ordered, "{source}");
+        assert!(instruction.step.proof.member.as_ref().unwrap().peers());
+        assert!(instruction.block.is_none() && instruction.fusion.is_none());
+    }
+    for source in [
+        "count(cart.items as p, p.answer == null) + (item.n ?? 0)",
+        "count(cart.items as p, p.answer != item.n)",
+        "item.n > 0 ? count(cart.items as p, p.n > 0) : count(cart.items as p, p.answer > 0)",
+        "count(other as q, count(cart.items as p, p.answer > item.n) > 1)",
+        "count(cart.items as p, p.cart != null)",
+        "count(cart.items as p, p != null)",
+        "map(cart.items as p, p.n)",
+        "cart.items[0]",
+        "cart.items",
+        "count(cart.items as p, p.n > 0) + rand(5)",
+    ] {
+        let plan = Program::link(vec![body(vec![member_writer(source, "item.answer")])]);
+        let step = &plan.functions[0].code[0].step;
+        assert!(
+            step.proof.member.is_none() && step.access.ordered,
+            "{source}"
+        );
+        assert_eq!(step.plan.partition, plan::Partition::Whole);
+    }
+}
+
+#[test]
+fn overlapping_peer_reads_see_every_previous_commit() {
+    use inspect::ColumnEvent::Domain;
+    let source = "count(cart.items as p, p.answer > 0) + 1";
+    let step = member_writer(source, "item.answer");
+    let plan = Program::link(vec![body(vec![step])]);
+    let list = json!([{"answer":0},{"answer":0},{"answer":0}]);
+    let values = [Variable::from(list.clone())];
+    let parents = Columns::new(1).column("cart.items", Column::new(Values::Any(&values)));
+    for trace in [false, true] {
+        inspect::record_columns();
+        let run = plan.run_sync(
+            Id::ROOT,
+            Data::input(&parents),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                enhanced: trace,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert!(!run.failures.any(), "{log:?}");
+        assert_eq!(
+            run.data.materialize_row(0).to_value()["cart"]["items"],
+            json!([{"answer":1},{"answer":2},{"answer":3}])
+        );
+        assert_eq!(values[0].to_value(), list);
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("peer field rows", _))));
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("list receiver issue", 1))
+                .count(),
+            3,
+            "{log:?}"
+        );
+    }
+}
+
+#[test]
+fn peer_admission_rechecks_receiver_identity_and_observation_before_any_wave() {
+    use inspect::ColumnEvent::Domain;
+    let mut writer = member_writer(
+        "count(cart.items as p, p.n != item.answer) + 1",
+        "item.answer",
+    );
+    writer.observation = Observation::Project(Site(0), vec!["cart.items".into()].into());
+    let plan = Program::link(vec![body(vec![writer])]);
+    let make = || Variable::from(json!({"n":3,"answer":0}));
+    for (shared, enhanced) in [(false, false), (true, false), (false, true), (false, false)] {
+        let first = make();
+        let second = if shared { first.clone() } else { make() };
+        let lists = [Variable::from_array(vec![first.clone(), second])];
+        let columns = Columns::new(1)
+            .column("cart.items", Column::new(Values::Any(&lists)))
+            .column("cold", Column::new(Values::I64(&[51])));
+        inspect::record_columns();
+        let run = plan.run_sync(
+            Id::ROOT,
+            Data::input(&columns),
+            &EvaluationContext::default(),
+            Options {
+                trace: true,
+                enhanced,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert!(!run.failures.any());
+        let ordered = shared || enhanced;
+        assert_eq!(
+            log.contains(&Domain("ordered peer parents", 1)),
+            ordered,
+            "{log:?}"
+        );
+        assert_eq!(
+            log.contains(&Domain("peer field rows", 2)),
+            !ordered,
+            "{log:?}"
+        );
+        if !ordered {
+            assert!(
+                log.iter().any(|event| matches!(event,
+                    inspect::ColumnEvent::Operand { reads, rows: 2 } if reads.len() == 2)),
+                "{log:?}"
+            );
+            assert!(
+                log.contains(&Domain("packed selected parents", 2)),
+                "{log:?}"
+            );
+            assert!(log.contains(&Domain("list field issue", 2)), "{log:?}");
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e, Domain("record item objects", _))));
+        }
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("list receiver issue", 1))
+                .count(),
+            if ordered { 2 } else { 0 },
+            "{log:?}"
+        );
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("list parent partition", _))));
+        let row = run.data.materialize_row(0).to_value();
+        for i in 0..2 {
+            assert_eq!(
+                row["cart"]["items"][i]["answer"],
+                if shared { 1 } else { 3 }
+            );
+        }
+        assert_eq!(row["cold"], 51);
+        assert_eq!(first.to_value()["answer"], 0);
+        let facts = &run.events[0][0].facts;
+        assert_eq!(facts.len(), 2);
+        if enhanced {
+            assert_eq!(facts[0].operands[0].1.to_value()[0]["answer"], 0);
+            assert_eq!(facts[1].operands[0].1.to_value()[0]["answer"], 3);
+            assert_eq!(facts[1].operands[0].1.to_value()[1]["answer"], 0);
+        }
+    }
+}
+
+#[test]
+fn mixed_peer_groups_share_only_the_independent_item_spans() {
+    use inspect::ColumnEvent::Domain;
+    let mut writer = member_writer(
+        "count(cart.items as p, p.n != item.answer + (item.info.offset ?? 0)) + 1",
+        "item.answer",
+    );
+    writer.observation =
+        Observation::Project(Site(0), vec!["item.n".into(), "probe.extra".into()].into());
+    let plan = Program::link(vec![
+        body(vec![Step::new(Slot(0), Slot(0), Op::Demand(vec![Id(1)]))]),
+        body(vec![writer]),
+    ]);
+    let cell = Variable::from(json!({"n":3,"answer":0}));
+    let lists = [
+        json!([{"n":3,"answer":0},{"n":3,"answer":0}]).into(),
+        Variable::from_array(vec![cell.clone(), cell.clone()]),
+        json!([{"n":3,"answer":0}]).into(),
+    ];
+    let hidden = [Variable::Null, cell.clone(), Variable::Null];
+    let parents = Columns::new(3)
+        .column("cart.items", Column::new(Values::Any(&lists)))
+        .column("hidden", Column::new(Values::Any(&hidden)))
+        .column("item.answer", Column::new(Values::I64(&[3, 3, 3])))
+        .column("item.info.offset", Column::new(Values::I64(&[3, 3, 3])))
+        .column("probe.cold", Column::new(Values::I64(&[8, 9, 10])))
+        .column(
+            "probe.extra",
+            Column::with_validity(Values::I64(&[4, 5, 6]), &[0b100], 0),
+        )
+        .column("item.cold", Column::new(Values::I64(&[7, 8, 9])));
+    for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+        inspect::record_columns();
+        let run = plan.run_sync(
+            Id::ROOT,
+            Data::input(&parents),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                enhanced,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert!(!run.failures.any(), "{log:?}");
+        assert!(
+            log.iter().any(
+                |e| matches!(e, inspect::ColumnEvent::WriterInput { keys, rows: 3 }
+                if keys.iter().all(|k| matches!(k.as_ref(), "cart.items" | "probe.extra")))
+            ),
+            "{log:?}"
+        );
+        assert!(log.contains(&Domain("peer field rows", 3)), "{log:?}");
+        assert!(
+            log.contains(&Domain(
+                "member parent fields",
+                if enhanced { 2 } else { 1 }
+            )),
+            "{log:?}"
+        );
+        assert!(log.contains(&Domain("ordered peer parents", 1)), "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("list receiver issue", 1))
+                .count(),
+            2,
+            "{log:?}"
+        );
+        for (row, value) in [3, 1, 2].into_iter().enumerate() {
+            let result = run.data.materialize_row(row).to_value();
+            for item in result["cart"]["items"].as_array().unwrap() {
+                assert_eq!(item["answer"], value);
+            }
+            assert_eq!(result["item"]["answer"], 3);
+            assert_eq!(result["item"]["info"]["offset"], 3);
+            assert_eq!(result["item"]["cold"], 7 + row);
+            if row == 1 {
+                assert_eq!(result["hidden"]["answer"], 1);
+            }
+            if enhanced {
+                for fact in &run.events[row][0].facts {
+                    assert_eq!(fact.operands.len(), if row == 2 { 2 } else { 1 });
+                    assert_eq!(fact.operands[0].1.to_value(), 3);
+                    if row == 2 {
+                        assert_eq!(fact.operands[1].1.to_value(), 6);
+                    }
+                }
+            }
+        }
+        assert_eq!(cell.to_value()["answer"], 0);
+    }
+}
+
+#[test]
+fn peer_layout_guards_reject_an_opaque_parent_or_layered_item() {
+    use inspect::ColumnEvent::Domain;
+    use zen_expression::lane::Dictionary;
+    let writer = member_writer("count(cart.items as p, p.n >= item.n)", "item.answer");
+    let program = Program::link(vec![body(vec![writer])]);
+    let row = json!({"cart":{"items":[{"n":1},{"n":2}]}});
+    let original = Variable::from(row.clone());
+    let fields = [
+        ("n", Column::new(Values::I64(&[1, 2]))),
+        ("n", Column::with_validity(Values::I64(&[1, 3]), &[1], 0)),
+    ];
+    let items = Column::new(Values::Struct {
+        fields: &fields,
+        len: 2,
+    });
+    let columns = Columns::new(1).column(
+        "cart.items",
+        Column::new(Values::List {
+            offsets: &[0, 2],
+            child: Dictionary::Column(&items),
+        }),
+    );
+    for input in [Data::whole(vec![original.clone()]), Data::input(&columns)] {
+        inspect::record_columns();
+        let result = program.run_sync(
+            Id::ROOT,
+            input,
+            &EvaluationContext::default(),
+            Options::default(),
+        );
+        let log = inspect::columns();
+        assert!(!result.failures.any(), "{log:?}");
+        assert!(log.contains(&Domain("ordered peer parents", 1)), "{log:?}");
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("peer field rows", _))));
+        assert_eq!(
+            result.data.materialize_row(0).to_value()["cart"]["items"],
+            json!([{"n":1,"answer":2},{"n":2,"answer":1}])
+        );
+        assert_eq!(original.to_value(), row);
+    }
+}
+
+#[test]
 fn promoted_member_alias_search_is_local_to_each_parent() {
     use inspect::ColumnEvent::Domain;
 
@@ -2774,7 +6870,9 @@ fn compact_scopes_keep_repeated_faults_and_draws_in_the_parent_domain() {
         let mut kernel = Kernel::new(&context, &mut runner, &mut failures, trace, trace);
         inspect::record_columns();
         for rows in [&[5, 3, 5, 2, 3][..], &[4], &[]] {
-            let result = kernel.bind_eval(&expr, &data, Some(rows), 17, false, true);
+            let result = kernel
+                .bind_eval(&expr, &data, Some(rows), 17, false, true)
+                .columns();
             assert_eq!(result[0].len(), rows.len());
             for (i, &row) in rows.iter().enumerate() {
                 if row != 3 {
@@ -3425,13 +7523,19 @@ fn column_versions_retire_on_the_issuing_instruction() {
         executed,
         vec![
             Domain("borrowed frame arguments", 2),
+            Domain("vm frame", 2),
+            Domain("frame storage allocated", 4),
+            Domain("failure storage allocated", 2),
+            Domain("register storage allocated", 5),
             Bind("x".into(), Reg(0)),
+            Domain("Lane inline descriptors", 1),
             Issue {
                 reads: vec![Reg(0)],
                 writes: vec![Reg(1)],
                 rows: 2
             },
             Retire(Reg(0)),
+            Domain("Lane inline descriptors", 1),
             Issue {
                 reads: vec![Reg(1)],
                 writes: vec![Reg(2)],
@@ -3751,6 +7855,170 @@ fn trace_keeps_the_exact_committed_register_when_a_patch_aliases_its_target() {
         committed["account"]
     );
     assert_eq!(run.events[0][1].output.to_value(), committed);
+}
+
+#[test]
+fn collect_tables_keep_all_live_positions_when_programs_and_layouts_alternate() {
+    use crate::compiled::leaf::Leaf;
+    use lookup::{Cell, Mode, Rule};
+
+    let build = |tables: usize| {
+        let cell = |text: &str, stage| Some(Cell::new(LaneProgram::standard(text).unwrap(), stage));
+        let mut steps = vec![Step::new(Slot(0), Slot(1), Op::Copy)];
+        for i in 0..tables {
+            let src = Slot(i + 1);
+            let dst = Slot(i + 2);
+            let table = Lookup::new(
+                Mode::Collect,
+                vec![cell("n", 0)],
+                vec![("v".into(), false)],
+                vec![
+                    Rule {
+                        tests: vec![Some(Cell::new(
+                            LaneProgram::unary(&format!("> {}", i % 4)).unwrap(),
+                            1,
+                        ))],
+                        values: vec![cell(&i.to_string(), 2)],
+                    },
+                    Rule {
+                        tests: vec![None],
+                        values: vec![cell("s", 4)],
+                    },
+                ],
+            );
+            let mut step = Step::new(src, dst, Op::Lookup(Arc::new(table)));
+            step.action.src = Source::Join(vec![src.into()]);
+            step.action.publish = Publish {
+                mode: Write::Patch,
+                path: Some(format!("c{}", i % 5).into()),
+            };
+            step.observation = Observation::Transition(Site(dst.0));
+            steps.push(step);
+        }
+        terminal_join(steps, vec![Slot(tables + 1).into()])
+    };
+    let wide = build(600);
+    let other = build(10);
+    let context = EvaluationContext::default();
+    for trace in [false, true] {
+        for warm in [false, true] {
+            for (program, tables, reverse) in
+                [(&wide, 600, false), (&other, 10, false), (&wide, 600, true)]
+            {
+                let n = Column::new(Values::I64(&[4, 0]));
+                let s = Column::new(Values::Strs(if warm { &["c", "d"] } else { &["a", "b"] }));
+                let columns = if reverse {
+                    Columns::new(2).column("s", s).column("n", n)
+                } else {
+                    Columns::new(2).column("n", n).column("s", s)
+                };
+                layout::record();
+                let result = program.run_sync(
+                    Id::ROOT,
+                    Data::input(&columns),
+                    &context,
+                    Options {
+                        trace,
+                        ..Default::default()
+                    },
+                );
+                let log = layout::counts();
+                let work = |label: &str| {
+                    log.iter()
+                        .filter_map(|&(op, n)| (op == label).then_some(n))
+                        .sum::<usize>()
+                };
+                assert!(result.failures.iter().all(Option::is_none));
+                assert_eq!(work("record inline symbols published"), tables);
+                assert_eq!(work("record layout fields bound"), 0);
+                if warm {
+                    assert_eq!(work("layout binding miss"), 0);
+                    assert_eq!(work("layout bindings retired"), 0);
+                    assert_eq!(work("layout transition miss"), 0);
+                    // Only the first three inputs fit the inline comparison.
+                    assert!(work("Lane positions bound") <= 6);
+                    if tables == 600 {
+                        assert!(work("layout binding hit") > 1024);
+                    }
+                } else if !trace && tables == 600 {
+                    assert!(work("layout binding miss") > 1024);
+                }
+                let first = result.data.materialize_row(0).to_value();
+                let last = result.data.materialize_row(1).to_value();
+                for column in 0..5 {
+                    let key = format!("c{column}");
+                    let value = tables - 5 + column;
+                    let a = if warm { "c" } else { "a" };
+                    let b = if warm { "d" } else { "b" };
+                    assert_eq!(first[&key], json!([{"v":value},{"v":a}]));
+                    assert_eq!(last[&key], json!([{"v":b}]));
+                }
+                if trace {
+                    let mut reader = Reader::default();
+                    let events = &result.events[0];
+                    assert_eq!(events.len(), tables + 2);
+                    assert_eq!(reader.get(&events[1].output).to_value()["c0"][0]["v"], 0);
+                    assert_eq!(reader.get(&events[tables].output).to_value(), first);
+                }
+            }
+        }
+
+        // The exact same layouts can arrive as dynamic singleton cells.
+        // The typed header probe now falls through to a real Lane issue.
+        // It must supply that issue's operand without binding it twice.
+        for (reverse, n, s) in [
+            (false, 4, "e"),
+            (true, 0, "f"),
+            (false, 0, "g"),
+            (true, 4, "h"),
+        ] {
+            let mut fields = vec![
+                (Key::from("n"), Leaf::Any(Rc::from([json!(n).into()]))),
+                (Key::from("s"), Leaf::Any(Rc::from([json!(s).into()]))),
+            ];
+            if reverse {
+                fields.reverse();
+            }
+            layout::record();
+            let result = wide.run_sync(
+                Id::ROOT,
+                Data::from_fields(1, fields),
+                &context,
+                Options {
+                    trace,
+                    ..Default::default()
+                },
+            );
+            let log = layout::counts();
+            let work = |label: &str| {
+                log.iter()
+                    .filter_map(|&(op, n)| (op == label).then_some(n))
+                    .sum::<usize>()
+            };
+            assert_eq!(result.failures.count(), 0);
+            assert!(work("Lane positions bound") <= 6);
+            assert_eq!(work("layout binding miss"), 0);
+            assert_eq!(work("layout bindings retired"), 0);
+            assert_eq!(work("record layout fields bound"), 0);
+            assert_eq!(work("record inline symbols published"), 600);
+            assert!(work("layout binding hit") > 1024);
+            let row = result.data.materialize_row(0).to_value();
+            for column in 0..5 {
+                let key = format!("c{column}");
+                let expected = if n == 4 {
+                    json!([{"v":595 + column},{"v":s}])
+                } else {
+                    json!([{"v":s}])
+                };
+                assert_eq!(row[&key], expected);
+            }
+            if trace {
+                let events = &result.events[0];
+                assert_eq!(events.len(), 602);
+                assert_eq!(Reader::default().get(&events[600].output).to_value(), row);
+            }
+        }
+    }
 }
 
 #[test]
@@ -4835,6 +9103,7 @@ fn dense_conditional_writers_share_one_projected_environment() {
         columns = columns.column(key, Column::new(Values::I64(&[8, 9])));
     }
     for trace in [false, true] {
+        layout::record();
         inspect::record_columns();
         let run = program.run_sync(
             Id::ROOT,
@@ -4850,6 +9119,10 @@ fn dense_conditional_writers_share_one_projected_environment() {
         let mut visits = 0;
         let mut transfers = 0;
         let mut indexed = 0;
+        let mut probes = 0;
+        let mut resumes = 0;
+        let mut frames = 0;
+        let mut allocated = 0;
         let mut inputs = vec![];
         let mut returns = vec![];
         for event in &log {
@@ -4862,6 +9135,10 @@ fn dense_conditional_writers_share_one_projected_environment() {
                 }
                 Domain("writer transfer", 2) => transfers += 1,
                 Domain("writer indexed fields", n) => indexed += n,
+                Domain("writer position probes", n) => probes += n,
+                Domain("writer register resume", 2) => resumes += 1,
+                Domain("vm frame", _) => frames += 1,
+                Domain("frame storage allocated", _) => allocated += 1,
                 Domain("writer kernel fields", n) => assert!(*n <= 3),
                 Domain("writer scanned fields", _) => panic!("repeated field scan: {log:?}"),
                 _ => {}
@@ -4869,6 +9146,14 @@ fn dense_conditional_writers_share_one_projected_environment() {
         }
         assert_eq!(visits, DEPTH);
         assert_eq!(transfers, DEPTH - 1);
+        assert_eq!(resumes, DEPTH - 1);
+        assert_eq!(frames, 2);
+        assert_eq!(allocated, 2);
+        assert!(probes <= DEPTH + 2, "{probes}");
+        assert!(log.contains(&Domain("writer register entry", 2)));
+        assert!(!layout::counts()
+            .iter()
+            .any(|&(name, n)| name == "Lane positions bound" && n > 0));
         // The entry and its one projected activation each bind the seed
         // and the returned fields once. Cold keys occupy no index slots.
         assert_eq!(indexed, 2 * (DEPTH + 1));
@@ -5048,9 +9333,57 @@ fn independent_choices_bind_sparse_writers_once_across_split_order_slots() {
         let extra = if trace { 4 } else { 2 };
         assert_eq!(inputs, 2 * GROUPS + extra);
         assert_eq!(returns, 2 * GROUPS + 2);
-        assert_eq!(probes, 12 * GROUPS + extra);
+        assert_eq!(probes, 4 * GROUPS + extra);
         assert_eq!(stores, 3 * GROUPS + 3);
         assert_eq!(imports, GROUPS - 1);
+        assert_eq!(
+            log.iter()
+                .filter(|e| matches!(e, Domain("frame storage allocated", _)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("writer register resume", 4))
+                .count(),
+            GROUPS
+        );
+        inspect::record_columns();
+        let reference = crate::compiled::controls::Controls {
+            separate_blocks: true,
+            ..Default::default()
+        }
+        .run(|| {
+            program.run_sync(
+                Id::ROOT,
+                Data::input(&columns),
+                &EvaluationContext::default(),
+                Options {
+                    trace,
+                    enhanced: trace,
+                    ..Default::default()
+                },
+            )
+        });
+        let control = inspect::columns();
+        let probes: usize = control
+            .iter()
+            .filter_map(|e| match e {
+                Domain("writer position probes", n) => Some(*n),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(probes, 12 * GROUPS + extra);
+        let visits = |events: &[inspect::ColumnEvent]| {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Visit { target, rows } => Some((*target, rows.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visits(&log), visits(&control));
         let slots = run.data.slots();
         for row in 0..4 {
             let first: Vec<_> = slots
@@ -5069,6 +9402,7 @@ fn independent_choices_bind_sparse_writers_once_across_split_order_slots() {
             assert_eq!(first, expected);
             let result = run.data.materialize_row(row).to_value();
             let c = result["c"].as_object().unwrap();
+            assert_eq!(result, reference.data.materialize_row(row).to_value());
             assert_eq!(c["unused255"], 6 + row);
             assert_eq!(c.get("y0"), Some(&Value::Null));
             assert_eq!(c.contains_key("x1"), left);
@@ -5086,6 +9420,308 @@ fn independent_choices_bind_sparse_writers_once_across_split_order_slots() {
                 assert_eq!(operands[0].0.as_ref(), expected[0]);
                 assert_eq!(operands[0].1.to_value(), c["m0"]);
             }
+        }
+    }
+
+    // A single request cannot split across disjoint targets. Alternate
+    // arms between evaluations, keeping the explicit repeat of both goals.
+    for (trace, reverse) in [(false, false), (true, true), (false, true)] {
+        let mut input = Columns::new(1).column("c.v", Column::new(Values::I64(&[2])));
+        for (i, key) in flags.iter().enumerate() {
+            let yes = (i % 2 == 0) != reverse;
+            input = input.column(key, Column::new(Values::I64(if yes { &[1] } else { &[0] })));
+        }
+        inspect::record_columns();
+        let actual = program.run_sync(
+            Id::ROOT,
+            Data::input(&input),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                enhanced: trace,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        let mut probes = 0;
+        let mut visits = 0;
+        let mut resumed = 0;
+        let mut frames = 0;
+        let mut allocated = 0;
+        for e in &log {
+            match e {
+                Domain("writer position probes", n) => probes += n,
+                Domain("writer register resume", 1) => resumed += 1,
+                Domain("vm frame", _) => frames += 1,
+                Domain("frame storage allocated", _) => allocated += 1,
+                Visit { rows, .. } => {
+                    assert_eq!(rows, &[0]);
+                    visits += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(actual.failures[0].is_none());
+        assert_eq!(resumed, GROUPS);
+        assert_eq!(visits, GROUPS + 1);
+        assert!(probes <= 2 * (GROUPS + 1), "{probes}");
+        assert_eq!(frames, 2);
+        assert_eq!(allocated, 2);
+        let result = actual.data.materialize_row(0).to_value();
+        let fields = result["c"].as_object().unwrap();
+        for i in 1..GROUPS {
+            let yes = (i % 2 == 0) != reverse;
+            assert_eq!(fields.contains_key(&format!("x{i}")), yes);
+            assert_eq!(fields.contains_key(&format!("y{i}")), !yes);
+            assert_eq!(fields[&format!("m{i}")], if yes { 2 + i } else { 4 });
+            if trace {
+                let event = &actual.events[0][2 * i + 2];
+                assert_eq!(event.site, Site(i));
+                assert_eq!(event.facts[0].hits, [usize::from(!yes)]);
+                assert_eq!(event.facts[0].operands.len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn resumed_choices_keep_predicate_then_writer_then_value_faults_in_root_order() {
+    use crate::compiled::controls::Controls;
+    use inspect::ColumnEvent::{Domain, Visit};
+    let choice = |site, predicate: &str, values: [&str; 2], key: &str, target| {
+        let mut step = Step::new(
+            Slot(0),
+            Slot(0),
+            Op::Choose(Choice {
+                tests: vec![
+                    Test::Expr(LaneProgram::standard(predicate).unwrap().into()),
+                    Test::Always,
+                ],
+                first: true,
+                suppress: false,
+                values: values
+                    .into_iter()
+                    .map(|v| Some(LaneProgram::standard(v).unwrap().into()))
+                    .collect(),
+                invalid_values: Vec::new(),
+                output: Some(key.into()),
+            }),
+        );
+        step.action.publish.mode = Write::Assign;
+        step.action.needs.push(Need {
+            any: vec![Condition::Hit(0), Condition::Hit(1)],
+            targets: vec![Id(target)],
+        });
+        step.observation = Observation::Project(Site(site), vec!["x".into(), key.into()].into());
+        step
+    };
+    let outer = choice(0, "x > 3", ["a + 1", "a - 1"], "answer", 1);
+    let inner = choice(
+        1,
+        "x == 0 ? 1 + {} : x > 1",
+        ["x == 2 ? 1 + {} : v", "v + 1"],
+        "a",
+        2,
+    );
+    let mut seed = compute(Slot(0), Slot(0), "x < 2 ? 1 + {} : x * 2", "v");
+    seed.action.publish.mode = Write::Assign;
+    seed.observation = Observation::Project(Site(2), vec!["x".into()].into());
+    let program = Program::link(vec![body(vec![outer]), body(vec![inner]), body(vec![seed])]);
+    let input = Columns::new(5).column("x", Column::new(Values::I64(&[0, 1, 2, 3, 4])));
+    for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+        let evaluate = || {
+            program.run_sync(
+                Id::ROOT,
+                Data::input(&input),
+                &EvaluationContext::default(),
+                Options {
+                    trace,
+                    enhanced,
+                    ..Default::default()
+                },
+            )
+        };
+        inspect::record_columns();
+        let run = evaluate();
+        let log = inspect::columns();
+        let control = Controls {
+            separate_blocks: true,
+            ..Default::default()
+        }
+        .run(evaluate);
+        let visits = log
+            .iter()
+            .filter_map(|e| match e {
+                Visit { target, rows } => Some((*target, rows.as_slice())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visits,
+            [(Id(1), &[0, 1, 2, 3, 4][..]), (Id(2), &[1, 2, 3, 4][..])]
+        );
+        assert!(
+            log.contains(&Domain("writer register resume", 3)),
+            "{log:?}"
+        );
+        assert!(
+            log.contains(&Domain("writer register resume", 2)),
+            "{log:?}"
+        );
+        for (i, site) in [Some(1), Some(2), Some(1), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            let failure = |run: &Run<'_>| run.failures[i].as_ref().map(|f| (f.site, f.stage));
+            assert_eq!(failure(&run), failure(&control));
+            assert_eq!(
+                run.failures[i].as_ref().and_then(|f| f.site),
+                site.map(Site)
+            );
+            if site.is_none() {
+                assert_eq!(
+                    run.data.materialize_row(i).to_value(),
+                    control.data.materialize_row(i).to_value()
+                );
+            }
+            if trace {
+                assert_eq!(run.events[i].len(), control.events[i].len());
+                for (a, b) in run.events[i].iter().zip(&control.events[i]) {
+                    assert_eq!((a.site, a.failed), (b.site, b.failed));
+                    assert_eq!(a.facts.len(), b.facts.len());
+                    for (x, y) in a.facts.iter().zip(&b.facts) {
+                        assert_eq!(x.skipped, y.skipped);
+                        assert_eq!(x.hits, y.hits);
+                        assert_eq!(x.passes, y.passes);
+                        assert_eq!(x.operands, y.operands);
+                        if !x.skipped {
+                            assert_eq!(x.writes, y.writes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Even a shared predecessor may draw only after its predicate.
+    // Neither the gated-out first row nor the failed second row visits it.
+    let mut gate = choice(0, "x > 0", ["a", "-1"], "answer", 1);
+    gate.action.needs[0].any = vec![Condition::Hit(0)];
+    let inner = choice(1, "x == 1 ? 1 + {} : x > 2", ["v + 1", "v - 1"], "a", 2);
+    let mut draw = compute(Slot(0), Slot(0), "rand(100)", "v");
+    draw.action.publish.mode = Write::Assign;
+    draw.observation = Observation::Project(Site(2), vec![].into());
+    let Op::Compute(c) = &draw.action.op else {
+        unreachable!()
+    };
+    let site = c
+        .program
+        .lane()
+        .program()
+        .steps
+        .iter()
+        .find_map(|s| match &s.op {
+            zen_expression::lane::Op::Call { draw, .. } => Some(*draw),
+            _ => None,
+        })
+        .unwrap();
+    let program = Program::link(vec![body(vec![gate]), body(vec![inner]), body(vec![draw])]);
+    let fresh = || {
+        EvaluationContext::batch(zen_expression::context::Pinned {
+            seed: Some(139),
+            ..Default::default()
+        })
+    };
+    for trace in [false, true] {
+        inspect::record_columns();
+        let ctx = fresh();
+        let expected = fresh();
+        let run = program.run_sync(
+            Id::ROOT,
+            Data::input(&input),
+            &ctx,
+            Options {
+                trace,
+                enhanced: trace,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("writer register resume", _))));
+        assert!(log.contains(&Visit {
+            target: Id(2),
+            rows: vec![2, 3, 4]
+        }));
+        assert_eq!(run.failures[1].as_ref().unwrap().site, Some(Site(1)));
+        for i in 0..5 {
+            if i >= 2 {
+                let value = expected.random_int(i, site, 100).unwrap();
+                assert_eq!(run.data.materialize_row(i).to_value()["v"], value);
+            }
+            assert_eq!(ctx.next_u64(i, site), expected.next_u64(i, site));
+        }
+    }
+
+    // The same layout can carry a scalar or a structural receiver.
+    // The latter rejects a borrowed leaf issue. Bind and return the
+    // retained alias only for the visited row before resuming the arm.
+    use crate::compiled::leaf::Leaf;
+    let mut gate = choice(0, "x > 0", ["v", "null"], "answer", 1);
+    gate.action.needs[0].any = vec![Condition::Hit(0)];
+    let mut capture = compute(Slot(0), Slot(0), "obj", "v");
+    capture.action.publish.mode = Write::Assign;
+    capture.observation = Observation::Project(Site(1), vec!["obj".into()].into());
+    let program = Program::link(vec![body(vec![gate]), body(vec![capture])]);
+    let numeric = Column::new(Values::I64(&[5, 6]));
+    let members = [("n", numeric)];
+    let record = Column::new(Values::Struct {
+        fields: &members,
+        len: 2,
+    });
+    for (value, scalar) in [(numeric, true), (record, false), (numeric, true)] {
+        let data = Data::from_fields(
+            2,
+            vec![
+                ("obj".into(), Leaf::input(value, 2)),
+                (
+                    "x".into(),
+                    Leaf::input(Column::new(Values::I64(&[0, 1])), 2),
+                ),
+            ],
+        );
+        inspect::record_columns();
+        let mut run = program.run_sync(
+            Id::ROOT,
+            data,
+            &EvaluationContext::default(),
+            Options {
+                trace: true,
+                enhanced: true,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert_eq!(log.contains(&Domain("writer register entry", 1)), scalar);
+        assert!(log.contains(&Visit {
+            target: Id(1),
+            rows: vec![1]
+        }));
+        assert!(!run.failures.any());
+        run.data.isolate_output(&[]);
+        assert!(run.data.materialize_row(0).to_value().get("v").is_none());
+        let output = run.data.materialize_row(1);
+        if scalar {
+            assert_eq!(output.to_value()["answer"], 6);
+        } else {
+            output
+                .dot("answer")
+                .unwrap()
+                .dot_insert("n", json!(81).into());
+            assert_eq!(output.to_value()["obj"]["n"], 81);
+            assert_eq!(output.to_value()["v"]["n"], 81);
+            assert_eq!(run.events[1][1].facts[0].writes[0].1.to_value()["n"], 6);
         }
     }
 }
@@ -6297,6 +10933,224 @@ fn mapped_patches_keep_records_when_an_item_acquires_a_field() {
     );
 }
 
+fn mapped_sibling() -> Step {
+    let mut map = compute(Slot(0), Slot(1), "a ?? 0", "b");
+    map.action.map = Some(Map {
+        path: "items".into(),
+        ..Default::default()
+    });
+    map.action.publish = Publish {
+        mode: Write::Patch,
+        path: Some("out".into()),
+    };
+    map
+}
+
+#[test]
+fn mapped_siblings_keep_changed_items_structural_through_folds_and_output_isolation() {
+    use crate::compiled::leaf::{Json, Leaf};
+    use inspect::ColumnEvent::Domain as Work;
+
+    let mut read = Step::compute(
+        Slot(1),
+        Slot(2),
+        LaneProgram::compile_many(
+            &[
+                ("n", "len(out)"),
+                ("nn", "count(out, #.a == null)"),
+                ("s", "sum(map(out, type(#.a) == 'number' ? #.a : 0))"),
+            ],
+            true,
+        )
+        .unwrap(),
+        vec!["n".into(), "nn".into(), "s".into()],
+    );
+    read.action.publish.mode = Write::Patch;
+    read.observation = Observation::Transition(Site(2));
+    let program = Program::link(vec![body(vec![mapped_sibling(), read])]);
+    for trace in [false, true] {
+        let keep = Variable::from(json!({"a":2,"b":2}));
+        let original = Variable::from_array(vec![
+            keep.clone(),
+            json!({"a":7,"b":90}).into(),
+            json!({}).into(),
+            json!({"a":null,"b":"x"}).into(),
+        ]);
+        let reversed = Variable::empty_object();
+        reversed.dot_insert("b", json!(4).into());
+        reversed.dot_insert("a", json!(3).into());
+        let input = Leaf::Any(Rc::from([
+            original.clone(),
+            json!([]).into(),
+            Variable::from_array(vec![keep.clone(), reversed]),
+        ]));
+        inspect::record_columns();
+        let mut run = program.run_sync(
+            Id::ROOT,
+            Data::one("items".into(), input),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                ..Default::default()
+            },
+        );
+        run.data.isolate_output(&["$nodes"]);
+        let log = inspect::columns();
+        assert!(!run.failures.any(), "{log:?}");
+        assert!(log.contains(&Work("mapped items compared", 6)), "{log:?}");
+        assert!(log.contains(&Work("mapped items retained", 2)), "{log:?}");
+        assert!(
+            log.contains(&Work("list receiver fields read", 2)),
+            "{log:?}"
+        );
+        if !trace {
+            assert!(
+                !log.iter().any(|e| matches!(
+                    e,
+                    Work(
+                        "record item objects"
+                            | "structural receiver materialized"
+                            | "list items materialized"
+                            | "list dense cells",
+                        _
+                    )
+                )),
+                "{log:?}"
+            );
+        }
+        let list = run.data.materialize_field("out");
+        assert!(matches!(&list, Leaf::List(_)), "{log:?}");
+        for (row, (n, nn, sum)) in [(4, 2, 9), (0, 0, 0), (2, 0, 5)].into_iter().enumerate() {
+            let value = run.data.materialize_row(row).to_value();
+            assert_eq!(value["n"], n);
+            assert_eq!(value["nn"], nn);
+            assert_eq!(value["s"], sum);
+        }
+        let before = if trace {
+            Some(run.events[0][0].output.to_value())
+        } else {
+            None
+        };
+        let first = run.data.materialize_row(0);
+        let source = first.dot("items").unwrap().as_array().unwrap();
+        source.borrow()[0].dot_insert("a", json!(42).into());
+        source.borrow()[1].dot_insert("a", json!(43).into());
+        let expected = json!([{"a":42,"b":2},{"a":7,"b":7},{"b":0},{"a":null,"b":0}]);
+        assert_eq!(first.to_value()["out"], expected);
+        let other = list.materialize(2).as_array().unwrap();
+        assert_eq!(other.borrow()[0].to_value()["a"], 2);
+        let changed = other.borrow()[1].as_object().unwrap();
+        assert!(changed
+            .borrow()
+            .keys()
+            .map(|key| key.as_str())
+            .eq(["b", "a"]));
+        assert_eq!(original.to_value()[0]["a"], 2);
+        assert_eq!(original.to_value()[1]["a"], 7);
+        if let Some(before) = before {
+            assert_eq!(run.events[0][0].output.to_value(), before);
+        }
+        let mut bytes = Vec::new();
+        inspect::record_columns();
+        Json::of(&list).write(0, &mut bytes);
+        let log = inspect::columns();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        assert!(
+            !log.iter().any(|e| matches!(
+                e,
+                Work(
+                    "structural receiver materialized" | "list items materialized",
+                    _
+                )
+            )),
+            "{log:?}"
+        );
+    }
+}
+
+#[test]
+fn another_patch_can_keep_an_item_of_a_fully_retained_mapped_list() {
+    use crate::compiled::leaf::Leaf;
+    use inspect::ColumnEvent::Domain as Work;
+
+    let mut patch = compute(Slot(1), Slot(2), "a == 1 ? b : b + 1", "b");
+    patch.action.map = Some(Map {
+        path: "out".into(),
+        ..Default::default()
+    });
+    patch.action.publish = Publish {
+        mode: Write::Patch,
+        path: Some("out".into()),
+    };
+    let program = Program::link(vec![body(vec![mapped_sibling(), patch])]);
+    for trace in [false, true] {
+        let original = Variable::from(json!([{"a":1,"b":1},{"a":2,"b":2}]));
+        let input = Leaf::Any(Rc::from([original.clone(), json!([]).into()]));
+        inspect::record_columns();
+        let mut run = program.run_sync(
+            Id::ROOT,
+            Data::one("items".into(), input),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                ..Default::default()
+            },
+        );
+        run.data.isolate_output(&[]);
+        let log = inspect::columns();
+        assert!(!run.failures.any(), "{log:?}");
+        assert!(log.contains(&Work("mapped items retained", 2)), "{log:?}");
+        assert!(log.contains(&Work("mapped items retained", 1)), "{log:?}");
+        let row = run.data.materialize_row(0);
+        let old = row.dot("items").unwrap().as_array().unwrap();
+        old.borrow()[0].dot_insert("b", json!(11).into());
+        old.borrow()[1].dot_insert("b", json!(12).into());
+        assert_eq!(row.to_value()["out"], json!([{"a":1,"b":11},{"a":2,"b":3}]));
+        assert_eq!(run.data.materialize_row(1).to_value()["out"], json!([]));
+        assert_eq!(original.to_value(), json!([{"a":1,"b":1},{"a":2,"b":2}]));
+    }
+}
+
+#[test]
+fn member_writes_after_a_mapped_patch_reach_only_retained_item_aliases() {
+    use crate::compiled::leaf::Leaf;
+
+    let mut write = compute(Slot(1), Slot(1), "item.b + 10", "item.b");
+    write.action.publish.mode = Write::Assign;
+    write.observation = Observation::Project(Site(2), vec!["item.b".into()].into());
+    write.action.map = Some(Map {
+        path: "out".into(),
+        name: Some("item".into()),
+        singleton: true,
+        ..Default::default()
+    });
+    let program = Program::link(vec![body(vec![mapped_sibling(), write])]);
+    let original = Variable::from(json!([{"a":1,"b":1},{"a":3,"b":4}]));
+    for trace in [false, true] {
+        let input = Leaf::Any(Rc::from([original.clone(), original.clone()]));
+        let run = program.run_sync(
+            Id::ROOT,
+            Data::one("items".into(), input),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                ..Default::default()
+            },
+        );
+        assert!(!run.failures.any(), "{:?}", run.failures);
+        for row in 0..2 {
+            assert_eq!(
+                run.data.materialize_row(row).to_value(),
+                json!({
+                    "items":[{"a":1,"b":11},{"a":3,"b":4}],
+                    "out":[{"a":1,"b":11},{"a":3,"b":13}]
+                })
+            );
+        }
+        assert_eq!(original.to_value(), json!([{"a":1,"b":1},{"a":3,"b":4}]));
+    }
+}
+
 #[test]
 fn fused_member_operands_follow_each_publication_and_each_parent() {
     use inspect::ColumnEvent::*;
@@ -7215,6 +12069,27 @@ fn every_table_operand_and_observation_must_hide_the_member_owner() {
         (None, "true", "item.cart.n", "item.n", false),
         (None, "true", "item.n", "item.cart.n", false),
         (None, "true", "item", "item.n", false),
+        (
+            Some("count(cart.items as p, p.n > item.n)"),
+            "true",
+            "1",
+            "cart.items",
+            true,
+        ),
+        (
+            None,
+            "count(cart.items as p, p.answer > 0) > 0",
+            "1",
+            "item.n",
+            false,
+        ),
+        (
+            None,
+            "true",
+            "count(cart.items as p, p.answer > item.n)",
+            "item.n",
+            false,
+        ),
         (None, "true", "rand(100)", "item.n", false),
         (None, "true", "v = item; v.n = 1; v.n", "item.n", false),
     ] {
@@ -7516,6 +12391,174 @@ fn a_general_sole_ending_projects_before_null_deletion_but_a_memo_keeps_both_fie
         r.data.materialize_row(0).to_value(),
         json!({"score":5,"audit":7})
     );
+}
+
+fn sibling_reads(left: &str, right: &str) -> Body {
+    let call = |dst, name: &str| {
+        let mut step = Step::new(Slot(0), Slot(dst), Op::Call(Id(1)));
+        step.action.publish.path = Some(name.into());
+        step.observation = Observation::Transition(Site(dst));
+        step
+    };
+    body(vec![
+        call(1, "left"),
+        compute(Slot(1), Slot(2), left, "a"),
+        call(3, "right"),
+        compute(Slot(3), Slot(4), right, "b"),
+        joined(vec![Slot(2).into(), Slot(4).into()], Slot(5)),
+    ])
+}
+
+#[test]
+fn shared_returns_union_inherited_fields_through_relays_but_publish_local_names() {
+    use crate::compiled::controls::Controls;
+    use inspect::ColumnEvent::*;
+    let mut relay = Step::new(Slot(0), Slot(1), Op::Call(Id(2)));
+    relay.action.publish.path = Some("inner".into());
+    relay.observation = Observation::Transition(Site(8));
+    let p = Program::link(vec![
+        sibling_reads("left.inner.first", "right.inner.last"),
+        body(vec![relay]),
+        inherited_result("{v:x}", "unused"),
+    ]);
+    let input = Columns::new(2)
+        .column("first", Column::new(Values::I64(&[1, 2])))
+        .column("last", Column::new(Values::I64(&[3, 4])))
+        .column("x", Column::new(Values::I64(&[5, 6])))
+        .column("cold", Column::new(Values::I64(&[7, 8])));
+    for separate_blocks in [false, true] {
+        Controls {
+            separate_blocks,
+            ..Default::default()
+        }
+        .run(|| {
+            for trace in [false, true] {
+                inspect::record_columns();
+                let actual = p.run_sync(
+                    Id::ROOT,
+                    Data::input(&input),
+                    &EvaluationContext::default(),
+                    Options {
+                        trace,
+                        ..Default::default()
+                    },
+                );
+                let log = inspect::columns();
+                assert!(!actual.failures.any(), "{:?}", actual.failures);
+                assert_eq!(
+                    actual.data.materialize_row(0).to_value(),
+                    json!({"a":1,"b":3})
+                );
+                assert_eq!(
+                    actual.data.materialize_row(1).to_value(),
+                    json!({"a":2,"b":4})
+                );
+                for key in ["left.inner.first", "right.inner.last"] {
+                    assert!(
+                        log.contains(&CallReturn {
+                            keys: vec![key.into()],
+                            rows: 2
+                        }),
+                        "{log:?}"
+                    );
+                }
+                if trace {
+                    let child = &actual.events[0][0].facts[0].children[0];
+                    assert_eq!(child.output.to_value()["inner"]["unused"], json!({"v":5}));
+                    assert_eq!(child.output.to_value()["inner"]["cold"], 7);
+                    assert!(!log.contains(&Reuse(2)), "{log:?}");
+                } else {
+                    assert_eq!(
+                        argument_fields(&log),
+                        vec![(2, vec!["first", "last", "x"]); 2]
+                    );
+                    assert!(log.contains(&Reuse(2)), "{log:?}");
+                    assert!(log.contains(&Domain("relayed return", 2)), "{log:?}");
+                    // The ending receives first, last, x and unused. A register
+                    // block exports only its computed field, unused.
+                    let omitted = if separate_blocks {
+                        Domain("ending fields omitted", 2)
+                    } else {
+                        Domain("register exports omitted", 1)
+                    };
+                    assert!(log.contains(&omitted), "{log:?}");
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn shared_returns_check_live_fresh_handles_and_scatter_only_the_requested_fields() {
+    use inspect::ColumnEvent::*;
+    let expressions = [
+        ("score", "x + 1"),
+        ("answer", "flag > 0 ? record : {v: record.v + 100}"),
+        ("unused", "{v:x}"),
+    ];
+    let child = Step::compute(
+        Slot(0),
+        Slot(1),
+        LaneProgram::compile_many(&expressions, true).unwrap(),
+        expressions.iter().map(|(key, _)| Key::from(*key)).collect(),
+    );
+    let p = Program::link(vec![
+        sibling_reads("left.score", "right.answer"),
+        body(vec![child]),
+    ]);
+    let cells: Vec<_> = (0..3).map(|i| Variable::from(json!({"v":i}))).collect();
+    let input = Columns::new(3)
+        .column("x", Column::new(Values::I64(&[7, 8, 9])))
+        .column("flag", Column::new(Values::I64(&[1, 0, 1])))
+        .column("record", Column::new(Values::Any(&cells)));
+    inspect::record_columns();
+    let actual = p.run_sync(
+        Id::ROOT,
+        Data::input(&input),
+        &EvaluationContext::default(),
+        Options::default(),
+    );
+    let log = inspect::columns();
+    assert!(!actual.failures.any(), "{:?}", actual.failures);
+    assert!(log.contains(&Reuse(2)), "{log:?}");
+    assert!(log.contains(&Domain("fresh child result", 1)), "{log:?}");
+    assert!(log.contains(&Domain("child residual rows", 1)), "{log:?}");
+    assert!(
+        log.contains(&CallReturn {
+            keys: vec!["right.answer".into()],
+            rows: 3
+        }),
+        "{log:?}"
+    );
+    for (row, v) in [0, 101, 2].into_iter().enumerate() {
+        assert_eq!(
+            actual.data.materialize_row(row).to_value(),
+            json!({"a":row+8,"b":{"v":v}})
+        );
+    }
+}
+
+#[test]
+fn shared_return_projection_does_not_skip_an_unused_failure() {
+    let p = Program::link(vec![
+        sibling_reads("left.score", "right.score"),
+        wide_call_result(),
+    ]);
+    let input = Columns::new(2).column("x", Column::new(Values::I64(&[5, -1])));
+    let result = p.run_sync(
+        Id::ROOT,
+        Data::input(&input),
+        &EvaluationContext::default(),
+        Options::default(),
+    );
+    assert!(result.failures[0].is_none());
+    assert_eq!(
+        result.data.materialize_row(0).to_value(),
+        json!({"a":5,"b":5})
+    );
+    let error = result.failures[1].as_ref().unwrap();
+    assert_eq!(error.site, Some(Site(1)));
+    assert_eq!(error.child.as_ref().unwrap().site, Some(Site(12)));
 }
 
 #[test]
@@ -9563,14 +14606,16 @@ fn repeated_lane_bindings_follow_current_types_and_values_across_paths() {
             assert_eq!(result.data.materialize_row(0).to_value()["v"], expected);
             let mut failures = Faults::empty(2);
             let mut kernel = Kernel::new(&context, &mut runner, &mut failures, trace, trace);
-            let values = kernel.bind_eval(
-                &expression,
-                &Data::input(columns),
-                Some(&[1, 0]),
-                0,
-                false,
-                false,
-            );
+            let values = kernel
+                .bind_eval(
+                    &expression,
+                    &Data::input(columns),
+                    Some(&[1, 0]),
+                    0,
+                    false,
+                    false,
+                )
+                .columns();
             assert_eq!(values[0].materialize(1).to_value(), expected);
             assert!(failures.iter().all(Option::is_none));
         }
@@ -10929,6 +15974,108 @@ fn defaulted_patch(expr: &str, key: &str) -> Step {
         path: Some("items".into()),
     };
     map
+}
+
+#[test]
+fn scalar_readers_keep_the_live_item_guard_across_fusion_and_layout_changes() {
+    use crate::compiled::leaf::Leaf;
+    use inspect::ColumnEvent::Domain as Work;
+
+    let program = Program::link(vec![body(vec![
+        defaulted_patch("v == 2 ? v : v + 1", "v"),
+        patch(Slot(1).into(), Slot(2), "len(items)", "n"),
+        patch(Slot(2).into(), Slot(3), "n > 0", "seen"),
+    ])]);
+    assert_eq!(program.functions[0].code[1].stages().len(), 2);
+    for trace in [false, true] {
+        for collision in [false, true] {
+            for live in [false, true, false] {
+                let item = Variable::from(json!({"v":2}));
+                let old = if live {
+                    item.clone()
+                } else {
+                    item.deep_clone()
+                };
+                let list = Variable::from_array(vec![item, json!({"v":4}).into()]);
+                let mut input = Data::from_fields(
+                    1,
+                    vec![
+                        ("items".into(), Leaf::Any(Rc::from([list]))),
+                        ("old".into(), Leaf::Any(Rc::from([old]))),
+                    ],
+                );
+                if collision {
+                    input = input.local("n".into(), Leaf::nulls(1));
+                }
+                inspect::record_columns();
+                let result = program.run_sync(
+                    Id::ROOT,
+                    input,
+                    &EvaluationContext::default(),
+                    Options {
+                        trace,
+                        ..Default::default()
+                    },
+                );
+                let log = inspect::columns();
+                assert!(!result.failures.any(), "{log:?}");
+                assert_eq!(
+                    log.contains(&Work("packed list return", 1)),
+                    !live,
+                    "{log:?}"
+                );
+                assert_eq!(
+                    log.contains(&Work("mapped item receivers", 1)),
+                    live,
+                    "{log:?}"
+                );
+                let output = result.data.materialize_row(0);
+                output.dot("old").unwrap().dot_insert("v", json!(9).into());
+                let first = if live { 9 } else { 2 };
+                assert_eq!(
+                    output.to_value(),
+                    json!({"items":[{"v":first},{"v":5}],"old":{"v":9},"n":2,"seen":true})
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn list_return_stops_at_a_retained_version_or_effectful_consumer() {
+    let map = defaulted_patch("v", "v");
+    let read = |expr| patch(Slot(1).into(), Slot(2), expr, "n");
+    for expr in ["items[0]", "v = items[0]; v.x = 1; v.x", "rand(100)"] {
+        let program = Program::link(vec![body(vec![map.clone(), read(expr)])]);
+        assert!(
+            program.functions[0].code[0].step.plan.item_return.is_none(),
+            "{expr}"
+        );
+    }
+    let mut history = read("len($nodes.prior.items)");
+    history.action.history.body = HistoryRead::Fields(vec!["prior.items".into()]);
+    let mut saved = map.clone();
+    saved.action.remember = Some(Snapshot::Whole("prior".into()));
+    let scalar = read("len(items)");
+    let branch = body(vec![
+        map.clone(),
+        scalar.clone(),
+        compute(Slot(1), Slot(3), "items[0]", "old"),
+        joined(vec![Slot(2).into(), Slot(3).into()], Slot(4)),
+    ]);
+    for entry in [body(vec![saved, history]), branch] {
+        let program = Program::link(vec![entry]);
+        assert!(program.functions[0].code[0].step.plan.item_return.is_none());
+    }
+    // The caller can keep the source array even if the child sees only
+    // the selected record and its own final scalar reader.
+    let mut call = Step::new(Slot(0), Slot(1), Op::Call(Id(1)));
+    call.action.select = Some(Selector::Path(
+        LaneProgram::standard("child").unwrap().into(),
+    ));
+    call.action.publish.mode = Write::Patch;
+    let program = Program::link(vec![body(vec![call]), body(vec![map, scalar])]);
+    assert!(program.functions[1].code[0].step.plan.item_return.is_none());
 }
 
 #[test]
@@ -12525,6 +17672,541 @@ fn enhanced_replacing_probes_read_only_post_publication_versions() {
             } else {
                 assert!(outer.operands.is_empty() && inner.is_empty());
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn replacing_calls_keep_normalized_versions_across_raw_and_public_entries() {
+    use crate::compiled::shred::Normalizer;
+    use inspect::ColumnEvent::*;
+    let mut leaf = replacing_graph("x", "x", 10);
+    leaf.steps[1].action.op = Op::Compute(Compute {
+        program: LaneProgram::compile_writes(&[("x", "x * 2 + y"), ("y", "y")], &[31, 32])
+            .unwrap()
+            .into(),
+        outputs: vec!["x".into(), "y".into()],
+    });
+    let steps = (0..4)
+        .map(|i| masked_call(vec![Slot(i).into()], i + 1, 1))
+        .collect();
+    let program = Program::link(vec![body(steps), leaf]);
+    for (n, normalized, trace) in [
+        (1, true, false),
+        (1, false, true),
+        (1024, true, false),
+        (1024, false, false),
+        (1, true, true),
+    ] {
+        let xs: Vec<_> = (1..=n).map(|i| Variable::from(json!(i))).collect();
+        let ys = vec![Variable::from(json!(2)); n];
+        let columns = Columns::new(n)
+            .column("x", Column::new(Values::Any(&xs)))
+            .column("y", Column::new(Values::Any(&ys)));
+        let mut data = Data::input(&columns);
+        if normalized {
+            for (_, field) in data.fields.values_mut() {
+                Normalizer::input(field);
+            }
+        }
+        inspect::record_columns();
+        let actual = program
+            .run_with_history(
+                Id::ROOT,
+                data,
+                &EvaluationContext::default(),
+                Options {
+                    trace,
+                    enhanced: trace,
+                    ..Default::default()
+                },
+                &mut Closed,
+                None,
+                normalized,
+            )
+            .await;
+        let log = inspect::columns();
+        assert!(!actual.failures.any(), "{log:?}");
+        assert_eq!(actual.laned, 4);
+        let count = |event| log.iter().filter(|e| **e == event).count();
+        assert_eq!(count(Domain("inline child", n)), 4, "{log:?}");
+        assert_eq!(count(Domain("register child", n)), 4);
+        assert_eq!(count(Publish(2)), 1);
+        assert_eq!(
+            count(Domain("call normalized view", 2)),
+            if normalized { 4 } else { 3 }
+        );
+        for op in [
+            "child argument rows normalized",
+            "date source cells inspected",
+        ] {
+            let units: usize = log
+                .iter()
+                .filter_map(|e| match e {
+                    Domain(label, rows) if *label == op => Some(*rows),
+                    _ => None,
+                })
+                .sum();
+            assert_eq!(units, if normalized { 0 } else { 2 * n }, "{log:?}");
+        }
+        if normalized {
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e, Domain("call normalize fields", _))));
+        }
+        assert_eq!(
+            actual.data.materialize_row(n - 1).to_value(),
+            json!({"x":16*n+30,"y":2})
+        );
+        if trace {
+            assert_eq!(actual.events[0].len(), 4);
+            for pair in actual.events[0].windows(2) {
+                assert_eq!(
+                    pair[0].output.to_value(),
+                    pair[1].facts[0].children[0].input.to_value()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn schema_dates_invalidate_only_the_forwarded_operands_of_a_mixed_replacement() {
+    use inspect::ColumnEvent::*;
+    struct Schema;
+    impl Host for Schema {
+        fn invoke(&mut self, _: Site, request: External) -> Pending<'_> {
+            Box::pin(async move {
+                let value = request.input.deep_clone();
+                let date = zen_expression::DateValue::from_text("2025-03-22").unwrap();
+                value.dot_insert("payload.day", date);
+                Ok((value, None))
+            })
+        }
+    }
+    let mut stage = Step::compute(
+        Slot(1),
+        Slot(2),
+        LaneProgram::compile_writes(&[("known", "7"), ("raw", "day")], &[3, 4]).unwrap(),
+        vec!["known".into(), "raw".into()],
+    );
+    stage.action.select = Some(Selector::Path(
+        LaneProgram::standard("payload").unwrap().into(),
+    ));
+    stage.observation = Observation::Transition(Site(2));
+    // The child reads the two fields in the opposite order from their definitions.
+    let mut child = replacing_graph("raw", "out", 11);
+    child.steps[1].action.op = Op::Compute(Compute {
+        program: LaneProgram::compile_writes(&[("out", "raw"), ("v", "known")], &[8, 9])
+            .unwrap()
+            .into(),
+        outputs: vec!["out".into(), "v".into()],
+    });
+    for masked in [false, true] {
+        let mut steps = vec![
+            Step::new(Slot(0), Slot(1), Op::Validate(Site(1))),
+            stage.clone(),
+        ];
+        if masked {
+            steps.push(split(Slot(2), Slot(3), true, &["known == 7", ""]));
+            steps.push(masked_call(vec![route(Slot(3), 0)], 4, 1));
+        } else {
+            steps.push(masked_call(vec![Slot(2).into()], 3, 1));
+        }
+        let program = Program::link(vec![body(steps), body(child.steps.clone())]);
+        for trace in [false, true] {
+            inspect::record_columns();
+            let actual = program
+                .run_with_history(
+                    Id::ROOT,
+                    Data::whole(vec![Variable::from(json!({"payload":{}}))]),
+                    &EvaluationContext::default(),
+                    Options {
+                        trace,
+                        enhanced: trace,
+                        ..Default::default()
+                    },
+                    &mut Schema,
+                    None,
+                    true,
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(!actual.failures.any(), "{log:?}");
+            let strategy = if masked {
+                "masked child"
+            } else {
+                "inline child"
+            };
+            assert!(log.contains(&Domain(strategy, 1)), "{log:?}");
+            assert!(log.contains(&Domain("call normalized view", 1)), "{log:?}");
+            assert!(log.contains(&Domain("call normalize fields", 1)), "{log:?}");
+            assert!(log.contains(&Domain("child date conversion", 1)), "{log:?}");
+            let result = actual.data.materialize_field("out").materialize(0);
+            assert!(matches!(result, Variable::String(_)));
+            assert_eq!(result.to_value(), "2025-03-22");
+            assert_eq!(actual.data.materialize_row(0).to_value()["v"], 7);
+            if trace {
+                let call = actual.events[0].last().unwrap();
+                let entry = &call.facts[0].children[0];
+                assert_eq!(
+                    entry.input.to_value(),
+                    json!({"known":7,"raw":"2025-03-22"})
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_forwarded_missing_name_is_null_inside_lane_and_absent_at_both_endings() {
+    use inspect::ColumnEvent::*;
+    let program = Program::link(vec![
+        body(vec![
+            masked_call(vec![Slot(0).into()], 1, 1),
+            masked_call(vec![Slot(1).into()], 2, 2),
+        ]),
+        replacing_graph("x == 1 ? null : x", "x", 10),
+        replacing_graph("x", "x", 20),
+    ]);
+    let columns = Columns::new(1).column("x", Column::new(Values::I64(&[1])));
+    for trace in [false, true] {
+        inspect::record_columns();
+        let actual = program.run_sync(
+            Id::ROOT,
+            Data::input(&columns),
+            &EvaluationContext::default(),
+            Options {
+                trace,
+                enhanced: trace,
+                ..Default::default()
+            },
+        );
+        let log = inspect::columns();
+        assert!(!actual.failures.any());
+        assert_eq!(actual.data.materialize_row(0).to_value(), json!({}));
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("inline child", 1))
+                .count(),
+            2
+        );
+        if trace {
+            let calls = &actual.events[0];
+            assert_eq!(calls[1].facts[0].children[0].input.to_value(), json!({}));
+            for call in calls {
+                assert_eq!(call.output.to_value(), json!({}));
+                assert_eq!(
+                    call.facts[0].children[2].output.to_value(),
+                    json!({"x":null})
+                );
+            }
+        } else {
+            assert_eq!(
+                log.iter()
+                    .filter(|e| **e == Domain("field merge masks", 1))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn mapped_replacement_consumes_the_current_selector_and_publishes_from_one_issue() {
+    use inspect::ColumnEvent::Domain;
+    let program = Program::link(vec![
+        body(vec![mapped_child(0, 1, 1, "items", "out")]),
+        replacing_graph("x * 2 + y", "answer", 10),
+    ]);
+    for trace in [false, true] {
+        // Revisit the first order with fresh storage after a reordered
+        // layout, a missing selector, and the inline-width layout.
+        for (x, order) in [
+            (2, Some(true)),
+            (4, Some(false)),
+            (6, None),
+            (8, Some(true)),
+            (10, Some(true)),
+        ] {
+            let item = json!({"x":x,"y":1,"cold":x+2});
+            let list = [Variable::from(json!([item]))];
+            let mut columns = Columns::new(1);
+            if order == Some(true) {
+                columns = columns.column("items", Column::new(Values::Any(&list)));
+            }
+            if x != 8 {
+                for key in ["a", "b", "c", "d", "e"] {
+                    columns = columns.column(key, Column::new(Values::I64(&[9])));
+                }
+            }
+            if order == Some(false) {
+                columns = columns.column("items", Column::new(Values::Any(&list)));
+            }
+            inspect::record_columns();
+            layout::record();
+            let actual = program.run_sync(
+                Id::ROOT,
+                Data::input(&columns),
+                &EvaluationContext::default(),
+                Options {
+                    trace,
+                    enhanced: trace,
+                    ..Default::default()
+                },
+            );
+            let log = inspect::columns();
+            let work = layout::counts();
+            if order.is_none() {
+                assert!(matches!(
+                    &actual.failures[0].as_ref().unwrap().reason,
+                    Reason::InvalidList
+                ));
+                assert!(!log.contains(&Domain("selected register child", 1)));
+                continue;
+            }
+            assert!(!actual.failures.any(), "{log:?}");
+            assert_eq!(
+                actual.data.materialize_row(0).to_value(),
+                json!({"out":[{"answer":2*x+1}]})
+            );
+            for name in [
+                "transferred list selector",
+                "transferred selector field",
+                "selected register child",
+                "direct register return",
+                "item failure storage borrowed",
+            ] {
+                assert!(log.contains(&Domain(name, 1)), "{name} {log:?}");
+            }
+            assert!(
+                log.contains(&Domain("register storage allocated", 2)),
+                "{log:?}"
+            );
+            assert!(
+                !work
+                    .iter()
+                    .any(|(op, _)| *op == "projection fields scanned"),
+                "{work:?}"
+            );
+            if trace {
+                let call = &actual.events[0][0];
+                assert_eq!(call.input.to_value()["items"], json!([item]));
+                if x != 8 {
+                    assert_eq!(call.input.to_value()["a"], 9);
+                }
+                let fact = &call.facts[0];
+                assert_eq!(fact.ordinal, Some(0));
+                assert_eq!(fact.children[0].input.to_value(), item);
+                assert_eq!(fact.children[2].output.to_value(), json!({"answer":2*x+1}));
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_list_selector_keeps_empty_parents_and_maps_equal_width_faults_by_offsets() {
+    use inspect::ColumnEvent::Domain;
+    let mut call = mapped_child(1, 2, 1, "items", "out");
+    call.action.src = Source::Join(vec![route(Slot(1), 0)]);
+    let mut skip = compute(Slot(1), Slot(3), "0", "skip");
+    skip.action.src = Source::Join(vec![route(Slot(1), 1)]);
+    let program = Program::link(vec![
+        body(vec![
+            split(Slot(0), Slot(1), true, &["live == 1", ""]),
+            call,
+            skip,
+            joined(vec![Slot(2).into(), Slot(3).into()], Slot(4)),
+        ]),
+        replacing_graph("x == 9 ? 1 + {} : (x ?? 0) + 1", "answer", 10),
+    ]);
+    for trace in [false, true] {
+        for (first, mixed) in [(2, false), (9, false), (2, true)] {
+            // The regular selection has 0, 2, 1 children. A scalar
+            // sibling partitions the last parent on the third visit.
+            // The invalid list on the other arm must stay unobserved.
+            let last = if mixed {
+                json!([7, {"x":3}])
+            } else {
+                json!([{"x":3}])
+            };
+            let lists = [
+                Variable::from(json!([])),
+                Variable::from(json!(7)),
+                Variable::from(json!([{"x":first,"cold":6},{}])),
+                Variable::from(last),
+            ];
+            let columns = Columns::new(4)
+                .column("live", Column::new(Values::I64(&[1, 0, 1, 1])))
+                .column("items", Column::new(Values::Any(&lists)))
+                .column("hidden", Column::new(Values::I64(&[5, 6, 7, 8])));
+            inspect::record_columns();
+            let actual = program.run_sync(
+                Id::ROOT,
+                Data::input(&columns),
+                &EvaluationContext::default(),
+                Options {
+                    trace,
+                    enhanced: trace,
+                    ..Default::default()
+                },
+            );
+            let log = inspect::columns();
+            assert!(!log
+                .iter()
+                .any(|event| matches!(event, Domain("transferred list selector", _))));
+            assert!(
+                log.contains(&Domain("transferred selector field", 3)),
+                "{log:?}"
+            );
+            if mixed {
+                assert!(log.contains(&Domain("list parent partition", 1)), "{log:?}");
+            } else {
+                assert!(
+                    log.contains(&Domain("item failure storage borrowed", 3)),
+                    "{log:?}"
+                );
+            }
+            assert_eq!(
+                actual
+                    .failures
+                    .iter()
+                    .map(Option::is_some)
+                    .collect::<Vec<_>>(),
+                [false, false, first == 9, false],
+                "{log:?}"
+            );
+            assert_eq!(actual.data.materialize_row(0).to_value(), json!({"out":[]}));
+            assert_eq!(actual.data.materialize_row(1).to_value(), json!({"skip":0}));
+            let expected = if mixed {
+                json!({"out":[{"answer":1},{"answer":4}]})
+            } else {
+                json!({"out":[{"answer":4}]})
+            };
+            assert_eq!(actual.data.materialize_row(3).to_value(), expected);
+            if first == 9 {
+                let err = actual.failures[2].as_ref().unwrap();
+                assert_eq!(err.site, Some(Site(2)));
+                assert_eq!(err.child.as_ref().unwrap().site, Some(Site(11)));
+            } else {
+                assert_eq!(
+                    actual.data.materialize_row(2).to_value(),
+                    json!({"out":[{"answer":3},{"answer":1}]})
+                );
+            }
+            if trace {
+                assert!(actual.events[1].iter().all(|e| e.site != Site(2)));
+                let empty = actual.events[0].iter().find(|e| e.site == Site(2)).unwrap();
+                assert!(empty.facts.is_empty());
+                let event = actual.events[2].iter().find(|e| e.site == Site(2)).unwrap();
+                assert_eq!(event.input.to_value()["hidden"], 7);
+                assert_eq!(event.facts[0].ordinal, Some(0));
+                assert_eq!(
+                    event.facts[0].children[0].input.to_value(),
+                    json!({"x":first,"cold":6})
+                );
+                if first != 9 {
+                    assert_eq!(event.facts[1].ordinal, Some(1));
+                    assert_eq!(event.facts[1].children[0].input.to_value(), json!({}));
+                }
+                if mixed {
+                    let last = actual.events[3].iter().find(|e| e.site == Site(2)).unwrap();
+                    assert_eq!(last.facts[0].children[0].input.to_value(), 7);
+                    assert_eq!(last.facts[1].ordinal, Some(1));
+                    assert_eq!(last.facts[1].children[0].input.to_value(), json!({"x":3}));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_schema_patch_preserves_untouched_fields_and_rebinds_mixed_call_layouts() {
+    use crate::compiled::shred::Normalizer;
+    use inspect::ColumnEvent::Domain;
+    struct Schema;
+    impl Host for Schema {
+        fn invoke(&mut self, _: Site, _: External) -> Pending<'_> {
+            Box::pin(async {
+                let date = zen_expression::DateValue::from_text("2025-05-01").unwrap();
+                Ok((date, None))
+            })
+        }
+    }
+
+    let mut patch = masked_call(vec![Slot(0).into()], 1, 1);
+    patch.action.select = Some(Selector::Path(LaneProgram::standard("box").unwrap().into()));
+    patch.action.publish.mode = Write::Patch;
+    patch.action.publish.path = Some("box".into());
+    let mut copy = Step::new(Slot(0), Slot(1), Op::Copy);
+    copy.observation = Observation::Transition(Site(20));
+    let program = Program::link(vec![
+        body(vec![patch, masked_call(vec![Slot(1).into()], 2, 2)]),
+        body(vec![Step::new(Slot(0), Slot(1), Op::Validate(Site(10)))]),
+        body(vec![copy]),
+    ]);
+
+    let entries = [(false, true), (true, false), (true, true), (false, false)];
+    for (round, (reverse, normalized)) in entries.into_iter().enumerate() {
+        let original = "2025-03-22T13:15:00+02:00";
+        let date = [zen_expression::DateValue::from_text(original).unwrap()];
+        let mut fields = ["keep", "a", "b", "c", "d", "box"];
+        if reverse {
+            fields.reverse();
+        }
+        let mut columns = Columns::new(1);
+        for name in fields {
+            let values = match name {
+                "keep" => Values::Any(&date),
+                _ => Values::I64(&[3]),
+            };
+            columns = columns.column(name, Column::new(values));
+        }
+        let mut input = Data::input(&columns);
+        if normalized {
+            for (_, field) in input.fields.values_mut() {
+                Normalizer::input(field);
+            }
+        }
+        inspect::record_columns();
+        layout::record();
+        let actual = program
+            .run_with_history(
+                Id::ROOT,
+                input,
+                &EvaluationContext::default(),
+                Options {
+                    trace: true,
+                    enhanced: true,
+                    ..Default::default()
+                },
+                &mut Schema,
+                None,
+                normalized,
+            )
+            .await;
+        let log = inspect::columns();
+        assert!(!actual.failures.any(), "{log:?}");
+        let work = layout::counts();
+        assert_eq!(
+            work.contains(&("date argument positions bound", 6)),
+            round < 2,
+            "{work:?}"
+        );
+        let conversions: usize = log
+            .iter()
+            .filter_map(|event| match event {
+                Domain("call normalize fields", n) => Some(*n),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(conversions, if normalized { 1 } else { 2 }, "{log:?}");
+        let entry = actual.events[0][1].facts[0].children[0].input.to_value();
+        for (key, text) in [("keep", original), ("box", "2025-05-01")] {
+            let value = actual.data.materialize_field(key).materialize(0);
+            assert!(matches!(value, Variable::String(_)), "{log:?}");
+            assert_eq!(value.to_value(), text);
+            assert_eq!(entry[key], text);
         }
     }
 }

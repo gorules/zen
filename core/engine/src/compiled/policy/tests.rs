@@ -165,6 +165,234 @@ fn enhanced_fused_imports_record_each_writers_operands_after_commit() {
 }
 
 #[test]
+fn imported_match_lengths_keep_disjoint_array_and_string_results() {
+    use crate::workspace::EvaluateRequest;
+    use inspect::ColumnEvent::Domain;
+    let artifact = policy(
+        json!({"id":"vary","type":"match","props":{"data":{
+            "key":"acct.choice","arms":[
+                {"id":"array","condition":"acct.seed > 0","value":"[acct.seed]"},
+                {"id":"text","condition":"","value":"'abc'"}
+            ]
+        }}}),
+        json!({"id":"size","type":"expression","props":{"data":{
+            "key":"acct.result","value":"len(acct.choice) + len(acct.choice ?? [])"
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone().into());
+    let context = EvaluationContext::default();
+    for (trace, seeds) in [(false, [2, -1, 3, -2]), (true, [-2, 3, -1, 2])] {
+        let input = Columns::new(4).column("acct.seed", Column::new(Values::I64(&seeds)));
+        inspect::record_columns();
+        let (out, docs) = plan.evaluate_columns(&artifact, &"main".into(), &input, &context, trace);
+        let log = inspect::columns();
+        assert!(out.errors.iter().all(Option::is_none), "{log:?}");
+        assert!(log.contains(&Domain("Lane length rows", 4)), "{log:?}");
+        assert!(
+            !log.iter().any(|e| matches!(e, Domain("woven cells", _))),
+            "{log:?}"
+        );
+        let requests = seeds.map(|seed| EvaluateRequest {
+            policy_path: "main".into(),
+            goals: goals.clone(),
+            input: json!({"acct":{"seed":seed}}).into(),
+            trace,
+        });
+        let batch = plan.requests(&artifact, &requests, &context, false);
+        for (row, request) in requests.iter().enumerate() {
+            let single = plan
+                .requests(&artifact, [request], &context, false)
+                .pop()
+                .unwrap()
+                .unwrap();
+            let expected = artifact
+                .base()
+                .evaluate(request, false, None)
+                .unwrap()
+                .output
+                .to_value();
+            assert_eq!(
+                expected["acct"]["result"],
+                if seeds[row] > 0 { 2 } else { 6 }
+            );
+            assert_eq!(out.row(row).to_value(), expected);
+            assert_eq!(batch[row].as_ref().unwrap().output.to_value(), expected);
+            assert_eq!(single.output.to_value(), expected);
+            if trace {
+                let doc = docs[row].as_ref().unwrap().as_v1().unwrap().to_value();
+                assert_eq!(doc["executions"][0]["block"], "vary");
+                assert_eq!(doc["executions"][1]["block"], "size");
+            }
+        }
+    }
+}
+
+#[test]
+fn imported_lengths_read_dictionary_members_before_the_next_policy_issue() {
+    use inspect::ColumnEvent::Domain;
+
+    let artifact = policy(
+        json!({"id":"size","type":"expression","props":{"data":{
+            "key":"acct.n","value":"len(acct.parent.items)"
+        }}}),
+        json!({"id":"answer","type":"expression","props":{"data":{
+            "key":"acct.result","value":"acct.n + acct.seed"
+        }}}),
+    );
+    let plan = PolicyPlan::compile(&artifact, vec![Arc::<str>::from("acct.result")].into());
+    let numbers = vec![4; 4097];
+    let child = Column::new(Values::I64(&numbers));
+    let items = Column::new(Values::List {
+        offsets: &[0, 4096, 4097],
+        child: (&child).into(),
+    });
+    let fields = [("items", items)];
+    let parent = Column::with_validity(
+        Values::Struct {
+            fields: &fields,
+            len: 2,
+        },
+        &[3],
+        0,
+    );
+    for (trace, keys) in [(false, [0, 1, 0]), (true, [1, 0, 1]), (false, [0, 0, 1])] {
+        let columns = Columns::new(3)
+            .column("acct.seed", Column::new(Values::I64(&[1, 2, 3])))
+            .column(
+                "acct.parent",
+                Column::new(Values::Dict {
+                    keys: &keys,
+                    values: (&parent).into(),
+                }),
+            );
+        inspect::record_columns();
+        let (out, docs) = plan.evaluate_columns(
+            &artifact,
+            &"main".into(),
+            &columns,
+            &EvaluationContext::default(),
+            trace,
+        );
+        let log = inspect::columns();
+        assert!(out.errors.iter().all(Option::is_none), "{log:?}");
+        if !trace {
+            assert!(log.contains(&Domain("length member rows", 3)), "{log:?}");
+            assert!(
+                !log.iter().any(|event| matches!(
+                    event,
+                    Domain(
+                        "native list materialized" | "native object materialized" | "woven cells",
+                        _
+                    )
+                )),
+                "{log:?}"
+            );
+        }
+        for (row, key) in keys.iter().enumerate() {
+            let n = if *key == 0 { 4096 } else { 1 };
+            let output = out.row(row).to_value();
+            assert_eq!(output["acct"]["n"], n);
+            assert_eq!(output["acct"]["result"], n + row + 1);
+            if trace {
+                let doc = docs[row].as_ref().unwrap().as_v1().unwrap().to_value();
+                assert_eq!(doc["executions"][0]["block"], "size");
+                assert_eq!(doc["executions"][1]["block"], "answer");
+            }
+        }
+    }
+}
+
+#[test]
+fn imported_shared_writers_resume_the_selected_arm_in_all_request_forms() {
+    use crate::compiled::input::Input;
+    use crate::workspace::EvaluateRequest;
+    use inspect::ColumnEvent::{Domain, Visit};
+    let artifact = policy(
+        json!({"id":"fee","type":"expression","props":{"data":{
+            "key":"acct.fee","value":"acct.seed * 2"
+        }}}),
+        json!({"id":"choose","type":"match","props":{"data":{
+            "key":"acct.result","arms":[
+                {"id":"high","condition":"acct.seed > 2","value":"acct.fee + 1"},
+                {"id":"low","condition":"","value":"acct.fee - 1"}
+            ]
+        }}}),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone().into());
+    let context = EvaluationContext::default();
+    let columns = Columns::new(2).column("acct.seed", Column::new(Values::I64(&[1, 4])));
+    for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+        let requests = [1, 4].map(|seed| EvaluateRequest {
+            policy_path: "main".into(),
+            goals: goals.clone(),
+            input: json!({"acct":{"seed":seed}}).into(),
+            trace,
+        });
+        let check = |n: usize| {
+            let log = inspect::columns();
+            assert!(log.contains(&Domain("writer register entry", n)), "{log:?}");
+            assert!(
+                log.contains(&Domain("writer register resume", n)),
+                "{log:?}"
+            );
+            assert_eq!(log.iter().filter(|e| matches!(e, Visit { .. })).count(), 1);
+            assert_eq!(
+                log.iter()
+                    .filter(|e| matches!(e, Domain("vm frame", _)))
+                    .count(),
+                1
+            );
+        };
+        inspect::record_columns();
+        let (out, docs) = plan.tile(
+            &artifact,
+            &"main".into(),
+            Input::native(&columns, &context),
+            Options {
+                trace,
+                enhanced,
+                ..Default::default()
+            },
+        );
+        check(2);
+        inspect::record_columns();
+        let batch = plan.requests(&artifact, &requests, &context, enhanced);
+        check(2);
+        for (i, request) in requests.iter().enumerate() {
+            inspect::record_columns();
+            let single = plan
+                .requests(&artifact, [request], &context, enhanced)
+                .pop()
+                .unwrap()
+                .unwrap();
+            check(1);
+            let batch = batch[i].as_ref().unwrap();
+            let expected = out.row(i).to_value();
+            assert_eq!(expected["acct"]["result"], [1, 9][i]);
+            assert_eq!(single.output.to_value(), expected);
+            assert_eq!(batch.output.to_value(), expected);
+            if trace {
+                let doc = docs[i].as_ref().unwrap().as_v1().unwrap().to_value();
+                let events = &doc["executions"];
+                assert_eq!(events.as_array().unwrap().len(), 2);
+                assert_eq!(events[0]["block"], "fee");
+                assert_eq!(events[0]["policy"], "lib");
+                assert_eq!(events[1]["block"], "choose");
+                if enhanced {
+                    assert_eq!(events[1]["operands"]["/acct/fee"], [2, 8][i]);
+                }
+                for result in [&single, batch] {
+                    let doc = result.trace.as_ref().unwrap().as_v1().unwrap().to_value();
+                    assert_eq!(&doc["executions"], events);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn different_arms_share_imported_table_but_retain_their_picks() {
     let artifact = policy(
         json!({"id":"fees","type":"decisionTable","props":{"data":{
@@ -207,6 +435,68 @@ fn different_arms_share_imported_table_but_retain_their_picks() {
             assert_eq!(output["acct"].get("fee").is_some(), *expected != 0);
             if traced {
                 assert!(traces[row].is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn chained_matches_consume_singleton_predicates_without_publishing_them() {
+    use crate::workspace::EvaluateRequest;
+    use inspect::ColumnEvent::Domain;
+
+    let choice = |id: &str, input: &str, key: &str| {
+        json!({"id":id,"type":"match","props":{"data":{"key":key,"arms":[
+            {"id":"positive","condition":format!("{input} > 0"),"value":format!("{input} + 1")},
+            {"id":"other","condition":"","value":format!("{input} - 1")}
+        ]}}})
+    };
+    let artifact = policy(
+        choice("first", "acct.seed", "acct.fee"),
+        choice("second", "acct.fee", "acct.result"),
+    );
+    let goals = vec![Arc::<str>::from("acct.result")];
+    let plan = PolicyPlan::compile(&artifact, goals.clone().into());
+    let context = EvaluationContext::default();
+    for trace in [false, true] {
+        let seeds = [4, 0, -2, 7];
+        let requests: Vec<_> = seeds
+            .into_iter()
+            .map(|seed| EvaluateRequest {
+                policy_path: "main".into(),
+                goals: goals.clone(),
+                trace,
+                input: json!({"acct":{"seed":seed}}).into(),
+            })
+            .collect();
+        let batch = artifact.evaluate_batch(&requests, &context);
+        for (index, request) in requests.iter().enumerate() {
+            let expected = artifact.base().evaluate(request, false, None).unwrap();
+            let single = artifact.evaluate(request, &context).unwrap();
+            assert_eq!(single.output.to_value(), expected.output.to_value());
+            assert_eq!(
+                batch[index].as_ref().unwrap().output.to_value(),
+                expected.output.to_value()
+            );
+            let seed = &seeds[index..=index];
+            let columns = Columns::new(1).column("acct.seed", Column::new(Values::I64(seed)));
+            inspect::record_columns();
+            let (out, traces) =
+                plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, trace);
+            let log = inspect::columns();
+            assert!(out.errors[0].is_none(), "{:?}", out.errors);
+            assert_eq!(out.row(0).to_value(), expected.output.to_value());
+            let count = |name| log.iter().filter(|e| **e == Domain(name, 1)).count();
+            assert_eq!(count("register choice predicate"), 2, "{log:?}");
+            assert_eq!(count("Lane predicate cell"), 2, "{log:?}");
+            assert_eq!(count("Lane cell published"), 2, "{log:?}");
+            assert_eq!(count("Lane inline descriptors"), 4, "{log:?}");
+            assert_eq!(count("choice uniform rows"), 2, "{log:?}");
+            assert_eq!(count("choice output mapping"), 0, "{log:?}");
+            if trace {
+                let document = traces[0].as_ref().unwrap().as_v1().unwrap().to_value();
+                assert_eq!(document["executions"][0]["block"], "first");
+                assert_eq!(document["executions"][1]["block"], "second");
             }
         }
     }
@@ -1413,6 +1703,377 @@ mod dialects {
     }
 
     #[test]
+    fn lazy_peer_reductions_read_the_published_scores_across_imports() {
+        use crate::compiled::input::Input;
+        use inspect::ColumnEvent::Domain;
+        use zen_expression::lane::Dictionary;
+        let lib = json!({"blocks":[
+            {"id":"team","type":"dataModel","props":{"data":{
+                "name":"team","scope":"entity","properties":[
+                    {"id":"members","name":"players","type":"relationship","target":"player","array":true}
+                ]
+            }}},
+            {"id":"player","type":"dataModel","props":{"data":{
+                "name":"player","scope":"entity","properties":[
+                    {"id":"points","name":"points","type":"number"}
+                ]
+            }}},
+            {"id":"score","type":"expression","props":{"data":{
+                "key":"player.score","value":"round(player.points * 1.50, 1) - 3"
+            }}}
+        ]});
+        let inputs = [
+            json!({"team":{"players":[{"points":2},{"points":4},{"points":2}]},"probe":{"use":true,"limit":1}}),
+            json!({"team":{"players":[]},"probe":{"use":false,"limit":-1}}),
+            json!({"team":{"players":[{"points":6}]},"probe":{"use":false,"limit":0}}),
+        ];
+        let fields = [("points", Column::new(Values::I64(&[2, 4, 2, 6])))];
+        let players = Column::new(Values::Struct {
+            fields: &fields,
+            len: 4,
+        });
+        let columns = Columns::new(3)
+            .column(
+                "team.players",
+                Column::new(Values::List {
+                    offsets: &[0, 3, 3, 4],
+                    child: Dictionary::Column(&players),
+                }),
+            )
+            .column(
+                "probe.use",
+                Column::new(Values::Bool {
+                    bits: &[1],
+                    offset: 0,
+                }),
+            )
+            .column("probe.limit", Column::new(Values::I64(&[1, -1, 0])));
+        let context = EvaluationContext::default();
+        for (op, hit, order, ranks) in [
+            (
+                "!=",
+                "collect",
+                ["team.ranks", "probe.result"],
+                json!([2, 3, 2]),
+            ),
+            (
+                "!=",
+                "first",
+                ["team.ranks", "probe.result"],
+                json!([2, 3, 2]),
+            ),
+            (
+                ">=",
+                "first",
+                ["probe.result", "team.ranks"],
+                json!([4, 2, 4]),
+            ),
+        ] {
+            let source = format!("count(team.players as peer, peer.score {op} player.score) + 1");
+            let fallback = if hit == "collect" {
+                json!({"_id":"positive","u":"","l":"> 0","r":"team.ranks"})
+            } else {
+                json!({"_id":"rest","u":"","l":"","r":"null"})
+            };
+            let main = json!({"imports":["lib"],"blocks":[
+                {"id":"probe","type":"dataModel","props":{"data":{
+                    "name":"probe","scope":"entity","properties":[
+                        {"id":"use","name":"use","type":"boolean"},
+                        {"id":"limit","name":"limit","type":"number"}
+                    ]
+                }}},
+                {"id":"readout","type":"decisionTable","props":{"data":{
+                    "hitPolicy":hit,
+                    "inputs":[{"id":"u","name":"","field":"probe.use"},{"id":"l","name":"","field":"probe.limit"}],
+                    "outputs":[{"id":"r","name":"","field":"probe.result"}],
+                    "rules":[{"_id":"used","u":"true","l":"","r":"team.ranks"}, fallback]
+                }}},
+                {"id":"ranks","type":"expression","props":{"data":{
+                    "key":"team.ranks","value":"map(team.players as p, p.rank)"
+                }}},
+                {"id":"rank","type":"expression","props":{"data":{
+                    "key":"player.rank","value":source
+                }}}
+            ]});
+            let artifact = documents(&[("lib", lib.clone()), ("main", main)]);
+            let expected = compare(&artifact, &order, &inputs, &columns);
+            assert_eq!(expected[0]["team"]["ranks"], ranks);
+            let goals: Vec<_> = order.into_iter().map(Arc::<str>::from).collect();
+            let plan = PolicyPlan::compile(&artifact, goals.into());
+            if order[0] == "probe.result" {
+                check_conditional_peer_rejoin(&artifact, &plan);
+            }
+            for (trace, enhanced) in [(false, false), (true, false), (true, true), (false, false)] {
+                inspect::record_columns();
+                let (output, traces) = plan.tile(
+                    &artifact,
+                    &"main".into(),
+                    Input::native(&columns, &context),
+                    Options {
+                        trace,
+                        enhanced,
+                        ..Default::default()
+                    },
+                );
+                let log = inspect::columns();
+                let count = |key: &str| {
+                    log.iter()
+                        .filter_map(|event| match event {
+                            Domain(name, rows) if *name == key => Some(*rows),
+                            _ => None,
+                        })
+                        .sum::<usize>()
+                };
+                assert_eq!(
+                    count("peer field rows"),
+                    if enhanced { 0 } else { 4 },
+                    "{log:?}"
+                );
+                if enhanced {
+                    assert_eq!(count("ordered peer parents"), 3, "{log:?}");
+                } else {
+                    assert!(count("packed selected parents") >= 4, "{log:?}");
+                    for operation in [
+                        "ordered peer parents",
+                        "list receiver issue",
+                        "list item handles",
+                        "record item objects",
+                        "packed list fallback",
+                    ] {
+                        assert_eq!(count(operation), 0, "{operation} {log:?}");
+                    }
+                }
+                for (row, want) in expected.iter().enumerate() {
+                    assert!(output.errors[row].is_none(), "{:?}", output.errors[row]);
+                    assert_eq!(&output.row(row).to_value(), want);
+                }
+                if trace {
+                    let doc = traces[0].as_ref().unwrap().as_v1().unwrap().to_value();
+                    let executions = doc["executions"].as_array().unwrap();
+                    let mut writes = executions.iter().filter(|event| event["block"] == "rank");
+                    let event = writes.next().unwrap();
+                    assert!(writes.next().is_none());
+                    assert_eq!(event["count"], 3);
+                    if enhanced {
+                        let before = &event["perMember"][0]["operands"]["/team/players"];
+                        let next = &event["perMember"][1]["operands"]["/team/players"];
+                        assert!(before[0].get("rank").is_none());
+                        assert_eq!(next[0]["rank"], ranks[0]);
+                        assert!(next[1].get("rank").is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_conditional_peer_rejoin(artifact: &EvalArtifact, plan: &PolicyPlan) {
+        use inspect::ColumnEvent::{Domain, Visit};
+        use zen_expression::lane::Dictionary;
+        use zen_expression::Variable;
+
+        // Both the selected demand and the later goal have multiple
+        // parents. The two waves together supersede every input receiver.
+        let points = [2, 4, 2, 5, 5, 6, 0, 4, 9];
+        let offsets = [0, 3, 5, 6, 6, 9];
+        let used = [true, false, false, true, true];
+        let items = points.map(|points| Variable::from(json!({"points":points})));
+        let rows: Vec<_> = offsets
+            .windows(2)
+            .map(|pair| Variable::from_array(items[pair[0] as usize..pair[1] as usize].to_vec()))
+            .collect();
+        let inputs: Vec<_> = rows
+            .iter()
+            .zip(used)
+            .map(|(players, enabled)| {
+                json!({"team":{"players":players.to_value()},"probe":{"use":enabled,"limit":0}})
+            })
+            .collect();
+        let context = EvaluationContext::default();
+        let native = Values::List {
+            offsets: &offsets,
+            child: Dictionary::Any(&items),
+        };
+        for source in [native, Values::Any(&rows), native] {
+            let columns = Columns::new(5)
+                .column("team.players", Column::new(source))
+                .column(
+                    "probe.use",
+                    Column::new(Values::Bool {
+                        bits: &[0b11001],
+                        offset: 0,
+                    }),
+                )
+                .column("probe.limit", Column::new(Values::I64(&[0; 5])));
+            let expected = compare(artifact, &["probe.result", "team.ranks"], &inputs, &columns);
+            for trace in [false, true] {
+                inspect::record_columns();
+                let (out, traces) =
+                    plan.evaluate_columns(artifact, &"main".into(), &columns, &context, trace);
+                let log = inspect::columns();
+                let count = |name: &str| {
+                    log.iter()
+                        .map(|event| match event {
+                            Domain(key, rows) if *key == name => *rows,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                let visits: Vec<_> = log
+                    .iter()
+                    .filter_map(|event| match event {
+                        Visit { target, rows } => Some((target, rows.as_slice())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(visits.len(), 6, "{log:?}");
+                for (first, later) in visits[..3].iter().zip(&visits[3..]) {
+                    assert_eq!(first.0, later.0);
+                    assert_eq!(first.1, [0, 3, 4]);
+                    assert_eq!(later.1, [1, 2]);
+                }
+                assert_eq!(count("independent member rows"), 18, "{log:?}");
+                assert_eq!(count("peer field rows"), 9, "{log:?}");
+                assert_eq!(count("scalar list results forwarded"), 3, "{log:?}");
+                for op in [
+                    "record item objects",
+                    "native list materialized",
+                    "list dense records",
+                ] {
+                    assert_eq!(count(op), 0, "{op} {log:?}");
+                }
+                let (_, players) = out
+                    .columns
+                    .iter()
+                    .find(|(k, _)| k.as_ref() == "team.players")
+                    .unwrap();
+                inspect::record_columns();
+                let records = players.records().expect("rejoined member fields");
+                assert_eq!(records.offsets, offsets);
+                assert_eq!(records.valid, [31]);
+                for (key, values) in [("points", points), ("rank", [4, 2, 4, 3, 3, 2, 4, 3, 2])] {
+                    let (_, column, mask) =
+                        records.fields.iter().find(|(k, _, _)| *k == key).unwrap();
+                    assert_eq!(*mask, &[511]);
+                    for (item, value) in values.iter().enumerate() {
+                        assert_eq!(column.variable(item).to_value(), json!(value));
+                    }
+                }
+                let mut lines = String::new();
+                out.write_rows(&mut lines);
+                let reads = inspect::columns();
+                assert!(
+                    !reads
+                        .iter()
+                        .any(|event| matches!(event, Domain("record item objects", _))),
+                    "{reads:?}"
+                );
+                assert_eq!(lines.lines().count(), expected.len());
+                for (row, line) in lines.lines().enumerate() {
+                    assert!(out.errors[row].is_none());
+                    assert_eq!(serde_json::from_str::<Value>(line).unwrap(), expected[row]);
+                    assert_eq!(out.row(row).to_value(), expected[row]);
+                    if trace {
+                        let doc = traces[row].as_ref().unwrap().as_v1().unwrap().to_value();
+                        let events = doc["executions"].as_array().unwrap();
+                        let blocks: Vec<_> = events
+                            .iter()
+                            .map(|e| e["block"].as_str().unwrap())
+                            .collect();
+                        if row != 3 {
+                            let order = if used[row] {
+                                ["score", "rank", "ranks", "readout"]
+                            } else {
+                                ["readout", "score", "rank", "ranks"]
+                            };
+                            assert_eq!(blocks, order);
+                        }
+                        for (block, path, want) in [
+                            ("ranks", "/team/ranks", &expected[row]["team"]["ranks"]),
+                            (
+                                "readout",
+                                "/probe/result",
+                                &expected[row]["probe"]["result"],
+                            ),
+                        ] {
+                            let at = blocks.iter().position(|&name| name == block).unwrap();
+                            assert_eq!(&events[at]["writes"][path], want);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_peer_fault_cancels_its_parent_and_preserves_the_selected_writer() {
+        use inspect::ColumnEvent::Domain;
+        use zen_expression::Variable;
+        let expression = "count(cart.lines as p, 10 / p.n > line.n)";
+        let artifact = documents(&[(
+            "main",
+            json!({"blocks":[
+                {"id":"owner","type":"dataModel","props":{"data":{
+                    "name":"cart","scope":"entity","properties":[
+                        {"id":"lines","name":"lines","type":"relationship","target":"line","array":true}
+                    ]
+                }}},
+                {"id":"member","type":"dataModel","props":{"data":{
+                    "name":"line","scope":"entity","properties":[{"id":"n","name":"n","type":"number"}]
+                }}},
+                {"id":"before","type":"expression","props":{"data":{
+                    "key":"line.counted","value":expression
+                }}},
+                {"id":"after","type":"expression","props":{"data":{
+                    "key":"line.answer","value":"line.counted + 1"
+                }}}
+            ]}),
+        )]);
+        let goals = vec![Arc::<str>::from("line.answer")];
+        let plan = PolicyPlan::compile(&artifact, goals.clone().into());
+        let context = EvaluationContext::default();
+        let lists = [json!([{"n":1},{"n":0}]), json!([{"n":2},{"n":5}])].map(Variable::from);
+        let columns = Columns::new(2).column("cart.lines", Column::new(Values::Any(&lists)));
+        for trace in [false, true] {
+            let requests = [0, 1].map(|i| EvaluateRequest {
+                policy_path: "main".into(),
+                input: columns.row(i),
+                goals: goals.clone(),
+                trace,
+            });
+            let batch = artifact.evaluate_batch(&requests, &context);
+            let one = artifact.evaluate(&requests[0], &context);
+            inspect::record_columns();
+            let (output, _) =
+                plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, trace);
+            let log = inspect::columns();
+            assert!(log.contains(&Domain("peer field rows", 4)), "{log:?}");
+            let error = artifact
+                .base()
+                .evaluate(&requests[0], false, None)
+                .err()
+                .unwrap()
+                .to_string();
+            let Some(crate::EvaluationError::Policy(native)) = output.errors[0].as_deref() else {
+                panic!("wrong failure {:?}", output.errors[0]);
+            };
+            assert!(error.contains(expression), "{error}");
+            assert_eq!(native.to_string(), error);
+            assert_eq!(one.err().unwrap().to_string(), error);
+            assert_eq!(batch[0].as_ref().err().unwrap().to_string(), error);
+            let good = artifact
+                .base()
+                .evaluate(&requests[1], false, None)
+                .unwrap()
+                .output
+                .to_value();
+            assert_eq!(batch[1].as_ref().unwrap().output.to_value(), good);
+            assert!(output.errors[1].is_none());
+            assert_eq!(output.row(1).to_value(), good);
+            assert_eq!(lists[0].to_value(), json!([{"n":1},{"n":0}]));
+        }
+    }
+
+    #[test]
     fn demanding_the_remaining_global_members_preserves_earlier_collect_results() {
         let doc = json!({"blocks":[
             {"id":"settings","type":"dataModel","props":{"data":{
@@ -1504,6 +2165,312 @@ mod dialects {
         assert_eq!(rows[0]["acct"]["a"], "any");
         assert_eq!(rows[0]["acct"]["b"], json!(["big", "pos", "any"]));
         assert_eq!(rows[1]["acct"]["b"], json!(["any"]));
+    }
+
+    #[test]
+    fn imported_dated_member_reads_choose_the_last_present_occurrence() {
+        use inspect::ColumnEvent::Domain;
+        use zen_expression::Variable;
+
+        let lib = json!({"blocks":[
+            {"id":"customer","type":"dataModel","props":{"data":{
+                "name":"customer","scope":"entity","properties":[
+                    {"id":"items","name":"items","type":"relationship","target":"item","array":true,"optional":true}
+                ]
+            }}},
+            {"id":"item","type":"dataModel","props":{"data":{
+                "name":"item","scope":"entity","properties":[
+                    {"id":"v","name":"v","type":"number","optional":true},
+                    {"id":"when","name":"when","type":"date","optional":true}
+                ]
+            }}},
+            {"id":"total","type":"expression","props":{"data":{
+                "key":"customer.s","value":"sum(map(customer.items ?? [], #.v ?? 0))"
+            }}}
+        ]});
+        let main = json!({"imports":["middle"],"blocks":[
+            {"id":"dates","type":"expression","props":{"data":{
+                "key":"customer.days","value":"map(customer.items ?? [], #.when == null ? 0 : #.when.timestamp())"
+            }}}
+        ]});
+        let artifact = documents(&[
+            ("lib", lib),
+            ("middle", json!({"imports":["lib"],"blocks":[]})),
+            ("main", main),
+        ]);
+        let plan = PolicyPlan::compile(&artifact, vec!["customer.s".into()].into());
+        let v = ("v", Column::new(Values::I64(&[1, 2])));
+        let when = (
+            "when",
+            Column::new(Values::Strs(&["2024-01-01", "2024-02-02"])),
+        );
+        let late = ("v", Column::with_validity(Values::I64(&[9, 8]), &[1], 0));
+        let nulls = [Variable::Null, json!(7).into()];
+        let later = ("v", Column::new(Values::Any(&nulls)));
+        let dates = (
+            "when",
+            Column::with_validity(Values::Strs(&["2025-03-03", "bad"]), &[1], 0),
+        );
+        let empty_dates = [Variable::Null, Variable::Null];
+        let cleared = ("when", Column::new(Values::Any(&empty_dates)));
+        // Keep the numeric reduction as the sole reader, then exercise a
+        // separate date projection against the interpreted row oracle.
+        for (fields, total) in [
+            (vec![v, when], 3),
+            (vec![v, late, when], 11),
+            (vec![v, ("v", Column::new(Values::I64(&[9, 8]))), when], 17),
+            (vec![v, when, dates], 3),
+            (vec![v, when, later, dates], 7),
+            (vec![when, cleared, late, v], 3),
+            (vec![v, when, late, dates], 11),
+            (vec![v, when], 3),
+        ] {
+            let items = Column::new(Values::Struct {
+                fields: &fields,
+                len: 2,
+            });
+            let list = Column::new(Values::List {
+                offsets: &[0, 2],
+                child: (&items).into(),
+            });
+            let columns = Columns::new(1).column("customer.items", list);
+            let input = [columns.row(0).to_value()];
+            for trace in [false, true] {
+                inspect::record_columns();
+                let (output, traces) = plan.evaluate_columns(
+                    &artifact,
+                    &"main".into(),
+                    &columns,
+                    &EvaluationContext::default(),
+                    trace,
+                );
+                let log = inspect::columns();
+                assert!(output.errors[0].is_none(), "{:?}", output.errors);
+                let row = output.row(0).to_value();
+                assert_eq!(row["customer"]["s"], total);
+                assert!(row["customer"].get("days").is_none());
+                assert_eq!(
+                    log.iter()
+                        .any(|e| matches!(e, Domain("layered member cells", _))),
+                    fields.len() > 2,
+                    "{log:?}"
+                );
+                let mut lines = String::new();
+                output.write_rows(&mut lines);
+                assert_eq!(serde_json::from_str::<Value>(&lines).unwrap(), row);
+                if trace {
+                    let doc = traces[0].as_ref().unwrap().as_v1().unwrap().to_value();
+                    let events = doc["executions"].as_array().unwrap();
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0]["policy"], "lib");
+                    assert_eq!(events[0]["block"], "total");
+                }
+            }
+            let rows = compare(
+                &artifact,
+                &["customer.s", "customer.days"],
+                &input,
+                &columns,
+            );
+            assert_eq!(rows[0]["customer"]["s"], total);
+        }
+    }
+
+    fn nullable_member_policy() -> EvalArtifact {
+        let lib = json!({"blocks":[
+            {"id":"customer","type":"dataModel","props":{"data":{
+                "name":"customer","scope":"entity","properties":[
+                    {"id":"items","name":"items","type":"relationship","target":"item","array":true,"optional":true}
+                ]
+            }}},
+            {"id":"item","type":"dataModel","props":{"data":{
+                "name":"item","scope":"entity","properties":[
+                    {"id":"v","name":"v","type":"number","optional":true}
+                ]
+            }}},
+            {"id":"increment","type":"expression","props":{"data":{
+                "key":"item.w","value":"(item.v ?? -1) + 1"
+            }}}
+        ]});
+        let main = json!({"imports":["lib"],"blocks":[
+            {"id":"total","type":"expression","props":{"data":{
+                "key":"customer.s","value":"sum(map(customer.items ?? [], #.w ?? 0))"
+            }}},
+            {"id":"missing","type":"expression","props":{"data":{
+                "key":"customer.c","value":"count(customer.items ?? [], #.v == null)"
+            }}}
+        ]});
+        documents(&[("lib", lib), ("main", main)])
+    }
+
+    #[test]
+    fn imported_nullable_member_writes_stay_packed_for_both_reductions() {
+        use inspect::ColumnEvent::Domain;
+        use zen_expression::Variable;
+        let artifact = nullable_member_policy();
+        let input = [
+            json!({"customer":{"items":[{"v":2},{},null,{"v":null},{"v":3}]}}),
+            json!({"customer":{"items":[]}}),
+            json!({"customer":{"items":[null]}}),
+        ];
+        let lists = input
+            .each_ref()
+            .map(|v| Variable::from(v["customer"]["items"].clone()));
+        let columns = Columns::new(3).column("customer.items", Column::new(Values::Any(&lists)));
+        let goals = ["item.w", "customer.s", "customer.c"];
+        let expected = compare(&artifact, &goals, &input, &columns);
+        assert_eq!(expected[0]["customer"]["s"], 7);
+        assert_eq!(expected[0]["customer"]["c"], 3);
+        let goals = goals.into_iter().map(Arc::<str>::from).collect::<Vec<_>>();
+        let plan = PolicyPlan::compile(&artifact, goals.into());
+        for trace in [false, true] {
+            inspect::record_columns();
+            let (output, _) = plan.evaluate_columns(
+                &artifact,
+                &"main".into(),
+                &columns,
+                &EvaluationContext::default(),
+                trace,
+            );
+            let log = inspect::columns();
+            assert!(log.contains(&Domain("list field issue", 6)), "{log:?}");
+            assert!(log.contains(&Domain("list record output", 6)), "{log:?}");
+            assert!(
+                !log.iter().any(|e| matches!(
+                    e,
+                    Domain(
+                        "private receiver" | "list item handles" | "list receiver issue",
+                        _
+                    )
+                )),
+                "{log:?}"
+            );
+            for (row, value) in expected.iter().enumerate() {
+                assert!(output.errors[row].is_none());
+                assert_eq!(&output.row(row).to_value(), value);
+                assert_eq!(lists[row].to_value(), input[row]["customer"]["items"]);
+            }
+        }
+    }
+
+    #[test]
+    fn nullable_native_parents_stay_packed_through_imports_reductions_and_publication() {
+        use inspect::ColumnEvent::Domain;
+        use zen_expression::lane::Dictionary;
+
+        let artifact = nullable_member_policy();
+        let goals = ["item.w", "customer.s", "customer.c"].map(Arc::<str>::from);
+        let plan = PolicyPlan::compile(&artifact, goals.to_vec().into());
+        let context = EvaluationContext::default();
+        for count in [2usize, 1025] {
+            let v = vec![2; count];
+            let fields = [("v", Column::new(Values::I64(&v)))];
+            let items = Column::new(Values::Struct {
+                fields: &fields,
+                len: count,
+            });
+            let offsets = [0, count as i32, count as i32];
+            let list = Column::new(Values::List {
+                offsets: &offsets,
+                child: (&items).into(),
+            });
+            let codes = Values::Dict {
+                keys: &[0, -1, 1, 1],
+                values: Dictionary::Column(&list),
+            };
+            // The last row alternates between a missing member and an
+            // empty list on the same prepared program.
+            for (trace, missing) in [(false, true), (true, false), (true, true), (false, false)] {
+                let column = if missing {
+                    Column::with_validity(codes, &[0b0111], 0)
+                } else {
+                    Column::new(codes)
+                };
+                let columns = Columns::new(4)
+                    .column("customer.keep", Column::new(Values::I64(&[1, 2, 3, 4])))
+                    .column("customer.items", column);
+                inspect::record_columns();
+                let (output, traces) =
+                    plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, trace);
+                assert!(
+                    output.errors.iter().all(Option::is_none),
+                    "{:?}",
+                    output.errors
+                );
+                let (_, field) = output
+                    .columns
+                    .iter()
+                    .find(|(key, _)| key.as_ref() == "customer.items")
+                    .unwrap();
+                let packed = field.records().expect("member result kept its columns");
+                assert_eq!(packed.valid, [if missing { 0b0101 } else { 0b1101 }]);
+                assert_eq!(
+                    packed.offsets,
+                    &[0, count as i32, count as i32, count as i32, count as i32]
+                );
+                assert!(packed.fields.iter().any(|(key, _, _)| *key == "w"));
+                let mut lines = String::new();
+                output.write_rows(&mut lines);
+                let log = inspect::columns();
+                let work = |key: &str| {
+                    log.iter()
+                        .map(|e| match e {
+                            Domain(name, rows) if *name == key => *rows,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                assert_eq!(work("list field issue"), count, "{log:?}");
+                assert_eq!(work("list record output"), count, "{log:?}");
+                assert!(work("packed Lane fields") >= 2, "{log:?}");
+                for name in [
+                    "list receiver issue",
+                    "list cell output",
+                    "record row materialized",
+                    "output row materialized",
+                    "record item objects",
+                    "list dense records",
+                    "native list materialized",
+                    "packed list fallback",
+                    "list item handles",
+                ] {
+                    assert_eq!(work(name), 0, "{name} {log:?}");
+                }
+                assert_eq!(lines.lines().count(), 4);
+                for (row, line) in lines.lines().enumerate() {
+                    let value = output.row(row).to_value();
+                    assert_eq!(serde_json::from_str::<Value>(line).unwrap(), value);
+                    let customer = &value["customer"];
+                    let present = row != 3 || !missing;
+                    assert_eq!(field.0.present_at(row), present);
+                    assert_eq!(customer.as_object().unwrap().contains_key("items"), present);
+                    assert_eq!(customer["keep"], row + 1);
+                    assert_eq!(customer["s"], if row == 0 { count * 3 } else { 0 });
+                    assert_eq!(customer["c"], 0);
+                    match row {
+                        0 => {
+                            assert_eq!(customer["items"], json!(vec![json!({"v":2,"w":3}); count]))
+                        }
+                        1 => assert!(customer["items"].is_null()),
+                        _ if present => assert_eq!(customer["items"], json!([])),
+                        _ => {}
+                    }
+                    if trace {
+                        let doc = traces[row].as_ref().unwrap().as_v1().unwrap().to_value();
+                        let events = doc["executions"].as_array().unwrap();
+                        let writer = events.iter().find(|e| e["block"] == "increment");
+                        assert_eq!(writer.is_some(), row == 0);
+                        if let Some(writer) = writer {
+                            assert_eq!(writer["policy"], "lib");
+                            assert_eq!(writer["count"], count);
+                        }
+                        for block in ["total", "missing"] {
+                            assert!(events.iter().any(|e| e["block"] == block));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

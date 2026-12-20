@@ -63,6 +63,12 @@ fn only_escaping_snapshots_require_the_invoker_history() {
         ("$nodes.input.$nodes.outer.x", true),
         ("keys($nodes)", false),
         ("type($nodes)", false),
+        ("null != $nodes", false),
+        (
+            "[$nodes == null, keys($nodes ?? {}), $nodes[which].x]",
+            false,
+        ),
+        ("[type($nodes), $nodes != null, $nodes]", true),
     ] {
         let child = program(source);
         let graph = Call::compiled(&child).unwrap();
@@ -72,6 +78,45 @@ fn only_escaping_snapshots_require_the_invoker_history() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn only_value_positions_can_forward_a_hidden_root() {
+    use crate::compiled::runtime::HistoryRead;
+
+    for (source, returned) in [
+        ("$root", true),
+        ("enabled ? ({nested:[$root]}) : [$root]", true),
+        ("[$root, $nodes]", false),
+        ("[$root, $root[which]]", false),
+        ("{[$root['$nodes'].input.which]:$root}", false),
+        ("[$root, keys($root['$nodes'])]", false),
+        ("$root['$nodes'].input.marker", false),
+        ("map(items, $root)", false),
+    ] {
+        let input = program(source);
+        let graph = Call::compiled(&input).unwrap();
+        let step = &graph.body.steps[1];
+        assert!(step.action.history.body.whole(), "{source}");
+        assert_eq!(
+            matches!(step.action.history.body, HistoryRead::ReturnedRoot),
+            returned,
+            "{source}"
+        );
+    }
+    let selector = graph("decisionNode", json!({"key":"child","inputField":"$root"}));
+    let table = graph(
+        "decisionTableNode",
+        json!({
+            "hitPolicy":"first", "inputs":[{"id":"test"}],
+            "outputs":[{"id":"result","field":"a"}],
+            "rules":[{"_id":"only","test":"true","result":"[$root]"}]
+        }),
+    );
+    let select = &Call::compiled(&selector).unwrap().body.steps[1].action;
+    let lookup = &Call::compiled(&table).unwrap().body.steps[1].action;
+    assert!(matches!(select.history.selector, HistoryRead::Whole));
+    assert!(matches!(lookup.history.body, HistoryRead::Whole));
 }
 
 #[test]
@@ -773,6 +818,239 @@ async fn root_shape_does_not_copy_inherited_lists_and_later_reads_still_see_them
 }
 
 #[tokio::test]
+async fn mapped_root_returns_drop_only_history_hidden_at_publication() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "capture",
+        DecisionContent::Graph(chain(vec![writer("save", "a", "[$root]", false)])),
+    );
+    let mut call = map("capture", "items");
+    call["content"]["passThrough"] = json!(true);
+    let graph = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let items: [Variable; 2] = [
+        json!([{"k":1,"$nodes":{"user":7}},{"k":2,"$nodes":{"user":8}}]).into(),
+        json!([]).into(),
+    ];
+    let columns = Columns::new(2)
+        .column("items", Column::new(Values::Any(&items)))
+        .column("marker", Column::new(Values::I64(&[41, 42])));
+    let rows: Vec<_> = (0..2).map(|i| columns.row(i)).collect();
+    let expected = [
+        json!({"marker":41,"items":[{"k":1},{"k":2}],
+            "out":[{"k":1,"a":[{"k":1}]},{"k":2,"a":[{"k":2}]}]}),
+        json!({"marker":42,"items":[],"out":[]}),
+    ];
+    for trace in [false, true, false] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        inspect::record_columns();
+        let output = graph.evaluate_columns(&columns, options).await;
+        let log = inspect::columns();
+        assert!(output.errors.iter().all(Option::is_none), "{log:?}");
+        assert_eq!(
+            log.contains(&Domain("history public return", 2)),
+            !trace,
+            "{log:?}"
+        );
+        for label in ["history inherited rows", "history full rows"] {
+            assert_eq!(log.contains(&Domain(label, 2)), trace, "{log:?}");
+        }
+        // Even the trace uses Lane's own snapshot. It must not first
+        // recursively detach the parent list for every item.
+        assert!(
+            !log.iter()
+                .any(|e| matches!(e, Domain("history copied slots", _))),
+            "{log:?}"
+        );
+        let batch = graph.evaluate_batch(&rows, options).await;
+        for (i, want) in expected.iter().enumerate() {
+            let single = graph
+                .evaluate_with_opts(rows[i].clone(), options)
+                .await
+                .unwrap();
+            assert_eq!(single.result.to_value(), *want);
+            assert_eq!(batch[i].as_ref().unwrap().result.to_value(), *want);
+            assert_eq!(output.row(i).to_value(), *want);
+        }
+        if trace {
+            let Some(Traced::Columns(trace)) = &output.traces else {
+                panic!("column trace")
+            };
+            let level = trace.recorded(0);
+            let Fact::Items(items) = &level.records[1].fact else {
+                panic!("mapped calls")
+            };
+            let Fact::Sub { level: child, .. } = &items[0] else {
+                panic!("child")
+            };
+            let saved = child.records[1].output.to_value();
+            let history = &saved["a"][0]["$nodes"];
+            assert_eq!(history["input"]["$nodes"]["input"]["marker"], 41);
+            assert!(history.get("user").is_none());
+        }
+        assert_eq!(items[0].to_value()[0]["$nodes"]["user"], 7);
+    }
+}
+
+#[tokio::test]
+async fn root_return_key_does_not_turn_scalar_or_list_items_into_objects() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let mut save = writer("save", "a", "[$root]", false);
+    save["content"]["executionMode"] = json!("loop");
+    save["content"]["inputField"] = json!("items");
+    save["content"]["outputPath"] = json!("out");
+    let graph = Decision::from(chain(vec![save])).compiled_engine();
+    let items: [Variable; 1] = [json!([7, false, null, [1, 2], {"x":3}]).into()];
+    let columns = Columns::new(1).column("items", Column::new(Values::Any(&items)));
+    for trace in [false, true] {
+        inspect::record_columns();
+        let out = graph
+            .evaluate_columns(
+                &columns,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let log = inspect::columns();
+        assert!(out.errors[0].is_none(), "{log:?}");
+        assert_eq!(
+            log.contains(&Domain("history key only", 5)),
+            !trace,
+            "{log:?}"
+        );
+        assert_eq!(
+            out.row(0).to_value(),
+            json!({"out":[{"a":[7]},{"a":[false]},{"a":[null]},{"a":[[1,2]]},{"a":[{"x":3}]}]})
+        );
+    }
+}
+
+#[tokio::test]
+async fn returned_roots_keep_history_for_caller_and_local_readers() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let loader = Arc::new(MemoryLoader::default());
+    let leaf = writer("save", "a", "[{row:$root}]", false);
+    loader.add("leaf", DecisionContent::Graph(chain(vec![leaf.clone()])));
+    loader.add(
+        "middle",
+        DecisionContent::Graph(chain(vec![map("leaf", "xs")])),
+    );
+    let items: [Variable; 1] = [json!([{"xs":[{"k":2}]}]).into()];
+    let columns = Columns::new(1)
+        .column("items", Column::new(Values::Any(&items)))
+        .column("marker", Column::new(Values::I64(&[13])));
+    for observed in [true, false] {
+        let mut nodes = vec![map("middle", "items")];
+        if observed {
+            nodes.push(writer(
+                "read",
+                "v",
+                "out[0].out[0].a[0].row['$nodes'].input['$nodes'].input['$nodes'].input.marker",
+                false,
+            ));
+        }
+        let graph = Decision::from(chain(nodes))
+            .with_loader(loader.clone())
+            .compiled_engine();
+        inspect::record_columns();
+        let output = graph.evaluate_columns(&columns, Default::default()).await;
+        let log = inspect::columns();
+        assert!(output.errors[0].is_none(), "{log:?}");
+        assert_eq!(
+            log.contains(&Domain("history full rows", 1)),
+            observed,
+            "{log:?}"
+        );
+        if observed {
+            assert_eq!(output.row(0).to_value(), json!({"v":13}));
+        } else {
+            assert_eq!(
+                output.row(0).to_value(),
+                json!({"out":[{"out":[{"a":[{"row":{"k":2}}]}]}]})
+            );
+            assert!(
+                !log.iter().any(|e| matches!(
+                    e,
+                    Domain("history inherited rows" | "history complete versions", _)
+                )),
+                "{log:?}"
+            );
+        }
+    }
+
+    let mut local = leaf;
+    local["content"]["expressions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"later", "key":"v", "value":"$.a[0].row['$nodes'].input.marker"
+        }));
+    let graph = Decision::from(chain(vec![local])).compiled_engine();
+    let output = graph.evaluate_columns(&columns, Default::default()).await;
+    assert!(output.errors[0].is_none());
+    assert_eq!(output.row(0).to_value()["v"], 13);
+}
+
+#[tokio::test]
+async fn shadowed_root_outputs_rebind_both_patch_guards_and_keep_aliases() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "leaf",
+        DecisionContent::Graph(chain(vec![writer("save", "a", "[$root]", false)])),
+    );
+    let mut call = map("leaf", "items");
+    call["content"]["passThrough"] = json!(true);
+    let graph = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let items: [Variable; 1] = [json!([{"k":1}]).into()];
+    let existing: [Variable; 1] = [json!([{"k":1,"a":[]}]).into()];
+    let fresh = Columns::new(1).column("items", Column::new(Values::Any(&items)));
+    let item_collision = Columns::new(1).column("items", Column::new(Values::Any(&existing)));
+    // The previous output is equal to the shortened result before cleaning.
+    // Only the full history makes the patch replace the alias to "old".
+    let alias: [Variable; 1] = [json!([{"k":1,"$nodes":null}]).into()];
+    let record = Variable::from(json!({"k":1}));
+    record.dot_insert("a", alias[0].clone());
+    let previous = [Variable::from_array(vec![record])];
+    let collision = Columns::new(1)
+        .column("items", Column::new(Values::Any(&items)))
+        .column("out", Column::new(Values::Any(&previous)))
+        .column("old", Column::new(Values::Any(&alias)));
+    for input in [&fresh, &collision, &item_collision, &fresh] {
+        inspect::record_columns();
+        let output = graph.evaluate_columns(input, Default::default()).await;
+        let log = inspect::columns();
+        assert!(output.errors[0].is_none(), "{log:?}");
+        assert_eq!(
+            log.contains(&Domain("history full rows", 1)),
+            !std::ptr::eq(input, &fresh),
+            "{log:?}"
+        );
+        if std::ptr::eq(input, &collision) {
+            let row = output.row(0);
+            let list = row.dot("out").unwrap().as_array().unwrap();
+            let a = list.borrow()[0].dot("a").unwrap().as_array().unwrap();
+            let old = row.dot("old").unwrap().as_array().unwrap();
+            assert!(!Rc::ptr_eq(&a, &old));
+            assert_eq!(row.to_value()["out"], json!([{"k":1,"a":[{"k":1}]}]));
+            assert_eq!(alias[0].to_value(), json!([{"k":1,"$nodes":null}]));
+        }
+    }
+}
+
+#[tokio::test]
 async fn mapped_root_fields_issue_three_operands_across_wide_native_records() {
     use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
     let graph = Decision::from(chain(vec![json!({
@@ -1308,6 +1586,165 @@ async fn a_table_miss_keeps_the_field_after_a_nested_patch_in_results_and_traces
 }
 
 #[tokio::test]
+async fn sparse_item_patches_stay_packed_through_scalar_reads_and_output() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let mut patch = writer("patch", "a", "a", true);
+    patch["content"]["executionMode"] = json!("loop");
+    patch["content"]["inputField"] = json!("items");
+    patch["content"]["outputPath"] = json!("items");
+    let read = json!({"type":"expressionNode","id":"read","name":"read","content":{
+        "passThrough":true,"expressions":[
+            {"id":"n","key":"n","value":"len(items)"},
+            {"id":"nn","key":"nn","value":"count(items, #.a == null)"},
+            {"id":"s","key":"s","value":"sum(map(items, type(#.a) == 'number' ? #.a : 0))"}
+        ]
+    }});
+    let graph = Decision::from(chain(vec![patch, read])).compiled_engine();
+    // Deleting a null changes the first list. The other two keep their
+    // values, including the order of keys on an untouched sparse item.
+    let lists: [Variable; 3] = [
+        json!([{"x":1,"a":null,"z":3},{"a":2,"x":4},{"z":5}]).into(),
+        json!([]).into(),
+        json!([{"z":6,"a":7,"x":8}]).into(),
+    ];
+    let input = Columns::new(3).column("items", Column::new(Values::Any(&lists)));
+    let rows: Vec<_> = (0..3).map(|i| input.row(i)).collect();
+    let expected = graph
+        .interpreted()
+        .evaluate_batch(&rows, Default::default())
+        .await;
+    for trace in [false, true] {
+        inspect::record_columns();
+        let out = graph
+            .evaluate_columns(
+                &input,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let mut encoded = String::new();
+        out.write_rows(&mut encoded);
+        let log = inspect::columns();
+        assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+        assert!(log.contains(&Domain("packed list return", 3)), "{log:?}");
+        // All uses of #.a borrow the same direct Lane field. A path
+        // projection here would charge a second binding for that field.
+        let bound: Vec<_> = log
+            .iter()
+            .filter_map(|e| match e {
+                Domain("packed Lane fields", n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bound, [1], "{log:?}");
+        assert!(
+            !log.iter().any(|e| matches!(
+                e,
+                Domain(
+                    "packed projected column"
+                        | "field packed comparisons"
+                        | "packed list fallback"
+                        | "record item objects"
+                        | "list dense records",
+                    _
+                )
+            )),
+            "{log:?}"
+        );
+        let (_, items) = out
+            .columns
+            .iter()
+            .find(|(key, _)| key.as_ref() == "items")
+            .unwrap();
+        assert_eq!(items.records().unwrap().offsets, &[0, 3, 3, 4]);
+        for (row, want) in expected.iter().enumerate() {
+            let want = &want.as_ref().unwrap().result;
+            let json = serde_json::to_string(want).unwrap();
+            assert_eq!(encoded.lines().nth(row), Some(json.as_str()));
+            assert_eq!(serde_json::to_string(&out.row(row)).unwrap(), json);
+            if trace {
+                let Some(Traced::Columns(batch)) = &out.traces else {
+                    panic!("column trace")
+                };
+                let level = batch.recorded(row);
+                let stage = json!({"items":want.dot("items").unwrap()});
+                assert_eq!(level.records[1].input.to_value(), rows[row].to_value());
+                assert_eq!(level.records[1].output.to_value(), stage);
+                assert_eq!(level.records[2].input.to_value(), stage);
+                assert_eq!(level.records[2].output.to_value(), want.to_value());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn collect_tables_reuse_singleton_and_wide_lane_bindings_in_rule_order() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let table = |name: &str| {
+        json!({"type":"decisionTableNode","id":name,"name":name,"content":{
+            "passThrough":true,"hitPolicy":"collect","outputPath":name,
+            "inputs":[{"id":"test","field":"n"}],"outputs":[{"id":"value","field":"v"}],
+            "rules":[
+                {"_id":"positive","test":"> 0","value":"n + 1"},
+                {"_id":"all","test":"","value":"s"}
+            ]
+        }})
+    };
+    let graph = Decision::from(chain(vec![table("a"), table("b")])).compiled_engine();
+    let reference = graph.interpreted();
+    for trace in [true, false] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        for (count, last) in [(1, 2), (65, 9), (1, -1)] {
+            // The only positive row of the wide tile has a nonzero
+            // coordinate. Its first output must precede the dense output.
+            let mut numbers = vec![-1; count];
+            numbers[count - 1] = last;
+            let labels = vec!["other"; count];
+            let columns = Columns::new(count)
+                .column("n", Column::new(Values::I64(&numbers)))
+                .column("s", Column::new(Values::Strs(&labels)));
+            let rows: Vec<_> = (0..count).map(|row| columns.row(row)).collect();
+            let batch = graph.evaluate_batch(&rows, options).await;
+            inspect::record_columns();
+            let out = graph.evaluate_columns(&columns, options).await;
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+            let cells = log
+                .iter()
+                .filter(|e| **e == Domain("Lane predicate cell", 1))
+                .count();
+            assert_eq!(cells, if count == 1 { 2 } else { 0 }, "{log:?}");
+            assert!(
+                log.contains(&Domain("Lane inline descriptors", 1)),
+                "{log:?}"
+            );
+            for row in (0..count).filter(|&row| row == 0 || row == count - 1) {
+                let expected = reference.evaluate(rows[row].deep_clone()).await.unwrap();
+                let single = graph
+                    .evaluate_with_opts(rows[row].deep_clone(), options)
+                    .await
+                    .unwrap();
+                assert_eq!(out.row(row).to_value(), expected.result.to_value());
+                assert_eq!(single.result.to_value(), expected.result.to_value());
+                assert_eq!(
+                    batch[row].as_ref().unwrap().result.to_value(),
+                    expected.result.to_value()
+                );
+                assert_eq!(out.trace_json(row).is_some(), trace);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn chained_sparse_table_patches_stay_in_columns_and_keep_key_order() {
     use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
 
@@ -1801,6 +2238,112 @@ async fn masked_native_parent_and_projected_list_share_live_members() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn layered_dictionary_parents_preserve_item_aliases_per_logical_row() {
+    let n = Column::new(Values::I64(&[2, 5, 9]));
+    let fields = [("n", n)];
+    let child = Column::new(Values::Struct {
+        fields: &fields,
+        len: 3,
+    });
+    let items = Column::new(Values::List {
+        offsets: &[0, 1, 2],
+        child: (&child).into(),
+    });
+    let later = Column::with_validity(
+        Values::List {
+            offsets: &[2, 2, 3],
+            child: (&child).into(),
+        },
+        &[2],
+        0,
+    );
+    for (key, replacement, expected) in [
+        ("tag", Column::with_validity(n.values, &[2], 0), 5),
+        ("items", later, 9),
+    ] {
+        let members = [("tag", n), ("items", items), (key, replacement)];
+        let parent = Column::with_validity(
+            Values::Struct {
+                fields: &members,
+                len: 2,
+            },
+            &[3],
+            0,
+        );
+        let source = Column::new(Values::Dict {
+            keys: &[0, 1, 0],
+            values: (&parent).into(),
+        });
+        let input = Columns::new(3).column("parent", source);
+        let original = Column::new(Values::Dict {
+            keys: &[0, 1, 0],
+            values: (&items).into(),
+        });
+        let latest = Column::with_validity(
+            Values::Dict {
+                keys: &[0, 1, 0],
+                values: (&replacement).into(),
+            },
+            &[2],
+            0,
+        );
+        let path = if key == "tag" {
+            "parent.tag"
+        } else {
+            "parent.items"
+        };
+        let paths = Columns::new(3)
+            .column("parent.tag", n)
+            .column("parent.items", original)
+            .column(path, latest);
+        let capture = writer("capture", "keep", "parent.items[0]", true);
+        let export = json!({"id":"export","name":"export","type":"expressionNode","content":{
+            "expressions":[
+                {"id":"root","key":"root","value":"parent"},
+                {"id":"saved","key":"saved","value":"keep"}
+            ]
+        }});
+        let graph = Decision::from(chain(vec![capture, export])).compiled_engine();
+        for (input, trace) in [
+            (&input, false),
+            (&paths, false),
+            (&input, true),
+            (&paths, true),
+        ] {
+            let out = graph
+                .evaluate_columns(
+                    input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(out.errors.iter().all(Option::is_none), "{:?}", out.errors);
+            for (row, original) in [2, expected, 2].into_iter().enumerate() {
+                let before = out.trace_json(row);
+                let result = out.row(row);
+                let saved = result.dot("saved").unwrap();
+                let list = result.dot("root.items").unwrap().as_array().unwrap();
+                let item = list.borrow()[0].clone();
+                assert_eq!(item.to_value()["n"], original);
+                assert!(Rc::ptr_eq(
+                    &saved.as_object().unwrap(),
+                    &item.as_object().unwrap()
+                ));
+                saved.dot_insert("n", json!(91).into());
+                assert_eq!(item.to_value()["n"], 91);
+                assert_eq!(out.trace_json(row), before);
+                assert_eq!(
+                    input.row(row).to_value()["parent"]["items"][0]["n"],
+                    original
+                );
             }
         }
     }
@@ -4828,6 +5371,210 @@ async fn mapped_patches_keep_receivers_visible_only_through_a_sibling_edge() {
 }
 
 #[tokio::test]
+async fn mapped_dotted_publication_keeps_the_receiver_in_columns_and_history_in_order() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let items: [Variable; 3] = [
+        json!([{"o":{"k":2,"l":[3]},"s":"a"},{"o":{"k":7,"l":[]},"s":"b"}]).into(),
+        json!([]).into(),
+        json!([{"o":{"k":8,"l":[4,5]},"s":"c"}]).into(),
+    ];
+    let flat = Columns::new(3).column("v", Column::new(Values::Any(&items)));
+    let rows: Vec<_> = (0..3).map(|i| flat.row(i)).collect();
+    let numbers = Column::new(Values::I64(&[3, 4, 5]));
+    let object = [
+        ("k", Column::new(Values::I64(&[2, 7, 8]))),
+        (
+            "l",
+            Column::new(Values::List {
+                offsets: &[0, 1, 1, 3],
+                child: (&numbers).into(),
+            }),
+        ),
+    ];
+    let fields = [
+        ("s", Column::new(Values::Strs(&["a", "b", "c"]))),
+        (
+            "o",
+            Column::new(Values::Struct {
+                fields: &object,
+                len: 3,
+            }),
+        ),
+    ];
+    let child = Column::new(Values::Struct {
+        fields: &fields,
+        len: 3,
+    });
+    let native = Columns::new(3).column(
+        "v",
+        Column::new(Values::List {
+            offsets: &[0, 2, 2, 3],
+            child: (&child).into(),
+        }),
+    );
+    for history in [false, true] {
+        let steps = if history {
+            vec![
+                writer("modify", "o.k", "o.k + 1", true),
+                writer("after", "seen", "[$nodes.input.o.k, o.k]", false),
+            ]
+        } else {
+            vec![
+                json!({"type":"expressionNode","id":"modify","name":"modify","content":{
+                    "passThrough":true, "expressions":[
+                        {"id":"prior","key":"n","value":"o.k"},
+                        {"id":"inc","key":"o.k","value":"o.k + 1"},
+                        {"id":"count","key":"o.l","value":"len(o.l)"}
+                    ]
+                }}),
+            ]
+        };
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add("child", DecisionContent::Graph(chain(steps)));
+        let graph = Decision::from(chain(vec![map("child", "v")]))
+            .with_loader(loader)
+            .compiled_engine();
+        let reference = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let batch = graph.evaluate_batch(&rows, options).await;
+            for (row, expected) in reference.iter().enumerate() {
+                let expected = expected.as_ref().unwrap().result.to_value();
+                let single = graph
+                    .evaluate_with_opts(rows[row].clone(), options)
+                    .await
+                    .unwrap();
+                assert_eq!(single.result.to_value(), expected);
+                assert_eq!(batch[row].as_ref().unwrap().result.to_value(), expected);
+            }
+            for input in [&flat, &native, &flat] {
+                inspect::record_columns();
+                let output = graph.evaluate_columns(input, options).await;
+                let mut encoded = String::new();
+                output.write_rows(&mut encoded);
+                if !history {
+                    let view = output.columns[0].1.records().expect("mapped records");
+                    let (_, object, _) = view.fields.iter().find(|(key, ..)| *key == "o").unwrap();
+                    assert_eq!(object.field("k").unwrap().variable(1).to_value(), 8);
+                    assert_eq!(object.field("l").unwrap().variable(2).to_value(), 2);
+                }
+                let log = inspect::columns();
+                assert!(output.errors.iter().all(Option::is_none), "{log:?}");
+                assert!(
+                    log.contains(&Domain("structural object merges", 3)),
+                    "{log:?}"
+                );
+                assert!(
+                    !log.iter()
+                        .any(|e| matches!(e, Domain("field object merges", _))),
+                    "{log:?}"
+                );
+                if !trace {
+                    assert!(
+                        !log.iter().any(|e| matches!(
+                            e,
+                            Domain(
+                                "structural receiver materialized" | "record item objects",
+                                _
+                            )
+                        )),
+                        "{log:?}"
+                    );
+                }
+                assert_eq!(encoded.lines().count(), rows.len());
+                for (row, line) in encoded.lines().enumerate() {
+                    let expected = reference[row].as_ref().unwrap().result.to_value();
+                    assert_eq!(output.row(row).to_value(), expected);
+                    assert_eq!(serde_json::from_str::<Value>(line).unwrap(), expected);
+                    assert_eq!(output.trace_json(row).is_some(), trace);
+                }
+                if trace {
+                    let Some(Traced::Columns(batch)) = &output.traces else {
+                        panic!("trace")
+                    };
+                    let level = batch.recorded(0);
+                    let Fact::Items(facts) = &level.records[1].fact else {
+                        panic!("map")
+                    };
+                    assert_eq!(facts.len(), 2);
+                    for (fact, k) in facts.iter().zip([2, 7]) {
+                        let Fact::Sub { level, .. } = fact else {
+                            panic!("child")
+                        };
+                        assert_eq!(level.records[0].output.to_value()["o"]["k"], k);
+                        assert_eq!(level.records[1].output.to_value()["o"]["k"], k + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_later_write_observes_the_actual_winner_of_a_dotted_patch() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let graph = Decision::from(chain(vec![
+        writer("remember", "prior", "o", true),
+        writer("patch", "o.k", "o.k + delta", true),
+        writer("copy", "alias", "o", true),
+        writer(
+            "edit",
+            "seen",
+            "tmp = alias; tmp.k = 9; [o.k, prior.k]",
+            true,
+        ),
+    ]))
+    .compiled_engine();
+    let original = Variable::from(json!({"k":1}));
+    let cells = [original.clone(), original.clone()];
+    let columns = Columns::new(2)
+        .column("o", Column::new(Values::Any(&cells)))
+        .column("delta", Column::new(Values::I64(&[0, 1])));
+    for trace in [false, true] {
+        let opts = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        inspect::record_columns();
+        let output = graph.evaluate_columns(&columns, opts).await;
+        let log = inspect::columns();
+        assert!(output.errors.iter().all(Option::is_none), "{log:?}");
+        let merged: usize = log
+            .iter()
+            .filter_map(|e| match e {
+                Domain("structural object merges", count) => Some(*count),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(merged, 2, "{log:?}");
+        for (row, prior) in [9, 1].into_iter().enumerate() {
+            let before = output.trace_json(row);
+            assert_eq!(before.is_some(), trace);
+            let value = output.row(row);
+            assert_eq!(value.to_value()["seen"], json!([9, prior]));
+            value.dot_insert("o.k", json!(10).into());
+            assert_eq!(value.to_value()["alias"]["k"], 10);
+            assert_eq!(
+                value.to_value()["prior"]["k"],
+                if row == 0 { 10 } else { 1 }
+            );
+            assert_eq!(output.trace_json(row), before);
+        }
+        assert_eq!(original.to_value(), json!({"k":1}));
+    }
+}
+
+#[tokio::test]
 async fn a_mapped_patch_retains_the_nested_alias_of_the_list_selected_by_each_merge() {
     use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
 
@@ -4898,6 +5645,253 @@ async fn a_mapped_patch_retains_the_nested_alias_of_the_list_selected_by_each_me
             let input = inputs[row].to_value();
             assert_eq!(input["a"]["state"]["used"], false);
             assert_eq!(input["b"]["state"]["used"], false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn collected_table_replaces_mapped_items_and_shares_indexed_receivers_at_both_depths() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let values = [("v", Column::new(Values::I64(&[2, -1, 7, 0, 2])))];
+    let value = Column::new(Values::Struct {
+        fields: &values,
+        len: 5,
+    });
+    let items = Column::new(Values::List {
+        offsets: &[0, 3, 3, 5],
+        child: (&value).into(),
+    });
+    let fields = [("items", items)];
+    let group = Column::new(Values::Struct {
+        fields: &fields,
+        len: 3,
+    });
+    let input = Columns::new(3).column(
+        "group",
+        Column::new(Values::List {
+            offsets: &[0, 2, 2, 3],
+            child: (&group).into(),
+        }),
+    );
+    let rows: Vec<_> = (0..3).map(|row| input.row(row)).collect();
+    let lists: Vec<_> = rows.iter().map(|row| row.dot("group").unwrap()).collect();
+    let flat = Columns::new(3).column("group", Column::new(Values::Any(&lists)));
+
+    for (target, dest) in [("dst.hits", "dst.result"), ("dst", "dst")] {
+        let table = json!({"id":"score","name":"score","type":"decisionTableNode","content":{
+            "executionMode":"loop","inputField":"items ?? []","passThrough":true,
+            "outputPath":target,"hitPolicy":"collect","inputs":[{"id":"i","field":"v"}],
+            "outputs":[{"id":"m","field":"mark"},{"id":"n","field":"info.value"}],
+            "rules":[
+                {"_id":"positive","i":"> 0","m":"'positive'","n":"v"},
+                {"_id":"two","i":"2","m":"'two'","n":"null"}
+            ]
+        }});
+        let read = |path: &str, inner: bool| {
+            let mut entries = vec![
+                json!({"id":"all","key":"all","value":path}),
+                json!({"id":"first","key":"first","value":format!("{path}[0]")}),
+            ];
+            if inner {
+                entries.reverse();
+                entries.push(json!({"id":"count","key":"count","value":format!("len({path})")}));
+            }
+            json!({"type":"expressionNode","id":"read","name":"read","content":{"expressions":entries}})
+        };
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add(
+            "body",
+            DecisionContent::Graph(chain(vec![table, read(target, true)])),
+        );
+        let mut call = map("body", "group");
+        call["content"]["passThrough"] = json!(true);
+        call["content"]["outputPath"] = json!(dest);
+        let graph = Decision::from(chain(vec![call, read(dest, false)]))
+            .with_loader(loader)
+            .compiled_engine();
+        let reference = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        let hits = json!([
+            [{"mark":"positive","info":{"value":2}},{"mark":"two","info":{"value":null}}],
+            [],
+            [{"mark":"positive","info":{"value":7}}]
+        ]);
+        let check = |result: &Variable| {
+            let group = result.dot("all").unwrap().as_array().unwrap();
+            let first = result.dot("first").unwrap();
+            assert!(Rc::ptr_eq(
+                &group.borrow()[0].as_object().unwrap(),
+                &first.as_object().unwrap()
+            ));
+            let all = first.dot("all").unwrap().as_array().unwrap();
+            let hit = first.dot("first").unwrap().as_array().unwrap();
+            assert!(Rc::ptr_eq(&all.borrow()[0].as_array().unwrap(), &hit));
+            assert_eq!(first.to_value()["all"], hits);
+            hit.borrow_mut().clear();
+            assert_eq!(group.borrow()[0].to_value()["all"][0], json!([]));
+        };
+        for trace in [false, true] {
+            let options = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let single = graph
+                .evaluate_with_opts(rows[0].clone(), options)
+                .await
+                .unwrap();
+            let batch = graph.evaluate_batch(&rows, options).await;
+            check(&single.result);
+            check(&batch[0].as_ref().unwrap().result);
+            for columns in [&input, &flat, &input] {
+                inspect::record_columns();
+                record();
+                let output = graph.evaluate_columns(columns, options).await;
+                let issued = instructions();
+                let log = inspect::columns();
+                assert!(issued.contains(&Issued::Lookup) && issued.contains(&Issued::MapCall));
+                assert!(output.errors.iter().all(Option::is_none), "{log:?}");
+                let work = |key: &str| {
+                    log.iter()
+                        .map(|event| match event {
+                            Domain(name, n) if *name == key => *n,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                assert_eq!(work("inline transferred items"), 5, "{log:?}");
+                assert_eq!(work("list value output"), 5, "{log:?}");
+                assert_eq!(work("whole value merge"), 0, "{log:?}");
+                assert_eq!(work("indexed list forwarded"), 6, "{log:?}");
+                assert_eq!(work("indexed list receivers"), 4, "{log:?}");
+                assert_eq!(work("list dense cells"), 0, "{log:?}");
+                let mut encoded = String::new();
+                output.write_rows(&mut encoded);
+                for (row, line) in encoded.lines().enumerate() {
+                    let want = reference[row].as_ref().unwrap().result.to_value();
+                    assert_eq!(serde_json::from_str::<Value>(line).unwrap(), want);
+                    assert_eq!(output.row(row).to_value(), want);
+                }
+                let before = output.trace_json(0);
+                assert_eq!(before.is_some(), trace);
+                if trace {
+                    let Some(Traced::Columns(batch)) = &output.traces else {
+                        panic!("trace")
+                    };
+                    let root = batch.recorded(0);
+                    let Fact::Items(calls) = &root.records[1].fact else {
+                        panic!("calls")
+                    };
+                    let Fact::Sub { level, .. } = &calls[0] else {
+                        panic!("child")
+                    };
+                    let score = &level.records[1];
+                    assert_eq!(score.output.dot(target).unwrap().to_value(), hits);
+                    let Fact::Items(facts) = &score.fact else {
+                        panic!("table")
+                    };
+                    assert_eq!(facts.len(), 3);
+                    for (fact, expected) in facts.iter().zip([&[0u32, 1][..], &[], &[0]]) {
+                        let Fact::Hits(actual) = fact else {
+                            panic!("rule order")
+                        };
+                        assert_eq!(actual.as_slice(), expected);
+                    }
+                }
+                check(&output.row(0));
+                assert_eq!(output.trace_json(0), before);
+                assert_eq!(
+                    output.row(2).to_value(),
+                    reference[2].as_ref().unwrap().result.to_value()
+                );
+                assert_eq!(columns.row(0), rows[0]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn collected_literal_items_keep_their_outer_patch_and_discard_failed_candidates() {
+    use super::columnar::Traced;
+    use crate::compiled::trace::collect::Fact;
+
+    let table = json!({"id":"score","name":"score","type":"decisionTableNode","content":{
+        "executionMode":"loop","passThrough":true,"outputPath":"dst.hits","hitPolicy":"collect",
+        "inputField":"map(items ?? [], {v: #.source, again: #.source, unused: #.cold})",
+        "inputs":[{"id":"i","field":"v"}],
+        "outputs":[{"id":"a","field":"box"},{"id":"b","field":"box.n"}],
+        "rules":[
+            {"_id":"fault","i":"2","a":"{prior: 1}","b":"1 + {}"},
+            {"_id":"valid","i":"2","a":"{prior: 2}","b":"again"},
+            {"_id":"other","i":"'two'","b":"again"}
+        ]
+    }});
+    let graph = Decision::from(chain(vec![table])).compiled_engine();
+    let lists: [Variable; 5] = [
+        json!([{"source":2,"cold":1}, {"source":"two"}, {"source":null}, {}, null]).into(),
+        json!([]).into(),
+        Variable::Null,
+        json!(7).into(),
+        json!([{"source":2}]).into(),
+    ];
+    let prior: [Variable; 5] = [
+        json!({"tag":1,"hits":{"obsolete":true}}).into(),
+        json!({"tag":2,"hits":[]}).into(),
+        json!(false).into(),
+        Variable::Null,
+        json!({"tag":5}).into(),
+    ];
+    let columns = Columns::new(5)
+        .column("items", Column::new(Values::Any(&lists)))
+        .column("dst", Column::new(Values::Any(&prior)));
+    let rows: Vec<_> = (0..5).map(|row| columns.row(row)).collect();
+    for trace in [true, false] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let out = graph.evaluate_columns(&columns, options).await;
+        let batch = graph.evaluate_batch(&rows, options).await;
+        for (row, input) in rows.iter().enumerate() {
+            let single = graph.evaluate_with_opts(input.clone(), options).await;
+            assert_eq!(out.errors[row].is_some(), row == 3);
+            assert_eq!(single.is_err(), row == 3);
+            assert_eq!(batch[row].is_err(), row == 3);
+            if row != 3 {
+                assert_eq!(out.row(row), single.unwrap().result);
+                assert_eq!(out.row(row), batch[row].as_ref().unwrap().result);
+            }
+        }
+        let hit = json!({"box":{"prior":2,"n":2}});
+        assert_eq!(
+            out.row(0).to_value()["dst"],
+            json!({
+                "tag":1,"hits":[[hit],[{"box":{"n":"two"}}],[],[],[]]
+            })
+        );
+        assert_eq!(out.row(1).to_value()["dst"], json!({"tag":2,"hits":[]}));
+        assert_eq!(out.row(2).to_value()["dst"], json!({"hits":[]}));
+        assert_eq!(
+            out.row(4).to_value()["dst"],
+            json!({"tag":5,"hits":[[hit]]})
+        );
+        if trace {
+            let Some(Traced::Columns(batch)) = &out.traces else {
+                panic!("trace")
+            };
+            let level = batch.recorded(0);
+            let Fact::Items(items) = &level.records[1].fact else {
+                panic!("items")
+            };
+            let Fact::Hits(hits) = &items[0] else {
+                panic!("hits")
+            };
+            assert_eq!(hits.as_slice(), &[1u32]);
+            assert_eq!(level.records[1].input.to_value()["items"][0]["cold"], 1);
         }
     }
 }
@@ -4982,6 +5976,61 @@ async fn dotted_first_and_collect_results_feed_a_mapped_call_as_fields() {
                 let raw = out.trace_json(0).unwrap();
                 assert!(serde_json::from_str::<Value>(&raw).is_ok());
                 assert!(raw.contains("prices"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn masked_peer_closures_keep_the_graph_parent_domain_and_fault_mask() {
+    let source = "usePeers ? count(items as p, 10 / p.n > limit) : len(items)";
+    let graph =
+        Decision::from(chain(vec![writer("counted", "result", source, false)])).compiled_engine();
+    let fields = [("n", Column::new(Values::I64(&[0, 2, 5, 0])))];
+    let child = Column::new(Values::Struct {
+        fields: &fields,
+        len: 4,
+    });
+    let columns = Columns::new(4)
+        .column(
+            "items",
+            Column::new(Values::List {
+                offsets: &[0, 1, 3, 4, 4],
+                child: Dictionary::Column(&child),
+            }),
+        )
+        .column(
+            "usePeers",
+            Column::new(Values::Bool {
+                bits: &[0b1110],
+                offset: 0,
+            }),
+        )
+        .column("limit", Column::new(Values::I64(&[0, 2, 2, 0])));
+    let inputs: Vec<_> = (0..4).map(|row| columns.row(row)).collect();
+    let reference = graph
+        .interpreted()
+        .evaluate_batch(&inputs, Default::default())
+        .await;
+    assert!(reference[2].is_err());
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        let native = graph.evaluate_columns(&columns, options).await;
+        let batch = graph.evaluate_batch(&inputs, options).await;
+        for (row, input) in inputs.iter().enumerate() {
+            let single = graph.evaluate_with_opts(input.clone(), options).await;
+            let failed = row == 2;
+            assert_eq!(single.is_err(), failed);
+            assert_eq!(batch[row].is_err(), failed);
+            assert_eq!(native.errors[row].is_some(), failed);
+            if !failed {
+                let want = reference[row].as_ref().unwrap().result.to_value();
+                assert_eq!(single.unwrap().result.to_value(), want);
+                assert_eq!(batch[row].as_ref().unwrap().result.to_value(), want);
+                assert_eq!(native.row(row).to_value(), want);
             }
         }
     }
@@ -5158,6 +6207,13 @@ async fn dynamic_history_projects_local_versions_and_keeps_explicit_ancestors() 
     let mut selected = selector.clone();
     selector["content"]["inputField"] = json!("{n:len(keys($nodes))}");
     selected["content"]["inputField"] = json!("{n:$nodes[$nodes.input.which].x}");
+    let observed = |probe: &str| {
+        let value = format!("[{probe}, $nodes[which].x, $nodes[which] != null]");
+        (writer("read", "v", &value, false), false, false)
+    };
+    let mut guarded = selected.clone();
+    guarded["content"]["inputField"] =
+        json!("{n:[type($nodes), keys($nodes ?? {}), null != ($nodes), $nodes[which].x]}");
     for (read, names, inherited) in [
         (
             writer("read", "v", "$nodes[$nodes.input.which].x", false),
@@ -5177,6 +6233,11 @@ async fn dynamic_history_projects_local_versions_and_keeps_explicit_ancestors() 
         (writer("read", "v", "len(keys($nodes))", false), true, false),
         (selector, true, false),
         (selected, false, false),
+        (guarded.clone(), false, false),
+        observed("type($nodes)"),
+        observed("type($nodes), len(keys($nodes))"),
+        observed("len(keys($nodes ?? {}))"),
+        observed("$nodes != null"),
         (writer("read", "v", "type($nodes)", false), false, false),
         (
             writer(
@@ -5189,6 +6250,7 @@ async fn dynamic_history_projects_local_versions_and_keeps_explicit_ancestors() 
             true,
         ),
     ] {
+        let reads_keys = read == guarded;
         let loader = Arc::new(MemoryLoader::default());
         loader.add(
             "child",
@@ -5262,6 +6324,31 @@ async fn dynamic_history_projects_local_versions_and_keeps_explicit_ancestors() 
                 }
                 for (i, expected) in reference.iter().enumerate() {
                     let expected = expected.as_ref().unwrap().result.to_value();
+                    let expected = if reads_keys {
+                        // GraphWalker stores history in a randomly seeded map.
+                        // Require both names from V1 and exact insertion order
+                        // for single, batch and both column layouts in V2.
+                        let wanted = [vec![Some(4), Some(9)], vec![], vec![None]];
+                        let items = expected["out"].as_array().unwrap();
+                        assert_eq!(items.len(), wanted[i].len());
+                        let mut ordered = Vec::new();
+                        for (item, x) in items.iter().zip(&wanted[i]) {
+                            let v = |keys: [&str; 2]| json!({"v":["object",keys,true,x]});
+                            let row = v(["input", "seed"]);
+                            assert!(*item == row || *item == v(["seed", "input"]), "{item:?}");
+                            ordered.push(row);
+                        }
+                        assert_eq!(expected, json!({"out": items}));
+                        let exact = json!({"out":ordered});
+                        let single = graph
+                            .evaluate_with_opts(rows[i].clone(), options)
+                            .await
+                            .unwrap();
+                        assert_eq!(single.result.to_value(), exact);
+                        exact
+                    } else {
+                        expected
+                    };
                     assert_eq!(batch[i].as_ref().unwrap().result.to_value(), expected);
                     assert_eq!(result.row(i).to_value(), expected);
                     assert_eq!(result.trace_json(i).is_some(), trace);
@@ -6049,5 +7136,1239 @@ async fn prepared_foreign_fields_follow_the_current_masks_in_output_and_trace() 
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn native_layered_items_agree_across_graph_date_validation_and_tracing() {
+    let details = [
+        ("v", Column::new(Values::I64(&[1, 2]))),
+        ("v", Column::with_validity(Values::I64(&[9, 8]), &[1], 0)),
+    ];
+    let fields = [
+        (
+            "details",
+            Column::new(Values::Struct {
+                fields: &details,
+                len: 2,
+            }),
+        ),
+        (
+            "when",
+            Column::new(Values::Strs(&["2024-01-01", "2024-02-02"])),
+        ),
+        (
+            "when",
+            Column::with_validity(Values::Strs(&["2025-03-03", "unused"]), &[1], 0),
+        ),
+    ];
+    let child = Column::new(Values::Struct {
+        fields: &fields,
+        len: 2,
+    });
+    let list = Column::new(Values::List {
+        offsets: &[0, 2, 2],
+        child: (&child).into(),
+    });
+    let input = Columns::new(2).column("items", list);
+    for declared in [false, true] {
+        let mut content = chain(vec![json!({
+            "type":"expressionNode","id":"read","name":"read","content":{"expressions":[
+                {"id":"s","key":"s","value":"sum(map(items, #.details.v ?? 0))"},
+                {"id":"kind","key":"kind","value":"map(items, type(#.when))"},
+                {"id":"date","key":"days","value":"map(items, #.when)"}
+            ]}
+        })]);
+        if declared {
+            let schema = json!({"type":"object","properties":{"items":{"type":"array","items":{
+                "type":"object","properties":{"when":{"type":"string","format":"date"}}
+            }}}});
+            Arc::make_mut(&mut content).nodes[0] = Arc::new(
+                serde_json::from_value(json!({
+                    "type":"inputNode","id":"input","name":"input",
+                    "content":{"schema":schema.to_string()}
+                }))
+                .unwrap(),
+            );
+        }
+        let graph = Decision::from(content).compiled_engine();
+        let kind = if declared { "date" } else { "string" };
+        for trace in [false, true] {
+            let opts = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let output = graph.evaluate_columns(&input, opts).await;
+            assert!(
+                output.errors.iter().all(Option::is_none),
+                "{:?}",
+                output.errors
+            );
+            for row in 0..2 {
+                let expected = graph
+                    .interpreted()
+                    .evaluate_with_opts(input.row(row), opts)
+                    .await
+                    .unwrap()
+                    .result
+                    .to_value();
+                assert_eq!(output.row(row).to_value(), expected);
+                if row == 0 {
+                    assert_eq!(expected["s"], 11);
+                    assert_eq!(expected["kind"], json!([kind, kind]));
+                }
+                if trace {
+                    let doc: Value =
+                        serde_json::from_str(&output.trace_json(row).unwrap()).unwrap();
+                    assert_eq!(doc["nodes"][1]["results"]["s"], expected["s"]);
+                } else {
+                    assert!(output.trace_json(row).is_none());
+                }
+            }
+        }
+    }
+}
+
+async fn singleton_with_date_counts(
+    graph: &Decision,
+    row: &Variable,
+    trace: bool,
+    batch: bool,
+    inspected: usize,
+    converted: usize,
+) -> crate::DecisionGraphResponse {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let options = EvaluationOptions {
+        trace,
+        ..Default::default()
+    };
+    inspect::record_columns();
+    let reply = if batch {
+        graph
+            .evaluate_batch(std::slice::from_ref(row), options)
+            .await
+            .remove(0)
+    } else {
+        graph.evaluate_with_opts(row.clone(), options).await
+    };
+    let log = inspect::columns();
+    let reply = reply.unwrap();
+    assert_eq!(reply.trace.is_some(), trace);
+    for (name, expected) in [
+        ("date source cells inspected", inspected),
+        ("source date conversion", converted),
+        ("child date conversion", 0),
+    ] {
+        let count: usize = log
+            .iter()
+            .filter_map(|event| match event {
+                Domain(key, n) if *key == name => Some(*n),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            count, expected,
+            "{name}, batch={batch}, trace={trace}: {log:?}"
+        );
+    }
+    reply
+}
+
+#[tokio::test]
+async fn singleton_repeated_calls_do_not_probe_scalar_arguments_for_dates() {
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "step",
+        DecisionContent::Graph(chain(vec![json!({
+            "id":"step","name":"step","type":"expressionNode","content":{"expressions":[
+                {"id":"x","key":"x","value":"x * 2 + y"},
+                {"id":"y","key":"y","value":"y"}
+            ]}
+        })])),
+    );
+    let calls = ["one", "two", "three", "four"]
+        .map(|id| json!({"id":id,"name":id,"type":"decisionNode","content":{"key":"step"}}));
+    let graph = Decision::from(chain(calls.into()))
+        .with_loader(loader)
+        .compiled_engine();
+    let row = Variable::from(json!({"x":1,"y":2}));
+    for trace in [false, true] {
+        for batch in [true, false] {
+            let reply = singleton_with_date_counts(&graph, &row, trace, batch, 0, 0).await;
+            assert_eq!(reply.result.to_value(), json!({"x":46,"y":2}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn singleton_date_preparation_depends_on_current_values_before_schema_and_trace() {
+    use crate::decision_graph::graph::EvaluationTrace;
+    use zen_expression::DateValue;
+
+    for declared in [false, true] {
+        let mut content = chain(vec![writer("read", "kind", "type(on)", false)]);
+        if declared {
+            let schema = json!({"type":"object","properties":{
+                "on":{"type":"string","format":"date"}
+            }});
+            Arc::make_mut(&mut content).nodes[0] = Arc::new(
+                serde_json::from_value(json!({
+                    "type":"inputNode","id":"input","name":"input",
+                    "content":{"schema":schema.to_string()}
+                }))
+                .unwrap(),
+            );
+        }
+        let graph = Decision::from(content).compiled_engine();
+        let kind = if declared { "date" } else { "string" };
+        for trace in [false, true] {
+            for dynamic in [false, true, false] {
+                let row = Variable::from(json!({"on":"2025-03-22","x":1,"active":true}));
+                if dynamic {
+                    row.dot_insert("on", DateValue::from_text("2025-03-23").unwrap());
+                }
+                let probes = usize::from(dynamic);
+                for batch in [false, true] {
+                    let reply =
+                        singleton_with_date_counts(&graph, &row, trace, batch, probes, probes)
+                            .await;
+                    assert_eq!(reply.result.to_value(), json!({"kind":kind}));
+                    if trace {
+                        let Some(EvaluationTrace::V1(document)) = reply.trace else {
+                            panic!("graph trace")
+                        };
+                        assert_eq!(document.to_value()["nodes"][1]["results"]["kind"], kind);
+                    }
+                    assert_eq!(DateValue::is(&row.dot("on").unwrap()), dynamic);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn singleton_date_conversion_keeps_aliases_in_either_field_order() {
+    use zen_expression::DateValue;
+
+    let graph = Decision::from(chain(vec![])).compiled_engine();
+    let text = "2025-03-22T13:15:00+02:00";
+    for first in [false, true] {
+        let row = Variable::from(json!({"n":1,"empty":{},"nullable":null}));
+        let shared = Variable::from(json!({"v":4}));
+        let items = Variable::from_array(vec![shared.clone(), DateValue::from_text(text).unwrap()]);
+        if first {
+            row.dot_insert("items", items);
+            row.dot_insert("alias", shared);
+        } else {
+            row.dot_insert("alias", shared);
+            row.dot_insert("items", items);
+        }
+        for trace in [false, true] {
+            for batch in [false, true] {
+                let reply = singleton_with_date_counts(&graph, &row, trace, batch, 2, 1).await;
+                let items = reply.result.dot("items").unwrap().as_array().unwrap();
+                assert!(matches!(items.borrow()[1], Variable::String(_)));
+                assert_eq!(items.borrow()[1].to_value(), text);
+                reply.result.dot_insert("alias.v", json!(9).into());
+                assert_eq!(items.borrow()[0].to_value(), json!({"v":9}));
+                assert_eq!(row.dot("alias.v").unwrap().to_value(), 4);
+                let original = row.dot("items").unwrap().as_array().unwrap();
+                assert!(DateValue::is(&original.borrow()[1]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn graph_entry_and_forwarded_calls_ignore_unreachable_native_dates() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "add",
+        DecisionContent::Graph(chain(vec![expression("add", "x + 1")])),
+    );
+    let call = json!({"id":"call","name":"call","type":"decisionNode","content":{"key":"add"}});
+    let graph = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let cells = [
+        json!(1).into(),
+        json!(2).into(),
+        zen_expression::DateValue::from_text("2025-03-22").unwrap(),
+    ];
+    let members = [("on", Column::new(Values::Any(&cells)))];
+    let records = Column::new(Values::Struct {
+        fields: &members,
+        len: 3,
+    });
+    let input = Columns::new(2)
+        .column("x", Column::new(Values::I64(&[5, 8])))
+        .column(
+            "items",
+            Column::new(Values::List {
+                offsets: &[0, 1, 2],
+                child: Dictionary::Any(&cells),
+            }),
+        )
+        .column(
+            "coded",
+            Column::new(Values::Dict {
+                keys: &[0, 0],
+                values: Dictionary::Any(&cells),
+            }),
+        )
+        .column(
+            "records",
+            Column::new(Values::List {
+                offsets: &[0, 2, 2],
+                child: Dictionary::Column(&records),
+            }),
+        );
+    for trace in [false, true] {
+        inspect::record_columns();
+        let out = graph
+            .evaluate_columns(
+                &input,
+                EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let log = inspect::columns();
+        assert!(out.errors.iter().all(Option::is_none), "{log:?}");
+        let units = |name: &str| -> usize {
+            log.iter()
+                .filter_map(|event| match event {
+                    Domain(op, n) if *op == name => Some(*n),
+                    _ => None,
+                })
+                .sum()
+        };
+        assert_eq!(units("external descriptor reused"), 4, "{log:?}");
+        assert_eq!(units("date source cells inspected"), 5, "{log:?}");
+        assert_eq!(units("date dictionary hits"), 1);
+        for operation in [
+            "source date conversion",
+            "child date conversion",
+            "native list materialized",
+            "native object materialized",
+        ] {
+            assert_eq!(units(operation), 0, "{operation}: {log:?}");
+        }
+        for (row, x) in [6, 9].into_iter().enumerate() {
+            assert_eq!(out.row(row).to_value(), json!({"x":x}));
+            if trace {
+                let Some(Traced::Columns(batch)) = &out.traces else {
+                    panic!("column trace")
+                };
+                let entry = input.row(row).to_value();
+                let caller = batch.recorded(row);
+                assert_eq!(caller.records[0].output.to_value(), entry);
+                let Fact::Sub { level: child, .. } = &caller.records[1].fact else {
+                    panic!("child trace")
+                };
+                assert_eq!(child.records[0].output.to_value(), entry);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn graph_lengths_keep_clean_list_spans_across_date_replacements() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let graph =
+        Decision::from(chain(vec![writer("count", "n", "len(items)", false)])).compiled_engine();
+    let text = "2025-03-22T13:15:00+02:00";
+    for width in [1, 65, 4096] {
+        for trace in [false, true] {
+            for (coded, dated, visible) in [
+                (false, false, true),
+                (true, true, true),
+                (false, true, false),
+                (false, true, true),
+                (true, true, false),
+                (true, false, true),
+            ] {
+                let mut cells = vec![Variable::from(json!(7)); width + 1];
+                if dated {
+                    cells[width] = zen_expression::DateValue::from_text(text).unwrap();
+                }
+                let small = usize::from(visible);
+                let offsets = [0, width as i32, (width + small) as i32];
+                let native = Column::new(Values::List {
+                    offsets: &offsets,
+                    child: Dictionary::Any(&cells),
+                });
+                let column = if coded {
+                    Column::new(Values::Dict {
+                        keys: &[1, 0],
+                        values: Dictionary::Column(&native),
+                    })
+                } else {
+                    native
+                };
+                let input = Columns::new(2).column("items", column);
+                inspect::record_columns();
+                let out = graph
+                    .evaluate_columns(
+                        &input,
+                        EvaluationOptions {
+                            trace,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                let log = inspect::columns();
+                let work = |key: &str| {
+                    log.iter()
+                        .map(|event| match event {
+                            Domain(name, n) if *name == key => *n,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                let changed = usize::from(dated && visible);
+                assert!(out.errors.iter().all(Option::is_none), "{log:?}");
+                assert_eq!(work("source date conversion"), changed, "{log:?}");
+                assert_eq!(work("date list items converted"), changed, "{log:?}");
+                assert_eq!(work("native list materialized"), 0, "{log:?}");
+                assert_eq!(work("list items materialized"), 0, "{log:?}");
+                assert_eq!(work("woven cells"), 0, "{log:?}");
+                assert_eq!(work("Lane length rows"), 2 * changed, "{log:?}");
+                let tiny = usize::from(!coded);
+                assert_eq!(out.row(tiny).to_value(), json!({"n":small}));
+                assert_eq!(out.row(1 - tiny).to_value(), json!({"n":width}));
+                if trace && changed != 0 {
+                    let Some(Traced::Columns(batch)) = &out.traces else {
+                        panic!("column trace")
+                    };
+                    let level = batch.recorded(tiny);
+                    assert_eq!(level.records[0].output.to_value()["items"], json!([text]));
+                }
+                assert_eq!(zen_expression::DateValue::is(&cells[width]), dated);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dated_list_members_use_offsets_for_lengths_and_source_text_for_whole_reads() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let length = Decision::from(chain(vec![writer("size", "n", "len(parent.items)", false)]))
+        .compiled_engine();
+    let payload = Decision::from(chain(vec![writer("read", "seen", "parent.items", false)]))
+        .compiled_engine();
+    let text = "2025-03-22T13:15:00+02:00";
+    for width in [1usize, 65, 4096] {
+        for visible in [false, true] {
+            let mut cells = vec![Variable::Bool(true); width + 2];
+            let date = zen_expression::DateValue::from_text(text).unwrap();
+            cells[width + 1] = date.clone();
+            if visible {
+                cells[0] = date.clone();
+                cells[width - 1] = date;
+            }
+            let offsets = [0, width as i32, width as i32 + 1];
+            let fields = [(
+                "items",
+                Column::new(Values::List {
+                    offsets: &offsets,
+                    child: Dictionary::Any(&cells),
+                }),
+            )];
+            let parent = Column::with_validity(
+                Values::Struct {
+                    fields: &fields,
+                    len: 2,
+                },
+                &[3],
+                0,
+            );
+            let input = Columns::new(3).column(
+                "parent",
+                Column::new(Values::Dict {
+                    keys: &[0, 1, 0],
+                    values: (&parent).into(),
+                }),
+            );
+            for trace in [false, true] {
+                let opts = EvaluationOptions {
+                    trace,
+                    ..Default::default()
+                };
+                inspect::record_columns();
+                let sizes = length.evaluate_columns(&input, opts).await;
+                let log = inspect::columns();
+                assert!(sizes.errors.iter().all(Option::is_none), "{log:?}");
+                let units = |name: &str| {
+                    log.iter()
+                        .map(|event| match event {
+                            Domain(op, n) if *op == name => *n,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                let changed = if visible { 2 } else { 0 };
+                assert_eq!(units("source date conversion"), changed, "{log:?}");
+                assert_eq!(
+                    units("date list items converted"),
+                    changed * width.min(2),
+                    "{log:?}"
+                );
+                if !trace {
+                    for op in [
+                        "native object materialized",
+                        "native list materialized",
+                        "structural receiver materialized",
+                        "list items materialized",
+                        "woven cells",
+                    ] {
+                        assert_eq!(units(op), 0, "{op} {log:?}");
+                    }
+                }
+                let values = payload.evaluate_columns(&input, opts).await;
+                assert!(values.errors.iter().all(Option::is_none));
+                for row in 0..3 {
+                    let n = if row == 1 { 1 } else { width };
+                    assert_eq!(sizes.row(row).to_value(), json!({"n":n}));
+                    let items = values.row(row).dot("seen").unwrap().as_array().unwrap();
+                    let items = items.borrow();
+                    assert_eq!(items.len(), n);
+                    for (i, item) in items.iter().enumerate() {
+                        if visible && row != 1 && (i == 0 || i + 1 == width) {
+                            assert!(matches!(item, Variable::String(_)));
+                            assert_eq!(item.to_value(), text);
+                        } else {
+                            assert_eq!(item, &Variable::Bool(true));
+                        }
+                    }
+                }
+                assert_eq!(zen_expression::DateValue::is(&cells[0]), visible);
+                assert!(zen_expression::DateValue::is(&cells[width + 1]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn member_lengths_keep_clean_native_lists_behind_dates_and_parent_codes() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let graph = Decision::from(chain(vec![writer("size", "n", "len(parent.items)", false)]))
+        .compiled_engine();
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "measure",
+        DecisionContent::Graph(chain(vec![writer("size", "n", "len(items)", false)])),
+    );
+    let call = json!({"id":"call","name":"call","type":"decisionNode","content":{
+        "key":"measure","inputField":"parent"
+    }});
+    let child = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let text = "2025-03-22T13:15:00+02:00";
+    let values = vec![7; 4097];
+    let numbers = Column::new(Values::I64(&values));
+    let items = Column::new(Values::List {
+        offsets: &[0, 4096, 4097],
+        child: Dictionary::Column(&numbers),
+    });
+    let dates = [
+        Variable::Null,
+        zen_expression::DateValue::from_text(text).unwrap(),
+    ];
+    for trace in [false, true] {
+        for (coded, visible) in [(true, false), (false, true), (true, true), (false, false)] {
+            let mask = [if visible { 3 } else { 1 }];
+            let when = Column::with_validity(Values::Any(&dates), &mask, 0);
+            let mut fields = [("items", items), ("when", when)];
+            if visible {
+                fields.reverse();
+            }
+            let parent = Column::with_validity(
+                Values::Struct {
+                    fields: &fields,
+                    len: 2,
+                },
+                &[3],
+                0,
+            );
+            let column = if coded {
+                Column::new(Values::Dict {
+                    keys: &[0, 1, 0],
+                    values: (&parent).into(),
+                })
+            } else {
+                parent
+            };
+            let input = Columns::new(column.len()).column("parent", column);
+            for (program, nested) in [(&graph, false), (&child, true)] {
+                inspect::record_columns();
+                let result = program
+                    .evaluate_columns(
+                        &input,
+                        EvaluationOptions {
+                            trace,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                let log = inspect::columns();
+                assert!(result.errors.iter().all(Option::is_none), "{log:?}");
+                let work = |key: &str| {
+                    log.iter()
+                        .map(|e| match e {
+                            Domain(op, n) if *op == key => *n,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                assert_eq!(
+                    work("source date conversion"),
+                    usize::from(visible),
+                    "{log:?}"
+                );
+                if !trace {
+                    assert_eq!(work("native list materialized"), 0, "{log:?}");
+                    assert_eq!(work("native object materialized"), 0, "{log:?}");
+                    assert_eq!(work("woven cells"), 0, "{log:?}");
+                }
+                for row in 0..input.rows {
+                    let n = if row == 1 { 1 } else { 4096 };
+                    assert_eq!(result.row(row).to_value(), json!({"n":n}));
+                    if trace {
+                        let Some(Traced::Columns(batch)) = &result.traces else {
+                            panic!("column trace")
+                        };
+                        let record = batch.recorded(row);
+                        let entry = record.records[0].output.to_value();
+                        assert_eq!(entry["parent"]["items"].as_array().unwrap().len(), n);
+                        if row == 1 {
+                            assert_eq!(entry["parent"].get("when").is_some(), visible);
+                            if visible {
+                                assert_eq!(entry["parent"]["when"], text);
+                            }
+                        }
+                        if nested {
+                            let Fact::Sub { level, .. } = &record.records[1].fact else {
+                                panic!("child trace")
+                            };
+                            assert_eq!(level.records[0].output.to_value(), entry["parent"]);
+                        }
+                    }
+                }
+                assert!(zen_expression::DateValue::is(&dates[1]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn changed_parent_dates_keep_same_row_list_payloads_in_direct_and_projected_calls() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let direct = Decision::from(chain(vec![writer("size", "n", "len(parent.items)", false)]))
+        .compiled_engine();
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "size",
+        DecisionContent::Graph(chain(vec![writer("size", "n", "len(items)", false)])),
+    );
+    let call = json!({"id":"call","name":"call","type":"decisionNode","content":{
+        "key":"size","inputField":"parent"
+    }});
+    let child = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let inspect_fields = Decision::from(chain(vec![writer(
+        "read",
+        "seen",
+        "[keys(parent), type(parent.when), parent.when]",
+        false,
+    )]))
+    .compiled_engine();
+    let text = "2025-03-22T13:15:00+02:00";
+    let dates = vec![zen_expression::DateValue::from_text(text).unwrap(); 2];
+    let values = vec![7; 4097];
+    let numbers = Column::new(Values::I64(&values));
+    let items = Column::new(Values::List {
+        offsets: &[0, 1, 4097],
+        child: (&numbers).into(),
+    });
+    let tiny = Column::new(Values::List {
+        offsets: &[0, 2, 5],
+        child: (&numbers).into(),
+    });
+    let absent = Column::with_validity(numbers.values, &[0], 0);
+    let first = Column::new(Values::Any(&dates));
+    let nulls = [Variable::Null, Variable::Null];
+    let null = Column::with_validity(Values::Any(&nulls), &[2], 0);
+    let second_fields = [
+        ("items", tiny),
+        ("when", Column::with_validity(first.values, &[2], 0)),
+        ("when", absent),
+    ];
+    let second = Column::with_validity(
+        Values::Struct {
+            fields: &second_fields,
+            len: 2,
+        },
+        &[1],
+        0,
+    );
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        for (coded, repeated, late, visible) in [
+            (false, false, false, true),
+            (false, true, false, true),
+            (true, true, true, true),
+            (true, true, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (true, false, false, true),
+            (false, true, false, true),
+        ] {
+            let day = if repeated {
+                first
+            } else {
+                Column::with_validity(first.values, &[2], 0)
+            };
+            let winner = if visible { day } else { null };
+            let mut fields = [
+                ("when", if late { absent } else { day }),
+                ("items", items),
+                ("when", if late || !visible { winner } else { absent }),
+            ];
+            if !repeated {
+                fields[0].1 = winner;
+                if late {
+                    fields.swap(0, 1);
+                }
+            }
+            let fields = &fields[..if repeated { 3 } else { 2 }];
+            let parent = Column::with_validity(Values::Struct { fields, len: 2 }, &[3], 0);
+            let source = if coded {
+                Column::new(Values::Dict {
+                    keys: &[0, 1, 1],
+                    values: (&parent).into(),
+                })
+            } else {
+                parent
+            };
+            let mut input = Columns::new(source.len()).column("parent", source);
+            if repeated {
+                input = input.column("parent", second);
+            }
+            let changed = if visible { input.rows - 1 } else { 0 };
+            for (program, nested) in [(&direct, false), (&child, true)] {
+                inspect::record_columns();
+                let result = program.evaluate_columns(&input, options).await;
+                let log = inspect::columns();
+                let work = |key: &str| {
+                    log.iter()
+                        .map(|event| match event {
+                            Domain(op, n) if *op == key => *n,
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                };
+                assert!(result.errors.iter().all(Option::is_none), "{log:?}");
+                assert_eq!(work("source date conversion"), changed, "{log:?}");
+                assert_eq!(work("date receiver rows projected"), changed, "{log:?}");
+                assert_eq!(work("child date conversion"), 0, "{log:?}");
+                if !trace {
+                    for op in [
+                        "native object materialized",
+                        "native list materialized",
+                        "structural receiver materialized",
+                        "woven cells",
+                        "record aggregate",
+                        "list items materialized",
+                        "record item objects",
+                    ] {
+                        assert_eq!(work(op), 0, "{op} {log:?}");
+                    }
+                }
+                for row in 0..input.rows {
+                    let n = if row != 0 {
+                        4096
+                    } else if repeated {
+                        2
+                    } else {
+                        1
+                    };
+                    assert_eq!(result.row(row).to_value(), json!({"n":n}));
+                    if trace {
+                        let Some(Traced::Columns(batch)) = &result.traces else {
+                            panic!("column trace")
+                        };
+                        let record = batch.recorded(row);
+                        let entry = record.records[0].output.dot("parent").unwrap();
+                        assert_eq!(
+                            entry
+                                .dot("items")
+                                .unwrap()
+                                .as_array()
+                                .unwrap()
+                                .borrow()
+                                .len(),
+                            n
+                        );
+                        if row == 0 {
+                            assert!(entry.dot("when").is_none());
+                        } else if visible {
+                            assert!(matches!(entry.dot("when"), Some(Variable::String(_))));
+                            assert_eq!(entry.dot("when").unwrap().to_value(), text);
+                        } else {
+                            assert!(matches!(entry.dot("when"), Some(Variable::Null)));
+                        }
+                        if nested {
+                            let Fact::Sub { level, .. } = &record.records[1].fact else {
+                                panic!("child trace")
+                            };
+                            assert_eq!(level.records[0].output.to_string(), entry.to_string());
+                        }
+                    }
+                }
+            }
+            let seen = inspect_fields.evaluate_columns(&input, options).await;
+            assert!(seen.errors.iter().all(Option::is_none), "{:?}", seen.errors);
+            let keys = if late {
+                json!(["items", "when"])
+            } else {
+                json!(["when", "items"])
+            };
+            let expected = if visible {
+                json!([keys, "string", text])
+            } else {
+                json!([keys, "null", null])
+            };
+            assert_eq!(seen.row(1).to_value()["seen"], expected);
+            assert!(zen_expression::DateValue::is(&dates[1]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_public_paths_lend_list_lengths_and_preserve_observed_key_order() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let size = Decision::from(chain(vec![writer("size", "n", "len(parent.items)", false)]))
+        .compiled_engine();
+    let order = Decision::from(chain(vec![writer(
+        "keys",
+        "seen",
+        "[keys($root), keys(parent), parent.tag]",
+        false,
+    )]))
+    .compiled_engine();
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "measure",
+        DecisionContent::Graph(chain(vec![writer("size", "n", "len(items)", false)])),
+    );
+    loader.add(
+        "names",
+        DecisionContent::Graph(chain(vec![writer("keys", "seen", "keys($root)", false)])),
+    );
+    let child = |key: &str| {
+        let call = json!({"id":"call","name":"call","type":"decisionNode","content":{
+            "key":key,"inputField":"parent"
+        }});
+        Decision::from(chain(vec![call]))
+            .with_loader(loader.clone())
+            .compiled_engine()
+    };
+    let measure = child("measure");
+    let names = child("names");
+    let publish = Decision::from(chain(vec![writer("size", "n", "len(parent.items)", true)]))
+        .compiled_engine();
+    let values = vec![7; 4097];
+    let numbers = Column::new(Values::I64(&values));
+    let items = Column::new(Values::List {
+        offsets: &[0, 4096, 4097],
+        child: (&numbers).into(),
+    });
+    let replacement = Column::with_validity(
+        Values::List {
+            offsets: &[0, 0, 2],
+            child: (&numbers).into(),
+        },
+        &[2],
+        0,
+    );
+    let early = Column::with_validity(Values::I64(&[1, 2]), &[2], 0);
+    let latest = Column::new(Values::I64(&[9, 8]));
+    let marker = Column::new(Values::I64(&[5, 6]));
+    let nulls = [Variable::Null, Variable::Null];
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        for (last, lists) in [
+            (latest, false),
+            (Column::with_validity(Values::Any(&nulls), &[2], 0), true),
+            (Column::with_validity(latest.values, &[1], 0), false),
+            (latest, true),
+        ] {
+            let mut input = Columns::new(2)
+                .column("parent.tag", early)
+                .column("marker", marker)
+                .column("parent.items", items)
+                .column("parent.tag", last);
+            if lists {
+                input = input.column("parent.items", replacement);
+            }
+            for (program, nested) in [(&size, false), (&measure, true)] {
+                inspect::record_columns();
+                let result = program.evaluate_columns(&input, options).await;
+                let log = inspect::columns();
+                assert!(result.errors.iter().all(Option::is_none), "{log:?}");
+                assert!(log.contains(&Domain("layered path rows", 2)), "{log:?}");
+                if !trace {
+                    assert!(
+                        !log.iter().any(|e| matches!(
+                            e,
+                            Domain(
+                                "native list materialized"
+                                    | "native object materialized"
+                                    | "record aggregate"
+                                    | "structural receiver materialized"
+                                    | "woven cells",
+                                _
+                            )
+                        )),
+                        "{log:?}"
+                    );
+                }
+                for (row, n) in [4096, if lists { 2 } else { 1 }].into_iter().enumerate() {
+                    assert_eq!(result.row(row).to_value(), json!({"n":n}));
+                    if trace {
+                        let Some(Traced::Columns(batch)) = &result.traces else {
+                            panic!("column trace")
+                        };
+                        let record = batch.recorded(row);
+                        let expected = input.row(row);
+                        assert_eq!(record.records[0].output.to_string(), expected.to_string());
+                        if nested {
+                            let Fact::Sub { level, .. } = &record.records[1].fact else {
+                                panic!("child trace")
+                            };
+                            assert_eq!(
+                                level.records[0].output.to_string(),
+                                expected.dot("parent").unwrap().to_string()
+                            );
+                        }
+                    }
+                }
+            }
+            let observed = order.evaluate_columns(&input, options).await;
+            let called = names.evaluate_columns(&input, options).await;
+            let out = publish.evaluate_columns(&input, options).await;
+            let mut lines = String::new();
+            out.write_rows(&mut lines);
+            for (row, line) in lines.lines().enumerate() {
+                let expected = input.row(row).to_value();
+                let root = if row == 0 {
+                    json!(["marker", "parent", "$nodes"])
+                } else {
+                    json!(["parent", "marker", "$nodes"])
+                };
+                let members = if row == 1 {
+                    json!(["tag", "items"])
+                } else if last.valid(0) {
+                    json!(["items", "tag"])
+                } else {
+                    json!(["items"])
+                };
+                let tag = &expected["parent"]["tag"];
+                assert_eq!(
+                    observed.row(row).to_value()["seen"],
+                    json!([root, members, tag])
+                );
+                let mut child_keys = members;
+                child_keys.as_array_mut().unwrap().push(json!("$nodes"));
+                assert_eq!(called.row(row).to_value()["seen"], child_keys);
+                let actual = out.row(row).to_value();
+                assert_eq!(actual["parent"], expected["parent"]);
+                assert_eq!(serde_json::from_str::<Value>(line).unwrap(), actual);
+            }
+            assert_eq!(lines.lines().count(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn layered_member_lengths_borrow_only_winning_lists_across_calls() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let graph = Decision::from(chain(vec![writer("size", "n", "len(parent.items)", false)]))
+        .compiled_engine();
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "measure",
+        DecisionContent::Graph(chain(vec![writer("size", "n", "len(items)", false)])),
+    );
+    let call = json!({"id":"call","name":"call","type":"decisionNode","content":{
+        "key":"measure","inputField":"parent"
+    }});
+    let child = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let text = "2025-03-22T13:15:00+02:00";
+    let dates = [
+        Variable::Null,
+        zen_expression::DateValue::from_text(text).unwrap(),
+    ];
+    let values = vec![7; 4097];
+    let mut cells = vec![Variable::Null; 4097];
+    cells[4096] = dates[1].clone();
+    let numbers = Column::new(Values::I64(&values));
+    let scalar = Column::new(Values::I64(&[1, 2]));
+    let list = |child| Values::List {
+        offsets: &[0, 4096, 4097],
+        child,
+    };
+    let items = Column::new(list(Dictionary::Column(&numbers)));
+    let dated = Column::new(list(Dictionary::Any(&cells)));
+    let replacements = Column::with_validity(
+        Values::List {
+            offsets: &[0, 0, 2],
+            child: Dictionary::Column(&numbers),
+        },
+        &[2],
+        0,
+    );
+    let nulls = [Variable::Null, Variable::Null];
+    let null = Column::with_validity(Values::Any(&nulls), &[2], 0);
+    for trace in [false, true] {
+        for coded in [true, false] {
+            for opaque in [true, false] {
+                let date = Column::new(Values::Any(&dates));
+                let absent = Column::with_validity(scalar.values, &[0], 0);
+                let later = Column::with_validity(scalar.values, &[2], 0);
+                for (first, base, last, size, when) in [
+                    (date, items, ("when", later), 1, json!(2)),
+                    (date, items, ("when", absent), 1, json!(text)),
+                    (date, items, ("when", null), 1, json!(null)),
+                    (scalar, dated, ("items", replacements), 2, json!(2)),
+                ] {
+                    let fields = [("when", first), ("items", base), last];
+                    let values = Values::Struct {
+                        fields: &fields,
+                        len: 2,
+                    };
+                    let parent = if opaque {
+                        Column::with_validity(values, &[3], 0)
+                    } else {
+                        Column::new(values)
+                    };
+                    let column = if coded {
+                        Column::new(Values::Dict {
+                            keys: &[0, 1, 0],
+                            values: (&parent).into(),
+                        })
+                    } else {
+                        parent
+                    };
+                    let input = Columns::new(column.len()).column("parent", column);
+                    for (program, nested) in [(&graph, false), (&child, true)] {
+                        inspect::record_columns();
+                        let result = program
+                            .evaluate_columns(
+                                &input,
+                                EvaluationOptions {
+                                    trace,
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                        let log = inspect::columns();
+                        assert!(result.errors.iter().all(Option::is_none), "{log:?}");
+                        let work = |key: &str| {
+                            log.iter()
+                                .map(|e| match e {
+                                    Domain(op, n) if *op == key => *n,
+                                    _ => 0,
+                                })
+                                .sum::<usize>()
+                        };
+                        assert_eq!(work("duplicate member source rows"), 0, "{log:?}");
+                        assert_eq!(work("layered parent rows"), input.rows, "{log:?}");
+                        assert_eq!(
+                            work("source date conversion"),
+                            usize::from(when.is_string()),
+                            "{log:?}"
+                        );
+                        if !trace {
+                            for op in [
+                                "native list materialized",
+                                "native object materialized",
+                                "structural receiver materialized",
+                                "woven cells",
+                            ] {
+                                assert_eq!(work(op), 0, "{op} {log:?}");
+                            }
+                        }
+                        for row in 0..input.rows {
+                            let n = if row == 1 { size } else { 4096 };
+                            assert_eq!(result.row(row).to_value(), json!({"n":n}));
+                            if trace {
+                                let Some(Traced::Columns(batch)) = &result.traces else {
+                                    panic!("column trace")
+                                };
+                                let record = batch.recorded(row);
+                                let entry = record.records[0].output.to_value();
+                                assert_eq!(entry["parent"]["items"].as_array().unwrap().len(), n);
+                                if row == 1 {
+                                    assert_eq!(entry["parent"].get("when"), Some(&when));
+                                }
+                                if nested {
+                                    let Fact::Sub { level, .. } = &record.records[1].fact else {
+                                        panic!("child trace")
+                                    };
+                                    assert_eq!(level.records[0].output.to_value(), entry["parent"]);
+                                }
+                            }
+                        }
+                        assert!(zen_expression::DateValue::is(&dates[1]));
+                        assert!(zen_expression::DateValue::is(&cells[4096]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn graph_history_and_child_traces_restore_only_visible_date_spelling() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let loader = Arc::new(MemoryLoader::default());
+    loader.add(
+        "history",
+        DecisionContent::Graph(chain(vec![writer("copy", "seen", "$nodes.input", false)])),
+    );
+    let call = json!({"id":"call","name":"call","type":"decisionNode","content":{"key":"history"}});
+    let graph = Decision::from(chain(vec![call]))
+        .with_loader(loader)
+        .compiled_engine();
+    let text = "2025-03-22T13:15:00+02:00";
+    let cells = [
+        zen_expression::DateValue::from_text(text).unwrap(),
+        Variable::Null,
+        zen_expression::DateValue::from_text("2025-03-23").unwrap(),
+    ];
+    let input = Columns::new(3)
+        .column(
+            "items",
+            Column::with_validity(
+                Values::List {
+                    offsets: &[0, 1, 2, 3],
+                    child: Dictionary::Any(&cells),
+                },
+                &[0b0110],
+                1,
+            ),
+        )
+        .column(
+            "day",
+            Column::with_validity(
+                Values::Dict {
+                    keys: &[0, -1, 2],
+                    values: Dictionary::Any(&cells),
+                },
+                &[0b011],
+                0,
+            ),
+        )
+        .column("x", Column::new(Values::I64(&[1, 2, 3])));
+    let expected = [
+        json!({"x":1,"items":[text],"day":text}),
+        json!({"x":2,"items":[null],"day":null}),
+        json!({"x":3}),
+    ];
+    let rows: Vec<_> = (0..input.rows).map(|row| input.row(row)).collect();
+    for trace in [false, true] {
+        let options = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        inspect::record_columns();
+        let out = graph.evaluate_columns(&input, options).await;
+        let log = inspect::columns();
+        assert!(out.errors.iter().all(Option::is_none), "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|e| **e == Domain("source date conversion", 1))
+                .count(),
+            2,
+            "{log:?}"
+        );
+        assert!(!log
+            .iter()
+            .any(|e| matches!(e, Domain("child date conversion", _))));
+        let batch = graph.evaluate_batch(&rows, options).await;
+        for (row, value) in expected.iter().enumerate() {
+            let actual = out.row(row);
+            let single = graph
+                .evaluate_with_opts(rows[row].clone(), options)
+                .await
+                .unwrap();
+            assert_eq!(&actual.to_value()["seen"], value);
+            assert_eq!(single.result.to_value(), actual.to_value());
+            assert_eq!(
+                batch[row].as_ref().unwrap().result.to_value(),
+                actual.to_value()
+            );
+            if row == 0 {
+                assert!(matches!(actual.dot("seen.day"), Some(Variable::String(_))));
+            }
+            if trace {
+                let Some(Traced::Columns(batch)) = &out.traces else {
+                    panic!("column trace")
+                };
+                let caller = batch.recorded(row);
+                let call = &caller.records[1];
+                let Fact::Sub { level: child, .. } = &call.fact else {
+                    panic!("child trace")
+                };
+                assert_eq!(&caller.records[0].output.to_value(), value);
+                assert_eq!(&child.records[0].output.to_value(), value);
+                // An escaping snapshot may carry private parent history
+                // until publication. Check each visible key, including null.
+                for event in [&child.records[1], call] {
+                    let saved = event.output.to_value();
+                    for key in ["x", "items", "day"] {
+                        assert_eq!(saved["seen"].get(key), value.get(key));
+                    }
+                }
+            }
+        }
+        assert!(zen_expression::DateValue::is(&cells[0]));
+        assert!(zen_expression::DateValue::is(&cells[2]));
     }
 }

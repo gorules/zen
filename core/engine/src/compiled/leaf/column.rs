@@ -1,9 +1,12 @@
-use super::records::packed::{DecodedLists, NativeReceivers, Origin};
+use super::occurrence::Path as OccurrencePath;
+use super::records::packed::{DecodedLists, NativeMembers, NativeReceivers, Origin};
+use super::views::Locations;
 use super::{
-    Array, Bits, ColumnBuilder, Dated, Input, List, Masked, Picked, Records, Scattered, Stitched,
-    Store,
+    Array, Bits, ColumnBuilder, Dated, Input, List, Masked, NativeRows, Occurrences, Picked,
+    Records, Scattered, Stitched, Store,
 };
 use crate::compiled::core::list::Positions;
+use crate::compiled::runtime::MemberUse;
 use rust_decimal::Decimal;
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -19,7 +22,7 @@ impl<'a> Input<'a> {
         })
     }
 
-    pub(crate) fn structural_member(&self, slot: usize, column: Column<'a>) -> Leaf<'a> {
+    pub(super) fn members(&self) -> &NativeMembers<'a> {
         let members = self
             .receivers
             .get_or_init(|| NativeReceivers::Members(Default::default()));
@@ -27,10 +30,22 @@ impl<'a> Input<'a> {
             unreachable!("native parent")
         };
         members
-            .borrow_mut()
+    }
+
+    pub(crate) fn structural_member(
+        &self,
+        slot: usize,
+        column: Column<'a>,
+        extent: usize,
+    ) -> Leaf<'a> {
+        let mut members = self.members().slots.borrow_mut();
+        let child = members
             .entry(slot)
-            .or_insert_with(|| Leaf::input(column, self.rows))
-            .clone()
+            .or_insert_with(|| Leaf::input(column, extent));
+        if let Leaf::Input(input) = child {
+            self.share_dates(slot, input);
+        }
+        child.clone()
     }
 }
 
@@ -49,20 +64,84 @@ pub(crate) enum Leaf<'a> {
     Dated(Rc<Dated<'a>>),
 }
 
+// Only typed, immutable child buffers can be retained by a trace without
+// freezing any handles. Store the exact span, including a present [].
+#[derive(Clone, Debug)]
+pub(crate) struct ScalarSpan {
+    items: Rc<Array>,
+    range: std::ops::Range<usize>,
+}
+
+impl ScalarSpan {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Variable> + '_ {
+        let column = self.items.column();
+        self.range.clone().map(move |item| column.variable(item))
+    }
+}
+
+impl<'a> Picked<'a> {
+    // Physical indices and occurrence ownership must be composed together,
+    // whether a reader gathers a column or projects through its parent.
+    fn compose(&self, outer: &Positions, mode: &Occurrences) -> (Positions, Occurrences) {
+        let occurrences = if self.source.can_lend() {
+            mode.through(outer, &self.positions, &self.occurrences)
+        } else {
+            Occurrences::Borrowed
+        };
+        (outer.through(&self.positions), occurrences)
+    }
+
+    // A composed selection may have the same physical keys as the caller
+    // but name another receiver. A plain input pick needs an injectivity
+    // proof too. A borrowed issue never introduces new occurrences.
+    fn direct_from(&self, source: &Leaf<'a>) -> bool {
+        self.source.same(source)
+            && (matches!(self.occurrences, Occurrences::Borrowed)
+                || !source.can_lend()
+                || matches!(self.occurrences, Occurrences::New(_)) && !source.plain_lists())
+    }
+
+    pub(crate) fn returns_to(&self, source: &Leaf<'a>, rows: &Rc<[usize]>) -> bool {
+        self.direct_from(source)
+            && self.positions.matches(rows)
+            && (matches!(self.occurrences, Occurrences::Borrowed)
+                || !source.can_lend()
+                || rows.is_sorted_by(|a, b| a < b))
+    }
+}
+
 impl<'a> Leaf<'a> {
     pub fn records(&self) -> Option<Rc<Records<'a>>> {
+        self.records_ref().cloned()
+    }
+
+    // Public readers can borrow the compact directory from its owning
+    // selection. Probing a scalar or an unresolved date must stay lazy.
+    pub(crate) fn record_view(&self) -> Option<&Records<'a>> {
+        match self {
+            Leaf::Records(records) => Some(records),
+            Leaf::Picked(_) | Leaf::Scattered(_) | Leaf::Masked(_)
+                if matches!(self.physical_base(), Some(Self::Records(_))) =>
+            {
+                self.records_ref().map(Rc::as_ref)
+            }
+            _ => None,
+        }
+    }
+
+    fn records_ref(&self) -> Option<&Rc<Records<'a>>> {
         if let Leaf::Dated(dated) = self {
-            return dated.dense().records();
+            return dated.dense().records_ref();
         }
         match self {
-            Leaf::Records(records) => Some(records.clone()),
+            Leaf::Records(records) => Some(records),
             Leaf::Picked(picked) => {
                 if picked.dense.get().is_none() {
-                    let selected = picked.source.records()?.select(&picked.positions)?;
+                    let selected = picked.source.records_ref()?.select(&picked.positions)?;
                     let _ = picked.dense.set(Leaf::Records(Rc::new(selected)));
                 }
                 match picked.dense.get()? {
-                    Leaf::Records(records) => Some(records.clone()),
+                    Leaf::Records(records) => Some(records),
                     _ => None,
                 }
             }
@@ -70,28 +149,22 @@ impl<'a> Leaf<'a> {
                 if scattered.dense.get().is_none() {
                     let spread = scattered
                         .inner
-                        .records()?
+                        .records_ref()?
                         .spread(&scattered.positions, scattered.rows)?;
                     let _ = scattered.dense.set(Leaf::Records(Rc::new(spread)));
                     crate::compiled::census::Census::movement("full scatter", scattered.rows, 0);
                 }
                 match scattered.dense.get()? {
-                    Leaf::Records(records) => Some(records.clone()),
+                    Leaf::Records(records) => Some(records),
                     _ => None,
                 }
             }
-            Leaf::Masked(masked) => {
-                let Leaf::Records(records) = &masked.inner else {
-                    return None;
-                };
-                let valid = records
-                    .valid
-                    .iter()
-                    .zip(masked.bits().iter())
-                    .map(|(v, m)| v & m)
-                    .collect();
-                Some(Rc::new(records.masked(valid)))
-            }
+            // Eligibility and the restricted directory belong to this
+            // immutable view. Its field handles still read live payloads.
+            Leaf::Masked(masked) => masked
+                .records
+                .get_or_init(|| Some(Rc::new(masked.inner.record_view()?.masked(&masked.mask))))
+                .as_ref(),
             _ => None,
         }
     }
@@ -153,6 +226,7 @@ impl<'a> Leaf<'a> {
             inner,
             mask: mask.clone(),
             bits,
+            records: OnceCell::new(),
         }))
     }
 
@@ -183,8 +257,12 @@ impl<'a> Leaf<'a> {
             for (i, &row) in positions.iter().enumerate() {
                 map[row] = (0, i);
             }
-            return Self::stitched(vec![inner, Self::missing()], map.into());
+            return Self::stitched(vec![inner, Self::missing(1)], map.into());
         }
+        Self::ordered_scatter(inner, positions, rows)
+    }
+
+    fn ordered_scatter(inner: Leaf<'a>, positions: Rc<[usize]>, rows: usize) -> Leaf<'a> {
         Leaf::Scattered(Rc::new(Scattered {
             present: OnceCell::new(),
             inner,
@@ -205,6 +283,43 @@ impl<'a> Leaf<'a> {
             Self::Scattered(s) => s.inner.structural(),
             _ => false,
         }
+    }
+
+    // A typed result of a scalar map has no stored array or item
+    // receivers. Its dedicated result load can borrow the offsets and
+    // selection. Do not resolve dates, inspect cells or open a list here.
+    pub(crate) fn immutable_scalar_list(&self) -> bool {
+        self.physical_base().and_then(Self::scalar_items).is_some()
+    }
+
+    fn scalar_items(&self) -> Option<&Rc<Array>> {
+        let Self::Typed(array) = self else {
+            return None;
+        };
+        let Store::List { child, .. } = array.store() else {
+            return None;
+        };
+        matches!(
+            child.store(),
+            Store::Scaled { .. } | Store::Dec(_) | Store::Bool(_) | Store::Text { .. }
+        )
+        .then_some(child)
+    }
+
+    pub(crate) fn scalar_span(&self, row: usize) -> Option<ScalarSpan> {
+        let (base, at) = self.origin(row)?;
+        let items = base.scalar_items()?;
+        let (start, end) = base.native_storage()?.list_range(at)?;
+        Some(ScalarSpan {
+            items: items.clone(),
+            range: start..end,
+        })
+    }
+
+    // Picks, scatters and masks can all wrap a rejoin. A physical list
+    // with no such rejoin still uses the ordinary child-column transfer.
+    pub(crate) fn routed_container(&self) -> bool {
+        self.physical_base().is_none() && self.reconstructs(true)
     }
 
     // Selections over dynamic cells already have stable identity. Keep
@@ -263,7 +378,7 @@ impl<'a> Leaf<'a> {
                 matches!(column.values, Values::Struct { .. } | Values::List { .. })
             }
             Self::Object(object) => object
-                .stored_member(path)
+                .stored_member(path, MemberUse::Value)
                 .is_none_or(|field| field.reconstructs(true)),
             Self::Stitched(s) => s.sources.iter().any(|part| part.reconstructs_at(path)),
             Self::Dated(d) => d.raw().reconstructs_at(path),
@@ -445,6 +560,7 @@ impl<'a> Leaf<'a> {
         Leaf::Input(Rc::new(Input {
             descriptor: Default::default(),
             receivers: OnceCell::new(),
+            dates: OnceCell::new(),
             column,
             rows,
             valued: OnceCell::new(),
@@ -452,8 +568,9 @@ impl<'a> Leaf<'a> {
         }))
     }
 
-    fn missing() -> Self {
-        // A hole has no payload and must not make a scalar selection opaque.
+    pub(super) fn missing(rows: usize) -> Self {
+        // No payload and no live bits, even beyond the first mask word.
+        // A hole must not make a scalar selection opaque.
         Self::input(
             Column::with_validity(
                 Values::Bool {
@@ -463,7 +580,7 @@ impl<'a> Leaf<'a> {
                 &[0],
                 0,
             ),
-            1,
+            rows,
         )
     }
 
@@ -476,20 +593,72 @@ impl<'a> Leaf<'a> {
         }
     }
 
+    // A later point read may open an existing descriptor and expose one
+    // occurrence of a repeated gather. Keep that path even before the
+    // first read. Only the capability is stable across owners.
+    pub(crate) fn can_lend(&self) -> bool {
+        match self {
+            Self::Input(input) => NativeRows::structural(input.column),
+            Self::Records(_) | Self::Object(_) | Self::Dated(_) | Self::List(_) => true,
+            Self::Masked(mask) => mask.inner.can_lend(),
+            Self::Picked(pick) => pick.source.can_lend(),
+            Self::Scattered(view) => view.inner.can_lend(),
+            Self::Stitched(view) => *view
+                .structural
+                .get_or_init(|| view.sources.iter().any(Self::can_lend)),
+            Self::Any(_) | Self::Typed(_) => false,
+        }
+    }
+
+    // A reconstructed single-value list owns an array even on an
+    // injective pick. Cache the structural capability on wide sources.
+    pub(crate) fn plain_lists(&self) -> bool {
+        match self {
+            Self::List(_) => true,
+            Self::Object(object) => object.plain_lists(),
+            Self::Masked(m) => m.inner.plain_lists(),
+            Self::Scattered(s) => s.inner.plain_lists(),
+            Self::Picked(p) => p.source.plain_lists(),
+            Self::Stitched(s) => *s
+                .plain
+                .get_or_init(|| s.sources.iter().any(Self::plain_lists)),
+            Self::Dated(d) => d.active().plain_lists(),
+            _ => false,
+        }
+    }
+
+    // A first escaping read must include unopened native lists. Probes,
+    // publication and live guards consider only an existing directory.
+    pub(crate) fn receiver_source(&self) -> bool {
+        self.contains_records(true, |_| true)
+    }
+
     pub(crate) fn any_records(&self, test: impl Fn(Origin<'_, 'a>) -> bool + Copy) -> bool {
+        self.contains_records(false, test)
+    }
+
+    fn contains_records(
+        &self,
+        unopened: bool,
+        test: impl Fn(Origin<'_, 'a>) -> bool + Copy,
+    ) -> bool {
+        let child = |field: &Self| field.contains_records(unopened, test);
         match self {
             Self::Records(r) => test(Origin::Packed(r)),
+            Self::List(_) => unopened,
+            Self::Object(o) => o.fields().any(|(_, field)| child(field)),
+            Self::Input(i) if unopened => i.descriptor.native_lists(i.column),
             Self::Input(i) => match i.receivers.get() {
                 Some(NativeReceivers::Members(members)) => {
-                    members.borrow().values().any(|leaf| leaf.any_records(test))
+                    members.slots.borrow().values().any(child)
                 }
                 _ => i.origin().is_some_and(test),
             },
-            Self::Masked(m) => m.inner.any_records(test),
-            Self::Picked(p) => p.source.any_records(test),
-            Self::Scattered(s) => s.inner.any_records(test),
-            Self::Stitched(s) => s.sources.iter().any(|leaf| leaf.any_records(test)),
-            Self::Dated(d) => !std::ptr::eq(d.active(), d.raw()) && d.active().any_records(test),
+            Self::Masked(m) => child(&m.inner),
+            Self::Picked(p) => child(&p.source),
+            Self::Scattered(s) => child(&s.inner),
+            Self::Stitched(s) => s.sources.iter().any(child),
+            Self::Dated(d) => !std::ptr::eq(d.active(), d.raw()) && child(d.active()),
             _ => false,
         }
     }
@@ -556,22 +725,52 @@ impl<'a> Leaf<'a> {
     // containing record. No row shells, presence probes or typed gathers
     // are needed when every source exposes the exact stored field.
     pub(crate) fn stored_member(&self, path: &str) -> Option<Self> {
+        self.route_member(path, MemberUse::Value)
+    }
+
+    pub(crate) fn route_member(&self, path: &str, usage: MemberUse) -> Option<Self> {
+        let route = |source: &Self| source.route_member(path, usage);
         Some(match self {
-            Self::Object(object) => object.stored_member(path)?,
-            Self::Masked(mask) => Self::masked(mask.inner.stored_member(path)?, &mask.mask),
-            Self::Picked(pick) => pick.source.stored_member(path)?.select(&pick.positions),
-            Self::Scattered(scattered) => Self::scattered(
-                scattered.inner.stored_member(path)?,
-                scattered.positions.clone(),
-                scattered.rows,
-            ),
+            Self::Object(object) => object.stored_member(path, usage)?,
+            Self::Masked(mask) => Self::masked(mask.inner.route_member(path, usage)?, &mask.mask),
+            Self::Picked(pick) => {
+                route(&pick.source)?.select_as(&pick.positions, &pick.occurrences)
+            }
+            Self::Scattered(scattered) => {
+                let field = route(&scattered.inner)?;
+                // Expanding a nested weave to every outer row would
+                // discard the sparse issue's coordinates.
+                if field.contains_stitch() {
+                    if usage == MemberUse::Length {
+                        return None;
+                    }
+                    return Some(Self::scattered(
+                        field,
+                        scattered.positions.clone(),
+                        scattered.rows,
+                    ));
+                }
+                // The immutable parent already proved the ordering.
+                Self::ordered_scatter(field, scattered.positions.clone(), scattered.rows)
+            }
             Self::Stitched(stitched) => {
+                if let Some(rows) = &stitched.record_rows {
+                    let record = stitched.sources[0].route_member(path, usage)?;
+                    return Some(Self::masked(record, rows));
+                }
                 let sources = stitched
                     .sources
                     .iter()
-                    .map(|source| source.stored_member(path))
+                    .map(route)
                     .collect::<Option<Vec<_>>>()?;
-                Self::stitched(sources, stitched.located.clone())
+                if usage == MemberUse::Length && sources.iter().any(Self::contains_stitch) {
+                    return None;
+                }
+                Self::routed(
+                    sources,
+                    stitched.located.clone(),
+                    stitched.occurrences.clone(),
+                )
             }
             _ => return None,
         })
@@ -579,11 +778,17 @@ impl<'a> Leaf<'a> {
 
     // Uniform selections share one descriptor, including scattered parents.
     pub(crate) fn base(&self) -> Option<&Self> {
-        match self {
-            Self::Masked(m) => m.inner.base(),
-            Self::Picked(p) => p.source.base(),
-            Self::Scattered(s) => s.inner.base(),
+        match self.physical_base()? {
             Self::Dated(d) => d.dense().base(),
+            source => Some(source),
+        }
+    }
+
+    pub(super) fn physical_base(&self) -> Option<&Self> {
+        match self {
+            Self::Masked(m) => m.inner.physical_base(),
+            Self::Picked(p) => p.source.physical_base(),
+            Self::Scattered(s) => s.inner.physical_base(),
             Self::Stitched(_) => None,
             _ => Some(self),
         }
@@ -598,11 +803,104 @@ impl<'a> Leaf<'a> {
             Self::Picked(p) => p.source.origin(p.positions.at(row)),
             Self::Scattered(s) => s.inner.origin(s.positions.binary_search(&row).ok()?),
             Self::Stitched(s) => {
-                let (piece, at) = s.located[row];
+                let (piece, at) = s.located.at(row);
                 s.sources[piece].origin(at)
             }
             _ => Some((self, row)),
         }
+    }
+
+    // Only present cells may be replaced this way. Absent slots and
+    // untouched rows still use the source's presence and receiver identity.
+    pub(crate) fn replace_present(&self, rows: usize, cells: Vec<(usize, Variable)>) -> Self {
+        if cells.len() == rows && cells.iter().enumerate().all(|(i, (row, _))| i == *row) {
+            return Self::Any(cells.into_iter().map(|(_, value)| value).collect());
+        }
+        self.overlay_rows(rows, cells.into_iter())
+    }
+
+    // Nullable records and earlier captures already have an item route.
+    // A borrowed route owns no occurrences, so reuse its pieces and patch
+    // the copied coordinates directly. Keep real gathers and projected
+    // paths intact even when their current physical keys are injective.
+    pub(crate) fn overlay_rows(
+        &self,
+        rows: usize,
+        cells: impl Iterator<Item = (usize, Variable)>,
+    ) -> Self {
+        let borrowed = match self {
+            Self::Stitched(prior) if matches!(prior.occurrences, Occurrences::Borrowed) => {
+                Some(prior.parts())
+            }
+            _ => None,
+        };
+        let (mut sources, mut locations) = match borrowed {
+            Some((prior, Locations::Dense(at))) if at.len() == rows => {
+                let mut sources = Vec::with_capacity(prior.len() + 1);
+                sources.extend_from_slice(prior);
+                (sources, at.clone())
+            }
+            _ => {
+                let mut sources = Vec::with_capacity(2);
+                sources.push(self.clone());
+                (sources, (0..rows).map(|row| (0, row)).collect())
+            }
+        };
+        let piece = sources.len();
+        let routes = Rc::make_mut(&mut locations);
+        let values = cells
+            .enumerate()
+            .map(|(i, (row, value))| {
+                routes[row] = (piece, i);
+                value
+            })
+            .collect();
+        sources.push(Self::Any(values));
+        Self::overlay(sources, locations)
+    }
+
+    pub(crate) fn overlay(sources: Vec<Self>, located: Rc<[(usize, usize)]>) -> Self {
+        if sources.iter().any(Self::can_lend) {
+            Self::routed(sources, Locations::Dense(located), Occurrences::Borrowed)
+        } else {
+            Self::stitched(sources, located)
+        }
+    }
+
+    pub(crate) fn nullable_record(record: Self, live: Rc<[u64]>) -> Self {
+        let located = (0..record.len())
+            .map(|row| {
+                if Bits::get(&live, row) {
+                    (0, row)
+                } else {
+                    (1, 0)
+                }
+            })
+            .collect();
+        Self::route(
+            vec![record, Self::nulls(1)],
+            Locations::Dense(located),
+            Occurrences::Borrowed,
+            Some(live),
+        )
+    }
+
+    // A physical permutation can still omit the primary occurrence of a
+    // repeated pick. Only discard simple picks covered in full. The
+    // physical identity test below then proves that each was injective.
+    fn complete_rejoin(&self, pieces: &[Self]) -> bool {
+        if !self.can_lend() || pieces.iter().all(|piece| self.same(piece)) {
+            return true;
+        }
+        let mut rows = 0usize;
+        for piece in pieces {
+            match piece {
+                Self::Picked(pick) if pick.direct_from(self) => {}
+                _ => return false,
+            }
+            rows = rows.saturating_add(piece.len());
+        }
+        rows == self.len()
     }
 
     pub fn stitched(sources: Vec<Leaf<'a>>, located: Rc<[(usize, usize)]>) -> Leaf<'a> {
@@ -615,6 +913,7 @@ impl<'a> Leaf<'a> {
                 sources[source].origin(row)
             {
                 if base.len() == located.len()
+                    && base.complete_rejoin(&sources)
                     && located.iter().enumerate().all(|(expected, &(piece, row))| {
                         sources[piece]
                             .origin(row)
@@ -626,33 +925,59 @@ impl<'a> Leaf<'a> {
                 }
             }
         }
-        let (sources, located) = if sources.iter().any(Self::contains_stitch) {
-            let mut ids = ahash::HashMap::default();
-            let mut flat = Vec::new();
-            let mut missing = None;
-            let positions = located
-                .iter()
-                .map(|&(piece, row)| {
-                    let Some((leaf, at)) = sources[piece].origin(row) else {
-                        return *missing.get_or_insert_with(|| {
-                            flat.push(Self::missing());
-                            (flat.len() - 1, 0)
+        // Flattening a nested weave discards its owning coordinates.
+        // A piece can lend a receiver *after* this view was created.
+        // Keep the original piece whenever it could lend a receiver.
+        let (sources, located) =
+            if sources.iter().any(Self::contains_stitch) && !sources.iter().any(Self::can_lend) {
+                let mut ids = ahash::HashMap::default();
+                let mut flat = Vec::new();
+                let mut missing = None;
+                let positions = located
+                    .iter()
+                    .map(|&(piece, row)| {
+                        let Some((leaf, at)) = sources[piece].origin(row) else {
+                            return *missing.get_or_insert_with(|| {
+                                flat.push(Self::missing(1));
+                                (flat.len() - 1, 0)
+                            });
+                        };
+                        let index = *ids.entry(std::ptr::from_ref(leaf)).or_insert_with(|| {
+                            flat.push(leaf.clone());
+                            flat.len() - 1
                         });
-                    };
-                    let index = *ids.entry(std::ptr::from_ref(leaf)).or_insert_with(|| {
-                        flat.push(leaf.clone());
-                        flat.len() - 1
-                    });
-                    (index, at)
-                })
-                .collect();
-            (flat, positions)
-        } else {
-            (sources, located)
-        };
+                        (index, at)
+                    })
+                    .collect();
+                (flat, positions)
+            } else {
+                (sources, located)
+            };
+        let plain = sources.iter().any(Self::plain_lists);
+        Self::routed(
+            sources,
+            Locations::Dense(located),
+            Occurrences::weave(plain),
+        )
+    }
+
+    pub(super) fn routed(sources: Vec<Self>, located: Locations, occurrences: Occurrences) -> Self {
+        Self::route(sources, located, occurrences, None)
+    }
+
+    fn route(
+        sources: Vec<Self>,
+        located: Locations,
+        occurrences: Occurrences,
+        record_rows: Option<Rc<[u64]>>,
+    ) -> Self {
         Leaf::Stitched(Rc::new(Stitched {
             sources,
             located,
+            occurrences,
+            structural: OnceCell::new(),
+            plain: OnceCell::new(),
+            record_rows,
             dense: OnceCell::new(),
         }))
     }
@@ -660,13 +985,41 @@ impl<'a> Leaf<'a> {
     fn source(&self, row: usize) -> Option<(&Leaf<'a>, usize)> {
         match self {
             Leaf::Stitched(stitched) => {
-                let &(piece, at) = stitched.located.get(row)?;
+                let (piece, at) = stitched.located.get(row)?;
                 Some((stitched.sources.get(piece)?, at))
             }
             Leaf::Picked(picked) => {
                 (row < picked.positions.len()).then(|| (&picked.source, picked.positions.at(row)))
             }
             _ => Some((self, row)),
+        }
+    }
+
+    // Raw conversion can observe an existing shell, but never creates
+    // one in a different view's directory. In particular, an independent
+    // gather cannot fall through to the source's lent array.
+    pub(super) fn selected_value(&self, row: usize, mut path: OccurrencePath) -> Variable {
+        let Some((base, at)) = path.extend(self, row) else {
+            return Variable::Null;
+        };
+        match base {
+            Self::List(list) => path.lent(list, at).unwrap_or_else(|| list.materialize(at)),
+            Self::Object(object) if object.plain_lists() => object.materialize_with(at, |field| {
+                if field.plain_lists() {
+                    field.selected_value(at, path.clone())
+                } else {
+                    field.materialize(at)
+                }
+            }),
+            Self::Dated(date) => {
+                let value = date.active().selected_value(at, path);
+                if std::ptr::eq(date.active(), date.raw()) {
+                    date.convert(at, &value).unwrap_or(value)
+                } else {
+                    value
+                }
+            }
+            _ => base.materialize(at),
         }
     }
 
@@ -679,12 +1032,15 @@ impl<'a> Leaf<'a> {
                 .positions
                 .binary_search(&row)
                 .map_or(Variable::Null, |at| s.inner.materialize(at)),
+            Leaf::Picked(_) | Leaf::Stitched(_) if self.plain_lists() => {
+                self.selected_value(row, OccurrencePath::default())
+            }
             Leaf::Picked(_) | Leaf::Stitched(_) => self
                 .source(row)
                 .map_or(Variable::Null, |(leaf, at)| leaf.materialize(at)),
             Leaf::Records(records) => records.materialize(row),
             Leaf::Object(object) => object.materialize(row),
-            Leaf::List(list) => list.materialize(row),
+            Leaf::List(list) => list.lent(row).unwrap_or_else(|| list.materialize(row)),
             Leaf::Dated(dated) => dated.materialize(row),
             Leaf::Input(input) => super::materialize_native(input.column, row),
             Leaf::Typed(array) => super::materialize_native(array.column(), row),
@@ -803,22 +1159,14 @@ impl<'a> Leaf<'a> {
         }
     }
 
-    // Inspect the physical sources of a selection without gathering its
-    // payloads or materializing record rows.
-    pub(crate) fn any_storage(&self, test: fn(Column<'_>) -> bool) -> bool {
+    // A composed pick or weave can own a list independently of its
+    // source. This probe is local to the selection, without descending
+    // into the sources that the storage walk visits separately.
+    pub(crate) fn lent_selection(&self) -> bool {
         match self {
-            // A descriptor check must not resolve foreign scalar buffers
-            // when a single row is probing a shared argument.
-            Leaf::Input(input) => test(input.column),
-            Leaf::Any(_) | Leaf::Typed(_) => test(self.materialize_column()),
-            Leaf::Masked(masked) => masked.inner.any_storage(test),
-            Leaf::Scattered(scattered) => scattered.inner.any_storage(test),
-            Leaf::Picked(picked) => picked.source.any_storage(test),
-            Leaf::Stitched(stitched) => stitched.sources.iter().any(|s| s.any_storage(test)),
-            Leaf::Records(records) => records.fields.iter().any(|(_, f, _)| f.any_storage(test)),
-            Leaf::Object(object) => object.fields().any(|(_, f)| f.any_storage(test)),
-            Leaf::Dated(dated) => dated.active().any_storage(test),
-            Leaf::List(list) => list.child.any_storage(test),
+            Leaf::Picked(p) => p.occurrences.active() == Some(true) && self.plain_lists(),
+            Leaf::Stitched(s) => s.occurrences.active() == Some(true) && self.plain_lists(),
+            _ => false,
         }
     }
 
@@ -856,11 +1204,126 @@ impl<'a> Leaf<'a> {
         if matches!(
             self.base(),
             Some(Self::Records(_) | Self::List(_) | Self::Object(_))
-        ) {
+        ) || self.routed_container()
+        {
             return None;
         }
         let column = self.materialize_column();
         (!matches!(column.values, Values::Any(_)) || self.stable_cells()).then_some(column)
+    }
+
+    // A borrowed issue can see a shell lent before or after it was
+    // built. Inspect the actual gather directories, never its own cache.
+    pub(crate) fn has_lent_list(&self) -> bool {
+        match self {
+            Self::Masked(m) => m.inner.has_lent_list(),
+            Self::Scattered(s) => s.inner.has_lent_list(),
+            Self::List(list) => list.has_lent_cells(),
+            Self::Object(o) => o.plain_lists() && o.fields().any(|(_, leaf)| leaf.has_lent_list()),
+            Self::Dated(d) => d.active().has_lent_list(),
+            Self::Picked(p) => p
+                .occurrences
+                .active()
+                .unwrap_or_else(|| p.source.has_lent_list()),
+            Self::Stitched(s) => s
+                .occurrences
+                .active()
+                .unwrap_or_else(|| s.sources.iter().any(Self::has_lent_list)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn exposed_lists(&self) -> bool {
+        self.plain_lists() && self.has_lent_list()
+    }
+
+    // Only for rows proved free of live handles (or replaced in an
+    // overlay). Their first Lane loan can still happen *after* capture.
+    // Rebuild just the paths to list directories, including through item
+    // domains. Keep buffers and coordinates, never a mutable shell cache.
+    pub(in crate::compiled) fn fresh_lists(&self) -> Option<Self> {
+        match self {
+            Self::List(list) => Some(List::packed(
+                list.child
+                    .fresh_lists()
+                    .unwrap_or_else(|| list.child.clone()),
+                list.offsets.clone(),
+                list.parents.clone(),
+            )),
+            Self::Records(records) if records.receivers().any(|(_, f, _)| f.can_lend()) => records
+                .map_fields(|field, _| field.fresh_lists().unwrap_or(field))
+                .map(|next| Self::Records(Rc::new(next))),
+            Self::Object(object) if object.receivers().any(Self::can_lend) => {
+                object.map_fields(|field| field.fresh_lists().unwrap_or(field))
+            }
+            Self::Masked(m) => Some(Self::masked(m.inner.fresh_lists()?, &m.mask)),
+            Self::Scattered(s) => Some(Self::ordered_scatter(
+                s.inner.fresh_lists()?,
+                s.positions.clone(),
+                s.rows,
+            )),
+            Self::Picked(p) => Some(p.source.fresh_lists()?.select(&p.positions)),
+            Self::Stitched(s) => {
+                let mut changed = None;
+                for (i, source) in s.sources.iter().enumerate() {
+                    if let Some(next) = source.fresh_lists() {
+                        changed.get_or_insert_with(|| s.sources.clone())[i] = next;
+                    }
+                }
+                let sources = changed?;
+                let occurrences = match &s.occurrences {
+                    Occurrences::Borrowed => Occurrences::Borrowed,
+                    _ => Occurrences::weave(sources.iter().any(Self::plain_lists)),
+                };
+                Some(Self::route(
+                    sources,
+                    s.located.clone(),
+                    occurrences,
+                    s.record_rows.clone(),
+                ))
+            }
+            Self::Dated(d) => {
+                let next = d.active().fresh_lists()?;
+                Some(d.snapshot(|_| next))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn plain_row(&self, row: usize, lend: bool) -> Option<Variable> {
+        let mut path = OccurrencePath::default();
+        let (mut base, mut at) = path.extend(self, row)?;
+        while let Self::Dated(date) = base {
+            let source = if lend { date.dense() } else { date.active() };
+            (base, at) = path.extend(source, at)?;
+        }
+        let Self::List(list) = base else { return None };
+        path.list(list, at, lend)
+    }
+
+    pub(crate) fn lent_row(&self, row: usize) -> Option<Variable> {
+        self.plain_row(row, false)
+    }
+
+    // Dense promotion is still a read of these logical occurrences.
+    // Preserve presence independently of whether a value is null.
+    fn dense_lists(&self) -> Self {
+        let rows = self.len();
+        if matches!(self, Self::Stitched(_)) {
+            crate::compiled::census::Census::domain("woven cells", rows, 0);
+        }
+        let values = Self::Any(
+            (0..rows)
+                .map(|row| {
+                    self.plain_row(row, true)
+                        .unwrap_or_else(|| self.materialize(row))
+                })
+                .collect(),
+        );
+        match self.presence(rows) {
+            Some(mask) if !Bits::full(&mask, 0, rows) => Self::masked(values, &mask.into()),
+            _ => values,
+        }
     }
 
     fn dense(&self, positions: &[usize]) -> Leaf<'a> {
@@ -873,7 +1336,7 @@ impl<'a> Leaf<'a> {
                     return Leaf::typed(Array::gather(&column, positions));
                 }
                 let mut array =
-                    Array::from_values(positions.iter().map(|&i| self.materialize(i)).collect());
+                    Array::from_values(positions.iter().map(|&at| self.materialize(at)).collect());
                 let valid = Bits::gather(&self.validity(self.len()), positions);
                 if !Bits::full(&valid, 0, positions.len()) {
                     array.valid = Some(valid);
@@ -885,9 +1348,8 @@ impl<'a> Leaf<'a> {
                 None => Leaf::Any(positions.iter().map(|&i| records.materialize(i)).collect()),
             },
             Leaf::Dated(dated) => dated.dense().dense(positions),
-            Leaf::List(list) => Leaf::Any(positions.iter().map(|&i| list.materialize(i)).collect()),
-            Leaf::Object(object) => {
-                Leaf::Any(positions.iter().map(|&i| object.materialize(i)).collect())
+            Leaf::List(_) | Leaf::Object(_) => {
+                Leaf::Any(positions.iter().map(|&i| self.materialize(i)).collect())
             }
             Leaf::Picked(picked) => {
                 let composed: Vec<usize> =
@@ -895,9 +1357,7 @@ impl<'a> Leaf<'a> {
                 picked.source.dense(&composed)
             }
             Leaf::Stitched(stitched) => {
-                let located = positions
-                    .iter()
-                    .map(|&row| stitched.located.get(row).copied());
+                let located = positions.iter().map(|&row| stitched.located.get(row));
                 Leaf::typed(ColumnBuilder::woven(&stitched.sources, located))
             }
         }
@@ -909,6 +1369,7 @@ impl<'a> Leaf<'a> {
         }
         if matches!(self, Leaf::Any(_) | Leaf::Records(_) | Leaf::List(_))
             || self.reconstructs_object()
+            || self.routed_container()
         {
             return None;
         }
@@ -926,28 +1387,86 @@ impl<'a> Leaf<'a> {
     }
 
     pub fn indexed(&self, positions: &Rc<[usize]>, codes: Option<Rc<[i32]>>) -> Leaf<'a> {
-        self.select_with(Positions::Rows(positions.clone()), codes)
+        self.select_with(
+            Positions::Rows(positions.clone()),
+            codes,
+            Occurrences::gather(self.plain_lists()),
+        )
     }
 
     pub fn select(&self, positions: &Positions) -> Self {
-        self.select_with(positions.clone(), None)
+        self.select_as(positions, &Occurrences::gather(self.plain_lists()))
     }
 
-    fn select_with(&self, positions: Positions, codes: Option<Rc<[i32]>>) -> Self {
+    // Moving item coordinates across a container boundary must retain
+    // the child's existing occurrences, including previously lent arrays.
+    pub(super) fn rebase_items(&self, positions: &Positions) -> Self {
+        self.select_as(positions, &Occurrences::Borrowed)
+    }
+
+    pub(crate) fn borrow_rows(&self, positions: &Rc<[usize]>) -> Self {
+        self.select_with(
+            Positions::Rows(positions.clone()),
+            None,
+            Occurrences::Borrowed,
+        )
+    }
+
+    pub(crate) fn select_as(&self, positions: &Positions, occurrences: &Occurrences) -> Self {
+        self.select_with(positions.clone(), None, occurrences.clone())
+    }
+
+    // A caller subset borrows rows. Only stored views encountered on
+    // the way to the physical record can define their own occurrences.
+    pub(crate) fn selected_source(
+        &self,
+        selected: Option<&Rc<[usize]>>,
+        mut mask: impl FnMut(&[u64], usize, Option<&Positions>),
+    ) -> (&Self, Option<Positions>, Occurrences) {
+        let mut source = self;
+        let mut positions = selected.cloned().map(Positions::Rows);
+        let mut occurrences = Occurrences::Borrowed;
+        loop {
+            match source {
+                Self::Masked(view) => {
+                    mask(&view.mask, view.inner.len(), positions.as_ref());
+                    source = &view.inner;
+                }
+                Self::Picked(view) => {
+                    let (at, mode) = match &positions {
+                        Some(outer) => view.compose(outer, &occurrences),
+                        None => (view.positions.clone(), view.occurrences.clone()),
+                    };
+                    positions = Some(at);
+                    occurrences = mode;
+                    source = &view.source;
+                }
+                _ => return (source, positions, occurrences),
+            }
+        }
+    }
+
+    fn select_with(
+        &self,
+        positions: Positions,
+        codes: Option<Rc<[i32]>>,
+        mut occurrences: Occurrences,
+    ) -> Self {
         crate::compiled::census::Census::movement("gather view", positions.len(), 0);
         // Keep ranges intact through further projections. Point selections
         // over a range still touch only the requested items.
         let (source, positions, codes) = match self {
-            Leaf::Picked(picked) => (
-                picked.source.clone(),
-                positions.through(&picked.positions),
-                None,
-            ),
+            Leaf::Picked(picked) => {
+                let (positions, mode) = picked.compose(&positions, &occurrences);
+                occurrences = mode;
+                (picked.source.clone(), positions, None)
+            }
             _ => (self.clone(), positions, codes),
         };
         Leaf::Picked(Rc::new(Picked {
             source,
             positions,
+            occurrences,
             codes: codes
                 .map(|keys| OnceCell::from(Some(keys)))
                 .unwrap_or_default(),
@@ -979,12 +1498,22 @@ impl<'a> Leaf<'a> {
                         picked.positions.len(),
                         0,
                     );
-                    picked.source.dense(picked.positions.dense())
+                    if picked.source.plain_lists() {
+                        self.dense_lists()
+                    } else {
+                        picked.source.dense(picked.positions.dense())
+                    }
                 })
                 .materialize_column(),
             Leaf::Stitched(stitched) => stitched
                 .dense
-                .get_or_init(|| self.dense(&(0..stitched.located.len()).collect::<Vec<_>>()))
+                .get_or_init(|| {
+                    if self.plain_lists() {
+                        self.dense_lists()
+                    } else {
+                        self.dense(&(0..stitched.located.len()).collect::<Vec<_>>())
+                    }
+                })
                 .materialize_column(),
             Leaf::Records(records) => Column::new(Values::Any(records.dense())),
             Leaf::Object(object) => Column::new(Values::Any(object.dense())),
@@ -1009,7 +1538,7 @@ impl<'a> Leaf<'a> {
             }
             Leaf::Records(records) => !records.valid(row),
             Leaf::Object(_) => false,
-            Leaf::List(list) => !Bits::get(&list.valid, row),
+            Leaf::List(list) => !Bits::get(list.parents.spans(), row),
             Leaf::Input(input) => input.column.null(row),
             _ => ColumnBuilder::null_at(&self.materialize_column(), row),
         }
@@ -1082,6 +1611,8 @@ impl<'a> Leaf<'a> {
                     .validity
                     .or_else(|| input.column.resolved_validity())
                     .and_then(|_| picked.selected_validity().map(|bits| bits.to_vec())),
+                Leaf::Records(records) => Some(picked.positions.gather(records.presence())),
+                Leaf::List(list) => Some(picked.positions.gather(list.parents.presence())),
                 source => source
                     .presence(source.len())
                     .map(|bits| picked.positions.gather(&bits)),
@@ -1094,8 +1625,8 @@ impl<'a> Leaf<'a> {
             Leaf::Input(input) => input
                 .validity()
                 .map(|(bits, offset)| Bits::window(bits, offset, rows)),
-            Leaf::Records(records) => Some(Bits::window(records.validity(), 0, rows)),
-            Leaf::List(list) => Some(Bits::window(&list.valid, 0, rows)),
+            Leaf::Records(records) => Some(Bits::window(records.presence(), 0, rows)),
+            Leaf::List(list) => Some(Bits::window(list.parents.presence(), 0, rows)),
             Leaf::Any(_) | Leaf::Typed(_) | Leaf::Object(_) => None,
         }
     }
@@ -1145,8 +1676,8 @@ impl<'a> Leaf<'a> {
                 Some((_, usize::MAX)) => true,
                 _ => input.column.valid(row),
             },
-            Leaf::Records(records) => Bits::get(records.validity(), row),
-            Leaf::List(list) => Bits::get(&list.valid, row),
+            Leaf::Records(records) => Bits::get(records.presence(), row),
+            Leaf::List(list) => Bits::get(list.parents.presence(), row),
             Leaf::Any(_) | Leaf::Typed(_) | Leaf::Object(_) => true,
         }
     }
@@ -1183,7 +1714,7 @@ impl<'a> Leaf<'a> {
                     && column.len() >= input.rows
             }
             Leaf::Records(records) => Bits::full(records.validity(), 0, records.rows),
-            Leaf::List(list) => Bits::full(&list.valid, 0, self.len()),
+            Leaf::List(list) => Bits::full(list.parents.spans(), 0, self.len()),
             Leaf::Dated(dated) => dated.raw().dense_values(),
             _ => false,
         }
@@ -1257,12 +1788,13 @@ impl<'a> Leaf<'a> {
                     .map(|leaf| leaf.valued(leaf.len()))
                     .collect();
                 Bits::of(rows, |row| {
-                    stitched.located.get(row).is_some_and(|&(piece, at)| {
+                    stitched.located.get(row).is_some_and(|(piece, at)| {
                         parts.get(piece).is_some_and(|bits| Bits::get(bits, at))
                     })
                 })
             }
-            Leaf::Records(_) | Leaf::List(_) => Bits::of(rows, |row| !self.null(row)),
+            Leaf::Records(records) => Bits::window(records.validity(), 0, rows),
+            Leaf::List(list) => Bits::window(list.parents.spans(), 0, rows),
             Leaf::Object(_) => Bits::ones(rows),
             Leaf::Typed(typed) if matches!(typed.values, Store::Coded { .. }) => {
                 let Store::Coded { codes, .. } = &typed.values else {

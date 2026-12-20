@@ -1,7 +1,7 @@
 //! Lane hint keys are not read sites. An indexed load, for example, can
 //! read "xs" but request only the type of "xs[].price". Resolve these
 //! paths against the expression's compact input order once.
-use super::{layout, Descriptor, HashMap, Key};
+use super::{layout, HashMap, ItemLayout, Key};
 use crate::compiled::census::Census;
 use smallvec::SmallVec;
 use zen_expression::lane::{Column, Columns, Kind, Values};
@@ -22,6 +22,7 @@ struct ListHints {
     input: usize,
     item: Item,
     site: layout::Site<Hints>,
+    mixed: Option<Box<[(usize, usize)]>>,
 }
 
 // Field names, unlike column ordinals, belong to the *current* struct
@@ -78,32 +79,78 @@ impl Plan {
                     input,
                     item,
                     site: layout::Site::default(),
+                    mixed: None,
                 })
                 .collect(),
         }
+    }
+
+    // Mixed item directories always expose exactly the packed field
+    // order. Their immediate columns can change kind on each issue.
+    // Containers inside dynamic cells have no typed child descriptors.
+    pub fn with_mixed(mut self, packed: &[Option<super::Packed>]) -> Self {
+        for list in &mut self.lists {
+            let Some(plan) = packed.get(list.input).and_then(Option::as_ref) else {
+                continue;
+            };
+            if plan.mixed.is_some() {
+                list.mixed = Some(
+                    plan.read
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, name)| {
+                            let (_, field) = list.item.fields.get(name)?;
+                            Some((slot, field.hint?))
+                        })
+                        .collect(),
+                );
+            }
+        }
+        self
     }
 
     pub fn signature<'d>(
         &self,
         columns: &Columns<'_>,
         kinds: &mut Signature,
-        descriptor: impl Fn(usize) -> Option<&'d Descriptor>,
+        descriptor: impl Fn(usize) -> Option<ItemLayout<'d>>,
     ) {
         kinds.clear();
         kinds.resize(self.width, Kind::Dyn);
         for &(hint, index) in &self.direct {
             kinds[hint] = columns[index].1.kind();
         }
-        for ListHints { input, item, site } in &self.lists {
+        for ListHints {
+            input,
+            item,
+            site,
+            mixed,
+        } in &self.lists
+        {
             let Some(child) = columns[*input].1.items() else {
                 continue;
             };
-            // Small descriptors are cheaper to inspect than to index. Do
-            // not attach plans to temporary gathers or alternate views.
-            if !item.fields.is_empty()
-                && matches!(child.values, Values::Struct { fields, .. } if fields.len() > 4)
-            {
-                if let Some(descriptor) = descriptor(*input) {
+            let layout = match child.values {
+                Values::Struct { fields, .. }
+                    if !item.fields.is_empty() && (mixed.is_some() || fields.len() > 4) =>
+                {
+                    descriptor(*input)
+                }
+                _ => None,
+            };
+            match (layout, child.values) {
+                (Some(ItemLayout::Mixed), Values::Struct { fields, .. }) => {
+                    let slots = mixed.as_deref().expect("linked mixed item hints");
+                    Census::domain("Lane mixed field kinds", slots.len(), 0);
+                    for &(slot, hint) in slots {
+                        kinds[hint] = fields[slot].1.kind();
+                    }
+                }
+                // Immutable, wide lists can share both positions and kinds.
+                (Some(ItemLayout::Immutable(descriptor)), Values::Struct { fields, .. })
+                    if fields.len() > 4 =>
+                {
                     let hints = descriptor.item_hints(site, || {
                         layout::count("Lane item hints bound", 1);
                         let mut hints = Hints::new();
@@ -113,10 +160,9 @@ impl Plan {
                     for &(i, kind) in hints.iter() {
                         kinds[i] = kind;
                     }
-                    continue;
                 }
+                _ => item.bind(child, &mut |i, kind| kinds[i] = kind),
             }
-            item.bind(child, &mut |i, kind| kinds[i] = kind);
         }
     }
 }
@@ -162,6 +208,7 @@ impl Item {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiled::runtime::Descriptor;
     use zen_expression::lane::Dictionary;
 
     #[test]
@@ -191,7 +238,9 @@ mod tests {
             });
             let columns = Columns::new(1).column("xs", list);
             layout::record();
-            plan.signature(&columns, &mut kinds, |_| Some(descriptor));
+            plan.signature(&columns, &mut kinds, |_| {
+                Some(ItemLayout::Immutable(descriptor))
+            });
             assert_eq!(kinds.as_slice(), &[kind]);
             assert_eq!(
                 layout::counts().contains(&("Lane item hints bound", 1)),

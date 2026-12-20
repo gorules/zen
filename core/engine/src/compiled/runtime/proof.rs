@@ -78,7 +78,7 @@ impl<C> Op<C> {
             }
             Self::Lookup(table) => {
                 for cell in table
-                    .inputs
+                    .inputs()
                     .iter()
                     .chain(table.rules.iter().flat_map(|r| &r.tests))
                     .flatten()
@@ -106,6 +106,16 @@ impl<C> Op<C> {
 
 impl<C> Action<C> {
     pub(crate) fn resolve_history(&mut self) {
+        // A selector, predicate or table cell feeds another operation;
+        // only an expression result can be a transparent root return.
+        if matches!(self.history.selector, HistoryRead::ReturnedRoot) {
+            self.history.selector = HistoryRead::Whole;
+        }
+        if matches!(self.history.body, HistoryRead::ReturnedRoot)
+            && !matches!(self.op, Op::Compute(_))
+        {
+            self.history.body = HistoryRead::Whole;
+        }
         // History analysis records root shape observations as an empty
         // field set. A proven field-only read cannot see the injected key.
         // Discharge this for the entire scope, never just one table cell.
@@ -139,12 +149,174 @@ impl<C> Action<C> {
     }
 }
 
+// A patch can retain a previous equal value, including the aliases of its
+// visible siblings. Comparing a stripped copy instead could change which
+// receiver wins. Prove absence on the actual parent AND item layouts.
+struct Vacant {
+    fields: Arc<[Key]>,
+    site: layout::Site<bool>,
+}
+
+impl Vacant {
+    fn new(fields: Arc<[Key]>) -> Self {
+        Self {
+            fields,
+            site: Default::default(),
+        }
+    }
+
+    fn admits(&self, data: &Data<'_>) -> bool {
+        *self.site.bind(&data.fields, || {
+            data.root().is_none()
+                && data.fields.record_layout()
+                && self
+                    .fields
+                    .iter()
+                    .all(|key| data.fields.within(key).is_none())
+        })
+    }
+}
+
+// A root returned inside a graph result still has its full $nodes until
+// the last caller. Propagate a second, public return convention only over
+// single-source copies and terminal calls. Ordinary callers of the same
+// function, validation, intermediate readers and traces use the full plan.
+pub(super) struct RootReturn {
+    pub dst: Slot,
+    fields: Arc<[Key]>,
+    patch: Option<(Vacant, Option<Vacant>)>,
+    operand: plan::History,
+}
+
+impl RootReturn {
+    pub fn derive(
+        steps: &[LinkedStep],
+        mut result: Slot,
+        known: &[Option<effects::Effects>],
+    ) -> Option<Box<Self>> {
+        use plan::History;
+        let mut prefix = steps;
+        let terminal = loop {
+            let (step, rest) = prefix.split_last()?;
+            prefix = rest;
+            let a = &step.action;
+            if a.dst != result || a.gate.is_some() || a.history.selector.needed() {
+                return None;
+            }
+            if !matches!(a.op, Op::Copy) {
+                break step;
+            }
+            if a.select.is_some() || a.map.is_some() || a.publish != Publish::default() {
+                return None;
+            }
+            result = match step.plan.input {
+                plan::Input::Join(src, _) | plan::Input::Sink(src, _) => src,
+                _ => return None,
+            };
+        };
+        let action = &terminal.action;
+        if !action.history.body.whole()
+            || prefix
+                .iter()
+                .any(|s| s.action.history.needed() || matches!(s.action.op, Op::Validate(_)))
+            || action
+                .map
+                .as_ref()
+                .is_some_and(|m| m.name.is_some() || m.singleton)
+        {
+            return None;
+        }
+        let (operand, fields): (_, Arc<[Key]>) = match &action.op {
+            Op::Compute(c)
+                if matches!(action.history.body, HistoryRead::ReturnedRoot)
+                    && !c.outputs.is_empty()
+                    && terminal.proof.detached_history =>
+            {
+                // Keep the injected key even on an irregular scope. This
+                // shadows a user $nodes without converting a scalar to a record.
+                (History::KeyOnly, Arc::from(c.outputs.as_slice()))
+            }
+            Op::Call(id) => {
+                let child = known[id.0].as_ref()?.root_return.as_ref()?;
+                // If the child may encounter its own collision, retain
+                // inherited versions until that layout has been checked.
+                let history = if child.retain() {
+                    History::Inherit
+                } else {
+                    History::None
+                };
+                (history, child.fields.clone())
+            }
+            _ => return None,
+        };
+        let mapped = action.map.is_some();
+        let published: Arc<[Key]> = match &action.publish.path {
+            Some(path) => Arc::from([path.clone()]),
+            None if mapped => Arc::from([]),
+            None => fields.clone(),
+        };
+        let patch = if action.publish.mode == Write::Patch {
+            let plain = |keys: &[Key]| !keys.is_empty() && keys.iter().all(|k| DotPath::plain(k));
+            if !plain(&published) || mapped && !plain(&fields) {
+                return None;
+            }
+            Some((
+                Vacant::new(published.clone()),
+                mapped.then(|| Vacant::new(fields)),
+            ))
+        } else {
+            None
+        };
+        Some(Box::new(Self {
+            dst: action.dst,
+            fields: published,
+            patch,
+            operand,
+        }))
+    }
+
+    pub fn retain(&self) -> bool {
+        self.patch.is_some() || matches!(self.operand, plan::History::Inherit)
+    }
+
+    pub fn bind(
+        &self,
+        dst: Slot,
+        parent: &Data<'_>,
+        domain: Option<&Domain<'_>>,
+    ) -> Option<&plan::History> {
+        if self.dst != dst {
+            return None;
+        }
+        if let Some((root, items)) = &self.patch {
+            if !root.admits(parent)
+                || items
+                    .as_ref()
+                    .is_some_and(|guard| domain.is_none_or(|domain| !guard.admits(&domain.items)))
+            {
+                return None;
+            }
+        }
+        Some(&self.operand)
+    }
+}
+
 // Eligibility for direct member stores. This never proves independence of
 // the actual rows. Promotion still needs the dynamic shape and alias check.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Member {
     path: Key,
     name: Key,
+    peers: Peers,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Peers {
+    None,
+    Fields,
+    // Enhanced operand snapshots include the whole list as it existed
+    // after earlier ordinals. A field-only Lane read cannot satisfy that.
+    Observed,
 }
 
 // The promotion pass gets the selected receiver itself. A cached field
@@ -165,7 +337,7 @@ impl<'a> MemberInput<'_, 'a> {
     }
 
     pub fn open(self, group: Option<&Rc<[usize]>>) -> Option<Domain<'a>> {
-        let picked = group.map(|rows| self.source.pick(rows));
+        let picked = group.map(|rows| self.source.borrow_rows(rows));
         let source = picked.as_ref().unwrap_or(self.source);
         if !source
             .base()
@@ -191,17 +363,53 @@ impl<'a> MemberInput<'_, 'a> {
             false,
             Some(target),
         );
-        (domain.independent() && invalid.is_empty() && domain.items.nulls.is_none())
-            .then_some(domain)
+        (domain.independent() && invalid.is_empty()).then_some(domain)
     }
 }
 
 impl Member {
-    fn derive(step: &Step, access: &effects::Access) -> Option<Self> {
+    fn derive(step: &Step, access: &mut effects::Access, columns: bool) -> Option<Self> {
         let a = &step.action;
         let map = a.map.as_ref()?;
         let name = map.name.as_deref()?;
-        if !map.singleton
+        // A peer read uses the published collection, not the current
+        // item's local name. Every site for that operand must consume
+        // disjoint fields. Even one whole-item load, opaque result or
+        // overlapping write requires the original ordered convention.
+        let observes = |key: &str| {
+            key.is_empty()
+                || DotPath::within(name, key)
+                || map.owner.as_ref().is_some_and(|(owner, _)| {
+                    DotPath::tail(key, name).is_some_and(|p| DotPath::overlaps(owner, p))
+                })
+        };
+        let mut peers = Peers::None;
+        let mut visible = false;
+        a.op.expressions(|p, escapes| {
+            for (slot, key) in p.reads().enumerate() {
+                visible |= observes(key);
+                if DotPath::overlaps(&map.path, key) {
+                    peers = Peers::Fields;
+                    visible |= key != map.path.as_ref()
+                        || escapes && !p.scalar()
+                        || !p
+                            .item_fields(slot)
+                            .is_some_and(|fields| access.disjoint_items(map, fields));
+                }
+            }
+        });
+        for key in step.observation.operands().into_iter().flatten() {
+            visible |= observes(key);
+            if peers != Peers::None && key == &map.path {
+                peers = Peers::Observed;
+            } else {
+                visible |= DotPath::overlaps(&map.path, key);
+            }
+        }
+        if visible
+            || !columns
+            || peers != Peers::None && (!DotPath::plain(name) || DotPath::overlaps(name, &map.path))
+            || !map.singleton
             || a.select.is_some()
             || !matches!(
                 a.op,
@@ -226,32 +434,32 @@ impl Member {
             || access.writes.iter().any(|write| {
                 write.tree
                     || write.path != map.path
-                        && !DotPath::tail(&write.path, &map.path).is_some_and(DotPath::plain)
+                        && !DotPath::tail(&write.path, &map.path).is_some_and(|key| {
+                            // A collection publication is separate from a
+                            // store. Every peer-visible store must belong
+                            // to the named item we checked above.
+                            DotPath::plain(key)
+                                && (peers == Peers::None
+                                    || access.items.iter().any(|w| w.path.as_ref() == key))
+                        })
             })
         {
+            access.ordered |= peers != Peers::None;
             return None;
         }
-        // This checks whole items and their parents, including a synthetic
-        // owner read by a later cell or by enhanced observation.
-        let observes = |key: &str| {
-            key.is_empty()
-                || DotPath::within(name, key)
-                || DotPath::overlaps(&map.path, key)
-                || map.owner.as_ref().is_some_and(|(owner, _)| {
-                    DotPath::tail(key, name).is_some_and(|p| DotPath::overlaps(owner, p))
-                })
-        };
-        let mut visible = step
-            .observation
-            .operands()
-            .into_iter()
-            .flatten()
-            .any(|key| observes(key));
-        a.op.expressions(|p, _| visible |= p.reads().any(observes));
-        (!visible).then(|| Self {
+        Some(Self {
             path: map.path.clone(),
             name: map.name.as_ref().unwrap().clone(),
+            peers,
         })
+    }
+
+    pub fn peers(&self) -> bool {
+        self.peers != Peers::None
+    }
+
+    pub fn ordered(&self, enhanced: bool) -> bool {
+        enhanced && self.peers == Peers::Observed
     }
 
     pub fn path(&self) -> &Key {
@@ -262,7 +470,18 @@ impl Member {
         &self.name
     }
 
+    pub fn projectable(&self, parent: &Data<'_>) -> bool {
+        DotPath::plain(self.name())
+            && parent.root().is_none()
+            && parent.nulls.is_none()
+            && parent.tracking.is_none()
+            && parent.fields.record_layout()
+    }
+
     pub fn slot(&self, parent: &Data<'_>) -> Option<usize> {
+        if self.peers() && !self.projectable(parent) {
+            return None;
+        }
         let slot = parent.fields.first_slot(&self.path)?;
         // Reads choose the last exact occurrence. Stores choose the
         // first one or write through an existing ancestor. Require the
@@ -285,6 +504,7 @@ impl Member {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Issue {
     Ordinary,
+    Conditional,
     Candidate,
     Composable,
 }
@@ -297,6 +517,23 @@ enum Issue {
 pub(super) struct Recollect(Key);
 
 impl Recollect {
+    // A scalar publication can replace a field, but cannot export an item
+    // handle or write through the list. Check the original computations too:
+    // a layout collision can issue a fused patch as separate stages.
+    pub fn consumer(op: &Instruction) -> bool {
+        let scalar = |step: &LinkedStep| {
+            step.proof.columns()
+                && step.proof.repeatable
+                && matches!(&step.action.op, Op::Compute(c)
+                    if c.program.scalar() && !c.outputs.is_empty()
+                        && c.outputs.iter().all(|key| DotPath::plain(key)))
+        };
+        op.step.action.gate.is_none()
+            && op.step.retain.is_empty()
+            && scalar(&op.step)
+            && op.stages().iter().all(scalar)
+    }
+
     pub fn derive(step: &LinkedStep) -> Option<Self> {
         let a = &step.action;
         let map = a.map.as_ref()?;
@@ -340,6 +577,9 @@ pub(super) struct Operation {
     issue: Issue,
     pub member: Option<Member>,
     pub repeatable: bool,
+    // Lane snapshots every output before exporting it. No local or
+    // shared store can observe an alias to the borrowed history.
+    pub detached_history: bool,
     // A subset of the caller can be bound even when ordered Lane execution
     // still needs a row scope. This excludes observation and the selector,
     // which live in different coordinates and are projected separately.
@@ -349,7 +589,7 @@ pub(super) struct Operation {
 impl Operation {
     pub fn derive(
         step: &Step,
-        access: &effects::Access,
+        access: &mut effects::Access,
         callee: Option<&effects::Effects>,
     ) -> Self {
         let a = &step.action;
@@ -357,30 +597,33 @@ impl Operation {
         let mut columns = a.select.is_none()
             && a.publish.path.is_none()
             && !a.history.needed()
-            && a.needs.is_empty()
             && step.shared.is_empty();
         let mut timeless = true;
+        let mut record = false;
         a.op.expressions(|p, _| {
             projectable &= p.projectable();
             columns &= p.columns().is_some();
             timeless &= p.repeatable();
+            record |= p.record_roots();
         });
         // A member store can read the pinned clock. Combining programs or
         // moving them into a different register schedule requires more.
-        let member = if columns {
-            Member::derive(step, access)
-        } else {
-            None
-        };
+        let member = Member::derive(step, access, columns && a.needs.is_empty());
         // Region relocation currently rewires lexical reads only. Keep
         // Root paths (and chained snapshots) as register issues.
         let issue = if !columns || !timeless || a.remember.is_some() {
             Issue::Ordinary
+        } else if !a.needs.is_empty() {
+            if record {
+                Issue::Ordinary
+            } else {
+                Issue::Conditional
+            }
         } else if matches!(&a.op, Op::Compute(c) if c.outputs.len() == 1
             && !c.outputs[0].is_empty() && !c.program.record_roots())
             && a.publish.mode != Write::Replace
             && !a.terminal
-            && (a.map.is_none() || member.is_some())
+            && (a.map.is_none() || member.as_ref().is_some_and(|m| !m.peers()))
             && a.src.direct().is_some()
         {
             Issue::Composable
@@ -406,6 +649,9 @@ impl Operation {
             member,
             projectable,
             repeatable,
+            detached_history: a.history.body.whole()
+                && matches!(&a.op, Op::Compute(c)
+                    if !c.program.mutable() && c.program.detached_outputs()),
         }
     }
 
@@ -414,7 +660,63 @@ impl Operation {
     }
 
     pub fn columns(&self) -> bool {
-        self.issue != Issue::Ordinary
+        matches!(self.issue, Issue::Candidate | Issue::Composable)
+    }
+}
+
+// A single first-hit choice may suspend between two register issues. A
+// common dependency still runs *after* the predicate, never before it.
+// Keep the original demand ordinal even for two groups naming one writer.
+// Distinct groups must still visit in order on their own surviving rows.
+#[derive(Clone)]
+pub(super) enum Continuation {
+    Common(Id),
+    ByArm(Box<[Option<usize>]>),
+}
+
+impl Continuation {
+    pub fn link(step: &LinkedStep) -> Option<Self> {
+        let action = &step.action;
+        let Op::Choose(choice) = &action.op else {
+            return None;
+        };
+        let key = choice.output.as_ref()?;
+        if step.proof.issue != Issue::Conditional
+            || !choice.first
+            || key.is_empty()
+            || step.access.writes.iter().any(|w| w.tree || &w.path != key)
+            || action.map.is_some()
+            || action.gate.is_some()
+            || !matches!(
+                step.plan.input,
+                plan::Input::Slot(_, plan::Ownership::Update)
+            )
+            || step.observation.full()
+            || step.plan.publication != plan::Publication::Assign
+        {
+            return None;
+        }
+        let mut arms = vec![None; choice.tests.len()];
+        for (group, need) in action.needs.iter().enumerate() {
+            if need.targets.len() != 1 {
+                return None;
+            }
+            for &condition in &need.any {
+                let Condition::Hit(i) = condition else {
+                    return None;
+                };
+                if arms.get_mut(i)?.replace(group).is_some() {
+                    return None;
+                }
+            }
+        }
+        if action.needs.len() == 1
+            && arms.iter().all(Option::is_some)
+            && choice.tests.iter().any(|test| matches!(test, Test::Always))
+        {
+            return Some(Self::Common(action.needs[0].targets[0]));
+        }
+        Some(Self::ByArm(arms.into()))
     }
 }
 
@@ -452,6 +754,11 @@ impl Schedule {
             let Some(member) = &step.proof.member else {
                 return Self::Generic;
             };
+            // Registers hold item-local versions until publication. A
+            // peer read must see prior stores through the parent list.
+            if member.peers() {
+                return Self::Generic;
+            }
             let fields = a.op.columns_written();
             return if !a.terminal
                 && matches!(a.src, Source::Slot(slot) if slot == a.dst)
@@ -682,7 +989,7 @@ impl Embedded {
             || s.action.history.needed()
             || !matches!(
                 s.plan.items,
-                plan::Items::Rows | plan::Items::Collect { borrow: true }
+                plan::Items::Rows | plan::Items::Collect(plan::ItemInput::Transfer)
             )
             || !matches!(s.plan.waves, plan::Waves::Together)
             || !matches!(s.plan.protection, plan::Protection::Read)

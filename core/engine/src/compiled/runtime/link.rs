@@ -26,8 +26,12 @@ impl Source {
 }
 
 impl LinkedStep {
-    pub(super) fn new(logical: Step, access: effects::Access, callee: Option<&Effects>) -> Self {
-        let proof = proof::Operation::derive(&logical, &access, callee);
+    pub(super) fn new(
+        logical: Step,
+        mut access: effects::Access,
+        callee: Option<&Effects>,
+    ) -> Self {
+        let proof = proof::Operation::derive(&logical, &mut access, callee);
         Self {
             plan: plan::Execution::link(&logical, &access, &proof),
             proof,
@@ -37,7 +41,7 @@ impl LinkedStep {
             observation: logical.observation,
             probes: Default::default(),
             access: Box::new(access),
-            forwarded: false,
+            dates: Default::default(),
             binding: bindings::Binding::None,
             remember_arms: Vec::new(),
             fork: None,
@@ -105,39 +109,32 @@ impl Function {
             size = size.max(step.action.dst.0 + 1);
             step.action.src.reads(|id| size = size.max(id.0 + 1));
         }
-        // A projection of unmodified input cannot acquire a new declared
-        // date. A switch without an output selects rows of the same
-        // parent, just like a copy. Validation, computes, multi-input
-        // joins and opaque calls break the proof.
-        let mut forwarded = vec![false; size];
-        forwarded[Slot::INPUT.0] = !effects.host && effects.writes.is_empty() && !effects.history;
+        let mut capture = true;
         for step in &mut body.steps {
-            step.plan.history.specialize(&effects, false);
+            step.plan
+                .history
+                .specialize(&effects, step.proof.detached_history);
             step.plan.selector_history.specialize(
                 &effects,
                 matches!(&step.action.select, Some(Selector::Path(_))),
             );
-            step.plan.save = plan::Save::link(&step.action, &effects);
+            // Even a guarded or traced return cannot inspect snapshots
+            // created after its sole history read. Trace events are separate.
+            if effects
+                .root_return
+                .as_ref()
+                .is_some_and(|r| r.dst == step.action.dst)
+            {
+                capture = false;
+            }
+            if capture {
+                step.plan.save = plan::Save::link(&step.action, &effects);
+            }
             // A single calculation has no later cell which could observe
             // a preceding write through the synthetic owner on dynamic rows.
             if step.proof.member.is_some() && step.composable().is_some() {
                 step.action.map.as_mut().unwrap().owner = None;
             }
-            let source = match step.plan.input {
-                plan::Input::Slot(src, _)
-                | plan::Input::Join(src, _)
-                | plan::Input::Arm(src, _, _) => forwarded[src.0],
-                _ => false,
-            } && step.action.needs.is_empty()
-                && !step.action.history.needed();
-            step.forwarded = source
-                && matches!(step.action.op, Op::Call(_))
-                && !matches!(step.action.select, Some(Selector::Expr(_)))
-                && step.action.map.as_ref().is_none_or(|m| m.name.is_none());
-            forwarded[step.action.dst.0] = source
-                && matches!(step.plan.view, plan::ResultView::Parent)
-                && step.access.writes.is_empty()
-                && step.action.publish == Publish::default();
         }
         let mut last = vec![0; size];
         for (at, step) in body.steps.iter().enumerate() {
@@ -415,6 +412,13 @@ impl Function {
         // Observation requirements were checked for every retained source.
         if step.action.map.is_some() && step.proof.member.is_none() {
             return None;
+        }
+        if let (Some(member), plan::Operands::Members(inputs)) =
+            (&step.proof.member, &mut step.plan.operands)
+        {
+            for stage in &steps[1..] {
+                inputs.observe(member, &stage.observation);
+            }
         }
         step.retain = retain;
         Some(step)

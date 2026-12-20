@@ -219,9 +219,35 @@ impl Probe {
         false
     }
 
+    fn members(&self, mut column: Column<'_>, depth: usize) -> Option<Box<[usize]>> {
+        let mut members = Vec::new();
+        for segment in &self.segments[depth + 1..] {
+            while let Values::Dict { values, .. } = column.values {
+                column = values.column();
+            }
+            let Values::Struct { fields, .. } = column.values else {
+                break;
+            };
+            let mut matching = fields
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, _))| *name == segment.as_ref());
+            let Some((index, (_, field))) = matching.next() else {
+                break;
+            };
+            // Ambiguous literal members still use the row validator.
+            if matching.next().is_some() {
+                return None;
+            }
+            members.push(index);
+            column = *field;
+        }
+        Some(members.into_boxed_slice())
+    }
+
     fn bind(&self, raw: &RawLayout<'_>, columns: &Columns<'_>, layers: &[ColumnSlot]) -> Route {
-        // Overlapping layers use row diagnostics. On disjoint paths there
-        // is at most one physical ancestor. If it is absent only the last
+        // Ancestor edits use row diagnostics. Repeated declarations of
+        // one path share a depth. If it is absent only the last
         // optional ancestor can make the remaining suffix unnecessary.
         let exact = self.prefixes.iter().enumerate().find_map(|(i, path)| {
             let slot = raw.first(path)?;
@@ -237,38 +263,21 @@ impl Probe {
             }
         });
         let read = if let Some((depth, slot)) = exact {
-            let mut members = Vec::new();
-            let mut column = slot.read(columns);
-            for segment in &self.segments[depth + 1..] {
-                while let Values::Dict { values, .. } = column.values {
-                    column = values.column();
-                }
-                let Values::Struct { fields, .. } = column.values else {
-                    break;
-                };
-                let mut matching = fields
+            if let Some(slots) = raw.repeated(&self.prefixes[depth]) {
+                let choices = slots
                     .iter()
-                    .enumerate()
-                    .filter(|(_, (name, _))| *name == segment.as_ref());
-                let Some((index, (_, field))) = matching.next() else {
-                    break;
-                };
-                // A decoded duplicate keeps the last present value. Row
-                // diagnostics handle that exceptional case in column order.
-                if matching.next().is_some() {
-                    return Route {
-                        parent,
-                        read: Read::Row,
-                    };
+                    .map(|&slot| (slot, self.members(slot.read(columns), depth)))
+                    .collect();
+                Read::Repeated { depth, choices }
+            } else if let Some(members) = self.members(slot.read(columns), depth) {
+                Read::Exact {
+                    slot,
+                    depth,
+                    members,
+                    last: depth == end,
                 }
-                members.push(index);
-                column = *field;
-            }
-            Read::Exact {
-                slot,
-                depth,
-                members: members.into_boxed_slice(),
-                last: depth == end,
+            } else {
+                Read::Row
             }
         } else {
             Read::Below(raw.below(&self.prefixes[end]).collect())
@@ -286,6 +295,10 @@ struct Route {
 
 enum Read {
     Row,
+    Repeated {
+        depth: usize,
+        choices: Box<[(ColumnSlot, Option<Box<[usize]>>)]>,
+    },
     Exact {
         slot: ColumnSlot,
         depth: usize,
@@ -304,7 +317,7 @@ impl Route {
                     .is_none_or(|(bits, offset)| Bits::full(bits, offset, columns.rows))
         };
         match &self.read {
-            Read::Row => false,
+            Read::Row | Read::Repeated { .. } => false,
             Read::Below(slots) => slots.iter().any(|slot| full(slot.read(columns))),
             Read::Exact { slot, last, .. } => {
                 let column = slot.read(columns);
@@ -334,6 +347,18 @@ impl Route {
         };
         let (mut column, mut depth, members) = match &self.read {
             Read::Row => return true,
+            Read::Repeated { depth, choices } => {
+                let Some((slot, members)) = choices
+                    .iter()
+                    .find(|(slot, _)| slot.read(columns).valid(row))
+                else {
+                    return absent();
+                };
+                let Some(members) = members else {
+                    return true;
+                };
+                (slot.read(columns), *depth, members)
+            }
             Read::Below(slots) => {
                 return !slots.iter().any(|slot| slot.read(columns).valid(row)) && absent();
             }

@@ -12,7 +12,7 @@ use crate::lane::ops::Ops;
 use crate::lane::output::Item;
 use crate::lane::program::{Kind, Load, LoadCall, Reg};
 use crate::lane::scaled::Scaled;
-use crate::lane::Bits;
+use crate::lane::{Bits, LengthInput, RecordBinding};
 use crate::variable::Variable;
 use crate::vm::VMError;
 use rust_decimal::Decimal;
@@ -140,6 +140,32 @@ impl Executor {
                 &RowContext::new(context, drawn.get()),
             )
         };
+        if !ctx.records.is_empty()
+            && c.args.is_empty()
+            && matches!(c.kind, FunctionKind::Internal(InternalFunction::Len))
+        {
+            if let Some(RecordBinding::Lengths(view)) = ctx.record(c.site) {
+                // No cumulative offsets or child column. Strict nulls,
+                // dates, strings and faults still use the normal overloads.
+                let mut object = None;
+                for lane in Lanes::of(active) {
+                    let row = ctx.base + f.rows[lane] as usize;
+                    let result = match view.length_input(row) {
+                        LengthInput::Items(n) => {
+                            f.write_num(c.dst, lane, Decimal::from(n));
+                            continue;
+                        }
+                        // Only the object's type is observable to Len.
+                        LengthInput::Object => {
+                            call(Arg::Var(object.get_or_insert_with(Variable::empty_object)))
+                        }
+                        LengthInput::Scalar(value) => call(Arg::of(&value)),
+                    };
+                    f.settle(c.dst, lane, result);
+                }
+                return;
+            }
+        }
         let column = ctx.column(c.site);
         if let Some(Some(col)) = column {
             let cheap = matches!(col.values, Values::Dict { .. })

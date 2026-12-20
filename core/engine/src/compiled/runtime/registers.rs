@@ -66,7 +66,7 @@ impl Arguments {
         selection: Option<&[usize]>,
         stage: usize,
         suppress: bool,
-    ) -> Vec<Leaf<'a>> {
+    ) -> kernel::Evaluation<'a> {
         kernel.evaluate(
             program,
             kernel::Inputs::Registers(file, self),
@@ -114,7 +114,10 @@ fn choose<'a>(
 ) -> Leaf<'a> {
     let mut hits = kernel::Hits::empty(true, file.rows);
     let prior = kernel.failures.count();
-    let at = active.map_or_else(|| (0..file.rows).collect(), |a| a.to_vec());
+    let at = active.map_or_else(
+        || (0..file.rows).collect(),
+        |a| kernel::Active::from_slice(a),
+    );
     let passes = kernel.route(
         choice,
         file.rows,
@@ -211,6 +214,9 @@ pub(super) struct Block {
     retain: HashMap<Key, Storage>,
     pub issues: Vec<Issue>,
     registers: usize,
+    // A sole replacing issue can target its final fields directly.
+    // A projected invocation still needs the linked subset of stores.
+    direct_return: bool,
     replace: bool,
     // From the last replacement onward, only insertion order and final
     // values escape. Earlier overwritten payloads need not stay resident.
@@ -225,8 +231,7 @@ pub(super) struct Block {
 pub(super) struct Members {
     pub proof: proof::Member,
     pub residual: bindings::Writer,
-    parents: bindings::Projection,
-    enhanced: bindings::Projection,
+    inputs: bindings::MemberInputs,
 }
 
 // Keep the exact offsets whose item fields passed admission. A plain
@@ -247,18 +252,15 @@ impl<'p, 'a> BoundMembers<'p, 'a> {
         let members = block.members.as_deref()?;
         // The proof covers one slot on the actual parent. A split must
         // keep its selection on that slot, including validity and offsets.
+        if !members.proof.projectable(parent) {
+            return None;
+        }
         let domain = members.proof.bind(parent)?.open(group)?;
-        let name = members.proof.name();
-        let imports = if enhanced {
-            &members.enhanced
-        } else {
-            &members.parents
-        };
-        let parents = imports.bind(parent, group);
+        let parents = members.inputs.fields(enhanced).bind(parent, group);
         let mut scope = if parents.fields.is_empty() {
-            domain.items.clone().prefix_fields(name, None)
+            domain.member_fields()
         } else {
-            domain.scope(&parents, name, None)
+            domain.member_scope(&parents, None)
         };
         let code = Code::local(&code[..block.issues.len()]);
         let block = BoundBlock::admit(block, code, &mut scope, None, plan::Ownership::Take, None)?;
@@ -356,8 +358,7 @@ impl Allocator {
                 self.plan.members = Some(Box::new(Members {
                     proof: member.clone(),
                     residual: Default::default(),
-                    parents: Default::default(),
-                    enhanced: Default::default(),
+                    inputs: Default::default(),
                 }));
             } else {
                 return false;
@@ -463,9 +464,12 @@ impl Allocator {
             && !self.plan.replace
             && op.fusion.is_some()
             && keys.iter().any(|k| !k.contains('.'));
+        // Nullable members commit only at valid ordinals. Link the
+        // original stage reads as well as the dense forwarding region.
+        let staged = guarded || self.plan.members.is_some() && op.fusion.is_some();
         self.plan.dotted_patch |= dotted_patch;
         for (i, key) in keys.iter().enumerate() {
-            if guarded {
+            if staged {
                 let Op::Compute(stage) = &op.stages()[i].action.op else {
                     unreachable!()
                 };
@@ -585,26 +589,31 @@ impl Allocator {
         }
         if let Some(member) = &mut self.plan.members {
             for key in self.plan.imports.keys() {
-                if !DotPath::under(key, member.proof.name()) {
-                    member.parents.add(key);
-                }
+                member.inputs.read(&member.proof, key);
             }
-            member.enhanced = member.parents.clone();
             if self.plan.scope_probes {
                 for source in outer.iter().flat_map(Instruction::sources) {
-                    for key in source.observation.operands().into_iter().flatten() {
-                        if !DotPath::under(key, member.proof.name()) {
-                            member.enhanced.add(key);
-                        }
-                    }
+                    member.inputs.observe(&member.proof, &source.observation);
                 }
             }
-            member.residual =
-                bindings::Writer::members(&member.proof, &member.parents, &member.enhanced);
+            member.residual = bindings::Writer::members(&member.proof, &member.inputs);
         }
         self.plan.inplace =
             outer[0].step.action.src.direct() == Some(outer.last().unwrap().step.action.dst);
+        self.plan.direct_return = self.plan.issues.len() == 1
+            && self.plan.replace
+            && !self.plan.repeated
+            && self.plan.members.is_none()
+            && self.plan.issues[0]
+                .observed
+                .iter()
+                .all(|fields| fields.is_empty());
+        // Replacing stores occupy the final contiguous register range.
+        // The input file need not reserve or initialize those return slots.
         self.plan.registers = self.last.len();
+        if self.plan.direct_return {
+            self.plan.registers -= self.plan.exports.len();
+        }
         for (i, (issue, op)) in self.plan.issues.iter_mut().zip(code.iter()).enumerate() {
             for (store, key) in issue
                 .outputs
@@ -842,7 +851,7 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
             }
         };
         let input = match selected {
-            Some(rows) => input.pick(rows),
+            Some(rows) => input.borrow_rows(rows),
             None if ownership.transfers() => std::mem::replace(input, Data::empty(0)),
             None => input.clone(),
         };
@@ -858,8 +867,13 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
         &self.input
     }
 
-    pub fn prepare_argument(&mut self, call: &bindings::Call, mapped: bool, normalized: bool) {
-        call.prepare(&mut self.input, mapped, normalized);
+    pub fn prepare_argument(
+        &mut self,
+        call: &bindings::Call,
+        mapped: bool,
+        dates: dates::Bound<'_>,
+    ) {
+        call.prepare(&mut self.input, mapped, dates);
     }
 
     pub fn into_input(self) -> Data<'a> {
@@ -876,6 +890,8 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
         host: &dyn Host,
         trace: bool,
         enhanced: bool,
+        projected: bool,
+        access: data::RowAccess<'_>,
         scratch: &mut Scratch<'a>,
     ) -> (Live<'p, 'a, 's>, Option<observation::Probes<'a>>) {
         if matches!(self.code.op(0).step.plan.input, plan::Input::Join(..)) {
@@ -921,7 +937,9 @@ impl<'p, 'a, 's> BoundBlock<'p, 'a, 's> {
         } else {
             None
         };
-        let live = self.block.open(self.code, self.input, plan, index, scratch);
+        let live = self.block.open(
+            self.code, self.input, plan, index, projected, access, scratch,
+        );
         (live, probes)
     }
 }
@@ -987,15 +1005,15 @@ struct MemberRead<'a> {
 }
 
 impl<'a> MemberRead<'a> {
-    fn read(&self, selected: Option<&Rc<[usize]>>) -> Leaf<'a> {
-        let source = selected.map(|at| self.source.pick(at));
-        let leaf = source.as_ref().unwrap_or(&self.source);
+    fn read(&self, selected: Option<&Rc<[usize]>>, usage: data::MemberUse) -> Leaf<'a> {
         let mut value = match &self.member {
             Some((path, start)) => {
+                let source = selected.map(|at| self.source.borrow_rows(at));
+                let leaf = source.as_ref().unwrap_or(&self.source);
                 Census::domain("register member rows", leaf.len(), 0);
-                Data::materialize_member(leaf, &path[*start..])
+                Data::bind_member(leaf, &path[*start..], usage)
             }
-            None => leaf.clone(),
+            None => self.source.operand_view(selected, usage),
         };
         if self.normalize {
             Census::domain("child argument rows normalized", value.len(), 0);
@@ -1009,12 +1027,20 @@ impl<'a> File<'a> {
     fn optional(&self, reg: Reg) -> Option<&Leaf<'a>> {
         self.values[reg.0].as_ref().or_else(|| {
             let member = self.members.get(&reg)?;
-            Some(member.dense.get_or_init(|| member.read(None)))
+            Some(
+                member
+                    .dense
+                    .get_or_init(|| member.read(None, data::MemberUse::Value)),
+            )
         })
     }
 
     pub fn get(&self, reg: Reg) -> &Leaf<'a> {
         self.optional(reg).expect("retired column register")
+    }
+
+    pub fn has_members(&self) -> bool {
+        !self.members.is_empty()
     }
 
     pub fn deferred(&self, reg: Reg) -> bool {
@@ -1025,11 +1051,16 @@ impl<'a> File<'a> {
                 .is_some_and(|m| m.dense.get().is_none())
     }
 
-    pub fn selected(&self, reg: Reg, at: &Rc<[usize]>) -> Leaf<'a> {
-        if self.deferred(reg) {
-            return self.members[&reg].read(Some(at));
+    pub fn projected(
+        &self,
+        reg: Reg,
+        selected: Option<&Rc<[usize]>>,
+        usage: data::MemberUse,
+    ) -> Leaf<'a> {
+        if (selected.is_some() || usage == data::MemberUse::Length) && self.deferred(reg) {
+            return self.members[&reg].read(selected, usage);
         }
-        self.get(reg).pick(at)
+        self.get(reg).operand_view(selected, usage)
     }
 
     fn retire(&mut self, reg: Reg) -> bool {
@@ -1065,23 +1096,30 @@ impl<'a> File<'a> {
         }
     }
 
-    fn import(&mut self, dst: Reg, key: &Key, data: &Data<'a>, read: &data::Read) {
+    fn import(
+        &mut self,
+        dst: Reg,
+        key: &Key,
+        data: &Data<'a>,
+        read: &data::Read,
+        access: data::RowAccess<'_>,
+    ) {
         match read {
             data::Read::Member(slot, start) => {
                 self.member(dst, data.fields[*slot].1.clone(), key.clone(), *start);
             }
-            _ => self.values[dst.0] = Some(data.borrowed_operand(key, read, None)),
+            _ => self.values[dst.0] = Some(data.borrowed_in(key, read, None, access)),
         }
     }
 
-    // Each register here is private to this invocation. A straight
-    // interval consumes its arguments. A branch borrows the handles
-    // into local versions so sibling masks cannot see normalization.
+    // Only candidate registers may need changing. A straight interval
+    // consumes them. A branch lends private versions for those operands
+    // so that sibling masks cannot see a conversion.
     fn enter(
         &mut self,
         args: &Arguments,
         _first: &LinkedStep,
-        normalized: bool,
+        dates: dates::Bound<'_>,
         rows: usize,
         strategy: &'static str,
     ) {
@@ -1089,41 +1127,39 @@ impl<'a> File<'a> {
         Census::domain(strategy, rows, 0);
         Census::domain("register child", rows, 0);
         Census::domain("call argument fields", count, 0);
-        if normalized {
-            Census::domain("call normalized view", count, 0);
-        } else {
-            Census::domain("call normalize fields", count, 0);
-            for reg in args.columns.iter() {
-                if self.deferred(*reg) {
-                    self.members.get_mut(reg).expect("bound argument").normalize = true;
-                    continue;
-                }
-                if self.values[reg.0].is_none() {
-                    self.values[reg.0] = Some(self.get(*reg).clone());
-                    self.members.remove(reg);
-                }
-                use crate::compiled::shred::Normalizer;
-                let value = self.values[reg.0].as_mut().expect("live call operand");
-                if rows < self.rows {
-                    if Normalizer::may_convert(value) {
-                        Census::domain("child argument rows deferred", rows, 0);
-                        Census::domain("child argument rows bypassed", self.rows - rows, 0);
-                        self.members.insert(
-                            *reg,
-                            MemberRead {
-                                source: self.values[reg.0].take().unwrap(),
-                                member: None,
-                                normalize: true,
-                                dense: Default::default(),
-                            },
-                        );
-                    }
-                    continue;
-                }
-                Census::domain("child argument rows normalized", rows, 0);
-                Normalizer::normalize(value);
+        dates.visit(count, |i| {
+            use crate::compiled::shred::Normalizer;
+            let reg = args.columns[i];
+            if self.deferred(reg) {
+                let member = self.members.get_mut(&reg).expect("bound argument");
+                member.normalize = Normalizer::may_convert(&member.source);
+                return member.normalize;
             }
-        }
+            if !Normalizer::may_convert(self.get(reg)) {
+                return false;
+            }
+            if self.values[reg.0].is_none() {
+                self.values[reg.0] = Some(self.get(reg).clone());
+                self.members.remove(&reg);
+            }
+            if rows < self.rows {
+                Census::domain("child argument rows deferred", rows, 0);
+                Census::domain("child argument rows bypassed", self.rows - rows, 0);
+                self.members.insert(
+                    reg,
+                    MemberRead {
+                        source: self.values[reg.0].take().unwrap(),
+                        member: None,
+                        normalize: true,
+                        dense: Default::default(),
+                    },
+                );
+            } else {
+                Census::domain("child argument rows normalized", rows, 0);
+                Normalizer::normalize(self.values[reg.0].as_mut().expect("live call operand"));
+            }
+            true
+        });
         #[cfg(test)]
         {
             let Op::Compute(c) = &_first.action.op else {
@@ -1148,6 +1184,7 @@ impl<'a> File<'a> {
         missing: Option<Reg>,
         registers: usize,
         index: Option<&bindings::Index>,
+        access: data::RowAccess<'_>,
         scratch: &mut Scratch<'a>,
     ) -> Self {
         let mut file = scratch.open(data.rows, registers);
@@ -1171,7 +1208,7 @@ impl<'a> File<'a> {
                 if !matches!(read, data::Read::Field(_)) && optional.contains(&reg) {
                     continue;
                 }
-                file.import(reg, key, data, read);
+                file.import(reg, key, data, read, access);
                 #[cfg(test)]
                 inspect::column(inspect::ColumnEvent::Bind(key.clone(), reg));
             }
@@ -1191,6 +1228,7 @@ pub(super) struct Live<'p, 'a, 's> {
     code: Code<'p>,
     index: Option<&'s mut bindings::Index>,
     file: File<'a>,
+    direct_return: bool,
     carry: Data<'a>,
     overwritten: smallvec::SmallVec<[(usize, Reg); 2]>,
     ranks: HashMap<Key, layout::Slots>,
@@ -1198,9 +1236,9 @@ pub(super) struct Live<'p, 'a, 's> {
 }
 
 impl<'a> Live<'_, 'a, '_> {
-    pub fn parts(&self, i: usize) -> usize {
-        if self.separate.binary_search(&i).is_ok() {
-            self.block.issues[i].stages.len()
+    pub fn parts(&self, i: usize, nullable_members: bool) -> usize {
+        if nullable_members || self.separate.binary_search(&i).is_ok() {
+            self.block.issues[i].stages.len().max(1)
         } else {
             1
         }
@@ -1236,16 +1274,24 @@ impl Block {
         data: Data<'a>,
         plan: Option<layout::Bound<Linear>>,
         index: Option<&'s mut bindings::Index>,
+        projected: bool,
+        access: data::RowAccess<'_>,
         scratch: &mut Scratch<'a>,
     ) -> Live<'p, 'a, 's> {
+        let extra = if self.direct_return && projected {
+            self.exports.len()
+        } else {
+            0
+        };
         let file = File::bind(
             &data,
             &self.operands,
             &self.imports,
             &self.optional,
             self.missing,
-            self.registers,
+            self.registers + extra,
             index.as_deref(),
+            access,
             scratch,
         );
         Census::movement("register block", file.rows, 0);
@@ -1255,6 +1301,7 @@ impl Block {
             debug_assert!(!self.replace && self.optional.is_empty());
             return Live {
                 file,
+                direct_return: false,
                 carry: data,
                 overwritten: Default::default(),
                 ranks: Default::default(),
@@ -1264,7 +1311,10 @@ impl Block {
                 index,
             };
         }
-        let mut carry = if self.replace {
+        let direct_return = self.direct_return && !projected;
+        let mut carry = if direct_return {
+            Data::from_fields(data.rows, Vec::with_capacity(self.exports.len()))
+        } else if self.replace {
             Data::empty(data.rows)
         } else {
             data
@@ -1291,6 +1341,7 @@ impl Block {
         }
         Live {
             file,
+            direct_return,
             carry,
             overwritten,
             ranks,
@@ -1346,13 +1397,13 @@ impl Block {
                     writes: outputs.iter().map(|s| s.reg).collect(),
                     rows: count,
                 });
-                (values, ending, active)
+                (values.columns(), ending, active)
             }
             (Programs::Choice(cells), Op::Choose(choice)) => {
                 Census::domain("register choice rows", count, 0);
                 let value = choose(cells, choice, file, kernel, active, domain, &mut observed);
                 // The disjoint-arm mapping already uses file coordinates.
-                (vec![value], false, None)
+                (kernel::Outputs::from_buf([value]), false, None)
             }
             _ => unreachable!("linked register kernel"),
         };
@@ -1371,6 +1422,9 @@ impl Block {
             }
             if kernel.trace && !compact {
                 observed.raw.push(value.clone());
+            }
+            if let Some(writable) = domain.and_then(Domain::writable) {
+                value = Leaf::masked(value, writable);
             }
             if ending && !key.contains('.') {
                 value = Data::field(None, &value);
@@ -1405,11 +1459,14 @@ impl Block {
                     slots.push((key.clone(), added.into()));
                 }
             }
-            file.values[store.reg.0] = Some(
-                store
-                    .record
-                    .bind(value, kernel.runner.active_packed_owner()),
-            );
+            let value = store
+                .record
+                .bind(value, kernel.runner.active_packed_owner());
+            if live.direct_return {
+                live.carry.fields.push((key.clone(), value));
+            } else {
+                file.values[store.reg.0] = Some(value);
+            }
         }
         if kernel.enhanced && !self.scope_probes && issue.observed.iter().any(|f| !f.is_empty()) {
             let stages = part.map_or(issue.observed.as_slice(), |n| &issue.observed[n..=n]);
@@ -1469,6 +1526,16 @@ impl Block {
     ) -> Data<'a> {
         let mut output = live.carry;
         let mut index = live.index;
+        if live.direct_return {
+            debug_assert!(demand.is_none() && index.is_none());
+            debug_assert_eq!(output.fields.len(), self.exports.len());
+            Census::domain("direct register return", output.fields.len(), 0);
+            Census::movement("register publish", output.fields.len(), 0);
+            #[cfg(test)]
+            inspect::column(inspect::ColumnEvent::Publish(output.fields.len()));
+            scratch.release(live.file);
+            return output;
+        }
         debug_assert!(!self.dotted_patch || index.is_some() || output.order.is_none());
         for (at, reg) in live.overwritten {
             *output.fields.leaf_mut(at) = live.file.take(reg);
@@ -1628,6 +1695,8 @@ impl Layout {
         data: &Data<'a>,
         header: Option<kernel::HeaderArgument<'_, 'a>>,
         checked: Option<&expression::Positions>,
+        index: Option<&bindings::Index>,
+        access: data::RowAccess<'_>,
     ) -> Option<&Arguments> {
         let args = self.programs.get(&program.lane().program().id)?;
         let mut positions = None;
@@ -1636,11 +1705,16 @@ impl Layout {
                 continue;
             }
             if file.values[reg.0].is_none() && !file.members.contains_key(&reg) {
+                if let Some(index) = index {
+                    file.values[reg.0] = Some(index.bind_field(data, program.key(i)));
+                    Census::domain("writer operand imports", 1, 0);
+                    continue;
+                }
                 let reads: &expression::Positions = match checked {
                     Some(checked) => checked,
                     None => positions.get_or_insert_with(|| program.positions(data)),
                 };
-                file.import(reg, program.key(i), data, &reads[i]);
+                file.import(reg, program.key(i), data, &reads[i], access);
             }
         }
         Some(args)
@@ -1650,6 +1724,189 @@ impl Layout {
 #[cfg(test)]
 mod access_tests {
     use super::*;
+
+    #[test]
+    fn member_lengths_follow_replacements_until_an_ordinary_read_lends_the_receiver() {
+        use inspect::ColumnEvent::Domain;
+        use serde_json::json;
+        use zen_expression::lane::{Column, LaneRunner, LengthInput, LengthView, Values};
+
+        let live = Variable::from(json!({"items":[0]}));
+        let mut file = Scratch::default().open(1, 1);
+        let reg = Reg(0);
+        file.member(reg, Leaf::Any(Rc::from([live.clone()])), "items".into(), 0);
+        fn lengths<'a>(file: &File<'a>) -> Leaf<'a> {
+            file.projected(Reg(0), None, data::MemberUse::Length)
+        }
+        assert_eq!(lengths(&file).materialize(0).to_value(), json!([0]));
+        live.dot_insert("items", json!([1, 2]).into());
+        assert_eq!(lengths(&file).materialize(0).to_value(), json!([1, 2]));
+        live.as_object().unwrap().borrow_mut().remove_str("items");
+        assert!(!lengths(&file).present_at(0));
+        let text = "2025-03-22T13:15:00+02:00";
+        live.dot_insert("items", zen_expression::DateValue::from_text(text).unwrap());
+        file.members.get_mut(&reg).unwrap().normalize = true;
+        assert_eq!(lengths(&file).materialize(0).to_value(), text);
+        live.dot_insert("items", json!([3]).into());
+        assert_eq!(lengths(&file).materialize(0).to_value(), json!([3]));
+        assert!(file.deferred(reg));
+
+        let values = Column::new(Values::I64(&[7]));
+        let items = Column::new(Values::List {
+            offsets: &[0, 1],
+            child: (&values).into(),
+        });
+        let fields = [("items", items)];
+        let parent = Column::new(Values::Struct {
+            fields: &fields,
+            len: 1,
+        });
+        let input = Column::new(Values::Dict {
+            keys: &[0, 0],
+            values: (&parent).into(),
+        });
+        let mut file = Scratch::default().open(2, 1);
+        file.member(reg, Leaf::input(input, 2), "items".into(), 0);
+        let _view = lengths(&file);
+        assert!(file.deferred(reg));
+        let arrays = file.get(reg);
+        // A raw materialize() decodes a detached native snapshot. The
+        // ordinary Lane operand lends only the rows this issue reaches.
+        let runner = LaneRunner::new();
+        let owner = runner.packed_owner();
+        inspect::record_columns();
+        let first = arrays.lane_rows(owner, Some(&[0]))[0].as_array().unwrap();
+        let opened = inspect::columns();
+        assert_eq!(
+            opened
+                .iter()
+                .filter(|event| matches!(event, Domain("irregular native list rows", 1)))
+                .count(),
+            1,
+            "{opened:?}"
+        );
+        first.borrow_mut().push(Variable::Null);
+        inspect::record_columns();
+        let projected = lengths(&file);
+        let view = projected.live_lengths(owner).expect("lent member");
+        assert!(matches!(view.length_input(0), LengthInput::Items(2)));
+        assert!(matches!(view.length_input(1), LengthInput::Items(1)));
+        let log = inspect::columns();
+        assert!(log.contains(&Domain("packed live lengths", 1)));
+        assert!(
+            !log.iter().any(|event| matches!(
+                event,
+                Domain(
+                    "native list materialized"
+                        | "irregular native list rows"
+                        | "packed object adapter",
+                    _
+                )
+            )),
+            "{log:?}"
+        );
+        let values = projected.lane_rows(owner, None);
+        assert_eq!(values[0].to_value(), json!([7, null]));
+        assert_eq!(values[1].to_value(), json!([7]));
+        assert!(Rc::ptr_eq(&values[0].as_array().unwrap(), &first));
+        assert!(Rc::ptr_eq(
+            &arrays.lane_rows(owner, Some(&[0]))[0].as_array().unwrap(),
+            &first
+        ));
+    }
+
+    #[test]
+    fn whole_register_imports_lend_children_in_borrowed_coordinates() {
+        use crate::compiled::leaf::Records;
+        use zen_expression::lane::LaneRunner;
+
+        let items = Leaf::Records(Rc::new(Records::new(
+            1,
+            vec![0, 1],
+            vec![1],
+            vec![("v".into(), Leaf::nulls(1), Rc::from([1]))],
+            None,
+        )))
+        .pick(&Rc::from([0, 0]));
+        let runner = LaneRunner::new();
+        let owner = runner.packed_owner();
+        let held = items.lane_rows(owner, None);
+        let second = held[1].as_array().unwrap();
+        second.borrow_mut().clear();
+        // A base plus locals cannot be represented by a borrowed record.
+        let input = Data::from_fields(
+            2,
+            vec![
+                (
+                    "".into(),
+                    Leaf::Any(Rc::from([
+                        Variable::empty_object(),
+                        Variable::empty_object(),
+                    ])),
+                ),
+                ("items".into(), items),
+            ],
+        );
+        let order = Rc::<[usize]>::from([1, 0, 1]);
+        let selected = input.borrow_rows(&order);
+        let mut file = Scratch::default().open(order.len(), 1);
+        let reg = Reg(0);
+        file.import(
+            reg,
+            &"".into(),
+            &selected,
+            &data::Read::Whole,
+            data::RowAccess::Lane(&runner),
+        );
+        for (i, &row) in order.iter().enumerate() {
+            let actual = file
+                .get(reg)
+                .materialize(i)
+                .dot("items")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            assert!(Rc::ptr_eq(&actual, &held[row].as_array().unwrap()));
+        }
+    }
+
+    #[test]
+    fn deferred_member_reads_borrow_the_original_selected_receiver() {
+        use crate::compiled::leaf::Records;
+        use zen_expression::lane::{LengthInput, LengthView};
+
+        let items = Leaf::Records(Rc::new(Records::new(
+            1,
+            vec![0, 1],
+            vec![1],
+            vec![("x".into(), Leaf::nulls(1), Rc::from([1]))],
+            None,
+        )))
+        .pick(&Rc::from([0, 0]));
+        let owner = Rc::new(());
+        let held = items.lane_rows(&owner, None);
+        let second = held[1].as_array().unwrap();
+        second.borrow_mut().clear();
+        let parent = Data::one("items".into(), items).history_object();
+        let mut file = Scratch::default().open(2, 1);
+        let reg = Reg(0);
+        file.member(reg, parent, "items".into(), 0);
+        let at = Rc::<[usize]>::from([1, 0, 1]);
+        let sizes = file.projected(reg, Some(&at), data::MemberUse::Length);
+        let view = sizes.live_lengths(&owner).unwrap();
+        assert!(matches!(view.length_input(0), LengthInput::Items(0)));
+        assert!(matches!(view.length_input(1), LengthInput::Items(1)));
+        assert!(matches!(view.length_input(2), LengthInput::Items(0)));
+        let field = file.projected(reg, Some(&at), data::MemberUse::Value);
+        let values = field.lane_rows(&owner, None);
+        for (i, &source) in at.iter().enumerate() {
+            assert!(Rc::ptr_eq(
+                &values[i].as_array().unwrap(),
+                &held[source].as_array().unwrap()
+            ));
+        }
+        assert!(file.deferred(reg));
+    }
 
     #[test]
     fn a_register_export_cannot_replace_two_occurrences_of_one_key() {

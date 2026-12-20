@@ -205,7 +205,9 @@ impl Member<'_> {
                 len: count,
             }),
             Source::Field(leaf) => {
-                let column = leaf.materialize_lane_column();
+                let column = leaf
+                    .object_column()
+                    .unwrap_or_else(|| leaf.materialize_lane_column());
                 let exact = column.validity.is_none_or(|(bits, at)| {
                     (0..count).all(|i| !Bits::get(&self.present, i) || Bits::get(bits, at + i))
                 });
@@ -231,5 +233,23 @@ impl Member<'_> {
         } else {
             Column::with_validity(values, &self.present, 0)
         }
+    }
+}
+
+impl Leaf<'_> {
+    // A merged member and an implicit dotted parent use the same struct
+    // view. Split ranks need a per-row key order. Stored receivers must
+    // remain opaque so reading another alias still returns the same handle.
+    pub(crate) fn object_column(&self) -> Option<Column<'_>> {
+        let Self::Object(object) = self else {
+            return None;
+        };
+        let group = object.comparison_group()?;
+        group.uniform().then(|| {
+            Column::new(Values::Struct {
+                fields: group.columns(object.rows()),
+                len: object.rows(),
+            })
+        })
     }
 }

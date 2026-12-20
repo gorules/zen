@@ -2,6 +2,7 @@
 //! are observation coordinates. Execution never resolves source definitions.
 mod bindings;
 mod data;
+mod dates;
 mod domain;
 mod effects;
 mod execute;
@@ -18,7 +19,7 @@ mod link;
 mod observation;
 mod plan;
 mod proof;
-pub(crate) use observation::Reader;
+pub(crate) use observation::{Reader, Written};
 mod registers;
 mod scratch;
 pub(crate) use flow::sequence;
@@ -26,13 +27,14 @@ pub(crate) mod lookup;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use data::{Data, Object};
+pub(crate) use data::{Data, MemberUse, Object, ObjectSlot};
 pub(crate) use domain::Domain;
 pub(crate) use execute::*;
 pub(crate) use expression::Expression;
 pub(crate) use kernel::Kernel;
 pub(crate) use layout::{
-    Bound as BoundLayout, ColumnSlot, Descriptor, InputSite, RawLayout, Site as LayoutSite,
+    Bound as BoundLayout, ColumnSlot, Descriptor, InputSite, ItemCache, ItemLayout, NativeRecord,
+    RawLayout, Site as LayoutSite,
 };
 
 use lookup::Lookup;
@@ -288,11 +290,14 @@ pub(crate) enum HistoryRead {
     None,
     Fields(Vec<Key>),
     Sites(Box<HistorySites>),
+    // Every reference exports the root intact. This still needs complete
+    // history unless the linked return path proves it will be stripped.
+    ReturnedRoot,
     Whole,
 }
 
 // A dynamic name can select any local site. The suffix it consumes is
-// independent of that name. Type inspection alone needs no sites.
+// independent of that name. Container type and null checks need no sites.
 #[derive(Clone, Default)]
 pub(crate) struct HistorySites {
     pub named: Vec<Key>,
@@ -329,7 +334,7 @@ impl HistoryRead {
     }
 
     pub fn whole(&self) -> bool {
-        matches!(self, Self::Whole)
+        matches!(self, Self::ReturnedRoot | Self::Whole)
     }
 
     pub fn injected(&self, path: &str) -> bool {
@@ -465,7 +470,7 @@ struct LinkedStep {
     proof: proof::Operation,
     plan: plan::Execution,
     memo: plan::Memo,
-    forwarded: bool,
+    dates: dates::Argument,
     inputs: Option<Arc<registers::Layout>>,
     binding: bindings::Binding,
     remember_arms: Vec<usize>,
@@ -580,7 +585,7 @@ pub(crate) struct Facts<'a> {
     pub hits: Vec<usize>,
     pub cells: Vec<(usize, usize)>,
     pub passes: Vec<u8>,
-    pub writes: Vec<(Key, Variable)>,
+    pub writes: Vec<(Key, Written)>,
     pub values: observation::Results<'a>,
     pub host: Option<Variable>,
     pub children: Children<'a>,

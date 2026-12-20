@@ -212,6 +212,24 @@ pub enum FetchProjection {
     NullTest,
 }
 
+/// A unary builtin that can observe a dense object through RecordView.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordQuery {
+    Keys,
+    Type,
+}
+
+impl RecordQuery {
+    pub(super) fn of(kind: &FunctionKind) -> Option<Self> {
+        use crate::functions::InternalFunction;
+        match kind {
+            FunctionKind::Internal(InternalFunction::Keys) => Some(Self::Keys),
+            FunctionKind::Internal(InternalFunction::Type) => Some(Self::Type),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Op {
     Const {
@@ -402,6 +420,17 @@ pub enum Op {
         site: u32,
     },
     LoadCall(Box<LoadCall>),
+    // A private source for a coalesced metadata call. A dense object
+    // answers directly at 'out'. Otherwise load 'dst' and run the original
+    // masked fallback and builtin, including all effects and fault sites.
+    GuardedRecord {
+        dst: Reg,
+        load: Load,
+        site: u32,
+        query: RecordQuery,
+        out: Reg,
+        skip: usize,
+    },
     EqAny {
         dst: Reg,
         a: Reg,
@@ -485,6 +514,7 @@ pub struct LoadCall {
     pub load: Load,
     pub site: u32,
     pub kind: FunctionKind,
+    pub query: Option<RecordQuery>,
     pub args: Box<[u32]>,
     pub guarded: bool,
     pub memo: u32,
@@ -737,8 +767,36 @@ impl Program {
     }
 
     pub fn scalar_outputs(&self) -> bool {
-        self.output_kinds()
+        if self
+            .output_kinds()
             .all(|kind| matches!(kind, Kind::Num | Kind::Bool | Kind::Str))
+        {
+            return true;
+        }
+        // A numeric register recycled after coalescing a dynamic value
+        // stays loose, and addition can also yield text. Neither binary
+        // instruction can return a receiver. Follow only unconditional
+        // copies of the final result, never a partial write or merge.
+        let &[out] = self.output_registers() else {
+            return false;
+        };
+        let mut result = match &self.layout {
+            Some(Layout::Value(reg)) => *reg,
+            Some(Layout::List(_) | Layout::Struct(_)) => return false,
+            None => out,
+        };
+        for step in self.steps.iter().rev() {
+            if step.mask != 0 {
+                return false;
+            }
+            match step.op {
+                Op::Snapshot { value } if value == result => {}
+                Op::Move { dst, src } if dst == result => result = src,
+                Op::Num { dst, .. } | Op::Binary { dst, .. } => return dst == result,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Report the logical result, including values forwarded through typed
@@ -781,6 +839,19 @@ impl Program {
                 continue;
             }
             let flag = match &self.steps[at].op {
+                Op::GuardedRecord {
+                    out, skip, query, ..
+                } => {
+                    // A rewrite inside the fallback must keep the jump
+                    // aligned with the same builtin and output register.
+                    debug_assert!(matches!(
+                        self.steps.get(at + *skip),
+                        Some(Step { mask, op: Op::Call { dst, kind, .. } })
+                            if *mask == self.steps[at].mask && dst == out
+                                && RecordQuery::of(kind) == Some(*query)
+                    ));
+                    continue;
+                }
                 Op::Fetch {
                     source: Some(_),
                     dst,
@@ -1124,5 +1195,53 @@ impl Program {
             })
             .max()
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lane::LaneProgram;
+
+    #[test]
+    fn scalar_binary_results_keep_their_dynamic_kinds() {
+        for source in [
+            "x + y",
+            "count(cart.items as p, p.n == null) + (item.n ?? 0)",
+        ] {
+            let mut code = LaneProgram::standard(source).unwrap().program().clone();
+            assert_eq!(code.output_kinds().next(), Some(Kind::Dyn), "{source}");
+            assert!(code.scalar_outputs(), "{source}");
+            let src = code.out;
+            code.out = code.regs;
+            code.regs += 1;
+            code.kinds.push(Kind::Dyn);
+            code.steps.push(Step {
+                mask: 0,
+                op: Op::Move { dst: code.out, src },
+            });
+            assert!(code.scalar_outputs());
+            code.steps.last_mut().unwrap().mask = 1;
+            assert!(!code.scalar_outputs());
+            code.steps.pop();
+            code.out = src;
+            code.steps.last_mut().unwrap().mask = 1;
+            assert!(!code.scalar_outputs());
+        }
+    }
+
+    #[test]
+    fn scalar_members_do_not_prove_a_scalar_export() {
+        for source in [
+            "x ?? 0",
+            "flag ? (x + y) : other",
+            "{sum: x + y}",
+            "[x + y]",
+        ] {
+            let plan = LaneProgram::standard(source).unwrap();
+            assert!(!plan.program().scalar_outputs(), "{source}");
+        }
+        let mixed = LaneProgram::compile_many(&[("raw", "x"), ("sum", "x + y")], false).unwrap();
+        assert!(!mixed.program().scalar_outputs());
     }
 }

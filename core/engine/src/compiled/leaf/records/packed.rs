@@ -1,10 +1,11 @@
-//! Lane receives one immutable item directory in the source coordinates.
-//! Parent picks change the offsets consulted by Lane, never the child
-//! payload, the order slots, or the visibility masks of individual keys.
+//! Lane borrows immutable item directories in source coordinates. Mixed
+//! structural and live items instead contribute just the selected spans
+//! to a temporary directory, preserving the logical parent coordinates.
 use super::nested::{Group, Member, Source};
 use super::{Bits, Column, Leaf, ListView, Records, Values};
 use crate::compiled::census::Census;
-use crate::compiled::runtime::{BoundLayout, Descriptor, LayoutSite};
+use crate::compiled::leaf::occurrence::{Coordinates, Identity, Path as OccurrencePath};
+use crate::compiled::runtime::{BoundLayout, Descriptor, ItemLayout, LayoutSite, ObjectSlot};
 use ahash::HashMap;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -164,11 +165,21 @@ impl NativePlan {
         while let Values::Dict { values, .. } = fields.values {
             fields = values.column();
         }
-        if !matches!(fields.values, Values::Struct { .. }) {
-            return Self::Direct;
-        }
-        if matches!(read.access(), PackedAccess::Shared | PackedAccess::Indexed) {
+        if read.access() == PackedAccess::Shared
+            || read.access() == PackedAccess::Indexed
+                && matches!(fields.values, Values::Struct { .. } | Values::List { .. })
+        {
             return Self::Receivers;
+        }
+        if !matches!(fields.values, Values::Struct { .. }) {
+            // A forwarded non-struct list still exposes the array. A
+            // field on a primitive or opaque item needs Lane's ordinary
+            // member rules, never a packed struct's field directory.
+            return if matches!(read.access(), PackedAccess::Forward(_)) {
+                Self::Receivers
+            } else {
+                Self::Direct
+            };
         }
         let root = Descriptor::default();
         let mut paths = Vec::new();
@@ -188,12 +199,16 @@ impl NativePlan {
                 });
             }
         }
+        // Even an all-direct projection needs the return binding when
+        // a sibling forwards the list. Otherwise Lane decodes a new array.
         if paths.is_empty() {
-            Self::Direct
+            if !matches!(read.access(), PackedAccess::Forward(_)) {
+                return Self::Direct;
+            }
         } else {
             Census::domain("native deep paths bound", paths.len(), 0);
-            Self::Columns(paths)
         }
+        Self::Columns(paths)
     }
 }
 
@@ -257,7 +272,8 @@ impl PackedView for NativeView<'_> {
 pub(crate) struct ProjectedItems {
     // The directory remains available for typed direct fields and folds.
     fields: Vec<(usize, Visibility)>,
-    // Only deep or reconstructed members need a separate read strategy.
+    // In site order, including immediate fields and missing keys. Even
+    // those can be shadowed by a live item on a later issue.
     paths: Vec<(u32, Path)>,
     receivers: bool,
     element_receivers: bool,
@@ -266,12 +282,21 @@ pub(crate) struct ProjectedItems {
 #[derive(Debug)]
 struct Path {
     fields: usize,
-    slots: Box<[usize]>,
+    // Keep the matched prefix even on a miss. A live receiver at any
+    // of these slots owns all remaining literal keys, including misses.
+    slots: Box<[MemberSlot]>,
     target: Target,
 }
 
 #[derive(Debug)]
+struct MemberSlot {
+    index: usize,
+    id: usize,
+}
+
+#[derive(Debug)]
 enum Target {
+    Direct,
     Missing,
     Column(Visibility),
     Native(Box<[usize]>, Visibility),
@@ -370,7 +395,10 @@ impl<'s, 'a> Field<'s, 'a> {
                 .map(|key| zen_types::path::DotPath::escape(key))
                 .collect::<Vec<_>>()
                 .join(".");
-            let (slot, field) = object.unique_field(&path)?;
+            let ObjectSlot::Stored(slot) = object.projected_slot(&path)? else {
+                return Some(Target::Missing);
+            };
+            let field = object.field_at(slot);
             if field.reconstructs(true) {
                 return None;
             }
@@ -390,6 +418,24 @@ impl<'s, 'a> Field<'s, 'a> {
             None => Target::Missing,
             Some(leaf) => Target::Native(leaf.slots.into_vec().into_boxed_slice(), leaf.mask),
         })
+    }
+}
+
+impl Path {
+    fn column<'s>(&'s self, records: &'s Records<'_>) -> Column<'s> {
+        let field = records.resolve(self);
+        let (column, mask) = match &self.target {
+            Target::Native(indices, mask) => (*native_column(field.column(), indices), mask),
+            Target::Stored(slot, mask) => {
+                let Value::Column(Leaf::Object(object)) = field.source else {
+                    unreachable!("linked structural field")
+                };
+                (object.field_at(*slot).materialize_lane_column(), mask)
+            }
+            Target::Column(mask) => (field.column(), mask),
+            _ => unreachable!("linked scalar path"),
+        };
+        mask.apply(column, field.present)
     }
 }
 
@@ -417,34 +463,50 @@ impl<'a> Records<'a> {
     // A missing member consumes the remaining literal suffix. A physical
     // payload consumes only its own prefix. Lane retains any remaining
     // string, key or index operations in their original order.
-    fn path(&self, keys: &[std::sync::Arc<str>]) -> Option<Path> {
-        let first = self.slot(&keys[0])?;
+    fn path(&self, keys: &[std::sync::Arc<str>]) -> Path {
+        let Some(first) = self.slot(&keys[0]) else {
+            return Path {
+                fields: keys.len(),
+                slots: Box::default(),
+                target: Target::Missing,
+            };
+        };
         let mut field = self.field(first);
+        let mut slots = vec![MemberSlot {
+            index: first,
+            id: field.id,
+        }];
         if !field.reconstructs() {
-            return None;
+            return Path {
+                fields: 1,
+                slots: slots.into_boxed_slice(),
+                target: Target::Direct,
+            };
         }
-        let mut slots = vec![first];
         for key in &keys[1..] {
             let Value::Group(group) = field.source else {
                 break;
             };
             let Some(index) = group.slot(key) else {
-                return Some(Path {
+                return Path {
                     fields: keys.len(),
-                    slots: Box::default(),
+                    slots: slots.into_boxed_slice(),
                     target: Target::Missing,
-                });
+                };
             };
-            slots.push(index);
             field = Field::from(&group.members[index]);
+            slots.push(MemberSlot {
+                index,
+                id: field.id,
+            });
         }
         if keys.len() > slots.len() {
             if let Some(target) = field.descendant(&keys[slots.len()..], self.count()) {
-                return Some(Path {
+                return Path {
                     fields: keys.len(),
                     slots: slots.into_boxed_slice(),
                     target,
-                });
+                };
             }
         }
         let target = if field.reconstructs() {
@@ -456,20 +518,20 @@ impl<'a> Records<'a> {
                 self.count(),
             ))
         };
-        Some(Path {
+        Path {
             fields: slots.len(),
             slots: slots.into_boxed_slice(),
             target,
-        })
+        }
     }
 
     fn resolve(&self, path: &Path) -> Field<'_, 'a> {
-        let mut field = self.field(path.slots[0]);
-        for &index in &path.slots[1..] {
+        let mut field = self.field(path.slots[0].index);
+        for slot in &path.slots[1..] {
             let Value::Group(group) = field.source else {
                 unreachable!("linked member")
             };
-            field = Field::from(&group.members[index]);
+            field = Field::from(&group.members[slot.index]);
         }
         field
     }
@@ -494,13 +556,13 @@ impl<'a> Records<'a> {
         let paths = read
             .paths()
             .iter()
-            .filter_map(|path| {
-                let target = self.path(&path.keys)?;
+            .map(|path| {
+                let target = self.path(&path.keys);
                 if matches!(target.target, Target::Receiver) {
                     receivers = true;
                     element_receivers |= path.element;
                 }
-                Some((path.site, target))
+                (path.site, target)
             })
             .collect();
         ProjectedItems {
@@ -512,21 +574,53 @@ impl<'a> Records<'a> {
     }
 }
 
+mod live;
+mod mixed;
+pub(crate) use mixed::MixedPlan;
+
 pub(crate) struct PackedList<'s, 'a> {
-    pub records: &'s Records<'a>,
-    projection: BoundLayout<ProjectedItems>,
     pub parents: ListParents<'s>,
+    directory: Directory<'s, 'a>,
     exposure: PackedAccess,
-    occurrences: Option<RefCell<HashMap<usize, usize>>>,
+}
+
+// A disposable mixed projection has no record descriptor or receiver
+// table. Its mutable values and Lane kinds belong only to this issue.
+enum Directory<'s, 'a> {
+    Stored(Stored<'s, 'a>),
+    Mixed(mixed::Columns<'s>),
+    Live(live::Directory<'s, 'a>),
+}
+
+struct Stored<'s, 'a> {
+    records: &'s Records<'a>,
+    projection: BoundLayout<ProjectedItems>,
+    source: &'s Leaf<'a>,
 }
 
 /// No reference to a child payload. Both record and value lists can
 /// lend their offsets without decoding item validity, fields or handles.
 pub(crate) struct ListParents<'s> {
-    offsets: &'s [i32],
-    keys: Option<Cow<'s, [i32]>>,
-    validity: Cow<'s, [u64]>,
+    offsets: Cow<'s, [i32]>,
+    keys: Option<Keys<'s>>,
+    validity: Option<Cow<'s, [u64]>>,
     selected_mask: Option<&'s [u64]>,
+}
+
+enum Keys<'s> {
+    Borrowed(&'s [i32]),
+    Owned(Vec<i32>),
+    Selected(mixed::Selected<'s>),
+}
+
+impl Keys<'_> {
+    fn slice(&self) -> &[i32] {
+        match self {
+            Self::Borrowed(keys) => keys,
+            Self::Owned(keys) => keys,
+            Self::Selected(selected) => selected.slice(),
+        }
+    }
 }
 
 // Captures belong to the immutable source version, across kernels and
@@ -535,7 +629,13 @@ pub(crate) struct ListParents<'s> {
 #[derive(Debug, Default)]
 pub(super) struct Aliases {
     owner: Weak<()>,
-    rows: HashMap<(usize, Option<usize>), Row>,
+    rows: HashMap<(usize, live::Duplicate), Row>,
+    // A sparse issue can reach just the second of two repeated rows.
+    // Retain the assignment across issues of that same selection.
+    selections: HashMap<Identity, live::Selection>,
+    // Several live runners may interleave on one immutable input.
+    // Only overlapping owners need another weak receiver directory.
+    parked: Vec<Aliases>,
 }
 
 #[derive(Debug, Default)]
@@ -744,8 +844,8 @@ impl Row {
     }
 }
 
-// A native item with repeated or empty labels, indirect dictionary
-// values or irregular list masks cannot be a unique field directory.
+// A native item with repeated or empty labels or indirect dictionary
+// values cannot be a unique field directory.
 // Decode just the active parent through Column's last-live semantics.
 // Like a packed list, only weak handles survive the kernel.
 #[derive(Debug)]
@@ -754,7 +854,107 @@ pub(crate) enum NativeReceivers<'a> {
     Decoded(Box<DecodedLists<'a>>),
     // A retained native parent can be read whole and through a projected
     // list. Bind only requested structural slots to this source version.
-    Members(Box<RefCell<HashMap<usize, Leaf<'a>>>>),
+    Members(Box<NativeMembers<'a>>),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NativeMembers<'a> {
+    whole: OnceCell<()>,
+    pub(in crate::compiled::leaf) slots: RefCell<HashMap<usize, Leaf<'a>>>,
+    pub(in crate::compiled::leaf) source: OnceCell<Coordinates>,
+    pub(in crate::compiled::leaf) conflicts: OnceCell<Box<HashMap<&'a str, Box<[usize]>>>>,
+}
+
+impl<'a> NativeMembers<'a> {
+    // Projected and whole reads must agree on the structural child's
+    // descriptor, including the innermost dictionary's logical keys.
+    pub(in crate::compiled::leaf) fn link(
+        &self,
+        input: &crate::compiled::leaf::Input<'a>,
+        slot: usize,
+        field: &'a Column<'a>,
+    ) -> Leaf<'a> {
+        if let Some(linked) = self.slots.borrow().get(&slot) {
+            return linked.clone();
+        }
+        let mut column = input.column;
+        let mut codes = None;
+        while let Values::Dict { keys, values } = column.values {
+            codes = Some(keys);
+            column = values.column();
+        }
+        let (source, extent) = match codes {
+            Some(keys) => (
+                Column::new(Values::Dict {
+                    keys,
+                    values: Dictionary::Column(field),
+                }),
+                keys.len(),
+            ),
+            None => (*field, input.rows),
+        };
+        input.structural_member(slot, source, extent)
+    }
+
+    // A dynamic scope may be the first consumer of a native parent.
+    // Link structural slots once. No child payload is read during binding.
+    fn complete(&self, input: &crate::compiled::leaf::Input<'a>) {
+        self.whole.get_or_init(|| {
+            use crate::compiled::leaf::{FieldLayers, NativeRows};
+            let mut column = input.column;
+            while let Values::Dict { values, .. } = column.values {
+                column = values.column();
+            }
+            let Values::Struct { fields, .. } = column.values else {
+                unreachable!("structural native parent")
+            };
+            for (slot, (_, field)) in fields.iter().enumerate() {
+                if NativeRows::structural(*field) {
+                    self.link(input, slot, field);
+                }
+            }
+            if fields.len() > 1 && !self.slots.borrow().is_empty() && self.conflicts.get().is_none()
+            {
+                FieldLayers::bind(fields.iter().map(|(name, _)| *name))
+                    .retain_conflicts(input, fields);
+            }
+        });
+    }
+
+    // The raw field mask lives at the target row. Its linked descriptor
+    // contains the last dictionary wrapper and takes the key's position
+    // instead. Use the same coordinates as Record::selected for a later
+    // whole-parent read or an indirect length projection.
+    pub(in crate::compiled::leaf) fn reached(
+        &self,
+        mut column: Column<'a>,
+        logical: usize,
+        path: &mut OccurrencePath,
+    ) -> Option<(&'a [(&'a str, Column<'a>)], usize, usize)> {
+        let mut row = logical;
+        let mut child = logical;
+        while let Values::Dict { values, .. } = column.values {
+            if !column.valid(row) {
+                return None;
+            }
+            child = row;
+            row = column.code(row)?;
+            column = values.column();
+            if matches!(column.values, Values::Dict { .. }) {
+                self.source.get_or_init(Default::default);
+            }
+        }
+        let Values::Struct { fields, .. } = column.values else {
+            return None;
+        };
+        if !column.valid(row) {
+            return None;
+        }
+        if let Some(source) = self.source.get() {
+            path.0.push((source.clone(), logical));
+        }
+        Some((fields, row, child))
+    }
 }
 
 impl<'a> NativeReceivers<'a> {
@@ -820,13 +1020,28 @@ impl<'s, 'a> Origin<'s, 'a> {
 
     fn begin(self, owner: &Rc<()>) {
         let mut aliases = self.aliases().get_or_init(Default::default).borrow_mut();
-        if !aliases.owner.ptr_eq(&Rc::downgrade(owner)) {
-            aliases.rows.clear();
-            aliases.owner = Rc::downgrade(owner);
+        let owner = Rc::downgrade(owner);
+        if aliases.owner.ptr_eq(&owner) {
+            return;
         }
+        let mut parked = std::mem::take(&mut aliases.parked);
+        parked.retain(|prior| prior.owner.strong_count() != 0);
+        let next = parked
+            .iter()
+            .position(|prior| prior.owner.ptr_eq(&owner))
+            .map(|at| parked.swap_remove(at))
+            .unwrap_or_else(|| Aliases {
+                owner,
+                ..Default::default()
+            });
+        let prior = std::mem::replace(&mut *aliases, next);
+        if prior.owner.strong_count() != 0 && !prior.rows.is_empty() {
+            parked.push(prior);
+        }
+        aliases.parked = parked;
     }
 
-    fn row(self, row: usize, duplicate: Option<usize>) -> std::cell::RefMut<'s, Row> {
+    fn row(self, row: usize, duplicate: live::Duplicate) -> std::cell::RefMut<'s, Row> {
         let aliases = self.aliases().get().expect("linked receiver");
         std::cell::RefMut::map(aliases.borrow_mut(), |aliases| {
             aliases.rows.entry((row, duplicate)).or_default()
@@ -836,39 +1051,176 @@ impl<'s, 'a> Origin<'s, 'a> {
     pub(crate) fn escaped(self, owner: &Rc<()>) -> bool {
         self.aliases().get().is_some_and(|cache| {
             let aliases = cache.borrow();
-            !aliases.rows.is_empty() && aliases.owner.ptr_eq(&Rc::downgrade(owner))
+            let id = Rc::downgrade(owner);
+            if aliases.owner.ptr_eq(&id) {
+                return !aliases.rows.is_empty();
+            }
+            let retained = aliases.parked.iter().any(|prior| prior.owner.ptr_eq(&id));
+            if retained {
+                drop(aliases);
+                self.begin(owner);
+            }
+            retained
         })
     }
 }
 
+// Execution can lend a new receiver. Publication can only observe an
+// existing one. Both modes resolve the same selected occurrence.
+enum ReceiverRead<'s> {
+    Lend {
+        owner: &'s Rc<()>,
+        previous: *const (),
+    },
+    Observe {
+        owner: &'s Rc<()>,
+        seen: &'s mut dyn FnMut(*const ()) -> bool,
+    },
+}
+
+impl<'s> ReceiverRead<'s> {
+    fn lend(owner: &'s Rc<()>) -> Self {
+        Self::Lend {
+            owner,
+            previous: std::ptr::null(),
+        }
+    }
+
+    fn list(
+        &mut self,
+        records: Origin<'_, '_>,
+        at: usize,
+        path: &OccurrencePath,
+    ) -> Option<Variable> {
+        match self {
+            Self::Lend { owner, previous } => {
+                let origin = std::ptr::from_ref(records.aliases()).cast::<()>();
+                if *previous != origin {
+                    records.begin(owner);
+                    *previous = origin;
+                }
+                let duplicate = records.duplicate(at, path);
+                Some(records.list(at, &mut records.row(at, duplicate)))
+            }
+            Self::Observe { owner, seen } => records.exposed_list(owner, at, path, &mut **seen),
+        }
+    }
+}
+
 impl<'a> Leaf<'a> {
-    // An opaque native struct stays intact until a consumer asks for the
-    // parent or a write/publication observes one of its child handles.
-    // Install replacements by slot before decoding any other member.
-    pub(crate) fn receiver_row(
+    pub(crate) fn exposed_value(
+        &self,
+        owner: &Rc<()>,
+        row: usize,
+        mut seen: impl FnMut(*const ()) -> bool,
+    ) -> Option<Variable> {
+        self.receiver_at(
+            row,
+            OccurrencePath::default(),
+            &mut ReceiverRead::Observe {
+                owner,
+                seen: &mut seen,
+            },
+        )
+    }
+
+    pub(crate) fn lane_value(
+        &self,
+        owner: &Rc<()>,
+        row: usize,
+        parent: Option<(&crate::compiled::leaf::Picked<'_>, usize)>,
+    ) -> Variable {
+        if !self.can_lend() {
+            return self.materialize(row);
+        }
+        let path = parent
+            .map(|(pick, i)| OccurrencePath::parent(pick, i))
+            .unwrap_or_default();
+        self.receiver_at(row, path, &mut ReceiverRead::lend(owner))
+            .unwrap_or_else(|| self.materialize(row))
+    }
+
+    fn receiver_at(
         &self,
         row: usize,
-        read: &mut impl FnMut(Origin<'_, 'a>, usize) -> Option<Variable>,
+        mut path: OccurrencePath,
+        read: &mut ReceiverRead<'_>,
     ) -> Option<Variable> {
-        if let Some((records, at)) = self.escaped_origin(row) {
-            return read(records, at);
+        let (base, at) = path.extend(self, row)?;
+        if let Leaf::Dated(date) = base {
+            return if std::ptr::eq(date.active(), date.raw()) {
+                None
+            } else {
+                date.active().receiver_at(at, path, read)
+            };
         }
-        let (Leaf::Input(input), at) = self.origin(row)? else {
+        if matches!(read, ReceiverRead::Lend { .. }) {
+            match base {
+                Leaf::Input(input) if input.column.items().is_some() => {
+                    let _ = base.native_receivers();
+                }
+                Leaf::Input(input) if base.can_lend() => input.members().complete(input),
+                Leaf::Object(object) => {
+                    return Some(object.materialize_with(at, |field| {
+                        if field.can_lend() {
+                            if let Some(value) = field.receiver_at(at, path.clone(), read) {
+                                return value;
+                            }
+                        }
+                        field.materialize(at)
+                    }));
+                }
+                Leaf::List(list) => return path.list(list, at, true),
+                _ => {}
+            }
+        }
+        if let Some((records, at)) = base.escaped_origin(at) {
+            return read.list(records, at, &path);
+        }
+        if let Leaf::Object(object) = base {
+            // Only an observed packed alias requires a new row. Plain
+            // arrays already belong to this view, so restore them on that
+            // row using the inherited path without lending a new shell.
+            return object.with_live_members(
+                at,
+                |field| field.receiver_at(at, path.clone(), read),
+                |field| {
+                    if field.plain_lists() {
+                        field.selected_value(at, path.clone())
+                    } else {
+                        field.materialize(at)
+                    }
+                },
+            );
+        }
+        let Leaf::Input(input) = base else {
             return None;
         };
         let NativeReceivers::Members(members) = input.receivers.get()? else {
             return None;
         };
-        let Values::Struct { fields, .. } = input.column.values else {
-            return None;
-        };
-        if !input.column.valid(at) {
-            return None;
-        }
+        let (fields, at, key) = members.reached(input.column, at, &mut path)?;
+        // Keep the first insertion of each live name but never expose
+        // or reconstruct an earlier receiver shadowed on this row.
+        let shadowed = members.conflicts.get().map(|conflicts| {
+            let mut bits = smallvec::SmallVec::<[u64; 2]>::from_elem(0, fields.len().div_ceil(64));
+            for group in conflicts.values() {
+                let mut found = false;
+                for &slot in group.iter().rev() {
+                    if found {
+                        Bits::on(&mut bits, slot);
+                    } else {
+                        found = fields[slot].1.valid(at);
+                    }
+                }
+            }
+            bits
+        });
+        let hidden = |slot| shadowed.as_ref().is_some_and(|bits| Bits::get(bits, slot));
         let mut changes = smallvec::SmallVec::<[_; 2]>::new();
-        for (&slot, child) in members.borrow().iter() {
-            if fields[slot].1.valid(at) {
-                if let Some(value) = child.receiver_row(at, read) {
+        for (&slot, child) in members.slots.borrow().iter() {
+            if !hidden(slot) && fields[slot].1.valid(at) {
+                if let Some(value) = child.receiver_at(key, path.clone(), read) {
                     changes.push((slot, value));
                 }
             }
@@ -882,6 +1234,10 @@ impl<'a> Leaf<'a> {
         let mut map = VariableMap::with_capacity(fields.len());
         for (slot, (name, field)) in fields.iter().enumerate() {
             if field.valid(at) {
+                if hidden(slot) {
+                    map.insert_str(name, Variable::Null);
+                    continue;
+                }
                 let value = changes
                     .next_if(|(index, _)| *index == slot)
                     .map_or_else(|| field.variable(at), |(_, value)| value);
@@ -895,20 +1251,11 @@ impl<'a> Leaf<'a> {
     // same identity table as a point read. Keep the adapted array local
     // to this kernel. No cached decoded list can pin an escaped result.
     pub(crate) fn lane_rows(&self, owner: &Rc<()>, selection: Option<&[usize]>) -> Vec<Variable> {
-        let mut seen = HashMap::default();
-        let mut previous = None;
+        let mut receivers = ReceiverRead::lend(owner);
         let mut cells = vec![Variable::Null; self.len()];
         let read = |row: usize| {
             cells[row] = self
-                .receiver_row(row, &mut |records, at| {
-                    let origin = std::ptr::from_ref(records.aliases());
-                    if previous.replace(origin) != Some(origin) {
-                        records.begin(owner);
-                    }
-                    let duplicate =
-                        (*seen.entry((origin, at)).or_insert(row) != row).then_some(row);
-                    Some(records.list(at, &mut records.row(at, duplicate)))
-                })
+                .receiver_at(row, OccurrencePath::default(), &mut receivers)
                 .unwrap_or_else(|| self.materialize(row));
         };
         if let Some(rows) = selection {
@@ -925,37 +1272,40 @@ impl Origin<'_, '_> {
     // Reconstitute only a still-observable list. Binding it into the
     // physical version before a write protects an alias even if its last
     // separate register dies immediately after the write.
-    pub(crate) fn exposed_list(
+    fn exposed_list(
         self,
         owner: &Rc<()>,
         row: usize,
-        logical: usize,
-        mut observed: impl FnMut(*const ()) -> bool,
+        path: &OccurrencePath,
+        observed: impl FnMut(*const ()) -> bool,
     ) -> Option<Variable> {
-        let mut cache = self.aliases().get()?.borrow_mut();
-        if !cache.owner.ptr_eq(&Rc::downgrade(owner)) {
+        if !self.escaped(owner) {
             return None;
         }
-        for duplicate in [None, Some(logical)] {
-            if let Some(found) = cache.rows.get_mut(&(row, duplicate)) {
-                if found.exposed(&mut observed) {
-                    return Some(self.list(row, found));
-                }
-            }
-        }
-        None
+        let duplicate = self.duplicate(row, path);
+        let mut cache = self.aliases().get()?.borrow_mut();
+        let found = cache.rows.get_mut(&(row, duplicate))?;
+        found.exposed(observed).then(|| self.list(row, found))
     }
 }
 
 impl<'s> ListParents<'s> {
     fn source(&self, row: usize) -> usize {
-        self.keys.as_ref().map_or(row, |keys| keys[row] as usize)
+        self.keys
+            .as_ref()
+            .map_or(row, |keys| keys.slice()[row] as usize)
+    }
+
+    fn position(&self, row: usize, item: usize) -> (usize, usize) {
+        let at = self.source(row);
+        (at, item - self.offsets[at] as usize)
     }
 
     pub fn bind(source: &'s Leaf<'_>) -> Option<Self> {
         let base = source.list_base()?;
         let (offsets, valid) = match base {
-            Leaf::List(l) => (l.offsets.as_ref(), l.valid.as_ref()),
+            Leaf::List(_) if source.has_lent_list() => return None,
+            Leaf::List(l) => (l.offsets.as_ref(), l.parents.spans().as_ref()),
             _ => {
                 let r = base.bound_receivers()?;
                 (r.offsets(), r.validity())
@@ -985,24 +1335,29 @@ impl<'s> ListParents<'s> {
                     unreachable!()
                 };
                 selected_mask = Some(m.mask.as_ref());
-                Some(Cow::Borrowed(p.positions.keys(&p.codes)?))
+                Some(Keys::Borrowed(p.positions.keys(&p.codes)?))
             }
             Leaf::Picked(p) if direct(&p.source) => {
-                Some(Cow::Borrowed(p.positions.keys(&p.codes)?))
+                Some(Keys::Borrowed(p.positions.keys(&p.codes)?))
             }
-            Leaf::Picked(p) if matches!(&p.source, Leaf::Masked(m) if direct(&m.inner)) => {
+            Leaf::Picked(p)
+                if matches!(&p.source, Leaf::Masked(m)
+                    if direct(&m.inner) && m.mask.len() <= p.positions.len()) =>
+            {
                 let Leaf::Masked(m) = &p.source else {
                     unreachable!()
                 };
+                // For a tiny pick over a wide mask the row route below
+                // reads only selected bits and leaves validity borrowed.
                 validity = Cow::Owned(masked(&m.mask));
-                Some(Cow::Borrowed(p.positions.keys(&p.codes)?))
+                Some(Keys::Borrowed(p.positions.keys(&p.codes)?))
             }
             Leaf::Scattered(s) if direct(&s.inner) => {
                 let mut keys = vec![-1; s.rows];
                 for (i, &row) in s.positions.iter().enumerate() {
                     *keys.get_mut(row)? = i32::try_from(i).ok()?;
                 }
-                Some(Cow::Owned(keys))
+                Some(Keys::Owned(keys))
             }
             _ => {
                 // A missing or masked parent has no dictionary key. These
@@ -1020,13 +1375,13 @@ impl<'s> ListParents<'s> {
                     };
                     keys.push(key);
                 }
-                Some(Cow::Owned(keys))
+                Some(Keys::Owned(keys))
             }
         };
         Some(Self {
-            offsets,
+            offsets: Cow::Borrowed(offsets),
             keys,
-            validity,
+            validity: Some(validity),
             selected_mask,
         })
     }
@@ -1043,20 +1398,20 @@ impl<'s> ListParents<'s> {
     }
 
     pub fn list<'c>(&'c self, child: &'c Column<'c>) -> Column<'c> {
-        Column::with_validity(
-            Values::List {
-                offsets: self.offsets,
+        Column {
+            values: Values::List {
+                offsets: &self.offsets,
                 child: Dictionary::Column(child),
             },
-            &self.validity,
-            0,
-        )
+            validity: self.validity.as_deref().map(|bits| (bits, 0)),
+        }
     }
 
     pub fn selected<'c>(&'c self, list: &'c Column<'c>) -> Column<'c> {
         match &self.keys {
             None => *list,
             Some(keys) => {
+                let keys = keys.slice();
                 Census::domain("packed selected parents", keys.len(), 0);
                 Column {
                     values: Values::Dict {
@@ -1071,15 +1426,30 @@ impl<'s> ListParents<'s> {
 }
 
 impl<'s, 'a> PackedList<'s, 'a> {
+    pub(crate) fn layout(&self) -> Option<ItemLayout<'s>> {
+        match &self.directory {
+            Directory::Stored(stored) => Some(ItemLayout::Immutable(&stored.records.descriptor)),
+            Directory::Mixed(_) => Some(ItemLayout::Mixed),
+            Directory::Live(_) => None,
+        }
+    }
+
+    fn stored(&self) -> &Stored<'s, 'a> {
+        match &self.directory {
+            Directory::Stored(stored) => stored,
+            _ => unreachable!("stored directory"),
+        }
+    }
+
     // Unique selections key identity by source row even across a reorder.
     // If a dictionary repeats a parent inside this binding, those logical
     // rows need independent shells. Detect repetitions only on reached reads.
     fn row(&self, row: usize) -> std::cell::RefMut<'_, Row> {
         let source = self.parents.source(row);
-        let duplicate = self.occurrences.as_ref().and_then(|seen| {
-            (*seen.borrow_mut().entry(source).or_insert(row) != row).then_some(row)
-        });
-        Origin::Packed(self.records).row(source, duplicate)
+        let stored = self.stored();
+        let origin = Origin::Packed(stored.records);
+        let duplicate = origin.duplicate(source, &OccurrencePath::of(stored.source, row));
+        origin.row(source, duplicate)
     }
 
     pub fn bind(
@@ -1097,21 +1467,34 @@ impl<'s, 'a> PackedList<'s, 'a> {
             Origin::Packed(records).begin(runner.packed_owner());
         }
         let exposure = read.access();
-        let occurrences = (projection.receivers && parents.keys.is_some()).then(RefCell::default);
         Some(Self {
-            records,
-            projection,
             parents,
             exposure,
-            occurrences,
+            directory: Directory::Stored(Stored {
+                records,
+                projection,
+                source,
+            }),
         })
     }
 
     pub(in crate::compiled) fn domain(&self) -> ListView<'_> {
-        let records = self.records;
-        let fields = &self.projection.fields;
+        let stored = match &self.directory {
+            Directory::Stored(stored) => stored,
+            Directory::Mixed(mixed) => return mixed.domain(),
+            Directory::Live(_) => {
+                return ListView {
+                    fields: Vec::new(),
+                    children: self.parents.offsets.last().copied().unwrap_or(0) as usize,
+                    items: None,
+                }
+            }
+        };
+        let records = stored.records;
+        let fields = &stored.projection.fields;
         Census::domain("packed Lane fields", fields.len(), 0);
-        if (!fields.is_empty() || !self.projection.paths.is_empty()) && records.nested().is_some() {
+        if (!fields.is_empty() || !stored.projection.paths.is_empty()) && records.nested().is_some()
+        {
             Census::domain("nested record view", records.count(), 0);
         }
         let columns = fields
@@ -1131,26 +1514,21 @@ impl PackedView for PackedList<'_, '_> {
     }
 
     fn projection(&self, site: u32) -> Option<Projection<'_>> {
-        let paths = &self.projection.paths;
+        let stored = match &self.directory {
+            Directory::Stored(stored) => stored,
+            Directory::Mixed(mixed) => return mixed.projection(site),
+            Directory::Live(live) => return live.projection(site),
+        };
+        let paths = &stored.projection.paths;
         let at = paths.binary_search_by_key(&site, |(site, _)| *site).ok()?;
         let path = &paths[at].1;
         let read = match &path.target {
+            Target::Direct => return None,
             Target::Missing => Projected::Missing,
             Target::Receiver => Projected::Receiver(at),
-            Target::Column(mask) | Target::Native(_, mask) | Target::Stored(_, mask) => {
-                let field = self.records.resolve(path);
-                let column = match &path.target {
-                    Target::Native(indices, _) => *native_column(field.column(), indices),
-                    Target::Stored(slot, _) => {
-                        let Value::Column(Leaf::Object(object)) = field.source else {
-                            unreachable!("linked structural field")
-                        };
-                        object.field_at(*slot).materialize_lane_column()
-                    }
-                    _ => field.column(),
-                };
+            _ => {
                 Census::domain("packed projected column", 1, 0);
-                Projected::Column(mask.apply(column, field.present))
+                Projected::Column(path.column(stored.records))
             }
         };
         Some(Projection {
@@ -1160,12 +1538,21 @@ impl PackedView for PackedList<'_, '_> {
     }
 
     fn element_receivers(&self) -> bool {
-        self.projection.element_receivers
+        match &self.directory {
+            Directory::Stored(stored) => stored.projection.element_receivers,
+            Directory::Live(_) => true,
+            Directory::Mixed(_) => false,
+        }
     }
 
     fn receiver(&self, projection: usize, row: usize, item: usize) -> Variable {
-        let path = &self.projection.paths[projection].1;
-        let field = self.records.resolve(path);
+        if let Directory::Live(live) = &self.directory {
+            let (at, local) = self.parents.position(row, item);
+            return live.field(at, local, projection);
+        }
+        let stored = self.stored();
+        let path = &stored.projection.paths[projection].1;
+        let field = stored.records.resolve(path);
         self.row(row).field(field, item)
     }
 
@@ -1176,13 +1563,20 @@ impl PackedView for PackedList<'_, '_> {
         ) {
             unreachable!("field-only list");
         }
-        self.row(row).item(self.records, item, true)
+        if let Directory::Live(live) = &self.directory {
+            let (at, local) = self.parents.position(row, item);
+            return live.item(at, local);
+        }
+        self.row(row).item(self.stored().records, item, true)
     }
 
     fn list(&self, row: usize, start: usize, end: usize) -> Variable {
         if !matches!(self.exposure, PackedAccess::Shared) {
             unreachable!("list without whole reads");
         }
-        self.row(row).list(self.records, start, end)
+        if let Directory::Live(live) = &self.directory {
+            return live.list(self.parents.source(row));
+        }
+        self.row(row).list(self.stored().records, start, end)
     }
 }

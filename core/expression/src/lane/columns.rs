@@ -750,6 +750,17 @@ impl<'a> Columns<'a> {
         Self::with_capacity(rows, 0)
     }
 
+    /// Borrow resolved descriptors for this invocation only. The caller
+    /// owns both the descriptor slice and the underlying payloads.
+    #[doc(hidden)]
+    pub fn borrowed(rows: usize, base: &'a [(&'a str, Column<'a>)]) -> Self {
+        Self {
+            rows,
+            columns: Vec::new(),
+            base,
+        }
+    }
+
     pub fn with_capacity(rows: usize, capacity: usize) -> Self {
         Self {
             rows,
@@ -760,11 +771,7 @@ impl<'a> Columns<'a> {
 
     pub fn over(&'a self) -> Self {
         match self.base.is_empty() {
-            true => Self {
-                rows: self.rows,
-                columns: Vec::new(),
-                base: &self.columns,
-            },
+            true => Self::borrowed(self.rows, &self.columns),
             false => Self {
                 rows: self.rows,
                 columns: self.columns.clone(),

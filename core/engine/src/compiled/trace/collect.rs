@@ -1,5 +1,7 @@
 use super::native::Kind;
+use super::shape::TablePlan;
 use super::value::write_str;
+use crate::compiled::runtime::Data;
 use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +31,9 @@ pub(crate) struct NodeT {
     pub(super) multiple: bool,
     pub(super) order: Vec<ResultKey>,
     pub(super) flat: bool,
+    pub(super) independent: bool,
+    pub(super) plain_results: bool,
+    pub(super) table: Option<Box<TablePlan>>,
     pub(super) scope: Option<String>,
     pub(crate) node: Arc<DecisionNode>,
     pub(crate) rows: Vec<String>,
@@ -38,8 +43,9 @@ pub(crate) struct NodeT {
     pub(crate) key: String,
     pub(crate) results_at: Option<String>,
     pub(crate) items: Option<String>,
-    pub(crate) at: Option<Arc<str>>,
-    pub(crate) items_at: Option<Arc<str>>,
+    pub(super) at: Option<Box<[Arc<str>]>>,
+    pub(super) physical: Option<Arc<str>>,
+    pub(super) items_at: Option<Box<[Arc<str>]>>,
     pub(crate) source: String,
     pub(crate) distinct: bool,
     pub(crate) extended: Vec<usize>,
@@ -69,6 +75,7 @@ impl NodeT {
         }
         let mut exprs = Vec::new();
         let mut distinct = true;
+        let mut independent = false;
         let mut extended = Vec::new();
         if let DecisionNodeKind::ExpressionNode { content } = &node.kind {
             // A copied object remains a live alias. Record which field
@@ -79,29 +86,43 @@ impl NodeT {
                 .iter()
                 .filter(|e| !e.key.is_empty() && !e.value.is_empty())
             {
-                for (end, _) in e.key.match_indices('.') {
-                    if let Some(copy) = seen.get_mut(&e.key[..end]).and_then(Option::take) {
-                        extended.push(copy);
+                if !seen.is_empty() {
+                    for (end, _) in e.key.match_indices('.') {
+                        if let Some(copy) = seen.get_mut(&e.key[..end]).and_then(Option::take) {
+                            extended.push(copy);
+                        }
                     }
                 }
                 let copy = super::native::plain_path(&e.value).then_some(exprs.len());
                 distinct &= seen.insert(&e.key, copy).is_none();
                 exprs.push((e.id.clone(), e.key.clone()));
             }
+            // Distinct, disjoint paths reconstruct the same tree in either
+            // declaration order or V1's sorted result-key order.
+            independent = distinct
+                && !exprs.is_empty()
+                && exprs.iter().all(|(_, key)| {
+                    key.split('.').all(zen_types::path::DotPath::plain)
+                        && (seen.len() == 1
+                            || key
+                                .match_indices('.')
+                                .all(|(i, _)| !seen.contains_key(&key[..i])))
+                });
         }
         let (kind, attrs) = super::native::Kind::of(&node);
         let looped =
             attrs.is_some_and(|a| matches!(a.execution_mode, TransformExecutionMode::Loop));
         let pass = attrs.is_some_and(|a| a.pass_through);
-        let flat = distinct
-            && !looped
-            && attrs.and_then(|a| a.output_path.as_ref()).is_none()
-            && !exprs.is_empty()
+        // A mapped result indistinguishable from an ordered result row
+        // needs the value-dependent check in the general writer.
+        independent &= !looped || !super::native::result_row_names(&exprs, |(_, k)| k);
+        let plain_results = independent
             && exprs
                 .iter()
                 .all(|(_, key)| zen_types::path::DotPath::plain(key));
+        let flat = plain_results && !looped && attrs.and_then(|a| a.output_path.as_ref()).is_none();
         let mut order = Vec::new();
-        if flat {
+        if independent {
             let mut sorted: Vec<_> = (0..exprs.len()).collect();
             sorted.sort_unstable_by(|&a, &b| exprs[a].1.cmp(&exprs[b].1));
             for ordinal in sorted {
@@ -126,24 +147,42 @@ impl NodeT {
         let bare = (kind == super::native::Kind::Function).then_some(bare);
         let mut key = String::with_capacity(node.id.len() + 2);
         write_str(&node.id, &mut key);
-        let results_at = attrs
-            .and_then(|a| a.output_path.as_deref())
-            .map(super::core::dotted)
-            .filter(|segs| !segs.is_empty())
-            .map(|segs| {
+        let output = attrs.and_then(|a| a.output_path.as_deref());
+        let at = output.map(segments);
+        let physical = output.filter(|p| !p.is_empty()).map(Data::field_path);
+        let results_at = at
+            .as_deref()
+            .filter(|p| !p.is_empty() && kind == Kind::Expression)
+            .map(|path| {
                 let mut text = String::from(",\"resultsAt\":");
-                write_str(&super::core::to_ptr(&segs), &mut text);
+                write_str(&super::core::to_ptr(path), &mut text);
                 text
             });
+        let table = match &node.kind {
+            DecisionNodeKind::DecisionTableNode { content } => TablePlan::link(
+                content,
+                looped || multiple,
+                pass,
+                at.as_deref().unwrap_or_default(),
+                physical.as_deref().unwrap_or_default(),
+            )
+            .map(Box::new),
+            _ => None,
+        };
         let mut source = String::from("nodes");
         super::core::escape_seg(&node.id, &mut source);
         source.push_str("/output");
-        let at = attrs.and_then(|a| a.output_path.clone());
-        let items_at = attrs
-            .and_then(|a| a.input_field.clone())
+        let input = attrs
+            .and_then(|a| a.input_field.as_deref())
             .filter(|f| super::native::plain_path(f));
-        let scope = items_at.as_deref().map(super::core::dot_to_ptr);
-        let items = scope.as_deref().map(|f| {
+        let items_at = input.map(segments);
+        let pointer = items_at.as_deref().map(super::core::to_ptr);
+        let scope = pointer.as_deref().map(|f| {
+            let mut text = String::from(",\"scope\":");
+            write_str(f, &mut text);
+            text
+        });
+        let items = pointer.as_deref().map(|f| {
             let mut text = String::from(",\"items\":");
             write_str(f, &mut text);
             text
@@ -155,6 +194,9 @@ impl NodeT {
             multiple,
             order,
             flat,
+            independent,
+            plain_results,
+            table,
             scope,
             node,
             rows,
@@ -165,6 +207,7 @@ impl NodeT {
             results_at,
             items,
             at,
+            physical,
             items_at,
             source,
             distinct,
@@ -175,6 +218,10 @@ impl NodeT {
 
     pub(super) fn check_mixed(&self) -> bool {
         self.kind == Kind::Expression && self.pass && self.looped && self.items_at.is_some()
+    }
+
+    pub(super) fn selected(&self, input: &Variable) -> Option<Variable> {
+        super::native::vpath(input, self.items_at.as_deref()?)
     }
 
     fn row(index: usize, id: Option<&Arc<str>>) -> String {
@@ -192,6 +239,13 @@ impl NodeT {
             }
         }
     }
+}
+
+fn segments(path: &str) -> Box<[Arc<str>]> {
+    if path.is_empty() {
+        return Box::default();
+    }
+    path.split('.').map(Arc::from).collect()
 }
 
 impl Template {

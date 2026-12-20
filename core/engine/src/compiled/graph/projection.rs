@@ -13,15 +13,37 @@ fn unwrap<'a>(mut node: &'a Ast<'a>) -> &'a Ast<'a> {
     node
 }
 
+// Only value positions preserve the reserved field around the payload.
+// A property, object key, condition, closure or builtin can turn that
+// same payload into visible data. Count those uses in the full walk below
+// but never credit them here.
+#[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+fn returned_roots<'a>(node: &'a Ast<'a>) -> usize {
+    match unwrap(node) {
+        Ast::Root => 1,
+        Ast::Array(items) => items.iter().map(|item| returned_roots(item)).sum(),
+        Ast::Object(entries) => entries.iter().map(|(_, v)| returned_roots(v)).sum(),
+        Ast::Conditional {
+            on_true, on_false, ..
+        } => returned_roots(on_true) + returned_roots(on_false),
+        _ => 0,
+    }
+}
+
 // Account for every root and history reference. A static property other
 // than $nodes, type(), and keys() cannot expose the history payload. A
 // dynamic site lookup with a known suffix reads those members of any
-// live definition. A direct null test only observes the site's presence.
+// live definition. A null test observes the container or site's presence.
 // Escaping a site or reading its injected $nodes can expose ancestors.
 pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
     use std::cell::{Cell, RefCell};
 
-    if demand.whole() || !source.contains('$') {
+    if !source.contains('$') || matches!(demand, HistoryRead::Whole) {
+        return;
+    }
+    if matches!(demand, HistoryRead::ReturnedRoot) {
+        // A later expression could inspect a previous result through $.
+        *demand = HistoryRead::Whole;
         return;
     }
     let result = IntelliSense::new().with_ast(source, unary, |root, _| {
@@ -106,6 +128,12 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                         right,
                     } => match (unwrap(left), unwrap(right)) {
                         (Ast::Null, other) | (other, Ast::Null) => match other {
+                            Ast::Identifier("$nodes") => {
+                                // Like type($nodes), this needs the injected
+                                // object but no entries or parent versions.
+                                sites.borrow_mut().get_or_insert_default();
+                                true
+                            }
                             Ast::Member { node, property }
                                 if matches!(unwrap(node), Ast::Identifier("$nodes")) =>
                             {
@@ -151,17 +179,23 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                     resolved.set(resolved.get() + 1);
                 }
             });
+        let returned =
+            references.get() > 0 && resolved.get() == 0 && returned_roots(root) == references.get();
         (
             references.get(),
             resolved.get(),
             fields.into_inner(),
             sites.into_inner(),
             escaped.get(),
+            returned,
         )
     });
     match result {
-        Some((0, _, _, _, _)) => {}
-        Some((uses, resolved, fields, sites, false)) if uses == resolved => {
+        Some((0, _, _, _, _, _)) => {}
+        Some((_, _, _, _, _, true)) if matches!(demand, HistoryRead::None) => {
+            *demand = HistoryRead::ReturnedRoot;
+        }
+        Some((uses, resolved, fields, sites, false, _)) if uses == resolved => {
             if matches!(demand, HistoryRead::None) {
                 *demand = HistoryRead::Fields(Vec::new());
             }

@@ -2,6 +2,7 @@ use super::core::dot_to_ptr;
 use super::rows::emit_packed;
 use super::value::{from_variable, write_json, write_num, write_str, FastMap};
 use super::Evaluation;
+use crate::compiled::runtime::Written;
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ pub(crate) struct Execution<'a> {
     pub(crate) policy: Option<&'a str>,
     pub(crate) member: Option<(&'a str, Option<usize>)>,
     pub(crate) outcome: Outcome<'a>,
-    pub(crate) writes: &'a [FieldValue],
+    pub(crate) writes: &'a [(Arc<str>, Written)],
     pub(crate) reads: std::borrow::Cow<'a, [Arc<str>]>,
     pub(crate) operands: &'a [FieldValue],
 }
@@ -330,7 +331,7 @@ fn write_columns(members: &[Execution], out: &mut String) {
     let values = |at: usize| {
         let mut items = Items::default();
         for e in members {
-            items.with(|text| put(&e.writes[at].1, text));
+            items.with(|text| write_value(&e.writes[at].1, text));
         }
         items.text()
     };
@@ -467,12 +468,19 @@ fn named(rows: &[usize], ids: &[Option<Arc<str>>], out: &mut String) {
     });
 }
 
-fn writes(writes: &[FieldValue], out: &mut String) {
+fn write_value(value: &Written, out: &mut String) {
+    match value {
+        Written::Value(value) => put(value, out),
+        Written::List(span) => list(span.iter(), out, |item, text| put(&item, text)),
+    }
+}
+
+fn writes(writes: &[(Arc<str>, Written)], out: &mut String) {
     if let [only] = writes {
         out.push('{');
         pointer(&only.0, out);
         out.push(':');
-        put(&only.1, out);
+        write_value(&only.1, out);
         out.push('}');
         return;
     }
@@ -480,7 +488,7 @@ fn writes(writes: &[FieldValue], out: &mut String) {
         item.push_str("{\"path\":");
         pointer(&w.0, item);
         item.push_str(",\"value\":");
-        put(&w.1, item);
+        write_value(&w.1, item);
         item.push('}');
     });
 }
@@ -534,4 +542,48 @@ fn put(v: &Variable, out: &mut String) {
         }
         Variable::Dynamic(d) => put(&Variable::from(d.to_value()), out),
     }
+}
+
+#[test]
+fn scalar_list_writes_use_the_existing_literal_and_packing_rules() {
+    use crate::compiled::leaf::{Array, Leaf, Store};
+    use rust_decimal::Decimal;
+    use std::rc::Rc;
+
+    for items in [
+        Store::Scaled {
+            mant: vec![-30, 0, 0, -30],
+            scale: vec![2, 0, 0, 2],
+        },
+        Store::Dec(vec![
+            Decimal::MAX,
+            Decimal::ZERO,
+            Decimal::MIN,
+            Decimal::MAX,
+        ]),
+        Store::Bool(vec![0b1001]),
+        Store::Text {
+            offsets: vec![0, 2, 2, 3, 5],
+            data: "é\"é".into(),
+        },
+    ] {
+        let child = Array::parts(items, Some(vec![0b1101]), 4);
+        let lists = Leaf::typed(Array::lists(vec![0, 4, 4], child));
+        let selected = lists.pick(&Rc::from([1, 0, 0, 0]));
+        let selected = Leaf::masked(selected, &Rc::from([7]));
+        assert!(lists.immutable_scalar_list() && selected.immutable_scalar_list());
+        assert!(selected.scalar_span(3).is_none());
+        for row in 0..3 {
+            let mut expected = String::new();
+            put(&selected.materialize(row), &mut expected);
+            let mut actual = String::new();
+            let value = Written::List(selected.scalar_span(row).unwrap());
+            write_value(&value, &mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
+    let opaque = Array::from_values(vec![Variable::empty_object()]);
+    let lists = Leaf::typed(Array::lists(vec![0, 1], opaque));
+    assert!(!lists.immutable_scalar_list());
+    assert!(lists.scalar_span(0).is_none());
 }

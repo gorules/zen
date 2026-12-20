@@ -5,7 +5,9 @@
 use super::*;
 use ahash::HashMap;
 use zen_expression::functions::{FunctionKind, InternalFunction};
-use zen_expression::lane::{Binding, Op as Lane, PackedAccess, PackedRead, Program as Code};
+use zen_expression::lane::{
+    Binding, FetchProjection, Op as Lane, PackedAccess, PackedRead, Program as Code,
+};
 
 mod shape;
 pub(super) use shape::Signature;
@@ -47,6 +49,7 @@ struct Input {
     items: Items,
     length_only: bool,
     record: RecordUse,
+    exposure: Exposure,
     // Load the container itself, as distinct from a length, fold, key
     // enumeration or point read. A second site can observe the same handle.
     loaded: bool,
@@ -54,21 +57,64 @@ struct Input {
 }
 
 // Every named Lane site contributes to its operand. A direct result is
-// transferable only when no other site also needs this column. A computed
-// key can share a version with keys(), but not with a whole-object load.
+// transferable only when no other site also needs this column. View sites
+// can share one dense record, but a value load needs the actual object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RecordUse {
     Value,
-    Keys,
+    View,
+    // A dynamic key can lend a receiver even on its first read.
     Lookup,
+    // A second site consumes the shell, so a view cannot satisfy it.
+    WholeLookup,
     Return(usize),
 }
 
 impl RecordUse {
     fn include(self, site: Self) -> Self {
         match (self, site) {
-            (Self::Keys, Self::Keys) => Self::Keys,
-            (Self::Keys | Self::Lookup, Self::Keys | Self::Lookup) => Self::Lookup,
+            (Self::View, Self::View) => Self::View,
+            (Self::Lookup, Self::View | Self::Lookup) | (Self::View, Self::Lookup) => Self::Lookup,
+            (Self::Lookup | Self::WholeLookup, _) | (_, Self::Lookup | Self::WholeLookup) => {
+                Self::WholeLookup
+            }
+            _ => Self::Value,
+        }
+    }
+}
+
+// A record view or a scalar result can still observe a previously lent
+// array. A projected path can expose a container only on some layouts.
+// Decide this before specialization, after joining every use of the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Exposure {
+    Observe,
+    Projected,
+    Value,
+}
+
+impl Exposure {
+    fn link(input: &Input, scalar: bool, packed: Option<&Packed>) -> Self {
+        if input.length_only || input.record == RecordUse::View {
+            return Self::Observe;
+        }
+        match packed.map(|plan| &plan.read) {
+            Some(read) if read.access() == PackedAccess::Fields => {
+                if read.fields().is_empty() {
+                    Self::Observe
+                } else {
+                    Self::Projected
+                }
+            }
+            Some(read) if matches!(read.access(), PackedAccess::Forward(_)) => Self::Value,
+            _ if matches!(
+                input.record,
+                RecordUse::Lookup | RecordUse::WholeLookup | RecordUse::Return(_)
+            ) =>
+            {
+                Self::Value
+            }
+            _ if scalar || packed.is_none() && input.items == Items::Consumed => Self::Observe,
             _ => Self::Value,
         }
     }
@@ -80,8 +126,13 @@ impl RecordUse {
 #[derive(Debug)]
 struct Operands {
     positions: layout::Site<Positions>,
+    // Repeated caller coordinates can be projected independently if no
+    // site exposes a receiver, consumes a draw or writes through a scope.
+    independent_lengths: bool,
+    has_lengths: bool,
     columns: Box<[Input]>,
     returns: Box<[(usize, usize)]>,
+    indexed_return: Option<usize>,
     sites: Box<[Binding]>,
     // A closure's element fields are local operations. Their projected
     // item source is relevant only while executing a packed binding.
@@ -95,6 +146,7 @@ pub(super) struct Packed {
     pub read: PackedRead,
     pub site: layout::Site<crate::compiled::leaf::ProjectedItems>,
     pub native: layout::Site<crate::compiled::leaf::NativePlan>,
+    pub mixed: Option<crate::compiled::leaf::MixedPlan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +338,7 @@ impl From<LaneProgram> for Expression {
                         items,
                         length_only: true,
                         record: use_site,
+                        exposure: Exposure::Observe,
                         loaded: false,
                         repeated: false,
                     });
@@ -326,6 +379,7 @@ impl From<LaneProgram> for Expression {
                             }
                         }
                         Packed {
+                            mixed: crate::compiled::leaf::MixedPlan::link(&read),
                             read,
                             site: Default::default(),
                             native: Default::default(),
@@ -338,22 +392,46 @@ impl From<LaneProgram> for Expression {
             Box::default()
         };
         let mut packed_sites = None;
-        for (slot, plan) in packed.iter().enumerate() {
+        for (slot, input) in columns.iter_mut().enumerate() {
+            let plan = packed.get(slot).and_then(Option::as_ref);
+            input.exposure = Exposure::link(input, scalar, plan);
             let Some(plan) = plan else { continue };
             for path in plan.read.paths().iter().filter(|path| path.element) {
                 let bindings = packed_sites.get_or_insert_with(|| sites.clone().into_boxed_slice());
                 bindings[path.site as usize] = Binding::Column(slot);
             }
         }
+        // A second payload operand can expose the same receiver through
+        // a different path. Pure offset reads cannot observe that identity.
+        let mut indexed_return = None;
+        if usage.subscript && !usage.items && scope == Scope::Columns {
+            let mut payloads = columns.iter().enumerate().filter(|(_, c)| !c.length_only);
+            if let (Some((slot, _)), None) = (payloads.next(), payloads.next()) {
+                if let Some(output) = packed
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .and_then(|p| p.read.indexed_return())
+                {
+                    returns.push((output, slot));
+                    indexed_return = Some(slot);
+                }
+            }
+        }
         returns.sort_unstable_by_key(|pair| pair.0);
         let operands = Arc::new(Operands {
             positions: Default::default(),
+            independent_lengths: scope == Scope::Columns
+                && time != Time::Draw
+                && !columns.is_empty()
+                && columns.iter().all(|c| c.length_only),
+            has_lengths: columns.iter().any(|c| c.length_only),
             columns: columns.into_boxed_slice(),
             returns: returns.into_boxed_slice(),
+            indexed_return,
             sites: sites.into_boxed_slice(),
             packed_sites,
+            hints: shape::Plan::link(&p.keys, &indices).with_mixed(&packed),
             packed,
-            hints: shape::Plan::link(&p.keys, &indices),
         });
         Self {
             time,
@@ -397,6 +475,10 @@ impl Expression {
         &self.lane
     }
 
+    pub(super) fn detached_outputs(&self) -> bool {
+        (0..self.lane.program().output_count()).all(|i| self.lane.detached_output(i))
+    }
+
     pub(crate) fn reads(&self) -> impl Iterator<Item = &str> {
         self.operands.columns.iter().map(|input| input.key.as_ref())
     }
@@ -438,7 +520,7 @@ impl Expression {
         &self,
         columns: &zen_expression::lane::Columns<'_>,
         kinds: &mut Signature,
-        descriptor: impl Fn(usize) -> Option<&'d Descriptor>,
+        descriptor: impl Fn(usize) -> Option<ItemLayout<'d>>,
     ) {
         self.operands.hints.signature(columns, kinds, descriptor);
     }
@@ -504,7 +586,9 @@ impl Expression {
             })
     }
 
-    pub(super) fn containers(&self) -> impl Iterator<Item = (&Key, effects::Storage, bool)> {
+    pub(super) fn containers(
+        &self,
+    ) -> impl Iterator<Item = (&Key, effects::Storage, Option<effects::Storage>)> {
         self.operands
             .columns
             .iter()
@@ -514,10 +598,18 @@ impl Expression {
                 if kind == effects::Storage::Borrowed {
                     return None;
                 }
-                let forwarded = self
-                    .packed(slot)
-                    .is_some_and(|p| matches!(p.read.access(), PackedAccess::Forward(_)));
-                Some((&c.key, kind, c.repeated && !forwarded))
+                let repeated = if !c.repeated
+                    || self
+                        .packed(slot)
+                        .is_some_and(|p| matches!(p.read.access(), PackedAccess::Forward(_)))
+                {
+                    None
+                } else if self.operands.indexed_return == Some(slot) {
+                    Some(effects::Storage::Operand)
+                } else {
+                    Some(kind)
+                };
+                Some((&c.key, kind, repeated))
             })
     }
 
@@ -609,6 +701,44 @@ impl Expression {
         self.operands.columns[column].length_only
     }
 
+    pub(super) fn independent_lengths(&self) -> bool {
+        self.operands.independent_lengths
+    }
+
+    pub(super) fn has_lengths(&self) -> bool {
+        self.operands.has_lengths
+    }
+
+    // A non-monotone selection can repeat a caller. A primitive sibling
+    // carries no shell or stream whose identity could change on a gather.
+    pub(super) fn gather_lengths(&self, scalar: impl Fn(usize) -> bool) -> bool {
+        self.independent_lengths()
+            || self.has_lengths()
+                && self.indexable()
+                && self
+                    .operands
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| c.length_only || scalar(i))
+    }
+
+    pub(super) fn member_use(&self, column: usize) -> data::MemberUse {
+        if self.length_only(column) {
+            data::MemberUse::Length
+        } else {
+            data::MemberUse::Value
+        }
+    }
+
+    pub(super) fn indexed_return(&self) -> Option<usize> {
+        self.operands.indexed_return
+    }
+
+    pub(super) fn exposure(&self, column: usize) -> Exposure {
+        self.operands.columns[column].exposure
+    }
+
     pub(super) fn record_use(&self, column: usize) -> RecordUse {
         self.operands.columns[column].record
     }
@@ -619,6 +749,17 @@ impl Expression {
 
     pub(super) fn packed(&self, column: usize) -> Option<&Packed> {
         self.operands.packed.get(column)?.as_ref()
+    }
+
+    // Lane's directory covers every occurrence of this input, including
+    // masked fallbacks and nested closures. An export or a point load of
+    // a whole item cannot substitute its directory for the receiver.
+    pub(super) fn item_fields(&self, column: usize) -> Option<&[Key]> {
+        if self.length_only(column) {
+            return Some(&[]);
+        }
+        let read = &self.packed(column)?.read;
+        (read.access() == PackedAccess::Fields).then(|| read.fields())
     }
 
     // Check once on a kind-cache miss. Identical names alone do not
@@ -660,8 +801,8 @@ impl Expression {
                 return false;
             }
             match (self.record_use(*slot), usage.records.get(site)) {
-                (RecordUse::Value, _) => true,
-                (RecordUse::Lookup, Some(RecordUse::Keys | RecordUse::Lookup)) => true,
+                (RecordUse::Value | RecordUse::WholeLookup, _)
+                | (RecordUse::Lookup, Some(RecordUse::View)) => true,
                 (required, Some(found)) => required == *found,
                 _ => false,
             }
@@ -733,27 +874,27 @@ impl Usage {
         let mut pending: smallvec::SmallVec<[(&Code, bool); 4]> = smallvec::smallvec![(p, true)];
         while let Some((body, outer)) = pending.pop() {
             for (i, step) in body.steps.iter().enumerate() {
-                if outer {
-                    let record = match &step.op {
-                        Lane::IndexSource { site, .. } => Some((*site, RecordUse::Lookup)),
-                        Lane::LoadCall(call)
-                            if !call.guarded
-                                && call.args.is_empty()
-                                && matches!(
-                                    call.kind,
-                                    FunctionKind::Internal(InternalFunction::Keys)
-                                ) =>
-                        {
-                            Some((call.site, RecordUse::Keys))
+                if let Some(site) = body.record_site(&step.op) {
+                    if usage.records.is_empty() {
+                        usage.records.resize(p.site_keys.len(), RecordUse::Value);
+                    }
+                    if let Some(slot) = usage.records.get_mut(site as usize) {
+                        if *slot != RecordUse::Lookup {
+                            *slot = RecordUse::View;
                         }
-                        _ => None,
-                    };
-                    if let Some((site, mode)) = record {
-                        if usage.records.is_empty() {
-                            usage.records.resize(p.site_keys.len(), RecordUse::Value);
-                        }
-                        if let Some(slot) = usage.records.get_mut(site as usize) {
-                            *slot = mode;
+                    }
+                }
+                if let Lane::Fetch {
+                    source: Some(site),
+                    projection,
+                    ..
+                } = &step.op
+                {
+                    if !matches!(projection, Some(FetchProjection::NullTest)) {
+                        if let Some(slot) = usage.records.get_mut(*site as usize) {
+                            if *slot == RecordUse::View {
+                                *slot = RecordUse::Lookup;
+                            }
                         }
                     }
                 }

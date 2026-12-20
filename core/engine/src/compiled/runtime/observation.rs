@@ -3,7 +3,7 @@
 //! needs a graph record, including for intermediate results of a fused wire.
 use super::*;
 use crate::compiled::core::list::Offsets;
-use crate::compiled::leaf::{Bits, Leaf};
+use crate::compiled::leaf::{Bits, Leaf, ScalarSpan};
 use crate::compiled::merge::Merge;
 use ahash::{HashMap, HashSet};
 use zen_types::path::DotPath;
@@ -19,6 +19,51 @@ fn freeze<'a>(leaf: &Leaf<'a>) -> Leaf<'a> {
         return dated.snapshot(freeze);
     }
     leaf.freeze_with(|_, value| value)
+}
+
+// A policy write is observed before receiver publication. Immutable list
+// spans can be encoded directly, even when a later rule overwrites this
+// path. Opaque values still need an independent snapshot at commit time.
+#[derive(Clone, Debug)]
+pub(crate) enum Written {
+    Value(Variable),
+    List(ScalarSpan),
+}
+
+impl Written {
+    pub(super) fn capture(leaf: &Leaf<'_>, row: usize) -> Self {
+        match leaf.scalar_span(row) {
+            Some(span) => Self::List(span),
+            None => Self::Value(leaf.materialize(row).deep_clone()),
+        }
+    }
+
+    fn frozen(leaf: &Leaf<'_>, row: usize) -> Self {
+        match leaf.scalar_span(row) {
+            Some(span) => Self::List(span),
+            None => Self::Value(leaf.materialize(row)),
+        }
+    }
+
+    #[cfg(test)]
+    fn value(&self) -> Variable {
+        match self {
+            Self::Value(value) => value.clone(),
+            Self::List(span) => Variable::from_array(span.iter().collect()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_value(&self) -> serde_json::Value {
+        self.value().to_value()
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for Written {
+    fn eq(&self, other: &Self) -> bool {
+        self.value() == other.value()
+    }
 }
 
 // Raw expression results are distinct from published patches. In particular,
@@ -49,6 +94,14 @@ impl<'a> Results<'a> {
             .iter()
             .map(|leaf| leaf.materialize(self.row))
     }
+
+    pub(super) fn writes(&self) -> impl Iterator<Item = Written> + use<'_, 'a> {
+        self.columns
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|leaf| Written::frozen(leaf, self.row))
+    }
 }
 
 // Keep an exact patch collision's committed register as well as the
@@ -56,7 +109,7 @@ impl<'a> Results<'a> {
 // longer tell whether its recursive merge was a no-op.
 #[derive(Default)]
 pub(super) struct Writes<'a> {
-    pub raw: Vec<Leaf<'a>>,
+    pub raw: kernel::Outputs<'a>,
     pub merged: Vec<(Key, Leaf<'a>)>,
     pub choice: Option<(kernel::Hits, Vec<Vec<u8>>)>,
     pub operands: Vec<Vec<Leaf<'a>>>,
@@ -64,12 +117,36 @@ pub(super) struct Writes<'a> {
 
 pub(super) type Positions = Vec<(usize, Rc<[u64]>)>;
 
-// A plain ranked edit overwrites whole roots. An escaped, dotted or
-// opaque base must retain the insertion-order reconstruction below.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ranks {
-    Plain,
+// Provenance identifies a cached row or a live sample. Weak references
+// keep the identity unique without retaining superseded column versions.
+type Version<'a> = std::rc::Weak<Source<'a>>;
+
+// Only the masked register file knows how these positions were made.
+// An arbitrary ranked edit can move an existing key, even at equal value.
+#[derive(Debug)]
+enum Ranks<'a> {
+    Store,
+    Shadow(Version<'a>),
+    Join {
+        edges: smallvec::SmallVec<[(Version<'a>, Rc<[u64]>); 2]>,
+        appended: usize,
+    },
     Ordered,
+}
+
+impl<'a> Ranks<'a> {
+    // Keep the actual edge masks, including duplicate and overlapping
+    // edges. A single live edge retained its complete committed scope:
+    // common roots use the same registers, every differing root (including
+    // holes and explicit nulls) kept that edge's original insertion rank.
+    fn first(&self, row: usize) -> Option<(&Version<'a>, bool)> {
+        let Self::Join { edges, .. } = self else {
+            return None;
+        };
+        let mut hits = edges.iter().filter(|(_, mask)| Bits::get(mask, row));
+        let (first, _) = hits.next()?;
+        Some((first, hits.next().is_none()))
+    }
 }
 
 type Ranked<'a> = (Key, Leaf<'a>, Positions);
@@ -84,14 +161,14 @@ enum Source<'a> {
     Join(Vec<(View<'a>, Option<Rc<[u64]>>)>, bool),
     Path(View<'a>, Key),
     Items(View<'a>, Rc<Offsets>, Vec<(Key, Key)>),
-    Collected(View<'a>, Rc<Offsets>, Vec<u64>),
+    Collected(View<'a>, Rc<Offsets>, Rc<[u64]>),
     Child(View<'a>),
     Prefix(View<'a>, Key),
     Overlay(View<'a>, View<'a>),
     Committed(View<'a>, Vec<(Key, Leaf<'a>)>),
     // The register file supplies insertion ranks as well as the final value
     // for each changed root. A join does not need one copy of each arm.
-    Ranked(View<'a>, Vec<Ranked<'a>>, Ranks),
+    Ranked(View<'a>, Vec<Ranked<'a>>, Ranks<'a>),
     Patch(View<'a>, Data<'a>, Vec<(Key, Leaf<'a>)>),
     Assign(View<'a>, Data<'a>),
     Members {
@@ -292,33 +369,82 @@ impl<'a> View<'a> {
         ))
     }
 
-    pub fn ranked(&self, fields: Vec<(Key, Leaf<'a>, Positions)>) -> Self {
+    fn plain_roots(&self) -> bool {
+        match self.0.as_deref() {
+            None => true,
+            Some(Source::Ranked(_, _, ranks)) => !matches!(ranks, Ranks::Ordered),
+            Some(Source::Columns(data)) => {
+                data.nulls.is_none()
+                    && data.fields.plain_trace_fields()
+                    && data.fields.record_layout()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn ranked(&self, fields: Vec<Ranked<'a>>) -> Self {
+        self.capture_ranks(fields, Ranks::Ordered)
+    }
+
+    // Masked::store preserves occupied positions and assigns new ranks
+    // in definition order. A general ranked replacement has no such proof.
+    pub fn stored(&self, fields: Vec<Ranked<'a>>) -> Self {
+        self.capture_ranks(fields, Ranks::Store)
+    }
+
+    pub fn ranked_join(
+        mut inputs: impl Iterator<Item = (Self, Rc<[u64]>)>,
+        fields: Vec<Ranked<'a>>,
+        appended: usize,
+    ) -> Self {
+        let (base, mask) = inputs.next().expect("reached predecessor");
+        let Some(source) = &base.0 else {
+            return base.ranked(fields);
+        };
+        let mut edges = smallvec::SmallVec::new();
+        edges.push((Rc::downgrade(source), mask));
+        for (view, mask) in inputs {
+            let Some(source) = view.0.as_ref().filter(|_| view.plain_roots()) else {
+                return base.ranked(fields);
+            };
+            edges.push((Rc::downgrade(source), mask));
+        }
+        movement(
+            "trace ranked edges",
+            edges.len(),
+            size_of::<(Version, Rc<[u64]>)>(),
+        );
+        base.capture_ranks(fields, Ranks::Join { edges, appended })
+    }
+
+    fn capture_ranks(&self, fields: Vec<Ranked<'a>>, mut ranks: Ranks<'a>) -> Self {
         movement(
             "trace ranked fields",
             fields.len(),
             size_of::<(Key, Leaf, Positions)>(),
         );
-        // A ranked write carries the complete committed root and all its
-        // insertion masks, including absence. An immediately shadowed
-        // version contributes nothing to this view. Earlier events still
-        // own their exact view, including the unselected part of a join.
+        // Escaped descendants, overlays and host-injected history require
+        // exact rank reconstruction. A projected caller has no physical
+        // ranks for its hidden fields and uses committed() instead.
+        if !self.plain_roots()
+            || fields
+                .iter()
+                .any(|(key, ..)| !DotPath::plain(key) || key.as_ref() == "$nodes")
+        {
+            ranks = Ranks::Ordered;
+        }
+        // The complete roots and insertion masks supersede this version.
+        // Incremental readers must still apply the store to its actual
+        // predecessor: a deletion may be followed by a new insertion.
         let base = match self.0.as_deref() {
             Some(Source::Ranked(parent, old, _)) if same_roots(old, &fields) => {
+                if matches!(ranks, Ranks::Store) {
+                    ranks = Ranks::Shadow(Rc::downgrade(self.0.as_ref().unwrap()));
+                }
                 movement("trace shadowed rank versions", 1, 0);
                 parent
             }
             _ => self,
-        };
-        let plain = match base.0.as_deref() {
-            None => true,
-            Some(Source::Ranked(_, _, Ranks::Plain)) => true,
-            Some(Source::Columns(data)) => data.nulls.is_none() && data.fields.plain_trace_fields(),
-            _ => false,
-        };
-        let ranks = if plain && fields.iter().all(|(key, ..)| DotPath::plain(key)) {
-            Ranks::Plain
-        } else {
-            Ranks::Ordered
         };
         let fields = fields
             .into_iter()
@@ -365,7 +491,13 @@ impl<'a> View<'a> {
     }
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    fn denotes(&self, version: &Version<'a>) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|source| Rc::as_ptr(source) == version.as_ptr())
+    }
+
     fn same(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (None, None) => true,
@@ -388,15 +520,108 @@ fn same_roots(a: &[Ranked<'_>], b: &[Ranked<'_>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0)
 }
 
-fn ranked_value(field: &Ranked<'_>, row: usize) -> Option<Variable> {
-    field
-        .2
+fn position(positions: &Positions, row: usize) -> Option<usize> {
+    positions
         .iter()
-        .any(|(_, bits)| Bits::get(bits, row))
-        .then(|| field.1.materialize(row))
+        .find_map(|(rank, bits)| Bits::get(bits, row).then_some(*rank))
+}
+
+fn ranked_value(field: &Ranked<'_>, row: usize) -> Option<Variable> {
+    position(&field.2, row).map(|_| field.1.materialize(row))
 }
 
 impl<'a> Sample<'a> {
+    // Two observer boundaries may have captured the same frozen registers
+    // separately. A picked row is still the same cell. Resolve coordinates
+    // before comparing identities and never infer inheritance from a subset
+    // of the fields, the layout alone or a replay of the original request.
+    pub(crate) fn shares_columns(&self, prior: &Self) -> bool {
+        let (view, row) = self.origin();
+        let (old, at) = prior.origin();
+        let (Some(Source::Columns(after)), Some(Source::Columns(before))) =
+            (view.0.as_deref(), old.0.as_deref())
+        else {
+            return false;
+        };
+        if after.order.is_some()
+            || before.order.is_some()
+            || row >= after.rows
+            || at >= before.rows
+            || after
+                .nulls
+                .as_ref()
+                .is_some_and(|mask| Bits::get(mask, row))
+            || before
+                .nulls
+                .as_ref()
+                .is_some_and(|mask| Bits::get(mask, at))
+            || after.fields.len() != before.fields.len()
+        {
+            return false;
+        }
+        after
+            .fields
+            .iter()
+            .zip(&before.fields)
+            .all(|((a, x), (b, y))| {
+                a == b
+                    && x.present_at(row) == y.present_at(at)
+                    && match (x.origin(row), y.origin(at)) {
+                        (None, None) => true,
+                        // Freezing separates list loan directories. The same
+                        // immutable span still describes both values unless
+                        // a loan shadows it on either logical occurrence.
+                        (Some((Leaf::List(l), i)), Some((Leaf::List(r), j))) => {
+                            i == j
+                                && Rc::ptr_eq(&l.offsets, &r.offsets)
+                                && Rc::ptr_eq(l.parents.spans(), r.parents.spans())
+                                && Rc::ptr_eq(l.parents.presence(), r.parents.presence())
+                                && l.child.same(&r.child)
+                                && x.lent_row(row).is_none()
+                                && y.lent_row(at).is_none()
+                        }
+                        (Some((l, i)), Some((r, j))) => i == j && l.same(r),
+                        _ => false,
+                    }
+            })
+    }
+
+    // Columns from the actual event, before a structural outputPath and
+    // optionally a patch against the exact input version. A committed edit
+    // or a new insertion rank supersedes the raw writes and needs a reader.
+    pub(crate) fn publication(
+        &self,
+        prior: &Self,
+    ) -> Option<(&[(Key, Leaf<'a>)], usize, Option<&str>, bool)> {
+        let (view, row) = self.origin();
+        let mut source = view.0.as_deref()?;
+        let overlay = if let Source::Overlay(parent, patch) = source {
+            if !parent.at(row).inherits(prior) {
+                return None;
+            }
+            source = patch.0.as_deref()?;
+            true
+        } else {
+            false
+        };
+        let prefix = if let Source::Prefix(base, path) = source {
+            source = base.0.as_deref()?;
+            Some(path.as_ref())
+        } else {
+            None
+        };
+        let Source::Columns(data) = source else {
+            return None;
+        };
+        if data.order.is_some()
+            || row >= data.rows
+            || data.nulls.as_ref().is_some_and(|bits| Bits::get(bits, row))
+        {
+            return None;
+        }
+        Some((&data.fields, row, prefix, overlay))
+    }
+
     // A fault can narrow the next instruction to surviving rows. Follow
     // coordinate changes only. A join, a publication or a missing scatter
     // row has its own value, even if just one predecessor is still live.
@@ -422,9 +647,8 @@ impl<'a> Sample<'a> {
         (view, row)
     }
 
-    // A masked join can use an arbitrary predecessor as the source of all
-    // shared roots. When the arms override the same roots, check their
-    // actual selected, committed values against the common parent.
+    // An identical cell or the exact first and only predecessor of a
+    // masked join. Equal scalar values do not prove equal positions.
     pub(crate) fn inherits(&self, prior: &Self) -> bool {
         if self.row == prior.row && self.view.same(&prior.view) {
             return true;
@@ -437,19 +661,26 @@ impl<'a> Sample<'a> {
         if view.same(old) {
             return true;
         }
-        let (
-            Some(Source::Ranked(base, writes, Ranks::Plain)),
-            Some(Source::Ranked(before, previous, Ranks::Plain)),
-        ) = (view.0.as_deref(), old.0.as_deref())
-        else {
+        let Some(Source::Ranked(_, _, ranks)) = view.0.as_deref() else {
             return false;
         };
-        base.same(before)
-            && same_roots(writes, previous)
-            && writes.iter().zip(previous).all(|(field, old)| {
-                matches!((ranked_value(field, row), ranked_value(old, row)),
-                    (Some(a), Some(b)) if scalar(&a, &b))
-            })
+        if matches!(ranks.first(row), Some((selected, true)) if old.denotes(selected)) {
+            movement("trace selected transitions", 1, 0);
+            return true;
+        }
+        false
+    }
+
+    // Unrelated snapshots at a frame boundary may need a value check.
+    // A ranked or projected transition without a provenance proof must
+    // stay explicit. Object equality ignores insertion order.
+    pub(crate) fn comparable(&self) -> bool {
+        let (view, _) = self.origin();
+        match view.0.as_deref() {
+            Some(Source::Ranked(..) | Source::Committed(..)) => false,
+            Some(Source::Join(parts, _)) => matches!(&parts[..], [(_, None)]),
+            _ => true,
+        }
     }
 
     // The writer can inherit a flat result or a non-null root patch only
@@ -478,13 +709,12 @@ impl<'a> Sample<'a> {
                     )
             };
         match self.view.0.as_deref() {
-            Some(Source::Ranked(base, writes, Ranks::Plain)) => {
-                let parent = if patch {
-                    base.same(&prior.view)
-                        || matches!(prior.view.0.as_deref(), Some(Source::Ranked(old, fields, Ranks::Plain))
-                            if base.same(old) && same_roots(fields, writes))
-                } else {
-                    !base.present()
+            Some(Source::Ranked(base, writes, ranks)) => {
+                let parent = match (ranks, patch) {
+                    (Ranks::Store, true) => base.same(&prior.view),
+                    (Ranks::Store, false) => !base.present(),
+                    (Ranks::Shadow(parent), true) => prior.view.denotes(parent),
+                    _ => false,
                 };
                 parent
                     && writes.len() == keys.len()
@@ -541,12 +771,31 @@ mod tests;
 // same version, including hundreds of outgoing edges from a single node.
 #[derive(Default)]
 pub(crate) struct Reader {
+    project_aliases: bool,
     rows: HashMap<(*const (), usize), Variable>,
 }
 
 impl Reader {
     pub(crate) fn get(&mut self, sample: &Sample<'_>) -> Variable {
         self.materialize(&sample.view, sample.row)
+    }
+
+    pub(crate) fn for_calls(project_aliases: bool) -> Self {
+        Self {
+            project_aliases,
+            ..Self::default()
+        }
+    }
+
+    fn item(items: Variable, ordinal: usize) -> Variable {
+        match items {
+            Variable::Array(items) => items
+                .borrow()
+                .get(ordinal)
+                .cloned()
+                .unwrap_or(Variable::Null),
+            item => item,
+        }
     }
 
     fn project(value: Variable, path: &str) -> Variable {
@@ -576,6 +825,44 @@ impl Reader {
         let Some(source) = &view.0 else {
             return Variable::Null;
         };
+        // Within a bound call, follow address-only transformations to the
+        // frozen owner. Caching these aliases individually duplicates the
+        // entire selection ancestry for each descendant. A projection
+        // that builds an object or normalizes a scalar retains its own row.
+        if self.project_aliases {
+            match &**source {
+                Source::Pick(parent, at) => {
+                    movement("trace projected coordinates", 1, 0);
+                    return self.materialize(parent, at[row]);
+                }
+                Source::Scatter(parent, at, part) => {
+                    movement("trace projected coordinates", 1, 0);
+                    match at.binary_search(&row) {
+                        Ok(local) => return self.materialize(part, local),
+                        Err(_) if parent.present() => return self.materialize(parent, row),
+                        Err(_) => {}
+                    }
+                }
+                Source::Items(base, offsets, fields) if fields.is_empty() => {
+                    movement("trace projected items", 1, 0);
+                    let owner = offsets.owner(row);
+                    let items = self.materialize(base, owner);
+                    return Self::item(items, row - offsets.range(owner).start);
+                }
+                Source::Path(base, path) => {
+                    movement("trace projected paths", 1, 0);
+                    return Self::project(self.materialize(base, row), path);
+                }
+                Source::Join(parts, false) if matches!(parts.as_slice(), [(_, None)]) => {
+                    let input = self.materialize(&parts[0].0, row);
+                    if matches!(input, Variable::Array(_) | Variable::Object(_)) {
+                        movement("trace projected edges", 1, 0);
+                        return input;
+                    }
+                }
+                _ => {}
+            }
+        }
         let id = (Rc::as_ptr(source).cast(), row);
         if let Some(value) = self.rows.get(&id) {
             return value.clone();
@@ -609,14 +896,10 @@ impl Reader {
             Source::Path(base, path) => Self::project(self.materialize(base, row), path),
             Source::Items(base, offsets, fields) => {
                 let owner = offsets.owner(row);
-                let item = match self.materialize(base, owner) {
-                    Variable::Array(items) => items
-                        .borrow()
-                        .get(row - offsets.range(owner).start)
-                        .cloned()
-                        .unwrap_or(Variable::Null),
-                    item => item,
-                };
+                let item = Self::item(
+                    self.materialize(base, owner),
+                    row - offsets.range(owner).start,
+                );
                 if fields.is_empty() {
                     item
                 } else {
@@ -658,7 +941,9 @@ impl Reader {
                 };
                 Self::committed(value, fields, row)
             }
-            Source::Ranked(..) => Self::ranked(view, row),
+            Source::Ranked(base, fields, ranks) => self
+                .advance(base, fields, ranks, row)
+                .unwrap_or_else(|| Self::ranked(view, row)),
             Source::Patch(parent, fields, merged) => {
                 let input = self.materialize(parent, row);
                 let value = input.patch_value(&fields.materialize_row(row));
@@ -712,6 +997,65 @@ impl Reader {
         value
     }
 
+    // An explicit reader usually owns the predecessor already. Apply the
+    // actual committed roots to a private shell. Do not recursively open
+    // missing parents: an isolated read needs only one ranked reconstruction.
+    fn advance<'a>(
+        &self,
+        base: &View<'a>,
+        fields: &[Ranked<'a>],
+        ranks: &Ranks<'a>,
+        row: usize,
+    ) -> Option<Variable> {
+        let (source, single, appended) = match ranks {
+            Ranks::Ordered => return None,
+            Ranks::Store => (Rc::as_ptr(base.0.as_ref()?), false, usize::MAX),
+            Ranks::Shadow(parent) => (parent.as_ptr(), false, usize::MAX),
+            Ranks::Join { appended, .. } => {
+                let (first, only) = ranks.first(row)?;
+                (first.as_ptr(), only, *appended)
+            }
+        };
+        let previous = self.rows.get(&(source.cast::<()>(), row))?;
+        if single {
+            movement("trace selected versions reused", 1, 0);
+            return Some(previous.clone());
+        }
+        let Variable::Object(map) = previous else {
+            return None;
+        };
+        let mut result = map.borrow().clone();
+        movement("trace ranked ancestors", 1, 0);
+        movement("trace ranked fields consulted", fields.len(), 0);
+        movement(
+            "trace ranked slots copied",
+            result.len(),
+            size_of::<Variable>(),
+        );
+        let mut additions = Vec::new();
+        for (key, value, positions) in fields {
+            match position(positions, row) {
+                None => {
+                    result.remove_str(key);
+                }
+                Some(rank) if rank >= appended => {
+                    // A later edge can delete and restore the same key.
+                    // New ranks append in edge order, not merge-list order.
+                    result.remove_str(key);
+                    additions.push((rank, key, value));
+                }
+                Some(_) => {
+                    result.insert_str(key, value.materialize(row));
+                }
+            }
+        }
+        additions.sort_unstable_by_key(|(rank, ..)| *rank);
+        for (_, key, value) in additions {
+            result.insert_str(key, value.materialize(row));
+        }
+        Some(Variable::from_object(result))
+    }
+
     fn ranked(view: &View<'_>, row: usize) -> Variable {
         let mut next = view;
         let mut changed = HashSet::default();
@@ -723,9 +1067,8 @@ impl Reader {
             consulted += writes.len();
             for (key, value, positions) in writes {
                 if changed.insert(key) {
-                    if let Some((rank, _)) = positions.iter().find(|(_, bits)| Bits::get(bits, row))
-                    {
-                        fields.push((*rank, key, value));
+                    if let Some(rank) = position(positions, row) {
+                        fields.push((rank, key, value));
                     }
                 }
             }
@@ -1047,6 +1390,10 @@ impl<'a> Probes<'a> {
                         Write::Patch => *scope = scope.patch(&patch),
                         Write::Assign => {
                             for (key, value) in patch.fields {
+                                let value = match domain.and_then(Domain::writable) {
+                                    Some(writable) => Leaf::masked(value, writable),
+                                    None => value,
+                                };
                                 scope.write(key, value);
                             }
                         }
@@ -1099,7 +1446,7 @@ impl<'a> Probes<'a> {
                     if (source.observation.operands().is_some() || writes.choice.is_some())
                         && !skipped
                     {
-                        fact.writes = keys.iter().cloned().zip(fact.values.iter()).collect();
+                        fact.writes = keys.iter().cloned().zip(fact.values.writes()).collect();
                         for &(key, ref value) in &operands {
                             if value.present_at(item) {
                                 fact.operands
@@ -1162,7 +1509,7 @@ impl<'a> ChildTrace<'a> {
                 Some(Selector::Path(p)) => input.path(p.path().expect("linked path")),
                 _ => input.clone(),
             };
-            let view = argument.child(!(normalized && caller.forwarded));
+            let view = argument.child(!caller.dates.bind(normalized).ready());
             let mut nested = traces.take(len);
             movement("trace child event slots", len, size_of::<Vec<Event>>());
             if let Some(entry) = stage.entry(functions) {

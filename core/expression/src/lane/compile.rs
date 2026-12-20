@@ -12,7 +12,7 @@ use crate::lane::effect::Effect;
 use crate::lane::ops::Ops;
 use crate::lane::program::{
     Binary, ClosureOp, Const, Input, Kind, Layout, Load, LoadCall, MaskId, NumCmp, NumOp,
-    ObjectKey, Op, Operand, Program, Reg, RootBinding, Step, Subject, SwitchOp,
+    ObjectKey, Op, Operand, Program, RecordQuery, Reg, RootBinding, Step, Subject, SwitchOp,
 };
 use crate::lexer::{ArithmeticOperator, ComparisonOperator, LogicalOperator, Operator};
 use crate::parser::Node;
@@ -862,7 +862,8 @@ impl<'a> LaneCompiler<'a> {
 
     fn compare_const(&mut self, left: Id, value: Const, not: bool) -> Result<Reg> {
         let fused = match value {
-            Const::String(_) | Const::Null => self.load_of(left),
+            Const::Null => self.record_input(left).and_then(|id| self.load_of(id)),
+            Const::String(_) => self.load_of(left),
             _ => None,
         };
         match fused {
@@ -972,13 +973,23 @@ impl<'a> LaneCompiler<'a> {
         }
     }
 
-    fn load_call(&mut self, kind: &FunctionKind, arguments: &[Id]) -> Option<Reg> {
+    fn load_call(
+        &mut self,
+        kind: &FunctionKind,
+        arguments: &[Id],
+        query: Option<RecordQuery>,
+    ) -> Option<Reg> {
         let (first, rest) = arguments.split_first()?;
         let literals: Vec<Const> = rest
             .iter()
             .map(|a| self.tree.literal(*a))
             .collect::<Option<_>>()?;
-        let (loaded, guarded) = self.tree.list_input(*first);
+        let first = if query.is_some() {
+            self.record_input(*first)?
+        } else {
+            *first
+        };
+        let (loaded, guarded) = self.tree.list_input(first);
         let (load, key) = self.load_of(loaded)?;
         let hint = match &load {
             Load::Env(name) => self.hint_key(name.to_string()),
@@ -1007,6 +1018,7 @@ impl<'a> LaneCompiler<'a> {
             load,
             site,
             kind: kind.clone(),
+            query,
             args,
             guarded,
             memo,
@@ -1014,6 +1026,56 @@ impl<'a> LaneCompiler<'a> {
             call,
         })));
         Some(dst)
+    }
+
+    // A dense record can never take the fallback. Keep the source private
+    // to this call so sharing or exporting another load cannot expose a
+    // skipped register. The ordinary path still evaluates the left operand
+    // once and runs the right operand only under its original null mask.
+    fn guarded_record(
+        &mut self,
+        kind: &FunctionKind,
+        query: RecordQuery,
+        arg: Id,
+    ) -> Result<Option<Reg>> {
+        let Some(input) = self.record_input(arg) else {
+            return Ok(None);
+        };
+        let Expr::Binary {
+            left,
+            operator: Operator::Logical(LogicalOperator::NullishCoalescing),
+            right,
+        } = self.tree[input]
+        else {
+            return Ok(None);
+        };
+        let Some((load, Some(key))) = self.record_input(left).and_then(|id| self.load_of(id))
+        else {
+            return Ok(None);
+        };
+        let hint = self.hint_key(key.clone());
+        let site = self.site(Some(key));
+        let dst = self.alloc_kind(left.kind.unwrap_or(hint));
+        let start = self.top().program.steps.len();
+        let value = self.coalesced(dst, right)?;
+        let out = self.call(kind.clone(), vec![Input::Reg(value)]);
+        let body = self.top();
+        let skip = body.program.steps.len() - start;
+        body.program.steps.insert(
+            start,
+            Step {
+                mask: body.mask,
+                op: Op::GuardedRecord {
+                    dst,
+                    load,
+                    site,
+                    query,
+                    out,
+                    skip,
+                },
+            },
+        );
+        Ok(Some(out))
     }
 
     fn extreme(&mut self, kind: &FunctionKind, largest: bool, items: &[Id]) -> Result<Reg> {
@@ -1071,6 +1133,20 @@ impl<'a> LaneCompiler<'a> {
             node = inner;
         }
         node
+    }
+
+    // Parentheses are transparent unless a linked result or a diagnostic
+    // coordinate lives on that node. Leave such loads in their original IR.
+    fn record_input(&self, mut node: Id) -> Option<Id> {
+        loop {
+            if self.tree.site(node).is_some() || self.linked(node).is_some() {
+                return None;
+            }
+            match self.tree[node] {
+                Expr::Parenthesized(inner) => node = inner,
+                _ => return Some(node),
+            }
+        }
     }
 
     fn equality(&self, node: Id) -> Option<(Id, &'a str)> {
@@ -1550,8 +1626,17 @@ impl<'a> LaneCompiler<'a> {
                             .collect::<Result<Vec<_>>>()?;
                         return Ok(self.drawn(kind.clone(), args, draw));
                     }
-                    if let Some(dst) = self.load_call(kind, arguments) {
+                    let query = match arguments.as_ref() {
+                        [_] => RecordQuery::of(kind),
+                        _ => None,
+                    };
+                    if let Some(dst) = self.load_call(kind, arguments, query) {
                         return Ok(dst);
+                    }
+                    if let Some(query) = query {
+                        if let Some(dst) = self.guarded_record(kind, query, arguments[0])? {
+                            return Ok(dst);
+                        }
                     }
                     if let (
                         FunctionKind::Internal(
@@ -1832,25 +1917,7 @@ impl<'a> LaneCompiler<'a> {
             }
             Operator::Logical(LogicalOperator::NullishCoalescing) => {
                 let a = self.node(left)?;
-                if let Some(value) = self.tree.constant(right) {
-                    let kind = match (&value, self.kind(a)) {
-                        (Const::Number(_), Kind::Num | Kind::Dyn) => Kind::Num,
-                        (Const::Bool(_), Kind::Bool | Kind::Dyn) => Kind::Bool,
-                        (Const::String(_), Kind::Str | Kind::Dyn) => Kind::Str,
-                        (Const::Array(items), Kind::List) if items.is_empty() => Kind::List,
-                        _ => Kind::Dyn,
-                    };
-                    let id = self.const_id(value);
-                    self.release(a);
-                    let dst = self.alloc_kind(kind);
-                    self.emit(Op::Coalesce { dst, a, id });
-                    return Ok(dst);
-                }
-                let null = self.top().mask();
-                let other = self.top().mask();
-                self.emit(Op::NullBranch { a, null, other });
-                let b = self.under(null, |c| c.node(right))?;
-                self.merge(other, a, b)
+                self.coalesced(a, right)?
             }
             _ => {
                 return Err(CompilerError::UnknownBinaryOperator {
@@ -1858,5 +1925,27 @@ impl<'a> LaneCompiler<'a> {
                 })
             }
         })
+    }
+
+    fn coalesced(&mut self, a: Reg, right: Id) -> Result<Reg> {
+        if let Some(value) = self.tree.constant(right) {
+            let kind = match (&value, self.kind(a)) {
+                (Const::Number(_), Kind::Num | Kind::Dyn) => Kind::Num,
+                (Const::Bool(_), Kind::Bool | Kind::Dyn) => Kind::Bool,
+                (Const::String(_), Kind::Str | Kind::Dyn) => Kind::Str,
+                (Const::Array(items), Kind::List) if items.is_empty() => Kind::List,
+                _ => Kind::Dyn,
+            };
+            let id = self.const_id(value);
+            self.release(a);
+            let dst = self.alloc_kind(kind);
+            self.emit(Op::Coalesce { dst, a, id });
+            return Ok(dst);
+        }
+        let null = self.top().mask();
+        let other = self.top().mask();
+        self.emit(Op::NullBranch { a, null, other });
+        let b = self.under(null, |c| c.node(right))?;
+        Ok(self.merge(other, a, b))
     }
 }

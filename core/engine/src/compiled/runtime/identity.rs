@@ -4,7 +4,7 @@
 use super::data::{contains_handles, Scatter};
 use super::effects::Target;
 use super::{Census, Data, Rc, Variable};
-use crate::compiled::leaf::{Bits, Leaf};
+use crate::compiled::leaf::{Bits, Leaf, OccurrencePath};
 use ahash::{HashMap, HashSet};
 use std::cell::{OnceCell, RefCell};
 use zen_expression::lane::{Column, Dictionary, Values};
@@ -78,7 +78,7 @@ fn all(value: &Variable) -> Handles {
     set
 }
 
-fn nested_handles(items: &[Variable], seen: &mut Handles) {
+fn nested_handles<'a>(items: impl IntoIterator<Item = &'a Variable>, seen: &mut Handles) {
     for item in items {
         if let Variable::Object(object) = item {
             for child in object.borrow().values().filter(|v| handle(v).is_some()) {
@@ -91,12 +91,12 @@ fn nested_handles(items: &[Variable], seen: &mut Handles) {
 // A container held outside this request is not an alias in its store.
 // Check only other paths in this row. A sole item handle can be observed
 // through its containing array, but never through a separate path to it.
-pub(super) fn independent(
+pub(super) fn independent<'a>(
     list: Option<&Variable>,
-    items: &[Variable],
+    items: impl ExactSizeIterator<Item = &'a Variable> + Clone,
     observed: impl FnOnce(&Handles) -> bool,
 ) -> bool {
-    if items.is_empty() {
+    if items.len() == 0 {
         return true;
     }
     let mut targets = Handles::default();
@@ -104,7 +104,13 @@ pub(super) fn independent(
         targets.insert(id);
     }
     let mut nested = false;
-    for item in items {
+    for item in items.clone() {
+        // A null ordinal evaluates the body but cannot receive a store.
+        // An empty object *can* be written and still needs every alias
+        // check, including a repeated occurrence inside this same array.
+        if matches!(item, Variable::Null) {
+            continue;
+        }
         let Variable::Object(object) = item else {
             return false;
         };
@@ -114,9 +120,6 @@ pub(super) fn independent(
             return false;
         }
         let object = object.borrow();
-        if object.is_empty() {
-            return false;
-        }
         if let Some((shape, values)) = object.slots() {
             if shape.len() != values.len() || !super::layout::Item::plain(shape) {
                 return false;
@@ -276,9 +279,25 @@ fn native_handles(column: Column<'_>, row: usize, seen: &mut Probe<'_>) -> bool 
     }
 }
 
-#[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
 fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
-    let Some((base, at)) = leaf.origin(row) else {
+    observed_at(leaf, row, seen, None)
+}
+
+#[cfg_attr(not(target_family = "wasm"), recursive::recursive)]
+fn observed_at(
+    leaf: &Leaf<'_>,
+    row: usize,
+    seen: &mut Probe<'_>,
+    parent: Option<&OccurrencePath>,
+) -> bool {
+    let mut path = None;
+    let origin = if leaf.plain_lists() {
+        path.get_or_insert_with(|| parent.cloned().unwrap_or_default())
+            .extend(leaf, row)
+    } else {
+        leaf.origin(row)
+    };
+    let Some((base, at)) = origin else {
         return false;
     };
     match base {
@@ -287,10 +306,9 @@ fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
                 return false;
             };
             let nulls = records.nulls();
-            for (_, field, present) in records.ordered_fields() {
-                if primitive(field) {
-                    continue;
-                }
+            // Reachable handles are a set. Each unique field carries
+            // the union of its insertion masks, even after reordering.
+            for (_, field, present) in records.receivers() {
                 for i in start..end {
                     if Bits::get(present, i)
                         && !nulls.as_ref().is_some_and(|b| Bits::get(b, i))
@@ -303,6 +321,9 @@ fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
             false
         }
         Leaf::List(list) => {
+            if let Some(value) = path.as_ref().and_then(|path| path.lent(list, at)) {
+                return seen.found(&value);
+            }
             !primitive(&list.child)
                 && list.range(at).is_some_and(|(a, b)| {
                     (a..b).any(|item| observed_handles(&list.child, item, seen))
@@ -313,7 +334,7 @@ fn observed_handles(leaf: &Leaf<'_>, row: usize, seen: &mut Probe<'_>) -> bool {
         Leaf::Dated(dated) => seen.converted(dated.materialize(at)),
         Leaf::Object(object) => object
             .receivers()
-            .any(|field| observed_handles(field, at, seen)),
+            .any(|field| observed_at(field, at, seen, path.as_ref())),
         Leaf::Input(input) => native_handles(input.column, at, seen),
         Leaf::Typed(typed) => native_handles(typed.column(), at, seen),
         Leaf::Any(values) => native_handles(Column::new(Values::Any(values)), at, seen),
@@ -824,24 +845,7 @@ impl Changes {
                 continue;
             }
             Census::domain("alias cells", replacements.len(), size_of::<Variable>());
-            // Only a present container can be redirected. A sparse overlay
-            // inherits all other payloads and presence bits from its source.
-            let dense = replacements.len() == data.rows
-                && replacements.iter().enumerate().all(|(i, (at, _))| i == *at);
-            if dense {
-                *leaf = Leaf::Any(replacements.into_iter().map(|(_, v)| v).collect());
-            } else {
-                let mut loc: Vec<_> = (0..data.rows).map(|i| (0, i)).collect();
-                let values = replacements
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (row, v))| {
-                        loc[row] = (1, i);
-                        v
-                    })
-                    .collect();
-                *leaf = Leaf::stitched(vec![leaf.clone(), Leaf::Any(values)], loc.into());
-            }
+            *leaf = leaf.replace_present(data.rows, replacements);
         }
     }
 }

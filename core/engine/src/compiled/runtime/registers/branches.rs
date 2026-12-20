@@ -4,11 +4,14 @@
 use super::*;
 use std::ops::Range;
 
+mod scopes;
+use scopes::{Scope, Scopes};
+
 type Mask = usize;
 type BitsRef = Rc<[u64]>;
 
-#[derive(Clone, Default)]
-struct Scope {
+#[derive(Default)]
+struct Exports {
     replaced: bool,
     fields: HashMap<Key, Reg>,
 }
@@ -104,7 +107,7 @@ pub(in crate::compiled::runtime) struct Branch {
     registers: usize,
     masks: usize,
     issues: Vec<Dispatch>,
-    exports: Scope,
+    exports: Exports,
     competing: bool,
     observed: bool,
     calls: bool,
@@ -114,6 +117,7 @@ pub(in crate::compiled::runtime) struct Branch {
 #[derive(Default)]
 struct Link {
     plan: Branch,
+    scopes: Scopes,
     last: Vec<usize>,
     mask_last: Vec<usize>,
 }
@@ -133,8 +137,8 @@ impl Link {
         self.mask_last.len() - 1
     }
 
-    fn source(&mut self, scope: &Scope, key: &str, optional: bool) -> Reg {
-        let reg = if let Some(&reg) = scope.fields.get(key) {
+    fn read(&mut self, scope: &Scope, key: &str, version: Option<Reg>, optional: bool) -> Reg {
+        let reg = if let Some(reg) = version {
             reg
         } else if scope.replaced {
             if let Some(reg) = self.plan.missing {
@@ -165,14 +169,14 @@ impl Link {
         self.plan.record.include(p);
         Arguments::link(p.columns().expect("branch inputs"), |key| {
             if let Some((root, tail)) = key.split_once('.') {
-                if let Some(&base) = scope.fields.get(root) {
+                if let Some(base) = self.scopes.get(scope, root) {
                     self.last[base.0] = self.plan.issues.len();
                     let dst = self.alloc();
                     issue.project.push((base, Key::from(tail), dst));
                     return dst;
                 }
             }
-            self.source(scope, key, false)
+            self.read(scope, key, self.scopes.get(scope, key), false)
         })
     }
 
@@ -180,7 +184,7 @@ impl Link {
         for &id in &issue.incoming {
             self.mask_last[id] = self.plan.issues.len();
         }
-        let mut scope = parents[0].scope.clone();
+        let mut scope = parents[0].scope;
         if parents.len() == 1 {
             issue.mask = issue.incoming[0];
             return Some(scope);
@@ -192,38 +196,28 @@ impl Link {
         if parents.iter().any(|v| v.scope.replaced != scope.replaced) {
             return None;
         }
-        let keys: HashSet<_> = parents.iter().flat_map(|p| p.scope.fields.keys()).collect();
-        for key in keys {
-            let old = scope.fields.get(key);
-            if parents.iter().all(|p| p.scope.fields.get(key) == old) {
-                continue;
-            }
-            let mut sources: Vec<(Range<usize>, Reg)> = Vec::new();
-            for (i, parent) in parents.iter().enumerate() {
-                if parent.scope.replaced && !parent.scope.fields.contains_key(key) {
-                    continue;
+        for (key, runs) in self.scopes.runs(parents) {
+            let mut sources = Vec::with_capacity(runs.len());
+            for (range, version) in runs {
+                if version.is_some() || !scope.replaced {
+                    let reg = self.read(&scope, &key, version, true);
+                    sources.push((range, reg));
                 }
-                let reg = self.source(&parent.scope, key, true);
-                if let Some((range, last)) = sources.last_mut() {
-                    if *last == reg && range.end == i {
-                        range.end += 1;
-                        continue;
-                    }
-                }
-                sources.push((i..i + 1, reg));
             }
             let dst = self.alloc();
-            issue.merges.push(Merge {
-                key: key.clone(),
-                dst,
-                sources,
-            });
-            scope.fields.insert(key.clone(), dst);
+            self.scopes.define(&mut scope, &key, dst);
+            issue.merges.push(Merge { key, dst, sources });
         }
         Some(scope)
     }
 
-    fn lower(&mut self, step: &LinkedStep, mut issue: Dispatch, mut scope: Scope) -> View {
+    fn lower(
+        &mut self,
+        step: &LinkedStep,
+        mut issue: Dispatch,
+        mut scope: Scope,
+        argument: Option<&dates::Argument>,
+    ) -> View {
         // Lower the actual reader, including each embedded child stage.
         // A shared source may be either an import or an earlier definition.
         for Retention(key, storage) in step.retain.iter().chain(step.fork_records()) {
@@ -254,35 +248,42 @@ impl Link {
                     ..
                 } = &mut issue.origin
                 {
-                    // Another edge can still read the original declared
-                    // date. A child normalizes only its private handles.
-                    *imports = args
-                        .columns
-                        .iter_mut()
-                        .map(|reg| {
-                            let src = *reg;
-                            *reg = self.alloc();
-                            (src, *reg)
-                        })
-                        .collect();
+                    // A sibling may still see the declared date. Lend
+                    // private registers only where either entry convention
+                    // can require conversion. Other reads use their source.
+                    let mut private = Vec::new();
+                    argument.expect("child entry").bind(false).candidates(
+                        args.columns.len(),
+                        |i| {
+                            let dst = self.alloc();
+                            private.push((args.columns[i], dst));
+                            args.columns[i] = dst;
+                        },
+                    );
+                    *imports = private.into_boxed_slice();
                 }
                 issue.inputs.push(Some(args));
                 if step.action.publish.mode == Write::Replace {
-                    scope.fields.clear();
+                    scope = Scope::default();
                     scope.replaced = true;
                 }
                 let mut by_root = HashMap::default();
                 for (i, key) in c.outputs.iter().enumerate() {
                     let root = top(key);
                     let index = *by_root.entry(root).or_insert_with(|| {
-                        let old = (step.action.publish.mode == Write::Patch
-                            && (!scope.replaced || scope.fields.contains_key(root)))
-                        .then(|| self.source(&scope, root, true));
+                        let old = if step.action.publish.mode == Write::Patch {
+                            let prior = self.scopes.get(&scope, root);
+                            (prior.is_some() || !scope.replaced)
+                                .then(|| self.read(&scope, root, prior, true))
+                        } else {
+                            None
+                        };
                         let dst = self.alloc();
-                        self.plan.modified.insert(Key::from(root));
-                        scope.fields.insert(Key::from(root), dst);
+                        let key = Key::from(root);
+                        self.plan.modified.insert(key.clone());
+                        self.scopes.define(&mut scope, &key, dst);
                         issue.outputs.push(Definition {
-                            key: Key::from(root),
+                            key,
                             dst,
                             old,
                             record: Storage::Borrowed,
@@ -311,6 +312,7 @@ impl Link {
         mut issue: Dispatch,
         scope: Scope,
         body: proof::Embedded,
+        argument: &dates::Argument,
         functions: &[Function],
     ) -> View {
         let proof::Embedded { target, range } = body;
@@ -324,7 +326,7 @@ impl Link {
             }
         };
         issue.origin = origin(range.start());
-        let mut view = self.lower(&code[range.start()].step, issue, scope);
+        let mut view = self.lower(&code[range.start()].step, issue, scope, Some(argument));
         for pc in range.start() + 1..range.end() {
             // The outer join belongs to the first issue alone. Every
             // subsequent stage sees its surviving rows in the same mask.
@@ -334,7 +336,7 @@ impl Link {
                 origin: origin(pc),
                 ..Default::default()
             };
-            view = self.lower(&code[pc].step, next, view.scope);
+            view = self.lower(&code[pc].step, next, view.scope, None);
         }
         view
     }
@@ -396,9 +398,10 @@ impl Link {
             // Otherwise link the original stages to the same register file.
             let fused = op.fusion.is_none()
                 || matches!(&step.action.op, Op::Compute(c)
-                if c.outputs.iter().all(|k| !k.contains('.') && !scope.fields.contains_key(k)));
+                    if c.outputs.iter().all(|k| !k.contains('.')
+                        && self.scopes.get(&scope, k).is_none()));
             let view = if let Some(body) = op.embedded() {
-                self.child(issue, scope, body, functions)
+                self.child(issue, scope, body, &step.dates, functions)
             } else if fused {
                 if op.fusion.is_some() && !scope.replaced {
                     let Op::Compute(c) = &step.action.op else {
@@ -406,10 +409,10 @@ impl Link {
                     };
                     self.plan.fresh.extend(c.outputs.iter().cloned());
                 }
-                self.lower(step, issue, scope)
+                self.lower(step, issue, scope, None)
             } else {
                 issue.origin = Origin::Stage(0);
-                let mut view = self.lower(&op.stages()[0], issue, scope);
+                let mut view = self.lower(&op.stages()[0], issue, scope, None);
                 for (i, stage) in op.stages().iter().enumerate().skip(1) {
                     self.mask_last[view.mask] = self.plan.issues.len();
                     let next = Dispatch {
@@ -417,7 +420,7 @@ impl Link {
                         origin: Origin::Stage(i),
                         ..Default::default()
                     };
-                    view = self.lower(stage, next, view.scope);
+                    view = self.lower(stage, next, view.scope, None);
                 }
                 view
             };
@@ -435,7 +438,8 @@ impl Link {
         }
         let output = views.remove(&last.action.dst)?;
         self.mask_last[output.mask] = usize::MAX;
-        for &reg in output.scope.fields.values() {
+        self.plan.exports = self.scopes.exports(output.scope);
+        for &reg in self.plan.exports.fields.values() {
             self.last[reg.0] = usize::MAX;
         }
         self.plan.registers = self.last.len();
@@ -457,7 +461,6 @@ impl Link {
                 op.release.push(mask);
             }
         }
-        self.plan.exports = output.scope;
         Some(self.plan)
     }
 }
@@ -612,6 +615,7 @@ pub(in crate::compiled::runtime) struct Masked<'p, 'a> {
     file: File<'a>,
     carry: Data<'a>,
     masks: Vec<BitsRef>,
+    inactive: BitsRef,
     initial: Rc<[usize]>,
     failed: bool,
     positions: Vec<Positions>,
@@ -637,7 +641,7 @@ impl Branch {
         active: impl FnOnce() -> Rc<[usize]>,
         trace: Option<&dyn Host>,
         view: observation::View<'a>,
-        owner: Option<&Rc<()>>,
+        runner: &zen_expression::lane::LaneRunner,
         scratch: &mut Scratch<'a>,
     ) -> Option<Masked<'p, 'a>> {
         let trace = trace.filter(|_| self.observed || view.present());
@@ -657,7 +661,7 @@ impl Branch {
             active(),
             trace.map(|host| (src, host)),
             view,
-            owner,
+            runner,
             scratch,
         ))
     }
@@ -672,7 +676,7 @@ impl Branch {
         active: Rc<[usize]>,
         trace: Option<(Slot, &dyn Host)>,
         view: observation::View<'a>,
-        owner: Option<&Rc<()>>,
+        runner: &zen_expression::lane::LaneRunner,
         scratch: &mut Scratch<'a>,
     ) -> Masked<'p, 'a> {
         let rows = data.rows;
@@ -693,7 +697,7 @@ impl Branch {
         let changed = !receivers.is_empty();
         for key in receivers {
             let storage = self.retain.get(&key).copied().unwrap_or(Storage::Shared);
-            data.retain(&Retention(key, storage), owner);
+            data.retain(&Retention(key, storage), runner.active_packed_owner());
         }
         // Folding siblings into one receiver can change both the positions
         // and the import convention. Bind the file to the resulting layout.
@@ -705,6 +709,7 @@ impl Branch {
             self.missing,
             self.registers,
             None,
+            data::RowAccess::Lane(runner),
             scratch,
         );
         let mut positions = vec![vec![]; self.registers];
@@ -726,7 +731,8 @@ impl Branch {
             }
             data.fields.len()
         };
-        let mut masks = vec![BitsRef::from(vec![0; rows.div_ceil(64)]); self.masks];
+        let inactive: BitsRef = std::iter::repeat_n(0, rows.div_ceil(64)).collect();
+        let mut masks = vec![inactive.clone(); self.masks];
         if active.len() == rows {
             masks[0] = Bits::ones(rows).into();
         } else {
@@ -764,6 +770,7 @@ impl Branch {
             file,
             carry,
             masks,
+            inactive,
             positions,
             next,
             pc: 0,
@@ -777,12 +784,13 @@ impl Branch {
 
 impl<'a> Masked<'_, 'a> {
     fn join(&mut self, issue: &Dispatch) {
-        let mut reached = vec![0; self.file.rows.div_ceil(64)];
-        let first: Vec<_> = issue
+        type Words = smallvec::SmallVec<[u64; 1]>;
+        let mut reached = Words::from_elem(0, self.file.rows.div_ceil(64));
+        let first: smallvec::SmallVec<[_; 2]> = issue
             .incoming
             .iter()
             .map(|&id| {
-                let mut new = self.masks[id].to_vec();
+                let mut new = Words::from_slice(&self.masks[id]);
                 for (seen, mask) in reached.iter_mut().zip(&mut new) {
                     let hit = *mask;
                     *mask &= !*seen;
@@ -875,7 +883,7 @@ impl<'a> Masked<'_, 'a> {
             }
         }
         let rows = reached.iter().map(|b| b.count_ones() as usize).sum();
-        self.masks[issue.mask] = reached.into();
+        self.masks[issue.mask] = Rc::from(reached.as_slice());
         Census::movement("branch join", rows, 0);
         Census::movement("branch merged fields", issue.merges.len(), 0);
         #[cfg(test)]
@@ -940,44 +948,49 @@ impl<'a> Masked<'_, 'a> {
     // All incoming scopes agree on every register outside the merge list.
     // Use any issued predecessor for that shared history, replacing exactly
     // the different roots with the already merged values and order masks.
-    fn observed_input(&self, step: &LinkedStep) -> observation::View<'a> {
+    fn observed_input(&self, step: &LinkedStep, appended: usize) -> observation::View<'a> {
         let views = self.views.as_ref().expect("observed interval");
         let issue = &self.plan.issues[self.pc];
-        let mut input = match &step.action.src {
-            Source::Slot(slot) => views[slot].clone(),
-            // The physical insertion ranks of a projected argument omit
-            // hidden keys. Use its real incoming edges and committed roots
-            // in the observer, retaining the compact masks until rendering.
-            Source::Join(edges) if self.projected && issue.incoming.len() > 1 => {
-                let parts = edges
-                    .iter()
-                    .zip(&issue.incoming)
-                    .filter_map(|(edge, &mask)| {
-                        Some((
-                            views.get(&edge.slot)?.clone(),
-                            Some(self.masks[mask].clone()),
-                        ))
-                    })
-                    .collect();
-                observation::View::join(parts, false)
-            }
-            Source::Join(edges) => edges
+        let edges = match &step.action.src {
+            Source::Slot(slot) => return views[slot].clone(),
+            Source::Join(edges) => edges,
+            Source::Ending(_) => unreachable!(),
+        };
+        if issue.incoming.len() < 2 || !self.projected && issue.merges.is_empty() {
+            return edges
                 .iter()
                 .find_map(|e| views.get(&e.slot))
                 .expect("reached predecessor")
-                .clone(),
-            Source::Ending(_) => unreachable!(),
-        };
-        if self.projected && !issue.merges.is_empty() {
-            input = input.committed(
+                .clone();
+        }
+        // Preserve the same edge ordering and masks that established
+        // first[] in join(). A row with one live edge keeps that
+        // predecessor's entire version, including unmodified imports.
+        let edges = edges
+            .iter()
+            .zip(&issue.incoming)
+            .filter_map(|(edge, &mask)| {
+                Some((views.get(&edge.slot)?.clone(), self.masks[mask].clone()))
+            });
+        if self.projected {
+            // The physical insertion ranks of a projected argument omit
+            // hidden keys. Use its real incoming edges and committed roots
+            // in the observer, retaining the compact masks until rendering.
+            let parts = edges.map(|(view, mask)| (view, Some(mask))).collect();
+            let input = observation::View::join(parts, false);
+            if issue.merges.is_empty() {
+                return input;
+            }
+            input.committed(
                 issue
                     .merges
                     .iter()
                     .map(|merge| (merge.key.clone(), self.file.get(merge.dst).clone()))
                     .collect(),
-            );
-        } else if !issue.merges.is_empty() {
-            input = input.ranked(
+            )
+        } else {
+            observation::View::ranked_join(
+                edges,
                 issue
                     .merges
                     .iter()
@@ -989,9 +1002,9 @@ impl<'a> Masked<'_, 'a> {
                         )
                     })
                     .collect(),
-            );
+                appended,
+            )
         }
-        input
     }
 
     fn observed_output(
@@ -1007,7 +1020,7 @@ impl<'a> Masked<'_, 'a> {
                     .collect(),
             )
         } else {
-            base.ranked(
+            base.stored(
                 definitions
                     .iter()
                     .map(|field| {
@@ -1026,6 +1039,7 @@ impl<'a> Masked<'_, 'a> {
         &mut self,
         step: &LinkedStep,
         stages: &[LinkedStep],
+        appended: usize,
         rows: &[usize],
         raw: &[Leaf<'a>],
         mut hits: Vec<Vec<usize>>,
@@ -1034,7 +1048,7 @@ impl<'a> Masked<'_, 'a> {
         events: &mut [Vec<Event<'a>>],
         elapsed: u64,
     ) {
-        let mut input = self.observed_input(step);
+        let mut input = self.observed_input(step, appended);
         let issue = &self.plan.issues[self.pc];
         let fused = !stages.is_empty();
         let steps = if fused {
@@ -1078,8 +1092,12 @@ impl<'a> Masked<'_, 'a> {
                     };
                     if !failed && source.observation.operands().is_some() {
                         if let Op::Compute(c) = &source.action.op {
-                            fact.writes =
-                                c.outputs.iter().cloned().zip(fact.values.iter()).collect();
+                            fact.writes = c
+                                .outputs
+                                .iter()
+                                .cloned()
+                                .zip(fact.values.writes())
+                                .collect();
                         }
                     }
                     observation::push(
@@ -1131,23 +1149,25 @@ impl<'a> Masked<'_, 'a> {
                     stage.ending,
                 ),
             };
+            let appended = self.next;
             if issue.incoming.len() > 1 {
                 self.join(issue);
             }
             let mask = &self.masks[issue.mask];
-            let rows: Rc<[usize]> = if let Some(live) = live.take() {
-                live
+            let rows: Option<Rc<[usize]>> = if let Some(live) = live.take() {
+                Some(live)
             } else if !self.failed
                 && (issue.mask == 0
                     || self.initial.len() == self.file.rows && Bits::full(mask, 0, self.file.rows))
             {
-                self.initial.clone()
+                Some(self.initial.clone())
             } else {
-                Bits::rows(mask)
+                let mut reached = Bits::rows(mask)
                     .filter(|&i| kernel.failures[i].is_none())
-                    .collect()
+                    .peekable();
+                reached.peek().is_some().then(|| reached.collect())
             };
-            if !rows.is_empty() {
+            if let Some(rows) = rows.filter(|r| !r.is_empty()) {
                 for &(src, ref key, dst) in &issue.project {
                     self.file
                         .member(dst, self.file.get(src).clone(), key.clone(), 0);
@@ -1156,7 +1176,7 @@ impl<'a> Masked<'_, 'a> {
                 inspect::issue(step);
                 let prior = kernel.failures.count();
                 let start = self.views.is_some().then(std::time::Instant::now);
-                let mut raw = Vec::new();
+                let mut raw = kernel::Outputs::new();
                 let mut hits = Vec::new();
                 let mut passes = Vec::new();
                 let operation = match &step.action.op {
@@ -1175,7 +1195,7 @@ impl<'a> Masked<'_, 'a> {
                         passes = kernel.route(
                             c,
                             self.file.rows,
-                            rows.to_vec(),
+                            kernel::Active::from_slice(&rows),
                             observe && kernel.enhanced,
                             |k, p, selected, arm, suppress| {
                                 let args = issue.inputs[arm].as_ref().unwrap();
@@ -1210,13 +1230,15 @@ impl<'a> Masked<'_, 'a> {
                             self.file.enter(
                                 args,
                                 step,
-                                self.normalized && op.step.forwarded,
+                                op.step.dates.bind(self.normalized),
                                 rows.len(),
                                 "masked child",
                             );
                         }
                         let at = (rows.len() != self.file.rows).then_some(rows.as_ref());
-                        let values = args.evaluate(kernel, &c.program, &self.file, at, 0, false);
+                        let values = args
+                            .evaluate(kernel, &c.program, &self.file, at, 0, false)
+                            .columns();
                         Census::movement("register issue", rows.len(), 0);
                         #[cfg(test)]
                         inspect::column(inspect::ColumnEvent::Issue {
@@ -1262,7 +1284,7 @@ impl<'a> Masked<'_, 'a> {
                             self.functions,
                             *stage,
                             &op.step,
-                            || self.observed_input(&op.step),
+                            || self.observed_input(&op.step, appended),
                             self.normalized,
                             kernel.enhanced,
                             observation::CallRows {
@@ -1298,6 +1320,7 @@ impl<'a> Masked<'_, 'a> {
                         self.observe(
                             step,
                             stages,
+                            appended,
                             &rows,
                             &raw,
                             hits,
@@ -1339,7 +1362,7 @@ impl<'a> Masked<'_, 'a> {
                 }
             }
             for &id in &issue.release {
-                self.masks[id] = Rc::from([]);
+                self.masks[id] = self.inactive.clone();
             }
             self.pc += 1;
             if last {
@@ -1424,6 +1447,102 @@ impl<'a> Masked<'_, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growing_joins_compare_only_the_changed_paths() {
+        let mut link = Link::default();
+        let mut base = Scope::default();
+        let count = Key::from("c");
+        layout::record();
+        for i in 0..120 {
+            let before = link.scopes.get(&base, &count);
+            let mut arm = |key: String| {
+                let reg = link.alloc();
+                let mut scope = base;
+                link.scopes.define(&mut scope, &Key::from(key), reg);
+                View {
+                    scope,
+                    mask: link.mask(),
+                    arms: 0..0,
+                }
+            };
+            let p = arm(format!("p{i}"));
+            let q = arm(format!("q{i}"));
+            let mut issue = Dispatch {
+                incoming: vec![p.mask, q.mask],
+                ..Default::default()
+            };
+            base = link.join(&[&p, &q], &mut issue).unwrap();
+            assert_eq!(issue.merges.len(), 2);
+            assert_eq!(link.scopes.get(&base, &count), before);
+            for m in &issue.merges {
+                assert_eq!(link.scopes.get(&base, &m.key), Some(m.dst));
+                let import = link.plan.imports[&m.key];
+                assert!(link.plan.optional.contains(&import));
+                let versions = [&p, &q].map(|v| link.scopes.get(&v.scope, &m.key));
+                assert_eq!(versions.iter().flatten().count(), 1);
+                assert_eq!(
+                    m.sources,
+                    [
+                        (0..1, versions[0].unwrap_or(import)),
+                        (1..2, versions[1].unwrap_or(import)),
+                    ]
+                );
+            }
+            let dst = link.alloc();
+            link.scopes.define(&mut base, &count, dst);
+            link.plan.issues.push(issue);
+        }
+        let exports = link.scopes.exports(base);
+        assert_eq!(exports.fields.len(), 241);
+        for issue in &link.plan.issues {
+            for m in &issue.merges {
+                assert_eq!(exports.fields[&m.key], m.dst);
+            }
+        }
+        let log = layout::counts();
+        let work = |name| {
+            log.iter()
+                .filter(|(key, _)| *key == name)
+                .map(|(_, count)| *count)
+                .sum::<usize>()
+        };
+        // At most eight levels for these 241 distinct names.
+        assert!((120..=120 * 2 * 8).contains(&work("branch scope nodes compared")));
+        assert!((600..=120 * 5 * 8).contains(&work("branch scope nodes linked")));
+    }
+
+    #[test]
+    fn equal_register_runs_keep_replacement_gaps_and_nonadjacent_reuse() {
+        let mut link = Link::default();
+        let key = Key::from("x");
+        let a = link.alloc();
+        let b = link.alloc();
+        let mut branch = |field| {
+            let mut scope = Scope::default();
+            scope.replaced = true;
+            if let Some(reg) = field {
+                link.scopes.define(&mut scope, &key, reg);
+            }
+            View {
+                scope,
+                mask: link.mask(),
+                arms: 0..0,
+            }
+        };
+        let first = branch(Some(a));
+        let second = branch(Some(b));
+        let empty = branch(None);
+        let parents = [&first, &first, &empty, &second, &second, &empty, &first];
+        let mut issue = Dispatch {
+            incoming: parents.iter().map(|v| v.mask).collect(),
+            ..Default::default()
+        };
+        let result = link.join(&parents, &mut issue).unwrap();
+        assert_eq!(link.scopes.get(&result, "x"), Some(Reg(2)));
+        assert_eq!(issue.merges[0].sources, [(0..2, a), (3..5, b), (6..7, a)]);
+        assert!(link.plan.imports.is_empty());
+    }
 
     #[test]
     fn repeated_nullable_scalar_edges_apply_the_second_delete() {

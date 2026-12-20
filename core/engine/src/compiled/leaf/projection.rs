@@ -1,12 +1,18 @@
 //! Adapters own the source. A selection kernel gets a one-pass view
 //! without row construction, a raw column accessor or a dense conversion.
-use super::{Bits, Leaf, Picked};
+use super::{Bits, Leaf, ListParents, Picked};
 use crate::compiled::census::Census;
 use std::rc::Rc;
-use zen_expression::lane::{Column, Dictionary, Values};
+use zen_expression::lane::{Column, Dictionary, LengthView, Values};
 
 mod selection;
 use selection::Selection;
+
+pub(crate) enum LengthBinding<'s> {
+    Column,
+    Offsets(ListParents<'s>),
+    Rows(&'s dyn LengthView),
+}
 
 fn project(bits: impl ExactSizeIterator<Item = bool>) -> Vec<u64> {
     let mut out = vec![0; bits.len().div_ceil(64)];
@@ -112,6 +118,52 @@ impl Picked<'_> {
 }
 
 impl<'a> Leaf<'a> {
+    // Prefer a direct Lane column or an existing packed directory.
+    // Never build a source-sized key vector for a sparse issue, force
+    // deferred date conversion, or gather a whole column on a miss.
+    pub(crate) fn lengths(&self, sparse: bool) -> LengthBinding<'_> {
+        if sparse
+            && !matches!(
+                self,
+                Self::Input(_) | Self::Typed(_) | Self::Any(_) | Self::List(_) | Self::Records(_)
+            )
+        {
+            return LengthBinding::Rows(self);
+        }
+        let inner = match self {
+            Self::Masked(m) => &m.inner,
+            _ => self,
+        };
+        match inner {
+            Self::Any(_) | Self::Typed(_) => return LengthBinding::Column,
+            Self::Input(input) => {
+                let mut column = input.column;
+                while let Values::Dict { values, .. } = column.values {
+                    column = values.column();
+                }
+                return match column.values {
+                    Values::Struct { .. } => LengthBinding::Rows(self),
+                    _ => LengthBinding::Column,
+                };
+            }
+            Self::Picked(p)
+                if matches!(&p.source, Self::Input(_) | Self::Typed(_) | Self::Any(_))
+                    && (p.dense.get().is_some() || p.projected().is_some()) =>
+            {
+                // The selected native descriptor reuses these keys and
+                // validity. An unrepresentable key needs the row view.
+                return LengthBinding::Column;
+            }
+            _ => {}
+        }
+        if !matches!(self.physical_base(), Some(Self::Dated(_))) {
+            if let Some(parents) = ListParents::bind(self) {
+                return LengthBinding::Offsets(parents);
+            }
+        }
+        LengthBinding::Rows(self)
+    }
+
     /// Inspect a native buffer without gathering or resolving foreign data.
     pub(crate) fn native_storage(&self) -> Option<Column<'_>> {
         match self {
@@ -148,6 +200,21 @@ impl<'a> Leaf<'a> {
                 );
             }
             _ => {}
+        }
+        // Masking or spreading a direct array borrows the same dense
+        // cells. Gather and weave paths lend through their own directories.
+        let mut source = self;
+        loop {
+            match source {
+                Self::Masked(mask) => source = &mask.inner,
+                Self::Scattered(view) => source = &view.inner,
+                Self::Dated(date) => source = date.dense(),
+                Self::List(list) => {
+                    list.lend_dense();
+                    break;
+                }
+                _ => break,
+            }
         }
         self.materialize_column()
     }

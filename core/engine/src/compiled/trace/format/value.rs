@@ -100,6 +100,10 @@ impl Obj {
         self.find(k).map(|i| &self.entries[i].1)
     }
 
+    pub(in crate::compiled::trace) fn value_at(&self, slot: usize) -> &Val {
+        &self.entries[slot].1
+    }
+
     pub fn get_hinted(&self, k: &Key, i: usize) -> Option<&Val> {
         if let Some((x, v)) = self.entries.get(i) {
             if Rc::ptr_eq(x, k) || **x == **k {

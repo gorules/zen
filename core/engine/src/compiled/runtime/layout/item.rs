@@ -2,7 +2,8 @@
 //! Replacing a value can change its kind, validity or aliases, never its
 //! slot. Do not keep the source shape (and its parent chain) or any cells.
 use super::{
-    count, intern, Fields, Key, OnceCell, Rc, RefCell, Shape, Slots, SmallVec, Specialized, INLINE,
+    count, intern, Fields, Key, OnceCell, Rc, RefCell, Shape, Sites, Slots, SmallVec, Specialized,
+    INLINE,
 };
 use crate::compiled::leaf::Leaf;
 use crate::compiled::runtime::bindings::Projection;
@@ -11,8 +12,13 @@ use zen_types::variable::Shape as ObjectShape;
 
 thread_local! {
     static PLAIN: RefCell<Specialized<u64, bool, 128>> = RefCell::new(Default::default());
-    static ITEMS: RefCell<Specialized<(u64, Option<usize>), Rc<Item>, 128>> =
-        RefCell::new(Default::default());
+    static ITEMS: RefCell<Specialized<u64, Rc<Bindings>, 128>> = RefCell::new(Default::default());
+}
+
+#[derive(Default)]
+struct Bindings {
+    all: OnceCell<Rc<Item>>,
+    selected: RefCell<Sites<Rc<Item>>>,
 }
 
 pub(in crate::compiled::runtime) struct Item {
@@ -72,23 +78,30 @@ impl Item {
         };
         // A linked site, including a separately linked trace projection,
         // is immutable. Clones get fresh IDs. Zero means IDs ran out.
-        let site = projection.map(|p| p.selected.id);
-        if site == Some(0) {
+        let site = projection.map(|p| p.selected.identity());
+        if site.is_some_and(|site| site.id == 0) {
             return build();
         }
-        ITEMS.with_borrow_mut(|cache| {
-            let key = (shape.id(), site);
-            if let Some(item) = cache.get(&key) {
-                count("list projection hit", 1);
-                return Some(item);
-            }
-            let item = build()?;
-            let retired = cache.insert_new(key, item.clone());
-            if retired != 0 {
+        let bindings =
+            ITEMS.with_borrow_mut(|cache| cache.get_or_insert_with(&shape.id(), Default::default));
+        let found = match site {
+            Some(site) => bindings.selected.borrow().get(site),
+            None => bindings.all.get().cloned(),
+        };
+        if let Some(item) = found {
+            count("list projection hit", 1);
+            return Some(item);
+        }
+        let item = build()?;
+        if let Some(site) = site {
+            let retired = bindings.selected.borrow_mut().insert(site, item.clone());
+            if retired > 0 {
                 count("list projections retired", retired);
             }
-            Some(item)
-        })
+        } else {
+            bindings.all.get_or_init(|| item.clone());
+        }
+        Some(item)
     }
 
     pub fn matches(&self, shape: &ObjectShape) -> bool {
@@ -126,6 +139,37 @@ impl Item {
 }
 
 #[test]
+fn projected_members_of_one_shape_do_not_compete_for_shape_slots() {
+    use crate::compiled::runtime::layout;
+    use zen_expression::Variable;
+    use zen_types::variable::VariableMap;
+
+    let mut object = VariableMap::new();
+    object.insert_new_str("x", Variable::Null);
+    object.insert_new_str("y", Variable::Null);
+    let shape = object.shape().unwrap();
+    let mut x = Projection::default();
+    x.add("x");
+    let mut both = x.clone();
+    both.add("y");
+    let sites: Vec<_> = (0..1100)
+        .map(|i| if i % 2 == 0 { x.clone() } else { both.clone() })
+        .collect();
+    for warm in [false, true] {
+        layout::record();
+        for (i, projection) in sites.iter().enumerate() {
+            let item = Item::bind(shape, Some(projection)).unwrap();
+            let expected: &[usize] = if i % 2 == 0 { &[0] } else { &[0, 1] };
+            assert_eq!(item.slots(), expected);
+        }
+        let work = layout::counts();
+        if warm {
+            assert_eq!(work, vec![("list projection hit", 1); sites.len()]);
+        }
+    }
+}
+
+#[test]
 fn rotating_plans_do_not_keep_input_shapes_alive() {
     use zen_expression::Variable;
     use zen_types::variable::VariableMap;
@@ -141,7 +185,7 @@ fn rotating_plans_do_not_keep_input_shapes_alive() {
     for i in 0..256 {
         bind(&format!("shape{i}"));
     }
-    assert!(ITEMS.with_borrow(|cache| cache.get(&(held.id, None)).is_none()));
+    assert!(ITEMS.with_borrow(|cache| cache.get(&held.id).is_none()));
     assert_eq!(held.names()[0].as_ref(), "first");
     assert_eq!(held.slots(), &[0]);
 }

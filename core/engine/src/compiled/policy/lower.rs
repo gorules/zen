@@ -332,9 +332,9 @@ fn bindings(
                                     .is_some_and(|p| p.split('.').next() == path.rsplit('.').next())
                         })
                 });
-                ordered |= synthetic
-                    || key == entity.as_ref()
-                    || zen_types::path::DotPath::overlaps(key, path);
+                // The linker checks direct collection reads against all
+                // the writer's item destinations, including table cells.
+                ordered |= synthetic || key == entity.as_ref();
             }
             if escapes
                 && (mutable.contains(key) || alias)

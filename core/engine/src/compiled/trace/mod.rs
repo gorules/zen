@@ -1,10 +1,13 @@
 pub mod api;
 pub(crate) mod batch;
+mod bound;
 mod chain;
 pub(crate) mod collect;
 mod format;
 mod frozen;
+mod publication;
 mod script;
+mod shape;
 mod v1;
 
 pub(crate) use format::{core, transcode, value};
@@ -228,19 +231,17 @@ impl<'a> TraceBatch<'a> {
 
     fn write(&self, row: usize, out: &mut String, defer: bool) -> frozen::Pending {
         let failure = self.failures[row].as_deref().map(Some);
-        let level = self.traces.project(row, failure.is_none());
+        let request = self.requests.materialize_row(row);
+        let mixed = self.mixed();
+        let level = self
+            .traces
+            .project(row, failure.is_none(), Some((&request, mixed)));
         let mut writer = rows::RowWriter::new(&level.template);
         if defer && failure.is_none() {
             writer.pending = Some(frozen::Pending::default());
         }
         writer.begin(self.header(), self.context.row_seed(row), out);
-        writer.records(
-            &level,
-            &self.requests.materialize_row(row),
-            failure,
-            self.mixed(),
-            out,
-        );
+        writer.records(&level, &request, failure, mixed, out);
         writer.finish(out);
         writer.pending.unwrap_or_default()
     }

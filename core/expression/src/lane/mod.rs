@@ -73,6 +73,20 @@ pub trait RecordView {
     fn keys(&self, row: usize) -> Vec<Variable>;
 }
 
+/// Every read of this slot is a direct, possibly guarded Len. A mixed
+/// column has no common offset space. Ask only for a reached parent.
+#[doc(hidden)]
+pub trait LengthView {
+    fn length_input(&self, row: usize) -> LengthInput;
+}
+
+#[doc(hidden)]
+pub enum LengthInput {
+    Items(usize),
+    Object,
+    Scalar(Variable),
+}
+
 /// Only Lane resolves offsets, keys, bounds and faults. A whole read
 /// uses the producer's insertion ranks and presence, never the projected
 /// field directory. Row is the logical parent in this invocation, while
@@ -119,6 +133,7 @@ impl Projection<'_> {
 pub enum RecordBinding<'a> {
     View(&'a dyn RecordView),
     Packed(&'a dyn PackedView),
+    Lengths(&'a dyn LengthView),
     // A proven dedicated path output. Its owner supplies the result,
     // including the Lane failure mask, after all stages have executed.
     Return,
@@ -829,7 +844,6 @@ pub(crate) struct GraphRun {
 pub struct LaneRunner {
     frames: Vec<Frame<Word>>,
     wide: Vec<Frame<Mask>>,
-    rows: Vec<u32>,
     scopes: Vec<Scope>,
     graph: GraphRun,
     // Every kernel in one engine invocation borrows the same runner.
@@ -885,7 +899,7 @@ impl LaneRunner {
             let roots = [Scope::default()];
             let context = EvaluationContext::default();
             let mut ctx = Context::new(program, &roots, &context);
-            Executor::run(program, frames, &mut ctx, &[0]);
+            Executor::run_dense(program, frames, &mut ctx, 1);
             frames.first_mut()?.take_result(program, 0).ok()
         })
     }
@@ -900,7 +914,7 @@ impl LaneRunner {
         self.frames(p);
         let roots = std::slice::from_ref(scope);
         let mut ctx = Context::for_rows(p, roots, context, self.graph);
-        Executor::run(p, &mut self.frames, &mut ctx, &[0]);
+        Executor::run_dense(p, &mut self.frames, &mut ctx, 1);
         self.frames[0]
             .take_result(p, 0)
             .map_err(|source| IsolateError::VMError { source })
@@ -928,11 +942,9 @@ impl LaneRunner {
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
             let roots = &scopes[start..start + n];
-            self.rows.clear();
-            self.rows.extend(0..n as u32);
             let mut ctx = Context::for_rows(p, roots, context, self.graph);
             ctx.first = start;
-            Executor::run(p, &mut self.frames, &mut ctx, &self.rows);
+            Executor::run_dense(p, &mut self.frames, &mut ctx, n);
             let frame = &mut self.frames[0];
             for lane in 0..n {
                 let result = frame
@@ -955,14 +967,12 @@ impl LaneRunner {
         self.frames(p);
         for (start, n) in Executor::blocks(scopes.len(), Word::LANES, p.draws, context, |i| i) {
             let roots = &scopes[start..start + n];
-            self.rows.clear();
-            self.rows.extend(0..roots.len() as u32);
             let mut ctx = Context::for_rows(p, roots, context, self.graph);
             ctx.first = start;
             let Some((frame, _)) = self.frames.split_first_mut() else {
                 return;
             };
-            Executor::enter_top(p, frame, &self.rows);
+            Executor::enter_dense(p, frame, n);
             if let Some(mask) = mask {
                 let mut bits = Word::none(roots.len());
                 for l in (0..roots.len()).filter(|l| mask.get(start + l).copied().unwrap_or(false))
@@ -1017,28 +1027,29 @@ impl LaneRunner {
         match total <= Word::LANES {
             true => {
                 self.frames(p);
-                self.frames.iter_mut().for_each(Frame::forget);
-                let (frames, rows) = (&mut self.frames, &mut self.rows);
                 Self::bound_blocks(
                     self.graph,
                     p,
                     context,
-                    frames,
-                    rows,
+                    &mut self.frames,
                     scopes,
                     columns,
                     &bound,
                     subset,
-                    Word::LANES,
                     &mut sink,
                 );
             }
             false => {
                 self.wide(p);
-                self.wide.iter_mut().for_each(Frame::forget);
-                let (frames, rows) = (&mut self.wide, &mut self.rows);
                 Self::bound_blocks(
-                    self.graph, p, context, frames, rows, scopes, columns, &bound, subset, LANES,
+                    self.graph,
+                    p,
+                    context,
+                    &mut self.wide,
+                    scopes,
+                    columns,
+                    &bound,
+                    subset,
                     &mut sink,
                 );
             }
@@ -1089,6 +1100,20 @@ impl LaneRunner {
         );
     }
 
+    fn reset_outputs(p: &Program, outs: &mut Vec<Output>, total: usize) {
+        let regs: &[Reg] = match p.outputs.is_empty() {
+            true => std::slice::from_ref(&p.out),
+            false => &p.outputs,
+        };
+        outs.resize_with(regs.len(), Output::new);
+        for (reg, out) in regs.iter().zip(outs.iter_mut()) {
+            match (&p.layout, p.outputs.is_empty()) {
+                (Some(layout), true) => out.reset_layout(layout, &p.kinds, total),
+                _ => out.reset(p.kinds[*reg as usize], total),
+            }
+        }
+    }
+
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_records(
@@ -1105,69 +1130,57 @@ impl LaneRunner {
     ) {
         let p = program.program();
         let total = subset.map_or(scopes.len(), <[usize]>::len);
-        let regs: smallvec::SmallVec<[Reg; 4]> = match p.outputs.is_empty() {
-            true => smallvec::smallvec![p.out],
-            false => p.outputs.iter().copied().collect(),
-        };
-        outs.resize_with(regs.len(), Output::new);
-        for (reg, out) in regs.iter().zip(outs.iter_mut()) {
-            match (&p.layout, p.outputs.is_empty()) {
-                (Some(layout), true) => out.reset_layout(layout, &p.kinds, total),
-                _ => out.reset(p.kinds[*reg as usize], total),
-            }
-        }
-        let mut sink = |at: usize, stage: usize, fault| failure(at, stage, fault);
+        Self::reset_outputs(p, outs, total);
         match total <= Word::LANES {
             true => {
                 self.frames(p);
-                self.frames.iter_mut().for_each(Frame::forget);
-                let (frames, rows) = (&mut self.frames, &mut self.rows);
-                Self::export_blocks(
+                Self::run_blocks(
                     self.graph,
                     p,
                     context,
-                    frames,
-                    rows,
+                    &mut self.frames,
                     scopes,
                     columns,
                     bound,
                     records,
                     subset,
-                    Word::LANES,
-                    outs,
-                    &mut sink,
+                    |frame, start, n| frame.export_outputs(p, outs, start, n, &mut failure),
                 );
             }
             false => {
                 self.wide(p);
-                self.wide.iter_mut().for_each(Frame::forget);
-                let (frames, rows) = (&mut self.wide, &mut self.rows);
-                Self::export_blocks(
-                    self.graph, p, context, frames, rows, scopes, columns, bound, records, subset,
-                    LANES, outs, &mut sink,
+                Self::run_blocks(
+                    self.graph,
+                    p,
+                    context,
+                    &mut self.wide,
+                    scopes,
+                    columns,
+                    bound,
+                    records,
+                    subset,
+                    |frame, start, n| frame.export_outputs(p, outs, start, n, &mut failure),
                 );
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn export_blocks<M: LaneSet>(
+    fn run_blocks<M: LaneSet>(
         graph: GraphRun,
         p: &Program,
         context: &EvaluationContext,
         frames: &mut [Frame<M>],
-        rows: &mut Vec<u32>,
         scopes: &[Scope],
         columns: &Columns,
         bound: &[Binding],
         records: &[(usize, RecordBinding<'_>)],
         subset: Option<&[usize]>,
-        width: usize,
-        outs: &mut [Output],
-        sink: &mut dyn FnMut(usize, usize, Fault),
+        mut emit: impl FnMut(&mut Frame<M>, usize, usize),
     ) {
+        frames.iter_mut().for_each(Frame::forget);
         let total = subset.map_or(scopes.len(), <[usize]>::len);
-        let blocks = Executor::blocks(total, width, p.draws, context, |i| match subset {
+        let blocks = Executor::blocks(total, M::LANES, p.draws, context, |i| match subset {
             None => i,
             Some(list) => list[i],
         });
@@ -1175,25 +1188,21 @@ impl LaneRunner {
             matches!(binding, RecordBinding::Packed(view) if view.element_receivers())
         });
         for (start, n) in blocks {
-            rows.clear();
             let (roots, base) = match subset {
-                None => {
-                    rows.extend(0..n as u32);
-                    (&scopes[start..start + n], start)
-                }
-                Some(list) => {
-                    rows.extend(list[start..start + n].iter().map(|&r| r as u32));
-                    (scopes, 0)
-                }
+                None => (&scopes[start..start + n], start),
+                Some(_) => (scopes, 0),
             };
             let mut ctx = Context::bound(p, roots, columns, bound, base, context, graph);
             ctx.records = records;
             ctx.element_receivers = element_receivers;
-            Executor::run(p, frames, &mut ctx, rows);
+            match subset {
+                Some(rows) => Executor::run_selected(p, frames, &mut ctx, &rows[start..start + n]),
+                None => Executor::run_dense(p, frames, &mut ctx, n),
+            }
             let Some(frame) = frames.first_mut() else {
                 return;
             };
-            frame.export_outputs(p, outs, start, n, &mut *sink);
+            emit(frame, start, n);
         }
     }
 
@@ -1203,55 +1212,40 @@ impl LaneRunner {
         p: &Program,
         context: &EvaluationContext,
         frames: &mut [Frame<M>],
-        rows: &mut Vec<u32>,
         scopes: &[Scope],
         columns: &Columns,
         bound: &[Binding],
         subset: Option<&[usize]>,
-        width: usize,
         sink: &mut impl FnMut(usize, Result<Vec<Variable>, (usize, IsolateError)>),
     ) {
         let many = !p.outputs.is_empty();
-        let total = subset.map_or(scopes.len(), <[usize]>::len);
-        let blocks = Executor::blocks(total, width, p.draws, context, |i| match subset {
-            None => i,
-            Some(list) => list[i],
-        });
-        for (start, n) in blocks {
-            rows.clear();
-            let (roots, base) = match subset {
-                None => {
-                    rows.extend(0..n as u32);
-                    (&scopes[start..start + n], start)
+        Self::run_blocks(
+            graph,
+            p,
+            context,
+            frames,
+            scopes,
+            columns,
+            bound,
+            &[],
+            subset,
+            |frame, start, n| {
+                for lane in 0..n {
+                    let row = subset.map_or(start + lane, |list| list[start + lane]);
+                    let result = match frame.take_result(p, lane) {
+                        Ok(value) => Ok(match many {
+                            true => frame.outputs(p, lane),
+                            false => vec![value],
+                        }),
+                        Err(source) => Err((
+                            frame.stage_of(lane) as usize,
+                            IsolateError::VMError { source },
+                        )),
+                    };
+                    sink(row, result);
                 }
-                Some(list) => {
-                    rows.extend(list[start..start + n].iter().map(|&r| r as u32));
-                    (scopes, 0)
-                }
-            };
-            let mut ctx = Context::bound(p, roots, columns, bound, base, context, graph);
-            Executor::run(p, frames, &mut ctx, rows);
-            let Some(frame) = frames.first_mut() else {
-                return;
-            };
-            for lane in 0..n {
-                let row = match subset {
-                    None => start + lane,
-                    Some(list) => list[start + lane],
-                };
-                let result = match frame.take_result(p, lane) {
-                    Ok(value) => Ok(match many {
-                        true => frame.outputs(p, lane),
-                        false => vec![value],
-                    }),
-                    Err(source) => Err((
-                        frame.stage_of(lane) as usize,
-                        IsolateError::VMError { source },
-                    )),
-                };
-                sink(row, result);
-            }
-        }
+            },
+        );
     }
 
     pub fn evaluate_columns(
@@ -1304,17 +1298,7 @@ impl LaneRunner {
         mut failure: impl FnMut(usize, usize, Fault),
     ) {
         let p = program.program();
-        let regs: &[Reg] = match p.outputs.is_empty() {
-            true => std::slice::from_ref(&p.out),
-            false => &p.outputs,
-        };
-        outs.resize_with(regs.len(), Output::new);
-        for (reg, out) in regs.iter().zip(outs.iter_mut()) {
-            match (&p.layout, p.outputs.is_empty()) {
-                (Some(layout), true) => out.reset_layout(layout, &p.kinds, columns.rows),
-                _ => out.reset(p.kinds[*reg as usize], columns.rows),
-            }
-        }
+        Self::reset_outputs(p, outs, columns.rows);
         if program
             .constant_output()
             .is_some_and(|c| outs[0].fill_constant(c))

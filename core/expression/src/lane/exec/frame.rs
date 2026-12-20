@@ -439,12 +439,19 @@ impl<M: LaneSet> Frame<M> {
         if self.owner == id {
             return;
         }
-        let current = Caches {
-            memo: std::mem::take(&mut self.memo),
-            dicts: std::mem::take(&mut self.dicts),
-            shared: std::mem::take(&mut self.shared),
-        };
-        self.parked.push((self.owner, current));
+        // Scalar arithmetic and comparisons have no caches to park.
+        // A nested program may still be returning to a populated owner.
+        if !self.memo.is_empty() || !self.dicts.is_empty() || !self.shared.is_empty() {
+            let current = Caches {
+                memo: std::mem::take(&mut self.memo),
+                dicts: std::mem::take(&mut self.dicts),
+                shared: std::mem::take(&mut self.shared),
+            };
+            self.parked.push((self.owner, current));
+        } else if self.parked.is_empty() {
+            self.owner = id;
+            return;
+        }
         let next = match self.parked.iter().position(|(owner, _)| *owner == id) {
             Some(i) => self.parked.swap_remove(i).1,
             None => Caches::default(),
@@ -498,7 +505,6 @@ impl<M: LaneSet> Frame<M> {
             let hints = program.sites as usize * SEGMENTS;
             self.hints.clear();
             self.hints.resize(hints, ShapeHint::default());
-            self.masks.clear();
             self.masks
                 .resize(program.masks as usize + 1, M::none(width));
             if self.errors.len() < self.capacity {
@@ -1137,6 +1143,24 @@ impl<M: LaneSet> Frame<M> {
 mod tests {
     use super::*;
     use crate::lane::LaneProgram;
+
+    #[test]
+    fn switching_programs_parks_only_live_caches() {
+        let a = LaneProgram::standard("x + 1").unwrap();
+        let b = LaneProgram::standard("x > 0").unwrap();
+        let mut frame = Frame::<crate::lane::Word>::default();
+        for program in [&a, &b, &a] {
+            frame.prepare(program.program(), 1);
+            assert_eq!(frame.parked.capacity(), 0);
+        }
+        frame.dicts.push(vec![(3, 5)]);
+        frame.prepare(b.program(), 3);
+        assert!(frame.dicts.is_empty());
+        frame.prepare(a.program(), 1);
+        assert_eq!(frame.dicts[0], [(3, 5)]);
+        frame.forget();
+        assert!(frame.dicts[0].is_empty());
+    }
 
     #[test]
     fn mapped_items_do_not_accumulate_across_blocks() {

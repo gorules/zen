@@ -143,6 +143,9 @@ impl Op {
                 S::write(*dst, Empty).access(Access::Scope)
             }
             Op::IndexSource { dst, load, site }
+            | Op::GuardedRecord {
+                dst, load, site, ..
+            }
             | Op::LoadEq {
                 dst, load, site, ..
             } => S::write(*dst, Empty).access(Access::load(*site, load)),
@@ -229,6 +232,23 @@ impl Op {
 }
 
 impl Program {
+    /// The binding owner can lend a record view only if every site for
+    /// the same input is a view consumer. Constants belong to this body,
+    /// including inside closures. Site numbers belong to the root program.
+    #[doc(hidden)]
+    pub fn record_site(&self, op: &Op) -> Option<u32> {
+        match op {
+            Op::IndexSource { site, .. } | Op::GuardedRecord { site, .. } => Some(*site),
+            Op::LoadCall(c) if c.query.is_some() => Some(c.site),
+            Op::LoadEq { site, id, .. }
+                if matches!(self.consts.get(*id as usize), Some(super::Const::Null)) =>
+            {
+                Some(*site)
+            }
+            _ => None,
+        }
+    }
+
     // Filters can retain row indices while their consumers use only the
     // length or another closure. A view belongs to one list definition.
     // Follow future reads backwards so a masked reuse (e.g. the fallback

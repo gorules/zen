@@ -1,5 +1,5 @@
 use super::collect::{Fact, NodeT};
-use super::core::{canonical_index, dotted, Seg};
+use super::core::{canonical_index, dotted};
 use super::value::{from_variable, num_eq, write_num, write_str, Key};
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -55,15 +55,33 @@ impl Kind {
 }
 
 pub(crate) fn veq(a: &Variable, b: &Variable) -> bool {
-    equal::<true>(a, b)
+    equal(a, b, &mut |a, b| {
+        super::value::eq(&from_variable(a), &from_variable(b))
+    })
 }
 
 // Guard checks may never invoke a host-defined DynamicVariable.
 pub(crate) fn stable_equal(a: &Variable, b: &Variable) -> bool {
-    equal::<false>(a, b)
+    equal(a, b, &mut |_, _| false)
 }
 
-fn equal<const DYNAMIC: bool>(a: &Variable, b: &Variable) -> bool {
+// A negative answer from stable_equal alone is insufficient when both
+// outcomes choose a wire encoding. Reject only if this exact comparison
+// reached a dynamic cell, without first walking the complete input.
+pub(crate) fn checked_equal(a: &Variable, b: &Variable) -> Option<bool> {
+    let mut known = true;
+    let answer = equal(a, b, &mut |_, _| {
+        known = false;
+        false
+    });
+    known.then_some(answer)
+}
+
+fn equal(
+    a: &Variable,
+    b: &Variable,
+    dynamic: &mut impl FnMut(&Variable, &Variable) -> bool,
+) -> bool {
     match (a, b) {
         (Variable::Null, Variable::Null) => true,
         (Variable::Bool(x), Variable::Bool(y)) => x == y,
@@ -74,7 +92,7 @@ fn equal<const DYNAMIC: bool>(a: &Variable, b: &Variable) -> bool {
                 return true;
             }
             let (x, y) = (x.borrow(), y.borrow());
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal::<DYNAMIC>(p, q))
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal(p, q, dynamic))
         }
         (Variable::Object(x), Variable::Object(y)) => {
             if Rc::ptr_eq(x, y) {
@@ -83,19 +101,14 @@ fn equal<const DYNAMIC: bool>(a: &Variable, b: &Variable) -> bool {
             let (x, y) = (x.borrow(), y.borrow());
             if let (Some((sx, vx)), Some((sy, vy))) = (x.slots(), y.slots()) {
                 if std::ptr::eq(sx, sy) {
-                    return vx
-                        .iter()
-                        .zip(vy.iter())
-                        .all(|(p, q)| equal::<DYNAMIC>(p, q));
+                    return vx.iter().zip(vy.iter()).all(|(p, q)| equal(p, q, dynamic));
                 }
             }
             x.len() == y.len()
                 && x.iter()
-                    .all(|(k, v)| y.get_str(k).is_some_and(|w| equal::<DYNAMIC>(v, w)))
+                    .all(|(k, v)| y.get_str(k).is_some_and(|w| equal(v, w, dynamic)))
         }
-        (Variable::Dynamic(_), _) | (_, Variable::Dynamic(_)) => {
-            DYNAMIC && super::value::eq(&from_variable(a), &from_variable(b))
-        }
+        (Variable::Dynamic(_), _) | (_, Variable::Dynamic(_)) => dynamic(a, b),
         _ => false,
     }
 }
@@ -112,25 +125,9 @@ pub(crate) fn same_prim(a: &Variable, b: &Variable) -> bool {
     }
 }
 
-fn child(v: &Variable, s: &Seg) -> Option<Variable> {
-    match v {
-        Variable::Array(a) => a.borrow().get(canonical_index(s)?).cloned(),
-        Variable::Object(o) => o.borrow().get_str(s).cloned(),
-        _ => None,
-    }
-}
-
-pub(crate) fn vpath(v: &Variable, path: &[Seg]) -> Option<Variable> {
+pub(crate) fn vpath(v: &Variable, path: &[Arc<str>]) -> Option<Variable> {
     let mut cur = v.clone();
     for s in path {
-        cur = child(&cur, s)?;
-    }
-    Some(cur)
-}
-
-pub(crate) fn dotted_get(v: Option<&Variable>, f: &str) -> Option<Variable> {
-    let mut cur = v?.clone();
-    for s in f.split('.') {
         cur = match &cur {
             Variable::Array(a) => a.borrow().get(canonical_index(s)?).cloned()?,
             Variable::Object(o) => o.borrow().get_str(s).cloned()?,
@@ -197,11 +194,11 @@ pub(crate) fn deep_merge(a: &Variable, b: &Variable) -> Variable {
     b.clone()
 }
 
-pub(crate) fn place_at(path: &[Seg], value: Variable) -> Variable {
+pub(crate) fn place_at(path: &[impl AsRef<str>], value: Variable) -> Variable {
     let mut v = value;
     for s in path.iter().rev() {
         let mut o = VariableMap::with_capacity(1);
-        o.insert((&**s).into(), v);
+        o.insert(s.as_ref().into(), v);
         v = Variable::from_object(o);
     }
     v
@@ -255,11 +252,15 @@ pub(crate) fn result_rows(
         .collect()
 }
 
-pub(crate) fn row_shaped(m: &[(Key, Variable)]) -> bool {
+pub(crate) fn result_row_names<T>(m: &[T], key: impl Fn(&T) -> &str) -> bool {
     m.len() == 3
         && ["id", "key", "value"]
             .iter()
-            .all(|k| m.iter().any(|(x, _)| &**x == *k))
+            .all(|k| m.iter().any(|entry| key(entry) == *k))
+}
+
+pub(crate) fn row_shaped(m: &[(Key, Variable)]) -> bool {
+    result_row_names(m, |(k, _)| k)
         && m.iter()
             .filter(|(k, _)| &**k != "value")
             .all(|(_, v)| matches!(v, Variable::String(_)))

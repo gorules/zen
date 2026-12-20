@@ -84,6 +84,9 @@ pub(crate) enum Storage {
     // The terminal member's shape is a layout fact. The packed read
     // establishes identity only if it reaches an actual container.
     Projected,
+    // An indexed reader and one dedicated return in the same instruction.
+    // No other reader can observe the original list in this scope.
+    Operand,
     Point,
     // A map opens its own item domain. It needs the same item handles
     // as a sibling point read, even when the outer list never escapes.
@@ -510,20 +513,21 @@ fn shared_records(p: &Expression, inherited: bool, retain: &mut Vec<Retention>) 
         return;
     }
     let sites = p.lane().program();
-    if !inherited && sites.site_keys.len() < 2
-        || (0..sites.output_count()).all(|i| p.lane().detached_output(i))
-    {
+    if !inherited && sites.site_keys.len() < 2 || p.detached_outputs() {
         return;
     }
     let mut reads = HashSet::<&str>::default();
     if !inherited {
-        reads.extend(p.containers().map(|(key, _, _)| key.as_ref()));
+        reads.extend(p.containers().map(|(key, ..)| key.as_ref()));
     }
     for (key, kind, repeated) in p.containers() {
-        if kind.retained()
-            && (inherited || repeated || parents(key).any(|path| reads.contains(path)))
-        {
+        if !kind.retained() {
+            continue;
+        }
+        if inherited || parents(key).any(|path| reads.contains(path)) {
             retain.push(Retention(key.clone(), kind));
+        } else if let Some(local) = repeated {
+            retain.push(Retention(key.clone(), local));
         }
     }
 }
@@ -836,11 +840,12 @@ fn lane_writes(p: &Expression, writes: &mut Vec<Target>) {
 // A selector building new item records only shares their member values.
 #[derive(Clone, Default)]
 pub(super) enum ItemShells {
-    #[default]
+    Discarded,
     Fresh,
     Replaced(Key),
     Siblings(Retention),
     // The selector is opaque or another branch can see the old items.
+    #[default]
     Exposed,
 }
 
@@ -863,6 +868,21 @@ pub(super) struct Access {
     pub ordered: bool,
     pub barrier: bool,
     pub history: bool,
+}
+
+impl Access {
+    // Lane's item directory contains literal keys. Only plain names can
+    // be compared directly with the normalized item store paths.
+    pub fn disjoint_items(&self, map: &Map, fields: &[Key]) -> bool {
+        fields.iter().all(|field| {
+            DotPath::plain(field)
+                && !map.owner.as_ref().is_some_and(|(owner, _)| owner == field)
+                && !self
+                    .items
+                    .iter()
+                    .any(|write| DotPath::overlaps(&write.path, field))
+        })
+    }
 }
 
 // Use the same dependency order for receiver provenance, replay, observation,
@@ -974,10 +994,13 @@ pub(super) struct Effects {
     pub transitions: bool,
     pub operands: bool,
     pub frozen: bool,
+    pub root_return: Option<Box<proof::RootReturn>>,
     // Local sites drive the backward read pass even in a leaf function.
     pub project_inputs: bool,
     pub calls: bool,
     pub repeatable: bool,
+    // Returned fields after a normalized call, including untouched names.
+    pub normalized_return: dates::Version,
     returned: View,
 }
 
@@ -1219,7 +1242,7 @@ impl Effects {
                     // Unary tests bind $ to a header value, not to a field
                     // literally named $ in the request.
                     if access.items.iter().any(|w| DotPath::within(&w.path, "$")) {
-                        for header in table.inputs.iter().flatten() {
+                        for header in table.inputs().iter().flatten() {
                             if let Some(p) = &header.program {
                                 for key in operands(p) {
                                     access.items.push(Target::tree(&key));
@@ -1228,7 +1251,7 @@ impl Effects {
                         }
                     }
                     if table.mode == lookup::Mode::Ordered {
-                        for (i, (key, _)) in table.outputs.iter().enumerate() {
+                        for (i, (key, _)) in table.outputs().iter().enumerate() {
                             if key.is_empty() {
                                 continue;
                             }
@@ -1256,8 +1279,18 @@ impl Effects {
             unique(&mut access.items);
             unique(&mut access.writes);
             access.selector = access.writes.len();
-            let patch_items =
-                step.publish.mode == Write::Patch && step.map.is_some() && named.is_none();
+            // A collect lookup always publishes an array, including [] for
+            // a miss. Root patching replaces its input with that array.
+            // The caller still patches the collected list at its own path.
+            // Keep selection and receiver writes independent of publication.
+            let anonymous = step.map.is_some() && named.is_none();
+            if anonymous
+                && (step.publish.mode != Write::Patch
+                    || matches!(&step.op, Op::Lookup(t) if t.mode == lookup::Mode::Collect))
+            {
+                access.shells = ItemShells::Discarded;
+            }
+            let patch_items = anonymous && !matches!(access.shells, ItemShells::Discarded);
             let selected = if aliases || patch_items {
                 Self::select(step)
             } else {
@@ -1392,11 +1425,7 @@ impl Effects {
                     // Resolve only the set of escaping inputs. Keep the
                     // precise output path relation in the callee graph.
                     for (origin, transfer) in graph.resolve(child, Target::tree(""), None).iter() {
-                        if step.publish.mode == Write::Patch
-                            && step.map.is_some()
-                            && named.is_none()
-                            && transfer.moved
-                        {
+                        if patch_items && transfer.moved {
                             let (path, kind) = transfer
                                 .container
                                 .physical(&origin.path, transfer.list.as_ref());
@@ -1557,6 +1586,9 @@ impl Effects {
                 .chain(&result.writes)
                 .any(Target::mutates_receiver);
         result.frozen &= !result.watch && result.writes.is_empty();
+        if result.frozen && !result.host && result.transitions {
+            result.root_return = proof::RootReturn::derive(&steps, body.result, known);
+        }
         // Keep transitive alias analysis even across exclusive routes.
         // Only the publication of a common receiver is unnecessary when
         // every row has one reader and no mutation can cross the split.
@@ -1602,13 +1634,20 @@ impl Effects {
         let mut linked: Vec<_> = (0..bodies.len()).map(|_| None).collect();
         let mut captures = Vec::new();
         for &id in &dependencies.order {
-            let (effects, code, escaped) = Self::derive(
+            let (mut effects, mut code, escaped) = Self::derive(
                 std::mem::take(&mut bodies[id.0]),
                 std::mem::take(&mut forks[id.0]),
                 &known,
                 aliases,
                 &mut graph,
             );
+            if (effects.calls || dependencies.called[id.0])
+                && effects.frozen
+                && !effects.host
+                && !effects.history
+            {
+                effects.normalized_return = dates::link(&mut code.steps, code.result, &known);
+            }
             if dependencies.demanded[id.0] && !escaped.is_empty() {
                 captures.push((id, escaped));
             }

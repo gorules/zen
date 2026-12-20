@@ -29,6 +29,7 @@ pub struct PackedRead {
     fields: Vec<Arc<str>>,
     paths: Vec<PackedPath>,
     access: PackedAccess,
+    indexed_return: Option<usize>,
 }
 
 /// All of these accesses are point reads in the original item domain.
@@ -50,6 +51,14 @@ impl PackedRead {
         self.access
     }
 
+    /// One dedicated whole-list export, one indexed load per parent at
+    /// most, and no item directory reads. A caller that can install that
+    /// item in the returned list can forward it. Other bindings keep the
+    /// ordinary Shared contract, including repeated parent selections.
+    pub fn indexed_return(&self) -> Option<usize> {
+        self.indexed_return
+    }
+
     pub fn paths(&self) -> &[PackedPath] {
         &self.paths
     }
@@ -68,6 +77,10 @@ impl PackedRead {
     }
 
     fn index(&mut self, repeated: bool) {
+        self.indexed_return = match (self.access, repeated) {
+            (PackedAccess::Forward(output), false) => Some(output),
+            _ => None,
+        };
         self.access = match (self.access, repeated) {
             (PackedAccess::Fields, false) => PackedAccess::Indexed,
             _ => PackedAccess::Shared,
@@ -162,7 +175,12 @@ impl Program {
                     }
                     Op::Fetch { .. } => read.index(nested),
                     Op::Env { site, .. } | Op::Path { site, .. } => {
-                        read.access = match (read.access, borrowed(*site)) {
+                        let output = borrowed(*site);
+                        read.indexed_return = match read.access {
+                            PackedAccess::Indexed if !nested => output,
+                            _ => None,
+                        };
+                        read.access = match (read.access, output) {
                             (PackedAccess::Fields, Some(output)) => PackedAccess::Forward(output),
                             _ => PackedAccess::Shared,
                         };
@@ -209,6 +227,9 @@ impl Program {
         // The directory has no observable insertion order. A specialized
         // fold may discover the same keys in the opposite order.
         for read in reads.iter_mut().flatten() {
+            if !read.fields.is_empty() {
+                read.indexed_return = None;
+            }
             read.fields.sort_unstable();
             read.fields.dedup();
             read.paths.sort_unstable_by_key(|path| path.site);

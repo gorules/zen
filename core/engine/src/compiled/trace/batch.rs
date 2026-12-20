@@ -25,19 +25,18 @@ impl<'a> Recorded<'a> {
     }
 
     pub fn level(&self, row: usize) -> Level {
-        self.project(row, false)
+        self.project(row, false, None)
     }
 
-    pub fn project(&self, row: usize, compact: bool) -> Level {
-        recorded(
-            &self.sites,
-            &self.sites[0],
-            &self.rows[row],
-            self.logs[row].as_ref(),
-            &mut Reader::default(),
-            compact,
-            true,
-        )
+    pub fn project(&self, row: usize, compact: bool, root: Option<(&Variable, &[bool])>) -> Level {
+        let mut state = Projection {
+            sites: &self.sites,
+            host: self.logs[row].as_ref(),
+            reader: Reader::for_calls(compact && self.sites.len() > 1),
+            capture: Default::default(),
+            children: Default::default(),
+        };
+        recorded(&mut state, &self.sites[0], &self.rows[row], compact, root)
     }
 }
 
@@ -61,17 +60,51 @@ pub(super) fn parents<'a>(
         .collect()
 }
 
+// One projection per physical child event slice for this request. A
+// rejected enclosing chain consumes the already projected children when
+// it switches to explicit records, including on memoized sibling sites.
+pub(super) struct Projection<'s, 'a> {
+    sites: &'s [Sites],
+    host: Option<&'s Variable>,
+    pub reader: Reader,
+    pub capture: super::bound::Capture,
+    children: ahash::HashMap<*const Event<'a>, Rc<Level>>,
+}
+
+impl<'a> Projection<'_, 'a> {
+    pub fn child(
+        &mut self,
+        root: &Sites,
+        index: usize,
+        events: &[Event<'a>],
+        compact: bool,
+    ) -> Rc<Level> {
+        let key = events.as_ptr();
+        if let Some(level) = self.children.get(&key) {
+            crate::compiled::census::Census::domain("trace child projections reused", 1, 0);
+            return level.clone();
+        }
+        let owner = root.children[index].expect("executed linked child");
+        let sites = self.sites;
+        let child = &sites[owner.0];
+        debug_assert!(
+            events[0].site >= child.start && events[0].site.0 - child.start.0 < child.parents.len()
+        );
+        let level = Rc::new(recorded(self, child, events, compact, None));
+        self.children.insert(key, level.clone());
+        level
+    }
+}
+
 fn recorded<'a>(
-    sites: &[Sites],
+    state: &mut Projection<'_, 'a>,
     root: &Sites,
     events: &[Event<'a>],
-    failed_host: Option<&Variable>,
-    reader: &mut Reader,
     compact: bool,
-    top: bool,
+    request: Option<(&Variable, &[bool])>,
 ) -> Level {
     let inherited = if compact {
-        super::chain::project(root, events, reader, top)
+        super::chain::project(root, events, state, request)
     } else {
         None
     };
@@ -84,7 +117,7 @@ fn recorded<'a>(
                 parents: Default::default(),
                 fact: Fact::None,
                 input: Variable::Null,
-                output: reader.get(&first.output),
+                output: state.reader.get(&first.output),
                 ns: first.ns,
             }],
             inherited,
@@ -103,35 +136,19 @@ fn recorded<'a>(
         inherited,
     };
     let mut previous: Vec<Option<&Event<'a>>> = vec![None; root.parents.len()];
-    let mut children = ahash::HashMap::default();
     for event in events {
         let index = event.site.0 - root.start.0;
         let slot = index as Slot;
         let template = root.template.node(slot).expect("recorded graph site");
         let kind = template.kind;
         let parents = parents(root, index, &previous);
+        let failed_host = state.host;
         let mut observe = |f: &Facts<'a>| {
-            let Some(first) = f.children.first() else {
+            if f.children.is_empty() {
                 return fact(template, f);
-            };
-            let level = children.entry(f.children.as_ptr()).or_insert_with(|| {
-                let owner = root.children[index].expect("executed linked child");
-                let child = &sites[owner.0];
-                debug_assert!(
-                    first.site >= child.start && first.site.0 - child.start.0 < child.parents.len()
-                );
-                Rc::new(recorded(
-                    sites,
-                    child,
-                    &f.children,
-                    failed_host,
-                    reader,
-                    compact && !event.failed,
-                    false,
-                ))
-            });
+            }
             Fact::Sub {
-                level: level.clone(),
+                level: state.child(root, index, &f.children, compact && !event.failed),
                 reused: f.reused,
             }
         };
@@ -161,12 +178,12 @@ fn recorded<'a>(
             input: if kind == Kind::Input {
                 Variable::Null
             } else {
-                reader.get(&event.input)
+                state.reader.get(&event.input)
             },
             output: if kind == Kind::Output || event.failed {
                 Variable::Null
             } else {
-                reader.get(&event.output)
+                state.reader.get(&event.output)
             },
         });
         previous[index] = Some(event);

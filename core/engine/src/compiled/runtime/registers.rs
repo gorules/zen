@@ -85,6 +85,16 @@ enum StoreMode {
     Nested,
 }
 
+// Only an immediate, non-fused member patch can merge an existing
+// flat slot before its next read. Other nested collisions need the
+// enclosing receiver, or a merge between fused source stages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Field,
+    Member,
+    Nested,
+}
+
 struct Store {
     reg: Reg,
     // A later operand and the carried version may both escape.
@@ -226,7 +236,7 @@ pub(super) struct Block {
     guards: Vec<(usize, Option<Vec<Key>>)>,
     missing: Option<Reg>,
     // Guard the assumptions used to resolve paths before executing Lane.
-    destinations: HashMap<Key, bool>,
+    destinations: HashMap<Key, Destination>,
     ancestors: HashSet<Prefix>,
     retain: HashMap<Key, Storage>,
     pub issues: Vec<Issue>,
@@ -498,7 +508,19 @@ impl Allocator {
             let dotted = dotted_patch && key.contains('.');
             if !self.plan.replace {
                 self.plan.ancestors.extend(Prefix::ancestors(key));
-                *self.plan.destinations.entry(key.clone()).or_default() |= dotted;
+                let destination = if !dotted {
+                    Destination::Field
+                } else if op.fusion.is_none()
+                    && self.plan.members.is_none()
+                    && key.split_once('.').is_some_and(|(root, member)| {
+                        DotPath::plain(root) && DotPath::plain(member)
+                    })
+                {
+                    Destination::Member
+                } else {
+                    Destination::Nested
+                };
+                self.plan.destinations.insert(key.clone(), destination);
             }
             let store = if dotted {
                 StoreMode::Nested
@@ -711,8 +733,10 @@ impl Block {
             let mut scanned = 0;
             for (slot, (key, _)) in data.fields.iter().enumerate() {
                 scanned += 1;
+                let destination = self.destinations.get(key);
                 if self.ancestors.contains(key.as_ref())
-                    || self.destinations.get(key) == Some(&true)
+                    || destination == Some(&Destination::Nested)
+                    || self.replace && destination == Some(&Destination::Member)
                     || key.match_indices('.').any(|(at, _)| {
                         self.destinations.contains_key(&key[..at])
                             || self.retain.contains_key(&key[..at])
@@ -726,7 +750,9 @@ impl Block {
                         // One final register cannot fill two old positions.
                         // Duplicate hand-built declarations must retain the
                         // separate first-store and last-read semantics.
-                        if self.dotted_patch || data.fields.first_slot(key) != Some(slot) {
+                        if self.dotted_patch && destination != Some(&Destination::Member)
+                            || data.fields.first_slot(key) != Some(slot)
+                        {
                             plan.reject = true;
                             break;
                         }
@@ -801,7 +827,19 @@ impl Block {
             return Some(layout::Bound::Inline(Linear::default()));
         }
         let plan = self.layout(data);
+        // A complete member proves that its enclosing object exists on
+        // every row. Check storage on each invocation, even on a name hit.
         (!plan.reject
+            && (!self.dotted_patch
+                || plan.overwritten.is_empty()
+                // A sole join masks the fields on null parents after admission.
+                || data.nulls.is_none()
+                    && plan.overwritten.iter().all(|&(slot, _)| {
+                        let field = &data.fields[slot].1;
+                        field.len() == data.rows
+                            && field.known_scalar()
+                            && field.presence(data.rows).is_none()
+                    }))
             && !plan
                 .objects
                 .iter()
@@ -1379,7 +1417,7 @@ impl Block {
         } else {
             0
         };
-        let file = File::bind(
+        let mut file = File::bind(
             &data,
             &self.operands,
             &self.imports,
@@ -1421,7 +1459,15 @@ impl Block {
             for &(slot, reg) in &plan.overwritten {
                 let (_, leaf) = &carry.fields[slot];
                 overwritten.push((slot, reg));
-                ordered |= leaf.presence(carry.rows).is_some();
+                if self.dotted_patch {
+                    // Each visible member has a single definition. Its
+                    // destination is unused until that issue, even when
+                    // another register already reads the old value.
+                    debug_assert!(file.values[reg.0].is_none());
+                    file.values[reg.0] = Some(leaf.clone());
+                } else {
+                    ordered |= leaf.presence(carry.rows).is_some();
+                }
             }
         }
         if ordered && carry.order.is_none() {
@@ -1544,7 +1590,12 @@ impl Block {
             if ending && !key.contains('.') {
                 Data::end_field(&mut value);
             }
-            if let StoreMode::Merge(merge) = store.mode {
+            if matches!(store.mode, StoreMode::Nested) {
+                if let Some(old) = file.values[store.reg.0].take() {
+                    Census::domain("register member merge", file.rows, 0);
+                    value = Data::field(Some(&old), &value);
+                }
+            } else if let StoreMode::Merge(merge) = store.mode {
                 let old = merge.and_then(|reg| file.optional(reg));
                 value = Data::field(old, &value);
                 if kernel.trace && old.is_some() && merge != self.missing {
@@ -1653,7 +1704,16 @@ impl Block {
         }
         debug_assert!(!self.dotted_patch || index.is_some() || output.order.is_none());
         for (at, reg) in live.overwritten {
-            *output.fields.leaf_mut(at) = live.file.take(reg);
+            let value = live.file.take(reg);
+            if self.dotted_patch && value.presence(output.rows).is_some() {
+                // An occupied member can disappear only by deletion. Let
+                // the original patch group apply those explicit nulls so
+                // the enclosing object keeps its rank even when emptied.
+                Census::domain("register member patch replay", output.rows, 0);
+                live.file.values[reg.0] = Some(value.explicit());
+            } else {
+                *output.fields.leaf_mut(at) = value;
+            }
         }
         if let Some((fields, stores)) =
             demand.and_then(|d| d.exports.as_ref().map(|e| (&d.fields, &e.0)))

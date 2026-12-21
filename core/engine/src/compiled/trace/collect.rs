@@ -55,9 +55,9 @@ pub(crate) struct NodeT {
 
 impl NodeT {
     // Non-flat expressions use the column publication proof. Only a
-    // top-level mapped publication has the request needed for inheritance.
+    // top-level publication has the request needed for inheritance.
     pub(super) fn column_expression(&self, top: bool) -> bool {
-        self.independent && (!self.pass || self.looped && top)
+        self.independent && (!self.pass || top && (self.looped || self.at.is_none()))
     }
 
     pub(super) fn result_slot(&self, name: &str) -> Option<usize> {
@@ -65,6 +65,23 @@ impl NodeT {
             .binary_search_by(|key| self.exprs[key.ordinal].1.as_ref().cmp(name))
             .ok()
             .map(|i| self.order[i].ordinal)
+    }
+
+    // All siblings in the wire order share one contiguous "name." prefix.
+    // Compare that prefix without constructing a path for every item.
+    pub(super) fn result_children(&self, name: &str) -> &[ResultKey] {
+        let start = self.order.partition_point(|key| {
+            let path = self.exprs[key.ordinal].1.as_ref();
+            match path.strip_prefix(name) {
+                Some(suffix) => suffix < ".",
+                None => path < name,
+            }
+        });
+        let tail = &self.order[start..];
+        let len = tail.partition_point(|key| {
+            zen_types::path::DotPath::tail(&self.exprs[key.ordinal].1, name).is_some()
+        });
+        &tail[..len]
     }
 
     fn new(node: Arc<DecisionNode>) -> Self {

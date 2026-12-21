@@ -384,10 +384,18 @@ impl Executor {
     ) {
         match query {
             RecordQuery::Type => frame.fill_text(dst, active, "object"),
-            RecordQuery::Keys => {
+            RecordQuery::Keys | RecordQuery::KeysAfterWrite => {
                 for lane in Lanes::of(active) {
                     let row = base + frame.rows[lane] as usize;
-                    frame.set(dst, lane, Variable::from_array(view.keys(row)));
+                    let mut keys = view.keys(row);
+                    if query == RecordQuery::KeysAfterWrite
+                        && !keys
+                            .iter()
+                            .any(|key| matches!(key, Variable::String(s) if s.as_str() == "$"))
+                    {
+                        keys.push(Variable::String(Variable::dollar_key()));
+                    }
+                    frame.set(dst, lane, Variable::from_array(keys));
                 }
             }
         }
@@ -544,6 +552,25 @@ impl Executor {
                         if matches!(ctx.record(*site), Some(RecordBinding::View(_))) =>
                     {
                         continue
+                    }
+                    Op::Call {
+                        kind: FunctionKind::Internal(InternalFunction::Keys),
+                        dst,
+                        args,
+                        ..
+                    } if program.element_keys.is_some()
+                        && matches!(**args, [Input::Reg(r)] if Some(r) == program.element
+                            && frame.views.contains(&r)) =>
+                    {
+                        if let Some(keys) =
+                            program.element_keys.and_then(|site| ctx.item_keys(site))
+                        {
+                            for lane in Lanes::of(active) {
+                                let item = frame.elements[lane] as usize;
+                                frame.set(*dst, lane, Variable::from_array(keys.keys(item)));
+                            }
+                            continue;
+                        }
                     }
                     Op::Field { src, dst, site, .. } if frame.views.contains(src) => {
                         if let Some(RecordBinding::Packed(view)) = ctx.record(*site) {

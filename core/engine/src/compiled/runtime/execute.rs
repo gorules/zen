@@ -1896,19 +1896,32 @@ impl<'a> Selection<'a> {
         );
         // Capture the same logical transition above on both paths. Only
         // complete mapped returns can install the already-merged list.
+        let mut sibling = None;
         if let Some(plan) = &step.plan.item_return {
-            if let Some(binding) = self
-                .domain
-                .as_ref()
-                .and_then(|domain| domain.bind_return(plan, &mut parent, &output))
-            {
-                binding.install();
-                return parent;
+            if let Some((domain, binding)) = self.domain.as_ref().and_then(|domain| {
+                domain
+                    .bind_return(plan, &mut parent, &output, self.shells.as_ref())
+                    .map(|binding| (domain, binding))
+            }) {
+                if matches!(plan.source, proof::Recollect::Sibling(_)) {
+                    sibling = Some((binding.into_parts().1, &domain.items));
+                } else {
+                    binding.install();
+                    return parent;
+                }
+            } else {
+                Census::domain("packed list return rejected", parent.rows, 0);
             }
-            Census::domain("packed list return rejected", parent.rows, 0);
         }
         if let Some(source) = self.shells.take() {
-            Domain::restore_shells(&parent, source, &step.access.shells, caller, &mut output);
+            Domain::restore_shells(
+                &mut parent,
+                sibling,
+                source,
+                &step.access.shells,
+                caller,
+                &mut output,
+            );
         }
         match step.plan.publication {
             Publication::Patch if view.present() => view.patch(parent, &output, visible, opened),
@@ -3905,13 +3918,14 @@ impl<'a> VM<'_, 'a> {
         }
         let enhanced = trace && self.options.enhanced;
         let mapping = frame.prepare(&mut parent, &at, step, enhanced);
-        if let Some(call) = linked.filter(|c| c.argument == Argument::Fork) {
+        let borrowed = linked.is_some_and(|call| call.borrow_record(&parent));
+        if let Some(call) = linked.filter(|c| !borrowed && c.argument == Argument::Fork) {
             parent.fork_fields(false, call.arguments.as_ref());
         }
         if let effects::ItemShells::Siblings(source) = &step.access.shells {
             parent.retain(source, self.runner.active_packed_owner());
         }
-        if !step.retain.is_empty() {
+        if !borrowed && !step.retain.is_empty() {
             let packed = self.runner.active_packed_owner();
             let index = frame
                 .writer_scope
@@ -4400,6 +4414,9 @@ impl<'a> VM<'_, 'a> {
         let mut observations = Vec::new();
         let mut compact_payload = Payload::None;
         let transition = observe && step.observation.full();
+        if transition && view.present() && selection.domain.is_some() {
+            observation::movement("trace mapped inputs reused", parent.rows, 0);
+        }
         let simple_call =
             transition && selection.domain.is_none() && matches!(step.action.op, Op::Call(_));
         // An intact anonymous list already supplies all item ordinals.

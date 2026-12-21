@@ -1069,6 +1069,347 @@ fn mapped_call(key: &str, field: &str) -> Value {
     }})
 }
 
+#[tokio::test]
+async fn immutable_loop_sites_share_the_request_and_keep_each_actual_transition() {
+    // A fresh sibling, a replacement of the input list, and a replacing
+    // computation with a parent history read exercise distinct publishers.
+    for (path, pass, fields, follow) in [
+        ("out", true, vec![("b", "a ?? 0")], Some("len(out)")),
+        (
+            "items",
+            true,
+            vec![("w", "1")],
+            Some("map(items, len(keys(#)))"),
+        ),
+        (
+            "out",
+            false,
+            vec![
+                ("x", "a * 2"),
+                ("r", "$root.a"),
+                ("g", "$nodes.input.g"),
+                ("d", "$.x + 1"),
+                ("k", "len(keys($root))"),
+            ],
+            None,
+        ),
+    ] {
+        let expressions: Vec<_> = fields
+            .into_iter()
+            .map(|(key, value)| json!({"id":key,"key":key,"value":value}))
+            .collect();
+        let mut nodes = vec![
+            json!({"type":"expressionNode","id":"each","name":"each","content":{
+                "executionMode":"loop","inputField":"items","outputPath":path,
+                "passThrough":pass,"expressions":expressions
+            }}),
+        ];
+        if let Some(read) = follow {
+            let mut node = expression("check", read);
+            node["content"]["passThrough"] = json!(true);
+            nodes.push(node);
+        }
+        let graph = Decision::from(chain(nodes)).compiled_engine();
+        let items: Vec<_> = (0..24)
+            .map(|i| {
+                if pass && path == "out" && i % 3 == 0 {
+                    json!({"a":null, "b":"old"})
+                } else {
+                    json!({"a":i, "b":false})
+                }
+            })
+            .collect();
+        let lists: [Variable; 2] = [json!(items).into(), json!([]).into()];
+        let input = Columns::new(2)
+            .column("items", Column::new(Values::Any(&lists)))
+            .column("g", Column::new(Values::I64(&[9, 3])));
+        let rows: Vec<_> = (0..2).map(|i| input.row(i).deep_clone()).collect();
+        let expected = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        let plain = graph.evaluate_columns(&input, Default::default()).await;
+        inspect::record_columns();
+        let output = graph.evaluate_columns(&input, traced()).await;
+        let work = inspect::columns();
+        assert!(
+            output.errors.iter().all(Option::is_none),
+            "{:?}",
+            output.errors
+        );
+        assert_eq!(count(&work, "trace mapped inputs reused"), 2, "{work:?}");
+        assert_eq!(count(&work, "trace event"), if pass { 8 } else { 6 });
+        assert!(
+            count(&work, "trace containers copied") <= 2 * (items.len() + 2),
+            "{work:?}"
+        );
+        let Some(Traced::Columns(batch)) = &output.traces else {
+            panic!("column trace")
+        };
+        for (row, result) in expected.iter().enumerate() {
+            let want = result.as_ref().unwrap().result.to_value();
+            assert_eq!(output.row(row).to_value(), want);
+            assert_eq!(plain.row(row).to_value(), want);
+        }
+        let original = output.row(0).to_value();
+        lists[0].as_array().unwrap().borrow_mut().clear();
+        output
+            .row(0)
+            .dot(path)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .borrow_mut()
+            .clear();
+        let mut level = batch.recorded(0);
+        assert_eq!(level.records[1].input.to_value()["items"], json!(items));
+        assert_eq!(level.records[1].output.to_value()[path], original[path]);
+        // Price the identical events with independent before/after values.
+        for record in &mut level.records {
+            record.input = record.input.deep_clone();
+            record.output = record.output.deep_clone();
+        }
+        assert_eq!(batch.json(0).unwrap(), explicit_level(batch, 0, &level));
+        assert_eq!(batch.json(1).unwrap(), explicit(batch, 1));
+    }
+}
+
+#[tokio::test]
+async fn mapped_scalar_patches_prove_actual_items_and_keep_the_later_reference_pricer() {
+    for (destination, write, read) in [
+        ("out", ("b", "a ?? 0"), "len(out)"),
+        ("items", ("w", "1"), "map(items, len(keys(#)))"),
+    ] {
+        let each = json!({"type":"expressionNode","id":"each","name":"each","content":{
+            "executionMode":"loop","inputField":"items","outputPath":destination,
+            "passThrough":true,"expressions":[{"id":"set","key":write.0,"value":write.1}]
+        }});
+        let mut next = expression("read", read);
+        next["content"]["passThrough"] = json!(true);
+        let graph = Decision::from(chain(vec![each, next])).compiled_engine();
+        // Split insertion ranks, an equal old value, explicit nulls and
+        // missing keys. The second list has different offsets and shapes.
+        let items: [Variable; 2] = [
+            json!([{"a":null,"b":"x"},{"a":null},{"b":"x"},{"a":4},{"a":2,"b":2},
+                   {"a":1,"b":0},{},{"a":3.5},{"a":1}])
+            .into(),
+            json!([{"a":1,"c":true},{"b":null},{}]).into(),
+        ];
+        let widths: [Variable; 2] = [
+            json!([3, 2, 2, 2, 3, 3, 1, 2, 2]).into(),
+            json!([3, 2, 1]).into(),
+        ];
+        let columns = Columns::new(2)
+            .column("items", Column::new(Values::Any(&items)))
+            .column("widths", Column::new(Values::Any(&widths)));
+        let output = graph.evaluate_columns(&columns, traced()).await;
+        assert!(
+            output.errors.iter().all(Option::is_none),
+            "{:?}",
+            output.errors
+        );
+        let Some(Traced::Columns(batch)) = &output.traces else {
+            panic!("column trace")
+        };
+        for (row, len) in [9, 3].into_iter().enumerate() {
+            let expected = explicit(batch, row);
+            inspect::record_columns();
+            let doc = batch.document(row).unwrap();
+            let log = inspect::columns();
+            assert_eq!(doc.json(), expected, "{destination} row {row}");
+            assert_eq!(batch.json(row).unwrap(), expected);
+            assert_eq!(
+                count(&log, "trace verified record items")
+                    + count(&log, "trace verified list items"),
+                len,
+                "{log:?}"
+            );
+            if destination == "out" {
+                assert_eq!(count(&log, "trace explicit transitions"), 0, "{log:?}");
+                assert_eq!(count(&log, "record item objects"), 0, "{log:?}");
+                assert_eq!(count(&log, "list items materialized"), 0, "{log:?}");
+            } else {
+                assert_eq!(count(&log, "trace retained transitions"), 1, "{log:?}");
+                assert_eq!(count(&log, "trace explicit transitions"), 2, "{log:?}");
+                if row == 0 {
+                    assert!(expected.contains("request/widths"), "{expected}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_and_mapped_dotted_patches_keep_unchanged_members_and_wire_order() {
+    let nested: [Variable; 2] = [
+        json!({"k":1.5,"l":[1],"old":null}).into(),
+        json!({"k":2,"l":[2,3],"old":"x"}).into(),
+    ];
+    let lists: [Variable; 2] = [
+        json!([{"o":nested[0].to_value(),"s":"two"},{"o":nested[1].to_value(),"s":"one"}]).into(),
+        json!([{"o":nested[1].to_value(),"s":"other"}]).into(),
+    ];
+    for mapped in [false, true] {
+        let mut node = json!({"type":"expressionNode","id":"write","name":"write","content":{
+            "passThrough":true,"expressions":[
+                {"id":"save","key":"n","value":"o.k"},
+                {"id":"write","key":"o.k","value":"o.k + 1"}
+            ]
+        }});
+        let columns = if mapped {
+            node["content"]["executionMode"] = json!("loop");
+            node["content"]["inputField"] = json!("v");
+            node["content"]["outputPath"] = json!("out");
+            Columns::new(2).column("v", Column::new(Values::Any(&lists)))
+        } else {
+            Columns::new(2).column("o", Column::new(Values::Any(&nested)))
+        };
+        let graph = Decision::from(chain(vec![node])).compiled_engine();
+        let output = graph.evaluate_columns(&columns, traced()).await;
+        assert!(
+            output.errors.iter().all(Option::is_none),
+            "{:?}",
+            output.errors
+        );
+        let Some(Traced::Columns(batch)) = &output.traces else {
+            panic!("column trace")
+        };
+        for row in 0..2 {
+            let expected = explicit(batch, row);
+            inspect::record_columns();
+            let doc = batch.document(row).unwrap();
+            let log = inspect::columns();
+            assert_eq!(doc.json(), expected, "{mapped} row {row}");
+            assert_eq!(
+                count(&log, "trace projected results"),
+                if mapped { 2 * (2 - row) } else { 2 },
+                "{log:?}"
+            );
+            assert_eq!(count(&log, "trace explicit transitions"), 0, "{log:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_items_and_null_writes_keep_the_general_item_pricer() {
+    for (write, other) in [("1", json!([2, {"a":1}])), ("null", json!([{"b":0}]))] {
+        let each = json!({"type":"expressionNode","id":"each","name":"each","content":{
+            "executionMode":"loop","inputField":"items","outputPath":"items",
+            "passThrough":true,"expressions":[{"id":"b","key":"b","value":write}]
+        }});
+        let graph = Decision::from(chain(vec![each])).compiled_engine();
+        let items: [Variable; 2] = [json!([{"a":null,"b":true},{"a":1}]).into(), other.into()];
+        let columns = Columns::new(2).column("items", Column::new(Values::Any(&items)));
+        let output = graph.evaluate_columns(&columns, traced()).await;
+        assert!(
+            output.errors.iter().all(Option::is_none),
+            "{:?}",
+            output.errors
+        );
+        let Some(Traced::Columns(batch)) = &output.traces else {
+            panic!("column trace")
+        };
+        for row in 0..2 {
+            let expected = explicit(batch, row);
+            inspect::record_columns();
+            let doc = batch.document(row).unwrap();
+            let log = inspect::columns();
+            assert_eq!(count(&log, "trace projected results"), 0, "{log:?}");
+            assert_eq!(count(&log, "trace explicit transitions"), 3, "{log:?}");
+            assert_eq!(doc.json(), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_live_loop_receiver_is_sampled_before_and_after_the_write() {
+    let each = json!({"type":"expressionNode","id":"each","name":"each","content":{
+        "executionMode":"loop","inputField":"items","outputPath":"out","passThrough":true,
+        "expressions":[{"id":"write","key":"after","value":"v = base; v.rate = step; v.rate"}]
+    }});
+    let graph = Decision::from(chain(vec![each])).compiled_engine();
+    let items = [Variable::from(json!([{"base":{"rate":1},"step":8}]))];
+    let input = Columns::new(1).column("items", Column::new(Values::Any(&items)));
+    inspect::record_columns();
+    let output = graph.evaluate_columns(&input, traced()).await;
+    assert_eq!(count(&inspect::columns(), "trace mapped inputs reused"), 0);
+    let Some(Traced::Columns(batch)) = &output.traces else {
+        panic!("column trace")
+    };
+    let level = batch.recorded(0);
+    assert_eq!(
+        level.records[1].input.to_value()["items"][0]["base"]["rate"],
+        1
+    );
+    assert_eq!(level.records[1].output.to_value()["out"][0]["after"], 8);
+    assert_eq!(items[0].to_value()[0]["base"]["rate"], 1);
+    assert_eq!(batch.json(0).unwrap(), explicit_level(batch, 0, &level));
+}
+
+#[tokio::test]
+async fn nested_replacing_loops_collect_the_frozen_child_once_and_keep_leaf_results_packed() {
+    for patch in [false, true] {
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add(
+            "leaf",
+            DecisionContent::Graph(chain(vec![expression("calc", "x * 2")])),
+        );
+        loader.add(
+            "middle",
+            DecisionContent::Graph(chain(vec![mapped_call("leaf", "items")])),
+        );
+        let mut outer = mapped_call("middle", "groups");
+        outer["content"]["passThrough"] = json!(patch);
+        let graph = Decision::from(chain(vec![outer]))
+            .with_loader(loader)
+            .compiled_engine();
+        let groups: [Variable; 2] = [
+            json!([{"items":[{"x":1},{"x":2}]},{"items":[]}]).into(),
+            json!([{"items":[{"x":7}]}]).into(),
+        ];
+        let input = Columns::new(2).column("groups", Column::new(Values::Any(&groups)));
+        inspect::record_columns();
+        let output = graph.evaluate_columns(&input, traced()).await;
+        let log = inspect::columns();
+        assert!(
+            output.errors.iter().all(Option::is_none),
+            "{:?}",
+            output.errors
+        );
+        assert_eq!(
+            count(&log, "trace collected items"),
+            if patch { 0 } else { 3 },
+            "{log:?}"
+        );
+        assert_eq!(count(&log, "trace event"), 24);
+        let Some(Traced::Columns(batch)) = &output.traces else {
+            panic!("column trace")
+        };
+        let value = output.row(0).to_value();
+        assert_eq!(value["answers"][0]["answers"], json!([{"x":2},{"x":4}]));
+        assert_eq!(value["answers"][1]["answers"], json!([]));
+        assert_eq!(value["answers"][0].get("items").is_some(), patch);
+        assert_eq!(
+            output.row(1).to_value()["answers"][0]["answers"],
+            json!([{"x":14}])
+        );
+        for row in [1, 0] {
+            let expected = explicit(batch, row);
+            inspect::record_columns();
+            let document = batch.document(row).unwrap();
+            let work = inspect::columns();
+            assert_eq!(document.json(), expected);
+            if !patch {
+                assert_eq!(
+                    count(&work, "trace ending records reused"),
+                    2 - row,
+                    "{work:?}"
+                );
+            }
+        }
+    }
+}
+
 fn returned_expression(width: usize) -> Value {
     let fields: Vec<_> = (0..width)
         .rev()

@@ -411,6 +411,8 @@ impl<'a> LaneCompiler<'a> {
         builder.program.shared_writes = compiler.shared_writes;
         builder.program.chain = dynamic;
         builder.program.dollar_only = dynamic && !stages.private_locals;
+        builder.program.observes_insert = stages.exports == Exports::Snapshots
+            && roots.iter().skip(1).any(|(_, id)| id.effects.root_keys());
         builder.program.assembled = stages.exports == Exports::Object;
         builder.program.isolated = stages.isolated;
         builder.program.observe_prefix = tree.observe_prefix;
@@ -1231,7 +1233,29 @@ impl<'a> LaneCompiler<'a> {
             .map(|a| self.tree.literal(*a))
             .collect::<Option<_>>()?;
         let (loaded, guarded) = self.list_input(*first)?;
+        // The empty physical path requests the complete record view.
+        // Keep the original root load for actual row scopes and aliases.
+        let root_keys = self.roots == RootBinding::Record
+            && query == Some(RecordQuery::Keys)
+            && matches!(self.tree[*first], Expr::Root);
+        if root_keys && self.incoming.is_some() {
+            // Preserve the external wire sequence, but replay RootEnv in
+            // the ordered variant. Its actual local writes can change the
+            // base itself, even if the caller supplied a stale root view.
+            self.site(Some(String::new()));
+            return None;
+        }
+        let query = if root_keys && self.exports == Exports::Dollar && !self.outputs.is_empty() {
+            Some(RecordQuery::KeysAfterWrite)
+        } else {
+            query
+        };
         let (load, key, hint) = match self.load_of(loaded) {
+            None if root_keys => (
+                Load::Path(Box::new([FetchFastTarget::Root])),
+                Some(String::new()),
+                Kind::Dyn,
+            ),
             Some((load, key)) => {
                 let hint = self.path_hint(key.as_deref());
                 (load, key, hint)

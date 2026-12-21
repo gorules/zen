@@ -124,7 +124,11 @@ impl<'a> Recorded<'a> {
         let mut state = Projection {
             sites: &self.sites,
             host: self.logs[row].as_ref(),
-            reader: Reader::for_calls(compact && self.sites.len() > 1),
+            // Pass-through maps retain the same frozen inputs and join
+            // coordinates as child calls, including on the explicit fallback.
+            reader: Reader::for_calls(
+                compact && (self.sites.len() > 1 || self.sites[0].template.mixed_candidates),
+            ),
             capture: Default::default(),
             children: Default::default(),
             prefix: None,

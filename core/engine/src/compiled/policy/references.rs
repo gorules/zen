@@ -278,7 +278,9 @@ impl<'a> Source<'a> {
                 }
             }
         };
-        let object = item.as_object()?;
+        let Variable::Object(object) = item else {
+            return None;
+        };
         let fields = object.borrow();
         let id = fields.get_str("id")?;
         Some(Name::Shared(match id {
@@ -513,7 +515,7 @@ impl Selected {
         self,
         plan: &Plan,
         live: &Rc<[usize]>,
-        sure: &[bool],
+        sure: Option<&[bool]>,
         data: &mut Data<'_>,
     ) -> Option<references::Bindings> {
         if self.0.is_empty() {

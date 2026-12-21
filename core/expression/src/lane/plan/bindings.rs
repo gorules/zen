@@ -480,7 +480,7 @@ mod root_tests {
             "$root['$']",
             "$root['#0']",
             "$root['$nodes'].input",
-            "[$root.x, keys($root)]",
+            "[$root.x, keys($root), $root]",
             "x = 1; $root.x",
             "v = row; v.n = 7; $root.row.n",
             "map(items, (x = #; $root.x))",
@@ -494,7 +494,7 @@ mod root_tests {
                 .with_record_roots()
         };
         for next in [
-            "keys($root)",
+            "keys($root ?? {})",
             "$root['$'].x",
             "$",
             "$[key]",
@@ -577,6 +577,50 @@ mod root_tests {
                 assert_eq!(input.to_value()["items"][0]["n"], 2);
             },
         );
+    }
+
+    #[test]
+    fn root_keys_keep_the_row_chain_for_supplied_locals() {
+        let p = LaneProgram::compile_writes(
+            &[
+                ("before", "keys($root)"),
+                ("x", "v * 2"),
+                ("after", "keys($root)"),
+            ],
+            &[],
+        )
+        .unwrap()
+        .with_record_roots();
+        assert!(p.program().record_roots() && !p.program().chain);
+        assert!(p.effects(2).unwrap().reads_root_scope());
+        let mut aliased = Scope::new(json!({"v":1}).into());
+        aliased.set_local(Variable::dollar_key(), aliased.base().clone());
+        let scopes = [Scope::new(json!({"v":2}).into()), aliased];
+        assert!(p.for_rows(&scopes, None, None).chain);
+        let stale = [Variable::from(json!({"stale": 1})), Variable::Null];
+        let columns = Columns::new(2).column("", Column::new(Values::Any(&stale)));
+        LaneRunner::new().evaluate_bound(
+            &p,
+            &EvaluationContext::default(),
+            &scopes,
+            &columns,
+            &|name| match name {
+                "" => crate::lane::Binding::Column(0),
+                _ => crate::lane::Binding::Row,
+            },
+            None,
+            |row, result| {
+                let values = result.unwrap();
+                if row == 0 {
+                    assert_eq!(values[0].to_value(), json!(["v"]));
+                    assert_eq!(values[2].to_value(), json!(["v", "$"]));
+                } else {
+                    assert_eq!(values[0].to_value(), json!(["v", "$"]));
+                    assert_eq!(values[2].to_value(), json!(["v", "before", "x", "$"]));
+                }
+            },
+        );
+        assert_eq!(scopes[1].base().to_value(), json!({"v":1}));
     }
 
     #[test]

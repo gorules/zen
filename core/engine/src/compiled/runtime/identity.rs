@@ -94,6 +94,7 @@ fn nested_handles<'a>(items: impl IntoIterator<Item = &'a Variable>, seen: &mut 
 pub(super) fn independent<'a>(
     list: Option<&Variable>,
     items: impl ExactSizeIterator<Item = &'a Variable> + Clone,
+    last: &mut Option<u64>,
     observed: impl FnOnce(&Handles) -> bool,
 ) -> bool {
     // An empty list can still be observed through another path. Only a
@@ -123,7 +124,7 @@ pub(super) fn independent<'a>(
         }
         let object = object.borrow();
         if let Some((shape, values)) = object.slots() {
-            if shape.len() != values.len() || !super::layout::Item::plain(shape) {
+            if !super::layout::Item::plain_slots(shape, values.len(), last) {
                 return false;
             }
             nested = nested || values.iter().any(|value| handle(value).is_some());

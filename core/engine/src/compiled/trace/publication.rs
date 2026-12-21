@@ -8,7 +8,7 @@ use super::rows::{RowWriter, REFERENCE_FROM};
 use super::shape::{ordinal, Order, Pattern, Shape, TablePlan};
 use super::value::{self, FastMap, Obj, Val};
 use crate::compiled::census::Census;
-use crate::compiled::leaf::{Bits, BorrowedScalar, Leaf, Records};
+use crate::compiled::leaf::{Bits, BorrowedScalar, Leaf};
 use crate::compiled::runtime::{Event, Reader, Sample};
 use rust_decimal::Decimal;
 use std::ops::Range;
@@ -596,16 +596,30 @@ impl Patterns<'_> {
     }
 }
 
-// Select a list from the *published* snapshot. For a pass-through the new
-// root must be absent from the input and every inherited field unchanged.
-// In-place lists and existing output ancestors need the normal edit pricer.
+// Select a list from the *published* snapshot. An expression can also
+// prove an exact in-place array replacement by verifying every item.
 fn list_field<'s, 'a>(
     node: &NodeT,
     event: &'s Event<'_, 'a>,
     input: Option<&Variable>,
 ) -> Option<(&'s Leaf<'a>, usize)> {
-    let (fields, row, prefix, overlay) = event.output.publication(&event.input)?;
     let physical = node.physical.as_deref().unwrap_or_default();
+    let replace = node.kind == Kind::Expression
+        && node.pass
+        && DotPath::plain(physical)
+        && node.items_at == node.at
+        && matches!(node.at.as_deref(), Some([key]) if key.as_ref() == physical)
+        && physical != "$nodes";
+    if replace {
+        if let Some(list) = event.output.committed_list(&event.input, physical) {
+            let Variable::Object(old) = input? else {
+                return None;
+            };
+            Members::bind(&old.borrow())?;
+            return Some(list);
+        }
+    }
+    let (fields, row, prefix, overlay) = event.output.publication(&event.input)?;
     if prefix.is_some_and(|p| p != physical || overlay != node.pass) || overlay && !node.pass {
         return None;
     }
@@ -624,7 +638,8 @@ fn list_field<'s, 'a>(
         };
         let old = old.borrow();
         let old = Members::bind(&old)?;
-        if old.contains(node.at.as_deref()?.first()?) {
+        let collision = old.contains(node.at.as_deref()?.first()?);
+        if (collision && !replace) || (replace && list.lent_row(row).is_some()) {
             return None;
         }
         if !overlay {
@@ -643,7 +658,7 @@ fn list_field<'s, 'a>(
                 }
                 kept += 1;
             }
-            if kept != old.len() {
+            if kept + usize::from(collision) != old.len() {
                 return None;
             }
         }
@@ -1330,7 +1345,14 @@ impl Publication {
                     let mut cells = fact.values.observed(reader);
                     for column in &mut columns {
                         let v = cells.next()?;
-                        if !plain_literal(&v) {
+                        if node.pass {
+                            if !matches!(
+                                v,
+                                Variable::Number(_) | Variable::String(_) | Variable::Bool(_)
+                            ) {
+                                return None;
+                            }
+                        } else if !plain_literal(&v) {
                             return None;
                         }
                         column.push(v);
@@ -1341,11 +1363,14 @@ impl Publication {
                 }
                 let input = node.pass.then(|| reader.get(&event.input));
                 let items = if node.looped {
-                    let (Leaf::Records(records), row) = list_field(node, event, input.as_ref())?
-                    else {
-                        return None;
-                    };
-                    verify_items(node, records, row, &columns, input.as_ref())?
+                    let (list, row) = list_field(node, event, input.as_ref())?;
+                    verify_items(node, list, row, &columns, input.as_ref())?
+                } else if let Some(input) = input.as_ref() {
+                    let output = reader.get(&event.output);
+                    let mut patch = Patch::new(node, &columns, 0);
+                    patch.object(input, &output)?;
+                    Census::domain("trace verified patch fields", columns.len(), 0);
+                    false
                 } else {
                     let (fields, row, prefix, overlay) = event.output.publication(&event.input)?;
                     let path = node.physical.as_deref().unwrap_or_default();
@@ -1411,15 +1436,140 @@ fn literal_eligibility_follows_current_nested_size_and_dynamic_content() {
     assert!(plain_literal(&root));
 }
 
+// Prove V1's input+results union against the live members of the
+// publication. Only disjoint non-null scalar writes reach this point.
+// An inherited null is still a member, whereas a missing field is not.
+struct Patch<'s> {
+    node: &'s NodeT,
+    columns: &'s [Vec<Variable>],
+    item: usize,
+    written: usize,
+    inherited: usize,
+}
+
+impl<'s> Patch<'s> {
+    fn new(node: &'s NodeT, columns: &'s [Vec<Variable>], item: usize) -> Self {
+        Self {
+            node,
+            columns,
+            item,
+            written: 0,
+            inherited: 0,
+        }
+    }
+
+    fn member(
+        &mut self,
+        name: &str,
+        slot: Option<usize>,
+        old: Option<&Members<'_>>,
+        actual: &Variable,
+    ) -> Option<()> {
+        let before = old.and_then(|m| m.get(name));
+        self.inherited += usize::from(before.is_some());
+        if let Some(i) = slot {
+            if !self.node.plain_results && !DotPath::plain(name) {
+                return None;
+            }
+            self.written += 1;
+            return native::stable_equal(&self.columns[i][self.item], actual).then_some(());
+        }
+        let before = before?;
+        if !self.node.plain_results && matches!(actual, Variable::Object(_)) {
+            // A literal key containing a dot cannot stand for a path.
+            if !DotPath::plain(name) {
+                return None;
+            }
+            let writes = self.node.result_children(name);
+            if !writes.is_empty() {
+                // An existing object with scalar member updates. Check
+                // both key sets, including unmodified siblings. Deeper
+                // or overlapping writes retain the ordinary pricer.
+                let (Variable::Object(a), Variable::Object(b)) = (before, actual) else {
+                    return None;
+                };
+                let (a, b) = (a.borrow(), b.borrow());
+                let members = Members::bind(&a)?;
+                Members::bind(&b)?;
+                let mut kept = 0;
+                for (key, value) in b.iter() {
+                    let prior = members.get(key);
+                    kept += usize::from(prior.is_some());
+                    let expected = match writes.binary_search_by(|k| {
+                        self.node.exprs[k.ordinal].1[name.len() + 1..].cmp(key.as_str())
+                    }) {
+                        Ok(i) if DotPath::plain(key.as_str()) => {
+                            self.written += 1;
+                            &self.columns[writes[i].ordinal][self.item]
+                        }
+                        _ => prior?,
+                    };
+                    if !native::stable_equal(expected, value) {
+                        return None;
+                    }
+                }
+                return (kept == members.len()).then_some(());
+            }
+        }
+        native::stable_equal(before, actual).then_some(())
+    }
+
+    fn complete(&self, old: Option<&Members<'_>>) -> Option<()> {
+        (self.written == self.columns.len() && self.inherited == old.map_or(0, Members::len))
+            .then_some(())
+    }
+
+    fn object(&mut self, before: &Variable, after: &Variable) -> Option<()> {
+        let (Variable::Object(a), Variable::Object(b)) = (before, after) else {
+            return None;
+        };
+        let (a, b) = (a.borrow(), b.borrow());
+        let old = Members::bind(&a)?;
+        Members::bind(&b)?;
+        for (key, actual) in b.iter() {
+            let name = key.as_str();
+            self.member(name, self.node.result_slot(name), Some(&old), actual)?;
+        }
+        self.complete(Some(&old))
+    }
+}
+
 fn verify_items(
     node: &NodeT,
-    records: &Records<'_>,
+    list: &Leaf<'_>,
     row: usize,
     columns: &[Vec<Variable>],
     input: Option<&Variable>,
 ) -> Option<bool> {
+    let items = if node.pass {
+        let Variable::Array(items) = node.selected(input?)? else {
+            return None;
+        };
+        if items.borrow().len() != columns[0].len() {
+            return None;
+        }
+        Some(items)
+    } else {
+        None
+    };
+    let records = match list {
+        Leaf::Records(records) => records,
+        Leaf::List(list) if !list.has_lent_cells() => {
+            let items = items.as_ref()?.borrow();
+            let (start, end) = list.range(row)?;
+            if end - start != items.len() {
+                return None;
+            }
+            for (j, item) in items.iter().enumerate() {
+                let output = list.child.materialize(start + j);
+                Patch::new(node, columns, j).object(item, &output)?;
+            }
+            Census::domain("trace verified list items", items.len(), 0);
+            return Some(true);
+        }
+        _ => return None,
+    };
     let (start, end) = records.range(row)?;
-    let fields = records.ordered_fields();
     if end - start != columns[0].len()
         || records
             .nulls()
@@ -1427,7 +1577,8 @@ fn verify_items(
     {
         return None;
     }
-    if !node.pass {
+    let Some(items) = items else {
+        let fields = records.ordered_fields();
         if fields.len() != columns.len() {
             return None;
         }
@@ -1442,37 +1593,27 @@ fn verify_items(
             }
         }
         return Some(false);
-    }
-
-    // For a union of plain scalar results and the original item fields,
-    // compare each actual member. Scalar items have no inherited members.
-    if !node.plain_results
-        || columns.iter().flatten().any(|v| {
-            !matches!(
-                v,
-                Variable::Number(_) | Variable::String(_) | Variable::Bool(_)
-            )
-        })
-        || !records.plain_fields()
-        || fields.len() != records.fields().len()
-    {
-        return None;
-    }
-    let Variable::Array(items) = node.selected(input?)? else {
-        return None;
     };
-    let items = items.borrow();
-    if items.len() != end - start {
+
+    if !records.plain_fields() {
         return None;
     }
+    let fields = records.fields();
+    let orders = if std::ptr::eq(fields, records.ordered_fields()) {
+        Vec::new()
+    } else {
+        Shape::policy(records)?.orders(records, start, end)?
+    };
     let slots: Vec<_> = fields
         .iter()
         .map(|(name, ..)| node.result_slot(name.as_str()))
         .collect();
     let mut objects = false;
+    let items = items.borrow();
     for (j, item) in items.iter().enumerate() {
         let old = match item {
             Variable::Object(o) => Some(o.borrow()),
+            Variable::Dynamic(_) => return None,
             _ => None,
         };
         let old = match old.as_deref() {
@@ -1480,28 +1621,51 @@ fn verify_items(
             None => None,
         };
         objects |= old.is_some();
-        let mut writes = 0;
-        let mut inherited = 0;
-        for ((key, leaf, mask), slot) in fields.iter().zip(&slots) {
-            if !Bits::get(mask, start + j) {
-                continue;
-            }
-            let before = old.as_ref().and_then(|m| m.get(key));
-            let expected = if let Some(at) = slot {
-                writes += 1;
-                inherited += usize::from(before.is_some());
-                &columns[*at][j]
-            } else {
-                inherited += 1;
-                before?
-            };
-            if !native::stable_equal(expected, &leaf.materialize(start + j)) {
+        let mut patch = Patch::new(node, columns, j);
+        for (field, ((key, leaf, mask), slot)) in fields.iter().zip(&slots).enumerate() {
+            let live = Bits::get(mask, start + j);
+            if orders.get(j).is_some_and(|o| o.contains(field) != live) {
                 return None;
             }
+            if live {
+                patch.member(key, *slot, old.as_ref(), &leaf.materialize(start + j))?;
+            }
         }
-        if writes != columns.len() || inherited != old.as_ref().map_or(0, |m| m.len()) {
-            return None;
-        }
+        patch.complete(old.as_ref())?;
     }
+    Census::domain("trace verified record items", items.len(), 0);
     Some(objects)
+}
+
+#[test]
+fn dotted_proof_requires_the_exact_receiver_and_each_written_leaf_once() {
+    use serde_json::json;
+    let source = json!({"type":"expressionNode","id":"set","name":"set","content":{
+        "passThrough":true,"expressions":[
+            {"id":"n","key":"n","value":"1"},
+            {"id":"v","key":"o.k","value":"2"}
+        ]
+    }});
+    let template = Template::new([Some(Arc::new(serde_json::from_value(source).unwrap()))]);
+    let node = template.node(0).unwrap();
+    let columns = [
+        vec![Variable::from(json!(1))],
+        vec![Variable::from(json!(2))],
+    ];
+    let old: Variable = json!({"o":{"k":0,"keep":null}}).into();
+    let good: Variable = json!({"o":{"k":2,"keep":null},"n":1}).into();
+    assert!(Patch::new(node, &columns, 0).object(&old, &good).is_some());
+    for wrong in [
+        json!({"o":{"k":2},"n":1}),
+        json!({"o":{"k":2,"keep":false},"n":1}),
+        json!({"o":{"k":0,"keep":null},"n":1,"o.k":2}),
+        json!({"o":{"k":2,"keep":null},"o.k":2}),
+        json!({"o":{"k":2,"keep":null},"n":null}),
+    ] {
+        let after = Variable::from(wrong.clone());
+        assert!(
+            Patch::new(node, &columns, 0).object(&old, &after).is_none(),
+            "{wrong}"
+        );
+    }
 }

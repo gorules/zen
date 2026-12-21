@@ -120,7 +120,7 @@ impl<C> Action<C> {
         // field set. A proven field-only read cannot see the injected key.
         // Discharge this for the entire scope, never just one table cell.
         if matches!(&self.history.selector, HistoryRead::Fields(keys) if keys.is_empty())
-            && matches!(&self.select, Some(Selector::Expr(p)) if p.record_roots())
+            && matches!(&self.select, Some(Selector::Expr(p)) if p.record_fields_only())
         {
             self.history.selector = HistoryRead::None;
         }
@@ -128,8 +128,8 @@ impl<C> Action<C> {
             let mut fields = false;
             let mut observes = false;
             self.op.expressions(|p, _| {
-                fields |= p.record_roots();
-                observes |= p.root() && !p.record_roots()
+                fields |= p.record_fields_only();
+                observes |= p.root() && !p.record_fields_only()
                     || p.reads().any(|key| self.history.body.injected(key));
             });
             if fields && !observes {
@@ -518,7 +518,11 @@ enum Issue {
 // the two arrays again can only choose the previous representation on
 // equality. Only a complete, unaliased collection can prove that redundant.
 // Dynamic aliases and completeness are checked at the selected layout.
-pub(super) struct Recollect(Key);
+pub(super) enum Recollect {
+    Replace(Key),
+    // Both complete lists survive, with each unchanged receiver shared.
+    Sibling(Key),
+}
 
 impl Recollect {
     // A scalar publication can replace a field, but cannot export an item
@@ -538,12 +542,11 @@ impl Recollect {
             && op.stages().iter().all(scalar)
     }
 
-    pub fn derive(step: &LinkedStep) -> Option<Self> {
+    pub fn derive(step: &LinkedStep, scalar_tail: bool) -> Option<Self> {
         let a = &step.action;
         let map = a.map.as_ref()?;
         let path = a.publish.path.as_ref()?;
         if a.publish.mode != Write::Patch
-            || !matches!(step.access.shells, effects::ItemShells::Replaced(_))
             || !DotPath::plain(path)
             || map.name.is_some()
             || map.singleton
@@ -569,11 +572,27 @@ impl Recollect {
             None => map.path.as_ref(),
             _ => return None,
         };
-        (source == path.as_ref()).then(|| Self(path.clone()))
+        match &step.access.shells {
+            effects::ItemShells::Replaced(_) if source == path.as_ref() => {
+                Some(Self::Replace(path.clone()))
+            }
+            effects::ItemShells::Siblings(effects::Retention(input, _))
+                if scalar_tail
+                    && input.as_ref() == source
+                    && input != path
+                    && DotPath::plain(source)
+                    && matches!(a.op, Op::Compute(_)) =>
+            {
+                Some(Self::Sibling(input.clone()))
+            }
+            _ => None,
+        }
     }
 
     pub fn path(&self) -> &str {
-        &self.0
+        match self {
+            Self::Replace(path) | Self::Sibling(path) => path,
+        }
     }
 }
 
@@ -1004,6 +1023,7 @@ pub(super) struct MappedCall {
     join: bool,
     terminal: bool,
     relay: bool,
+    pub nested_list: bool,
     activation: effects::Activation,
 }
 
@@ -1077,6 +1097,19 @@ impl MappedCall {
             join: matches!(s.plan.input, plan::Input::Join(..)),
             terminal: pc + 1 < fun.code.len(),
             relay,
+            // A mapped decision's consumer already reads the nested
+            // decision return. Reuse that version via the owner offsets.
+            // A scalar leaf or an inline expression can be encoded from
+            // packed columns without first rebuilding each item record.
+            nested_list: map
+                && matches!(s.action.op, Op::Call(_))
+                && s.observation.full()
+                && s.action.map.as_ref().is_some_and(|m| !m.singleton)
+                && s.action
+                    .publish
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| DotPath::plain(path) && path != "$nodes"),
             activation,
         })
     }

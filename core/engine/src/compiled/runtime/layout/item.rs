@@ -23,7 +23,6 @@ struct Bindings {
 
 pub(in crate::compiled::runtime) struct Item {
     id: u64,
-    unique: OnceCell<bool>,
     slots: Slots,
     names: SmallVec<[Key; INLINE]>,
     output: Option<Rc<Shape>>,
@@ -33,18 +32,42 @@ impl Item {
     // The named receiver's nonempty requirement is checked separately.
     // An escaped key anywhere in the object requires the general path,
     // even if a particular projection would have skipped that key.
-    pub fn plain(shape: &ObjectShape) -> bool {
+    pub fn plain_slots(shape: &ObjectShape, width: usize, last: &mut Option<u64>) -> bool {
+        if shape.len() != width {
+            return false;
+        }
+        if *last == Some(shape.id()) {
+            return true;
+        }
+        if !Self::plain(shape) {
+            return false;
+        }
+        *last = Some(shape.id());
+        true
+    }
+
+    fn plain(shape: &ObjectShape) -> bool {
         PLAIN.with_borrow_mut(|cache| {
             if let Some(plain) = cache.get(&shape.id()) {
                 count("list shape hit", 1);
                 return plain;
             }
+            // Hand-built maps can contain a repeated label. VariableMap
+            // reads the first occurrence, but a packed column would keep
+            // the last. Validate once for every use of this shape.
+            let mut seen = ahash::HashSet::default();
             let mut scanned = 0;
-            let plain = shape.keys().iter().all(|key| {
+            let plain = shape.keys().iter().enumerate().all(|(i, key)| {
                 scanned += 1;
                 DotPath::plain(key.as_str())
+                    && if shape.len() <= INLINE {
+                        !shape.keys()[..i].contains(key)
+                    } else {
+                        seen.insert(key)
+                    }
             });
             count("list shape keys scanned", scanned);
+            count("member keys checked", scanned);
             cache.insert_new(shape.id(), plain);
             plain
         })
@@ -72,7 +95,6 @@ impl Item {
             });
             Some(Rc::new(Self {
                 id: shape.id(),
-                unique: OnceCell::new(),
                 slots,
                 names,
                 output,
@@ -110,17 +132,6 @@ impl Item {
         self.id == shape.id()
     }
 
-    // A shape pins the full key sequence, including any duplicate in a
-    // public hand-built map. Arity still belongs to each individual row.
-    pub fn unique(&self, shape: &ObjectShape) -> bool {
-        debug_assert!(self.matches(shape));
-        *self.unique.get_or_init(|| {
-            count("member keys checked", shape.len());
-            let mut seen = ahash::HashSet::default();
-            shape.keys().iter().all(|key| seen.insert(key))
-        })
-    }
-
     pub fn compatible(&self, other: &Self) -> bool {
         if let (Some(a), Some(b)) = (&self.output, &other.output) {
             if Rc::ptr_eq(a, b) {
@@ -132,10 +143,6 @@ impl Item {
 
     pub fn slots(&self) -> &[usize] {
         &self.slots
-    }
-
-    pub fn names(&self) -> &[Key] {
-        &self.names
     }
 
     pub fn fields<'a>(&self, values: impl ExactSizeIterator<Item = Leaf<'a>>) -> Fields<'a> {
@@ -199,6 +206,6 @@ fn rotating_plans_do_not_keep_input_shapes_alive() {
         bind(&format!("shape{i}"));
     }
     assert!(ITEMS.with_borrow(|cache| cache.get(&held.id).is_none()));
-    assert_eq!(held.names()[0].as_ref(), "first");
+    assert_eq!(held.names[0].as_ref(), "first");
     assert_eq!(held.slots(), &[0]);
 }

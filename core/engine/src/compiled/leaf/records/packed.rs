@@ -165,6 +165,9 @@ impl NativePlan {
         while let Values::Dict { values, .. } = fields.values {
             fields = values.column();
         }
+        if read.item_keys() {
+            return Self::Receivers;
+        }
         if read.access() == PackedAccess::Shared
             || read.access() == PackedAccess::Indexed
                 && matches!(fields.values, Values::Struct { .. } | Values::List { .. })
@@ -1546,6 +1549,14 @@ impl<'s, 'a> PackedList<'s, 'a> {
         site: &LayoutSite<ProjectedItems>,
         runner: &LaneRunner,
     ) -> Option<Self> {
+        if read.item_keys() {
+            // A null item must use the ordinary Lane overload. The
+            // descriptor cannot substitute an empty object for null.
+            if records.nulled.is_some() {
+                return None;
+            }
+            Census::domain("packed item key views", source.len(), 0);
+        }
         let projection = records
             .descriptor
             .item_hints(site, || records.projected(read));
@@ -1595,7 +1606,27 @@ impl<'s, 'a> PackedList<'s, 'a> {
     }
 }
 
+impl zen_expression::lane::ItemKeys for Records<'_> {
+    fn keys(&self, item: usize) -> Vec<Variable> {
+        if let Some(group) = self.nested() {
+            return group.keys(item);
+        }
+        self.ordered_fields()
+            .iter()
+            .filter(|(_, _, mask)| Bits::get(mask, item))
+            .map(|(key, _, _)| Variable::String(key.clone()))
+            .collect()
+    }
+}
+
 impl PackedView for PackedList<'_, '_> {
+    fn item_keys(&self) -> Option<&dyn zen_expression::lane::ItemKeys> {
+        match &self.directory {
+            Directory::Stored(stored) if stored.records.nulled.is_none() => Some(stored.records),
+            _ => None,
+        }
+    }
+
     fn forwarded(&self) -> bool {
         matches!(self.exposure, PackedAccess::Forward(_))
     }

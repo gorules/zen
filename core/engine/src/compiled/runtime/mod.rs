@@ -305,6 +305,9 @@ pub(crate) enum HistoryRead {
 #[derive(Clone, Default)]
 pub(crate) struct HistorySites {
     pub named: Vec<Key>,
+    // A complete static site can expose its ancestors without exposing
+    // the other definitions in the current namespace.
+    pub versions: Vec<Key>,
     pub members: Vec<Key>,
     pub presence: bool,
     pub keys: bool,
@@ -316,7 +319,17 @@ impl HistorySites {
     }
 
     pub fn names_only(&self) -> bool {
-        self.keys && self.named.is_empty() && self.members.is_empty() && !self.presence
+        self.keys
+            && self.named.is_empty()
+            && self.versions.is_empty()
+            && self.members.is_empty()
+            && !self.presence
+    }
+
+    pub fn version(&mut self, name: Key) {
+        if !self.versions.contains(&name) {
+            self.versions.push(name);
+        }
     }
 }
 

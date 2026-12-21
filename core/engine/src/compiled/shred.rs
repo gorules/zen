@@ -1,11 +1,13 @@
 use crate::compiled::host::input::dates::DeclaredDates;
 use crate::compiled::leaf::{Bits, ColumnBuilder, Leaf};
 use crate::compiled::output::OutputColumn;
+use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::Arc;
 use zen_expression::lane::{Column, Scaled, Values};
 use zen_expression::Variable;
 use zen_types::path::DotPath;
+use zen_types::variable::Shape;
 
 pub(crate) struct Normalizer;
 
@@ -103,27 +105,90 @@ fn too_sparse(rows: usize, columns: usize, width: usize) -> bool {
 // Map immediate fields without descending into nested containers. Most
 // batches have one key order. On the first inversion, recover earlier
 // insertion slots from their existing masks and track further rows in order.
-pub(crate) struct Members {
+pub(crate) struct Members<'p> {
+    select: Option<&'p SlotSelection<'p>>,
+    data: MemberData,
+    // The first and most recent other layout cover an isolated irregular
+    // item and alternating shapes. No retained cells or cross-batch state.
+    positions: SmallVec<[Positions; 2]>,
+}
+
+// The selected ordinals belong to one immutable projection. Resolve
+// them only on shape changes and never retain the source object.
+type SlotSelection<'p> = dyn Fn(&Shape, &mut dyn FnMut(usize)) -> bool + 'p;
+
+struct Positions {
+    shape: u64,
+    fields: SmallVec<[(usize, usize); 4]>,
+}
+
+struct MemberData {
     fields: Shredder,
     slots: Option<Vec<(usize, Vec<u64>)>>,
     row: usize,
 }
 
-impl Members {
-    pub fn new(rows: usize) -> Self {
+impl<'p> Members<'p> {
+    pub fn new(rows: usize, select: Option<&'p SlotSelection<'p>>) -> Self {
         Self {
-            fields: Shredder::new(rows),
-            slots: None,
-            row: 0,
+            select,
+            data: MemberData {
+                fields: Shredder::new(rows),
+                slots: None,
+                row: 0,
+            },
+            positions: SmallVec::new(),
         }
     }
 
     // Reserve the same ordinal as an empty object, but keep the shell's
     // absence separate from the presence of every individual field.
     pub fn push_null(&mut self, nulls: &mut Option<Vec<u64>>) {
-        let bits = nulls.get_or_insert_with(|| vec![0; self.fields.rows.div_ceil(64)]);
-        Bits::on(bits, self.row);
-        self.row += 1;
+        let bits = nulls.get_or_insert_with(|| vec![0; self.data.fields.rows.div_ceil(64)]);
+        Bits::on(bits, self.data.row);
+        self.data.row += 1;
+    }
+
+    // A shape fixes the key sequence, never the supplied arity or the
+    // values. Destination IDs are append-only in this builder, even when
+    // a later row introduces order masks. Only bind selected fields.
+    pub fn shaped(&mut self, shape: &Shape, values: &[Variable]) -> bool {
+        if shape.len() != values.len() {
+            return false;
+        }
+        let pos = match self.positions.iter().position(|p| p.shape == shape.id()) {
+            Some(pos) => pos,
+            None => {
+                let mut fields = SmallVec::new();
+                let mut bind = |i: usize| {
+                    let at = self.data.fields.child(0, shape.keys()[i].as_str());
+                    fields.push((i, at));
+                };
+                if let Some(select) = self.select {
+                    if !select(shape, &mut bind) {
+                        return false;
+                    }
+                } else {
+                    (0..values.len()).for_each(bind);
+                }
+                crate::compiled::census::Census::domain(
+                    "member field positions resolved",
+                    fields.len(),
+                    0,
+                );
+                self.positions.truncate(1);
+                self.positions.push(Positions {
+                    shape: shape.id(),
+                    fields,
+                });
+                self.positions.len() - 1
+            }
+        };
+        let row = self.positions[pos]
+            .fields
+            .iter()
+            .map(|&(i, at)| Some((at, &values[i])));
+        self.data.write(values.len(), row, |_, at| at)
     }
 
     // The opener supplies immediate, plain fields in declaration order.
@@ -133,6 +198,34 @@ impl Members {
         width: usize,
         row: impl Iterator<Item = Option<(&'k str, &'k Variable)>>,
     ) -> bool {
+        self.data
+            .write(width, row, |fields, key| fields.child(0, key))
+    }
+
+    pub fn finish<'a>(
+        self,
+    ) -> (
+        Vec<(Arc<str>, Leaf<'a>)>,
+        Option<Vec<(Arc<str>, Rc<[u64]>)>>,
+    ) {
+        let fields = self.data.fields.fields();
+        let order = self.data.slots.map(|slots| {
+            slots
+                .into_iter()
+                .map(|(id, bits)| (fields[id - 1].0.clone(), bits.into()))
+                .collect()
+        });
+        (fields, order)
+    }
+}
+
+impl MemberData {
+    fn write<'k, K>(
+        &mut self,
+        width: usize,
+        row: impl Iterator<Item = Option<(K, &'k Variable)>>,
+        resolve: impl Fn(&mut Shredder, K) -> usize,
+    ) -> bool {
         let fields = &mut self.fields;
         let mut previous = 0;
         let mut next = 0;
@@ -140,7 +233,7 @@ impl Members {
             let Some((key, field)) = pair else {
                 return false;
             };
-            let at = fields.child(0, key);
+            let at = resolve(fields, key);
             if too_sparse(fields.rows, fields.nodes.len() - 1, width) {
                 return false;
             }
@@ -174,22 +267,6 @@ impl Members {
         }
         self.row += 1;
         true
-    }
-
-    pub fn finish<'a>(
-        self,
-    ) -> (
-        Vec<(Arc<str>, Leaf<'a>)>,
-        Option<Vec<(Arc<str>, Rc<[u64]>)>>,
-    ) {
-        let fields = self.fields.fields();
-        let order = self.slots.map(|slots| {
-            slots
-                .into_iter()
-                .map(|(id, bits)| (fields[id - 1].0.clone(), bits.into()))
-                .collect()
-        });
-        (fields, order)
     }
 }
 

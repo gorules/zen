@@ -46,17 +46,24 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
         *demand = HistoryRead::Whole;
         return;
     }
-    let result = IntelliSense::new().with_ast(source, unary, |root, _| {
-        let references = Cell::new(0usize);
-        let resolved = Cell::new(0usize);
-        let fields = RefCell::new(Vec::<Key>::new());
-        let sites = RefCell::new(None::<HistorySites>);
-        // walk visits each member before its base. Count the maximal
-        // static chain once, even when the same program has unnamed Lane
-        // sites (an index, closure or a read of the root shape).
-        let nested = Cell::new(0usize);
-        let escaped = Cell::new(false);
-        root.walk(|node| {
+    let result =
+        IntelliSense::new().with_ast(source, unary, |root, _| {
+            let references = Cell::new(0usize);
+            let resolved = Cell::new(0usize);
+            let fields = RefCell::new(Vec::<Key>::new());
+            let sites = RefCell::new(None::<HistorySites>);
+            let version = |name: &str| {
+                sites
+                    .borrow_mut()
+                    .get_or_insert_default()
+                    .version(DotPath::escape(name).as_ref().into());
+            };
+            // walk visits each member before its base. Count the maximal
+            // static chain once, even when the same program has unnamed Lane
+            // sites (an index, closure or a read of the root shape).
+            let nested = Cell::new(0usize);
+            let escaped = Cell::new(false);
+            root.walk(|node| {
                 let consumes = match node {
                     Ast::Root | Ast::Identifier("$nodes") => {
                         references.set(references.get() + 1);
@@ -70,7 +77,10 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                         node: base,
                         property: Ast::String(key),
                     } => {
-                        if matches!(unwrap(base), Ast::Root) {
+                        if matches!(unwrap(base), Ast::Identifier("$nodes")) {
+                            version(key);
+                            true
+                        } else if matches!(unwrap(base), Ast::Root) {
                             plain(key)
                         } else {
                             let mut parts = smallvec::SmallVec::<[&str; 4]>::new();
@@ -102,16 +112,24 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                                 // key expression itself is walked and accounted for too.
                                 nested.set(parts.len());
                                 parts.reverse();
-                                escaped.set(escaped.get() || parts.contains(&"$nodes"));
-                                let path = parts.join(".");
-                                match unwrap(property) {
-                                    Ast::String(name) => fields.borrow_mut().push(Key::from(
-                                        format!("{}.{path}", DotPath::escape(name)),
-                                    )),
-                                    _ => add_member(
-                                        &mut sites.borrow_mut().get_or_insert_default().members,
-                                        path.into(),
-                                    ),
+                                if parts.contains(&"$nodes") {
+                                    // An ancestor is visible through the complete named
+                                    // record. A dynamic choice can expose any record.
+                                    match unwrap(property) {
+                                        Ast::String(name) => version(name),
+                                        _ => escaped.set(true),
+                                    }
+                                } else {
+                                    let path = parts.join(".");
+                                    match unwrap(property) {
+                                        Ast::String(name) => fields.borrow_mut().push(Key::from(
+                                            format!("{}.{path}", DotPath::escape(name)),
+                                        )),
+                                        _ => add_member(
+                                            &mut sites.borrow_mut().get_or_insert_default().members,
+                                            path.into(),
+                                        ),
+                                    }
                                 }
                                 true
                             } else {
@@ -141,9 +159,13 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                                 if matches!(unwrap(node), Ast::Identifier("$nodes")) =>
                             {
                                 match unwrap(property) {
-                                    Ast::String(site) => fields
-                                        .borrow_mut()
-                                        .push(DotPath::escape(site).as_ref().into()),
+                                    Ast::String(site) => {
+                                        // Do not also count the operand as a value read.
+                                        nested.set(1);
+                                        fields
+                                            .borrow_mut()
+                                            .push(DotPath::escape(site).as_ref().into());
+                                    }
                                     _ => sites.borrow_mut().get_or_insert_default().presence = true,
                                 }
                                 true
@@ -182,17 +204,18 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                     resolved.set(resolved.get() + 1);
                 }
             });
-        let returned =
-            references.get() > 0 && resolved.get() == 0 && returned_roots(root) == references.get();
-        (
-            references.get(),
-            resolved.get(),
-            fields.into_inner(),
-            sites.into_inner(),
-            escaped.get(),
-            returned,
-        )
-    });
+            let returned = references.get() > 0
+                && resolved.get() == 0
+                && returned_roots(root) == references.get();
+            (
+                references.get(),
+                resolved.get(),
+                fields.into_inner(),
+                sites.into_inner(),
+                escaped.get(),
+                returned,
+            )
+        });
     match result {
         Some((0, _, _, _, _, _)) => {}
         Some((_, _, _, _, _, true)) if matches!(demand, HistoryRead::None) => {
@@ -214,6 +237,9 @@ pub(super) fn history(demand: &mut HistoryRead, source: &str, unary: bool) {
                     if let Some(sites) = sites {
                         all.keys |= sites.keys;
                         all.presence |= sites.presence;
+                        for version in sites.versions {
+                            all.version(version);
+                        }
                         for member in sites.members {
                             add_member(&mut all.members, member);
                         }

@@ -1333,6 +1333,144 @@ fn reference_diagnostics_and_aliases_are_local_to_their_original_requests() {
 }
 
 #[test]
+fn dynamic_pool_ordinals_hydrate_dense_fields_once_and_keep_untouched_aliases() {
+    use std::rc::Rc;
+    let artifact = reference_table(true, "map(cart.picks as p, p.price)", "product.band", "'H'");
+    let goals: Vec<Arc<str>> = vec!["probe.result".into(), "cart.read".into()];
+    let plan = PolicyPlan::compile(&artifact, goals.into());
+    let pool = Variable::from(json!([
+        {"id":"a","price":2}, {"id":"b","price":4}, {"id":"a","price":9}
+    ]));
+    let pools = vec![pool.clone(); 6];
+    let ids = [
+        json!([]),
+        json!(["a", null, "b", "a"]),
+        json!([null, null]),
+        json!(["b"]),
+        json!(["a"]),
+        json!([]),
+    ]
+    .map(Variable::from);
+    let mirrors = [
+        ids[0].clone(),
+        Variable::Null,
+        ids[2].clone(),
+        Variable::Null,
+        Variable::Null,
+        ids[5].clone(),
+    ];
+    let columns = Columns::new(6)
+        .column("product", Column::new(Values::Any(&pools)))
+        .column(
+            "cart.picks",
+            Column::with_validity(Values::Any(&ids), &[0b1111110], 1),
+        )
+        .column("mirror", Column::new(Values::Any(&mirrors)))
+        .column(
+            "probe.use",
+            Column::new(Values::Bool {
+                bits: &[63],
+                offset: 0,
+            }),
+        );
+    let context = EvaluationContext::default();
+    for trace in [false, true] {
+        let log = compare(&artifact, &plan, &columns, trace);
+        let count = |op| count_reference_work(&log, op);
+        assert_eq!(count("policy rows inspected"), 0, "{log:?}");
+        assert_eq!(count("reference pool items indexed"), 18);
+        assert_eq!(count("reference positions probed"), 8);
+        assert_eq!(count("reference positions shared"), 5);
+        assert_eq!(count("reference pool handles"), 3);
+        assert_eq!(count("reference pool handles borrowed"), 3);
+        // Half of the rows are gaps. A compact pointer pair on 32-bit
+        // targets can make the sparse directory cheaper for this input.
+        let dense = size_of::<Variable>() <= 2 * size_of::<(usize, usize)>();
+        assert_eq!(count("reference dense cells"), if dense { 6 } else { 0 });
+        assert_eq!(count("reference positions projected"), 0);
+        assert_eq!(count("ordered table cell"), 0);
+        let (out, _) = plan.evaluate_columns(&artifact, &"main".into(), &columns, &context, trace);
+        let row = out.row(1);
+        let picks = row.dot("cart.picks").unwrap().as_array().unwrap();
+        let products = row.dot("product").unwrap().as_array().unwrap();
+        assert_eq!(picks.borrow()[1], Variable::Null);
+        assert_eq!(picks.borrow()[2].to_value()["price"], 4);
+        picks.borrow()[0].dot_insert("price", json!(71).into());
+        assert_eq!(products.borrow()[0].to_value()["price"], 2);
+        assert_eq!(products.borrow()[2].to_value()["price"], 71);
+        assert_eq!(picks.borrow()[3].to_value()["price"], 71);
+        assert_eq!(out.row(3).to_value()["product"][2]["price"], 9);
+        assert_eq!(pool.to_value()[2]["price"], 9);
+        assert_eq!(ids[1].to_value(), json!(["a", null, "b", "a"]));
+        for i in [0, 2, 5] {
+            let row = out.row(i);
+            let picks = row.dot("cart.picks").unwrap().as_array().unwrap();
+            let mirror = row.dot("mirror").unwrap().as_array().unwrap();
+            assert!(Rc::ptr_eq(&picks, &mirror));
+            assert!(!Rc::ptr_eq(&picks, &ids[i].as_array().unwrap()));
+        }
+    }
+}
+
+#[test]
+fn dense_reference_storage_rechecks_presence_and_length_on_each_request() {
+    let artifact = reference_table(false, "1", "product.band", "'H'");
+    let plan = PolicyPlan::compile(&artifact, vec!["probe.result".into()].into());
+    let pools = vec![Variable::from(json!([{"id":"a","price":3}])); 3];
+    let ids = [json!(["a"]), json!(["a"]), json!(null), json!(["hidden"])].map(Variable::from);
+    let hidden = [json!(["a"]), json!(["missing"]), json!(["a"])].map(Variable::from);
+    let used = Column::new(Values::Bool {
+        bits: &[7],
+        offset: 0,
+    });
+    for trace in [true, false] {
+        for (cells, mask, dense) in [
+            (&ids[..3], 7, 3),
+            (&hidden[..], 5, 0),
+            (&ids[..], 7, 0),
+            (&ids[..3], 7, 3),
+        ] {
+            let mask = [mask];
+            let data = Columns::new(3)
+                .column(
+                    "cart.picks",
+                    Column::with_validity(Values::Any(cells), &mask, 0),
+                )
+                .column("product", Column::new(Values::Any(&pools)))
+                .column("probe.use", used);
+            let log = compare(&artifact, &plan, &data, trace);
+            let count = |op| count_reference_work(&log, op);
+            assert_eq!(count("policy rows inspected"), 0, "{log:?}");
+            assert_eq!(count("reference pool handles borrowed"), 2, "{log:?}");
+            assert_eq!(count("reference dense cells"), dense, "{log:?}");
+        }
+        let pools = vec![pools[0].clone(); 65];
+        let mut ids = vec![Variable::from(json!([])); 65];
+        ids[32] = Variable::from_array(vec![Variable::from(json!("a")); 128]);
+        let data = Columns::new(65)
+            .column("cart.picks", Column::new(Values::Any(&ids)))
+            .column("product", Column::new(Values::Any(&pools)))
+            .column(
+                "probe.use",
+                Column::new(Values::Bool {
+                    bits: &[u64::MAX, 1],
+                    offset: 0,
+                }),
+            );
+        let log = compare(&artifact, &plan, &data, trace);
+        assert_eq!(
+            count_reference_work(&log, "reference positions shared"),
+            128
+        );
+        assert_eq!(
+            count_reference_work(&log, "reference pool handles borrowed"),
+            1
+        );
+        assert_eq!(count_reference_work(&log, "reference dense cells"), 0);
+    }
+}
+
+#[test]
 fn native_read_only_pool_projects_before_escape_without_inventing_a_writer() {
     let artifact = reference_table(
         true,

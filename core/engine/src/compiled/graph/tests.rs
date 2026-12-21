@@ -56,6 +56,9 @@ fn only_escaping_snapshots_require_the_invoker_history() {
         ("null == $nodes.input", false),
         ("[$nodes.input.o.k, keys($root)]", false),
         ("$nodes.input", true),
+        ("$nodes.missing", false),
+        ("[$nodes.missing, $nodes.input.o]", false),
+        ("$nodes.op", false),
         ("[$nodes.input.o.k, $nodes.input]", true),
         ("$nodes[which].o", false),
         ("$nodes[which]", true),
@@ -78,11 +81,7 @@ fn only_escaping_snapshots_require_the_invoker_history() {
     ] {
         let child = program(source);
         let graph = Call::compiled(&child).unwrap();
-        assert_eq!(
-            graph.body.steps.iter().any(super::link::needs_parent),
-            expected,
-            "{source}"
-        );
+        assert_eq!(super::link::needs_parent(graph), expected, "{source}");
     }
 }
 
@@ -815,9 +814,10 @@ async fn root_shape_does_not_copy_inherited_lists_and_later_reads_still_see_them
                 .await;
             let log = inspect::columns();
             assert!(log.contains(&Domain("history key only", 4)), "{log:?}");
-            for op in ["history inherited rows", "history full rows"] {
+            for op in ["history inherited rows", "history named version rows"] {
                 assert_eq!(log.contains(&Domain(op, 4)), full, "{log:?}");
             }
+            assert!(!log.contains(&Domain("history full rows", 4)), "{log:?}");
             assert!(output.errors.iter().all(Option::is_none));
             for (i, expected) in reference.iter().enumerate() {
                 let value = output.row(i).to_value();
@@ -6736,6 +6736,347 @@ async fn a_mapped_snapshot_selector_preserves_ordered_dollar_insertion_without_r
 }
 
 #[tokio::test]
+async fn repeated_nested_calls_lend_the_named_version_and_keep_the_visible_ancestors() {
+    use super::columnar::Traced;
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    use crate::compiled::trace::collect::Fact;
+
+    let call = |name: &str, key: &str, path: &str| {
+        json!({"id":name,"name":name,"type":"decisionNode","content":{
+            "key":key,"passThrough":true,"outputPath":path
+        }})
+    };
+    let loader = Arc::new(MemoryLoader::default());
+    let read = json!({"id":"read","name":"read","type":"expressionNode","content":{
+        "passThrough":true,"expressions":[
+            {"id":"it","key":"it","value":"$nodes.input"},
+            {"id":"lv","key":"lv","value":"(v ?? x ?? 0) + 1"}
+        ]
+    }});
+    loader.add("leaf", DecisionContent::Graph(chain(vec![read])));
+    loader.add(
+        "middle",
+        DecisionContent::Graph(chain(vec![
+            call("dl", "leaf", "deep"),
+            writer("e", "lv2", "deep.lv * 2", true),
+        ])),
+    );
+    let graph = Decision::from(chain(vec![
+        call("d1", "middle", "a"),
+        call("d2", "middle", "b"),
+        call("d3", "leaf", "c"),
+    ]))
+    .with_loader(loader)
+    .compiled_engine();
+    let items: [Variable; 2] = [json!([{"v":1},{"v":2}]).into(), json!([]).into()];
+    let input = Columns::new(2)
+        .column("items", Column::new(Values::Any(&items)))
+        .column("x", Column::new(Values::I64(&[1, 9])));
+    let rows = [input.row(0), input.row(1)];
+    let expected = graph
+        .interpreted()
+        .evaluate_batch(&rows, Default::default())
+        .await;
+    for trace in [false, true] {
+        let opts = EvaluationOptions {
+            trace,
+            ..Default::default()
+        };
+        inspect::record_columns();
+        let output = graph.evaluate_columns(&input, opts).await;
+        let log = inspect::columns();
+        assert!(output.errors.iter().all(Option::is_none), "{log:?}");
+        let units = |label: &str| {
+            log.iter()
+                .map(|e| match e {
+                    Domain(name, n) if *name == label => *n,
+                    _ => 0,
+                })
+                .sum::<usize>()
+        };
+        // The last child sees input, d1 and d2. Each middle and leaf
+        // sees one local input. The remaining fourteen sites need no save.
+        assert_eq!(units("history complete versions"), 8 * 2, "{log:?}");
+        assert_eq!(units("history inherited rows"), 5 * 2, "{log:?}");
+        assert_eq!(units("history named version rows"), 3 * 2, "{log:?}");
+        assert_eq!(units("history projected loans"), 3 * 2, "{log:?}");
+        for name in [
+            "history full rows",
+            "history copied slots",
+            "history detached cells",
+        ] {
+            assert_eq!(units(name), 0, "{log:?}");
+        }
+        let batch = graph.evaluate_batch(&rows, opts).await;
+        for (i, row) in rows.iter().enumerate() {
+            let want = expected[i].as_ref().unwrap().result.to_value();
+            let one = graph
+                .evaluate_with_opts(row.deep_clone(), opts)
+                .await
+                .unwrap();
+            assert_eq!(one.result.to_value(), want);
+            assert_eq!(batch[i].as_ref().unwrap().result.to_value(), want);
+            assert_eq!(output.row(i).to_value(), want);
+            if trace {
+                let Some(Traced::Columns(traces)) = &output.traces else {
+                    panic!("trace")
+                };
+                let caller = traces.recorded(i);
+                let Fact::Sub { level: leaf, .. } = &caller.records[3].fact else {
+                    panic!("leaf")
+                };
+                let received = leaf.records[1].output.to_value();
+                assert_eq!(received["it"]["$nodes"]["input"]["x"], row.to_value()["x"]);
+                assert_eq!(received["it"]["$nodes"]["d1"]["a"]["lv2"], want["a"]["lv2"]);
+                assert_eq!(received["it"]["$nodes"]["d2"]["b"]["lv2"], want["b"]["lv2"]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mapped_named_versions_keep_table_outputs_distinct_from_the_inherited_entry() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+    let table = json!({"id":"seed","name":"seed","type":"decisionTableNode","content":{
+        "hitPolicy":"first","passThrough":true,
+        "inputs":[{"id":"n","field":"x"}],
+        "outputs":[{"id":"o","field":"y"}],
+        "rules":[{"_id":"one","n":"","o":"x + 1"}]
+    }});
+    let lists: [Variable; 3] = [
+        json!([{"x":1,"box":{"n":2}},{"x":4}]).into(),
+        json!([]).into(),
+        json!([{"x":8}]).into(),
+    ];
+    let input = Columns::new(3)
+        .column("items", Column::new(Values::Any(&lists)))
+        .column("marker", Column::new(Values::I64(&[41, 42, 43])));
+    let rows: Vec<_> = (0..3).map(|i| input.row(i)).collect();
+    for ancestor in [false, true] {
+        let mut entries = vec![
+            json!({"id":"prior","key":"prior","value":"$nodes.seed"}),
+            json!({"id":"again","key":"again","value":"$nodes.seed.y"}),
+            json!({"id":"missing","key":"missing","value":"$nodes.absent"}),
+        ];
+        if ancestor {
+            entries.push(json!({"id":"origin","key":"origin","value":"$nodes.request"}));
+            entries.push(
+                json!({"id":"parent","key":"parent","value":"$nodes.request.$nodes.input.marker"}),
+            );
+        }
+        let mut child = chain(vec![
+            table.clone(),
+            writer("change", "y", "100", true),
+            json!({"id":"read","name":"read","type":"expressionNode","content":{"expressions":entries}}),
+        ]);
+        Arc::make_mut(&mut child).nodes[0] = Arc::new(
+            serde_json::from_value(json!({"type":"inputNode","id":"input","name":"request"}))
+                .unwrap(),
+        );
+        let loader = Arc::new(MemoryLoader::default());
+        loader.add("child", DecisionContent::Graph(child));
+        let graph = Decision::from(chain(vec![map("child", "items")]))
+            .with_loader(loader)
+            .compiled_engine();
+        let expected = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        for trace in [false, true] {
+            let opts = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            inspect::record_columns();
+            let output = graph.evaluate_columns(&input, opts).await;
+            let log = inspect::columns();
+            assert!(output.errors.iter().all(Option::is_none), "{log:?}");
+            assert_eq!(
+                log.contains(&Domain("history inherited rows", 3)),
+                ancestor,
+                "{log:?}"
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|e| **e == Domain("history named version rows", 3))
+                    .count(),
+                if ancestor { 2 } else { 1 },
+                "{log:?}"
+            );
+            assert!(
+                log.contains(&Domain("history projected loans", 3)),
+                "{log:?}"
+            );
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e, Domain("history copied slots", _))));
+            for (i, value) in expected.iter().enumerate() {
+                assert_eq!(
+                    output.row(i).to_value(),
+                    value.as_ref().unwrap().result.to_value()
+                );
+                assert_eq!(output.trace_json(i).is_some(), trace);
+            }
+            let first = output.row(0).to_value();
+            assert_eq!(first["out"][0]["prior"]["y"], 2);
+            assert_eq!(first["out"][1]["again"], 5);
+            if ancestor {
+                assert_eq!(output.row(2).to_value()["out"][0]["parent"], 43);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn writing_through_history_updates_the_row_but_not_an_earlier_result_or_another_row() {
+    for layout in ["root", "projected", "mapped"] {
+        let body = chain(vec![
+            writer("seed", "x", "x + 1", true),
+            json!({"id":"edit","name":"edit","type":"expressionNode","content":{
+                "passThrough":true,"expressions":[
+                    {"id":"old","key":"old","value":"$nodes.input.box"},
+                    {"id":"edit","key":"changed","value":"b = $nodes.input.box; b.amount = x; b.amount"},
+                    {"id":"seen","key":"seen","value":"$nodes.seed.box.amount"}
+                ]
+            }}),
+        ]);
+        let mapped = layout == "mapped";
+        let compiled = if layout == "root" {
+            Decision::from(body)
+        } else {
+            let loader = Arc::new(MemoryLoader::default());
+            loader.add("edit", DecisionContent::Graph(body));
+            let mut call = json!({"id":"call","name":"call","type":"decisionNode","content":{
+                "key":"edit","passThrough":true,"inputField":"p","outputPath":"answer"
+            }});
+            if mapped {
+                call["content"]["executionMode"] = json!("loop");
+            }
+            Decision::from(chain(vec![call])).with_loader(loader)
+        }
+        .compiled_engine();
+        let shared: Variable = json!({"amount":-1}).into();
+        let boxes = [shared.clone(), shared.clone()];
+        let items: Vec<_> = [2, 5]
+            .into_iter()
+            .map(|x| {
+                let item: Variable = json!({"x":x}).into();
+                item.dot_insert("box", shared.clone());
+                if mapped {
+                    Variable::from_array(vec![item])
+                } else {
+                    item
+                }
+            })
+            .collect();
+        let columns = if layout == "root" {
+            Columns::new(2)
+                .column("box", Column::new(Values::Any(&boxes)))
+                .column("x", Column::new(Values::I64(&[2, 5])))
+        } else {
+            Columns::new(2).column("p", Column::new(Values::Any(&items)))
+        };
+        let rows: Vec<_> = (0..2).map(|i| columns.row(i).deep_clone()).collect();
+        let reference: Vec<_> = rows.iter().map(Variable::deep_clone).collect();
+        let expected = compiled
+            .interpreted()
+            .evaluate_batch(&reference, Default::default())
+            .await;
+        for trace in [false, true] {
+            let opts = EvaluationOptions {
+                trace,
+                ..Default::default()
+            };
+            let out = compiled.evaluate_columns(&columns, opts).await;
+            let batch = compiled.evaluate_batch(&rows, opts).await;
+            for (i, amount) in [3, 6].into_iter().enumerate() {
+                let want = expected[i].as_ref().unwrap().result.to_value();
+                let (original, answer) = match layout {
+                    "root" => (&want, &want),
+                    "projected" => (&want["p"], &want["answer"]),
+                    _ => (&want["p"][0], &want["answer"][0]),
+                };
+                assert_eq!(original["box"]["amount"], amount, "{layout} {want}");
+                assert_eq!(answer["old"]["amount"], -1, "{layout} {want}");
+                assert_eq!(answer["seen"], amount, "{layout} {want}");
+                assert_eq!(out.row(i).to_value(), want, "{layout} columns {trace}");
+                assert_eq!(batch[i].as_ref().unwrap().result.to_value(), want, "{layout}");
+                let one = compiled
+                    .evaluate_with_opts(rows[i].deep_clone(), opts)
+                    .await
+                    .unwrap();
+                assert_eq!(one.result.to_value(), want, "{layout}");
+            }
+            assert_eq!(shared.to_value(), json!({"amount":-1}), "{layout}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dynamic_site_or_receiver_write_keeps_the_protected_history_operand() {
+    use crate::compiled::runtime::inspect::{self, ColumnEvent::Domain};
+
+    let base: [Variable; 2] = [json!({"v":3}).into(), json!({"v":7}).into()];
+    let input = Columns::new(2)
+        .column("base", Column::new(Values::Any(&base)))
+        .column("which", Column::new(Values::Strs(&["input", "seed"])));
+    for (source, mutable) in [
+        ("$nodes[which]", false),
+        ("b = $nodes.seed.base; b.v = 8; [$nodes.seed, b.v]", true),
+    ] {
+        let graph = Decision::from(chain(vec![
+            writer("seed", "n", "base.v + 1", true),
+            writer("read", "old", source, false),
+        ]))
+        .compiled_engine();
+        let rows: Vec<_> = (0..2).map(|i| input.row(i).deep_clone()).collect();
+        let expected = graph
+            .interpreted()
+            .evaluate_batch(&rows, Default::default())
+            .await;
+        for trace in [false, true] {
+            inspect::record_columns();
+            let out = graph
+                .evaluate_columns(
+                    &input,
+                    EvaluationOptions {
+                        trace,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let log = inspect::columns();
+            assert!(out.errors.iter().all(Option::is_none), "{log:?}");
+            assert!(
+                log.iter()
+                    .any(|e| matches!(e, Domain("history full rows", _))),
+                "{log:?}"
+            );
+            assert!(
+                !log.iter()
+                    .any(|e| matches!(e, Domain("history projected loans", _))),
+                "{log:?}"
+            );
+            if mutable {
+                assert!(
+                    log.iter()
+                        .any(|e| matches!(e, Domain("history receiver captures", _))),
+                    "{log:?}"
+                );
+            }
+            for (i, value) in expected.iter().enumerate() {
+                assert_eq!(
+                    out.row(i).to_value(),
+                    value.as_ref().unwrap().result.to_value()
+                );
+            }
+            assert_eq!(base[0].to_value()["v"], 3);
+            assert_eq!(base[1].to_value()["v"], 7);
+        }
+    }
+}
+
+#[tokio::test]
 async fn mapped_history_keeps_versions_as_columns_through_expression_and_table_reads() {
     use super::columnar::Traced;
     use crate::compiled::runtime::inspect::{self, ColumnEvent::*};
@@ -6948,7 +7289,7 @@ async fn static_switch_history_retains_branch_fields_and_presence_per_row() {
                 writer(
                     "read",
                     "seen",
-                    "[$nodes.A.a, $nodes.B.b, $nodes.B != null, $nodes.C != null, $nodes.absent.x]",
+                    "[$nodes.A.a, $nodes.B.b, $nodes.B != null, $nodes.C != null, $nodes.absent.x, $nodes.B]",
                     false,
                 ),
                 json!({"type":"outputNode","id":"out","name":"out"}),
@@ -6991,6 +7332,11 @@ async fn static_switch_history_retains_branch_fields_and_presence_per_row() {
             assert!(
                 log.iter()
                     .any(|e| matches!(e, Domain("history version fields", _))),
+                "{log:?}"
+            );
+            assert!(
+                log.iter()
+                    .any(|e| matches!(e, Domain("history named version rows", _))),
                 "{log:?}"
             );
             assert!(
@@ -7087,10 +7433,11 @@ async fn mapped_collect_root_null_checks_keep_the_binding_without_copying_parent
                     "{log:?}"
                 );
                 assert_eq!(
-                    units("history full rows"),
+                    units("history named version rows"),
                     if full { 3 } else { 0 },
                     "{log:?}"
                 );
+                assert_eq!(units("history full rows"), 0, "{log:?}");
                 if !full {
                     assert_eq!(units("history copied slots"), 0, "{log:?}");
                     assert_eq!(units("history complete versions"), 0, "{log:?}");

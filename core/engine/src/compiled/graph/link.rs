@@ -156,11 +156,24 @@ impl Bundle<'_> {
     }
 }
 
-// A static descendant of a local snapshot cannot observe the inherited
-// parent. A dynamic site with known fields is also local. An escaping
-// snapshot, explicit ancestor or whole scope can observe the parent.
-pub(super) fn needs_parent(step: &Step<Target>) -> bool {
-    step.action.history.whole()
+// Only the inherited entry receives the caller's namespace. A stored
+// version of any other site is local, even when returned in its entirety.
+pub(super) fn needs_parent(graph: &CompiledGraph) -> bool {
+    let entry = graph
+        .body
+        .steps
+        .iter()
+        .find(|step| step.action.inherit)
+        .and_then(|step| step.observation.site())
+        .map(|site| DotPath::escape(&graph.nodes[site.0].name));
+    graph.body.steps.iter().any(|step| {
+        let history = &step.action.history;
+        history.whole()
+            || [&history.selector, &history.body].into_iter().any(|read| {
+                matches!(read, HistoryRead::Sites(sites)
+                if sites.versions.iter().any(|key| Some(key.as_ref()) == entry.as_deref()))
+            })
+    })
 }
 
 // The same name can be assigned on competing branches. Every definition
@@ -168,7 +181,9 @@ pub(super) fn needs_parent(step: &Step<Target>) -> bool {
 // can see part of a shadowed definition.
 #[derive(Default)]
 struct Snapshots {
-    named: HashMap<Key, Arc<[Key]>>,
+    // None denotes a complete version. An empty projection preserves
+    // presence and nullability without requesting any fields.
+    named: HashMap<Key, Option<Arc<[Key]>>>,
     all: bool,
     // None means names only. An empty slice still needs site nullability.
     any: Option<Arc<[Key]>>,
@@ -178,7 +193,10 @@ impl Snapshots {
     fn get(&self, name: &str) -> Option<Snapshot> {
         let escaped = DotPath::escape(name);
         if let Some((key, fields)) = self.named.get_key_value(escaped.as_ref()) {
-            return Some(Snapshot::Fields(key.clone(), fields.clone()));
+            return Some(match fields {
+                Some(fields) => Snapshot::Fields(key.clone(), fields.clone()),
+                None => Snapshot::Whole(key.clone()),
+            });
         }
         if !self.all {
             return None;
@@ -192,7 +210,7 @@ impl Snapshots {
 }
 
 fn snapshots(graph: &CompiledGraph) -> Snapshots {
-    let mut fields = HashMap::<&str, Vec<Key>>::default();
+    let mut fields = HashMap::<&str, Option<Vec<Key>>>::default();
     let mut members = Vec::new();
     let mut all = false;
     let mut presence = false;
@@ -202,6 +220,9 @@ fn snapshots(graph: &CompiledGraph) -> Snapshots {
             let paths = match read {
                 HistoryRead::Fields(paths) => paths,
                 HistoryRead::Sites(sites) => {
+                    for name in &sites.versions {
+                        fields.insert(name.as_ref(), None);
+                    }
                     all |= sites.all();
                     presence |= sites.presence;
                     for member in &sites.members {
@@ -213,8 +234,8 @@ fn snapshots(graph: &CompiledGraph) -> Snapshots {
             };
             for path in paths {
                 let (site, field) = path.split_once('.').unwrap_or((path.as_ref(), ""));
-                let entry = fields.entry(site).or_default();
-                if !field.is_empty() {
+                let entry = fields.entry(site).or_insert_with(|| Some(Vec::new()));
+                if let Some(entry) = entry.as_mut().filter(|_| !field.is_empty()) {
                     add_member(entry, field.into());
                 }
             }
@@ -223,11 +244,14 @@ fn snapshots(graph: &CompiledGraph) -> Snapshots {
     // Share one projection across sites with no extra named reads.
     let named = fields
         .into_iter()
-        .map(|(name, mut paths)| {
-            for member in &members {
-                add_member(&mut paths, member.clone());
-            }
-            (Key::from(name), Arc::from(paths))
+        .map(|(name, paths)| {
+            let projection = paths.map(|mut paths| {
+                for member in &members {
+                    add_member(&mut paths, member.clone());
+                }
+                Arc::from(paths)
+            });
+            (Key::from(name), projection)
         })
         .collect();
     Snapshots {
@@ -410,7 +434,7 @@ impl CompiledGraph {
         // caller to retain named results. Recursive closures converge here.
         let mut inherits: Vec<_> = graphs
             .iter()
-            .map(|graph| enabled && graph.body.steps.iter().any(needs_parent))
+            .map(|graph| enabled && needs_parent(graph))
             .collect();
         loop {
             let mut changed = false;
@@ -433,12 +457,7 @@ impl CompiledGraph {
             .iter()
             .enumerate()
             .map(|(i, graph)| {
-                let local_fields = if enabled && !inherits[i] {
-                    snapshots(graph)
-                } else {
-                    Snapshots::default()
-                };
-                let steps = graph
+                let mut steps: Vec<_> = graph
                     .body
                     .steps
                     .iter()
@@ -447,20 +466,37 @@ impl CompiledGraph {
                         if let Some(local) = step.observation.site() {
                             let site = Site(starts[i].0 + local.0);
                             step.observation = Observation::Transition(site);
-                            let name = &graph.nodes[local.0].name;
                             if !enabled {
                                 step.action.history = Default::default();
-                            } else if inherits[i] {
-                                let escaped = DotPath::escape(name);
-                                step.action.remember =
-                                    Some(Snapshot::Whole(escaped.as_ref().into()));
-                            } else {
-                                step.action.remember = local_fields.get(name);
                             }
                         }
                         resolve_step(step, &graph.targets, targets, &inherits)
                     })
                     .collect();
+                if enabled {
+                    let local = snapshots(graph);
+                    // Callees with inherited reads and opaque consumers
+                    // see all preceding definitions. Pruning a switch can
+                    // reorder a join, so do not use a PC cutoff there.
+                    let mut whole = steps
+                        .iter()
+                        .rposition(|s| s.action.history.whole())
+                        .unwrap_or(0);
+                    if whole != 0 && steps.iter().any(|s| matches!(s.action.op, Op::Choose(_))) {
+                        whole = steps.len();
+                    }
+                    for (pc, step) in steps.iter_mut().enumerate() {
+                        let Some(site) = step.observation.site() else {
+                            continue;
+                        };
+                        let name = &graph.nodes[site.0 - starts[i].0].name;
+                        step.action.remember = if pc < whole {
+                            Some(Snapshot::Whole(DotPath::escape(name).as_ref().into()))
+                        } else {
+                            local.get(name)
+                        };
+                    }
+                }
                 Body {
                     steps,
                     result: graph.body.result,

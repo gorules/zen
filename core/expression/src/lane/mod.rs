@@ -128,12 +128,21 @@ pub enum LengthInput {
     Scalar(Variable),
 }
 
+/// A dense object domain with insertion ranks in absolute item coordinates.
+#[doc(hidden)]
+pub trait ItemKeys {
+    fn keys(&self, item: usize) -> Vec<Variable>;
+}
+
 /// Only Lane resolves offsets, keys, bounds and faults. A whole read
 /// uses the producer's insertion ranks and presence, never the projected
 /// field directory. Row is the logical parent in this invocation, while
 /// start and item are absolute coordinates in the unselected payload.
 #[doc(hidden)]
 pub trait PackedView {
+    fn item_keys(&self) -> Option<&dyn ItemKeys> {
+        None
+    }
     fn forwarded(&self) -> bool;
     fn projection(&self, site: u32) -> Option<Projection<'_>>;
     fn element_receivers(&self) -> bool;
@@ -930,6 +939,12 @@ impl LaneProgram {
         let Some(incoming) = self.program.incoming.as_deref() else {
             return self.program();
         };
+        // A row scope can be opaque, shadowed or a scalar. Let the
+        // actual insert determine its shape. Only the engine's blank
+        // scopes can use the linked record view after a prior write.
+        if self.program.observes_insert {
+            return incoming;
+        }
         let supplied = |i: usize| {
             #[cfg(test)]
             SUPPLIED_PROBES.set(SUPPLIED_PROBES.get() + 1);

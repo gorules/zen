@@ -1182,6 +1182,11 @@ impl Effects {
                     shared_records(program, inherited, &mut records);
                 }
             });
+            // Lane can write through a local history handle even under a
+            // projection. Resolve that effect before rebasing item paths.
+            // A mapped body shares its history with the other ordinals.
+            let writes_history = step.history.body.whole() && !access.items.is_empty();
+            access.history = writes_history;
             // The selector itself can construct a pair of aliases. A patch
             // also preserves the unselected side in the enclosing object.
             // A map borrows its list and handles escapes on the item domain.
@@ -1236,7 +1241,13 @@ impl Effects {
                     result.include(child);
                     result.calls = true;
                     callee = Some(child);
-                    access.items.extend_from_slice(&child.writes);
+                    if child.history {
+                        // A child can reach any of its input receivers through
+                        // local history. Its $nodes paths are not caller fields.
+                        access.items.push(Target::tree(""));
+                    } else {
+                        access.items.extend_from_slice(&child.writes);
+                    }
                 }
                 Op::Compute(c) => {
                     if aliases && c.outputs.is_empty() {
@@ -1547,7 +1558,7 @@ impl Effects {
             result.history |= access.history;
             result.barrier |= access.barrier;
             if step.map.is_some() {
-                access.ordered = logical.ordered || shared_parent;
+                access.ordered = logical.ordered || shared_parent || writes_history;
             } else {
                 access.items.clear();
             }

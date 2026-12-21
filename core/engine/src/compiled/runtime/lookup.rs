@@ -213,6 +213,9 @@ struct RulePlan {
     tests: Box<[Option<Predicate>]>,
     previous: bool,
     prefix: Option<Prefix>,
+    // A classified candidate has no remaining predicate or reference
+    // checkpoint. Its value cells can still reject the whole record.
+    classified: bool,
 }
 
 struct Analysis {
@@ -258,6 +261,7 @@ impl Analysis {
                 tests: tests.into_boxed_slice(),
                 previous,
                 prefix: None,
+                classified: false,
             });
         }
         plans.reverse();
@@ -267,6 +271,13 @@ impl Analysis {
             observes,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Finish {
+    All,
+    First,
+    Scalars(usize),
 }
 
 #[derive(Clone)]
@@ -281,7 +292,7 @@ pub(crate) struct Lookup {
     repeated: bool,
     independent: Option<IndependentFields>,
     first: Vec<usize>,
-    scalars: usize,
+    finish: Finish,
     cache_slots: Vec<HeaderSlot>,
     reads: Vec<HeaderRead>,
     plans: Arc<[RulePlan]>,
@@ -408,19 +419,18 @@ impl Visits {
         }
     }
 
-    fn next(&mut self, active: &mut Active) -> Option<usize> {
+    fn next(&mut self) -> Option<(usize, Option<&[usize]>)> {
         match self {
-            Self::Scan(rules) => rules.next(),
+            Self::Scan(rules) => rules.next().map(|rule| (rule, None)),
             Self::Sparse {
                 groups,
                 rows,
                 start,
             } => {
                 let (rule, end) = groups.next()?;
-                active.clear();
-                active.extend_from_slice(&rows[*start..end]);
+                let group = &rows[*start..end];
                 *start = end;
-                Some(rule)
+                Some((rule, Some(group)))
             }
         }
     }
@@ -559,6 +569,12 @@ impl Analysis {
             // Other tests are kept in their original instruction order.
             if self.observes {
                 break;
+            }
+        }
+        if !indexes.is_empty() {
+            for plan in &mut self.plans {
+                plan.classified =
+                    plan.prefix.is_none() && plan.tests.iter().flatten().all(|test| test.captured);
             }
         }
         (indexes, checkpoints)
@@ -739,18 +755,27 @@ impl<'a> Header<'a> {
             self.values = Some(value.clone());
             return value;
         }
-        if self.ready.is_empty() {
-            self.ready.resize(input.rows, false);
-        }
-        let missing: Active = rows.iter().copied().filter(|&r| !self.ready[r]).collect();
+        // The first reader owns exactly the missing rows. A successful
+        // full-domain bind needs neither a row copy nor readiness flags.
+        let pending: Option<Active> = (!self.ready.is_empty())
+            .then(|| rows.iter().copied().filter(|&r| !self.ready[r]).collect());
+        let missing = pending.as_deref().unwrap_or(rows);
         if !missing.is_empty() {
             let prior = capture.count(cx.failures);
             let values = match probe {
-                Some(path) => path.eval(cx, &missing, field.stage, capture),
-                None => field.eval(cx, input, &missing, capture),
+                Some(path) => path.eval(cx, missing, field.stage, capture),
+                None => field.eval(cx, input, missing, capture),
             };
             let failed = capture.count(cx.failures) != prior;
-            for &row in &missing {
+            if !failed && missing.len() == input.rows {
+                Census::domain("table full header rows", input.rows, 0);
+                self.complete = true;
+                self.ready = Vec::new();
+                self.values = Some(values.clone());
+                return values;
+            }
+            self.ready.resize(input.rows, false);
+            for &row in missing {
                 self.ready[row] = !failed || !capture.failed(cx.failures, row);
                 self.filled += usize::from(self.ready[row]);
             }
@@ -758,7 +783,7 @@ impl<'a> Header<'a> {
             if self.complete {
                 self.ready = Vec::new();
             }
-            self.values = Some(overlay(self.values.take(), &missing, values, input.rows));
+            self.values = Some(overlay(self.values.take(), missing, values, input.rows));
         }
         self.values
             .as_ref()
@@ -914,9 +939,17 @@ impl Lookup {
             .iter()
             .filter(|(key, repeat)| !key.is_empty() && !repeat)
             .count();
+        let finish = if repeated || mode == Mode::Collect {
+            Finish::All
+        } else if mode == Mode::Ordered && scalars != 0 {
+            Finish::Scalars(scalars)
+        } else {
+            // A rule can match even with no declared scalar outputs.
+            Finish::First
+        };
         Self {
             mode,
-            scalars,
+            finish,
             inputs,
             once: if mode == Mode::Ordered {
                 outputs.iter().map(|(_, repeat)| !repeat).collect()
@@ -1107,7 +1140,10 @@ impl Lookup {
         let words = self.rules.len().div_ceil(64);
         // A scalar in an ordered table is consumed once, except when
         // sharing its ID with a collector. Other modes only need counts.
-        let mut taken: Vec<_> = if strict {
+        // With one scalar, consuming that cell completes the row. Its
+        // work can take the hit selection after the rule IDs are saved.
+        let single = matches!(self.finish, Finish::Scalars(1));
+        let mut taken: Vec<_> = if strict && !single {
             self.outputs
                 .iter()
                 .enumerate()
@@ -1133,12 +1169,16 @@ impl Lookup {
         };
         let mut testing = Active::new();
         let mut batches = Vec::new();
-        let mut passed: smallvec::SmallVec<[bool; 16]> = smallvec::smallvec![false; n];
-        let can_finish = !self.repeated && self.mode != Mode::Collect;
-        let mut done: smallvec::SmallVec<[bool; 16]> =
-            smallvec::smallvec![false; if can_finish { n } else { 0 }];
+        let mut passed = smallvec::SmallVec::<[bool; 16]>::new();
+        // The accepted-record count (ordered: consumed scalar count)
+        // already identifies a completed row.
+        let finish = match self.finish {
+            Finish::All => None,
+            Finish::First => Some(1),
+            Finish::Scalars(n) => Some(n),
+        };
         let mut completed = false;
-        while let Some(rule) = visits.next(&mut active) {
+        while let Some((rule, candidates)) = visits.next() {
             let entry = &self.rules[rule];
             let plan = &self.plans[rule];
             let failed = if sparse {
@@ -1149,11 +1189,21 @@ impl Lookup {
             // A scan reuses the surviving rows. Sparse visits supply a
             // fresh row set and must consult all previous completions.
             let prune = completed && !cx.enhanced;
-            if failed || prune {
-                active
-                    .retain(|&mut r| (!failed || cx.failures[r].is_none()) && (!prune || !done[r]));
+            let live = |row: usize| {
+                (!failed || cx.failures[row].is_none()) && (!prune || Some(counts[row]) != finish)
+            };
+            if let Some(rows) = candidates {
+                active.clear();
+                if failed || prune {
+                    active.reserve(rows.len());
+                    active.extend(rows.iter().copied().filter(|&row| live(row)));
+                } else {
+                    active.extend_from_slice(rows);
+                }
+            } else if failed || prune {
+                active.retain(|&mut row| live(row));
                 known_faults = cx.failures.count();
-                completed &= sparse;
+                completed = false;
             }
             if active.is_empty() {
                 if sparse {
@@ -1165,17 +1215,31 @@ impl Lookup {
             let begin = prefix.is_some_and(|p| p.first == rule);
             let reuse = prefix.is_some() && !begin;
             let candidate = |row: usize| Bits::get(&indexes.bits, row * words * 64 + rule);
-            for &row in &active {
-                passed[row] = (!can_finish || !done[row])
-                    && (indexes.bits.is_empty()
-                        || !indexes.ordinary(row)
-                        || begin
-                        || (!reuse || reached[row]) && (sparse || candidate(row)));
-            }
+            // A sparse group already intersects all classified tests.
+            // Dynamic rows and prefix checkpoints also visit rules on a
+            // miss, so they must preserve the ordinary predicate path.
+            let classified = sparse && plan.classified && indexes.unindexed.is_empty();
+            let tests: &[Option<Predicate>] = if classified {
+                Census::domain("table classified hits", active.len(), 0);
+                &[][..]
+            } else {
+                if passed.is_empty() {
+                    Census::domain("table predicate flags", n, size_of::<bool>());
+                    passed.resize(n, false);
+                }
+                for &row in &active {
+                    passed[row] = (!cx.enhanced || Some(counts[row]) != finish)
+                        && (indexes.bits.is_empty()
+                            || !indexes.ordinary(row)
+                            || begin
+                            || (!reuse || reached[row]) && (sparse || candidate(row)));
+                }
+                plan.tests.as_ref()
+            };
             if begin {
                 Census::domain("table prefix selection", active.len(), 0);
             }
-            for (col, predicate) in plan.tests.iter().enumerate() {
+            for (col, predicate) in tests.iter().enumerate() {
                 let Some(predicate) = predicate else {
                     if cx.enhanced {
                         for &row in &active {
@@ -1302,16 +1366,30 @@ impl Lookup {
                     passed[row] &= matches;
                 }
             }
-            let mut hits: Active = active.iter().copied().filter(|&r| passed[r]).collect();
+            let mut hits: Active = if sparse {
+                // The next rule supplies new coordinates. Transfer the
+                // current buffer directly, filtering it only if necessary.
+                if !classified {
+                    active.retain(|&mut row| passed[row]);
+                }
+                std::mem::take(&mut active)
+            } else {
+                active.iter().copied().filter(|&r| passed[r]).collect()
+            };
             if hits.is_empty() {
                 continue;
             }
-            if strict {
+            let mut whole = None;
+            let fields = if strict {
                 // Build the execution order once, while selecting. There
                 // is no row-wise log to sort back into (rule, column) order.
                 for (col, (path, _)) in self.outputs.iter().enumerate() {
                     if path.is_empty() || entry.values.get(col).is_none_or(Option::is_none) {
                         continue;
+                    }
+                    if single {
+                        whole = Some(col);
+                        break;
                     }
                     let mut rows = Active::new();
                     for &row in &hits {
@@ -1330,26 +1408,42 @@ impl Lookup {
                         result.work.push(Work { rule, col, rows });
                     }
                 }
+                None
             } else {
                 let scope = references.read(plan.previous, cx, data, &headers);
-                let Some(batch) =
+                let Some(fields) =
                     self.trial(cx, scope, rule, &mut hits, &counts, &mut result, &rejected)
                 else {
                     continue;
                 };
-                batches.push(batch);
-            }
-            for row in hits {
+                Some(fields)
+            };
+            let count_hit = !strict
+                || matches!(self.finish, Finish::First)
+                || whole.is_some_and(|col| self.once[col]);
+            for &row in &hits {
                 if let Some(hits) = result.hits.get_mut(row) {
                     hits.push(rule);
                 }
-                if !strict {
+                if let Some(col) = whole {
+                    if let Some(cells) = result.cells.get_mut(row) {
+                        cells.push((rule, col));
+                    }
+                }
+                if count_hit {
                     counts[row] += 1;
                 }
-                if can_finish {
-                    done[row] = !strict || counts[row] == self.scalars;
-                    completed |= done[row];
-                }
+                completed |= Some(counts[row]) == finish;
+            }
+            if let Some(fields) = fields {
+                batches.push(Batch { rows: hits, fields });
+            } else if let Some(col) = whole {
+                Census::domain("table whole cell rows", hits.len(), 0);
+                result.work.push(Work {
+                    rule,
+                    col,
+                    rows: hits,
+                });
             }
         }
         debug_assert!(!rejected.any());
@@ -1370,8 +1464,9 @@ impl Lookup {
         counts: &[usize],
         picks: &mut Picks<'a>,
         rejected: &Rejections,
-    ) -> Option<Batch<'a>> {
+    ) -> Option<BatchFields<'a>> {
         let mut fields = BatchFields::new();
+        let mut aligned = 0;
         let capture = &Capture::Reject(rejected);
         for (col, (path, repeat)) in self.outputs.iter().enumerate() {
             if path.is_empty() {
@@ -1380,39 +1475,52 @@ impl Lookup {
             let Some(cell) = self.rules[rule].values.get(col).and_then(Option::as_ref) else {
                 continue;
             };
-            let rows = if self.mode == Mode::First && self.repeated && !repeat {
-                hits.iter()
-                    .copied()
-                    .filter(|&row| counts[row] == 0)
-                    .collect()
+            let mut rows: Option<Active> = if self.mode == Mode::First && self.repeated && !repeat {
+                hits.iter().position(|&row| counts[row] != 0).map(|first| {
+                    let mut rows = Active::from_slice(&hits[..first]);
+                    rows.extend(
+                        hits[first + 1..]
+                            .iter()
+                            .copied()
+                            .filter(|&row| counts[row] == 0),
+                    );
+                    rows
+                })
             } else {
-                hits.clone()
+                None
             };
-            if rows.is_empty() {
+            let at = rows.as_deref().unwrap_or(hits);
+            if at.is_empty() {
                 continue;
             }
-            let values = cell.eval(cx, scope, &rows, capture);
+            let values = cell.eval(cx, scope, at, capture);
             if rejected.any() {
-                hits.retain(|&mut r| !rejected.take(r));
-            }
-            if hits.is_empty() {
-                return None;
+                // Earlier fields were issued against the original rows.
+                // Keep that mapping only when a fault actually narrows it.
+                for (_, at, _) in &mut fields[aligned..] {
+                    at.get_or_insert_with(|| hits.clone());
+                }
+                rows.get_or_insert_with(|| hits.clone());
+                aligned = fields.len() + 1;
+                hits.retain(|&mut row| !rejected.take(row));
+                if hits.is_empty() {
+                    return None;
+                }
             }
             // Record results are snapshots. Only values that can hold mutable
             // objects require a copy across a subsequent expression.
             fields.push((col, rows, Data::detached(values)));
         }
-        // Keep a field's original row coordinates until every cell has
-        // run. Only a later fault can require filtering an earlier result.
-        fields.retain(|(col, rows, values)| {
-            if *rows != *hits {
-                let mut at = Vec::new();
+        // Only previously narrowed fields need a second mapping.
+        fields.retain(|(col, at, values)| {
+            if let Some(rows) = at.as_mut().filter(|_| aligned != 0) {
+                let mut positions = Vec::new();
                 let mut pos = 0;
                 let original = rows.len();
                 rows.retain(|row| {
                     let keep = hits.binary_search(row).is_ok();
                     if keep {
-                        at.push(pos);
+                        positions.push(pos);
                     }
                     pos += 1;
                     keep
@@ -1421,20 +1529,19 @@ impl Lookup {
                     return false;
                 }
                 if rows.len() != original {
-                    *values = values.borrow_rows(&at.into());
+                    *values = values.borrow_rows(&positions.into());
                 }
+            } else if at.is_none() {
+                Census::domain("table aligned field rows", hits.len(), 0);
             }
             if !picks.cells.is_empty() {
-                for &row in rows.iter() {
+                for &row in at.as_deref().unwrap_or(hits) {
                     picks.cells[row].push((rule, *col));
                 }
             }
             true
         });
-        Some(Batch {
-            rows: hits.clone(),
-            fields,
-        })
+        Some(fields)
     }
 
     fn records<'a>(&self, counts: &[usize], batches: Vec<Batch<'a>>) -> Data<'a> {
@@ -1512,7 +1619,10 @@ impl Lookup {
                     .iter()
                     .map(|f| f.0)
                     .eq(batches[0].fields.iter().map(|f| f.0))
-                    && batch.fields.iter().all(|(_, rows, _)| rows == &batch.rows)
+                    && batch
+                        .fields
+                        .iter()
+                        .all(|(_, rows, _)| rows.as_ref().is_none_or(|rows| rows == &batch.rows))
             })
         {
             let parts = batches
@@ -1537,11 +1647,12 @@ impl Lookup {
         let mut lists = self.lists(n);
         for batch in batches {
             for (col, rows, leaf) in batch.fields {
+                let rows = rows.as_deref().unwrap_or(&batch.rows);
                 let (key, repeat) = &self.outputs[col];
                 if *repeat {
-                    lists[col].push(&rows, leaf);
+                    lists[col].push(rows, leaf);
                 } else {
-                    assign(&mut patch, key, &rows, leaf);
+                    assign(&mut patch, key, rows, leaf);
                 }
             }
         }
@@ -1757,7 +1868,8 @@ fn assign<'a>(data: &mut Data<'a>, key: &Key, rows: &[usize], value: Leaf<'a>) {
     data.write_rows(key.clone(), rows, value);
 }
 
-type BatchFields<'a> = smallvec::SmallVec<[(usize, Active, Leaf<'a>); 1]>;
+// A missing selection means the entire accepted batch, in its row order.
+type BatchFields<'a> = smallvec::SmallVec<[(usize, Option<Active>, Leaf<'a>); 1]>;
 
 struct Batch<'a> {
     rows: Active,
@@ -2028,12 +2140,11 @@ mod tests {
             (128, &[1, 3]),
             (129, &all),
         ] {
-            assert_eq!(visits.next(&mut active), Some(rule));
-            assert_eq!(active.as_slice(), rows);
-            // A later group must restore even rows removed after this one.
+            assert_eq!(visits.next(), Some((rule, Some(rows))));
+            // A later group still owns rows removed after this one.
             active.truncate(1);
         }
-        assert_eq!(visits.next(&mut active), None);
+        assert_eq!(visits.next(), None);
     }
 
     #[test]
@@ -2046,7 +2157,7 @@ mod tests {
         };
         for count in [0, 1] {
             index.bits[words - 1] = count << 63;
-            let mut active = Active::from_slice(&[0]);
+            let active = Active::from_slice(&[0]);
             inspect::record_columns();
             let mut visits = Visits::plan(&index, &active, words * 64, &[]);
             let work = inspect::columns();
@@ -2064,10 +2175,9 @@ mod tests {
             } else {
                 assert_eq!(slots.len(), 2);
                 assert!(slots.iter().all(|&n| (1..=8).contains(&n)), "{work:?}");
-                assert_eq!(visits.next(&mut active), Some(words * 64 - 1));
-                assert_eq!(active.as_slice(), &[0]);
+                assert_eq!(visits.next(), Some((words * 64 - 1, Some(&[0][..]))));
             }
-            assert_eq!(visits.next(&mut active), None);
+            assert_eq!(visits.next(), None);
         }
     }
 
@@ -2078,7 +2188,7 @@ mod tests {
             bits: vec![0xff, 0, 0, 0, 0xff, 0],
             ..Default::default()
         };
-        let mut active = Active::from_slice(&[0, 1]);
+        let active = Active::from_slice(&[0, 1]);
         inspect::record_columns();
         let sparse = Visits::plan(&index, &active, 129, &[]);
         assert!(matches!(sparse, Visits::Sparse { .. }));
@@ -2097,10 +2207,10 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Domain("table grouped rules", _))));
         for rule in 0..129 {
-            assert_eq!(scan.next(&mut active), Some(rule));
+            assert_eq!(scan.next(), Some((rule, None)));
             assert_eq!(active.as_slice(), &[0, 1]);
         }
-        assert_eq!(scan.next(&mut active), None);
+        assert_eq!(scan.next(), None);
     }
 
     #[test]
@@ -2191,6 +2301,11 @@ mod tests {
                 assert_eq!(faults.count(), 0);
                 assert_eq!(result.materialize(0).to_value(), expected);
                 assert_eq!(log.contains(&Domain("table header borrowed", 1)), borrowed);
+                assert_eq!(
+                    log.contains(&Domain("table full header rows", 1)),
+                    !borrowed
+                );
+                assert!(header.complete && header.ready.capacity() == 0);
                 assert_eq!(
                     work.iter()
                         .filter(|e| **e == ("Lane positions bound", 1))
@@ -2716,6 +2831,187 @@ mod tests {
                 assert_eq!(sites(1), vec![Site(7)]);
                 assert_eq!(run.events[2][1].facts[0].cells, vec![(0, 0)]);
             }
+        }
+    }
+
+    #[test]
+    fn classified_hits_wait_for_each_record_and_keep_original_cell_positions() {
+        use inspect::ColumnEvent::Domain;
+        let mut rules = vec![Rule {
+            tests: vec![test("7")],
+            values: vec![
+                cell("n", 1),
+                cell("n == 1 ? 1 + {} : n + 100", 2),
+                cell("n == 2 ? 1 + {} : n + 200", 3),
+            ],
+        }];
+        for key in ["7", "8", "9", "10", "11", "12", "13", ""] {
+            rules.push(Rule {
+                tests: vec![if key.is_empty() { None } else { test(key) }],
+                values: vec![cell("n + 10", 4), cell("null", 5), cell("9", 6)],
+            });
+        }
+        let table = Lookup::new(
+            Mode::First,
+            vec![cell("k", 0)],
+            ["a", "b", "c"].map(|key| (key.into(), false)).to_vec(),
+            rules,
+        );
+        assert!(table.plans.iter().all(|p| p.classified));
+        let columns = Columns::new(6)
+            .column("k", Column::new(Values::I64(&[7, 7, 7, 7, 99, 8])))
+            .column("n", Column::new(Values::I64(&[0, 1, 2, 3, 4, 5])));
+        let data = Data::input(&columns);
+        let context = EvaluationContext::default();
+        let mut runner = LaneRunner::new();
+        for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+            let mut faults = Faults::empty(6);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
+            inspect::record_columns();
+            let mut picks = table.select(&mut kernel, &data, Demand::default());
+            let output = table.publish(&mut kernel, &data, &mut picks);
+            let log = inspect::columns();
+            let work = |label| {
+                log.iter()
+                    .filter_map(|e| match e {
+                        Domain(name, rows) if *name == label => Some(*rows),
+                        _ => None,
+                    })
+                    .sum::<usize>()
+            };
+            assert_eq!(work("table classified hits"), if enhanced { 0 } else { 8 });
+            assert_eq!(work("table predicate flags"), if enhanced { 6 } else { 0 });
+            assert_eq!(work("table aligned field rows"), 12);
+            assert_eq!(work("table rejection"), 2);
+            assert!(!faults.any());
+            for (row, rule) in [0, 1, 1, 0, 8, 2].into_iter().enumerate() {
+                let expected = if rule == 0 {
+                    json!({"a":row,"b":100+row,"c":200+row})
+                } else {
+                    json!({"a":10+row,"b":null,"c":9})
+                };
+                assert_eq!(output.materialize_row(row).to_value(), expected);
+                if trace {
+                    assert_eq!(picks.hits[row], [rule]);
+                    assert_eq!(picks.cells[row], [(rule, 0), (rule, 1), (rule, 2)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn classified_keys_follow_lane_for_missing_null_and_mixed_types() {
+        use inspect::ColumnEvent::Domain;
+        let mut rules: Vec<_> = ["'abc'", "1", "true", "null", "'1'", "0", "2", "3"]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| Rule {
+                tests: vec![test(key)],
+                values: vec![cell(&i.to_string(), i + 1)],
+            })
+            .collect();
+        rules.push(Rule {
+            tests: vec![None],
+            values: vec![cell("99", 9)],
+        });
+        let table = Lookup::new(
+            Mode::First,
+            vec![cell("k", 0)],
+            vec![("v".into(), false)],
+            rules,
+        );
+        let mut scan = table.clone();
+        scan.indexes.clear();
+        let keys = [
+            json!("abc").into(),
+            json!(1).into(),
+            json!(true).into(),
+            Variable::Null,
+            json!("1").into(),
+            json!("hidden").into(),
+        ];
+        let mut runner = LaneRunner::new();
+        let context = EvaluationContext::default();
+        for columns in [
+            Columns::new(6).column(
+                "k",
+                Column::with_validity(Values::Any(&keys), &[0b11111], 0),
+            ),
+            Columns::new(6).column("n", Column::new(Values::I64(&[1; 6]))),
+            Columns::new(6).column(
+                "k",
+                Column::new(Values::Strs(&["abc", "1", "z", "", "abc", "1"])),
+            ),
+        ] {
+            let data = Data::input(&columns);
+            let mut run = |table: &Lookup| {
+                let mut faults = Faults::empty(6);
+                let mut kernel = Kernel::new(&context, &mut runner, &mut faults, true, false);
+                inspect::record_columns();
+                let mut picks = table.select(&mut kernel, &data, Demand::default());
+                let output = table.publish(&mut kernel, &data, &mut picks);
+                assert!(!faults.any());
+                let rows: Vec<_> = (0..6)
+                    .map(|i| output.materialize_row(i).to_value())
+                    .collect();
+                ((rows, picks.hits, picks.cells), inspect::columns())
+            };
+            let (actual, log) = run(&table);
+            assert_eq!(actual, run(&scan).0);
+            assert!(log
+                .iter()
+                .any(|e| matches!(e, Domain("table classified hits", _))));
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e, Domain("table predicate flags", _))));
+        }
+    }
+
+    #[test]
+    fn ordered_single_cell_takes_only_consumed_rows_after_a_blank_hit() {
+        use inspect::ColumnEvent::Domain;
+        let mut rules = vec![Rule {
+            tests: vec![test("1")],
+            values: vec![None],
+        }];
+        rules.extend((1..=8).map(|i| Rule {
+            tests: vec![test(&i.to_string())],
+            values: vec![cell(&i.to_string(), i)],
+        }));
+        let table = Lookup::new(
+            Mode::Ordered,
+            vec![cell("n", 0)],
+            vec![("v".into(), false)],
+            rules,
+        );
+        let columns = Columns::new(4).column("n", Column::new(Values::I64(&[1, 2, 1, 9])));
+        let data = Data::input(&columns);
+        let mut runner = LaneRunner::new();
+        let context = EvaluationContext::default();
+        for (trace, enhanced) in [(false, false), (true, false), (true, true)] {
+            let mut faults = Faults::empty(4);
+            let mut kernel = Kernel::new(&context, &mut runner, &mut faults, trace, enhanced);
+            inspect::record_columns();
+            let demand = Demand {
+                hits: true,
+                cells: true,
+            };
+            let mut picks = table.select(&mut kernel, &data, demand);
+            let log = inspect::columns();
+            assert_eq!(picks.hits, [vec![0, 1], vec![2], vec![0, 1], vec![]]);
+            assert_eq!(
+                picks.cells,
+                [vec![(1, 0)], vec![(2, 0)], vec![(1, 0)], vec![]]
+            );
+            assert!(log.contains(&Domain("table whole cell rows", 2)));
+            assert!(log.contains(&Domain("table whole cell rows", 1)));
+            assert_eq!(log.contains(&Domain("table predicate flags", 4)), enhanced);
+            let output = table.publish(&mut kernel, &data, &mut picks);
+            assert!(!faults.any());
+            assert_eq!(
+                output.materialize_row(3).to_value(),
+                json!({"n":9,"v":null})
+            );
         }
     }
 
@@ -3461,6 +3757,10 @@ mod tests {
                 n == 12,
                 "{log:?}"
             );
+            assert!(log.contains(&Domain("table predicate flags", n)), "{log:?}");
+            assert!(!log
+                .iter()
+                .any(|e| matches!(e, Domain("table classified hits", _))));
             assert_eq!(faults.count(), 1);
             assert_eq!(faults[2].as_ref().unwrap().stage, 9);
             assert_eq!(

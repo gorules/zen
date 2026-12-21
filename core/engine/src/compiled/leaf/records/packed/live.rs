@@ -381,6 +381,9 @@ impl<'s, 'a> PackedList<'s, 'a> {
         selected: Option<&'s [usize]>,
         runner: &LaneRunner,
     ) -> Option<Self> {
+        if read.item_keys() {
+            return None;
+        }
         let owner = runner.packed_owner();
         let count = selected.map_or(source.len(), <[usize]>::len);
         let mut rows = Vec::with_capacity(count);

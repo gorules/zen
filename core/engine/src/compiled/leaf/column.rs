@@ -916,14 +916,41 @@ impl<'a> Leaf<'a> {
         if positions.len() == self.len() {
             return Self::Any(values.into());
         }
+        self.with_captures(positions.into(), Self::Any(values.into()))
+    }
+
+    // Sorted, distinct overrides in this exact item domain. A pair of
+    // mapped siblings can share both the ordinals and the captured cells.
+    pub(crate) fn with_captures(&self, positions: Rc<[usize]>, cells: Self) -> Self {
+        debug_assert_eq!(positions.len(), cells.len());
+        debug_assert!(positions.len() < self.len());
         Self::routed(
-            vec![self.clone(), Self::Any(values.into())],
+            vec![self.clone(), cells],
             Locations::Patched {
                 len: self.len(),
-                positions: positions.into(),
+                positions,
             },
             Occurrences::Borrowed,
         )
+    }
+
+    pub(crate) fn captured_objects(&self) -> Option<(&Self, &Rc<[usize]>, &Self)> {
+        let Self::Stitched(route) = self else {
+            return None;
+        };
+        let Locations::Patched { len, positions } = &route.located else {
+            return None;
+        };
+        let [base @ Self::Object(object), cells @ Self::Any(_)] = route.sources.as_slice() else {
+            return None;
+        };
+        (matches!(route.occurrences, Occurrences::Borrowed)
+            && base.len() == *len
+            && cells.len() == positions.len()
+            && object
+                .fields()
+                .all(|(_, field)| field.len() == *len && !field.can_lend()))
+        .then_some((base, positions, cells))
     }
 
     // Nullable records and earlier captures already have an item route.

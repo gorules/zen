@@ -640,9 +640,12 @@ impl Executor {
                 let origin = (!g.picked).then_some(g.lo + start);
                 child.origin = origin;
                 let source = Self::source_origin(c, f, ctx);
-                if column.native_receiver()
-                    && (c.body.whole_element || !matches!(g.feed, Feed::Records(_)))
-                {
+                let whole = c.body.whole_element
+                    && c.body
+                        .element_keys
+                        .and_then(|site| ctx.item_keys(site))
+                        .is_none();
+                if column.native_receiver() && (whole || !matches!(g.feed, Feed::Records(_))) {
                     if let Some(source) = &source {
                         for lane in 0..width {
                             let value = source.item(
@@ -666,7 +669,7 @@ impl Executor {
                     child
                         .elements
                         .extend((0..width).map(|lane| index(lane) as u32));
-                    if !c.body.whole_element {
+                    if !whole {
                         return;
                     }
                 } else if origin.is_some_and(|at| Self::fill_dense(child, element, &column, at)) {

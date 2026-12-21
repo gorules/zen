@@ -414,7 +414,8 @@ impl PolicyPlan {
                 }
             }
             if let Some(selected) = selected {
-                bindings = selected.bind(&self.references, &live.rows, &sure, &mut data);
+                let partial = (inspected != 0).then_some(sure.as_slice());
+                bindings = selected.bind(&self.references, &live.rows, partial, &mut data);
             }
             // Row diagnostics may also succeed. Install those hydrated
             // handles only at their compact coordinates. An absent root

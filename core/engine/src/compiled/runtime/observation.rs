@@ -1018,6 +1018,22 @@ impl<'a> Sample<'a> {
         Some((leaf.origin(row)?, previous))
     }
 
+    // Like Reader::committed, use the surviving list, never the provisional
+    // item shells that preceded a collision. The caller checks the actual
+    // object receiver and every item against the proposed wire result.
+    pub(crate) fn committed_list(&self, prior: &Self, key: &str) -> Option<(&Leaf<'a>, usize)> {
+        let (view, row) = self.origin();
+        let Source::Committed(base, fields) = view.0.as_deref()? else {
+            return None;
+        };
+        let input = Reader::replaced_list(base, fields, row)?;
+        let (name, leaf) = &fields[0];
+        if name.as_ref() != key || !input.at(row).inherits(prior) || leaf.lent_row(row).is_some() {
+            return None;
+        }
+        leaf.origin(row)
+    }
+
     // A known object or list survives an ordinary sole-edge join intact.
     // An ending or committed write needs a separate proof.
     pub(crate) fn receives_container(&self, prior: &Self) -> bool {

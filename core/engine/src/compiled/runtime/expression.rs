@@ -192,6 +192,16 @@ impl Positions {
         }
         for (read, column) in reads.iter().zip(columns) {
             let slot = match read {
+                Read::Whole
+                    if column.record == RecordUse::View
+                        && base.is_none()
+                        && fields.record_layout() =>
+                {
+                    // Key queries inspect insertion ranks and presence.
+                    // Keep the same selected record as other structural reads.
+                    access = RecordAccess::Gather;
+                    continue;
+                }
                 Read::Whole => return RecordAccess::Scope,
                 Read::Missing => continue,
                 Read::Field(slot) => *slot,
@@ -649,6 +659,12 @@ impl Expression {
         self.root == RootRead::Fields
     }
 
+    // Metadata observes all visible names, including injected history.
+    // Only named field reads permit narrowing the enclosing record.
+    pub(crate) fn record_fields_only(&self) -> bool {
+        self.record_roots() && !self.empty_path
+    }
+
     pub(crate) fn shared(&self) -> bool {
         matches!(self.scope, Scope::Shared | Scope::SharedLocal)
     }
@@ -783,7 +799,7 @@ impl Expression {
             return Some(&[]);
         }
         let read = &self.packed(column)?.read;
-        (read.access() == PackedAccess::Fields).then(|| read.fields())
+        (read.access() == PackedAccess::Fields && !read.item_keys()).then(|| read.fields())
     }
 
     // Check once on a kind-cache miss. Identical names alone do not
@@ -840,7 +856,7 @@ impl Expression {
     pub(super) fn opaque_inputs(&self) -> bool {
         // Knowing which fields to bind does not identify the receiver of
         // a dynamic lookup for alias tracking.
-        self.root == RootRead::Scope || self.unnamed
+        self.root() && !self.record_fields_only() || self.unnamed
     }
 
     // An item can be consumed without a packed lowering, for example
@@ -988,7 +1004,9 @@ mod tests {
         assert_eq!(reads, ["catalog", "which"]);
         assert!(expr("$root.catalog").projectable());
         assert!(!expr("$root[which].x").projectable());
-        assert!(!expr("keys($root)").projectable());
+        let keys = expr("keys($root)");
+        assert!(keys.record_roots() && !keys.record_fields_only());
+        assert!(keys.opaque_inputs() && !keys.projectable() && keys.columns().is_none());
     }
 
     #[test]

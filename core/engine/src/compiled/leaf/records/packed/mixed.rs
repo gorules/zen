@@ -35,7 +35,8 @@ struct Bindings {
 
 impl MixedPlan {
     pub(crate) fn link(read: &PackedRead) -> Option<Self> {
-        if read.fields().is_empty()
+        if read.item_keys()
+            || read.fields().is_empty()
             || !matches!(
                 read.access(),
                 PackedAccess::Fields | PackedAccess::Forward(_)

@@ -107,14 +107,13 @@ pub(super) fn project<'s, 'a>(
         root, first, stream, state, request, caller, &input, &mut steps,
     ) else {
         // A frontier that later branches or requires the general pricer
-        // cannot invalidate a completed table publication. Keep this
+        // cannot invalidate a completed column publication. Keep this
         // prefix and resume at the first unproved transition.
         if let Some((request, _)) = request {
-            if steps.iter().any(|step| {
-                matches!(&step.edit,
-                    Edit::Published(p) if matches!(&**p, Publication::Table { .. })
-                )
-            }) && native::stable_equal(&state.reader.get(&input), request)
+            if steps
+                .iter()
+                .any(|step| matches!(&step.edit, Edit::Published(_)))
+                && native::stable_equal(&state.reader.get(&input), request)
             {
                 Census::domain("trace retained transitions", steps.len(), size_of::<Step>());
                 state.prefix = Some(Arc::new(Series {
@@ -237,6 +236,7 @@ fn project_into<'s, 'a>(
         if !event.input.inherits(&previous.output)
             && !(steps.last().is_some_and(|step| match &step.edit {
                 Edit::Results(_) => true,
+                Edit::Published(p) => matches!(&**p, Publication::Results(_)),
                 Edit::Bound(bound) => {
                     matches!(&bound.output, Output::Collection(_) | Output::Returned(_))
                         || matches!(&bound.detail, Detail::Results(_))
@@ -316,7 +316,10 @@ fn project_into<'s, 'a>(
                     && (event
                         .output
                         .publishes(&event.input, &node.exprs, &values, node.pass)
-                        || table
+                        || (table
+                            || steps
+                                .last()
+                                .is_some_and(|step| matches!(&step.edit, Edit::Published(_))))
                             && node.pass
                             && node.order.len() == values.len()
                             && event.output.scalar_patch(&event.input, &values, |name| {

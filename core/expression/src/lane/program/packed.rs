@@ -26,6 +26,7 @@ pub struct PackedRead {
     paths: Vec<PackedPath>,
     access: PackedAccess,
     indexed_return: Option<usize>,
+    item_keys: bool,
 }
 
 /// All of these accesses are point reads in the original item domain.
@@ -39,6 +40,12 @@ pub struct PackedPath {
 }
 
 impl PackedRead {
+    /// This consumer needs the entire member order, even when its
+    /// projected value directory is empty.
+    pub fn item_keys(&self) -> bool {
+        self.item_keys
+    }
+
     pub fn fields(&self) -> &[Arc<str>] {
         &self.fields
     }
@@ -204,7 +211,11 @@ impl Program {
                             read.field(key);
                         }
                     }
-                    Op::Closure(c) if !c.body.whole_element && !c.sequential => {
+                    Op::Closure(c)
+                        if !c.sequential
+                            && (!c.body.whole_element || c.body.element_keys.is_some()) =>
+                    {
+                        read.item_keys |= c.body.element_keys.is_some();
                         for (at, inner) in c.body.steps.iter().enumerate() {
                             if let Op::Field {
                                 src,
@@ -237,7 +248,7 @@ impl Program {
         // The directory has no observable insertion order. A specialized
         // fold may discover the same keys in the opposite order.
         for read in reads.iter_mut().flatten() {
-            if !read.fields.is_empty() {
+            if !read.fields.is_empty() || read.item_keys {
                 read.indexed_return = None;
             }
             read.fields.sort_unstable();

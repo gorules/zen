@@ -567,6 +567,14 @@ impl<'a> Context<'a> {
     }
 
     #[inline]
+    pub(super) fn item_keys(&self, site: u32) -> Option<&'a dyn crate::lane::ItemKeys> {
+        match self.record(site)? {
+            RecordBinding::Packed(view) => view.item_keys(),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub(super) fn record(&self, site: u32) -> Option<RecordBinding<'a>> {
         if self.records.is_empty() {
             return None;

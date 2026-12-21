@@ -1294,6 +1294,18 @@ impl<'k, 'a> Kernel<'k, 'a> {
                         &key[*start..],
                         program.member_use(i),
                     )
+                } else if matches!(read, data::Read::Whole) && program.record_roots() {
+                    // Only an admitted shape query can reach Whole here.
+                    // eval_bound separated every active null parent before
+                    // this issue. Nulls outside a repeated selection must
+                    // not turn its key directory into a nullable value.
+                    debug_assert_eq!(program.record_use(i), expression::RecordUse::View);
+                    let mut view = picked
+                        .as_ref()
+                        .map_or_else(|| input.clone(), |at| input.borrow_rows(at));
+                    view.nulls = None;
+                    Census::domain("root key views", 1, 0);
+                    data::Object::record(view)
                 } else if !program.materialize() {
                     input.borrowed_in(
                         key,

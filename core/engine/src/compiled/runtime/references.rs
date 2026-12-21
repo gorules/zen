@@ -10,6 +10,7 @@ use crate::compiled::leaf::{Bits, Leaf, ListMask, Records};
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
+use zen_expression::lane::Values;
 use zen_expression::Variable;
 use zen_types::path::DotPath;
 
@@ -187,6 +188,8 @@ pub(crate) struct Picks {
     array: bool,
     ends: Vec<usize>,
     items: Vec<Option<Ordinal>>,
+    matched_rows: usize,
+    pending: bool,
 }
 
 impl Picks {
@@ -198,17 +201,23 @@ impl Picks {
             array,
             ends,
             items: Vec::with_capacity(rows),
+            matched_rows: 0,
+            pending: false,
         }
     }
 
     pub(crate) fn push(&mut self, slot: Option<Ordinal>) {
+        self.pending |= slot.is_some();
         self.items.push(slot);
     }
 
     pub(crate) fn commit(&mut self, keep: bool) {
-        if !keep {
+        if keep {
+            self.matched_rows += usize::from(self.pending);
+        } else {
             self.items.truncate(*self.ends.last().unwrap());
         }
+        self.pending = false;
         self.ends.push(self.items.len());
     }
 
@@ -230,33 +239,107 @@ pub(crate) struct Binding {
     active: Vec<bool>,
 }
 
+// Dynamic ID fields already have a cell at every present position. For
+// an aligned, fully present input, fill gaps directly from that buffer.
+// The resulting column can be consumed by Lane and transferred in place
+// without a sparse route back into the original IDs. Untouched arrays
+// (notably empty and all-null lists) keep their actual receiver.
+enum Hydration<'a> {
+    Dense(&'a [Variable], Vec<Variable>),
+    Sparse(Vec<(usize, Variable)>),
+}
+
+impl<'a> Hydration<'a> {
+    fn bind(field: &Leaf<'a>, rows: usize, matches: usize) -> Self {
+        // The existing overlay retains one pair of coordinates per
+        // parent and one value per changed row. Keep it when smaller.
+        let gaps = rows - matches;
+        if matches == 0
+            || gaps.saturating_mul(size_of::<Variable>())
+                > rows.saturating_mul(size_of::<(usize, usize)>())
+        {
+            return Self::Sparse(Vec::new());
+        }
+        if let Leaf::Input(input) = field {
+            let column = input.column;
+            if let Values::Any(values) = column.values {
+                if input.rows == rows
+                    && values.len() == rows
+                    && column.validity.is_none_or(|(bits, at)| {
+                        at.checked_add(rows).is_some() && Bits::full(bits, at, rows)
+                    })
+                {
+                    return Self::Dense(values, Vec::new());
+                }
+            }
+        }
+        Self::Sparse(Vec::new())
+    }
+
+    fn push(&mut self, row: usize, field: Variable) {
+        match self {
+            Self::Dense(prior, cells) => {
+                if cells.is_empty() {
+                    cells.reserve_exact(prior.len());
+                }
+                cells.extend_from_slice(&prior[cells.len()..row]);
+                cells.push(field);
+            }
+            Self::Sparse(cells) => cells.push((row, field)),
+        }
+    }
+
+    fn install(self, field: &mut Leaf<'a>, rows: usize) {
+        match self {
+            Self::Dense(prior, mut cells) if !cells.is_empty() => {
+                cells.extend_from_slice(&prior[cells.len()..]);
+                Census::domain("reference dense cells", cells.len(), size_of::<Variable>());
+                *field = Leaf::Any(cells.into());
+            }
+            Self::Sparse(cells) if !cells.is_empty() => {
+                *field = field.replace_present(rows, cells);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Binding {
     pub(crate) fn prepare(
         plan: Option<&Plan>,
         pool: &Key,
         paths: Vec<Picks>,
         live: &Rc<[usize]>,
-        sure: &[bool],
+        sure: Option<&[bool]>,
         data: &mut Data<'_>,
     ) -> Option<Self> {
         let slot = data.fields.first_slot(pool)?;
-        let mut active = vec![false; data.rows];
+        let admitted = |row: usize| sure.is_none_or(|keep| keep[live[row]]);
+        let mut active = Vec::new();
+        let mut count = 0;
         if let Some(plan) = plan.and_then(|p| p.0.as_ref()) {
             if let Some(input) = plan.member.as_ref().and_then(|m| m.bind(data)) {
                 if let Some(records) = Domain::promote(&input, |row, ids| {
-                    !sure[live[row]] || identity::observes(data, row, Some(pool), ids)
+                    !admitted(row) || identity::observes(data, row, Some(pool), ids)
                 }) {
                     *data.fields.leaf_mut(slot) = records;
                 }
             }
             let leaf = &data.fields[slot].1;
-            let all = Domain::fields_only(leaf);
-            for (row, &original) in live.iter().enumerate() {
-                active[row] = sure[original]
-                    && (all
-                        || leaf
-                            .origin(row)
-                            .is_some_and(|(v, _)| Domain::fields_only(v)));
+            // A stored pool already has the handles we need. Only a
+            // structural pool or a mixture can have independent rows.
+            if !leaf.stable_cells() {
+                let all = Domain::fields_only(leaf);
+                active.reserve_exact(data.rows);
+                for row in 0..live.len() {
+                    let independent = admitted(row)
+                        && (all
+                            || leaf
+                                .origin(row)
+                                .is_some_and(|(v, _)| Domain::fields_only(v)));
+                    active.push(independent);
+                    count += usize::from(independent);
+                }
             }
         }
         let bound = Self {
@@ -267,9 +350,12 @@ impl Binding {
         };
         // Keep aliasing parents together with their real handles. The
         // ordinary member instruction already partitions these sources.
-        let count = bound.active.iter().filter(|v| **v).count();
         if count != data.rows {
-            bound.handles(data, |row| sure[live[row]] && !bound.active[row]);
+            // Only a complete admission has the exact counts collected
+            // by Picks::commit. A split or later projection stays sparse.
+            bound.handles(data, slot, count == 0 && sure.is_none(), |row| {
+                admitted(row) && (count == 0 || !bound.active[row])
+            });
         }
         Census::domain("reference independent parents", count, 0);
         (count != 0).then_some(bound)
@@ -278,67 +364,103 @@ impl Binding {
     // Materialize the pool once, never once per pick. All paths into an
     // item then share its handle. At public escape, ownership of nested
     // fields has already been established by the ordinary output adapter.
-    fn handles(&self, data: &mut Data<'_>, selected: impl Fn(usize) -> bool) {
-        let Some(slot) = data.fields.first_slot(&self.pool) else {
-            return;
-        };
+    fn handles(
+        &self,
+        data: &mut Data<'_>,
+        slot: usize,
+        complete: bool,
+        selected: impl Fn(usize) -> bool,
+    ) {
         let leaf = &data.fields[slot].1;
+        let stable = leaf.stable_cells();
+        let stored = match leaf {
+            Leaf::Any(_) | Leaf::Input(_) | Leaf::Typed(_) if stable => leaf.native_storage(),
+            _ => None,
+        };
         let mut pools = Vec::new();
-        let mut cells = vec![Vec::new(); self.paths.len()];
+        let mut cells: Vec<_> = self
+            .paths
+            .iter()
+            .map(|path| {
+                let slot = data.fields.first_slot(&path.path)?;
+                let matched = if complete { path.matched_rows } else { 0 };
+                Some((
+                    slot,
+                    Hydration::bind(&data.fields[slot].1, data.rows, matched),
+                ))
+            })
+            .collect();
+        let mut parents = 0;
         let mut shared = 0;
         for (row, &original) in self.live.iter().enumerate() {
-            if !selected(row) || !self.paths.iter().any(|p| p.matched(original)) {
+            if !selected(row) {
                 continue;
             }
-            let value = leaf.materialize(row);
-            let Some(items) = value.as_array() else {
+            let mut matches = self
+                .paths
+                .iter()
+                .zip(&mut cells)
+                .filter(|(path, _)| path.matched(original))
+                .peekable();
+            if matches.peek().is_none() {
+                continue;
+            }
+            let value = match stored {
+                Some(column) => {
+                    let Some(value) = column.borrowed(row) else {
+                        continue;
+                    };
+                    Cow::Borrowed(value)
+                }
+                None => Cow::Owned(leaf.materialize(row)),
+            };
+            let Variable::Array(items) = value.as_ref() else {
                 continue;
             };
+            parents += 1;
             let items = items.borrow();
-            let resolve = |pick: &Option<Ordinal>| {
+            let mut resolve = |pick: &Option<Ordinal>| {
+                shared += usize::from(pick.is_some());
                 pick.and_then(|slot| items.get(slot.0))
                     .cloned()
                     .unwrap_or(Variable::Null)
             };
-            for (path, values) in self.paths.iter().zip(&mut cells) {
+            for (path, target) in matches {
                 let picks = path.row(original);
-                let matched = picks.iter().filter(|slot| slot.is_some()).count();
-                if matched == 0 {
-                    continue;
-                }
-                shared += matched;
                 let field = if path.array {
-                    Variable::from_array(picks.iter().map(resolve).collect())
+                    Variable::from_array(picks.iter().map(&mut resolve).collect())
                 } else {
                     resolve(&picks[0])
                 };
-                values.push((row, field));
+                let (_, values) = target.as_mut().expect("bound reference field");
+                values.push(row, field);
             }
-            pools.push((row, value));
+            drop(items);
+            if !stable {
+                pools.push((row, value.into_owned()));
+            }
         }
-        if pools.is_empty() {
+        if parents == 0 {
             return;
         }
-        Census::domain("reference pool handles", pools.len(), 0);
+        Census::domain("reference pool handles", parents, 0);
         Census::domain("reference positions shared", shared, 0);
-        let stable = leaf.stable_cells();
-        let mut install = |key: &str, cells| {
-            let slot = data.fields.first_slot(key).expect("bound reference field");
-            let field = data.fields.leaf_mut(slot);
-            *field = field.replace_present(data.rows, cells);
-        };
-        if !stable {
-            install(&self.pool, pools);
+        if stored.is_some() {
+            Census::domain("reference pool handles borrowed", parents, 0);
         }
-        for (path, values) in self.paths.iter().zip(cells) {
-            if !values.is_empty() {
-                install(&path.path, values);
-            }
+        if !pools.is_empty() {
+            let field = data.fields.leaf_mut(slot);
+            *field = field.replace_present(data.rows, pools);
+        }
+        for (slot, values) in cells.into_iter().flatten() {
+            values.install(data.fields.leaf_mut(slot), data.rows);
         }
     }
 
     pub(crate) fn publish(&self, data: &mut Data<'_>) {
-        self.handles(data, |row| self.active[row]);
+        if let Some(slot) = data.fields.first_slot(&self.pool) {
+            self.handles(data, slot, false, |row| self.active[row]);
+        }
     }
 
     pub(super) fn project(&self, data: &mut Data<'_>) {
@@ -416,7 +538,7 @@ impl Binding {
             for row in fallback {
                 Bits::on(&mut rejected, row);
             }
-            self.handles(data, |row| Bits::get(&rejected, row));
+            self.handles(data, slot, false, |row| Bits::get(&rejected, row));
         }
     }
 }

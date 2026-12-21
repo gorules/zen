@@ -217,6 +217,8 @@ pub enum FetchProjection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordQuery {
     Keys,
+    // A graph's preceding source stage has established the local '$'.
+    KeysAfterWrite,
     Type,
 }
 
@@ -701,6 +703,9 @@ pub struct Program {
     // The element is pinned for the body. Compute its non-field uses
     // once, including captures and structured outputs, before issuing it.
     pub(crate) whole_element: bool,
+    // For a directly bound list whose only whole-element reads ask for
+    // keys, the source may supply its unprojected insertion ranks.
+    pub(super) element_keys: Option<u32>,
     pub writes_env: bool,
     /// A write through a local or an earlier output can reach another read.
     pub shared_writes: bool,
@@ -708,6 +713,7 @@ pub struct Program {
     // A linked dollar chain assumes that its first write creates a fresh
     // local. A supplied object needs the actual ordered insertions.
     pub(super) incoming: Option<Arc<Program>>,
+    pub(super) observes_insert: bool,
     pub(super) dollar_only: bool,
     pub(crate) assembled: bool,
     pub frames: usize,
@@ -942,6 +948,20 @@ impl Program {
             if let Op::Closure(c) = &mut self.steps[at].op {
                 filters |= c.kind == ClosureFunction::Filter;
                 let exposed = c.body.finish_instructions(sites);
+                c.body.element_keys = c.source.as_ref().and_then(|(_, site)| {
+                    let reg = c.body.element?;
+                    (c.body.whole_element
+                        && !c.sequential
+                        && !c.body.exported(reg)
+                        && c.body.steps.iter().all(|s| {
+                            !s.op.reads(reg)
+                                || matches!(s.op, Op::Field { src, .. } if src == reg)
+                                || matches!(&s.op, Op::Call { kind, args, .. }
+                                    if RecordQuery::of(kind) == Some(RecordQuery::Keys)
+                                        && matches!(**args, [Input::Reg(r)] if r == reg))
+                        }))
+                    .then_some(*site)
+                });
                 if let Some(lists) = &mut lists {
                     for &(parent, child) in &c.imports {
                         if self.kinds[parent as usize] == Kind::List

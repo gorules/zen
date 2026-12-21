@@ -314,7 +314,7 @@ fn bindings(
         // spelling. Only narrow an escaping receiver when it also names
         // the same physical field in the resolved dependency set.
         if escapes && program.root()
-            && !(program.record_roots()
+            && !(program.record_fields_only()
                 && matches!(&step.observation, Observation::Project(_, keys)
                     if program.reads().all(|key| keys.binary_search_by(|k| k.as_ref().cmp(key)).is_ok())))
         {

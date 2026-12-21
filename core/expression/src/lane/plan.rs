@@ -49,6 +49,8 @@ impl Effects {
     const SNAPSHOT: u16 = 1 << 12;
     // A supplied dollar may have written a member observed by this output.
     const PRIOR_MEMBER: u16 = 1 << 13;
+    // Shape still observes earlier writes, but does not expose their values.
+    const ROOT_KEYS: u16 = 1 << 14;
 
     pub fn reads_environment(self) -> bool {
         self.0 & Self::READ != 0
@@ -59,7 +61,15 @@ impl Effects {
     }
 
     pub fn reads_root_scope(self) -> bool {
+        self.0 & (Self::ROOT_SCOPE | Self::ROOT_KEYS) != 0
+    }
+
+    fn needs_root_value(self) -> bool {
         self.0 & Self::ROOT_SCOPE != 0
+    }
+
+    pub(super) fn root_keys(self) -> bool {
+        self.0 & Self::ROOT_KEYS != 0
     }
 
     pub fn reads_dollar(self) -> bool {
@@ -498,7 +508,7 @@ impl<'a> Capture<'a> {
                 } else {
                     0
                 };
-                let arguments = if matches!(kind, FunctionKind::Closure(_)) {
+                let arguments: Box<[Id]> = if matches!(kind, FunctionKind::Closure(_)) {
                     self.effects.0 |= Effects::GUARDED;
                     arguments
                         .iter()
@@ -514,6 +524,12 @@ impl<'a> Capture<'a> {
                 } else {
                     self.list(arguments)
                 };
+                if matches!(kind, FunctionKind::Internal(InternalFunction::Keys))
+                    && matches!(arguments.as_ref(), [id] if matches!(self.tree[*id], Expr::Root))
+                {
+                    self.effects.0 &= !Effects::ROOT_SCOPE;
+                    self.effects.0 |= Effects::ROOT_KEYS;
+                }
                 Expr::FunctionCall {
                     kind: kind.clone(),
                     arguments,
@@ -653,7 +669,7 @@ impl Stages {
                     || nested(false)
                     || roots
                         .iter()
-                        .any(|(_, id)| id.effects.dynamic_dollar() || id.effects.reads_root_scope())
+                        .any(|(_, id)| id.effects.dynamic_dollar() || id.effects.needs_root_value())
                 {
                     Exports::DynamicDollar
                 } else if roots.iter().any(|(_, id)| id.effects.reads_root()) {
@@ -706,10 +722,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// No mutation can change the incoming scope and no read needs its
-    /// shape. Physical lowering still has to name every path it consumes.
+    /// No mutation can change the incoming scope. A key query needs
+    /// its complete shape. Other reads must name each consumed path.
     pub(super) fn record_candidate(&self) -> bool {
-        let eligible = |id: &Id| !id.effects.assigns() && !id.effects.reads_root_scope();
+        let eligible = |id: &Id| !id.effects.assigns() && !id.effects.needs_root_value();
         match &self.input {
             Input::Single { root, .. } => root.effects.reads_root() && eligible(root),
             Input::Entries { stages, roots, .. } => {

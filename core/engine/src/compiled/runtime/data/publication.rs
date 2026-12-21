@@ -26,6 +26,7 @@ enum Transfer<'a> {
     Sealed(Leaf<'a>),
     Buffer(Leaf<'a>),
     Selected(Vec<Variable>, Option<Vec<u64>>, Option<Box<Overlay<'a>>>),
+    Captures(Leaf<'a>, Rc<[usize]>, Box<Self>),
     Records(Rc<Records<'a>>, Vec<(usize, Self)>),
     List(Rc<[i32]>, ListMask, Box<Self>, Option<Box<ObservedRows>>),
     Object(Box<Data<'a>>, Vec<(usize, Self)>),
@@ -340,6 +341,23 @@ impl<'a> Transfer<'a> {
                 .collect();
             return Some(Self::Selected(values, Some(present), None));
         }
+        // An unchanged receiver in a mapped sibling occupies one sorted
+        // override. Its surrounding item columns can stay in place even
+        // when both outputs share those receivers. Never reuse a base
+        // with a hidden field, latent list directory or stored handle.
+        if matches!(site, Site::Member) {
+            if let Some((base, positions, cells)) = leaf.captured_objects() {
+                if !contains_handles(base) && (hidden.is_empty() || !base.holds_key(hidden)) {
+                    Census::domain("transfer captured items", positions.len(), 0);
+                    let changes = Self::projected(cells.clone(), hidden, destination, site);
+                    return Some(Self::Captures(
+                        base.clone(),
+                        positions.clone(),
+                        Box::new(changes),
+                    ));
+                }
+            }
+        }
         let mutable = || match (destination, leaf) {
             // A capture can only reach these aligned winners. Publication
             // still checks the entire backing storage for public readers.
@@ -538,7 +556,7 @@ impl<'a> Transfer<'a> {
                     field.consume(empty);
                 }
             }
-            Self::List(_, _, child, _) => child.consume(empty),
+            Self::List(_, _, child, _) | Self::Captures(_, _, child) => child.consume(empty),
             Self::Buffer(source) => {
                 if source.unique_cells().is_none() {
                     *self = Self::selected(source, None);
@@ -578,6 +596,13 @@ impl<'a> Transfer<'a> {
             Self::List(offsets, _, child, _) => {
                 child.append(children(offsets), request, pending, unchanged)
             }
+            Self::Captures(_, positions, cells) => {
+                let lo = positions.partition_point(|&i| i < rows.start);
+                let hi = lo + positions[lo..].partition_point(|&i| i < rows.end);
+                if lo != hi {
+                    cells.append(lo..hi, request, pending, unchanged);
+                }
+            }
             Self::Buffer(leaf) => {
                 let cells = leaf.unique_cells().expect("exclusive output buffer");
                 for value in &mut cells[rows] {
@@ -615,6 +640,9 @@ impl<'a> Transfer<'a> {
     fn finish(self, destination: Destination) -> Leaf<'a> {
         match self {
             Self::Sealed(leaf) => leaf,
+            Self::Captures(base, positions, cells) => {
+                base.with_captures(positions, cells.finish(destination))
+            }
             Self::Object(mut data, fields) => {
                 for (slot, change) in fields {
                     *data.fields.leaf_mut(slot) = change.finish(destination);

@@ -117,7 +117,36 @@ impl Function {
             step.action.src.reads(|id| size = size.max(id.0 + 1));
         }
         let mut capture = true;
+        let mut observed_loop = false;
+        let mut plain_sites = true;
         for step in &mut body.steps {
+            // Anonymous expression loops have no register entry to carry
+            // their input across a pass, the mapping and its consumers.
+            // Reuse the ordinary graph view under the same immutable
+            // activation proof. Named stores still sample live receivers.
+            let mapped = step.observation.full()
+                && matches!(step.action.op, Op::Compute(_))
+                && step
+                    .action
+                    .map
+                    .as_ref()
+                    .is_some_and(|m| m.name.is_none() && !m.singleton);
+            observed_loop |= mapped;
+            // Keep independent snapshots for nested edits. Sharing an
+            // unchanged empty container inside a patched object can
+            // change the price of replacing the whole object in V1.
+            plain_sites &= if mapped {
+                step.action
+                    .publish
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| DotPath::plain(path) && path != "$nodes")
+            } else {
+                matches!(
+                    step.plan.view,
+                    plan::ResultView::Parent | plan::ResultView::Results
+                ) && step.action.publish.path.is_none()
+            };
             step.plan
                 .history
                 .specialize(&effects, step.proof.detached_history);
@@ -314,7 +343,10 @@ impl Function {
         let scratch = scratch::Plan::link(size, &code);
         let function = Self {
             // Projected calls can omit fields still visible in the trace.
-            carry_trace: effects.calls && effects.transitions && effects.frozen,
+            carry_trace: effects.transitions
+                && effects.frozen
+                && (effects.calls
+                    || observed_loop && plain_sites && !effects.host && flow.is_none()),
             mapped_root: None,
             demand_targets: plan::Targets::link(&effects.writes, effects.history),
             intake: plan::Intake::link(&effects),

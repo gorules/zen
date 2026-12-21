@@ -310,8 +310,8 @@ impl Save {
     }
 }
 
-// A selector can pass a live nested object to a child. An expression
-// observes a private snapshot, except during ordered DollarInsert stores.
+// Selectors and writers use receivers protected by the frame. A snapshot
+// belongs to the result of each expression, before any later writes.
 #[derive(Clone, Copy)]
 pub(super) enum HistoryAccess {
     Live,
@@ -381,12 +381,10 @@ impl History {
             HistoryRead::Fields(paths) => {
                 Self::Fields(Box::new(HistoryFields::link(paths)), access)
             }
-            HistoryRead::Sites(sites) if !sites.all() => {
-                if sites.named.is_empty() {
-                    Self::Kind
-                } else {
-                    Self::Fields(Box::new(HistoryFields::link(&sites.named)), access)
-                }
+            HistoryRead::Sites(sites)
+                if !sites.all() && sites.versions.is_empty() && sites.named.is_empty() =>
+            {
+                Self::Kind
             }
             HistoryRead::Sites(sites) if sites.names_only() => Self::Names,
             HistoryRead::Sites(sites) => {
@@ -423,6 +421,9 @@ enum VersionBinding {
 enum VersionRead {
     Name,
     Presence,
+    // Preserve the whole saved value, including its validity, masks
+    // and any inherited versions. This subsumes reads below the site.
+    Whole,
     // Static sites need no intermediate shell. Emit the full path.
     Fields(Box<[Key]>),
     // A dynamic lookup or a presence test needs the original site.
@@ -442,6 +443,12 @@ impl HistoryFields {
     fn compile(paths: &[Key], sites: Option<&HistorySites>) -> Self {
         let mut indices = ahash::HashMap::default();
         let mut sources = Vec::<(Key, bool, Vec<Key>)>::new();
+        for name in sites.into_iter().flat_map(|s| &s.versions) {
+            indices.insert(name.as_ref(), sources.len());
+            sources.push((name.clone(), false, Vec::new()));
+        }
+        let versions = sources.len();
+        let sites = sites.filter(|s| s.all());
         for path in paths {
             let (name, presence) = path
                 .split_once('.')
@@ -450,6 +457,9 @@ impl HistoryFields {
                 sources.push((Key::from(name), false, Vec::new()));
                 sources.len() - 1
             });
+            if index < versions {
+                continue;
+            }
             if presence {
                 sources[index].1 = true;
             } else {
@@ -458,8 +468,11 @@ impl HistoryFields {
         }
         let mut sources: Vec<_> = sources
             .into_iter()
-            .map(|(name, presence, keys)| {
-                let read = if presence || sites.is_some() {
+            .enumerate()
+            .map(|(index, (name, presence, keys))| {
+                let read = if index < versions {
+                    VersionRead::Whole
+                } else if presence || sites.is_some() {
                     let mut members = sites.map_or_else(Vec::new, |s| s.members.clone());
                     for key in keys {
                         add_member(&mut members, Key::from(&key[name.len() + 1..]));
@@ -549,6 +562,11 @@ impl HistoryFields {
             let pick = || selected.map_or_else(|| leaf.clone(), |at| leaf.borrow_rows(at));
             let mut members = Vec::new();
             let (paths, start, destination) = match &source.read {
+                VersionRead::Whole => {
+                    Census::domain("history named version rows", rows, 0);
+                    fields.push((site.clone(), pick()));
+                    continue;
+                }
                 VersionRead::Name | VersionRead::Presence => {
                     let original = pick();
                     let mut value = if matches!(source.read, VersionRead::Name) {
@@ -776,6 +794,47 @@ fn projected_history_preserves_site_presence_independently_of_members() {
 }
 
 #[test]
+fn complete_history_members_keep_the_version_and_subsume_narrower_reads() {
+    use crate::compiled::leaf::Leaf;
+    use serde_json::json;
+
+    let plan = HistoryFields::sites(&HistorySites {
+        versions: vec!["seed".into()],
+        named: vec!["seed.x".into(), "seed".into()],
+        members: vec!["x".into()],
+        ..Default::default()
+    });
+    let version = Data::from_fields(
+        2,
+        vec![
+            (
+                "x".into(),
+                Leaf::Any(vec![json!(1).into(), json!(2).into()].into()),
+            ),
+            ("other".into(), Leaf::nulls(2)),
+        ],
+    )
+    .history_object();
+    let mut history = Data::one("first".into(), version.clone());
+    history.write("seed".into(), version);
+    let projected = plan.project(&history, None).unwrap();
+    let (Leaf::Object(original), Leaf::Object(loan)) =
+        (&history.fields[1].1, &projected.fields[1].1)
+    else {
+        panic!("complete record")
+    };
+    assert!(Rc::ptr_eq(original, loan));
+    let selected = Rc::<[usize]>::from([1, 0, 1]);
+    let picked = plan.project(&history, Some(&selected)).unwrap();
+    for (row, x) in [2, 1, 2].into_iter().enumerate() {
+        assert_eq!(
+            picked.materialize_row(row).to_value(),
+            json!({"first":{"x":x},"seed":{"x":x,"other":null}})
+        );
+    }
+}
+
+#[test]
 fn ordered_history_rebinds_wildcards_per_version_shape_and_selects_live_keys() {
     use crate::compiled::leaf::Leaf;
     use serde_json::json;
@@ -966,6 +1025,7 @@ impl ItemReturn {
             return;
         }
         let mut result = function.result;
+        let mut scalar_tail = true;
         for op in function.code.iter_mut().rev() {
             let step = &op.step;
             if step.action.dst != result || step.fork.is_some() || step.plan.save.is_some() {
@@ -978,7 +1038,8 @@ impl ItemReturn {
                 };
                 continue;
             }
-            if let Some(source) = proof::Recollect::derive(step) {
+            if let Some(source) = proof::Recollect::derive(step, scalar_tail) {
+                scalar_tail = false;
                 op.step.plan.item_return = Some(Box::new(Self {
                     source,
                     parent: Default::default(),
@@ -1150,6 +1211,7 @@ impl Execution {
             Op::Compute(c) if c.outputs.is_empty() => {
                 History::local(&a.history.body, HistoryAccess::Live)
             }
+            _ if access.history => History::local(&a.history.body, HistoryAccess::Live),
             _ => History::local(&a.history.body, HistoryAccess::Private),
         };
         let view = match &a.op {

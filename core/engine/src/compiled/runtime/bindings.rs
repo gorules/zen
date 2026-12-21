@@ -1084,6 +1084,75 @@ impl<'a> FrameInput<'a> {
     }
 }
 
+// A sole graph ending builds a new result object. A patching register
+// child can pass its named fields through that ending, but cannot lend
+// the selected root itself. Keep the ordinary fork for opaque inputs,
+// nested receivers, live aliases, or an existing output subtree.
+struct RecordFork {
+    source: Key,
+    output: Key,
+    flat: layout::Site<bool>,
+}
+
+impl RecordFork {
+    fn link(step: &LinkedStep, child: &Signature, fields: &Projection) -> Option<Self> {
+        let Some(Selector::Path(selector)) = &step.action.select else {
+            return None;
+        };
+        let source = selector.path()?;
+        let output = step.action.publish.path.as_ref()?;
+        let root = step
+            .retain
+            .iter()
+            .find(|r| r.0.as_ref() == source && r.1 == effects::Storage::Shared)?;
+        child.registers?;
+        child.exit.as_ref()?.ending?;
+        child.reads.as_ref()?;
+        (matches!(child.inherited, Inheritance::Input)
+            && step.expose.is_empty()
+            && !step.action.history.needed()
+            && step.action.needs.is_empty()
+            // Conservative result dependencies can retain members too.
+            // The same scalar guard must cover every one of them.
+            && step.retain.iter().all(|r| DotPath::within(&r.0, source))
+            && fields.covers(source)
+            && DotPath::plain(source)
+            && DotPath::plain(output)
+            && !source.starts_with('$')
+            && !output.starts_with('$')
+            && source != output.as_ref())
+        .then(|| Self {
+            source: root.0.clone(),
+            output: output.clone(),
+            flat: Default::default(),
+        })
+    }
+
+    fn admits(&self, data: &Data<'_>, fields: &Projection) -> bool {
+        if data.tracking.is_some() || data.order.is_some() || data.nulls.is_some() {
+            return false;
+        }
+        let slots = fields.slots(data);
+        *self.flat.bind(&data.fields, || {
+            !slots.is_empty()
+                && data.fields.within(&self.output).is_none()
+                && slots.iter().all(|&i| {
+                    let name = &data.fields[i].0;
+                    DotPath::tail(name, &self.source)
+                        .is_some_and(|key| DotPath::plain(key) && !key.starts_with('$'))
+                        && data.fields.first_slot(name) == Some(i)
+                })
+        }) && slots.iter().all(|&i| {
+            // A name hit proves neither the current scalar storage nor
+            // the absence of a sparse or malformed member.
+            let field = &data.fields[i].1;
+            field.known_scalar()
+                && (field.dense_values()
+                    || (0..data.rows).all(|row| !field.null(row) && field.present_at(row)))
+        })
+    }
+}
+
 pub(super) struct Call {
     // Live writes can change a hidden alias after the source was frozen.
     // Only such activations retain a separate binding for graph observers.
@@ -1098,6 +1167,7 @@ pub(super) struct Call {
     pub arguments: Option<Projection>,
     gather: Gather,
     pub argument: Argument,
+    record: Option<Box<RecordFork>>,
     pub view: ArgumentView,
     pub selector: layout::Site<data::SelectedPath>,
     pub retained: bool,
@@ -1109,7 +1179,8 @@ pub(super) struct Call {
     pub demand: Box<[Return]>,
     pub observed: bool,
     // Inherited items can be physically narrower than the visible list.
-    // Their full, frozen returns remain indexed by the original offsets.
+    // A complete nested decision can also lend its frozen list. Both
+    // retain the exact child versions under the original owner offsets.
     pub collect_view: bool,
 }
 
@@ -1176,6 +1247,23 @@ impl Fork {
 }
 
 impl Call {
+    pub fn borrow_record(&self, data: &Data<'_>) -> bool {
+        let Some(record) = &self.record else {
+            return false;
+        };
+        let borrowed = record.admits(data, self.arguments.as_ref().expect("linked record"));
+        Census::domain(
+            if borrowed {
+                "call record borrowed"
+            } else {
+                "call record rejected"
+            },
+            data.rows,
+            0,
+        );
+        borrowed
+    }
+
     fn projection(&self, enhanced: bool) -> &Self {
         self.enhanced
             .as_deref()
@@ -1303,9 +1391,16 @@ impl Call {
             ArgumentView::Path
         };
         let items = required.filter(|_| a.map.as_ref().is_some_and(|map| map.name.is_none()));
-        let collect_view = items.is_some()
-            && requested.is_some()
-            && child.is_some_and(|child| !matches!(child.inherited, Inheritance::None));
+        let collect_view = child.is_some_and(|child| {
+            items.is_some() && requested.is_some() && !matches!(child.inherited, Inheritance::None)
+                || child.mapped.is_some_and(|body| body.nested_list)
+                    && matches!(
+                        step.plan.items,
+                        plan::Items::Collect(plan::ItemInput::Transfer)
+                    )
+                    && a.map.as_ref().is_some_and(|map| !map.singleton)
+                    && a.publish.mode == Write::Replace
+        });
         let mut returns = HashMap::default();
         if let Some(path) = &step.action.publish.path {
             if step.action.map.is_some() {
@@ -1326,6 +1421,7 @@ impl Call {
             arguments,
             gather,
             argument,
+            record: None,
             view,
             selector: Default::default(),
             retained: !transfer || step.memo == plan::Memo::Save,
@@ -1484,6 +1580,11 @@ impl Function {
                     false,
                     targets,
                 );
+                if frozen && call.argument == Argument::Fork {
+                    call.record = child
+                        .and_then(|child| RecordFork::link(step, child, call.arguments.as_ref()?))
+                        .map(Box::new);
+                }
                 // An earlier producer sees the source names *after*
                 // translating literals and adding this child's own reads.
                 if let (Some((slot, path)), Some(fields)) = (source, call.opening()) {

@@ -452,17 +452,7 @@ impl<'p> Inspection<'p> {
             return false;
         }
         if let Some((shape, values)) = object.slots() {
-            if shape.len() != values.len() {
-                return false;
-            }
-            if self.last == Some(shape.id()) {
-                return true;
-            }
-            if !Item::plain(shape) {
-                return false;
-            }
-            self.last = Some(shape.id());
-            return true;
+            return Item::plain_slots(shape, values.len(), &mut self.last);
         }
         let mut selected = SmallVec::<[&str; 4]>::new();
         let mut projection = self
@@ -501,7 +491,7 @@ impl<'p> Inspection<'p> {
 impl Dictionaries<'_> {
     fn push(
         &self,
-        members: &mut Members,
+        members: &mut Members<'_>,
         object: &VariableMap,
         projection: Option<&Projection>,
     ) -> bool {
@@ -1025,10 +1015,13 @@ impl<'a> Domain<'a> {
         }
         let mut ends = vec![0i32];
         let mut keep = Vec::new();
+        let mut last = None;
         for row in 0..leaf.len() {
             let len = Self::objects(leaf, row, |list, items| {
-                super::identity::independent(list, items.iter(), |ids| observed(row, ids))
-                    .then_some(items.values.len())
+                super::identity::independent(list, items.iter(), &mut last, |ids| {
+                    observed(row, ids)
+                })
+                .then_some(items.values.len())
             })
             .flatten();
             if let Some(len) = len {
@@ -1044,7 +1037,7 @@ impl<'a> Domain<'a> {
         let mut pending = vec![(0, keep.len())];
         while let Some((start, end)) = pending.pop() {
             let count = (ends[end] - ends[start]) as usize;
-            let mut members = Members::new(count);
+            let mut members = Members::new(count, None);
             let mut nulls = None;
             let rows = &keep[start..end];
             if !rows.iter().all(|&row| {
@@ -1060,6 +1053,11 @@ impl<'a> Domain<'a> {
                             return false;
                         };
                         let object = object.borrow();
+                        if let Some((shape, values)) = object.slots() {
+                            let ok = members.shaped(shape, values);
+                            layout::count("list promoted fields", values.len());
+                            return ok;
+                        }
                         let mut packed = 0;
                         let ok = members.push(
                             object.len(),
@@ -1355,7 +1353,7 @@ impl<'a> Domain<'a> {
         (domain, invalid)
     }
 
-    fn members(count: usize, members: Members) -> Data<'a> {
+    fn members(count: usize, members: Members<'_>) -> Data<'a> {
         let (fields, order) = members.finish();
         let mut data = Data::from_fields(count, fields);
         data.order = order;
@@ -1480,9 +1478,6 @@ impl<'a> Domain<'a> {
                 let Some(plan) = Item::bind(shape, projection) else {
                     return false;
                 };
-                if packing == Packing::Receiver && !plan.unique(shape) {
-                    return false;
-                }
                 if let Some(previous) = &bound {
                     if !previous.compatible(&plan) {
                         general = true;
@@ -1523,7 +1518,14 @@ impl<'a> Domain<'a> {
         }
         drop(columns);
         layout::count("list general packing", 1);
-        let mut members = Members::new(count);
+        let select = |shape: &zen_types::variable::Shape, push: &mut dyn FnMut(usize)| {
+            let Some(plan) = Item::bind(shape, projection) else {
+                return false;
+            };
+            plan.slots().iter().copied().for_each(push);
+            true
+        };
+        let mut members = Members::new(count, Some(&select));
         if visit(&mut |item| {
             let Variable::Object(object) = item else {
                 return false;
@@ -1532,17 +1534,7 @@ impl<'a> Domain<'a> {
             let Some((shape, values)) = object.slots() else {
                 return dictionaries.push(&mut members, &object, projection);
             };
-            let Some(plan) = Item::bind(shape, projection) else {
-                return false;
-            };
-            shape.len() == values.len()
-                && members.push(
-                    values.len(),
-                    plan.names()
-                        .iter()
-                        .zip(plan.slots())
-                        .map(|(key, &slot)| Some((key.as_ref(), &values[slot]))),
-                )
+            members.shaped(shape, values)
         }) {
             Some(Self::members(count, members))
         } else {
@@ -2021,13 +2013,15 @@ impl<'a> Domain<'a> {
         plan: &super::plan::ItemReturn,
         parent: &'s mut Data<'a>,
         output: &'s Data<'a>,
+        opened: Option<&Leaf<'a>>,
     ) -> Option<ListReturn<'s, 'a>> {
         use super::identity;
+        let sibling = matches!(plan.source, proof::Recollect::Sibling(_));
         let [(key, packed @ Leaf::Records(records))] = output.fields.as_slice() else {
             return None;
         };
         if parent.nulls.is_some()
-            || key.as_ref() != plan.source.path()
+            || !sibling && key.as_ref() != plan.source.path()
             || self.items.nulls.is_some()
             || !Bits::full(self.parent_mask.spans(), 0, parent.rows)
         {
@@ -2039,7 +2033,9 @@ impl<'a> Domain<'a> {
             let slot = parent.fields.first_slot(path)?;
             (parent.root().is_none()
                 && parent.fields.last_slot(path) == Some(slot)
-                && !parent.fields.below(path))
+                && !parent.fields.below(path)
+                && (!sibling
+                    || parent.fields.first_slot(key).is_none() && !parent.fields.below(key)))
             .then_some(slot)
         }))?;
         let fields = &self.items.fields;
@@ -2066,6 +2062,19 @@ impl<'a> Domain<'a> {
             }
         }
         let input = &parent.fields[slot].1;
+        // A pass-through map opened all item columns, not the subset read
+        // by the expression. Only substitute those columns for the exact
+        // source version. A default, nested alias or live result receiver
+        // still needs ordinary publication.
+        if sibling
+            && (nested
+                || self.defaulted
+                || !input.stable_cells()
+                || !opened.is_some_and(|source| input.same(source))
+                || super::data::contains_handles(packed))
+        {
+            return None;
+        }
         let source = input.base()?;
         match source {
             Leaf::Records(_) => {}
@@ -2125,7 +2134,8 @@ impl<'a> Domain<'a> {
     // different item changes and the parent must install a new array.
     // Only revisit rows that can actually observe the original shells.
     pub(super) fn restore_shells(
-        parent: &Data<'a>,
+        parent: &mut Data<'a>,
+        sibling: Option<(usize, &Data<'a>)>,
         source: Leaf<'a>,
         shells: &ItemShells,
         caller: Option<super::identity::Observer<'_>>,
@@ -2191,6 +2201,35 @@ impl<'a> Domain<'a> {
         comparison.flush();
         if checked != 0 {
             Census::domain("mapped items compared", checked, 0);
+        }
+        if let (Some((slot, original)), Leaf::Records(records)) = (sibling, result) {
+            // Only complete, independent arrays qualify. An unchanged
+            // item still shares one mutable receiver in both versions.
+            // The request isolation pass seals these sparse overrides.
+            if checked == records.count() && retained.len() < checked {
+                let mut before = super::Object::record(original.clone());
+                Census::domain("mapped source items forwarded", checked - retained.len(), 0);
+                if !retained.is_empty() {
+                    Census::domain("mapped item receivers", parents, 0);
+                    Census::domain(
+                        "mapped items retained",
+                        retained.len(),
+                        size_of::<Variable>(),
+                    );
+                    let positions: Rc<[usize]> = positions.into();
+                    let cells = Leaf::Any(retained.into());
+                    before = before.with_captures(positions.clone(), cells.clone());
+                    let after = Self::packed(records, None)
+                        .history_object()
+                        .with_captures(positions, cells);
+                    let mapped = records.with_items(after);
+                    *parent.fields.leaf_mut(slot) = records.with_items(before);
+                    *output.fields.leaf_mut(0) = mapped;
+                } else {
+                    *parent.fields.leaf_mut(slot) = records.with_items(before);
+                }
+                return;
+            }
         }
         if retained.is_empty() {
             return;
@@ -2540,6 +2579,58 @@ mod tests {
         let (domain, errors) = Domain::open_fields(leaf, false, inspection, true, None);
         assert!(errors.is_empty());
         domain.items
+    }
+
+    #[test]
+    fn projected_member_positions_survive_a_late_change_of_field_order() {
+        use crate::compiled::runtime::inspect;
+
+        let values: Vec<_> = (0..131)
+            .map(|i| {
+                let mut object = VariableMap::new();
+                object.insert_new_str("unused", Variable::Bool(true));
+                if i == 65 {
+                    object.insert_new_str("y", Variable::Null);
+                    object.insert_new_str("x", json!(i).into());
+                } else {
+                    object.insert_new_str("x", json!(i).into());
+                    object.insert_new_str("y", Variable::Null);
+                }
+                Variable::from_object(object)
+            })
+            .collect();
+        let leaf = Leaf::input(
+            Column::new(Values::List {
+                offsets: &[0, 131],
+                child: Dictionary::Any(&values),
+            }),
+            1,
+        );
+        let mut projection = Projection::default();
+        projection.add("x");
+        projection.add("y");
+        inspect::record_columns();
+        let rows = projected(&leaf, &projection);
+        let work = inspect::columns();
+        let resolved = work
+            .iter()
+            .filter_map(|e| match e {
+                inspect::ColumnEvent::Domain("member field positions resolved", n) => Some(*n),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(resolved, [2, 2], "{work:?}");
+        assert_eq!(rows.fields.len(), 2);
+        for (row, expected) in [
+            (64, r#"{"x":64,"y":null}"#),
+            (65, r#"{"y":null,"x":65}"#),
+            (130, r#"{"x":130,"y":null}"#),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&rows.materialize_row(row)).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
